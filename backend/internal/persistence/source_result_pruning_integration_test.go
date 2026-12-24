@@ -5,17 +5,15 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
-	"github.com/uptrace/bun"
 )
 
-func TestSourceScanPrunesOnlyAffectedVariantsWithPostgreSQL(t *testing.T) {
+func TestSourceScanReplayPreservesUnassignedVariantsWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -41,62 +39,89 @@ func TestSourceScanPrunesOnlyAffectedVariantsWithPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT scan_generation FROM source_root WHERE id=?`, root.ID).Scan(ctx, &generation); err != nil || generation != 2 {
 		t.Fatalf("replayed scan generation = %d, %v", generation, err)
 	}
-	if mediaVariantExists(t, ctx, db, missing) {
-		t.Fatal("the scan left an unreferenced digestless variant from its own root")
+	if !mediaVariantExists(t, ctx, db, missing) {
+		t.Fatal("the scan deleted an unassigned digestless variant from its own root")
 	}
 	if !mediaVariantExists(t, ctx, db, durable) || !mediaVariantExists(t, ctx, db, unrelated) {
 		t.Fatal("the scan removed a durable SHA cache or an unrelated orphan")
 	}
 }
 
-func TestSourceEnumerationPrunesLinkedLocationWhileOtherRootIsLockedPostgreSQL(t *testing.T) {
+func TestSourcePathLossDuringConcurrentAttachmentPostgreSQL(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/pruning-root")
-	foreign := createInventoryRoot(t, ctx, inventory, "/srv/pruning-other-root")
-	first := newSourceScanOperation(t, ctx, db, root, "running")
-	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, []persistence.SourceScanCandidateInput{
-		enumerationCandidate("missing.flac", 5, probeMtime()),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(first, root, nil)); err != nil {
-		t.Fatal(err)
-	}
-	variant := insertAssociationCleanupVariant(t, ctx, db, false)
-	if _, err := db.ExecContext(ctx, `UPDATE source_location SET media_variant_id=? WHERE source_root_id=?`, variant, root.ID); err != nil {
-		t.Fatal(err)
-	}
-	setOperationState(t, ctx, db, first.ID, "succeeded")
-	second := newSourceScanOperation(t, ctx, db, root, "running")
-
-	holder, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = holder.Rollback() }()
-	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(?,?)`, int32(0x4d545256), int32(4)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, foreign.ID); err != nil {
-		t.Fatal(err)
-	}
-	pruneCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := inventory.ApplySourceEnumeration(pruneCtx, enumerationApply(second, root, nil)); err != nil {
-		t.Fatalf("pruning an affected variant blocked on unrelated root: %v", err)
-	}
-	if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 0 {
-		t.Fatalf("pruned root location count=%d, err=%v", count, err)
-	}
-	if mediaVariantExists(t, ctx, db, variant) {
-		t.Fatal("pruning left the orphaned variant")
+	for _, action := range []string{"scan", "delete root"} {
+		t.Run(action, func(t *testing.T) {
+			ctx := t.Context()
+			db := testpostgres.OpenMigratedWithRiver(t)
+			inventory := persistence.NewSourceInventoryRepository(db)
+			root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-independent-root")
+			foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-independent-root")
+			variant := insertAssociationCleanupVariant(t, ctx, db, false)
+			location := insertAnalysisLocation(t, ctx, db, root.ID, "gone.flac", 123, probeMtime())
+			linkLocationVariant(t, ctx, db, location.ID, variant)
+			unrelated := insertAssociationCleanupVariant(t, ctx, db, false)
+			trackID := uuid.New()
+			if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Shared source')`, trackID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.ExecContext(ctx, `INSERT INTO track_source
+				(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
+				VALUES (?,?,?,true,true,'manual','{}')`, uuid.New(), trackID, variant); err != nil {
+				t.Fatal(err)
+			}
+			var scan *persistence.Operation
+			if action == "scan" {
+				establishInventory(t, ctx, db, root)
+				normalizedWork(t, ctx, inventory, root, location, false,
+					persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"})
+				scan = newSourceScanOperation(t, ctx, db, root, "running")
+			}
+			holder, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = holder.Rollback() }()
+			for _, key := range []int{3, 4, 94017} {
+				if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(1297371734, ?)`, key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, foreign.ID); err != nil {
+				t.Fatal(err)
+			}
+			// The other root's new path is still invisible to the deleting transaction.
+			if _, err := holder.ExecContext(ctx, `INSERT INTO source_location
+				(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
+				VALUES (?,?,'survives.flac',123,now(),1,'audio',?)`, uuid.New(), foreign.ID, variant); err != nil {
+				t.Fatal(err)
+			}
+			pruneCtx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
+			defer cancel()
+			if scan != nil {
+				if err := inventory.ApplySourceEnumeration(pruneCtx, enumerationApply(scan, root, nil)); err != nil {
+					t.Fatal(err)
+				}
+				if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 0 {
+					t.Fatalf("missing location count=%d, err=%v", count, err)
+				}
+			} else if err := deleteInventoryRoot(pruneCtx, inventory, root.ID); err != nil {
+				t.Fatalf("ordinary root deletion blocked behind unrelated work: %v", err)
+			}
+			if err := holder.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if got := readLocation(t, ctx, db, foreign.ID, "survives.flac"); got.MediaVariantID == nil || *got.MediaVariantID != variant || !mediaVariantExists(t, ctx, db, variant) {
+				t.Fatalf("concurrent attachment lost: %+v", got)
+			}
+			assertTrackSourceCount(t, ctx, db, variant, 1)
+			if !mediaVariantExists(t, ctx, db, unrelated) {
+				t.Fatal("lost unrelated variant")
+			}
+		})
 	}
 }
 
-func TestSourceRootPrunesOnlyResultsFromRemovedReferencesWithPostgreSQL(t *testing.T) {
+func TestSourceRootRetainsUnassignedAnalysisWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -108,9 +133,12 @@ func TestSourceRootPrunesOnlyResultsFromRemovedReferencesWithPostgreSQL(t *testi
 	establishInventory(t, ctx, db, root)
 	establishInventory(t, ctx, db, foreign)
 	oldWork := normalizedWork(t, ctx, inventory, root, oldLocation, false,
+		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
 	otherWork := normalizedWork(t, ctx, inventory, foreign, otherLocation, false,
+		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
+		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"})
 
 	fingerprintID := uuid.New()
@@ -123,7 +151,7 @@ func TestSourceRootPrunesOnlyResultsFromRemovedReferencesWithPostgreSQL(t *testi
 	}
 	metadataID := uuid.New()
 	if _, err := db.NewInsert().Model(&persistence.SourceMetadataResult{
-		ID: metadataID, WinningResultID: metadataID, ObservedTags: json.RawMessage(`{}`),
+		ID: metadataID, WinningResultID: metadataID, ObservedTags: json.RawMessage(`{"ARTIST":["original"]}`),
 		Provenance: json.RawMessage(`{}`), ObservedAt: time.Now().UTC(), AppliedOperationID: uuid.New(),
 	}).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -138,126 +166,48 @@ func TestSourceRootPrunesOnlyResultsFromRemovedReferencesWithPostgreSQL(t *testi
 		metadataID, oldWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := deleteInventoryRoot(ctx, inventory, root.ID); err != nil {
+	probeID := insertMediaVariantRow(t, ctx, db, oldLocation.SizeBytes, uuid.New())
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
+		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
+		probeID, oldWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	var fingerprint, metadata bool
-	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?),
-		EXISTS(SELECT 1 FROM media_metadata_result WHERE id=?)`, fingerprintID, metadataID).Scan(ctx, &fingerprint, &metadata); err != nil {
+	partial := insertMediaVariantRow(t, ctx, db, otherLocation.SizeBytes, uuid.New())
+	linkLocationVariant(t, ctx, db, otherLocation.ID, partial)
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
+		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
+		partial, otherWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	if !fingerprint || metadata {
-		t.Fatalf("shared fingerprint exists=%v, orphaned metadata exists=%v", fingerprint, metadata)
-	}
-	if err := deleteInventoryRoot(ctx, inventory, foreign.ID); err != nil {
+	variantID := insertAssociationCleanupVariant(t, ctx, db, false)
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`,
+		oldWork.ID, variantID); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, fingerprintID).Scan(ctx, &fingerprint); err != nil || fingerprint {
-		t.Fatalf("fingerprint after last selection is gone: exists=%v err=%v", fingerprint, err)
-	}
-}
+	linkLocationVariant(t, ctx, db, oldLocation.ID, variantID)
 
-func TestSourceRootPruningRechecksCrossRootVariantReferenceWithPostgreSQL(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-variant-root")
-	foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-variant-root")
-	variant := insertAssociationCleanupVariant(t, ctx, db, false)
-	unrelated := insertAssociationCleanupVariant(t, ctx, db, false)
-	insertAssociationCleanupLocation(t, ctx, db, root.ID, "gone.flac", variant)
-	trackID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Shared source')`, trackID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_source
-		(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
-		VALUES (?,?,?,true,true,'manual','{}')`, uuid.New(), trackID, variant); err != nil {
-		t.Fatal(err)
-	}
-
-	err := runQueryRace(t, ctx, db,
-		fmt.Sprintf(`SELECT id FROM media_variant WHERE id='%s' FOR KEY SHARE`, variant),
-		"SELECT id FROM media_variant WHERE id=ANY",
-		func(ctx context.Context, tx bun.Tx) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO source_location
-				(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
-				VALUES (?,?,'survives.flac',123,now(),1,'audio',?)`, uuid.New(), foreign.ID, variant)
-			return err
-		},
-		func(ctx context.Context) error { return deleteInventoryRoot(ctx, inventory, root.ID) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertTrackSourceCount(t, ctx, db, variant, 1)
-	if !mediaVariantExists(t, ctx, db, variant) || !mediaVariantExists(t, ctx, db, unrelated) {
-		t.Fatal("the deletion removed a newly referenced variant or an unrelated orphan")
-	}
-}
-
-func TestSourceRootPruningDoesNotExcludeUnrelatedRootWork(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-independent-root")
-	foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-independent-root")
-	variant := insertAssociationCleanupVariant(t, ctx, db, false)
-	insertAssociationCleanupLocation(t, ctx, db, root.ID, "gone.flac", variant)
-	holder, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = holder.Rollback() }()
-	for _, key := range []int{3, 4, 94017} {
-		if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(1297371734, ?)`, key); err != nil {
+	// The second work shares the fingerprint. Neither work nor any result ID
+	// should be needed to read the detached variant after either deletion.
+	for _, rootID := range []uuid.UUID{root.ID, foreign.ID} {
+		if err := deleteInventoryRoot(ctx, inventory, rootID); err != nil {
 			t.Fatal(err)
 		}
+		var artist, fingerprint, probeVersion string
+		if err := db.NewRaw(`SELECT metadata.observed_tags->'ARTIST'->>0, fingerprint.fingerprint, probe.ffprobe_version
+			FROM media_variant variant
+			JOIN media_metadata_result metadata ON metadata.id=variant.retained_metadata_result_id
+			JOIN media_fingerprint_result fingerprint ON fingerprint.id=variant.retained_fingerprint_result_id
+			JOIN media_variant probe ON probe.id=variant.retained_probe_variant_id
+			WHERE variant.id=? AND variant.source_sha256 IS NULL`, variantID).
+			Scan(ctx, &artist, &fingerprint, &probeVersion); err != nil {
+			t.Fatalf("read variant %s after deleting root %s: %v", variantID, rootID, err)
+		}
+		if artist != "original" || fingerprint != "111,222" || probeVersion != "7.1" {
+			t.Fatalf("retained artist=%q fingerprint=%q probe version=%q", artist, fingerprint, probeVersion)
+		}
 	}
-	if _, err := holder.ExecContext(ctx, `SELECT id FROM source_root WHERE id=? FOR UPDATE`, foreign.ID); err != nil {
-		t.Fatal(err)
-	}
-	pruneCtx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
-	defer cancel()
-	if err := deleteInventoryRoot(pruneCtx, inventory, root.ID); err != nil {
-		t.Fatalf("ordinary root deletion blocked behind unrelated work: %v", err)
-	}
-	if mediaVariantExists(t, ctx, db, variant) {
-		t.Fatal("ordinary root deletion left the orphaned variant")
-	}
-}
-
-func TestSourceEnumerationRechecksVariantAfterConcurrentAttachmentPostgreSQL(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	inventory := persistence.NewSourceInventoryRepository(db)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-scan-root")
-	foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-scan-root")
-	variant := insertAssociationCleanupVariant(t, ctx, db, false)
-	insertAssociationCleanupLocation(t, ctx, db, root.ID, "gone.flac", variant)
-	scan := newSourceScanOperation(t, ctx, db, root, "running")
-
-	err := runQueryRace(t, ctx, db,
-		fmt.Sprintf(`SELECT id FROM media_variant WHERE id='%s' FOR KEY SHARE`, variant),
-		"SELECT id FROM media_variant WHERE id=ANY",
-		func(ctx context.Context, tx bun.Tx) error {
-			_, err := tx.ExecContext(ctx, `INSERT INTO source_location
-				(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
-				VALUES (?,?,'survives.flac',123,now(),1,'audio',?)`, uuid.New(), foreign.ID, variant)
-			return err
-		},
-		func(ctx context.Context) error {
-			return inventory.ApplySourceEnumeration(ctx, enumerationApply(scan, root, nil))
-		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 0 {
-		t.Fatalf("pruned root location count=%d, err=%v", count, err)
-	}
-	if !mediaVariantExists(t, ctx, db, variant) {
-		t.Fatal("the scan pruned a concurrently attached variant")
+	var retained uuid.UUID
+	if err := db.NewRaw(`SELECT retained_fingerprint_result_id FROM media_variant WHERE id=?`, partial).Scan(ctx, &retained); err != nil || retained != fingerprintID {
+		t.Fatalf("partial analysis before readiness: fingerprint=%s, err=%v", retained, err)
 	}
 }

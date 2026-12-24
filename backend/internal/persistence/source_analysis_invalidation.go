@@ -71,8 +71,7 @@ func invalidateCurrentSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID
 	return supersedeScanPipelineAnalysis(ctx, tx, workID, true)
 }
 
-// Detach only the source rows. Scan publication invalidates grouping after
-// pruning so it cannot hold the grouping revision while waiting for results.
+// Detach only the source rows. The scan invalidates grouping after reconciling locations.
 func detachChangedSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID, locationID uuid.UUID) (bool, error) {
 	result, err := artistSearchWrite(tx, artistSearchWorkMutation, `UPDATE source_analysis_work
 		SET invalidated_at=COALESCE(invalidated_at,now()),current_location_id=NULL

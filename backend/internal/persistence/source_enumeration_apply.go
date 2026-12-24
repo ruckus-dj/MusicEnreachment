@@ -110,45 +110,16 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		}
 		rootChanged := root.InventoryPath == nil || root.Stale() || root.Status != SourceRootStatusAvailable
 		inventoryChanged := rootChanged || len(candidates) != len(oldLocations)
-		var pruning sourceResultPruning
-		var missingVariantIDs []uuid.UUID
 		var missingLocations, affectedLocations []SourceLocation
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
 			if !seen || root.Stale() || !fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
 				inventoryChanged = true
 				affectedLocations = append(affectedLocations, location)
-				if location.MediaVariantID != nil {
-					pruning.variants = append(pruning.variants, *location.MediaVariantID)
-				}
 			}
 			if !seen {
 				missingLocations = append(missingLocations, location)
-				if location.MediaVariantID != nil {
-					missingVariantIDs = append(missingVariantIDs, *location.MediaVariantID)
-				}
 			}
-		}
-		if len(missingLocations) > 0 {
-			locationIDs := make([]uuid.UUID, 0, len(missingLocations))
-			for _, location := range missingLocations {
-				locationIDs = append(locationIDs, location.ID)
-			}
-			var historicalVariantIDs []uuid.UUID
-			if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id
-				FROM source_analysis_work work JOIN source_work_variant_identity identity ON identity.work_id=work.id
-				WHERE work.source_root_id=? AND work.location_id IN (?)`, root.ID, bun.List(locationIDs)).Scan(ctx, &historicalVariantIDs); err != nil {
-				return fmt.Errorf("apply source enumeration: read variants of missing locations: %w", err)
-			}
-			missingVariantIDs = append(missingVariantIDs, historicalVariantIDs...)
-			pruning.variants = append(pruning.variants, historicalVariantIDs...)
-		}
-		// A missing location can remove track associations for its variant;
-		// a changed location can orphan a digest-less variant. Take both sets
-		// of FK anchors in one order so overlapping scans cannot deadlock.
-		// Recheck references in subsequent statements after obtaining the locks.
-		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
-			return fmt.Errorf("apply source enumeration: %w", err)
 		}
 		var invalidatedWorkIDs []uuid.UUID
 		for _, location := range oldLocations {
@@ -247,12 +218,6 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 
 		if err := pruneEnumeratedLocations(ctx, tx, root.ID, missingLocations); err != nil {
 			return fmt.Errorf("apply source enumeration: reconcile missing locations: %w", err)
-		}
-		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, missingVariantIDs); err != nil {
-			return fmt.Errorf("apply source enumeration: clean track sources for missing locations: %w", err)
-		}
-		if err := pruning.deleteOrphans(ctx, tx); err != nil {
-			return fmt.Errorf("apply source enumeration: %w", err)
 		}
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id=?", operation.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source enumeration: remove applied candidates: %w", err)

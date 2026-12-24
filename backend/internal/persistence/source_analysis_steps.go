@@ -800,7 +800,9 @@ func deleteUnreferencedSourceFingerprintResult(ctx context.Context, tx bun.IDB, 
 	if resultID == uuid.Nil {
 		return nil
 	}
-	return (sourceResultPruning{fingerprints: []uuid.UUID{resultID}}).deleteOrphans(ctx, tx)
+	return deleteSupersededCapture(ctx, tx, resultID, "media_fingerprint_result", artistSearchFingerprintMutation, `
+		AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_fingerprint_result_id = result.id)
+		AND NOT EXISTS (SELECT 1 FROM media_variant v WHERE v.retained_fingerprint_result_id = result.id)`)
 }
 
 // FailSourceAnalysisStep records one safe error while retaining any successful
@@ -832,19 +834,6 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 			}
 		}
 		return recordScanPipelineAnalysis(ctx, tx, failure.WorkID, failure.Step, false)
-	})
-}
-
-// CleanupSourceMediaVariants removes only requested digest-less variants that
-// have no location, selected-step consumer, operation result reference, or active work hold.
-// SHA rows are intentionally durable orphan caches.
-func (repository *SourceInventoryRepository) CleanupSourceMediaVariants(ctx context.Context, ids []uuid.UUID) error {
-	if len(ids) == 0 {
-		return nil
-	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		pruning := sourceResultPruning{variants: append([]uuid.UUID(nil), ids...)}
-		return pruning.deleteOrphans(ctx, tx)
 	})
 }
 

@@ -445,31 +445,6 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 				return fmt.Errorf("delete source root: clean registered staged artifacts: %w", err)
 			}
 		}
-		var affectedVariantIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT variant_id FROM (
-				SELECT media_variant_id AS variant_id FROM source_location
-				WHERE source_root_id=? AND media_variant_id IS NOT NULL
-				UNION
-				SELECT identity.media_variant_id AS variant_id
-				FROM source_analysis_work work
-				JOIN source_work_variant_identity identity ON identity.work_id=work.id
-				WHERE work.source_root_id=?
-			) affected ORDER BY variant_id`, id, id).Scan(ctx, &affectedVariantIDs); err != nil {
-			return fmt.Errorf("delete source root: list associated media variants: %w", err)
-		}
-		pruning := sourceResultPruning{variants: append([]uuid.UUID(nil), affectedVariantIDs...)}
-		var completionVariantIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_cleanup_completion WHERE source_root_id=?`,
-			id).Scan(ctx, &completionVariantIDs); err != nil {
-			return fmt.Errorf("delete source root: list cleanup completion variants: %w", err)
-		}
-		pruning.variants = append(pruning.variants, completionVariantIDs...)
-		if err := pruning.collectWorkResults(ctx, tx, works); err != nil {
-			return fmt.Errorf("delete source root: %w", err)
-		}
-		if err := lockSourcePruningVariants(ctx, tx, pruning.variants); err != nil {
-			return fmt.Errorf("delete source root: %w", err)
-		}
 		if err := deleteRootAnalysisState(ctx, tx, works, failedOperationIDs); err != nil {
 			return fmt.Errorf("delete source root: remove root analysis state: %w", err)
 		}
@@ -488,15 +463,6 @@ func (repository *SourceInventoryRepository) DeleteSourceRootWithCleanup(ctx con
 		}
 		if count, _ := removed.RowsAffected(); count != 1 {
 			return fmt.Errorf("delete source root: root does not exist")
-		}
-		// A variant may have associated tracks even when its final source location
-		// disappears. Remove only associations for variants captured from this root
-		// that have no remaining location anywhere; surviving variants remain cached.
-		if err := pruning.deleteUnlocatedTrackSources(ctx, tx, affectedVariantIDs); err != nil {
-			return fmt.Errorf("delete source root: clean track source associations: %w", err)
-		}
-		if err := pruning.deleteOrphans(ctx, tx); err != nil {
-			return fmt.Errorf("delete source root: %w", err)
 		}
 		if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
 			return fmt.Errorf("delete source root: %w", err)
@@ -533,6 +499,9 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 		if _, err := tx.NewRaw("DELETE FROM source_analysis_artifact WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete staged artifact ownership: %w", err)
 		}
+		if err := deleteSourceWorkVariantIdentities(ctx, tx, workIDs); err != nil {
+			return fmt.Errorf("delete source work variant identities: %w", err)
+		}
 		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation,
 			"DELETE FROM source_analysis_step WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis steps: %w", err)
@@ -542,9 +511,6 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 		}
 		if _, err := tx.NewRaw("DELETE FROM operation_source_work_hold WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis work holds: %w", err)
-		}
-		if err := deleteSourceWorkVariantIdentities(ctx, tx, workIDs); err != nil {
-			return fmt.Errorf("delete source work variant identities: %w", err)
 		}
 		if err := notifyRelatedOperationChanges(ctx, tx, `target_work_id IN (?)`, bun.List(workIDs)); err != nil {
 			return err

@@ -1324,6 +1324,11 @@ CREATE TABLE public.media_variant (
     sha256_algorithm text,
     sha256_applied_operation_id uuid,
     audio_stream_count integer,
+    retained_probe_variant_id uuid,
+    retained_metadata_result_id uuid,
+    retained_fingerprint_result_id uuid,
+    CONSTRAINT media_variant_retained_analysis_digestless CHECK (source_sha256 IS NULL OR
+        (retained_probe_variant_id IS NULL AND retained_metadata_result_id IS NULL AND retained_fingerprint_result_id IS NULL)),
     CONSTRAINT media_variant_analysis_policy_version_positive CHECK ((analysis_policy_version >= 1)),
     CONSTRAINT media_variant_audio_stream_count_nonnegative CHECK (((audio_stream_count IS NULL) OR (audio_stream_count >= 0))),
     CONSTRAINT media_variant_ffprobe_version_not_empty CHECK ((ffprobe_version <> ''::text)),
@@ -6852,6 +6857,14 @@ ALTER TABLE ONLY public.media_probe_cache
 
 ALTER TABLE ONLY public.media_probe_cache
     ADD CONSTRAINT media_probe_cache_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.media_variant
+    ADD CONSTRAINT media_variant_retained_probe_fkey FOREIGN KEY (retained_probe_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT media_variant_retained_metadata_fkey FOREIGN KEY (retained_metadata_result_id) REFERENCES public.media_metadata_result(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT media_variant_retained_fingerprint_fkey FOREIGN KEY (retained_fingerprint_result_id) REFERENCES public.media_fingerprint_result(id) ON DELETE RESTRICT;
+
+CREATE INDEX media_variant_retained_metadata_idx ON public.media_variant (retained_metadata_result_id) WHERE retained_metadata_result_id IS NOT NULL;
+CREATE INDEX media_variant_retained_fingerprint_idx ON public.media_variant (retained_fingerprint_result_id) WHERE retained_fingerprint_result_id IS NOT NULL;
 
 
 --
