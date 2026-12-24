@@ -81,36 +81,70 @@ export function RowActionMenu({
 }: RowActionMenuProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [isOpen, setOpen] = useState(false);
-  const [pendingActionId, setPendingActionId] = useState<string | null>(null);
+  const focusInterrupted = useRef(false);
+  const [pendingAction, setPendingAction] = useState<{
+    id: string;
+    phase: "restore" | "dispatch";
+    trigger: HTMLButtonElement;
+  } | null>(null);
 
   useEffect(() => {
-    if (isOpen || pendingActionId === null) return;
-    const action = actions.find((item) => item.id === pendingActionId);
-    const row = triggerRef.current?.closest('[role="row"]');
-    function dispatch() {
-      setPendingActionId(null);
+    if (isOpen || pendingAction === null) return;
+    const action = actions.find((item) => item.id === pendingAction.id);
+    const { trigger } = pendingAction;
+    if (trigger !== triggerRef.current) {
+      setPendingAction(null);
+      return;
+    }
+    const row = trigger.closest('[role="row"]');
+    const cell = trigger.closest('[role="gridcell"]');
+    const doc = trigger.ownerDocument;
+    // Grid can restore the row or the first button in the trigger's cell.
+    function ownsFocus() {
+      const active = doc.activeElement;
+      return (
+        active === doc.body ||
+        active === row ||
+        active === trigger ||
+        active === cell?.querySelector("button")
+      );
+    }
+    const dispatch = () => {
+      setPendingAction(null);
       if (!action || action.href || action.isDisabled || action.isPending)
         return;
-      const trigger = triggerRef.current;
-      if (!trigger) return;
-      const { activeElement, body } = trigger.ownerDocument;
-      if (!row || activeElement === body || activeElement === row) {
+      if (trigger !== triggerRef.current) return;
+      if (!row || (!focusInterrupted.current && ownsFocus())) {
         trigger.focus({ preventScroll: true });
       }
       action.onAction?.(trigger);
-    }
+    };
     if (!row) {
       dispatch();
       return;
     }
 
-    // Let the popover restore focus and the grid apply its row-focus update
-    // before focusing the button that owns the action.
-    let frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(dispatch);
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [actions, isOpen, pendingActionId]);
+    function interrupt() {
+      focusInterrupted.current = true;
+    }
+    doc.addEventListener("pointerdown", interrupt, true);
+    doc.addEventListener("keydown", interrupt, true);
+
+    // Let React commit the grid's focus update before scheduling dispatch.
+    const frame = requestAnimationFrame(
+      pendingAction.phase === "restore"
+        ? () => {
+            if (!ownsFocus()) interrupt();
+            setPendingAction({ ...pendingAction, phase: "dispatch" });
+          }
+        : dispatch,
+    );
+    return () => {
+      cancelAnimationFrame(frame);
+      doc.removeEventListener("pointerdown", interrupt, true);
+      doc.removeEventListener("keydown", interrupt, true);
+    };
+  }, [actions, isOpen, pendingAction]);
 
   if (actions.length === 0) return null;
 
@@ -118,12 +152,23 @@ export function RowActionMenu({
     const action = actions.find((item) => item.id === String(key));
     if (!action) return;
     setOpen(false);
-    if (action.href) return;
-    setPendingActionId(action.id);
+    if (action.href || !triggerRef.current) return;
+    focusInterrupted.current = false;
+    setPendingAction({
+      id: action.id,
+      phase: "restore",
+      trigger: triggerRef.current,
+    });
   }
 
   return (
-    <MenuTrigger isOpen={isOpen} onOpenChange={setOpen}>
+    <MenuTrigger
+      isOpen={isOpen}
+      onOpenChange={(open) => {
+        if (open) setPendingAction(null);
+        setOpen(open);
+      }}
+    >
       <Button
         ref={triggerRef}
         aria-label={label}

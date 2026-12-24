@@ -112,6 +112,18 @@ it.each([
     focus: "overflow",
     keyboard: false,
   },
+  {
+    name: "returns from the first button restored by the grid",
+    outcome: undefined,
+    focus: "grid",
+    keyboard: false,
+  },
+  {
+    name: "keeps an explicit move to the first button during restoration",
+    outcome: undefined,
+    focus: "details",
+    keyboard: false,
+  },
 ] as const)("$name", async ({ outcome, focus, keyboard }) => {
   let finish!: (result: "removed" | undefined) => void;
   const dismiss = vi.fn(
@@ -140,6 +152,7 @@ it.each([
   const overflow = screen.getByRole("button", {
     name: /Actions: Northern Lines/,
   });
+  const details = screen.getByRole("button", { name: /Details/ });
   if (keyboard) {
     act(() => overflow.focus());
     fireEvent.keyDown(overflow, { key: "Enter", code: "Enter" });
@@ -159,10 +172,28 @@ it.each([
     await waitFor(() =>
       expect(menu.contains(document.activeElement)).toBe(true),
     );
-    fireEvent.click(dismissItem);
+    // Run both closing frames before React commits the grid's focus update.
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame"],
+    });
+    try {
+      fireEvent.click(dismissItem);
+      act(() => {
+        vi.advanceTimersToNextFrame();
+        if (focus === "grid" || focus === "details") {
+          if (focus === "details") fireEvent.pointerDown(details);
+          details.focus();
+        }
+        vi.advanceTimersToNextFrame();
+        // Effects scheduled at commit need the real frame queue.
+        vi.useRealTimers();
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   }
   await waitFor(() => expect(dismiss).toHaveBeenCalledWith());
-  expect(overflow).toHaveFocus();
+  expect(focus === "details" ? details : overflow).toHaveFocus();
   const refresh = screen.getByRole("button", { name: "Refresh" });
   if (focus === "refresh") act(() => refresh.focus());
 
@@ -171,7 +202,9 @@ it.each([
     () =>
       new Promise<void>((resolve) => requestAnimationFrame(() => resolve())),
   );
-  expect({ heading, refresh, overflow }[focus]).toHaveFocus();
+  expect(
+    { heading, refresh, overflow, grid: overflow, details }[focus],
+  ).toHaveFocus();
 });
 
 it("shows only nondefault filters and restores the canonical defaults", () => {
