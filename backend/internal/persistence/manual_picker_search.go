@@ -51,7 +51,8 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 		var priorDigest []byte
 		var priorOperation uuid.UUID
 		err := tx.NewRaw(`SELECT canonical_digest, operation_id FROM manual_picker_search WHERE request_id=?`, input.RequestID).Scan(ctx, &priorDigest, &priorOperation)
-		if err == nil {
+		registered := err == nil
+		if registered {
 			if !equalDigest(priorDigest, input.Digest[:]) {
 				return ErrIncomingMatchConflict
 			}
@@ -73,15 +74,17 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 			if err != nil {
 				return err
 			}
-			if !authorized {
+			if authorized {
+				if returned == nil {
+					returned = &Operation{ID: priorOperation, Kind: "provider_" + input.Kind, State: "succeeded"}
+				}
+				return nil
+			}
+			if returned != nil || priorOperation == input.Operation.ID {
 				return ErrIncomingMatchConflict
 			}
-			if returned == nil {
-				returned = &Operation{ID: priorOperation, Kind: "provider_" + input.Kind, State: "succeeded"}
-			}
-			return nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+			returned = input.Operation
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		activeFence, err := readIncomingActiveGroupFence(ctx, tx, input.GroupID, false)
@@ -93,6 +96,29 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 		}
 		if input.Operation.ProviderSourceID == nil || input.Operation.ProviderConfigurationIdentity == nil || input.Operation.ProviderCacheKey == nil {
 			return errors.New("manual picker provider operation is incomplete")
+		}
+		if registered {
+			// A failed delivery may have captured the page before recording
+			// success. The new worker reuses that capture under its own fence.
+			// A completion receipt always protects the original operation.
+			err = tx.NewRaw(`UPDATE manual_picker_search AS search SET operation_id=?
+				WHERE request_id=? AND operation_id=? AND group_id=? AND search_kind=?
+				AND provider_source_id=? AND configuration_identity=? AND cache_key=?
+				AND NOT EXISTS (SELECT FROM operation WHERE id=search.operation_id)
+				AND NOT EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=search.operation_id)
+				AND NOT EXISTS (SELECT FROM manual_picker_search_result result
+					WHERE result.request_id=search.request_id AND
+					(result.group_id,result.search_kind,result.provider_source_id,result.configuration_identity,result.cache_key)
+					IS DISTINCT FROM (search.group_id,search.search_kind,search.provider_source_id,search.configuration_identity,search.cache_key))
+				RETURNING operation_id`, input.Operation.ID, input.RequestID, priorOperation, input.GroupID, input.Kind,
+				*input.Operation.ProviderSourceID, *input.Operation.ProviderConfigurationIdentity, *input.Operation.ProviderCacheKey).Scan(ctx, &priorOperation)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIncomingMatchConflict
+			}
+			if err != nil {
+				return err
+			}
+			return repository.createOperationAndEnqueueTx(ctx, tx, input.Operation, client, input.Args, nil)
 		}
 		if err := repository.createOperationAndEnqueueTx(ctx, tx, input.Operation, client, input.Args, nil); err != nil {
 			return err

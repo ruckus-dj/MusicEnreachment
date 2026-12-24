@@ -271,6 +271,81 @@ func TestFallbackProofRetirementPreservesOutstandingScanFailurePostgreSQL(t *tes
 
 	exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,acknowledged_at)
 		VALUES (?,1,clock_timestamp())`, otherPendingGroup)
+
+	// Only publication remains. The earlier admission can expire independently
+	// of the fallback graph reached through its followup.
+	exec(`UPDATE operation SET created_at=?,updated_at=?,finished_at=? WHERE id=?`, old, old, old, earlierRun)
+	position, release := uuid.New(), uuid.New()
+	exec(`WITH edition AS (INSERT INTO local_release(id,title) VALUES (?,'Edition') RETURNING id),
+		artist AS (INSERT INTO local_artist(id,name) VALUES (gen_random_uuid(),'Artist') RETURNING id),
+		credit AS (INSERT INTO release_artist(release_id,position,artist_id,name)
+			SELECT edition.id,0,artist.id,'Artist' FROM edition,artist),
+		medium AS (INSERT INTO release_medium(release_id,medium) SELECT id,0 FROM edition),
+		track AS (INSERT INTO local_track(id,title) VALUES (gen_random_uuid(),'Track') RETURNING id)
+		INSERT INTO release_track(id,release_id,track_id,position) SELECT ?,edition.id,track.id,0 FROM edition,track`, release, position)
+	guard := persistence.PendingPublicationUpdate{PositionID: position, ObservedGeneration: 1}
+	if err := db.NewRaw("SELECT output_epoch FROM publication_namespace_state WHERE singleton").Scan(ctx, &guard.OutputEpoch); err != nil {
+		t.Fatal(err)
+	}
+	// The first attempt has released the position without publishing.
+	exec(`INSERT INTO publication_reconciliation_request(output_epoch,position_id,requested_generation)
+		VALUES (?,?,1)`, guard.OutputEpoch, position)
+	exec(`INSERT INTO publication_reconciliation_dirty_scope(output_epoch,position_id,scope,generation)
+		VALUES (?,?,'source_selection',1)`, guard.OutputEpoch, position)
+	exec(`INSERT INTO scan_pipeline_publication_request(parent_operation_id,output_epoch,position_id,generation)
+		VALUES (?,?,?,1)`, earlierRun, guard.OutputEpoch, position)
+	snapshot := func(scanID uuid.UUID) persistence.ScanPipelineAttemptSnapshot {
+		t.Helper()
+		got, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, scanID, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	checkPending := func(phase string) {
+		t.Helper()
+		got := snapshot(followupScan)
+		if got.Status.Publication.Pending != 1 || got.Status.Matching.Pending != 0 || got.Status.FinishedAt != nil || got.Status.Frozen {
+			t.Fatalf("%s: expected outstanding publication only, got %+v", phase, got.Status)
+		}
+		if workload, ok := got.Workload["matching"]; !ok || workload != (persistence.ScanPipelineWorkload{Failed: 1}) {
+			t.Errorf("%s: matching workload = %+v, present=%t", phase, workload, ok)
+		}
+		if counts := got.CurrentErrors; counts.Matching == nil || *counts.Matching != 1 ||
+			counts.MatchingManual == nil || *counts.MatchingManual != 0 {
+			t.Errorf("%s: want one matching failure and zero manual groups, got %+v", phase, counts)
+		}
+	}
+	checkPending("before cleanup")
+	cleanup()
+	if _, err := repository.GetOperation(ctx, earlierRun); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("earlier matching operation after cleanup: %v; want no rows", err)
+	}
+	receipt, err := repository.ReadOperationCompletionReceipt(ctx, earlierRun)
+	if err != nil || receipt.Kind != "matching_evaluation_v1" {
+		t.Fatalf("earlier matching receipt = %+v, %v", receipt, err)
+	}
+	checkPending("after cleanup")
+	assertRetired(false)
+	if ok, err := repository.AcknowledgePublicationReconciliationUnpublished(ctx, release, guard); err != nil || !ok {
+		t.Fatalf("settle publication reconciliation: %t, %v", ok, err)
+	}
+
+	// Without the receipt, cleanup must retain the graph and leave the scan open.
+	exec(`DELETE FROM operation_completion_receipt WHERE operation_id=?`, earlierRun)
+	cleanup()
+	assertStoredResult(followupScan, false)
+	assertRetired(false)
+	if got := snapshot(followupScan).Status; got.CompletionState != persistence.ScanPipelineCompletionUnproven || got.FinishedAt != nil || got.Frozen {
+		t.Fatalf("without earlier matching proof: %+v", got)
+	}
+	if _, err := db.NewInsert().Model(receipt).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot(followupScan).Status; got.CompletionState != persistence.ScanPipelineCompletionComplete || got.Frozen {
+		t.Fatalf("before fallback retirement: %+v", got)
+	}
+
 	// Sharing the same group does not attribute a later run after the
 	// first disposition. This unfinished scan must not hold the graph.
 	unrelatedScan := uuid.New()
@@ -283,10 +358,10 @@ func TestFallbackProofRetirementPreservesOutstandingScanFailurePostgreSQL(t *tes
 	assertStoredResult(unrelatedScan, false)
 	for _, scanID := range []uuid.UUID{scan, followupScan} {
 		assertStoredResult(scanID, true)
-		settled, err := inventory.ReadScanPipelineStatusReadOnly(ctx, scanID, 1)
-		if err != nil || settled.Matching.TerminalErrors != 1 || settled.Matching.Pending != 0 || settled.FinishedAt == nil {
-			t.Fatalf("after retirement scan=%s matching=%+v finished=%v err=%v; want frozen terminal failure",
-				scanID, settled.Matching, settled.FinishedAt, err)
+		settled := snapshot(scanID).Status
+		if !settled.Frozen || settled.CompletionState != persistence.ScanPipelineCompletionComplete || settled.FinishedAt == nil ||
+			settled.Matching.TerminalErrors != 1 || settled.Matching.Pending != 0 || settled.Publication.Pending != 0 {
+			t.Fatalf("after retirement scan=%s status=%+v; want frozen terminal failure", scanID, settled)
 		}
 	}
 }
