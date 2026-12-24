@@ -336,7 +336,10 @@ func Run(ctx context.Context, config Config) error {
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
-	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db))
+	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+		Repository: persistence.NewMatchingLocalCatalogRepository(db),
+		Rank:       service.RankLocalHeaders,
+	})
 	incomingMatchingReconciliation.WithLocalFallback(localRecheckRepository, localFallbackCatalog)
 	localRecheck := service.NewMatchingLocalRecheckService(localRecheckRepository, providerFetch).WithPublicationAdmission(libraryPublications, riverSlot)
 	localRecheckWorker := jobs.NewMatchingLocalRecheckDueWorker(localRecheck)

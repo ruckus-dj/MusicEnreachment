@@ -286,7 +286,10 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	inserter := &incomingMatchingReconcileInserterSlot{}
 	operations := service.NewOperationsWithRiver(fixture.setup, inserter)
 	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, fetch, fixture.setup, inserter, fixture.inventory).
-		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db)))
+		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+			Repository: persistence.NewMatchingLocalCatalogRepository(db),
+			Rank:       service.RankLocalHeaders,
+		}))
 	reconcileWorker := NewIncomingMatchingReconcileWorker(fixture.inventory, reconcile)
 	evaluator := service.NewMatchingEvaluationService(groups, grouping, providerCache, candidates, fixture.registry)
 	matchingWorker := NewMatchingEvaluationWorker(fixture.setup, evaluator, operations).
