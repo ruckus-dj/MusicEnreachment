@@ -135,65 +135,6 @@ func (repository *ProviderCacheRepository) BeginAcoustIDRefresh(ctx context.Cont
 	return ticket, err
 }
 
-// GetAcoustIDMatchingSnapshot reads accepted official-source payloads without
-// binding their eligibility to the current application-key revision. A missing
-// response (or a reservation with no payload) is represented as nil.
-func (repository *ProviderCacheRepository) GetAcoustIDMatchingSnapshot(ctx context.Context, cacheKeys []string) (AcoustIDCachedResponseSnapshot, error) {
-	snapshot := AcoustIDCachedResponseSnapshot{Responses: make(map[string]*ProviderCachedResponse, len(cacheKeys))}
-	for _, key := range cacheKeys {
-		if key == "" {
-			return AcoustIDCachedResponseSnapshot{}, fmt.Errorf("get AcoustID matching snapshot: cache keys must be non-empty")
-		}
-		if _, duplicate := snapshot.Responses[key]; duplicate {
-			return AcoustIDCachedResponseSnapshot{}, fmt.Errorf("get AcoustID matching snapshot: duplicate cache key")
-		}
-		snapshot.Responses[key] = nil
-	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockAcoustIDCacheKeys(ctx, tx, officialAcoustIDSourceID(), cacheKeys, true); err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: %w", err)
-		}
-		namespaceHash := sha256.Sum256([]byte(acoustIDOfficialEndpoint))
-		namespace := "acoustid:" + hex.EncodeToString(namespaceHash[:])
-		var source ProviderSource
-		err := tx.NewRaw(`SELECT source.id, source.provider_id, source.namespace, source.endpoint, source.configuration_identity
-			FROM provider_source source JOIN provider ON provider.id=source.provider_id
-			WHERE provider.code=? AND source.namespace=?`, acoustIDProviderCode, namespace).Scan(ctx, &source)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: resolve official source: %w", err)
-		}
-		if source.ConfigurationIdentity != acoustIDSourceIdentity || source.Endpoint != acoustIDOfficialEndpoint {
-			return fmt.Errorf("get AcoustID matching snapshot: official source identity changed")
-		}
-		snapshot.Source = source
-		if len(cacheKeys) == 0 {
-			return nil
-		}
-		var rows []ProviderCachedResponse
-		if err := tx.NewSelect().TableExpr("provider_response_cache").Column("provider_source_id", "provider_id", "cache_key", "payload", "fetched_at", "revision", "generation", "fetch_order").Where("provider_source_id = ?", source.ID).Where("cache_key IN (?)", bun.List(cacheKeys)).Scan(ctx, &rows); err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: read accepted responses: %w", err)
-		}
-		for i := range rows {
-			row := rows[i]
-			if len(row.Payload) == 0 {
-				continue
-			}
-			digest := sha256.Sum256(row.Payload)
-			revision := hex.EncodeToString(digest[:])
-			row.Revision = &revision
-			snapshot.Responses[row.CacheKey] = &row
-		}
-		return nil
-	})
-	if err != nil {
-		return AcoustIDCachedResponseSnapshot{}, err
-	}
-	return snapshot, nil
-}
-
 // ApplyAcoustIDResponse stores a successful raw response only for the captured
 // credential revision, source, generation, and active provider delivery.
 func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Context, ticket ProviderRefreshTicket, expectedRevision string, fetchedAt time.Time, payload []byte, fence ProviderDeliveryFence) error {

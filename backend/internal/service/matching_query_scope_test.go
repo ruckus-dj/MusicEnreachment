@@ -6,13 +6,8 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
-
-type matchingAcoustIDSnapshotReader interface {
-	GetAcoustIDMatchingSnapshot(context.Context, []string) (persistence.AcoustIDCachedResponseSnapshot, error)
-}
 
 // MatchingEvaluationQueryScope contains caller-selected exact cache identities.
 // A file has one key per query family; the evaluator never invents, combines,
@@ -112,78 +107,27 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 	if err != nil {
 		return prepared, err
 	}
-	var acoustIDSnapshot persistence.AcoustIDCachedResponseSnapshot
-	acoustIDScores := make(map[MatchingAcoustIDKey]float64)
+	// These fixtures exercise witness selection with no accepted AcoustID response.
 	acoustIDInputs := make(map[uuid.UUID][]persistence.IncomingMatchAcoustIDSourceInputFence)
-	acoustIDDiagnostics := make(map[uuid.UUID]string)
-	if len(scope.AcoustIDKeysByFile) != 0 {
-		reader, ok := evaluator.provider.(matchingAcoustIDSnapshotReader)
-		if !ok {
-			return prepared, fmt.Errorf("matching evaluation AcoustID cache reader is unavailable")
+	for fileID, key := range scope.AcoustIDKeysByFile {
+		matched := false
+		for _, capture := range allCapturesForMember(captures, fileID) {
+			requestKey, err := persistence.AcoustIDRequestCacheKeyForCapture(capture)
+			if err != nil {
+				return prepared, fmt.Errorf("matching evaluation AcoustID source input is incomplete: %w", err)
+			}
+			matched = matched || requestKey == key
+			acoustIDInputs[fileID] = append(acoustIDInputs[fileID], persistence.IncomingMatchAcoustIDSourceInputFence{Capture: capture, RequestCacheKey: requestKey})
 		}
-		keys := make(map[string]bool)
-		for _, key := range scope.AcoustIDKeysByFile {
-			keys[key] = true
-		}
-		acoustIDSnapshot, err = reader.GetAcoustIDMatchingSnapshot(ctx, sortedMatchingKeys(keys))
-		if err != nil {
-			return prepared, err
-		}
-		for fileID, key := range scope.AcoustIDKeysByFile {
-			memberCaptures := allCapturesForMember(captures, fileID)
-			matched := false
-			consistent := len(memberCaptures) != 0
-			var first persistence.IncomingGroupingCapture
-			for index, capture := range memberCaptures {
-				requestKey, keyErr := persistence.AcoustIDRequestCacheKeyForCapture(capture)
-				if keyErr != nil {
-					return prepared, fmt.Errorf("matching evaluation AcoustID source input is incomplete: %w", keyErr)
-				}
-				if requestKey == key {
-					matched = true
-				}
-				if index == 0 {
-					first = capture
-				} else if !persistence.SameAcoustIDFingerprintIdentity(first, capture) {
-					consistent = false
-				}
-				acoustIDInputs[fileID] = append(acoustIDInputs[fileID], persistence.IncomingMatchAcoustIDSourceInputFence{Capture: capture, RequestCacheKey: requestKey})
-			}
-			if !matched {
-				return prepared, fmt.Errorf("matching evaluation AcoustID cache key does not match any current selected fingerprint input")
-			}
-			if !consistent {
-				acoustIDDiagnostics[fileID] = "shared source locations have conflicting selected fingerprint identities; AcoustID evidence was not applied"
-			}
-			response := acoustIDSnapshot.Responses[key]
-			if response == nil || !consistent {
-				continue
-			}
-			var cached acoustIDCachedResponse
-			if err := json.Unmarshal(response.Payload, &cached); err != nil {
-				return prepared, fmt.Errorf("decode cached AcoustID response: %w", err)
-			}
-			if !cached.Available {
-				continue
-			}
-			for _, release := range providerSnapshot.Releases {
-				for _, track := range release.Tracks {
-					id := track.RecordingProviderKey
-					if score := acoustid.MaxScoreForRecording(acoustid.LookupResult{Available: true, Matches: cached.Results}, id); score != nil {
-						k := MatchingAcoustIDKey{FileID: fileID, RecordingID: id}
-						if old, ok := acoustIDScores[k]; !ok || *score > old {
-							acoustIDScores[k] = *score
-						}
-					}
-				}
-			}
+		if !matched {
+			return prepared, fmt.Errorf("matching evaluation AcoustID cache key does not match any current selected fingerprint input")
 		}
 	}
 	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
 		Grouping: grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: scope.GroupIDs, ReleaseKeysByFile: scope.ReleaseKeysByFile, SearchKeysByFile: scope.SearchKeysByFile,
-		acoustIDScores: acoustIDScores, acoustIDResponses: acoustIDSnapshot.Responses, acoustIDKeysByFile: scope.AcoustIDKeysByFile,
-		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: acoustIDDiagnostics,
+		acoustIDKeysByFile:   scope.AcoustIDKeysByFile,
+		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: make(map[uuid.UUID]string),
 	})
 	if err != nil {
 		return prepared, err

@@ -140,7 +140,7 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			}
 			evaluator := newMatchingEvaluationService(
 				staticMatchingGroups{snapshot: grouping}, staticMatchingCaptures{foreign, witness},
-				staticAcoustIDMatchingProvider{staticMatchingProvider{snapshot: providerSnapshot}},
+				staticMatchingProvider{snapshot: providerSnapshot},
 				&baselineRaceStore{}, staticMatchingConfig{config: settings.MusicBrainzConfig{Mode: "self-hosted", BaseURL: "https://mb.example", Identity: "config"}},
 			)
 			scope := MatchingEvaluationQueryScope{
@@ -207,12 +207,6 @@ type staticMatchingProvider struct {
 
 func (provider staticMatchingProvider) GetMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
 	return provider.snapshot, nil
-}
-
-type staticAcoustIDMatchingProvider struct{ staticMatchingProvider }
-
-func (staticAcoustIDMatchingProvider) GetAcoustIDMatchingSnapshot(context.Context, []string) (persistence.AcoustIDCachedResponseSnapshot, error) {
-	return persistence.AcoustIDCachedResponseSnapshot{}, nil
 }
 
 type staticMatchingConfig struct{ config settings.MusicBrainzConfig }
