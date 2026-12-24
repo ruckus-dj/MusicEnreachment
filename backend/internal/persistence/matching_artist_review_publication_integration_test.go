@@ -491,7 +491,8 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	// operation completes and carries the accepted empty-search receipt.
 	var evidence []byte
 	if err := run.db.NewRaw(`SELECT evaluation_evidence FROM incoming_match_evaluation
-		WHERE group_id=? AND target_run_id=?`, run.source.group.ID, runID).Scan(run.ctx, &evidence); err != nil {
+		WHERE group_id=? AND target_run_id=? AND result_kind=?`, run.source.group.ID, runID,
+		persistence.MatchingProviderFencedResultKind).Scan(run.ctx, &evidence); err != nil {
 		t.Fatalf("read persisted artist review evidence: %v", err)
 	}
 	var reviewEvidence struct {

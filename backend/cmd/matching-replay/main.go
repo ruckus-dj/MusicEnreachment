@@ -25,31 +25,31 @@ type row struct {
 }
 
 type totals struct {
-	Rows              int `json:"rows"`
-	InvalidRows       int `json:"invalid_rows"`
-	DatabaseErrors    int `json:"database_errors"`
-	BaselineFiles     int `json:"baseline_files"`
-	BaselineAutomatic int `json:"baseline_automatic"`
-	BaselineReview    int `json:"baseline_review"`
-	BaselineAmbiguous int `json:"baseline_ambiguous"`
-	PolicyMismatch    int `json:"policy_mismatch"`
-	FallbackRows      int `json:"fallback_rows"`
-	LegacyRows        int `json:"legacy_rows"`
-	NotComparable     int `json:"not_comparable"`
-	ReplayErrors      int `json:"replay_errors"`
-	ComparedRows      int `json:"compared_rows"`
-	HistoricalRows    int `json:"historical_rows"`
-	ComparedFiles     int `json:"compared_files"`
-	EditionChanged    int `json:"edition_changed"`
-	MediumChanged     int `json:"medium_changed"`
-	PositionChanged   int `json:"position_changed"`
-	AssignmentGained  int `json:"assignment_gained"`
-	AssignmentLost    int `json:"assignment_lost"`
-	AmbiguityGained   int `json:"ambiguity_gained"`
-	AmbiguityLost     int `json:"ambiguity_lost"`
-	AutomaticToReview int `json:"automatic_to_review"`
-	ReviewToAutomatic int `json:"review_to_automatic"`
-	AutomaticAtRisk   int `json:"automatic_at_risk"`
+	Rows               int `json:"rows"`
+	InvalidRows        int `json:"invalid_rows"`
+	DatabaseErrors     int `json:"database_errors"`
+	BaselineFiles      int `json:"baseline_files"`
+	BaselineAutomatic  int `json:"baseline_automatic"`
+	BaselineReview     int `json:"baseline_review"`
+	BaselineAmbiguous  int `json:"baseline_ambiguous"`
+	PolicyMismatch     int `json:"policy_mismatch"`
+	FallbackRows       int `json:"fallback_rows"`
+	ProviderFencedRows int `json:"provider_fenced_rows"`
+	NotComparable      int `json:"not_comparable"`
+	ReplayErrors       int `json:"replay_errors"`
+	ComparedRows       int `json:"compared_rows"`
+	HistoricalRows     int `json:"historical_rows"`
+	ComparedFiles      int `json:"compared_files"`
+	EditionChanged     int `json:"edition_changed"`
+	MediumChanged      int `json:"medium_changed"`
+	PositionChanged    int `json:"position_changed"`
+	AssignmentGained   int `json:"assignment_gained"`
+	AssignmentLost     int `json:"assignment_lost"`
+	AmbiguityGained    int `json:"ambiguity_gained"`
+	AmbiguityLost      int `json:"ambiguity_lost"`
+	AutomaticToReview  int `json:"automatic_to_review"`
+	ReviewToAutomatic  int `json:"review_to_automatic"`
+	AutomaticAtRisk    int `json:"automatic_at_risk"`
 }
 
 type decision struct {
@@ -111,6 +111,16 @@ func (t *totals) addRow(r row) {
 		t.InvalidRows++
 		return
 	}
+	switch r.Kind {
+	case persistence.MatchingArtistCurrentResultKind:
+	case persistence.MatchingFallbackCurrentResultKind:
+		t.FallbackRows++
+	case persistence.MatchingProviderFencedResultKind:
+		t.ProviderFencedRows++
+	default:
+		t.InvalidRows++
+		return
+	}
 	for _, id := range r.Members {
 		t.BaselineFiles++
 		if baseline.automatic(id) {
@@ -125,13 +135,7 @@ func (t *totals) addRow(r row) {
 	if baseline.PolicyVersion != matching.MatchingPolicyVersion {
 		t.PolicyMismatch++
 	}
-	switch r.Kind {
-	case persistence.MatchingArtistCurrentResultKind:
-	case persistence.MatchingFallbackCurrentResultKind:
-		t.FallbackRows++
-		return
-	default:
-		t.LegacyRows++
+	if r.Kind != persistence.MatchingArtistCurrentResultKind {
 		return
 	}
 	if r.databaseArtist == nil {

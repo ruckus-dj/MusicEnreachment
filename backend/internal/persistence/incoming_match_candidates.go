@@ -131,7 +131,10 @@ type IncomingMatchEvaluation struct {
 	Groups                     []IncomingMatchGroupEvaluation
 }
 
-const MatchingArtistCurrentResultKind = "artist_current_v1"
+const (
+	MatchingProviderFencedResultKind = "provider_fenced"
+	MatchingArtistCurrentResultKind  = "artist_current_v1"
+)
 
 // CurrentArtistInputV1 identifies the current facts consumed by a calculation.
 // The release shortlist is sorted and unique; an empty shortlist is encoded as [].
@@ -544,13 +547,13 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 				(group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch, policy_version,
 				provider_source_id, provider_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 				cache_key, cache_revision, provider_snapshot_revision, provider_fences, matching_authority_mode, matching_authority_revision,
-				fence_version, target_run_id, target_capture, target_capture_digest, canonical_dependencies)
-			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
+				result_kind, fence_version, target_run_id, target_capture, target_capture_digest, canonical_dependencies)
+			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
 			evaluation.ExpectedGroupsRevision, evaluation.ExpectedGroupingEpoch, evaluation.PolicyVersion,
 			evaluation.Provider.ProviderSourceID, evaluation.Provider.ProviderID,
 			evaluation.Provider.ConfigurationIdentity, evaluation.Provider.Namespace, evaluation.Provider.Endpoint,
 			evaluation.Provider.CacheKey, evaluation.Provider.CacheRevision, evaluation.Provider.AcceptedProjectionRevision, string(providerFences), allowedAuthorityMode, authority.Revision,
-			persistedMatchingFenceVersion(evaluation.TargetFenceVersion), nullableMatchingRunID(evaluation.TargetFenceVersion, evaluation.TargetRunID), nullableJSON(evaluation.TargetCapture), nullableMatchingTargetDigest(evaluation.TargetFenceVersion, evaluation.TargetCaptureDigest), canonicalDependenciesJSON(group.CanonicalDependencies)).Exec(ctx); err != nil {
+			MatchingProviderFencedResultKind, persistedMatchingFenceVersion(evaluation.TargetFenceVersion), nullableMatchingRunID(evaluation.TargetFenceVersion, evaluation.TargetRunID), nullableJSON(evaluation.TargetCapture), nullableMatchingTargetDigest(evaluation.TargetFenceVersion, evaluation.TargetCaptureDigest), canonicalDependenciesJSON(group.CanonicalDependencies)).Exec(ctx); err != nil {
 			return fmt.Errorf("replace incoming match evaluation: insert header: %w", err)
 		}
 		if err := insertMatchingCanonicalDependencyIndex(ctx, tx, group.GroupID, evaluationRevision, group.CanonicalDependencies); err != nil {
@@ -1191,6 +1194,17 @@ func nullableBytes(value []byte) any {
 	return value
 }
 
+var errInvalidMatchingResultKind = errors.New("invalid matching result kind")
+
+func validateMatchingResultKind(kind string) error {
+	switch kind {
+	case MatchingProviderFencedResultKind, MatchingArtistCurrentResultKind, MatchingFallbackCurrentResultKind:
+		return nil
+	default:
+		return errInvalidMatchingResultKind
+	}
+}
+
 func readIncomingMatchEvaluationHeader(ctx context.Context, db bun.IDB, groupID uuid.UUID) (IncomingMatchEvaluationHeader, error) {
 	var header IncomingMatchEvaluationHeader
 	err := db.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
@@ -1200,7 +1214,10 @@ func readIncomingMatchEvaluationHeader(ctx context.Context, db bun.IDB, groupID 
 		canonical_dependencies, canonical_review_stale,
 		result_kind, calc_order, current_artist_input, current_fallback_input
 		FROM incoming_match_evaluation WHERE group_id=?`, groupID).Scan(ctx, &header)
-	return header, err
+	if err != nil {
+		return header, err
+	}
+	return header, validateMatchingResultKind(header.ResultKind)
 }
 
 // Get returns the current evaluation authority, including evaluated-empty.

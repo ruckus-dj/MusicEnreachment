@@ -210,10 +210,19 @@ func (c MatchingControl) readEvaluations(ctx context.Context, tx bun.Tx) error {
 
 func (e controlEvaluation) classify(ctx context.Context, tx bun.Tx) (string, error) {
 	var keys []string
-	switch {
-	case e.ResultKind == MatchingArtistCurrentResultKind && e.Artist != nil && e.Artist.ReleaseIDs != nil:
+	switch e.ResultKind {
+	case MatchingProviderFencedResultKind:
+		// Provider fences do not establish the complete candidate inventory.
+		return "unknown", nil
+	case MatchingArtistCurrentResultKind:
+		if e.Artist == nil || e.Artist.ReleaseIDs == nil {
+			return "unknown", nil
+		}
 		keys = e.Artist.ReleaseIDs
-	case e.ResultKind == MatchingFallbackCurrentResultKind && e.Fallback != nil:
+	case MatchingFallbackCurrentResultKind:
+		if e.Fallback == nil {
+			return "unknown", nil
+		}
 		if e.Fallback.Completion == "no_query" {
 			return "no_query", nil
 		}
@@ -224,8 +233,7 @@ func (e controlEvaluation) classify(ctx context.Context, tx bun.Tx) (string, err
 			keys = append(keys, inventory.ReleaseIDs...)
 		}
 	default:
-		// Legacy evidence does not establish a complete candidate inventory.
-		return "unknown", nil
+		return "", errInvalidMatchingResultKind
 	}
 	if len(keys) == 0 {
 		return "no_candidate", nil

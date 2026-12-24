@@ -92,9 +92,9 @@ func TestMatchingManualSelectedEditionRecordingRecoveryPostgreSQL(t *testing.T) 
 	}
 	exec(`UPDATE provider_source SET endpoint=?,configuration_identity=? WHERE id=?`, server.URL+"/ws/2", config.Identity, fixture.source)
 
-	// Legacy evaluations are never authorized by this action.
+	// Provider-fenced evaluations are never authorized by this action.
 	if _, err := repository.MatchingManualRecordingData(ctx, group, revision, release, true); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-		t.Fatalf("legacy result admitted: %v", err)
+		t.Fatalf("provider-fenced result admitted: %v", err)
 	}
 	runID := uuid.New()
 	now := time.Now().UTC()

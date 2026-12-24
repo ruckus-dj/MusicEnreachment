@@ -232,7 +232,7 @@ func validateMatchingApplyCanonicalTx(ctx context.Context, tx bun.Tx, header Inc
 }
 
 // Durable provider-backed moves cannot create new MusicBrainz links from a
-// legacy evaluation. Receipt replay and read-only previews remain unaffected.
+// provider-fenced evaluation without canonical dependencies. Receipt replay and read-only previews remain unaffected.
 func requireMusicBrainzCanonicalWitness(ctx context.Context, tx bun.Tx, providerID uuid.UUID, deps *MatchingCanonicalDependencies) error {
 	if deps != nil {
 		return nil
