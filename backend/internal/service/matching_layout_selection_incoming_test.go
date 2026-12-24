@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -403,7 +404,7 @@ func TestSelectIncomingMatchingLayoutFailClosed(t *testing.T) {
 			incomingLayoutEdge(files[0].VariantID, "album", 0, 0.90),
 			incomingLayoutEdge(files[1].VariantID, "album", 1, 0.90),
 		)
-		input.ConflictingFingerprints = map[uuid.UUID]bool{files[0].VariantID: true}
+		input.ConflictingFingerprints = map[domain.MediaVariantID]bool{files[0].VariantID: true}
 		got, err := SelectIncomingMatchingLayout(t.Context(), input, 0.50, MatchingLayoutSelectionOptions{})
 		if err != nil {
 			t.Fatal(err)
@@ -463,7 +464,7 @@ func incomingLayoutFiles(count int, sameFolder bool) []IncomingFile {
 			folder = fmt.Sprintf("album/%d", index)
 		}
 		files = append(files, IncomingFile{
-			VariantID: uuid.MustParse(fmt.Sprintf("00000000-0000-0000-0000-%012d", index+1)),
+			VariantID: domain.MediaVariantID{byte(index + 1)},
 			Locations: []IncomingLocation{{
 				RootID:       root,
 				RelativePath: folder + "/track.flac",
@@ -498,7 +499,7 @@ func incomingLayoutSingleRelease(key string, positions int) catalogdb.MatchingRe
 	return release
 }
 
-func incomingLayoutEdge(file uuid.UUID, release string, position int, confidence float64) MatchingInput {
+func incomingLayoutEdge(file domain.MediaVariantID, release string, position int, confidence float64) MatchingInput {
 	edge := experimentLayoutEdge(file, release, 0, position, 1, confidence)
 	edge.AssignmentScore.Factors = []matching.MatchingFactor{{
 		Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1,

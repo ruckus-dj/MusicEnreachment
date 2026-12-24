@@ -144,7 +144,7 @@ func TestCanonicalMetadataAfterSHAWithPostgreSQL(t *testing.T) {
 			t.Fatalf("%s: expected one reconciliation group: %v", stage, err)
 		}
 		if withoutReport {
-			reconcile.Groups[0].MemberCaptures[captures[0].VariantID] = captures
+			reconcile.Groups[0].MemberCaptures[captures[0].MemberID()] = captures
 		}
 		plan, err := service.PlanIncomingMatchingReconcile(reconcile)
 		if err != nil || len(plan.Artists) != 0 || len(plan.Fallbacks) != 1 || plan.Fallbacks[0].GroupID != group.ID {

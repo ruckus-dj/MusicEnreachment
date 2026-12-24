@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -205,10 +206,10 @@ func runRecoverInterruptedNormalizedSourceAnalysisCleansCompletedArtifactAfterCr
 	}
 	digest := make([]byte, 32)
 	digest[0] = 2
-	resultID := uuid.New()
+	resultID := domain.MediaVariantID(digest)
 	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES (?,?,?,?,?,?)`, resultID, work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
+		(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES (?,?,?,?,?)`, work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
 		t.Fatalf("insert successful SHA result: %v", err)
 	}
 	if _, _, _, err := repository.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID,

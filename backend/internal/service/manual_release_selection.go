@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -47,13 +48,13 @@ func (s *ManualReleaseSelectionService) Start(ctx context.Context, groupID, requ
 	if group == nil || group.Revision != expectedGroupRevision {
 		return nil, persistence.ErrIncomingMatchConflict
 	}
-	memberSet := make(map[uuid.UUID]bool, len(group.Members))
+	memberSet := make(map[domain.IncomingMemberID]bool, len(group.Members))
 	for _, member := range group.Members {
 		memberSet[member] = true
 	}
 	files := make([]IncomingFile, 0, len(memberSet))
 	for _, file := range snapshot.Files {
-		if memberSet[file.VariantID] {
+		if memberSet[domain.MediaMember(file.VariantID)] {
 			files = append(files, file)
 		}
 	}
@@ -74,9 +75,9 @@ func (s *ManualReleaseSelectionService) Start(ctx context.Context, groupID, requ
 		return nil, fmt.Errorf("encode manual release selection plan: %w", err)
 	}
 	groupJSON, err := json.Marshal(struct {
-		GroupID  uuid.UUID   `json:"group_id"`
-		Revision string      `json:"revision"`
-		Members  []uuid.UUID `json:"members"`
+		GroupID  uuid.UUID                 `json:"group_id"`
+		Revision string                    `json:"revision"`
+		Members  []domain.IncomingMemberID `json:"members"`
 	}{group.ID, group.Revision, group.Members})
 	if err != nil {
 		return nil, fmt.Errorf("encode manual release group context: %w", err)

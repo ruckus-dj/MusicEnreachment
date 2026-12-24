@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func decodeIncomingGroupingBatch[T any](t *testing.T, batch string) []T {
@@ -21,8 +22,8 @@ func decodeIncomingGroupingBatch[T any](t *testing.T, batch string) []T {
 
 func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 	groupID := uuid.MustParse("00000000-0000-4000-8000-000000000010")
-	ready := uuid.MustParse("00000000-0000-4000-8000-000000000002")
-	unready := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	ready := domain.MediaMember(domain.MediaVariantID{2})
+	unready := domain.ProvisionalMember(uuid.MustParse("00000000-0000-4000-8000-000000000001"))
 	mtime := time.Date(2026, time.December, 1, 12, 0, 0, 123456000, time.UTC)
 	observedMtime := mtime.Add(999 * time.Nanosecond).In(time.FixedZone("inventory", -5*60*60))
 	location := IncomingGroupingMemberLocation{
@@ -35,7 +36,7 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 	rows, err := prepareIncomingGroupingRows([]IncomingGroupingGroup{
 		{
 			ID: groupID, Manual: true, Revision: "revision-1",
-			Members: []uuid.UUID{ready}, UnreadyMembers: []uuid.UUID{unready},
+			Members: []domain.IncomingMemberID{ready}, UnreadyMembers: []domain.IncomingMemberID{unready},
 			Locations: []IncomingGroupingMemberLocation{location},
 		},
 		{ID: emptyGroupID, Revision: "revision-2", Diagnostics: json.RawMessage(`null`)},
@@ -109,15 +110,15 @@ func TestPrepareIncomingGroupingRowsBoundsEncodedBatches(t *testing.T) {
 }
 
 func TestPrepareIncomingGroupingRowsRejectsInvalidMemberIdentity(t *testing.T) {
-	member := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	member := domain.MediaMember(domain.MediaVariantID{2})
 	tests := []struct {
 		name  string
 		group IncomingGroupingGroup
 	}{
-		{name: "nil member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []uuid.UUID{uuid.Nil}}},
-		{name: "duplicate ready member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []uuid.UUID{member, member}}},
-		{name: "duplicate unready member", group: IncomingGroupingGroup{ID: uuid.New(), UnreadyMembers: []uuid.UUID{member, member}}},
-		{name: "ready and unready member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []uuid.UUID{member}, UnreadyMembers: []uuid.UUID{member}}},
+		{name: "nil member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []domain.IncomingMemberID{{}}}},
+		{name: "duplicate ready member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []domain.IncomingMemberID{member, member}}},
+		{name: "duplicate unready member", group: IncomingGroupingGroup{ID: uuid.New(), UnreadyMembers: []domain.IncomingMemberID{member, member}}},
+		{name: "ready and unready member", group: IncomingGroupingGroup{ID: uuid.New(), Members: []domain.IncomingMemberID{member}, UnreadyMembers: []domain.IncomingMemberID{member}}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -133,7 +134,7 @@ func TestPrepareIncomingGroupingRowsRejectsInvalidMemberIdentity(t *testing.T) {
 }
 
 func TestPrepareIncomingGroupingRowsRejectsInvalidLocationFence(t *testing.T) {
-	member := uuid.New()
+	member := domain.MediaMember(domain.MediaVariantID{2})
 	valid := IncomingGroupingMemberLocation{
 		VariantID: member, RootID: uuid.New(), WorkID: uuid.New(), LocationID: uuid.New(),
 		ConfiguredPath: "/music", InventoryPath: "/inventory", RelativePath: "track.flac", SizeBytes: 1,
@@ -144,7 +145,7 @@ func TestPrepareIncomingGroupingRowsRejectsInvalidLocationFence(t *testing.T) {
 	}{
 		{name: "variant", location: func() IncomingGroupingMemberLocation {
 			location := valid
-			location.VariantID = uuid.Nil
+			location.VariantID = domain.IncomingMemberID{}
 			return location
 		}()},
 		{name: "root", location: func() IncomingGroupingMemberLocation {
@@ -176,7 +177,7 @@ func TestPrepareIncomingGroupingRowsRejectsInvalidLocationFence(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := prepareIncomingGroupingRows([]IncomingGroupingGroup{{
-				ID: uuid.New(), Members: []uuid.UUID{member}, Locations: []IncomingGroupingMemberLocation{test.location},
+				ID: uuid.New(), Members: []domain.IncomingMemberID{member}, Locations: []IncomingGroupingMemberLocation{test.location},
 			}})
 			if err == nil || err.Error() != "incoming group location fence is invalid" {
 				t.Fatalf("error = %v; want location fence rejection", err)

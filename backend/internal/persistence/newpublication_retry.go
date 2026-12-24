@@ -579,7 +579,7 @@ func recoverableMissingSourceRepublishDelivery(attempt *TrackPublicationAttempt,
 		sameJSONValue(mustPublicationJSON(input.SourceRepublish.Current), mustPublicationJSON(admitted.SourceRepublish.Current)) &&
 		input.SourceRepublish.Mode == admitted.SourceRepublish.Mode &&
 		input.SourceRepublish.Association == admitted.SourceRepublish.Association &&
-		input.SourceRepublish.SourceAuthority == admitted.SourceRepublish.SourceAuthority &&
+		input.SourceRepublish.SourceAuthority.equal(admitted.SourceRepublish.SourceAuthority) &&
 		input.SourceRepublish.OutputRoot == admitted.SourceRepublish.OutputRoot &&
 		input.Audio.AudioFacts.StreamIndex == admitted.Audio.AudioFacts.StreamIndex
 }

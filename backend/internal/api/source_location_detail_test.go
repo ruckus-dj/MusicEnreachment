@@ -69,7 +69,7 @@ func TestSourceLocationDetailReportsIdentityAvailabilityAndActiveOperation(t *te
 		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
 		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: new(mtime), AppliedOperationID: new(uuid.New()),
 	}
-	canonicalID := uuid.New()
+	canonicalID := domain.MediaVariantID{1}
 	fixture.repository.variants[canonicalID] = prior
 	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}
@@ -95,7 +95,7 @@ func TestSourceLocationDetailReportsIdentityAvailabilityAndActiveOperation(t *te
 		detail.Root.SafeError != nil || detail.Root.InventoryPath == nil {
 		t.Fatalf("detail root availability = %+v", detail.Root)
 	}
-	if detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != prior.ID || detail.Result == nil || detail.AnalysisState != "analyzed" {
+	if detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeResultID == nil || *detail.SelectedProbeResultID != prior.ID || detail.Result == nil || detail.AnalysisState != "analyzed" {
 		t.Fatalf("detail with a prior result and active analysis = %+v", detail)
 	}
 	if detail.Result.FFProbeVersion != *prior.FFProbeVersion || detail.Result.AppliedOperationID != *prior.AppliedOperationID {
@@ -131,7 +131,7 @@ func TestSourceLocationDetailPresentsTypedStoredResult(t *testing.T) {
 		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
 		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: new(inspectedAt), AppliedOperationID: new(applied),
 	}
-	canonicalID := uuid.New()
+	canonicalID := domain.MediaVariantID{1}
 	fixture.repository.variants[canonicalID] = variant
 	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}
@@ -141,7 +141,7 @@ func TestSourceLocationDetailPresentsTypedStoredResult(t *testing.T) {
 		t.Fatalf("detail status=%d: %s", response.Code, response.Body.String())
 	}
 	detail := decodeSourceLocationDetail(t, response)
-	if detail.AnalysisState != "analyzed" || detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != variant.ID || detail.Result == nil {
+	if detail.AnalysisState != "analyzed" || detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeResultID == nil || *detail.SelectedProbeResultID != variant.ID || detail.Result == nil {
 		t.Fatalf("analyzed detail = %+v", detail)
 	}
 	result := detail.Result
@@ -244,7 +244,7 @@ func TestListSourceLocationsCarriesOnlyResultAvailability(t *testing.T) {
 		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
 		ObservedTags: json.RawMessage(`{}`), InspectedAt: new(time.Now().UTC()), AppliedOperationID: new(uuid.New()),
 	}
-	canonicalID := uuid.New()
+	canonicalID := domain.MediaVariantID{1}
 	fixture.repository.variants[canonicalID] = variant
 	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}

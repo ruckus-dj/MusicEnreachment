@@ -22,9 +22,9 @@ import (
 )
 
 func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testing.T) {
-	member := uuid.New()
+	member := domain.MediaVariantID{1}
 	retrieval := catalog.Candidates{
-		SearchKeys: map[uuid.UUID]MatchingSearchKeys{member: {Recording: "recording-search:0:10:query"}},
+		SearchKeys: map[domain.MediaVariantID]MatchingSearchKeys{member: {Recording: "recording-search:0:10:query"}},
 		CanonicalDependencies: &persistence.MatchingCanonicalDependencies{
 			SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
 			Scope:         persistence.MatchingCanonicalScope{ProviderSourceID: uuid.New(), ConfigurationIdentity: "config"},
@@ -118,15 +118,15 @@ func TestResumeLocalRecheckRejectsLegacyBeforeCacheAccess(t *testing.T) {
 		{name: "legacy empty", result: MatchingLocalRecheckRetrievalResult{NoResult: true}},
 		{name: "legacy nonempty", result: MatchingLocalRecheckRetrievalResult{CacheKeys: []string{"artist-search:0:1:test"}}},
 		{name: "owned legacy discovery key", result: MatchingLocalRecheckRetrievalResult{Owner: owner, CacheKeys: []string{"artist-search:0:1:test"}}},
-		{name: "missing owned scores", result: MatchingLocalRecheckRetrievalResult{Owner: owner, SearchKeys: map[uuid.UUID]MatchingSearchKeys{uuid.New(): {Recording: "recording-search:0:1:test"}}}},
-		{name: "legacy artistless positive", result: MatchingLocalRecheckRetrievalResult{Owner: owner, SearchKeys: map[uuid.UUID]MatchingSearchKeys{uuid.New(): {Release: "release-search:0:1:test"}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{}, Evidence: []persistence.MatchingProviderLayoutEvidence{{QueryKeys: []string{"release-search:0:1:test"}}}}},
+		{name: "missing owned scores", result: MatchingLocalRecheckRetrievalResult{Owner: owner, SearchKeys: map[domain.MediaVariantID]MatchingSearchKeys{{1}: {Recording: "recording-search:0:1:test"}}}},
+		{name: "legacy artistless positive", result: MatchingLocalRecheckRetrievalResult{Owner: owner, SearchKeys: map[domain.MediaVariantID]MatchingSearchKeys{{1}: {Release: "release-search:0:1:test"}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{}, Evidence: []persistence.MatchingProviderLayoutEvidence{{QueryKeys: []string{"release-search:0:1:test"}}}}},
 		{name: "legacy artistless exhausted", result: MatchingLocalRecheckRetrievalResult{Owner: owner, NoResult: true, Reason: "artistless_search_exhausted", Evidence: []persistence.MatchingProviderLayoutEvidence{{QueryKeys: []string{"recording-search:0:1:test"}}}}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// A nil service proves rejection occurs before source or cache access.
 			var service *ProviderFetchService
-			_, err := service.ResumeMatchingLocalRecheckMusicBrainz(context.Background(), persistence.AutomaticFallbackProviderSource{}, []persistence.IncomingGroupingCapture{matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1)}, tt.result)
+			_, err := service.ResumeMatchingLocalRecheckMusicBrainz(context.Background(), persistence.AutomaticFallbackProviderSource{}, []persistence.IncomingGroupingCapture{matchingLayoutRecheckCapture(domain.MediaVariantID{1}, uuid.New(), "One", 1)}, tt.result)
 			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 				t.Fatalf("got %v, want incomplete", err)
 			}
@@ -165,7 +165,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		Entities: []persistence.MatchingCanonicalEntityRef{}, Discographies: []persistence.MatchingCanonicalDiscographyRef{},
 	}
 	captures := []persistence.IncomingGroupingCapture{
-		matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1),
+		matchingLayoutRecheckCapture(domain.MediaVariantID{1}, uuid.New(), "One", 1),
 	}
 	members, err := MatchingLayoutRetrievalMembers(captures)
 	if err != nil {
@@ -216,7 +216,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		t.Fatalf("accept an incomplete universe: %v", err)
 	}
 	positive.Shortlist = stage.ReleaseKeys
-	positive.SearchKeys = map[uuid.UUID]MatchingSearchKeys{members[0].MemberID: {Recording: receipts[1].Key}}
+	positive.SearchKeys = map[domain.MediaVariantID]MatchingSearchKeys{members[0].MemberID: {Recording: receipts[1].Key}}
 	if err := mbcatalog.ValidateAlbumContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("accept album-first search scores: %v", err)
 	}
@@ -256,7 +256,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 
 	t.Run("no usable query cannot produce an accepted empty handoff", func(t *testing.T) {
 		captures := []persistence.IncomingGroupingCapture{
-			matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1),
+			matchingLayoutRecheckCapture(domain.MediaVariantID{1}, uuid.New(), "One", 1),
 		}
 		captures[0].Tags = json.RawMessage(`{"TRACKNUMBER":["1"]}`)
 		members, err := MatchingLayoutRetrievalMembers(captures)
@@ -271,7 +271,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 	})
 
 	t.Run("compare exact pair sum after global ranking", func(t *testing.T) {
-		root, first, second := uuid.New(), uuid.New(), uuid.New()
+		root, first, second := uuid.New(), domain.MediaVariantID{1}, domain.MediaVariantID{2}
 		localFirst, localSecond := uuid.New(), uuid.New()
 		input := MatchingLayoutRecheckInput{
 			AuthorityMode: "automatic",
@@ -317,7 +317,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			t.Fatalf("tied recovery cannot replace Local: %+v, %v", result, err)
 		}
 
-		third, localThird := uuid.New(), uuid.New()
+		third, localThird := domain.MediaVariantID{3}, uuid.New()
 		input.Captures = append(input.Captures, matchingLayoutRecheckCapture(third, root, "Completely unrelated", 3))
 		track := input.CurrentLocal.Tracks[1]
 		track.ID, track.Position, track.DisplayedNumber = localThird, 2, "3"
@@ -434,7 +434,7 @@ func TestLegacyArtistlessSettlementPostponesExactTarget(t *testing.T) {
 			}
 			if positive {
 				result.Reason = ""
-				result.SearchKeys = map[uuid.UUID]MatchingSearchKeys{uuid.New(): {Release: "release-search:0:10:album"}}
+				result.SearchKeys = map[domain.MediaVariantID]MatchingSearchKeys{{1}: {Release: "release-search:0:10:album"}}
 				result.SearchScores = map[string]map[string]persistence.MatchingSearchScore{}
 			}
 			data, err := json.Marshal(result)
@@ -541,7 +541,7 @@ func TestLocalDiscographyColdRecording(t *testing.T) {
 	scope := &mbcatalog.Scope{Source: cache.source}
 	scope.Config.Identity = cache.source.ConfigurationIdentity
 	provider := mbcatalog.Catalog{Scope: scope, Cache: cache, Transport: cache}
-	members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ARTIST":["Artist"]}`)}}
+	members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: domain.MediaVariantID{10}, Tags: json.RawMessage(`{"ARTIST":["Artist"]}`)}}
 	result, err := provider.Candidates(t.Context(), members, domain.Default)
 	if err != nil || cache.calls != 1 || len(result.Layouts) != 1 {
 		t.Fatalf("cold recording calls=%d err=%v", cache.calls, err)

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -58,7 +59,7 @@ type SourceLocation struct {
 	// this file, or nil when it was never analyzed or its inventory changed
 	// since. The list carries the identifier alone; the technical result itself
 	// is only served by the location detail endpoint.
-	MediaVariantID *uuid.UUID
+	MediaVariantID *domain.MediaVariantID
 }
 
 // SourceLocationPage is one page of the last successful inventory of a root. An

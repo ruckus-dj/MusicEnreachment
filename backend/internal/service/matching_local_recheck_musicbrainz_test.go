@@ -6,9 +6,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -63,7 +63,7 @@ func TestMatchingDiscographyHeadersRankPerFolder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: tags}}
+			members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: domain.MediaVariantID{10}, Tags: tags}}
 			ranked, err := catalog.RankMatchingReleaseShortlist(members, headers)
 			if err != nil {
 				t.Fatal(err)

@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"reflect"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -82,11 +84,11 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 	if err := validate(proof, row); err != nil {
 		t.Fatalf("unchanged protected projection rejected: %v", err)
 	}
-	member := uuid.New()
+	member := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	incumbent := matchingLocalRecheckSnapshot{Sources: []matchingLocalRecheckSnapshotSource{{
-		ReleaseTrackID: fixture.position, Capture: IncomingGroupingCapture{VariantID: member},
+		ReleaseTrackID: fixture.position, Capture: IncomingGroupingCapture{VariantID: &member},
 	}}}
-	destinations := map[uuid.UUID]uuid.UUID{member: fixture.position}
+	destinations := map[domain.MediaVariantID]uuid.UUID{member: fixture.position}
 	plan := MatchingRecheckPublicationPlan{NoOps: []MatchingRecheckNoOpProof{proof}}
 	// No-op validation needs neither row locks nor a write to the publication
 	// slot. PostgreSQL rejects both in this read-only transaction.

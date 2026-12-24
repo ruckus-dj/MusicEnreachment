@@ -4,11 +4,13 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -136,7 +138,7 @@ func TestUnpublishedPublicationReconciliationRejectsLateCurrentPostgreSQL(t *tes
 
 func seedLocalNoopAuthority(t *testing.T, ctx context.Context, db *bun.DB, epoch, position, generation uuid.UUID) {
 	t.Helper()
-	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?, ?,?)`, position, uuid.New(), epoch, generation, uuid.New(), uuid.New()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?, ?,?)`, position, uuid.New(), epoch, generation, uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','source') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {

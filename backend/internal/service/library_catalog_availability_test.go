@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -100,17 +102,17 @@ func TestObserveCatalogAudioAvailabilityCountsConfirmedSourceVariants(t *testing
 	write("published", "published")
 
 	positionID, publishedPositionID, missingPositionID := uuid.New(), uuid.New(), uuid.New()
-	primaryVariant, secondaryVariant, publishedVariant, missingVariant := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	primaryVariant, secondaryVariant, publishedVariant, missingVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	candidates := []persistence.LibraryCatalogAudioCandidate{
-		{PositionID: positionID, VariantID: primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
-		{PositionID: positionID, VariantID: primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
-		{PositionID: positionID, VariantID: secondaryVariant, RootPath: root, RelativePath: "secondary", Kind: "source", SizeBytes: secondarySize, MTime: secondaryMtime},
-		{PositionID: positionID, VariantID: missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
+		{PositionID: positionID, VariantID: &primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
+		{PositionID: positionID, VariantID: &primaryVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
+		{PositionID: positionID, VariantID: &secondaryVariant, RootPath: root, RelativePath: "secondary", Kind: "source", SizeBytes: secondarySize, MTime: secondaryMtime},
+		{PositionID: positionID, VariantID: &missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
 		// A publication makes the position available first. The linked source
 		// variant must still be confirmed and counted.
 		{PositionID: publishedPositionID, RootPath: root, RelativePath: "published", Kind: "publication"},
-		{PositionID: publishedPositionID, VariantID: publishedVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
-		{PositionID: missingPositionID, VariantID: missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
+		{PositionID: publishedPositionID, VariantID: &publishedVariant, RootPath: root, RelativePath: "primary", Kind: "source", SizeBytes: primarySize, MTime: primaryMtime},
+		{PositionID: missingPositionID, VariantID: &missingVariant, RootPath: root, RelativePath: "absent", Kind: "source"},
 	}
 	ids, variants, err := observeCatalogAudioAvailability(context.Background(), sourcefs.NewOpener(), candidates, true)
 	if err != nil {

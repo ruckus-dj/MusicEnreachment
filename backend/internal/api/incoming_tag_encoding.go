@@ -7,7 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
-
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
@@ -35,7 +35,7 @@ type incomingTagEncodingBody struct {
 }
 
 type incomingTagEncodingMemberBody struct {
-	VariantID        uuid.UUID                      `json:"variant_id"`
+	VariantID        domain.MediaVariantID          `json:"variant_id" pattern:"^[0-9a-f]{64}$"`
 	MetadataResultID uuid.UUID                      `json:"metadata_result_id"`
 	Stored           bool                           `json:"stored"`
 	Revision         string                         `json:"revision"`
@@ -88,10 +88,10 @@ type incomingTagEncodingConfirmBody struct {
 }
 
 type incomingTagEncodingCorrectionBody struct {
-	VariantID        uuid.UUID `json:"variant_id"`
-	MetadataResultID uuid.UUID `json:"metadata_result_id"`
-	CandidateIndexes []int     `json:"candidate_indexes,omitempty"`
-	Undo             bool      `json:"undo,omitempty"`
+	VariantID        domain.MediaVariantID `json:"variant_id" pattern:"^[0-9a-f]{64}$"`
+	MetadataResultID uuid.UUID             `json:"metadata_result_id"`
+	CandidateIndexes []int                 `json:"candidate_indexes,omitempty"`
+	Undo             bool                  `json:"undo,omitempty"`
 }
 
 func registerIncomingTagEncoding(api huma.API, repository IncomingTagEncodingRepository) {

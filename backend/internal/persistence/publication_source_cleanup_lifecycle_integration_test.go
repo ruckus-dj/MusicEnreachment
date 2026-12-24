@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 )
 
@@ -35,12 +37,12 @@ func TestPublicationSourceCleanupTwoItemLifecyclePostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	secondVariant, secondLocation, secondWork := uuid.New(), uuid.New(), uuid.New()
+	secondVariant, secondLocation, secondWork := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New(), uuid.New()
 	for _, statement := range []struct {
 		query string
 		args  []any
 	}{
-		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,0)`, []any{secondVariant}},
+		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,0,now(),'SHA-256')`, []any{secondVariant}},
 		{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
 			SELECT ?,source_root_id,'second.flac',0,mtime,last_seen_scan_generation,'audio',? FROM source_location WHERE id=?`, []any{secondLocation, secondVariant, work.LocationID}},
 		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)

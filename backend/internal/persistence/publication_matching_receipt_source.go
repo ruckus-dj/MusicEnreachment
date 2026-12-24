@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -25,7 +26,7 @@ const (
 // ReadMatchingReceiptPublicationSource proves that one publication position is
 // still bound to the exact association recorded by a saved confirmation receipt.
 // It does not read group membership or grant any source beyond that association.
-func (repository *SetupManagerRepository) ReadMatchingReceiptPublicationSource(ctx context.Context, releaseID, positionID, variantID uuid.UUID, receipt MatchingReceiptPublicationSource) error {
+func (repository *SetupManagerRepository) ReadMatchingReceiptPublicationSource(ctx context.Context, releaseID uuid.UUID, positionID uuid.UUID, variantID domain.MediaVariantID, receipt MatchingReceiptPublicationSource) error {
 	return readMatchingReceiptPublicationSource(ctx, repository.db, releaseID, positionID, variantID, receipt)
 }
 
@@ -34,9 +35,8 @@ func (repository *SetupManagerRepository) ReadMatchingReceiptPublicationSource(c
 // statement: the receipt and the live library rows share a snapshot. A caller
 // admitting publication must hold both the output admission and source
 // fingerprint mutation gates in its transaction to keep the binding current.
-func readMatchingReceiptPublicationSource(ctx context.Context, db bun.IDB, releaseID, positionID, variantID uuid.UUID, receipt MatchingReceiptPublicationSource) error {
-	if releaseID == uuid.Nil || positionID == uuid.Nil || variantID == uuid.Nil ||
-		receipt.RequestID == uuid.Nil || receipt.TrackSourceID == uuid.Nil {
+func readMatchingReceiptPublicationSource(ctx context.Context, db bun.IDB, releaseID uuid.UUID, positionID uuid.UUID, variantID domain.MediaVariantID, receipt MatchingReceiptPublicationSource) error {
+	if releaseID == uuid.Nil || positionID == uuid.Nil || receipt.RequestID == uuid.Nil || receipt.TrackSourceID == uuid.Nil {
 		return fmt.Errorf("read matching receipt publication source: invalid selector: %w", ErrPublicationAdmissionConflict)
 	}
 	var receiptQuery string
@@ -69,7 +69,7 @@ func readMatchingReceiptPublicationSource(ctx context.Context, db bun.IDB, relea
 			FROM release_track position
 			JOIN local_release live_release ON live_release.id=position.release_id
 			JOIN track_source association ON association.track_id=position.track_id
-			JOIN media_variant variant ON variant.id=association.media_variant_id
+			JOIN media_variant variant ON variant.source_sha256=association.media_variant_id
 			WHERE position.id=? AND position.release_id=?
 				AND association.id=? AND association.media_variant_id=?
 				AND association.compatible IS TRUE
@@ -85,7 +85,7 @@ func readMatchingReceiptPublicationSource(ctx context.Context, db bun.IDB, relea
 	}
 	if proof.Live && json.Unmarshal(proof.Response, &saved) == nil && saved.LocalReleaseID == releaseID {
 		for _, source := range saved.ConfirmedSources {
-			if source.FileMemberID != uuid.Nil && source.PositionID == positionID &&
+			if source.FileMemberID == variantID && source.PositionID == positionID &&
 				source.TrackSourceID == receipt.TrackSourceID && source.MediaVariantID == variantID {
 				return nil
 			}

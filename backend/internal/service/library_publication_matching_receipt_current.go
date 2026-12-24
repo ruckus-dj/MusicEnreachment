@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -196,7 +195,6 @@ func (service *LibraryPublications) admitCurrentAudioUpgradeFromMatchingReceipt(
 		ExpectedAuthority:    *plan.Authority,
 		CurrentClaimID:       plan.CurrentClaimID,
 		OutputRoot:           plan.OutputRoot,
-		SourceSHA256:         plan.SourceSHA256.Bytes(),
 	}, service.river)
 }
 
@@ -208,7 +206,7 @@ type matchingReceiptAudioUpgradePlan struct {
 	PositionID         uuid.UUID
 	Epoch              uuid.UUID
 	Receipt            persistence.MatchingReceiptPublicationSource
-	ReceiptVariantID   uuid.UUID
+	ReceiptVariantID   domain.MediaVariantID
 	Snapshot           *persistence.LibraryFirstPublicationContext
 	Scoped             *persistence.LibraryFirstPublicationContext
 	Source             *persistence.FirstPublicationSource
@@ -224,7 +222,6 @@ type matchingReceiptAudioUpgradePlan struct {
 	Frozen             persistence.PublicationInputs
 	OutputRoot         string
 	Tools              []persistence.SourceAnalysisToolSelection
-	SourceSHA256       *domain.MediaVariantID
 	AudioStatus        string
 	QualityStatus      string
 	ComparisonReason   string
@@ -281,12 +278,6 @@ func (*LibraryPublications) buildMatchingReceiptAudioUpgradePlan(ctx context.Con
 		return plan, nil
 	}
 	plan.Source, plan.Choice = source, choiceValue
-	if len(source.CanonicalSourceSHA256) > 0 {
-		plan.SourceSHA256 = new(domain.MediaVariantID)
-		if err := plan.SourceSHA256.Scan(source.CanonicalSourceSHA256); err != nil {
-			return nil, err
-		}
-	}
 	format := publication.AudioPublicationFormat(runtimeSettings.PublicationFormat)
 	plan.AudioStatus, plan.QualityStatus, plan.ComparisonReason = matchingReceiptAudioUpgradeQuality(current, source, format)
 	if plan.QualityStatus != "replace" {
@@ -370,9 +361,8 @@ func matchingReceiptAudioUpgradeQuality(current *persistence.LibraryPublicationC
 		return "unavailable", "blocked", "CURRENT audio facts or the confirmed source are unavailable"
 	}
 	if authority := current.SourceAuthority; authority != nil {
-		sameVariant := authority.MediaVariantID != uuid.Nil && authority.MediaVariantID == source.Selection.MediaVariantID
-		sameSHA := len(authority.CanonicalSourceSHA256) == sha256.Size && len(source.CanonicalSourceSHA256) == sha256.Size && bytes.Equal(authority.CanonicalSourceSHA256, source.CanonicalSourceSHA256)
-		if sameVariant || sameSHA {
+		sameVariant := authority.MediaVariantID == source.Selection.MediaVariantID
+		if sameVariant {
 			return "matches", "unchanged", "the confirmed source is already published as CURRENT"
 		}
 	}
@@ -470,13 +460,13 @@ func (plan *matchingReceiptAudioUpgradePlan) freezeNativeCurrentWitness(ctx cont
 
 func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) string {
 	authority := struct {
-		PositionID            uuid.UUID `json:"position_id"`
-		Mode                  string    `json:"mode"`
-		Revision              uuid.UUID `json:"revision"`
-		PublicationEpoch      uuid.UUID `json:"publication_epoch"`
-		PublicationGeneration uuid.UUID `json:"publication_generation"`
-		SourceLocationID      uuid.UUID `json:"source_location_id"`
-		MediaVariantID        uuid.UUID `json:"media_variant_id"`
+		PositionID            uuid.UUID             `json:"position_id"`
+		Mode                  string                `json:"mode"`
+		Revision              uuid.UUID             `json:"revision"`
+		PublicationEpoch      uuid.UUID             `json:"publication_epoch"`
+		PublicationGeneration uuid.UUID             `json:"publication_generation"`
+		SourceLocationID      uuid.UUID             `json:"source_location_id"`
+		MediaVariantID        domain.MediaVariantID `json:"media_variant_id"`
 	}{}
 	if plan.Authority != nil {
 		authority.PositionID = plan.Authority.PositionID
@@ -493,9 +483,8 @@ func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) st
 		PositionID         uuid.UUID                                    `json:"position_id"`
 		Epoch              uuid.UUID                                    `json:"epoch"`
 		Receipt            persistence.MatchingReceiptPublicationSource `json:"receipt"`
-		ReceiptVariantID   uuid.UUID                                    `json:"receipt_variant_id"`
+		ReceiptVariantID   domain.MediaVariantID                        `json:"receipt_variant_id"`
 		SourceAssociation  uuid.UUID                                    `json:"source_association_id"`
-		SourceSHA256       *domain.MediaVariantID                       `json:"source_sha256"`
 		SourceQuality      persistence.PersistedAudioFacts              `json:"source_quality"`
 		Choice             FirstPublicationSourceChoice                 `json:"choice"`
 		Authority          any                                          `json:"authority"`
@@ -509,7 +498,7 @@ func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) st
 		QualityStatus      string                                       `json:"quality_status"`
 		Blockers           []string                                     `json:"blockers"`
 	}{"melo:matching-receipt-audio-upgrade:v1", plan.ReleaseID, plan.PositionID, plan.Epoch, plan.Receipt, plan.ReceiptVariantID,
-		sourceAssociationID(plan.Source), plan.SourceSHA256, sourceQuality(plan.Source), plan.Choice, authority, plan.CurrentClaimID,
+		sourceAssociationID(plan.Source), sourceQuality(plan.Source), plan.Choice, authority, plan.CurrentClaimID,
 		plan.TargetRelativePath, plan.OutputRoot, semanticNamespaceNodes(plan.NamespaceManifest), plan.Tools, plan.Frozen, plan.AudioStatus, plan.QualityStatus, plan.Blockers})
 	if err != nil {
 		return ""

@@ -67,6 +67,7 @@ func TestPublicationExecutorCurrentFirstContentionRequiresClaimReturn(t *testing
 				t.Fatal(err)
 			}
 			installationID := uuid.New()
+			variantID := publicationFixtureDigest(t, source)
 			frozen, err := json.Marshal(persistence.PublicationInputs{
 				Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 				IntentKind: "audio", Format: publication.AudioFormatSource, DesiredTags: map[string][]string{},
@@ -77,7 +78,7 @@ func TestPublicationExecutorCurrentFirstContentionRequiresClaimReturn(t *testing
 				},
 				Audio: &persistence.PublicationAudioInput{
 					WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
-					MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+					MediaVariantID: variantID, ProbeResultID: uuid.New(),
 					ConfiguredRootPath: sourcePath, InventoryRootPath: sourcePath, RelativePath: relativePath,
 					SizeBytes: info.Size(), MTime: info.ModTime().UTC().Truncate(time.Microsecond),
 					AnalysisPolicyVersion: 1, FFProbeVersion: "7",

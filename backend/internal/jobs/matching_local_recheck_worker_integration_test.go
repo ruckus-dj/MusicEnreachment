@@ -1556,9 +1556,12 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	assertManualSettlement(sourceDecision)
 	published := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'published-while-reviewing.flac','{}','{}','{}','{}',1,clock_timestamp())`,
-		pos, album.OutputEpoch, published); err != nil {
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at,source_sha256,source_probe_result_id)
+		SELECT ?,?,?,'published-while-reviewing.flac','{}','{}','{}','{}',1,clock_timestamp(),probe.source_sha256,probe.id
+		FROM track_source link JOIN media_probe_result probe ON probe.source_sha256=link.media_variant_id
+		JOIN source_analysis_step step ON step.success_probe_result_id=probe.id
+		WHERE link.id=? AND step.work_id=? AND step.step='probe'`,
+		pos, album.OutputEpoch, published, associationID, fixture.work.ID); err != nil {
 		t.Fatal(err)
 	}
 	assertReconsider(sourceDecision) // A publication committed before settlement outranks manual review.

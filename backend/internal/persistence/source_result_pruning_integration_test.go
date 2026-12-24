@@ -19,9 +19,9 @@ func TestSourceScanReplayPreservesUnassignedVariantsWithPostgreSQL(t *testing.T)
 	db := testpostgres.OpenMigratedWithRiver(t)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/affected-variant-scan")
-	missing := insertAssociationCleanupVariant(t, ctx, db, false)
-	durable := insertAssociationCleanupVariant(t, ctx, db, true)
-	unrelated := insertAssociationCleanupVariant(t, ctx, db, false)
+	missing := insertAssociationCleanupVariant(t, ctx, db)
+	durable := insertAssociationCleanupVariant(t, ctx, db)
+	unrelated := insertAssociationCleanupVariant(t, ctx, db)
 	insertAssociationCleanupLocation(t, ctx, db, root.ID, "missing.flac", missing)
 	insertAssociationCleanupLocation(t, ctx, db, root.ID, "durable.flac", durable)
 	if _, err := db.ExecContext(ctx, `UPDATE source_root SET scan_generation=1 WHERE id=?`, root.ID); err != nil {
@@ -40,7 +40,7 @@ func TestSourceScanReplayPreservesUnassignedVariantsWithPostgreSQL(t *testing.T)
 		t.Fatalf("replayed scan generation = %d, %v", generation, err)
 	}
 	if !mediaVariantExists(t, ctx, db, missing) {
-		t.Fatal("the scan deleted an unassigned digestless variant from its own root")
+		t.Fatal("the scan deleted an unassigned variant from its own root")
 	}
 	if !mediaVariantExists(t, ctx, db, durable) || !mediaVariantExists(t, ctx, db, unrelated) {
 		t.Fatal("the scan removed a durable SHA cache or an unrelated orphan")
@@ -56,10 +56,10 @@ func TestSourcePathLossDuringConcurrentAttachmentPostgreSQL(t *testing.T) {
 			inventory := persistence.NewSourceInventoryRepository(db)
 			root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-independent-root")
 			foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-independent-root")
-			variant := insertAssociationCleanupVariant(t, ctx, db, false)
+			variant := insertAssociationCleanupVariant(t, ctx, db)
 			location := insertAnalysisLocation(t, ctx, db, root.ID, "gone.flac", 123, probeMtime())
 			linkLocationVariant(t, ctx, db, location.ID, variant)
-			unrelated := insertAssociationCleanupVariant(t, ctx, db, false)
+			unrelated := insertAssociationCleanupVariant(t, ctx, db)
 			trackID := uuid.New()
 			if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Shared source')`, trackID); err != nil {
 				t.Fatal(err)

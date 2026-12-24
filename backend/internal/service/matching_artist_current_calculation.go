@@ -72,7 +72,7 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		return result, err
 	}
 	members := make([]persistence.IncomingMatchMemberFence, 0, len(view.Files))
-	memberIDs := make([]uuid.UUID, 0, len(view.Files))
+	memberIDs := make([]domain.MediaVariantID, 0, len(view.Files))
 	for _, file := range view.Files {
 		members = append(members, persistence.IncomingMatchMemberFence{FileMemberID: file.VariantID})
 		memberIDs = append(memberIDs, file.VariantID)

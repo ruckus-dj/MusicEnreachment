@@ -30,7 +30,7 @@ func electVariantAnalysis(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 			JOIN operation o ON o.id=s.execution_operation_id AND o.attempt=s.execution_operation_attempt AND o.river_job_id=s.execution_job_id
 			JOIN source_root r ON r.id=w.source_root_id
 			JOIN source_location l ON l.id=w.current_location_id
-			JOIN media_variant v ON v.id=l.media_variant_id
+			JOIN media_variant v ON v.source_sha256=l.media_variant_id
 			WHERE w.id=a.owner_work_id AND v.source_sha256=a.source_sha256 AND w.invalidated_at IS NULL AND w.location_id=l.id
 			AND r.configured_path=w.configured_path AND r.inventory_path=w.inventory_path
 			AND l.relative_path=w.relative_path AND l.size_bytes=w.size_bytes AND l.mtime=w.mtime
@@ -159,9 +159,9 @@ func resumeVerifiedCopy(ctx context.Context, tx bun.Tx, operationID uuid.UUID, c
 		JOIN media_variant_analysis a ON a.owner_work_id=held.work_id AND a.operation_id=held.operation_id
 		JOIN source_analysis_work owner ON owner.id=a.owner_work_id AND owner.invalidated_at IS NOT NULL
 		JOIN media_variant v ON v.source_sha256=a.source_sha256
-		JOIN source_analysis_step sha ON sha.success_sha_variant_id=v.id AND sha.step='sha256' AND sha.state='succeeded'
+		JOIN source_analysis_step sha ON sha.success_sha_variant_id=v.source_sha256 AND sha.step='sha256' AND sha.state='succeeded'
 		JOIN source_analysis_work w ON w.id=sha.work_id
-		JOIN source_location l ON l.id=w.current_location_id AND l.media_variant_id=v.id AND l.source_root_id=w.source_root_id
+		JOIN source_location l ON l.id=w.current_location_id AND l.media_variant_id=v.source_sha256 AND l.source_root_id=w.source_root_id
 		JOIN source_root r ON r.id=w.source_root_id
 		WHERE held.operation_id=? AND w.invalidated_at IS NULL AND w.current_location_id=w.location_id AND w.size_bytes=v.size_bytes
 		AND w.configured_path=r.configured_path AND w.inventory_path=r.inventory_path

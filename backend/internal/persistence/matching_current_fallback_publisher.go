@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -181,7 +182,7 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 
 func validateCurrentFallbackPublicationDecision(live CurrentFallbackCalculationInput, result CurrentFallbackCalculationResult,
 	outcome persistedMatchingOutcome, fullEdition bool,
-) (map[uuid.UUID]IncomingGroupingCapture, error) {
+) (map[domain.MediaVariantID]IncomingGroupingCapture, error) {
 	if outcome.Outcome != "unique" {
 		if result.Witness.SelectedStageIndex != nil || fullEdition || outcome.SplitLeftovers {
 			return nil, errors.New("publish current fallback calculation: non-unique outcome cannot select an edition")

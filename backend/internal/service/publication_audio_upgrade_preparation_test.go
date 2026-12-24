@@ -161,12 +161,13 @@ func TestPrepareAudioUpgradePreservesCurrentAssetsAndRejectsDriftOrNoImprovement
 		StreamIndex: 0, Codec: "flac", Lossless: &trueValue, Channels: &channels,
 		ChannelLayout: "stereo", BitDepth: &newDepth, SampleRate: &newRate, Container: "flac", SupportedSourceContainer: true,
 	}
+	variantID := publicationFixtureDigest(t, newAudioPath)
 	input := persistence.PublicationInputs{
 		Version: persistence.PublicationAudioUpgradeInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", SourceAuthorityMode: "automatic", Format: publication.AudioFormatSource,
 		DesiredTags: capture.Tags, Tools: tools,
 		Audio: &persistence.PublicationAudioInput{
-			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID, ProbeResultID: uuid.New(),
 			ConfiguredRootPath: filepath.Dir(newAudioPath), InventoryRootPath: filepath.Dir(newAudioPath),
 			RelativePath: "new-audio.flac", SizeBytes: newAudioInfo.Size(), MTime: newAudioInfo.ModTime().UTC().Truncate(time.Microsecond),
 			AnalysisPolicyVersion: 1, FFProbeVersion: "test", AudioFacts: newAudio,

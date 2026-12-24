@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -12,7 +13,7 @@ func TestMatchingApplyRecoveryRejectsTiedCompetitorWithoutRunHistory(t *testing.
 	t.Parallel()
 	input := persistence.CurrentArtistCalculationInput{
 		GroupID: uuid.New(), PairThreshold: .7,
-		ScoringCaptures: []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)},
+		ScoringCaptures: []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(domain.MediaVariantID{1}, uuid.New(), 1)},
 		Witness:         persistence.CurrentArtistInputV1{ReleaseIDs: []string{"a", "b"}},
 		Projection: persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{
 			matchingLayoutIncomingRelease("a", 1, "{}"), matchingLayoutIncomingRelease("b", 1, "{}"),

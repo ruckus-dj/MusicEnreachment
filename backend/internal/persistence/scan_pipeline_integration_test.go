@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -106,14 +107,14 @@ func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
 			Scan(ctx, &result.LocationID, &result.WorkID); err != nil {
 			t.Fatal(err)
 		}
-		result.VariantID = result.WorkID // SHA failed, so grouping uses the current work ID.
+		result.VariantID = domain.ProvisionalMember(result.WorkID) // SHA failed, so grouping uses the current work ID.
 		return result
 	}
 	local, foreign := member(root), member(otherRoot)
 	localID, foreignID := uuid.New(), uuid.New()
 	groups := []persistence.IncomingGroupingGroup{
-		{ID: localID, Revision: "local", Members: []uuid.UUID{local.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{local}},
-		{ID: foreignID, Revision: "foreign", Members: []uuid.UUID{foreign.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{foreign}},
+		{ID: localID, Revision: "local", Members: []domain.IncomingMemberID{local.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{local}},
+		{ID: foreignID, Revision: "foreign", Members: []domain.IncomingMemberID{foreign.VariantID}, Locations: []persistence.IncomingGroupingMemberLocation{foreign}},
 	}
 	refresh := func() {
 		t.Helper()
@@ -330,12 +331,12 @@ func TestScanPipelineRetainedInventorySharesDirtyGroupingWithoutForeignGroups(t 
 				id = foreignGroup
 			}
 			member := persistence.IncomingGroupingMemberLocation{
-				RootID: capture.RootID, WorkID: capture.WorkID, VariantID: capture.VariantID, LocationID: capture.LocationID,
+				RootID: capture.RootID, WorkID: capture.WorkID, VariantID: capture.MemberID(), LocationID: capture.LocationID,
 				ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath, RelativePath: capture.RelativePath,
 				SizeBytes: capture.SizeBytes, Mtime: capture.Mtime,
 			}
 			groups = append(groups, persistence.IncomingGroupingGroup{
-				ID: id, Revision: "new-ready-group", Members: []uuid.UUID{member.VariantID},
+				ID: id, Revision: "new-ready-group", Members: []domain.IncomingMemberID{member.VariantID},
 				Locations: []persistence.IncomingGroupingMemberLocation{member},
 			})
 		}
@@ -451,9 +452,9 @@ func TestScanPipelineWaitsForMatchingFollowupAndScheduledPublication(t *testing.
 		if err := tx.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
+		if _, err := tx.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
 			ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,'published.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()).Exec(ctx); err != nil {
+			VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'published.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()).Exec(ctx); err != nil {
 			return err
 		}
 		if err := manager.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"automatic_matching"}); err != nil {
@@ -528,16 +529,16 @@ func TestScanPipelineAttributesCrossRootGroupAfterRemovingLocalMember(t *testing
 	groupID, unrelatedID, local, foreign, unrelated := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	member := func(id uuid.UUID, root *persistence.SourceRoot, path string) persistence.IncomingGroupingMemberLocation {
 		return persistence.IncomingGroupingMemberLocation{
-			VariantID: id, RootID: root.ID, WorkID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: root.ConfiguredPath,
+			VariantID: domain.ProvisionalMember(id), RootID: root.ID, WorkID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: root.ConfiguredPath,
 			InventoryPath: root.ConfiguredPath, RelativePath: path, SizeBytes: 42, Mtime: mtime,
 		}
 	}
 	crossRoot := persistence.IncomingGroupingGroup{
-		ID: groupID, Revision: "with-local-member", Members: []uuid.UUID{local, foreign},
+		ID: groupID, Revision: "with-local-member", Members: []domain.IncomingMemberID{domain.ProvisionalMember(local), domain.ProvisionalMember(foreign)},
 		Locations: []persistence.IncomingGroupingMemberLocation{member(local, root, "album/a.flac"), member(foreign, foreignRoot, "b.flac")},
 	}
 	other := persistence.IncomingGroupingGroup{
-		ID: unrelatedID, Revision: "unchanged", Members: []uuid.UUID{unrelated},
+		ID: unrelatedID, Revision: "unchanged", Members: []domain.IncomingMemberID{domain.ProvisionalMember(unrelated)},
 		Locations: []persistence.IncomingGroupingMemberLocation{member(unrelated, foreignRoot, "other/c.flac")},
 	}
 	refresh := func() {
@@ -570,7 +571,7 @@ func TestScanPipelineAttributesCrossRootGroupAfterRemovingLocalMember(t *testing
 	// Even with the previous generation already consumed, the surviving
 	// cross-root group receives a new request due to the removed member.
 	ackGroup()
-	crossRoot.Revision, crossRoot.Members, crossRoot.Locations = "foreign-only", []uuid.UUID{foreign}, crossRoot.Locations[1:]
+	crossRoot.Revision, crossRoot.Members, crossRoot.Locations = "foreign-only", []domain.IncomingMemberID{domain.ProvisionalMember(foreign)}, crossRoot.Locations[1:]
 	refresh()
 	got, err := inventory.ReadScanPipelineStatus(ctx, deletion.ID, deletion.Attempt)
 	if err != nil || got.FinishedAt != nil || got.Matching.Pending != 1 {

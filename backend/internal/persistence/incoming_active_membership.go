@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -20,10 +21,10 @@ import (
 // activity, including locations that have not yet acquired a canonical anchor.
 type IncomingMembershipActivity struct {
 	GroupID          uuid.UUID
-	ActiveMembers    []uuid.UUID
-	ActiveReady      []uuid.UUID
+	ActiveMembers    []domain.IncomingMemberID
+	ActiveReady      []domain.MediaVariantID
 	ReadyCount       int
-	DormantMembers   []uuid.UUID
+	DormantMembers   []domain.IncomingMemberID
 	ActiveLocations  []IncomingGroupingMemberLocation
 	DormantLocations []IncomingGroupingMemberLocation
 }
@@ -35,9 +36,9 @@ type IncomingMembershipActivity struct {
 func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uuid.UUID) (IncomingMembershipActivity, error) {
 	result := IncomingMembershipActivity{
 		GroupID:          groupID,
-		ActiveMembers:    []uuid.UUID{},
-		ActiveReady:      []uuid.UUID{},
-		DormantMembers:   []uuid.UUID{},
+		ActiveMembers:    []domain.IncomingMemberID{},
+		ActiveReady:      []domain.MediaVariantID{},
+		DormantMembers:   []domain.IncomingMemberID{},
 		ActiveLocations:  []IncomingGroupingMemberLocation{},
 		DormantLocations: []IncomingGroupingMemberLocation{},
 	}
@@ -45,17 +46,17 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 		return result, errors.New("incoming membership activity requires a group")
 	}
 	var rows []struct {
-		VariantID      uuid.UUID  `bun:"variant_id"`
-		RootID         uuid.UUID  `bun:"source_root_id"`
-		WorkID         uuid.UUID  `bun:"work_id"`
-		LocationID     *uuid.UUID `bun:"location_id"`
-		ConfiguredPath string     `bun:"configured_path"`
-		InventoryPath  string     `bun:"inventory_path"`
-		RelativePath   string     `bun:"relative_path"`
-		SizeBytes      int64      `bun:"size_bytes"`
-		Mtime          time.Time  `bun:"mtime"`
-		Linked         bool       `bun:"linked"`
-		Ready          bool       `bun:"ready"`
+		VariantID      domain.IncomingMemberID `bun:"variant_id"`
+		RootID         uuid.UUID               `bun:"source_root_id"`
+		WorkID         uuid.UUID               `bun:"work_id"`
+		LocationID     *uuid.UUID              `bun:"location_id"`
+		ConfiguredPath string                  `bun:"configured_path"`
+		InventoryPath  string                  `bun:"inventory_path"`
+		RelativePath   string                  `bun:"relative_path"`
+		SizeBytes      int64                   `bun:"size_bytes"`
+		Mtime          time.Time               `bun:"mtime"`
+		Linked         bool                    `bun:"linked"`
+		Ready          bool                    `bun:"ready"`
 	}
 	if err := db.NewRaw(`WITH member_activity AS (
 			SELECT member.group_id, member.variant_id, member.ready, EXISTS (
@@ -74,7 +75,7 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 		ORDER BY member.variant_id, location.source_root_id, location.relative_path`, groupID).Scan(ctx, &rows); err != nil {
 		return result, fmt.Errorf("read incoming membership activity: %w", err)
 	}
-	var previous uuid.UUID
+	var previous domain.IncomingMemberID
 	for i, location := range rows {
 		if i == 0 || previous != location.VariantID {
 			previous = location.VariantID
@@ -86,7 +87,11 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 			} else {
 				result.ActiveMembers = append(result.ActiveMembers, location.VariantID)
 				if location.Ready {
-					result.ActiveReady = append(result.ActiveReady, location.VariantID)
+					id, ok := location.VariantID.MediaID()
+					if !ok {
+						return result, errors.New("ready member has no digest")
+					}
+					result.ActiveReady = append(result.ActiveReady, id)
 				}
 			}
 		}

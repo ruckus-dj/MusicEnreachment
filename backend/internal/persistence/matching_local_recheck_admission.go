@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -174,7 +175,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: read target activity: %w", err)
 		}
-		memberIDs := make([]uuid.UUID, 0, len(intent.Assignments))
+		memberIDs := make([]domain.MediaVariantID, 0, len(intent.Assignments))
 		for _, assignment := range intent.Assignments {
 			memberIDs = append(memberIDs, assignment.FileMemberID)
 		}
@@ -425,7 +426,7 @@ type matchingLocalRecheckSnapshotSource struct {
 	WorkID              uuid.UUID               `json:"work_id"`
 	SourceLocationID    uuid.UUID               `json:"source_location_id"`
 	SourceRootID        uuid.UUID               `json:"source_root_id"`
-	MediaVariantID      uuid.UUID               `json:"media_variant_id"`
+	MediaVariantID      domain.MediaVariantID   `json:"media_variant_id"`
 	ProviderTrackID     uuid.UUID               `json:"provider_track_id"`
 	ReleaseTrackID      uuid.UUID               `json:"release_track_id"`
 	LocalTrackID        uuid.UUID               `json:"local_track_id"`
@@ -438,16 +439,16 @@ type matchingLocalRecheckSnapshotSource struct {
 }
 
 type matchingLocalRecheckCaptureIdentity struct {
-	VariantID      uuid.UUID
+	VariantID      domain.MediaVariantID
 	WorkID         uuid.UUID
 	RootID         uuid.UUID
 	LocationID     uuid.UUID
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 }
 
 type matchingLocalRecheckSourceIdentity struct {
-	FileMemberID   uuid.UUID
-	MediaVariantID uuid.UUID
+	FileMemberID   domain.MediaVariantID
+	MediaVariantID domain.MediaVariantID
 }
 
 type matchingLocalRecheckValidatedSource struct {
@@ -464,7 +465,7 @@ type matchingLocalRecheckChild struct {
 	workID           uuid.UUID
 	sourceLocationID uuid.UUID
 	sourceRootID     uuid.UUID
-	mediaVariantID   uuid.UUID
+	mediaVariantID   domain.MediaVariantID
 	unlinkTarget     string
 }
 
@@ -488,9 +489,9 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	}
 
 	sourceByKey := make(map[matchingLocalRecheckSourceIdentity]matchingLocalMaterializedSource, len(input.Sources))
-	var variantIDs []uuid.UUID
+	var variantIDs []domain.MediaVariantID
 	for _, source := range input.Sources {
-		if source.FileMemberID == uuid.Nil || source.MediaVariantID == uuid.Nil || source.ProviderTrackID == uuid.Nil ||
+		if source.ProviderTrackID == uuid.Nil ||
 			source.LocalTrackID == uuid.Nil || source.ReleaseTrackID == uuid.Nil || source.TrackSourceID == uuid.Nil {
 			return uuid.Nil, errors.New("create Local recheck: materialized source identity is invalid")
 		}
@@ -566,7 +567,7 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 			return uuid.Nil, fmt.Errorf("create Local recheck: current capture facts changed: %w", ErrIncomingMatchConflict)
 		}
 		sourceKey := matchingLocalRecheckSourceIdentity{
-			FileMemberID:   current.VariantID,
+			FileMemberID:   *current.VariantID,
 			MediaVariantID: *current.MediaVariantID,
 		}
 		validated, ok := validatedSources[sourceKey]
@@ -661,13 +662,13 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 // matching_local_recheck_source has no FK to media_variant. Check that the
 // captured variants exist without adding a lock to the admission's source
 // evidence and cleanup protections.
-func validateMatchingLocalRecheckHoldVariants(ctx context.Context, tx bun.Tx, variantIDs []uuid.UUID) error {
-	distinct := make(map[uuid.UUID]struct{}, len(variantIDs))
+func validateMatchingLocalRecheckHoldVariants(ctx context.Context, tx bun.Tx, variantIDs []domain.MediaVariantID) error {
+	distinct := make(map[domain.MediaVariantID]struct{}, len(variantIDs))
 	for _, id := range variantIDs {
 		distinct[id] = struct{}{}
 	}
 	var count int
-	if err := tx.NewRaw(`SELECT count(*) FROM media_variant WHERE id=ANY(?::uuid[])`, uuidArray(variantIDs)).Scan(ctx, &count); err != nil {
+	if err := tx.NewRaw(`SELECT count(*) FROM media_variant WHERE source_sha256 IN (?)`, bun.List(variantIDs)).Scan(ctx, &count); err != nil {
 		return fmt.Errorf("create Local recheck: check hold variants: %w", err)
 	}
 	if count != len(distinct) {
@@ -757,13 +758,13 @@ func readMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, provi
 	}
 
 	var association struct {
-		TrackID                uuid.UUID  `bun:"track_id"`
-		MediaVariantID         uuid.UUID  `bun:"media_variant_id"`
-		Selected               bool       `bun:"selected"`
-		Compatible             bool       `bun:"compatible"`
-		DecisionMethod         string     `bun:"decision_method"`
-		DecisionOrigin         *string    `bun:"decision_origin"`
-		SourceMetadataResultID *uuid.UUID `bun:"source_metadata_result_id"`
+		TrackID                uuid.UUID             `bun:"track_id"`
+		MediaVariantID         domain.MediaVariantID `bun:"media_variant_id"`
+		Selected               bool                  `bun:"selected"`
+		Compatible             bool                  `bun:"compatible"`
+		DecisionMethod         string                `bun:"decision_method"`
+		DecisionOrigin         *string               `bun:"decision_origin"`
+		SourceMetadataResultID *uuid.UUID            `bun:"source_metadata_result_id"`
 	}
 	query := `SELECT track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id
 		FROM track_source WHERE id=?`
@@ -792,12 +793,12 @@ func readMatchingLocalRecheckSourceBinding(ctx context.Context, tx bun.Tx, provi
 
 func matchingLocalRecheckCaptureIdentityOf(capture IncomingGroupingCapture) (matchingLocalRecheckCaptureIdentity, bool) {
 	if !capture.Ready || capture.RootStale || capture.CaptureAnalysisID == nil ||
-		*capture.CaptureAnalysisID == uuid.Nil || capture.VariantID == uuid.Nil || capture.WorkID == uuid.Nil || capture.RootID == uuid.Nil ||
-		capture.LocationID == uuid.Nil || capture.MediaVariantID == nil || *capture.MediaVariantID == uuid.Nil {
+		*capture.CaptureAnalysisID == uuid.Nil || capture.VariantID == nil || capture.WorkID == uuid.Nil || capture.RootID == uuid.Nil ||
+		capture.LocationID == uuid.Nil || capture.MediaVariantID == nil {
 		return matchingLocalRecheckCaptureIdentity{}, false
 	}
 	return matchingLocalRecheckCaptureIdentity{
-		VariantID:      capture.VariantID,
+		VariantID:      *capture.VariantID,
 		WorkID:         capture.WorkID,
 		RootID:         capture.RootID,
 		LocationID:     capture.LocationID,

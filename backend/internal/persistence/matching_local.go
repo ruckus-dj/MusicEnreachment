@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -32,27 +33,27 @@ type MatchingLocalArtist struct {
 type MatchingLocalTrack struct {
 	// Keep name-only credit parts for scoring. Only identified artists can be bound.
 	creditParts         []MatchingLocalArtist
-	RecordingTitle      string                `bun:"recording_title" json:"-"`
-	LocalTrackID        *uuid.UUID            `json:"local_track_id,omitempty"`
-	ProviderTrackID     uuid.UUID             `bun:"provider_track_id" json:"provider_track_id,omitempty"`
-	RecordingID         uuid.UUID             `bun:"recording_id" json:"recording_id,omitempty"`
-	RecordingProviderID uuid.UUID             `bun:"recording_provider_id" json:"recording_provider_id,omitempty"`
-	SourceMediaIDs      []uuid.UUID           `json:"source_media_ids,omitempty"`
-	Medium              int                   `bun:"medium" json:"medium"`
-	Position            int                   `bun:"position" json:"position"`
-	DisplayedNumber     string                `bun:"displayed_number" json:"displayed_number"`
-	Title               string                `bun:"title" json:"title"`
-	TitleOverride       *string               `bun:"title_override" json:"title_override,omitempty"`
-	RecordingDurationMS *int64                `bun:"recording_duration_ms" json:"recording_duration_ms,omitempty"`
-	DurationOverrideMS  *int64                `bun:"duration_override_ms" json:"duration_override_ms,omitempty"`
-	RecordingCredits    []MatchingLocalArtist `json:"recording_credits,omitempty"`
-	Artists             []MatchingLocalArtist `json:"artists"`
-	FileMemberIDs       []uuid.UUID           `json:"file_member_ids"`
+	RecordingTitle      string                  `bun:"recording_title" json:"-"`
+	LocalTrackID        *uuid.UUID              `json:"local_track_id,omitempty"`
+	ProviderTrackID     uuid.UUID               `bun:"provider_track_id" json:"provider_track_id,omitempty"`
+	RecordingID         uuid.UUID               `bun:"recording_id" json:"recording_id,omitempty"`
+	RecordingProviderID uuid.UUID               `bun:"recording_provider_id" json:"recording_provider_id,omitempty"`
+	SourceMediaIDs      []domain.MediaVariantID `json:"source_media_ids,omitempty"`
+	Medium              int                     `bun:"medium" json:"medium"`
+	Position            int                     `bun:"position" json:"position"`
+	DisplayedNumber     string                  `bun:"displayed_number" json:"displayed_number"`
+	Title               string                  `bun:"title" json:"title"`
+	TitleOverride       *string                 `bun:"title_override" json:"title_override,omitempty"`
+	RecordingDurationMS *int64                  `bun:"recording_duration_ms" json:"recording_duration_ms,omitempty"`
+	DurationOverrideMS  *int64                  `bun:"duration_override_ms" json:"duration_override_ms,omitempty"`
+	RecordingCredits    []MatchingLocalArtist   `json:"recording_credits,omitempty"`
+	Artists             []MatchingLocalArtist   `json:"artists"`
+	FileMemberIDs       []domain.MediaVariantID `json:"file_member_ids"`
 }
 
 type MatchingLocalAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
+	FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+	ProviderTrackID uuid.UUID             `json:"provider_track_id"`
 }
 
 type MatchingLocalIntent struct {
@@ -63,11 +64,11 @@ type MatchingLocalIntent struct {
 }
 
 type MatchingLocalSource struct {
-	FileMemberID          uuid.UUID                `json:"file_member_id"`
-	SourceMetadataResults map[uuid.UUID]*uuid.UUID `json:"-"`
-	MediaIDs              []uuid.UUID              `json:"media_ids"`
-	Locations             []string                 `json:"locations"`
-	CurrentLocalTrackIDs  []uuid.UUID              `json:"current_local_track_ids"`
+	FileMemberID          domain.MediaVariantID                `json:"file_member_id"`
+	SourceMetadataResults map[domain.MediaVariantID]*uuid.UUID `json:"-"`
+	MediaIDs              []domain.MediaVariantID              `json:"media_ids"`
+	Locations             []string                             `json:"locations"`
+	CurrentLocalTrackIDs  []uuid.UUID                          `json:"current_local_track_ids"`
 }
 
 type MatchingLocalPreview struct {
@@ -80,7 +81,7 @@ type MatchingLocalPreview struct {
 	ReleaseArtists       []MatchingLocalArtist     `json:"release_artists"`
 	Tracks               []MatchingLocalTrack      `json:"tracks"`
 	Sources              []MatchingLocalSource     `json:"sources"`
-	OmittedFileMemberIDs []uuid.UUID               `json:"omitted_file_member_ids"`
+	OmittedFileMemberIDs []domain.MediaVariantID   `json:"omitted_file_member_ids"`
 	PreviewDigest        string                    `json:"preview_digest"`
 	LocalReleaseID       *uuid.UUID                `json:"local_release_id,omitempty"`
 	LocalCatalog         *MatchingLocalRelease     `json:"local_catalog,omitempty"`
@@ -291,7 +292,14 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	if authority.Revision != intent.ExpectedAuthorityRevision {
 		return result, ErrIncomingMatchConflict
 	}
-	memberIDs := activeIncomingGroupMemberIDs(fence)
+	memberIDs := make([]domain.MediaVariantID, 0)
+	for _, member := range activeIncomingGroupMemberIDs(fence) {
+		id, ok := member.MediaID()
+		if !ok {
+			return result, ErrIncomingMatchConflict
+		}
+		memberIDs = append(memberIDs, id)
+	}
 	if len(memberIDs) == 0 {
 		return result, ErrIncomingMatchConflict
 	}
@@ -324,7 +332,7 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	}
 	result = MatchingLocalPreview{GroupID: groupID, GroupRevision: fence.ActiveRevision, AuthorityRevision: authority.Revision,
 		ProviderReleaseID: intent.ProviderReleaseID, ReleaseTitle: release.Title, ReleaseArtists: release.Artists, Tracks: release.Tracks, Assignments: intent.Assignments,
-		Sources: make([]MatchingLocalSource, 0, len(memberIDs)), OmittedFileMemberIDs: make([]uuid.UUID, 0), LocalCatalog: release}
+		Sources: make([]MatchingLocalSource, 0, len(memberIDs)), OmittedFileMemberIDs: make([]domain.MediaVariantID, 0), LocalCatalog: release}
 	if err := validateMatchingProviderTarget(intent, *release); err != nil {
 		return result, ErrIncomingMatchConflict
 	}
@@ -339,8 +347,8 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
 	}
-	used := map[uuid.UUID]bool{}
-	memberSet := make(map[uuid.UUID]bool, len(memberIDs))
+	used := map[domain.MediaVariantID]bool{}
+	memberSet := make(map[domain.MediaVariantID]bool, len(memberIDs))
 	for _, id := range memberIDs {
 		memberSet[id] = true
 	}
@@ -354,9 +362,9 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	for _, id := range memberIDs {
 		var source MatchingLocalSource
 		source.FileMemberID = id
-		source.SourceMetadataResults = make(map[uuid.UUID]*uuid.UUID)
+		source.SourceMetadataResults = make(map[domain.MediaVariantID]*uuid.UUID)
 		for _, capture := range groupCaptures {
-			if capture.VariantID != id || capture.MediaVariantID == nil {
+			if !capture.VariantID.Equal(&id) || capture.MediaVariantID == nil {
 				continue
 			}
 			if _, exists := source.SourceMetadataResults[*capture.MediaVariantID]; !exists {
@@ -419,8 +427,8 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 // matchingLocalMaterializedSource identifies the exact association and its
 // library position. Only an inserted association belongs to the new apply.
 type matchingLocalMaterializedSource struct {
-	FileMemberID    uuid.UUID
-	MediaVariantID  uuid.UUID
+	FileMemberID    domain.MediaVariantID
+	MediaVariantID  domain.MediaVariantID
 	ProviderTrackID uuid.UUID
 	LocalTrackID    uuid.UUID
 	ReleaseTrackID  uuid.UUID
@@ -432,9 +440,9 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 	if len(preview.Sources) == 0 || len(preview.Sources) != len(preview.Assignments) || len(preview.OmittedFileMemberIDs) != 0 {
 		return uuid.Nil, nil, ErrIncomingMatchConflict
 	}
-	members := make(map[uuid.UUID]bool, len(preview.Sources))
+	members := make(map[domain.MediaVariantID]bool, len(preview.Sources))
 	for _, source := range preview.Sources {
-		if source.FileMemberID == uuid.Nil || len(source.MediaIDs) == 0 || members[source.FileMemberID] {
+		if len(source.MediaIDs) == 0 || members[source.FileMemberID] {
 			return uuid.Nil, nil, ErrIncomingMatchConflict
 		}
 		members[source.FileMemberID] = true
@@ -570,7 +578,7 @@ func requireMatchingRecordingPositions(ctx context.Context, tx bun.Tx, recording
 	return nil
 }
 
-func attachLayoutLocalSource(ctx context.Context, tx bun.Tx, release, localTrack, localRecording uuid.UUID, track MatchingLocalTrack, assignment MatchingLocalAssignment, variant uuid.UUID, metadataID *uuid.UUID, authority materializationAuthority) (matchingLocalMaterializedSource, error) {
+func attachLayoutLocalSource(ctx context.Context, tx bun.Tx, release, localTrack, localRecording uuid.UUID, track MatchingLocalTrack, assignment MatchingLocalAssignment, variant domain.MediaVariantID, metadataID *uuid.UUID, authority materializationAuthority) (matchingLocalMaterializedSource, error) {
 	source := matchingLocalMaterializedSource{
 		FileMemberID: assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID,
 		LocalTrackID: localTrack, MediaVariantID: variant,
@@ -710,7 +718,7 @@ func reactivateMatchingLocalProviderCredits(ctx context.Context, tx bun.Tx, cred
 }
 
 func validateMatchingLocalCaptures(group IncomingGroupingGroup, captures []IncomingGroupingCapture) ([]IncomingGroupingCapture, error) {
-	readyByMember := make(map[uuid.UUID]bool, len(group.Members)+len(group.UnreadyMembers))
+	readyByMember := make(map[domain.IncomingMemberID]bool, len(group.Members)+len(group.UnreadyMembers))
 	for _, id := range group.Members {
 		readyByMember[id] = true
 	}
@@ -724,7 +732,7 @@ func validateMatchingLocalCaptures(group IncomingGroupingGroup, captures []Incom
 	}
 	actual := make([]IncomingGroupingCapture, 0, len(group.Locations))
 	for _, capture := range captures {
-		ready, member := readyByMember[capture.VariantID]
+		ready, member := readyByMember[capture.MemberID()]
 		if !member {
 			continue
 		}
@@ -748,7 +756,7 @@ func validateMatchingLocalCaptures(group IncomingGroupingGroup, captures []Incom
 	return actual, nil
 }
 
-func previewSourceIDs(sources []MatchingLocalSource, memberID uuid.UUID) []uuid.UUID {
+func previewSourceIDs(sources []MatchingLocalSource, memberID domain.MediaVariantID) []domain.MediaVariantID {
 	for _, source := range sources {
 		if source.FileMemberID == memberID {
 			return source.MediaIDs
@@ -757,7 +765,7 @@ func previewSourceIDs(sources []MatchingLocalSource, memberID uuid.UUID) []uuid.
 	return nil
 }
 
-func previewSourceMetadataResultID(sources []MatchingLocalSource, memberID, mediaID uuid.UUID) *uuid.UUID {
+func previewSourceMetadataResultID(sources []MatchingLocalSource, memberID, mediaID domain.MediaVariantID) *uuid.UUID {
 	for _, source := range sources {
 		if source.FileMemberID == memberID {
 			return source.SourceMetadataResults[mediaID]
@@ -771,10 +779,10 @@ func canonicalMatchingLocalIntent(intent MatchingLocalIntent) (MatchingLocalInte
 	if strings.TrimSpace(intent.ExpectedGroupRevision) == "" || intent.ExpectedAuthorityRevision < 0 || len(intent.Assignments) == 0 || intent.ProviderReleaseID == uuid.Nil {
 		return intent, errors.New("local matching intent is invalid")
 	}
-	seenMembers := map[uuid.UUID]bool{}
+	seenMembers := map[domain.MediaVariantID]bool{}
 	for i := range intent.Assignments {
 		assignment := &intent.Assignments[i]
-		if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || seenMembers[assignment.FileMemberID] {
+		if assignment.ProviderTrackID == uuid.Nil || seenMembers[assignment.FileMemberID] {
 			return intent, errors.New("local matching intent is invalid")
 		}
 		seenMembers[assignment.FileMemberID] = true

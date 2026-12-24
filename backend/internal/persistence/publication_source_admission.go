@@ -1,9 +1,9 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -82,9 +83,9 @@ func validatePublicationSourceIdentity(ctx context.Context, tx bun.IDB, source P
 	}
 	var canonical bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_work_variant_identity i
-		JOIN media_variant v ON v.id=i.media_variant_id
-		WHERE i.work_id=? AND v.id=? AND v.size_bytes=? AND COALESCE(encode(v.source_sha256,'hex'),'')=?)`,
-		source.WorkID, frozen.MediaVariantID, frozen.SizeBytes, frozen.SourceSHA256).Scan(ctx, &canonical); err != nil {
+		JOIN media_variant v ON v.source_sha256=i.media_variant_id
+		WHERE i.work_id=? AND v.source_sha256=? AND v.size_bytes=?)`,
+		source.WorkID, frozen.MediaVariantID, frozen.SizeBytes).Scan(ctx, &canonical); err != nil {
 		return fmt.Errorf("admit publication: read canonical source variant: %w", err)
 	}
 	if !canonical {
@@ -94,7 +95,7 @@ func validatePublicationSourceIdentity(ctx context.Context, tx bun.IDB, source P
 	return err
 }
 
-func validateSelectedPublicationSource(ctx context.Context, tx bun.IDB, position, workID, mediaVariantID uuid.UUID) error {
+func validateSelectedPublicationSource(ctx context.Context, tx bun.IDB, position uuid.UUID, workID uuid.UUID, mediaVariantID domain.MediaVariantID) error {
 	var associationID uuid.UUID
 	err := tx.NewRaw(`SELECT association.id FROM release_track position
 		JOIN track_source association ON association.track_id=position.track_id
@@ -110,7 +111,7 @@ func validateSelectedPublicationSource(ctx context.Context, tx bun.IDB, position
 	return nil
 }
 
-func validateReceiptPublicationSource(ctx context.Context, tx bun.IDB, position, workID, mediaVariantID, trackSourceID uuid.UUID) error {
+func validateReceiptPublicationSource(ctx context.Context, tx bun.IDB, position uuid.UUID, workID uuid.UUID, mediaVariantID domain.MediaVariantID, trackSourceID uuid.UUID) error {
 	if trackSourceID == uuid.Nil {
 		return fmt.Errorf("admit publication: receipt association is required: %w", ErrPublicationAdmissionConflict)
 	}
@@ -190,7 +191,7 @@ func readSelectedPublicationProbe(ctx context.Context, tx bun.IDB, frozen Public
 		frozen.WorkID, frozen.ProbeResultID).Scan(ctx, &probe); err != nil {
 		return MediaProbeResult{}, fmt.Errorf("admit publication: read selected probe result: %w", err)
 	}
-	if hex.EncodeToString(probe.SourceSHA256) != frozen.SourceSHA256 || probe.SizeBytes != frozen.SizeBytes || probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion != frozen.AnalysisPolicyVersion || probe.FFProbeVersion == nil || *probe.FFProbeVersion != frozen.FFProbeVersion {
+	if !bytes.Equal(probe.SourceSHA256, frozen.MediaVariantID[:]) || probe.SizeBytes != frozen.SizeBytes || probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion != frozen.AnalysisPolicyVersion || probe.FFProbeVersion == nil || *probe.FFProbeVersion != frozen.FFProbeVersion {
 		return MediaProbeResult{}, fmt.Errorf("admit publication: selected probe provenance does not match frozen analysis")
 	}
 	actual, err := publicationAudioFactsFromProbe(probe, frozen.AudioFacts.StreamIndex)
@@ -316,14 +317,13 @@ func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid
 		JOIN source_location loc ON loc.source_root_id=root.id
 		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
 		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
-		JOIN media_variant variant ON variant.id=identity.media_variant_id AND variant.size_bytes=loc.size_bytes
+		JOIN media_variant variant ON variant.source_sha256=identity.media_variant_id AND variant.size_bytes=loc.size_bytes
 		JOIN source_analysis_step step ON step.work_id=work.id AND step.step='probe' AND step.state='succeeded'
 		JOIN media_probe_result probe ON probe.id=step.success_probe_result_id AND probe.source_sha256 IS NOT DISTINCT FROM variant.source_sha256
 		JOIN track_source association ON association.media_variant_id=identity.media_variant_id
 		JOIN release_track position ON position.track_id=association.track_id
 		LEFT JOIN media_metadata_result metadata ON metadata.id=association.source_metadata_result_id
 		WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=? AND position.id=? AND position.track_id=?
-		AND COALESCE(encode(variant.source_sha256,'hex'),'')=?
 		AND root.status=? AND root.configured_path=? AND root.inventory_path=?
 		AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
 		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?
@@ -331,7 +331,7 @@ func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid
 		AND probe.id=? AND probe.size_bytes=loc.size_bytes AND probe.analysis_policy_version=? AND probe.ffprobe_version=?
 		AND probe.ffprobe_json=?::jsonb AND probe.inspected_at=? AND probe.audio_stream_count=?
 		AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner WHERE owner.work_id=work.id OR owner.source_location_id=loc.id)`
-	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track, frozen.SourceSHA256,
+	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track,
 		SourceRootStatusAvailable, frozen.ConfiguredRootPath, frozen.InventoryRootPath,
 		frozen.RelativePath, frozen.SizeBytes, fileversion.NormalizeMTime(frozen.MTime),
 		frozen.ProbeResultID, frozen.AnalysisPolicyVersion, frozen.FFProbeVersion,

@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -21,18 +22,18 @@ import (
 // MatchingManualAssignment is an explicit member-to-position choice. Medium
 // and Position are one-based, as they are in the persisted review proposal.
 type MatchingManualAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
-	Medium          int       `json:"medium"`
-	Position        int       `json:"position"`
-	TitleOverride   *string   `json:"title_override,omitempty"`
-	ArtistOverrides *[]string `json:"artist_overrides,omitempty"`
+	FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+	ProviderTrackID uuid.UUID             `json:"provider_track_id"`
+	Medium          int                   `json:"medium"`
+	Position        int                   `json:"position"`
+	TitleOverride   *string               `json:"title_override,omitempty"`
+	ArtistOverrides *[]string             `json:"artist_overrides,omitempty"`
 }
 
 // MatchingManualMember describes one whole-group member and any assigned
 // provider position. Unassigned members remain represented in the response.
 type MatchingManualMember struct {
-	FileMemberID uuid.UUID                 `json:"file_member_id"`
+	FileMemberID domain.MediaVariantID     `json:"file_member_id"`
 	Locations    []string                  `json:"locations"`
 	Assignment   *MatchingManualAssignment `json:"assignment,omitempty"`
 }
@@ -65,7 +66,7 @@ type MatchingManualPreview struct {
 	LocalReleaseID     uuid.UUID                   `json:"local_release_id,omitempty"`
 	PreviewDigest      string                      `json:"preview_digest"`
 	Members            []MatchingManualMember      `json:"members"`
-	OmittedMemberIDs   []uuid.UUID                 `json:"omitted_member_ids"`
+	OmittedMemberIDs   []domain.MediaVariantID     `json:"omitted_member_ids"`
 	// ConfirmedSources is set only on a confirmation response, where it records
 	// the exact associations materialized by that transaction. Previews and
 	// receipt replays keep it absent or identical to the stored response.
@@ -80,9 +81,9 @@ type manualProposal struct {
 	Files           []manualProposalFile    `json:"files"`
 }
 type manualProposalFile struct {
-	FileMemberID uuid.UUID       `json:"file_member_id"`
-	RawTags      json.RawMessage `json:"raw_tags"`
-	Diagnostics  json.RawMessage `json:"diagnostics"`
+	FileMemberID domain.MediaVariantID `json:"file_member_id"`
+	RawTags      json.RawMessage       `json:"raw_tags"`
+	Diagnostics  json.RawMessage       `json:"diagnostics"`
 }
 type manualProposalRelease struct {
 	ProviderReleaseID uuid.UUID                `json:"provider_release_id"`
@@ -116,12 +117,12 @@ type manualTrackState struct {
 	Metadata         json.RawMessage `json:"metadata,omitempty"`
 }
 type manualSourceState struct {
-	MemberID       uuid.UUID `json:"member_id"`
-	TrackID        uuid.UUID `json:"track_id"`
-	DecisionMethod string    `json:"decision_method"`
-	Selected       bool      `json:"selected"`
-	Compatible     bool      `json:"compatible"`
-	DecisionOrigin *string   `json:"decision_origin,omitempty"`
+	MemberID       domain.MediaVariantID `json:"member_id"`
+	TrackID        uuid.UUID             `json:"track_id"`
+	DecisionMethod string                `json:"decision_method"`
+	Selected       bool                  `json:"selected"`
+	Compatible     bool                  `json:"compatible"`
+	DecisionOrigin *string               `json:"decision_origin,omitempty"`
 }
 
 // PreviewMatchingManual reads the full persisted evaluation scope and current
@@ -264,7 +265,7 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 }
 
 type manualMatchingTxState struct {
-	currentMembers  map[uuid.UUID]IncomingMatchMemberFence
+	currentMembers  map[domain.MediaVariantID]IncomingMatchMemberFence
 	header          IncomingMatchEvaluationHeader
 	fence           IncomingMatchProviderFence
 	release         catalogdb.MatchingRelease
@@ -303,7 +304,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 		return result, state, ErrIncomingMatchConflict
 	}
 	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: state.header.GroupRevision, Evidence: state.header.EvaluationEvidence, CanonicalDependencies: state.header.CanonicalDependencies}
-	if err := tx.NewRaw(`SELECT file_member_id,work_id,source_sha256 FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &group.Members); err != nil {
+	if err := tx.NewRaw(`SELECT file_member_id,work_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &group.Members); err != nil {
 		return result, state, err
 	}
 	if len(group.Members) == 0 {
@@ -312,7 +313,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	// Resolve execution again under the source locks on both preview and
 	// confirmation. Keep the saved evaluation immutable. The usual prelude
 	// validates the resolved work, active membership and provider fences.
-	ids := make([]uuid.UUID, len(group.Members))
+	ids := make([]domain.MediaVariantID, len(group.Members))
 	for i, member := range group.Members {
 		ids[i] = member.FileMemberID
 	}
@@ -324,7 +325,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 		return result, state, ErrIncomingMatchConflict
 	}
 	group.Members = currentMembers
-	state.currentMembers = make(map[uuid.UUID]IncomingMatchMemberFence, len(currentMembers))
+	state.currentMembers = make(map[domain.MediaVariantID]IncomingMatchMemberFence, len(currentMembers))
 	for _, member := range currentMembers {
 		state.currentMembers[member.FileMemberID] = member
 	}
@@ -434,24 +435,24 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	if err != nil {
 		return result, state, err
 	}
-	memberSet := make(map[uuid.UUID]bool, len(group.Members))
+	memberSet := make(map[domain.MediaVariantID]bool, len(group.Members))
 	for _, m := range group.Members {
 		memberSet[m.FileMemberID] = true
 	}
-	locations := make(map[uuid.UUID][]string)
+	locations := make(map[domain.MediaVariantID][]string)
 	for _, c := range captures {
-		if memberSet[c.VariantID] {
-			locations[c.VariantID] = append(locations[c.VariantID], c.ConfiguredPath+"/"+c.RelativePath)
+		if c.VariantID != nil && memberSet[*c.VariantID] {
+			locations[*c.VariantID] = append(locations[*c.VariantID], c.ConfiguredPath+"/"+c.RelativePath)
 		}
 	}
-	assignmentByMember := make(map[uuid.UUID]MatchingManualAssignment, len(assignments))
+	assignmentByMember := make(map[domain.MediaVariantID]MatchingManualAssignment, len(assignments))
 	for _, a := range assignments {
 		if !memberSet[a.FileMemberID] {
 			return result, state, errors.New("manual matching assignment references a non-member")
 		}
 		assignmentByMember[a.FileMemberID] = a
 	}
-	result = MatchingManualPreview{GroupID: groupID, EvaluationRevision: expectedRevision, ProviderReleaseID: releaseID, Members: make([]MatchingManualMember, 0, len(group.Members)), OmittedMemberIDs: make([]uuid.UUID, 0)}
+	result = MatchingManualPreview{GroupID: groupID, EvaluationRevision: expectedRevision, ProviderReleaseID: releaseID, Members: make([]MatchingManualMember, 0, len(group.Members)), OmittedMemberIDs: make([]domain.MediaVariantID, 0)}
 	result.SelectedRelease = MatchingManualReleaseLayout{
 		ProviderReleaseID: selectedProposal.ProviderReleaseID,
 		ReleaseID:         selectedProposal.ReleaseID,
@@ -537,11 +538,11 @@ func canonicalManualAssignments(in []MatchingManualAssignment) []MatchingManualA
 	return out
 }
 func validateManualAssignments(in []MatchingManualAssignment) error {
-	seen := map[uuid.UUID]bool{}
+	seen := map[domain.MediaVariantID]bool{}
 	titles := map[uuid.UUID]*string{}
 	artists := map[uuid.UUID]*[]string{}
 	for _, a := range in {
-		if a.FileMemberID == uuid.Nil || a.ProviderTrackID == uuid.Nil || a.Medium < 1 || a.Position < 1 || seen[a.FileMemberID] {
+		if a.ProviderTrackID == uuid.Nil || a.Medium < 1 || a.Position < 1 || seen[a.FileMemberID] {
 			return errors.New("manual matching assignments are invalid")
 		}
 		seen[a.FileMemberID] = true
@@ -656,9 +657,9 @@ func readManualCurrentState(ctx context.Context, tx bun.Tx, providerID, releaseI
 // manualConfirmedLink identifies one association whose exact IDs are resolved
 // after it is attached in the confirmation transaction.
 type manualConfirmedLink struct {
-	FileMemberID   uuid.UUID
+	FileMemberID   domain.MediaVariantID
 	LocalTrackID   uuid.UUID
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 }
 
 // resolveManualConfirmedSources reads every attached association back by its
@@ -819,9 +820,9 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		if !ok {
 			return ErrIncomingMatchConflict
 		}
-		var variantID uuid.UUID
+		var variantID domain.MediaVariantID
 		err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, member.WorkID).Scan(ctx, &variantID)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && member.SourceSHA256 != nil && variantID != member.FileMemberID {
+		if errors.Is(err, sql.ErrNoRows) || err == nil && variantID != member.FileMemberID {
 			return ErrIncomingMatchConflict
 		}
 		if err != nil {

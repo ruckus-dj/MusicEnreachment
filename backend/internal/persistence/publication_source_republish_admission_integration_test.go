@@ -161,9 +161,8 @@ func seedSourceRepublishAdmissionFixture(t *testing.T, fixture *firstAdmissionFi
 		if _, err := tx.ExecContext(ctx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,true,true,'manual','{}'::jsonb)`, associationID, trackID, fixture.variantID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`,
-			current.PositionID, current.Epoch, current.Generation, current.RelativePath, string(current.Ownership), string(current.ActualAudio), string(current.ActualMetadata), string(current.ActualAssets), current.QualityPolicyVersion); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe'),?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`,
+			fixture.variantID, fixture.workID, current.PositionID, current.Epoch, current.Generation, current.RelativePath, string(current.Ownership), string(current.ActualAudio), string(current.ActualMetadata), string(current.ActualAssets), current.QualityPolicyVersion); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,?,?,?,?,?,?)`,
@@ -228,7 +227,7 @@ func seedSourceRepublishAdmissionFixture(t *testing.T, fixture *firstAdmissionFi
 				Present: true, PositionID: persistedAuthority.PositionID, Mode: persistedAuthority.Mode,
 				Revision: persistedAuthority.Revision, PublicationEpoch: persistedAuthority.PublicationEpoch,
 				PublicationGeneration: persistedAuthority.PublicationGeneration,
-				SourceLocationID:      persistedAuthority.SourceLocationID, MediaVariantID: persistedAuthority.MediaVariantID,
+				SourceLocationID:      persistedAuthority.SourceLocationID, MediaVariantID: &persistedAuthority.MediaVariantID,
 			},
 			Association:     PublicationRepublishAssociation{ID: selected.AssociationID, LocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID},
 			Lyrics:          PublicationRepublishLyrics{State: "absent", Origin: "none"},

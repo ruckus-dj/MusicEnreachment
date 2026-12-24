@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -153,7 +154,7 @@ func readMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID,
 	if err != nil {
 		return evidence, nil, fmt.Errorf("lock matching layout target: require automatic authority: %w", err)
 	}
-	var members []uuid.UUID
+	var members []domain.MediaVariantID
 	var readyCount int
 	switch {
 	case saved == nil:
@@ -166,7 +167,7 @@ func readMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID,
 		}
 		members, readyCount = activity.ActiveReady, activity.ReadyCount
 	case saved.ActiveGroupRevision != "":
-		members = make([]uuid.UUID, 0, len(saved.Members))
+		members = make([]domain.MediaVariantID, 0, len(saved.Members))
 		for _, member := range saved.Members {
 			members = append(members, member.VariantID)
 		}
@@ -329,13 +330,10 @@ func matchingLayoutTargetReadyCaptures(target automaticArtistTargetCapture) ([]I
 	ready := make([]IncomingGroupingCapture, 0, len(target.Members))
 	seenLocations := make(map[uuid.UUID]struct{})
 	for _, member := range target.Members {
-		if member.VariantID == uuid.Nil {
-			return nil, fmt.Errorf("lock matching layout target: member identity is invalid: %w", ErrIncomingMatchConflict)
-		}
 		locations := make(map[uuid.UUID]IncomingGroupingMemberLocation, len(member.Locations))
 		memberReady := false
 		for _, location := range member.Locations {
-			if location.VariantID != member.VariantID || location.LocationID == uuid.Nil {
+			if location.VariantID != domain.MediaMember(member.VariantID) || location.LocationID == uuid.Nil {
 				return nil, fmt.Errorf("lock matching layout target: member location is invalid: %w", ErrIncomingMatchConflict)
 			}
 			if _, duplicate := locations[location.LocationID]; duplicate {
@@ -345,7 +343,7 @@ func matchingLayoutTargetReadyCaptures(target automaticArtistTargetCapture) ([]I
 		}
 		captures := make(map[uuid.UUID]IncomingGroupingCapture, len(member.Captures))
 		for _, capture := range member.Captures {
-			if capture.VariantID != member.VariantID || capture.LocationID == uuid.Nil {
+			if !capture.VariantID.Equal(&member.VariantID) || capture.LocationID == uuid.Nil {
 				return nil, fmt.Errorf("lock matching layout target: member capture is invalid: %w", ErrIncomingMatchConflict)
 			}
 			if _, duplicate := captures[capture.LocationID]; duplicate {
@@ -390,7 +388,7 @@ func matchingLayoutTargetReadyCaptures(target automaticArtistTargetCapture) ([]I
 }
 
 func matchingLayoutTargetLocationMatches(location IncomingGroupingMemberLocation, capture IncomingGroupingCapture) bool {
-	return location.VariantID == capture.VariantID &&
+	return location.VariantID == capture.MemberID() &&
 		location.RootID == capture.RootID &&
 		location.WorkID == capture.WorkID &&
 		location.LocationID == capture.LocationID &&

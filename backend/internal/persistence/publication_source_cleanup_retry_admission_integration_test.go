@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -127,8 +128,8 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	} else if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatalf("restore source facts affected %d rows: %v", rows, err)
 	}
-	var mediaVariantID uuid.UUID
-	if err := fixture.db.NewRaw(`SELECT (source_snapshot->>'media_variant_id')::uuid FROM source_cleanup_item WHERE id=?`, itemID).Scan(ctx, &mediaVariantID); err != nil {
+	var mediaVariantID domain.MediaVariantID
+	if err := fixture.db.NewRaw(`SELECT decode(source_snapshot->>'media_variant_id','hex') FROM source_cleanup_item WHERE id=?`, itemID).Scan(ctx, &mediaVariantID); err != nil {
 		t.Fatal(err)
 	}
 	var links []struct {

@@ -6,13 +6,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestSelectMatchingLayout(t *testing.T) {
-	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	second := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	first := domain.MediaVariantID{1}
+	second := domain.MediaVariantID{2}
 	root := uuid.MustParse("00000000-0000-0000-0000-000000000010")
 
 	base := func(releases ...string) MatchingGroupEvaluationInput {

@@ -8,12 +8,13 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
 type MatchingDiagnosticDatabaseRow struct {
 	Kind       string
-	Members    []uuid.UUID
+	Members    []domain.MediaVariantID
 	Evidence   json.RawMessage
 	Artist     *CurrentArtistCalculationInput
 	Historical bool
@@ -100,7 +101,7 @@ func readHistoricalArtistDiagnosticInput(
 	ctx context.Context,
 	tx bun.Tx,
 	header IncomingMatchEvaluationHeader,
-	members []uuid.UUID,
+	members []domain.MediaVariantID,
 ) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: header.GroupID}
 	saved := header.CurrentArtistInput

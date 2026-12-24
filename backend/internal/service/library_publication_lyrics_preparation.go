@@ -77,7 +77,7 @@ func publicationLyricsLookupKey(
 	encoded, err := json.Marshal(publicationLyricsLookupIntent{
 		Version: 1, ReleaseID: releaseID, PositionID: positionID,
 		CurrentGeneration: current.Record.Generation, SourceAuthorityRevision: current.SourceAuthority.Revision,
-		AssociationID: selected.AssociationID, CanonicalSourceSHA256: digestString(selected.CanonicalSourceSHA256),
+		AssociationID: selected.AssociationID, CanonicalSourceSHA256: selected.Selection.MediaVariantID.String(),
 		Lookup: lookup,
 	})
 	if err != nil {
@@ -130,7 +130,7 @@ func (service *LibraryPublications) ensurePublicationLyricsPreparation(ctx conte
 		CurrentGeneration:       prepared.Snapshot.Library.Current.Record.Generation,
 		SourceAuthorityRevision: prepared.Authority.Revision,
 		AssociationID:           prepared.Selected.AssociationID,
-		CanonicalSourceSHA256:   append([]byte{}, prepared.Selected.CanonicalSourceSHA256...),
+		CanonicalSourceSHA256:   append([]byte{}, prepared.Selected.Selection.MediaVariantID[:]...),
 		Lookup:                  prepared.LyricsLookup,
 		SourceTags:              cloneTagMap(prepared.Selected.Input.AnalysedMetadata.Tags),
 	}, service.river, publication.LyricsPreparationArgs{OperationID: operationID}, nil)

@@ -197,12 +197,12 @@ func TestMatchingTargetFenceDeliveryRejectsChangedCapturedSourcePostgreSQL(t *te
 	var consistent bool
 	if err := fixture.db.NewRaw(`SELECT t.group_id, bool_and(
    r.immutable_plan->>'target_capture_digest'=encode(t.target_capture_digest,'hex')
-   AND (c->>'VariantID')::uuid=(m->>'variant_id')::uuid
-   AND (c->>'SourceSHA256') IS NOT DISTINCT FROM encode(v.source_sha256,'hex'))
+   AND (c->>'VariantID')=(m->>'variant_id')
+   AND (c->>'VariantID') IS NOT DISTINCT FROM encode(v.source_sha256,'hex'))
    FROM matching_run_target t JOIN matching_run r ON r.id=t.run_id
    CROSS JOIN LATERAL jsonb_array_elements(t.target_capture->'members') m
    CROSS JOIN LATERAL jsonb_array_elements(m->'captures') c
-   LEFT JOIN media_variant v ON v.id=(m->>'variant_id')::uuid
+   LEFT JOIN media_variant v ON v.source_sha256=decode(m->>'variant_id','hex')
    WHERE t.run_id=? GROUP BY t.group_id`, fixture.runID).Scan(fixture.ctx, &groupID, &consistent); err != nil || !consistent {
 		t.Fatalf("target capture, source and immutable plan disagree: %v", err)
 	}
@@ -241,7 +241,7 @@ func TestMatchingTargetFenceDeliveryRejectsChangedCapturedSourcePostgreSQL(t *te
 	// A valid observation UUID from another source must never supply audio evidence.
 	grouping := persistence.NewIncomingGroupingRepository(fixture.db)
 	captures, err := grouping.CurrentCaptures(fixture.ctx)
-	if err != nil || len(captures) != 2 || captures[0].ProbeWinner == nil || captures[1].ProbeWinner == nil || captures[0].SourceSHA256.Equal(captures[1].SourceSHA256) {
+	if err != nil || len(captures) != 2 || captures[0].ProbeWinner == nil || captures[1].ProbeWinner == nil || captures[0].VariantID.Equal(captures[1].VariantID) {
 		t.Fatalf("expected two distinct sources with probe results: %v", err)
 	}
 	if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE source_analysis_step SET success_probe_result_id=? WHERE work_id=? AND step='probe'`, *captures[1].ProbeWinner, captures[0].WorkID); err != nil {

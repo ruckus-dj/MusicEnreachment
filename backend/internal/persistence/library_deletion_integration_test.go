@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -57,7 +58,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	targetRecording, sharedRecording := uuid.New(), uuid.New()
 	artistID, foreignPrimaryArtistID := uuid.New(), uuid.New()
 	providerID, providerReleaseID, providerRecordingID, providerTrackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	targetVariant, sharedVariant := uuid.New(), uuid.New()
+	targetVariant, sharedVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	targetSourceID, sharedSourceID := uuid.New(), uuid.New()
 	targetGeneration, foreignGeneration := uuid.New(), uuid.New()
 	sharedDirectoryClaim, targetFileClaim, foreignFileClaim := uuid.New(), uuid.New(), uuid.New()
@@ -89,12 +90,12 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 			{`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,0,0,'1')`, []any{providerTrackID, providerID, providerReleaseID, providerRecordingID}},
 			{testpostgres.ManualBindingSQL("track", 1), []any{providerID, providerTrackID, targetTrack}},
 			{testpostgres.ManualBindingSQL("recording", 1), []any{providerID, providerRecordingID, targetRecording}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{targetVariant}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{sharedVariant}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, []any{targetVariant}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, []any{sharedVariant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, []any{targetSourceID, targetTrack, targetVariant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,false,true,'manual','{}'::jsonb)`, []any{sharedSourceID, foreignTrack, sharedVariant}},
-			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/target.flac','{"version":1,"identity":{"size_bytes":11,"mtime":20}}','{}','{}','{}',1,now())`, []any{targetPosition, epoch, targetGeneration}},
-			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'root/foreign.flac','{"version":1,"identity":{"size_bytes":12,"mtime":20}}','{}','{}','{}',1,now())`, []any{foreignPosition, epoch, foreignGeneration}},
+			{testpostgres.PublicationSourceCTE + `INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'root/target.flac','{"version":1,"identity":{"size_bytes":11,"mtime":20}}','{}','{}','{}',1,now())`, []any{targetPosition, epoch, targetGeneration}},
+			{testpostgres.PublicationSourceCTE + `INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'root/foreign.flac','{"version":1,"identity":{"size_bytes":12,"mtime":20}}','{}','{}','{}',1,now())`, []any{foreignPosition, epoch, foreignGeneration}},
 		} {
 			if _, err := tx.ExecContext(ctx, query.sql, query.args...); err != nil {
 				return err
@@ -417,7 +418,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		{`SELECT count(*) FROM provider_local_recording WHERE local_recording_id=?`, []any{targetRecording}, &orphanRecordingMappings},
 		{`SELECT count(*) FROM track_source WHERE id=?`, []any{targetSourceID}, &orphanSources},
 		{`SELECT count(*) FROM track_source WHERE id=?`, []any{sharedSourceID}, &retainedSource},
-		{`SELECT count(*) FROM media_variant WHERE id IN (?,?)`, []any{targetVariant, sharedVariant}, &retainedMediaVariant},
+		{`SELECT count(*) FROM media_variant WHERE source_sha256 IN (?,?)`, []any{targetVariant, sharedVariant}, &retainedMediaVariant},
 		{`SELECT count(*) FROM provider_release_track WHERE id=?`, []any{providerTrackID}, &retainedProviderRows},
 		{`SELECT count(*) FROM provider_recording WHERE id=?`, []any{providerRecordingID}, &retainedProviderRecording},
 	} {
@@ -600,8 +601,7 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		{artistTargetPosition, artistTargetGeneration, "artist-root/one.flac", 13},
 		{artistTargetPosition2, artistTargetGeneration2, "artist-root/two.flac", 14},
 	} {
-		if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,?::text,jsonb_build_object('version',1,'identity',jsonb_build_object('size_bytes',?::bigint,'mtime',20)), '{}','{}','{}',1,now())`, publication.positionID, epoch,
+		if _, err := db.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?::text,jsonb_build_object('version',1,'identity',jsonb_build_object('size_bytes',?::bigint,'mtime',20)), '{}','{}','{}',1,now())`, publication.positionID, epoch,
 			publication.generation, publication.path, publication.bytes).Exec(ctx); err != nil {
 			t.Fatalf("seed artist CURRENT publication %s: %v", publication.positionID, err)
 		}

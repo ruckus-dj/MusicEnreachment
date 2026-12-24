@@ -24,8 +24,8 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	guard := f.guard
 	source := sha256.Sum256([]byte("original audio"))
 	probeID := uuid.New()
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-		VALUES (?,14,?,now(),'SHA-256'),(?,14,?,now(),'SHA-256')`, uuid.New(), source[:], uuid.New(), make([]byte, sha256.Size)); err != nil {
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+		VALUES (14,?,now(),'SHA-256'),(14,?,now(),'SHA-256')`, source[:], make([]byte, sha256.Size)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_probe_result(id,size_bytes,source_sha256,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at) VALUES (?,14,?,'7.1','{}',1,'{}',now())`, probeID, source[:]); err != nil {
@@ -47,7 +47,7 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if err := setSource(source[:], &missing); deliverydiagnostic.SQLStateOf(err) != "23503" {
 		t.Fatalf("CURRENT accepted an unknown probe: %v", err)
 	}
-	if err := setSource(source[:], nil); deliverydiagnostic.SQLStateOf(err) != "23514" {
+	if err := setSource(source[:], nil); deliverydiagnostic.SQLStateOf(err) != "23502" {
 		t.Fatalf("CURRENT accepted an incomplete source pair: %v", err)
 	}
 	if err := setSource(source[:], &probeID); err != nil {

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -79,7 +78,7 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationInput, scored CurrentFallbackLayout) (persistence.CurrentFallbackCalculationResult, error) {
 	layout := scored.Layout
 	result := persistence.CurrentFallbackCalculationResult{
-		MemberIDs: []uuid.UUID{},
+		MemberIDs: []domain.MediaVariantID{},
 		Witness: persistence.CurrentFallbackInputV1{
 			ActiveGroupRevision: input.Target.Witness.ActiveGroupRevision,
 			TargetSHA256:        input.Target.Witness.TargetSHA256, PlanSHA256: input.PlanSHA256,

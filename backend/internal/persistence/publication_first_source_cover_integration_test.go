@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -51,9 +52,9 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 				return err
 			}
 			addCandidate := func(ctx context.Context, result uuid.UUID) error {
-				variant := uuid.New()
+				variant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 				return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-					if _, err := tx.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant); err != nil {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, variant); err != nil {
 						return err
 					}
 					if _, err := tx.ExecContext(ctx, `INSERT INTO media_metadata_result

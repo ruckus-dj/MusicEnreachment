@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -20,7 +21,7 @@ type LibraryCatalogRequest struct {
 	// by the caller's read-only observation, keyed by position. It is separate
 	// from AvailablePositionIDs, which preserves the position-level
 	// audio_available semantics.
-	AvailableSourceVariantIDs map[uuid.UUID]map[uuid.UUID]bool
+	AvailableSourceVariantIDs map[uuid.UUID]map[domain.MediaVariantID]bool
 	ArtistID, ReleaseID       *uuid.UUID
 }
 
@@ -150,8 +151,8 @@ type LibraryCatalogPosition struct {
 	SourceVariantCount int                           `json:"source_variant_count" bun:"-"`
 	// AvailableSourceVariantCount is optional because the shared position shape
 	// is also used where the caller does not observe source variants.
-	AvailableSourceVariantCount *int       `json:"available_source_variant_count" bun:"-"`
-	SelectedMediaVariantID      *uuid.UUID `json:"selected_media_variant_id" bun:"-"`
+	AvailableSourceVariantCount *int                   `json:"available_source_variant_count" bun:"-"`
+	SelectedMediaVariantID      *domain.MediaVariantID `json:"selected_media_variant_id" bun:"-"`
 	// SelectedSourceLocations carries the stored locations of the selected
 	// source for callers decoding its fresh probe observation. It is internal
 	// and never serialized.
@@ -412,16 +413,16 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 				}
 			}
 			type positionData struct {
-				PositionID       uuid.UUID       `bun:"position_id"`
-				SourceCount      int             `bun:"source_variant_count"`
-				SourceVariantIDs json.RawMessage `bun:"source_variant_ids"`
-				SelectedID       *uuid.UUID      `bun:"selected_media_variant_id"`
-				Publication      json.RawMessage `bun:"publication"`
+				PositionID       uuid.UUID              `bun:"position_id"`
+				SourceCount      int                    `bun:"source_variant_count"`
+				SourceVariantIDs json.RawMessage        `bun:"source_variant_ids"`
+				SelectedID       *domain.MediaVariantID `bun:"selected_media_variant_id"`
+				Publication      json.RawMessage        `bun:"publication"`
 			}
 			var data []positionData
 			if err := tx.NewRaw(`SELECT rt.id AS position_id,(SELECT count(*) FROM track_source ts WHERE ts.track_id=rt.track_id) AS source_variant_count,
-				CASE WHEN ? THEN (SELECT jsonb_agg(ts.media_variant_id) FROM track_source ts WHERE ts.track_id=rt.track_id) END AS source_variant_ids,
-				(SELECT mv.id FROM track_source ts JOIN media_variant mv ON mv.id=ts.media_variant_id WHERE ts.track_id=rt.track_id AND ts.selected ORDER BY mv.id LIMIT 1) AS selected_media_variant_id,
+				CASE WHEN ? THEN (SELECT jsonb_agg(encode(ts.media_variant_id,'hex')) FROM track_source ts WHERE ts.track_id=rt.track_id) END AS source_variant_ids,
+				(SELECT mv.source_sha256 FROM track_source ts JOIN media_variant mv ON mv.source_sha256=ts.media_variant_id WHERE ts.track_id=rt.track_id AND ts.selected ORDER BY mv.source_sha256 LIMIT 1) AS selected_media_variant_id,
 				(SELECT jsonb_build_object('epoch',tp.epoch,'generation',tp.generation,'relative_path',tp.relative_path,'validated_at',tp.validated_at,'matching_confidence',tp.matching_confidence,'audio',tp.actual_audio->'facts') FROM track_publication tp WHERE tp.position_id=rt.id) AS publication
 				FROM release_track rt WHERE rt.id IN (?)`, request.AvailableSourceVariantIDs != nil, bun.List(positionIDs)).Scan(ctx, &data); err != nil {
 				return fmt.Errorf("read library position availability: %w", err)
@@ -430,8 +431,8 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 			for i := range rows {
 				positionIndex[rows[i].ID] = i
 			}
-			selectedVariantIDs := make([]uuid.UUID, 0, len(data))
-			seenSelected := make(map[uuid.UUID]struct{}, len(data))
+			selectedVariantIDs := make([]domain.MediaVariantID, 0, len(data))
+			seenSelected := make(map[domain.MediaVariantID]struct{}, len(data))
 			for _, value := range data {
 				i, ok := positionIndex[value.PositionID]
 				if !ok {
@@ -442,7 +443,7 @@ func (repository *LibraryRepository) ReadLibraryPositions(ctx context.Context, r
 					// Intersect the caller's live observation with the page
 					// snapshot so a link replaced between observation and read
 					// cannot inflate the count or exceed source_variant_count.
-					var sourceVariantIDs []uuid.UUID
+					var sourceVariantIDs []domain.MediaVariantID
 					if len(value.SourceVariantIDs) > 0 && string(value.SourceVariantIDs) != "null" {
 						if err := json.Unmarshal(value.SourceVariantIDs, &sourceVariantIDs); err != nil {
 							return fmt.Errorf("decode library position source variants: %w", err)

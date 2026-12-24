@@ -19,7 +19,7 @@ func recordSourceCleanupCompletion(ctx context.Context, tx bun.IDB, source publi
 	}
 	mtime, err := time.Parse(time.RFC3339Nano, source.Mtime)
 	mtime = fileversion.NormalizeMTime(mtime)
-	if err != nil || mtime.IsZero() || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil || source.SourceLocationID == uuid.Nil || source.MediaVariantID == uuid.Nil || source.ConfiguredPath == "" || source.InventoryPath == "" || source.RelativePath == "" || source.SizeBytes < 0 {
+	if err != nil || mtime.IsZero() || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil || source.SourceLocationID == uuid.Nil || source.ConfiguredPath == "" || source.InventoryPath == "" || source.RelativePath == "" || source.SizeBytes < 0 {
 		return fmt.Errorf("record source cleanup completion: invalid source identity")
 	}
 	_, err = tx.NewRaw(`INSERT INTO source_cleanup_completion

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -86,7 +87,7 @@ type LibraryPositionPublication struct {
 }
 
 type LibraryTrackSourceDetail struct {
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 	Selected       bool
 	Compatible     bool
 	DecisionMethod string
@@ -343,8 +344,8 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			FROM track_source WHERE track_id IN (?) ORDER BY track_id,media_variant_id`, bun.List(trackIDs)).Scan(ctx, &sources); err != nil {
 			return fmt.Errorf("read library release track sources: %w", err)
 		}
-		variantIDs := make([]uuid.UUID, 0, len(sources))
-		selectedVariantIDs := make([]uuid.UUID, 0, len(sources))
+		variantIDs := make([]domain.MediaVariantID, 0, len(sources))
+		selectedVariantIDs := make([]domain.MediaVariantID, 0, len(sources))
 		for _, source := range sources {
 			variantIDs = append(variantIDs, source.MediaVariantID)
 			if source.Selected {
@@ -382,7 +383,7 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 						continue
 					}
 					result.AudioCandidates = append(result.AudioCandidates, LibraryCatalogAudioCandidate{
-						PositionID: track.ID, VariantID: source.MediaVariantID,
+						PositionID: track.ID, VariantID: &source.MediaVariantID,
 						RootPath: location.RootConfiguredPath, RelativePath: location.RelativePath,
 						SizeBytes: location.SizeBytes, MTime: location.Mtime.Time, Kind: "source",
 					})

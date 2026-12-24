@@ -80,7 +80,7 @@ func checkCatalogGraph(t *testing.T, provider catalog.CatalogProvider, result ca
 func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist(t *testing.T) {
 	t.Parallel()
 	root := uuid.New()
-	firstFile, secondFile := uuid.New(), uuid.New()
+	firstFile, secondFile := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	captures := []persistence.IncomingGroupingCapture{
 		matchingLayoutRecheckCapture(firstFile, root, "One", 1),
 		matchingLayoutRecheckCapture(secondFile, root, "Two", 2),
@@ -149,11 +149,11 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 		stage.Stage.ProviderReleaseID == nil || *stage.Stage.ProviderReleaseID != rankedReleaseIDs[0] {
 		t.Fatalf("selected layout = %+v, want complete release %s", stage.Stage.Decision, rankedReleaseIDs[0])
 	}
-	expectedTracks := map[uuid.UUID]uuid.UUID{firstFile: firstTrack, secondFile: secondTrack}
+	expectedTracks := map[domain.MediaVariantID]uuid.UUID{firstFile: firstTrack, secondFile: secondTrack}
 	if len(stage.Stage.Assignments) != len(expectedTracks) {
 		t.Fatalf("selected layout has %d assignments, want %d", len(stage.Stage.Assignments), len(expectedTracks))
 	}
-	gotTracks := make(map[uuid.UUID]uuid.UUID, len(stage.Stage.Assignments))
+	gotTracks := make(map[domain.MediaVariantID]uuid.UUID, len(stage.Stage.Assignments))
 	for _, assignment := range stage.Stage.Assignments {
 		gotTracks[assignment.FileMemberID] = assignment.ProviderTrackID
 	}
@@ -164,7 +164,7 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	if err != nil {
 		t.Fatal(err)
 	}
-	ready := []uuid.UUID{firstFile, secondFile}
+	ready := []domain.MediaVariantID{firstFile, secondFile}
 	projection := []catalogdb.MatchingRelease{layouts[rankedReleaseIDs[0]]}
 	if err := sealed.Validate(0.99, ready, projection); err != nil {
 		t.Fatalf("validate exact selected layout: %v", err)

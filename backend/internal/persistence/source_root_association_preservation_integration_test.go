@@ -42,10 +42,10 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL
 	if err := NewSourceInventoryRepository(f.db).CreateSourceRoot(ctx, alternateRoot); err != nil {
 		t.Fatalf("create alternative source root: %v", err)
 	}
-	variantIDs := []uuid.UUID{uuid.New(), uuid.New()}
+	variantIDs := []domain.MediaVariantID{{1}, {2}}
 	locationIDs := []uuid.UUID{uuid.New(), uuid.New()}
 	for i, variantID := range variantIDs {
-		variant := &SourceMediaVariant{ID: variantID, SizeBytes: int64(20 + i)}
+		variant := &SourceMediaVariant{ID: variantID, SHA256CalculatedAt: new(time.Now()), SHA256Algorithm: new("sha256"), SizeBytes: int64(20 + i)}
 		if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 			t.Fatalf("insert source media variant %s: %v", variantID, err)
 		}
@@ -91,13 +91,12 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL
 	// an unselected association. Root cleanup is bounded to the variants this root
 	// owned, so this association must survive and neither the SHA variant nor the
 	// link may be swept globally.
-	unrelatedVariantID := uuid.New()
-	unrelatedDigest := []byte(strings.ReplaceAll(uuid.NewString(), "-", ""))
+	unrelatedVariantID := domain.MediaVariantID{3}
 	unrelatedCalculatedAt := time.Now().UTC()
 	unrelatedAlgorithm := "sha256"
 	unrelatedOperationID := uuid.New()
 	unrelatedVariant := &SourceMediaVariant{
-		ID: unrelatedVariantID, SizeBytes: 40, SourceSHA256: unrelatedDigest,
+		ID: unrelatedVariantID, SizeBytes: 40,
 		SHA256CalculatedAt: &unrelatedCalculatedAt, SHA256Algorithm: &unrelatedAlgorithm,
 		SHA256AppliedOperationID: &unrelatedOperationID,
 	}
@@ -139,7 +138,7 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL
 		t.Fatalf("unrelated locationless association after deletion = %d, %v; want 1 retained", unrelatedAssociationCount, err)
 	}
 	var unrelatedVariantCount int
-	if err := f.db.NewRaw(`SELECT count(*) FROM media_variant WHERE id=?`, unrelatedVariantID).Scan(ctx, &unrelatedVariantCount); err != nil || unrelatedVariantCount != 1 {
+	if err := f.db.NewRaw(`SELECT count(*) FROM media_variant WHERE source_sha256=?`, unrelatedVariantID).Scan(ctx, &unrelatedVariantCount); err != nil || unrelatedVariantCount != 1 {
 		t.Fatalf("unrelated sha variant after deletion = %d, %v; want 1 retained", unrelatedVariantCount, err)
 	}
 	var operationCountAfter, riverJobCountAfter int
@@ -178,13 +177,13 @@ func TestDeleteSourceRootRollsBackAssociationsWhenGroupingInvalidationFailsPostg
 	if err := f.db.NewRaw(`SELECT track_id FROM release_track WHERE id=?`, f.guard.ExpectedPositionID).Scan(ctx, &trackID); err != nil {
 		t.Fatal(err)
 	}
-	rootID, variantID := uuid.New(), uuid.New()
+	rootID, variantID := uuid.New(), domain.MediaVariantID{1}
 	rootPath := filepath.Clean(t.TempDir())
 	root := &SourceRoot{ID: rootID, ConfiguredPath: rootPath, DisplayName: "rollback", ProcessingMode: "in_place", Status: SourceRootStatusAvailable}
 	if err := NewSourceInventoryRepository(f.db).CreateSourceRoot(ctx, root); err != nil {
 		t.Fatal(err)
 	}
-	variant := &SourceMediaVariant{ID: variantID, SizeBytes: 5}
+	variant := &SourceMediaVariant{ID: variantID, SHA256CalculatedAt: new(time.Now()), SHA256Algorithm: new("sha256"), SizeBytes: 5}
 	if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -244,7 +243,7 @@ $$`, functionName, rootID, association.ID)
 	if err := f.db.NewRaw(`SELECT selected FROM track_source WHERE id=?`, association.ID).Scan(ctx, &selectedAfter); err != nil || !selectedAfter {
 		t.Fatalf("association after rolled-back deletion selected=%v, %v; want selected and retained", selectedAfter, err)
 	}
-	if err := f.db.NewRaw(`SELECT count(*) FROM media_variant WHERE id=?`, variantID).Scan(ctx, &count); err != nil || count != 1 {
+	if err := f.db.NewRaw(`SELECT count(*) FROM media_variant WHERE source_sha256=?`, variantID).Scan(ctx, &count); err != nil || count != 1 {
 		t.Fatalf("variant after rolled-back deletion = %d, %v; want retained", count, err)
 	}
 }
@@ -257,13 +256,13 @@ func TestDeleteSourceRootWrongConfirmationLeavesLibraryAssociationsPostgreSQL(t 
 	if err := f.db.NewRaw(`SELECT track_id FROM release_track WHERE id=?`, f.guard.ExpectedPositionID).Scan(ctx, &trackID); err != nil {
 		t.Fatal(err)
 	}
-	rootID, variantID := uuid.New(), uuid.New()
+	rootID, variantID := uuid.New(), domain.MediaVariantID{1}
 	rootPath := filepath.Clean(t.TempDir())
 	root := &SourceRoot{ID: rootID, ConfiguredPath: rootPath, DisplayName: "confirmation", ProcessingMode: "in_place", Status: SourceRootStatusAvailable}
 	if err := NewSourceInventoryRepository(f.db).CreateSourceRoot(ctx, root); err != nil {
 		t.Fatal(err)
 	}
-	variant := &SourceMediaVariant{ID: variantID, SizeBytes: 5}
+	variant := &SourceMediaVariant{ID: variantID, SHA256CalculatedAt: new(time.Now()), SHA256Algorithm: new("sha256"), SizeBytes: 5}
 	if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -304,8 +303,8 @@ func TestDeleteSourceRootKeepsAssociationWithSurvivingRootLocationPostgreSQL(t *
 			t.Fatalf("create source root %d: %v", i, err)
 		}
 	}
-	variantID := uuid.New()
-	variant := &SourceMediaVariant{ID: variantID, SizeBytes: 5}
+	variantID := domain.MediaVariantID{1}
+	variant := &SourceMediaVariant{ID: variantID, SHA256CalculatedAt: new(time.Now()), SHA256Algorithm: new("sha256"), SizeBytes: 5}
 	if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

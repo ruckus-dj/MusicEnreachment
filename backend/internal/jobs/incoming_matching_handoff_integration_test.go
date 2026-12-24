@@ -18,6 +18,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -200,7 +201,7 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	// A stale automatic result must never be written. Its random member makes
 	// the result identifiable if a failed CAS still left it in the projection.
 	stale := persistence.IncomingGroupingGroup{
-		ID: uuid.New(), Revision: "stale-grouping-pass", Members: []uuid.UUID{uuid.New()},
+		ID: uuid.New(), Revision: "stale-grouping-pass", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{1})},
 	}
 	computing, releaseCompute := make(chan struct{}), make(chan struct{})
 	firstDispatch, releaseDispatch := make(chan struct{}), make(chan struct{})

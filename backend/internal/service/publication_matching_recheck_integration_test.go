@@ -172,8 +172,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			digest := sha256.Sum256(original)
 			size, mtime := info.Size(), info.ModTime().UnixMicro()
 			identity := persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: hex.EncodeToString(digest[:])}
-			exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-				VALUES (?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`, position, attempt.Epoch, generation, predecessorPath,
+			exec(`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`, input.Audio.MediaVariantID, input.Audio.ProbeResultID, position, attempt.Epoch, generation, predecessorPath,
 				encode(persistence.PublicationCurrentOwnership{Version: 1, Identity: identity}),
 				encode(persistence.PublicationCurrentAudio{Version: 1, Facts: input.Audio.AudioFacts}),
 				encode(persistence.PublicationCommitMetadata{Version: 1, Tags: capture.Tags}), encode(assets), input.QualityPolicyVersion)
@@ -195,7 +194,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'matching_apply_v1','succeeded','succeeded','{}',now())`, applied)
 			exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
 				VALUES (?,?,'publishing',now(),jsonb_build_object('version',1,'sources',jsonb_build_array(jsonb_build_object(
-					'release_track_id',?::uuid,'local_track_id',?::uuid,'track_source_id',?::uuid,'media_variant_id',?::uuid,'track_source_inserted',true))))`,
+					'release_track_id',?::uuid,'local_track_id',?::uuid,'track_source_id',?::uuid,'media_variant_id',encode(?::bytea,'hex'),'track_source_inserted',true))))`,
 				recheck, applied, position, track, association, input.Audio.MediaVariantID)
 			witness := persistence.PublicationCurrentWitness{Generation: generation, RelativePath: predecessorPath,
 				Ownership: identity, AudioFacts: input.Audio.AudioFacts, Assets: assets, Tags: capture.Tags}

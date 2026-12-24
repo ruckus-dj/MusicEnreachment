@@ -61,7 +61,7 @@ func TestCurrentArtistScoringTagsUseCorrectedValuesNotReportMetadata(t *testing.
 func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *testing.T) {
 	t.Parallel()
 	first := IncomingGroupingCapture{
-		VariantID: uuid.UUID{1}, LocationID: uuid.UUID{2}, WorkID: uuid.UUID{3},
+		VariantID: &domain.MediaVariantID{1}, LocationID: uuid.UUID{2}, WorkID: uuid.UUID{3},
 		RelativePath: "edition/one.flac", CaptureAnalysisID: new(uuid.UUID{4}),
 		MetadataWinner: new(uuid.UUID{4}), ProbeWinner: new(uuid.UUID{5}), Ready: true,
 		Tags:               json.RawMessage(`{"ALBUM":["Album"],"TRACKNUMBER":["01"]}`),
@@ -96,7 +96,7 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		"algorithm":   func(c *IncomingGroupingCapture) { c.FingerprintAlgorithmID = new(int16(2)) },
 		"fpcalc":      func(c *IncomingGroupingCapture) { c.FingerprintVersion = new("other") },
 		"parser":      func(c *IncomingGroupingCapture) { c.FingerprintParserVersion = new(2) },
-		"source":      func(c *IncomingGroupingCapture) { c.SourceSHA256 = &domain.MediaVariantID{} },
+		"source":      func(c *IncomingGroupingCapture) { c.VariantID = &domain.MediaVariantID{} },
 	} {
 		changed := second
 		change(&changed)
@@ -108,8 +108,8 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 	input := CurrentArtistCalculationInput{
 		GroupID: uuid.UUID{12}, Captures: []IncomingGroupingCapture{first, second},
 		Locations: []IncomingGroupingMemberLocation{
-			{VariantID: first.VariantID, LocationID: first.LocationID, WorkID: first.WorkID, RelativePath: first.RelativePath, Mtime: time.Unix(1, 0)},
-			{VariantID: second.VariantID, LocationID: second.LocationID, WorkID: second.WorkID, RelativePath: second.RelativePath, Mtime: time.Unix(1, 0)},
+			{VariantID: first.MemberID(), LocationID: first.LocationID, WorkID: first.WorkID, RelativePath: first.RelativePath, Mtime: time.Unix(1, 0)},
+			{VariantID: second.MemberID(), LocationID: second.LocationID, WorkID: second.WorkID, RelativePath: second.RelativePath, Mtime: time.Unix(1, 0)},
 		},
 	}
 	read := func() (string, []IncomingGroupingCapture) {
@@ -147,7 +147,6 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		{"effective duration", func(c *IncomingGroupingCapture) {
 			c.ProbeResult = json.RawMessage(`{"format":{"duration":2},"streams":[{"codec_type":"audio"}]}`)
 		}},
-		{"source content", func(c *IncomingGroupingCapture) { c.SourceSHA256 = &domain.MediaVariantID{1} }},
 	} {
 		t.Run(conflict.name, func(t *testing.T) {
 			conflict.edit(&input.Captures[1])

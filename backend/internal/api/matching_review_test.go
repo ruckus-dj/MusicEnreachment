@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -24,7 +25,7 @@ func (reader *matchingReviewHTTPReader) GetReviewSnapshot(context.Context, uuid.
 }
 
 func TestMatchingReviewRegisteredRouteReadsSavedSnapshotAndValidatesGroupID(t *testing.T) {
-	groupID, memberID, trackID := uuid.New(), uuid.New(), uuid.New()
+	groupID, memberID, trackID := uuid.New(), domain.MediaVariantID{2}, uuid.New()
 	proposal, err := json.Marshal(map[string]any{
 		"review_proposal": map[string]any{"version": 1, "group_id": groupID, "files": []any{map[string]any{
 			"file_member_id": memberID, "raw_tags": map[string][]string{}, "diagnostics": []any{},
@@ -35,7 +36,7 @@ func TestMatchingReviewRegisteredRouteReadsSavedSnapshotAndValidatesGroupID(t *t
 	}
 	reader := &matchingReviewHTTPReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "saved-revision", EvaluationEvidence: proposal},
-		Members: []uuid.UUID{memberID},
+		Members: []domain.MediaVariantID{memberID},
 		AutomaticHistory: &persistence.IncomingMatchAutomaticHistory{
 			Revision: "older-automatic-revision", Status: "no_results",
 			Stages: []persistence.IncomingMatchAutomaticStage{

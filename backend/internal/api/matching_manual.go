@@ -7,16 +7,17 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type matchingManualAssignmentBody struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
-	Medium          int       `json:"medium"`
-	Position        int       `json:"position"`
-	TitleOverride   *string   `json:"title_override,omitempty"`
-	ArtistOverrides *[]string `json:"artist_overrides,omitempty"`
+	FileMemberID    *domain.MediaVariantID `json:"file_member_id" pattern:"^[0-9a-f]{64}$"`
+	ProviderTrackID uuid.UUID              `json:"provider_track_id"`
+	Medium          int                    `json:"medium"`
+	Position        int                    `json:"position"`
+	TitleOverride   *string                `json:"title_override,omitempty"`
+	ArtistOverrides *[]string              `json:"artist_overrides,omitempty"`
 }
 
 type matchingManualBody struct {

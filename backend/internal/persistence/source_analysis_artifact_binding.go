@@ -346,7 +346,7 @@ func makeCompletedSourceAnalysisArtifactsCleanupEligible(ctx context.Context, tx
 			LEFT JOIN source_analysis_step analysis_step ON analysis_step.work_id=binding.work_id AND analysis_step.step=requested.step
 			WHERE analysis_step.work_id IS NULL OR analysis_step.state <> 'succeeded'
 			   OR (requested.step='sha256' AND NOT EXISTS (
-				SELECT 1 FROM media_variant result WHERE result.id=analysis_step.success_sha_variant_id
+				SELECT 1 FROM media_variant result WHERE result.source_sha256=analysis_step.success_sha_variant_id
 				  AND octet_length(result.source_sha256)=32 AND result.sha256_calculated_at IS NOT NULL
 			   ))
 			   OR (requested.step='probe' AND NOT EXISTS (

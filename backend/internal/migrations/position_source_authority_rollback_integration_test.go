@@ -48,14 +48,14 @@ func TestPositionSourceAuthorityRollbackRefusesLiveStatePostgreSQL(t *testing.T)
 			}
 			switch scenario {
 			case "current authority":
-				if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'Track.flac','{}','{}','{}','{}',1,now())`, positionID, uuid.New(), uuid.New()); err != nil {
+				if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'Track.flac','{}','{}','{}','{}',1,now())`, positionID, uuid.New(), uuid.New()); err != nil {
 					t.Fatal(err)
 				}
 				var epoch, generation uuid.UUID
 				if err := db.NewRaw(`SELECT epoch,generation FROM track_publication WHERE position_id=?`, positionID).Scan(ctx, &epoch, &generation); err != nil {
 					t.Fatal(err)
 				}
-				if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?,?,?)`, positionID, uuid.New(), epoch, generation, uuid.New(), uuid.New()); err != nil {
+				if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?,?,?)`, positionID, uuid.New(), epoch, generation, uuid.New(), make([]byte, 32)); err != nil {
 					t.Fatal(err)
 				}
 			case "retained authority attempt":

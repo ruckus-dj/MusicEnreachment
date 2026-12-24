@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -89,7 +91,7 @@ type compilationOutcomeTotals struct {
 func summarizeCompilations(
 	replay service.IncomingAlbumSequenceReplay, assessments []service.IncomingAlbumSequenceAssessment,
 ) compilationReport {
-	baselineByMember := make(map[uuid.UUID]int, len(replay.Files))
+	baselineByMember := make(map[domain.IncomingMemberID]int, len(replay.Files))
 	for i, group := range replay.Baseline {
 		for _, member := range group.Members {
 			if _, duplicate := baselineByMember[member]; duplicate {
@@ -99,7 +101,7 @@ func summarizeCompilations(
 		}
 	}
 	outcomes := make(map[service.IncomingAlbumSequenceOutcome]*compilationOutcomeTotals)
-	seen := make(map[uuid.UUID]bool, len(replay.Files))
+	seen := make(map[domain.IncomingMemberID]bool, len(replay.Files))
 	for _, assessment := range assessments {
 		if len(assessment.Members) == 0 {
 			return compilationReport{ReplayErrors: 1}
@@ -157,9 +159,9 @@ func summarizeCompilations(
 }
 
 func compareCompilationPartitions(
-	baseline, groups []service.IncomingGroup, linked map[uuid.UUID]bool,
+	baseline, groups []service.IncomingGroup, linked map[domain.IncomingMemberID]bool,
 ) compilationComparison {
-	proposed := make(map[uuid.UUID][]uuid.UUID)
+	proposed := make(map[domain.IncomingMemberID][]domain.IncomingMemberID)
 	for _, group := range groups {
 		members := sortedCompilationMembers(group.Members)
 		for _, member := range members {
@@ -185,8 +187,8 @@ func compareCompilationPartitions(
 	return comparison
 }
 
-func sortedCompilationMembers(members []uuid.UUID) []uuid.UUID {
+func sortedCompilationMembers(members []domain.IncomingMemberID) []domain.IncomingMemberID {
 	sorted := slices.Clone(members)
-	slices.SortFunc(sorted, compareUUID)
+	slices.SortFunc(sorted, func(a, b domain.IncomingMemberID) int { return strings.Compare(a.String(), b.String()) })
 	return sorted
 }

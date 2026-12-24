@@ -46,7 +46,7 @@ func (s *ProviderFetchService) IdentifyGroup(ctx context.Context, files []domain
 	}
 	seen := make(map[string]bool, len(files))
 	for _, f := range files {
-		if strings.TrimSpace(f.FileID) == "" || seen[f.FileID] || f.VariantID == uuid.Nil || f.WorkID == uuid.Nil {
+		if strings.TrimSpace(f.FileID) == "" || seen[f.FileID] || f.WorkID == uuid.Nil {
 			return nil, persistence.ErrSourceAnalysisStale
 		}
 		seen[f.FileID] = true
@@ -59,17 +59,17 @@ func (s *ProviderFetchService) IdentifyGroup(ctx context.Context, files []domain
 		keys := make(map[domain.MediaVariantID]string, len(files))
 		ordered := make([]string, 0, len(files))
 		for _, c := range captures {
-			if c.SourceSHA256 == nil || c.ProbeWinner == nil || c.FingerprintDuration == nil {
+			if c.VariantID == nil || c.ProbeWinner == nil || c.FingerprintDuration == nil {
 				return persistence.ErrSourceAnalysisStale
 			}
 			if _, valid := acoustid.LookupDuration(*c.FingerprintDuration); !valid {
 				return persistence.ErrSourceAnalysisStale
 			}
 			key, err := persistence.AcoustIDRequestCacheKeyForCapture(c)
-			if err != nil || keys[*c.SourceSHA256] != "" && keys[*c.SourceSHA256] != key {
+			if err != nil || keys[*c.VariantID] != "" && keys[*c.VariantID] != key {
 				return persistence.ErrSourceAnalysisStale
 			}
-			keys[*c.SourceSHA256] = key
+			keys[*c.VariantID] = key
 			ordered = append(ordered, key)
 		}
 		source, err := group.LockAcoustID(ctx, ordered)
@@ -94,13 +94,14 @@ func identifyVariants(ctx context.Context, files []domain.IdentificationFile, ca
 		return nil, persistence.ErrSourceAnalysisStale
 	}
 	for i, c := range captures {
-		if c.WorkID != files[i].WorkID || c.VariantID != files[i].VariantID {
+		if c.WorkID != files[i].WorkID || c.VariantID == nil || *c.VariantID != files[i].VariantID {
 			return nil, persistence.ErrSourceAnalysisStale
 		}
 	}
 	type request struct {
-		variant, source uuid.UUID
-		code            string
+		variant domain.MediaVariantID
+		source  uuid.UUID
+		code    string
 	}
 	prior := make(map[request]domain.IdentificationResult, len(previous))
 	for _, r := range previous {

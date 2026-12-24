@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -212,7 +213,7 @@ func TestScanPipelineAttributesReconciliationForCurrentAndFirstAttempt(t *testin
 	first := fixture.guard.ExpectedPositionID
 	epoch := fixture.guard.Epoch
 	published, stale, unpublished := uuid.New(), uuid.New(), uuid.New()
-	variant, association := uuid.New(), uuid.New()
+	variant, association := domain.MediaVariantID{1}, uuid.New()
 	sourceParent, matchingParent := uuid.New(), uuid.New()
 	if err := fixture.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -235,12 +236,12 @@ func TestScanPipelineAttributesReconciliationForCurrentAndFirstAttempt(t *testin
 				ON CONFLICT (release_id,medium) DO NOTHING
 			) SELECT 1 FROM fixture_position`,
 				[]any{published, first, stale, first, unpublished, first}},
-			{`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,
+			{testpostgres.PublicationSourceCTE + `INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,
 				actual_metadata,actual_assets,quality_policy_version,validated_at)
-				VALUES (?,?,?,'published.flac','{}','{}','{}','{}',1,now()),
-				(?,?,?,'stale.flac','{}','{}','{}','{}',1,now())`,
+				VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'published.flac','{}','{}','{}','{}',1,now()),
+				((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'stale.flac','{}','{}','{}','{}',1,now())`,
 				[]any{published, epoch, uuid.New(), stale, uuid.New(), uuid.New()}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES(?,10)`, []any{variant}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,10,now(),'sha256')`, []any{variant}},
 			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata)
 				SELECT ?,track_id,?,false,true,'manual','{}' FROM release_track WHERE id=?`,
 				[]any{association, variant, unpublished}},

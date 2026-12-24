@@ -44,7 +44,7 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		t.Fatalf("unanalysed inventory: %v, %v", pending, err)
 	}
 	for _, c := range pending {
-		if c.VariantID != uuid.Nil || c.WorkID != c.LocationID || c.Variant() != nil || c.Ready {
+		if c.VariantID != nil || c.WorkID != c.LocationID || c.Variant() != nil || c.Ready {
 			t.Fatal("path became confirmed content before analysis")
 		}
 	}

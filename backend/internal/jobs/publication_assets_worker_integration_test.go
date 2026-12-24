@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -202,7 +204,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	workID, variantID, scanID, metadataID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	workID, variantID, scanID, metadataID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte("audio bytes"))), uuid.New(), uuid.New()
 	probeID := uuid.New()
 	releaseID, trackID, positionID, candidateID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistID, recordingID := uuid.New(), uuid.New()
@@ -252,9 +254,9 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 			ON CONFLICT (release_id,medium) DO NOTHING
 		) SELECT 1 FROM fixture_position`, []any{positionID, releaseID, trackID, recordingID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, []any{scanID}},
-		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, []any{variantID, location.SizeBytes}},
-		{`INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-			VALUES (?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{probeID, location.SizeBytes, scanID}},
+		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, []any{variantID, location.SizeBytes}},
+		{`INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+			VALUES (?,?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{variantID, probeID, location.SizeBytes, scanID}},
 		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
 			VALUES (?,?,?,?,?,?,?,?,?,?)`, []any{workID, location.ID, root.ID, root.ConfiguredPath, root.ConfiguredPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID, location.ID}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)

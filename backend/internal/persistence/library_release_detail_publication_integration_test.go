@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -79,12 +81,26 @@ func TestReadReleaseDetailIncludesCurrentPublicationPerPositionPostgreSQL(t *tes
 	}); err != nil {
 		t.Fatal(err)
 	}
+	source := domain.MediaVariantID{1}
+	probe := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, source); err != nil {
+		t.Fatal(err)
+	}
+	insertProbe := func(id uuid.UUID, seconds int) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result
+			(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
+			VALUES (?,?,1,1,'7.1',jsonb_build_object('duration',?::int),'{}',now(),1)`, id, source, seconds); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insertProbe(probe, 180)
 	before, err := ReadMatchingControl(ctx, db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	epoch, generation := uuid.New(), uuid.New()
-	if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, ?, '{}', '{"facts":{"codec":"FLAC","container":"MKA"}}', '{}', '{}', 1, '2026-11-05T12:30:00Z')`, publishedPositionID, epoch, generation, "Artist/Album/01 - Song.mka").Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, ?, ?, ?, '{}', '{"facts":{"codec":"FLAC","container":"MKA"}}', '{}', '{}', 1, '2026-11-05T12:30:00Z')`, source, probe, publishedPositionID, epoch, generation, "Artist/Album/01 - Song.mka").Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,7 +110,7 @@ func TestReadReleaseDetailIncludesCurrentPublicationPerPositionPostgreSQL(t *tes
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority
 		(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id)
-		VALUES (?,'manual',?,?,?,?,?)`, publishedPositionID, uuid.New(), epoch, generation, uuid.New(), uuid.New()); err != nil {
+		VALUES (?,'manual',?,?,?,?,?)`, publishedPositionID, uuid.New(), epoch, generation, uuid.New(), source); err != nil {
 		t.Fatal(err)
 	}
 	withSource, err := ReadMatchingControl(ctx, db)
@@ -106,12 +122,34 @@ func TestReadReleaseDetailIncludesCurrentPublicationPerPositionPostgreSQL(t *tes
 		t.Fatal(err)
 	}
 	changed, err := ReadMatchingControl(ctx, db)
-	if err != nil || changed.Equal(withSource) {
+	if err != nil || changed.SameSnapshot(withSource) {
 		t.Fatalf("control missed source change within one generation: %v", err)
 	}
+	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil {
+		t.Fatal("rollback discarded publication control inputs")
+	}
 	repeated, err := ReadMatchingControl(ctx, db)
-	if err != nil || !changed.Equal(repeated) {
-		t.Fatalf("publication changed on repeat: %v", err)
+	if err != nil || !changed.SameSnapshot(repeated) {
+		t.Fatalf("control inputs changed after refused rollback: %v", err)
+	}
+
+	// A second observation of the same bytes must not replace the accepted one.
+	insertProbe(uuid.New(), 210)
+	nextPosition := uuid.New()
+	if _, err := db.ExecContext(ctx, `UPDATE release_track SET id=? WHERE id=?`, nextPosition, unpublishedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	unpublishedPositionID = nextPosition
+	refreshed, err := ReadMatchingControl(ctx, db)
+	if err != nil || refreshed.Count("probe") != 2 || refreshed.Count("position_content") != 2 || refreshed.SameSnapshot(repeated) || !refreshed.Equal(repeated) {
+		t.Fatalf("new probe or regenerated position ID changed published content: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE release_track SET position=3 WHERE id=?`, unpublishedPositionID); err != nil {
+		t.Fatal(err)
+	}
+	moved, err := ReadMatchingControl(ctx, db)
+	if err != nil || moved.Equal(refreshed) {
+		t.Fatalf("control missed changed ordinal: %v", err)
 	}
 
 	detail, err := NewLibraryRepository(db).ReadReleaseDetail(ctx, releaseID)

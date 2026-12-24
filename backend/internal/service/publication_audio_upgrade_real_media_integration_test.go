@@ -24,6 +24,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -277,7 +278,10 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 		}
 
 		var rootPath, relativePath string
-		var variantID, workID, locationID, scanOperationID uuid.UUID
+		var variantID domain.MediaVariantID
+		var workID uuid.UUID
+		var locationID uuid.UUID
+		var scanOperationID uuid.UUID
 		if err := db.NewRaw(`SELECT r.configured_path,l.relative_path,l.media_variant_id,w.id,w.location_id,w.origin_scan_operation_id
 			FROM source_root r JOIN source_location l ON l.source_root_id=r.id
 			JOIN source_analysis_work w ON w.current_location_id=l.id
@@ -309,13 +313,22 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `WITH resized AS (UPDATE media_variant SET size_bytes=? WHERE id=?)
-			UPDATE media_probe_result SET size_bytes=?,ffprobe_version=?,ffprobe_json=?::jsonb,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=1
+		primaryBytes, err := os.ReadFile(primarySource)
+		if err != nil {
+			t.Fatal(err)
+		}
+		primaryID := domain.MediaVariantID(sha256.Sum256(primaryBytes))
+		if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, primaryID, info.Size()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `WITH relink AS (UPDATE track_source SET media_variant_id=? WHERE media_variant_id=?),
+ identity AS (UPDATE source_work_variant_identity SET media_variant_id=? WHERE work_id=?)
+ UPDATE media_probe_result SET source_sha256=?,size_bytes=?,ffprobe_version=?,ffprobe_json=?::jsonb,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=1
 			WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe')`,
-			info.Size(), variantID, info.Size(), ffprobeBanner, string(probe), mustJSONText(t, capture.Tags), info.ModTime().UTC(), scanOperationID, workID); err != nil {
+			primaryID, variantID, primaryID, workID, primaryID, info.Size(), ffprobeBanner, string(probe), mustJSONText(t, capture.Tags), info.ModTime().UTC(), scanOperationID, workID); err != nil {
 			t.Fatalf("refresh real low-quality probe facts before admission: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE source_location SET size_bytes=?,mtime=?,probe_status='audio' WHERE id=?`, info.Size(), info.ModTime().UTC(), locationID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE source_location SET media_variant_id=?,size_bytes=?,mtime=?,probe_status='audio' WHERE id=?`, primaryID, info.Size(), info.ModTime().UTC(), locationID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE source_analysis_work SET size_bytes=?,mtime=? WHERE id=?`, info.Size(), info.ModTime().UTC(), workID); err != nil {
@@ -324,7 +337,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 	}
 
 	var upgradeSource string
-	var higherVariantID uuid.UUID
+	var higherVariantID domain.MediaVariantID
 	var expectedHigherProbe []byte
 	var expectedArtwork metadata.ArtworkSnapshot
 	var expectedTags map[string][]string
@@ -463,7 +476,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if err := db.NewRaw(`SELECT origin_scan_operation_id FROM source_analysis_work LIMIT 1`).Scan(ctx, &scanOperation); err != nil {
 				t.Fatal(err)
 			}
-			higherVariantID = uuid.New()
+			higherVariantID = sha256.Sum256(originalHigher)
 			higherLocationID, higherWorkID := uuid.New(), uuid.New()
 			if err := insertRealSourceFacts(ctx, db, rootID, configured, inventory, "higher.flac", higherVariantID, higherLocationID, higherWorkID, scanOperation,
 				int64(higherInfo.Size()), higherInfo.ModTime().UTC(), string(expectedHigherProbe), ffprobeBanner, higherCapture); err != nil {
@@ -820,7 +833,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if err != nil {
 				t.Fatal(err)
 			}
-			receiptVariant, receiptLocation, receiptWork := uuid.New(), uuid.New(), uuid.New()
+			receiptLocation, receiptWork := uuid.New(), uuid.New()
 			const receiptRelative = "confirmed-96k.flac"
 			receiptNative := filepath.Join(configured, receiptRelative)
 			if err := generateSineFLAC(ctx, managedFFmpeg, receiptNative, 96000, 24); err != nil {
@@ -834,6 +847,11 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if err != nil {
 				t.Fatal(err)
 			}
+			receiptBytes, err := os.ReadFile(receiptNative)
+			if err != nil {
+				t.Fatal(err)
+			}
+			receiptVariant := domain.MediaVariantID(sha256.Sum256(receiptBytes))
 			info, err := os.Stat(receiptNative)
 			if err != nil {
 				t.Fatal(err)
@@ -1288,13 +1306,13 @@ func mustJSONText(t *testing.T, value any) string {
 	return string(data)
 }
 
-func insertRealSourceFacts(ctx context.Context, db *bun.DB, rootID uuid.UUID, configured, inventory, relative string, variantID, locationID, workID, scanOperationID uuid.UUID, size int64, mtime time.Time, probe, ffprobeVersion string, capture metadata.Capture) error {
+func insertRealSourceFacts(ctx context.Context, db *bun.DB, rootID uuid.UUID, configured, inventory, relative string, variantID domain.MediaVariantID, locationID uuid.UUID, workID uuid.UUID, scanOperationID uuid.UUID, size int64, mtime time.Time, probe, ffprobeVersion string, capture metadata.Capture) error {
 	probeID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, variantID, size); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, variantID, size); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?, ?,1,?,?::jsonb,?::jsonb,?,?,1)`,
-		probeID, size, ffprobeVersion, probe, mustJSONNoFatal(capture.Tags), mtime, scanOperationID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?, ?,1,?,?::jsonb,?::jsonb,?,?,1)`,
+		variantID, probeID, size, ffprobeVersion, probe, mustJSONNoFatal(capture.Tags), mtime, scanOperationID); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) SELECT ?,id,?,?,?,scan_generation,'audio',? FROM source_root WHERE id=?`,

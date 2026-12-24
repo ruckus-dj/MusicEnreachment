@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -327,9 +328,9 @@ func testManualLookupReplayPreservesProjection(t *testing.T, captureByApply bool
 func manualGroupContext(t *testing.T, group persistence.IncomingGroupingGroup) json.RawMessage {
 	t.Helper()
 	encoded, err := json.Marshal(struct {
-		GroupID  uuid.UUID   `json:"group_id"`
-		Revision string      `json:"revision"`
-		Members  []uuid.UUID `json:"members"`
+		GroupID  uuid.UUID                 `json:"group_id"`
+		Revision string                    `json:"revision"`
+		Members  []domain.IncomingMemberID `json:"members"`
 	}{group.ID, group.Revision, group.Members})
 	if err != nil {
 		t.Fatalf("encode manual matching group context: %v", err)

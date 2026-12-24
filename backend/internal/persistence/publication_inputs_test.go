@@ -2,13 +2,16 @@ package persistence
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -33,7 +36,7 @@ func publicationInputsFixture(t *testing.T, intent string) PublicationInputs {
 	if intent == "audio" {
 		input.InitialLyrics = &PublicationInitialLyricsInput{ExpectedMetadataRevision: 0}
 		input.Audio = &PublicationAudioInput{
-			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), ProbeResultID: uuid.New(),
 			ConfiguredRootPath: root, InventoryRootPath: root,
 			RelativePath: "disc/track.flac", SizeBytes: 0,
 			MTime:                 time.Date(2026, 10, 1, 12, 0, 0, 123456000, time.UTC),
@@ -198,7 +201,7 @@ func TestPublicationInputsRoundTripAudioAndRewrite(t *testing.T) {
 		t.Run(intent, func(t *testing.T) {
 			original := publicationInputsFixture(t, intent)
 			if original.Audio != nil {
-				original.Audio.SourceSHA256 = fmt.Sprintf("%064x", 255)
+				original.Audio.MediaVariantID = domain.MediaVariantID{31: 255}
 			}
 			encoded, err := json.Marshal(original)
 			if err != nil {
@@ -224,10 +227,10 @@ func TestPublicationInputsRoundTripAudioAndRewrite(t *testing.T) {
 			if intent == "rewrite" {
 				facts = decoded.Rewrite.AudioFacts
 			} else {
-				if decoded.Audio.SourceSHA256 != original.Audio.SourceSHA256 || decoded.Audio.ProbeResultID != original.Audio.ProbeResultID {
+				if decoded.Audio.MediaVariantID != original.Audio.MediaVariantID || decoded.Audio.ProbeResultID != original.Audio.ProbeResultID {
 					t.Fatal("frozen source observation changed")
 				}
-				if _, err := DecodePublicationInputs(bytes.Replace(encoded, []byte(original.Audio.SourceSHA256), []byte(fmt.Sprintf("%064X", 255)), 1)); err == nil {
+				if _, err := DecodePublicationInputs(bytes.Replace(encoded, []byte(`"media_variant_id":"`+original.Audio.MediaVariantID.String()), []byte(`"media_variant_id":"`+fmt.Sprintf("%064X", 255)), 1)); err == nil {
 					t.Fatal("accepted noncanonical source digest")
 				}
 				facts = decoded.Audio.AudioFacts
@@ -307,6 +310,10 @@ func TestDecodePublicationInputsRejectsMalformedContracts(t *testing.T) {
 	if err := json.Unmarshal(valid, &object); err != nil {
 		t.Fatal(err)
 	}
+	zero := mutatePublicationJSONValue(t, object, "audio", "media_variant_id", fmt.Sprintf("%q", strings.Repeat("0", 64)))
+	if decoded, err := DecodePublicationInputs(zero); err != nil || decoded.Audio.MediaVariantID != (domain.MediaVariantID{}) {
+		t.Fatalf("explicit zero digest failed: %v", err)
+	}
 	remove := func(key string) []byte {
 		copy := make(map[string]json.RawMessage, len(object))
 		for name, value := range object {
@@ -326,6 +333,8 @@ func TestDecodePublicationInputsRejectsMalformedContracts(t *testing.T) {
 		{"trailing document", append(append([]byte(nil), valid...), []byte(` {}`)...)},
 		{"unknown field", append(append([]byte(nil), valid[:len(valid)-1]...), []byte(`,"future":true}`)...)},
 		{"missing source selector", mutatePublicationJSON(t, object, "audio", "location_id")},
+		{"missing variant", mutatePublicationJSON(t, object, "audio", "media_variant_id")},
+		{"null variant", mutatePublicationJSONValue(t, object, "audio", "media_variant_id", "null")},
 		{"windows drive path", mutatePublicationJSONValue(t, object, "audio", "relative_path", `"C:\\music\\track.flac"`)},
 		{"path traversal", mutatePublicationJSONValue(t, object, "audio", "relative_path", `"../track.flac"`)},
 		{"intent mismatch", mutatePublicationJSONValue(t, object, "", "intent_kind", `"rewrite"`)},

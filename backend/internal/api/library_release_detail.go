@@ -9,6 +9,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -137,7 +138,7 @@ type LibraryReleaseTrackPublicationResponse struct {
 }
 
 type LibraryTrackSourceResponse struct {
-	MediaVariantID uuid.UUID                       `json:"media_variant_id"`
+	MediaVariantID domain.MediaVariantID           `json:"media_variant_id" pattern:"^[0-9a-f]{64}$"`
 	Selected       bool                            `json:"selected"`
 	Compatible     bool                            `json:"compatible"`
 	DecisionMethod string                          `json:"decision_method"`

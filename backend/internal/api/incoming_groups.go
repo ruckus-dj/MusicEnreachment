@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -27,19 +28,19 @@ type incomingGroupResponse struct {
 	ID             uuid.UUID                            `json:"id"`
 	Revision       string                               `json:"revision"`
 	Manual         bool                                 `json:"manual"`
-	Members        []uuid.UUID                          `json:"members"`
-	UnreadyMembers []uuid.UUID                          `json:"unready_members"`
+	Members        []domain.IncomingMemberID            `json:"members"`
+	UnreadyMembers []domain.IncomingMemberID            `json:"unready_members"`
 	Diagnostics    []incomingGroupingDiagnosticResponse `json:"diagnostics"`
 }
 
 type incomingGroupingDiagnosticResponse struct {
-	VariantID uuid.UUID `json:"variant_id"`
-	Code      string    `json:"code"`
-	Values    []string  `json:"values"`
+	VariantID domain.IncomingMemberID `json:"variant_id"`
+	Code      string                  `json:"code"`
+	Values    []string                `json:"values"`
 }
 
 type incomingFileResponse struct {
-	VariantID         uuid.UUID                      `json:"variant_id"`
+	VariantID         domain.MediaVariantID          `json:"variant_id" pattern:"^[0-9a-f]{64}$"`
 	CaptureAnalysisID uuid.UUID                      `json:"capture_analysis_id"`
 	CaptureIdentity   string                         `json:"capture_identity"`
 	Locations         []incomingLocationResponse     `json:"locations"`
@@ -69,11 +70,11 @@ type incomingLocationResponse struct {
 }
 
 type incomingGroupingActionInput struct {
-	Kind          string      `json:"kind"`
-	GroupIDs      []uuid.UUID `json:"group_ids,omitempty"`
-	GroupID       uuid.UUID   `json:"group_id,omitempty"`
-	MemberIDs     []uuid.UUID `json:"member_ids,omitempty"`
-	TargetGroupID uuid.UUID   `json:"target_group_id,omitempty"`
+	Kind          string                    `json:"kind"`
+	GroupIDs      []uuid.UUID               `json:"group_ids,omitempty"`
+	GroupID       uuid.UUID                 `json:"group_id,omitempty"`
+	MemberIDs     []domain.IncomingMemberID `json:"member_ids,omitempty"`
+	TargetGroupID uuid.UUID                 `json:"target_group_id,omitempty"`
 }
 
 type incomingGroupingEditBody struct {

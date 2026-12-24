@@ -15,8 +15,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
-// IncomingLocation describes one current inventory location for a file
-// variant. SHA256 is deliberately not required to identify incoming files.
+// IncomingLocation describes one physical inventory location.
 type IncomingLocation struct {
 	RootID            uuid.UUID
 	WorkID            uuid.UUID
@@ -34,7 +33,7 @@ type IncomingLocation struct {
 // DisplayTags applies the saved automatic tag-encoding corrections and is
 // presentation-only: Tags, grouping, and revisions always use the raw values.
 type IncomingFile struct {
-	VariantID         uuid.UUID
+	VariantID         domain.MediaVariantID
 	CaptureAnalysisID uuid.UUID
 	CaptureIdentity   string
 	Locations         []IncomingLocation
@@ -90,7 +89,7 @@ func GroupIncomingFiles(files []IncomingFile) ([]IncomingGroup, error) {
 }
 
 func groupIncomingFilesWithAlbumSequences(
-	fresh, contextFiles []IncomingFile, linked map[uuid.UUID]bool,
+	fresh, contextFiles []IncomingFile, linked map[domain.IncomingMemberID]bool,
 ) ([]IncomingGroup, error) {
 	if len(fresh) == 0 {
 		return nil, nil
@@ -100,17 +99,17 @@ func groupIncomingFilesWithAlbumSequences(
 		return nil, err
 	}
 
-	eligible := make(map[uuid.UUID]bool, len(fresh))
+	eligible := make(map[domain.IncomingMemberID]bool, len(fresh))
 	for _, file := range fresh {
-		eligible[file.VariantID] = !linked[file.VariantID]
+		eligible[domain.MediaMember(file.VariantID)] = !linked[domain.MediaMember(file.VariantID)]
 	}
-	albumSequenceKeys := make(map[uuid.UUID]incomingGroupKey)
+	albumSequenceKeys := make(map[domain.IncomingMemberID]incomingGroupKey)
 	for _, assessment := range assessments {
 		if assessment.Outcome != IncomingAlbumSequenceStrongCandidate {
 			continue
 		}
 		// Assess the whole folder/disc, but only override grouping for a fully fresh, unlinked set.
-		if slices.ContainsFunc(assessment.Members, func(member uuid.UUID) bool { return !eligible[member] }) {
+		if slices.ContainsFunc(assessment.Members, func(member domain.IncomingMemberID) bool { return !eligible[member] }) {
 			continue
 		}
 		key := incomingGroupKey{
@@ -130,14 +129,14 @@ func groupIncomingFilesWithAlbumSequences(
 
 // groupIncomingFilesByEdition uses ordinary edition keys when no overrides are supplied.
 func groupIncomingFilesByEdition(
-	files []IncomingFile, albumSequenceKeys map[uuid.UUID]incomingGroupKey,
+	files []IncomingFile, albumSequenceKeys map[domain.IncomingMemberID]incomingGroupKey,
 ) ([]IncomingGroup, error) {
-	keys := make(map[string][]uuid.UUID)
-	diagnostics := make(map[uuid.UUID][]IncomingGroupingDiagnostic)
-	filesByVariant := make(map[uuid.UUID]IncomingFile, len(files))
+	keys := make(map[string][]domain.IncomingMemberID)
+	diagnostics := make(map[domain.IncomingMemberID][]IncomingGroupingDiagnostic)
+	filesByVariant := make(map[domain.IncomingMemberID]IncomingFile, len(files))
 	for _, file := range files {
-		if _, exists := filesByVariant[file.VariantID]; exists {
-			return nil, fmt.Errorf("incoming file variant %s is duplicated", file.VariantID)
+		if _, exists := filesByVariant[domain.MediaMember(file.VariantID)]; exists {
+			return nil, fmt.Errorf("incoming file variant %s is duplicated", domain.MediaMember(file.VariantID))
 		}
 		folder, err := incomingAlbumSequenceFolder(file)
 		if err != nil {
@@ -150,17 +149,17 @@ func groupIncomingFilesByEdition(
 			}
 		}
 		file.Locations = locations
-		filesByVariant[file.VariantID] = file
+		filesByVariant[domain.MediaMember(file.VariantID)] = file
 		key, issues := incomingEditionKey(file, folder)
-		if albumSequenceKey, ok := albumSequenceKeys[file.VariantID]; ok {
+		if albumSequenceKey, ok := albumSequenceKeys[domain.MediaMember(file.VariantID)]; ok {
 			key = albumSequenceKey
 		}
-		diagnostics[file.VariantID] = issues
+		diagnostics[domain.MediaMember(file.VariantID)] = issues
 		encoded, err := json.Marshal(key)
 		if err != nil {
 			return nil, fmt.Errorf("encode incoming grouping key: %w", err)
 		}
-		keys[string(encoded)] = append(keys[string(encoded)], file.VariantID)
+		keys[string(encoded)] = append(keys[string(encoded)], domain.MediaMember(file.VariantID))
 	}
 
 	orderedKeys := make([]string, 0, len(keys))
@@ -200,21 +199,21 @@ func incomingEditionKey(file IncomingFile, folder incomingAnalysisFolder) (incom
 	case len(mbids) == 1:
 		key.Kind, key.MBID = "mbid", mbids[0]
 	case len(mbids) > 1:
-		key.Kind, key.Variant = "unresolved_mbid", file.VariantID.String()
+		key.Kind, key.Variant = "unresolved_mbid", domain.MediaMember(file.VariantID).String()
 		key.Fields = incomingTagFields{}
 	}
 	if folder.root == uuid.Nil {
-		key.Variant = file.VariantID.String()
+		key.Variant = domain.MediaMember(file.VariantID).String()
 	}
-	return key, incomingMBIDDiagnostics(file.VariantID, mbids, invalid)
+	return key, incomingMBIDDiagnostics(domain.MediaMember(file.VariantID), mbids, invalid)
 }
 
 func incomingEditionDiagnostics(file IncomingFile) []IncomingGroupingDiagnostic {
 	mbids, invalid := incomingMBIDs(incomingFields(file.Tags).ReleaseMBID)
-	return incomingMBIDDiagnostics(file.VariantID, mbids, invalid)
+	return incomingMBIDDiagnostics(domain.MediaMember(file.VariantID), mbids, invalid)
 }
 
-func incomingMBIDDiagnostics(variant uuid.UUID, mbids, invalid []string) []IncomingGroupingDiagnostic {
+func incomingMBIDDiagnostics(variant domain.IncomingMemberID, mbids, invalid []string) []IncomingGroupingDiagnostic {
 	var diagnostics []IncomingGroupingDiagnostic
 	if len(invalid) > 0 {
 		diagnostics = append(diagnostics, IncomingGroupingDiagnostic{
@@ -324,10 +323,10 @@ func deterministicIncomingGroupID(key incomingGroupKey) uuid.UUID {
 	return incomingGroupHashID("melotrove:incoming-group:v1:", encoded)
 }
 
-func initialIncomingGroupID(key string, members []uuid.UUID, files map[uuid.UUID]IncomingFile) (uuid.UUID, error) {
+func initialIncomingGroupID(key string, members []domain.IncomingMemberID, files map[domain.IncomingMemberID]IncomingFile) (uuid.UUID, error) {
 	type initialMember struct {
-		ID        uuid.UUID `json:"id"`
-		Locations []string  `json:"locations"`
+		ID        domain.IncomingMemberID `json:"id"`
+		Locations []string                `json:"locations"`
 	}
 	identities := make([]initialMember, 0, len(members))
 	for _, member := range members {
@@ -370,15 +369,15 @@ type incomingMemberIdentity struct {
 	Locations []IncomingLocation `json:"locations"`
 }
 
-func incomingFilesByVariant(files []IncomingFile) map[uuid.UUID]IncomingFile {
-	byID := make(map[uuid.UUID]IncomingFile, len(files))
+func incomingFilesByVariant(files []IncomingFile) map[domain.IncomingMemberID]IncomingFile {
+	byID := make(map[domain.IncomingMemberID]IncomingFile, len(files))
 	for _, file := range files {
-		byID[file.VariantID] = file
+		byID[domain.MediaMember(file.VariantID)] = file
 	}
 	return byID
 }
 
-func incomingGroupRevision(members []uuid.UUID, filesByVariant map[uuid.UUID]IncomingFile) (string, error) {
+func incomingGroupRevision(members []domain.IncomingMemberID, filesByVariant map[domain.IncomingMemberID]IncomingFile) (string, error) {
 	identities := make([]incomingMemberIdentity, 0, len(members))
 	for _, member := range members {
 		file, ok := filesByVariant[member]
@@ -449,8 +448,8 @@ func sortIncomingDiagnostics(diagnostics []IncomingGroupingDiagnostic) {
 
 // incomingDiagnosticsPool indexes every diagnostic in a grouping snapshot by
 // the variant it belongs to.
-func incomingDiagnosticsPool(groups []IncomingGroup) map[uuid.UUID][]IncomingGroupingDiagnostic {
-	pool := make(map[uuid.UUID][]IncomingGroupingDiagnostic)
+func incomingDiagnosticsPool(groups []IncomingGroup) map[domain.IncomingMemberID][]IncomingGroupingDiagnostic {
+	pool := make(map[domain.IncomingMemberID][]IncomingGroupingDiagnostic)
 	for _, group := range groups {
 		for _, diagnostic := range group.Diagnostics {
 			pool[diagnostic.VariantID] = append(pool[diagnostic.VariantID], diagnostic)
@@ -462,7 +461,7 @@ func incomingDiagnosticsPool(groups []IncomingGroup) map[uuid.UUID][]IncomingGro
 // applyIncomingDiagnostics rewrites each group's diagnostics from its current
 // membership so merge/split/move never retain diagnostics of variants the group
 // no longer contains and never drop diagnostics of variants it gained.
-func applyIncomingDiagnostics(groups []IncomingGroup, pool map[uuid.UUID][]IncomingGroupingDiagnostic) {
+func applyIncomingDiagnostics(groups []IncomingGroup, pool map[domain.IncomingMemberID][]IncomingGroupingDiagnostic) {
 	for i := range groups {
 		var diagnostics []IncomingGroupingDiagnostic
 		for _, member := range groups[i].Members {
@@ -473,9 +472,9 @@ func applyIncomingDiagnostics(groups []IncomingGroup, pool map[uuid.UUID][]Incom
 	}
 }
 
-func uniqueUUIDs(values []uuid.UUID) []uuid.UUID {
-	seen := make(map[uuid.UUID]bool, len(values))
-	result := make([]uuid.UUID, 0, len(values))
+func uniqueMembers(values []domain.IncomingMemberID) []domain.IncomingMemberID {
+	seen := make(map[domain.IncomingMemberID]bool, len(values))
+	result := make([]domain.IncomingMemberID, 0, len(values))
 	for _, value := range values {
 		if !seen[value] {
 			seen[value] = true
@@ -505,7 +504,7 @@ func IncomingGroupsRevision(groups []IncomingGroup) (string, error) {
 	for i, group := range ordered {
 		identities[i].ID = group.ID.String()
 		identities[i].Revision = group.Revision
-		identities[i].Members = uuidStrings(group.Members)
+		identities[i].Members = memberStrings(group.Members)
 	}
 	encoded, err := json.Marshal(identities)
 	if err != nil {
@@ -546,15 +545,15 @@ func DraftIncomingMerge(groups []IncomingGroup, baseRevision string, groupIDs ..
 	for _, group := range selected {
 		merged.Members = append(merged.Members, group.Members...)
 	}
-	merged.Members = uniqueUUIDs(merged.Members)
+	merged.Members = uniqueMembers(merged.Members)
 	sort.Slice(merged.Members, func(i, j int) bool { return merged.Members[i].String() < merged.Members[j].String() })
-	merged.ID = deterministicIncomingGroupID(incomingGroupKey{Kind: "manual_merge", Variant: strings.Join(uuidStrings(merged.Members), ",")})
+	merged.ID = deterministicIncomingGroupID(incomingGroupKey{Kind: "manual_merge", Variant: strings.Join(memberStrings(merged.Members), ",")})
 	rest = append(rest, merged)
 	applyIncomingDiagnostics(rest, diagnostics)
 	return IncomingGroupDraft{BaseRevision: baseRevision, Groups: rest}, nil
 }
 
-func DraftIncomingSplit(groups []IncomingGroup, baseRevision string, groupID uuid.UUID, memberIDs []uuid.UUID) (IncomingGroupDraft, error) {
+func DraftIncomingSplit(groups []IncomingGroup, baseRevision string, groupID uuid.UUID, memberIDs []domain.IncomingMemberID) (IncomingGroupDraft, error) {
 	if err := validateIncomingGroupsRevision(groups, baseRevision); err != nil {
 		return IncomingGroupDraft{}, err
 	}
@@ -563,11 +562,11 @@ func DraftIncomingSplit(groups []IncomingGroup, baseRevision string, groupID uui
 	if err != nil {
 		return IncomingGroupDraft{}, err
 	}
-	selectedMembers := make(map[uuid.UUID]bool, len(memberIDs))
+	selectedMembers := make(map[domain.IncomingMemberID]bool, len(memberIDs))
 	for _, id := range memberIDs {
 		selectedMembers[id] = true
 	}
-	left, right := make([]uuid.UUID, 0), make([]uuid.UUID, 0)
+	left, right := make([]domain.IncomingMemberID, 0), make([]domain.IncomingMemberID, 0)
 	for _, id := range selected[0].Members {
 		if selectedMembers[id] {
 			right = append(right, id)
@@ -578,17 +577,17 @@ func DraftIncomingSplit(groups []IncomingGroup, baseRevision string, groupID uui
 	if len(left) == 0 || len(right) == 0 || len(right) != len(selectedMembers) {
 		return IncomingGroupDraft{}, fmt.Errorf("split members must be a non-empty proper subset of the group")
 	}
-	for _, part := range [][]uuid.UUID{left, right} {
+	for _, part := range [][]domain.IncomingMemberID{left, right} {
 		group := selected[0]
-		group.Members = append([]uuid.UUID(nil), part...)
-		group.ID = deterministicIncomingGroupID(incomingGroupKey{Kind: "manual_split", Variant: strings.Join(uuidStrings(part), ",")})
+		group.Members = append([]domain.IncomingMemberID(nil), part...)
+		group.ID = deterministicIncomingGroupID(incomingGroupKey{Kind: "manual_split", Variant: strings.Join(memberStrings(part), ",")})
 		rest = append(rest, group)
 	}
 	applyIncomingDiagnostics(rest, diagnostics)
 	return IncomingGroupDraft{BaseRevision: baseRevision, Groups: rest}, nil
 }
 
-func DraftIncomingMove(groups []IncomingGroup, baseRevision string, memberIDs []uuid.UUID, targetGroupID uuid.UUID) (IncomingGroupDraft, error) {
+func DraftIncomingMove(groups []IncomingGroup, baseRevision string, memberIDs []domain.IncomingMemberID, targetGroupID uuid.UUID) (IncomingGroupDraft, error) {
 	if err := validateIncomingGroupsRevision(groups, baseRevision); err != nil {
 		return IncomingGroupDraft{}, err
 	}
@@ -607,11 +606,11 @@ func DraftIncomingMove(groups []IncomingGroup, baseRevision string, memberIDs []
 	if target < 0 {
 		return IncomingGroupDraft{}, fmt.Errorf("target group not found")
 	}
-	selected := make(map[uuid.UUID]bool, len(memberIDs))
+	selected := make(map[domain.IncomingMemberID]bool, len(memberIDs))
 	for _, id := range memberIDs {
 		selected[id] = true
 	}
-	found := make(map[uuid.UUID]bool)
+	found := make(map[domain.IncomingMemberID]bool)
 	for i := range result {
 		kept := result[i].Members[:0]
 		for _, id := range result[i].Members {
@@ -627,7 +626,7 @@ func DraftIncomingMove(groups []IncomingGroup, baseRevision string, memberIDs []
 		return IncomingGroupDraft{}, fmt.Errorf("move member not found")
 	}
 	result[target].Members = append(result[target].Members, memberIDs...)
-	result[target].Members = uniqueUUIDs(result[target].Members)
+	result[target].Members = uniqueMembers(result[target].Members)
 	sort.Slice(result[target].Members, func(i, j int) bool { return result[target].Members[i].String() < result[target].Members[j].String() })
 	filtered := result[:0]
 	for _, group := range result {
@@ -663,14 +662,14 @@ func cloneIncomingGroups(groups []IncomingGroup) []IncomingGroup {
 	result := make([]IncomingGroup, len(groups))
 	for i, group := range groups {
 		result[i] = group
-		result[i].Members = append([]uuid.UUID(nil), group.Members...)
-		result[i].UnreadyMembers = append([]uuid.UUID(nil), group.UnreadyMembers...)
+		result[i].Members = append([]domain.IncomingMemberID(nil), group.Members...)
+		result[i].UnreadyMembers = append([]domain.IncomingMemberID(nil), group.UnreadyMembers...)
 		result[i].Diagnostics = append([]IncomingGroupingDiagnostic(nil), group.Diagnostics...)
 	}
 	return result
 }
 
-func uuidStrings(ids []uuid.UUID) []string {
+func memberStrings(ids []domain.IncomingMemberID) []string {
 	result := make([]string, len(ids))
 	for i, id := range ids {
 		result[i] = id.String()

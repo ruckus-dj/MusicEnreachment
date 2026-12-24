@@ -73,7 +73,7 @@ type Continuation struct {
 	Evidence                     []persistence.MatchingProviderLayoutEvidence          `json:"evidence,omitempty"`
 	Shortlist                    []string                                              `json:"shortlist,omitempty"`
 	CacheKeys                    []string                                              `json:"cache_keys,omitempty"`
-	SearchKeys                   map[uuid.UUID]SearchKeys                              `json:"search_keys,omitempty"`
+	SearchKeys                   map[domain.MediaVariantID]SearchKeys                  `json:"search_keys,omitempty"`
 	SearchScores                 map[string]map[string]persistence.MatchingSearchScore `json:"search_scores"`
 	NoResult                     bool                                                  `json:"no_result,omitempty"`
 	Reason                       string                                                `json:"reason,omitempty"`

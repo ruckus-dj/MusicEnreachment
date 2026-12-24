@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 // IncomingAlbumSequenceOutcome describes the strength of the album sequence evidence.
@@ -29,13 +30,13 @@ type IncomingAlbumSequenceAssessment struct {
 	Disc        int                          `json:"disc"`
 	Album       string                       `json:"album,omitempty"`
 	ReleaseMBID string                       `json:"release_mbid,omitempty"`
-	Members     []uuid.UUID                  `json:"members"`
+	Members     []domain.IncomingMemberID    `json:"members"`
 	Outcome     IncomingAlbumSequenceOutcome `json:"outcome"`
 	Reason      string                       `json:"reason"`
 }
 
 type incomingAlbumSequenceFile struct {
-	id           uuid.UUID
+	id           domain.IncomingMemberID
 	tags         map[string][]string
 	relativePath string
 }
@@ -45,21 +46,21 @@ type incomingAlbumSequenceFile struct {
 // This calculation neither mutates files nor changes groups.
 func AssessIncomingAlbumSequences(files []IncomingFile) ([]IncomingAlbumSequenceAssessment, error) {
 	folders := make(map[incomingAnalysisFolder]map[int][]incomingAlbumSequenceFile)
-	seen := make(map[uuid.UUID]struct{}, len(files))
+	seen := make(map[domain.IncomingMemberID]struct{}, len(files))
 	result := make([]IncomingAlbumSequenceAssessment, 0)
 	for _, file := range files {
-		if _, exists := seen[file.VariantID]; exists {
-			return nil, fmt.Errorf("incoming file variant %s is duplicated", file.VariantID)
+		if _, exists := seen[domain.MediaMember(file.VariantID)]; exists {
+			return nil, fmt.Errorf("incoming file variant %s is duplicated", domain.MediaMember(file.VariantID))
 		}
 		folder, err := incomingAlbumSequenceFolder(file)
 		if err != nil {
 			return nil, err
 		}
-		seen[file.VariantID] = struct{}{}
+		seen[domain.MediaMember(file.VariantID)] = struct{}{}
 		tags := incomingAlbumSequenceTags(file.Tags)
 		disc, invalidDisc, conflictingDisc := compilation.Position(tags["disc_number"])
 		evidence := incomingAlbumSequenceFile{
-			id: file.VariantID, tags: tags, relativePath: incomingAlbumSequencePath(folder, file.Locations),
+			id: domain.MediaMember(file.VariantID), tags: tags, relativePath: incomingAlbumSequencePath(folder, file.Locations),
 		}
 		var reason string
 		switch {
@@ -107,17 +108,15 @@ func AssessIncomingAlbumSequences(files []IncomingFile) ([]IncomingAlbumSequence
 
 func incomingAlbumSequenceFolder(file IncomingFile) (incomingAnalysisFolder, error) {
 	switch {
-	case file.VariantID == uuid.Nil:
-		return incomingAnalysisFolder{}, fmt.Errorf("incoming file variant ID is required")
 	case file.CaptureAnalysisID == uuid.Nil:
 		return incomingAnalysisFolder{}, fmt.Errorf("incoming file capture analysis ID is required")
 	case len(file.Locations) == 0:
-		return incomingAnalysisFolder{}, fmt.Errorf("incoming file %s has no current location", file.VariantID)
+		return incomingAnalysisFolder{}, fmt.Errorf("incoming file %s has no current location", domain.MediaMember(file.VariantID))
 	}
 	folder := incomingDirectFolder(file.Locations[0].RootID, file.Locations[0].RelativePath)
 	for _, location := range file.Locations {
 		if err := validateIncomingLocation(location); err != nil {
-			return incomingAnalysisFolder{}, fmt.Errorf("incoming file %s location: %w", file.VariantID, err)
+			return incomingAnalysisFolder{}, fmt.Errorf("incoming file %s location: %w", domain.MediaMember(file.VariantID), err)
 		}
 		if candidate := incomingDirectFolder(location.RootID, location.RelativePath); candidate.less(folder) {
 			folder = candidate
@@ -167,7 +166,7 @@ func assessIncomingAlbumSequenceDisc(
 ) IncomingAlbumSequenceAssessment {
 	result := IncomingAlbumSequenceAssessment{
 		RootID: folder.root, Folder: folder.dir, Disc: disc,
-		Members: make([]uuid.UUID, 0, len(files)),
+		Members: make([]domain.IncomingMemberID, 0, len(files)),
 	}
 	var missingAlbum, ambiguousAlbum, conflictingMBID, multipleMBIDs bool
 	var album, releaseMBID string

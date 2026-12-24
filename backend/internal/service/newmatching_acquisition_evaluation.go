@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -17,7 +18,7 @@ func (evaluator *MatchingEvaluationService) prepareManualSealed(
 	ctx context.Context,
 	groupIDs []uuid.UUID,
 	releaseIDs []string,
-	evidenceCacheKeysByFile map[uuid.UUID][]string,
+	evidenceCacheKeysByFile map[domain.MediaVariantID][]string,
 	providerSnapshot persistence.ProviderMatchingSnapshot,
 ) (PreparedMatchingEvaluation, error) {
 	var prepared PreparedMatchingEvaluation
@@ -56,10 +57,14 @@ func (evaluator *MatchingEvaluationService) prepareManualSealed(
 	if config.Identity == "" {
 		return prepared, fmt.Errorf("matching evaluation requires saved MusicBrainz configuration identity")
 	}
-	memberIDs := make(map[uuid.UUID]bool)
+	memberIDs := make(map[domain.MediaVariantID]bool)
 	for _, group := range groups {
 		for _, member := range group.Members {
-			memberIDs[member] = true
+			id, ok := member.MediaID()
+			if !ok {
+				return prepared, fmt.Errorf("matching requires confirmed members")
+			}
+			memberIDs[id] = true
 		}
 	}
 	if len(evidenceCacheKeysByFile) != len(memberIDs) {
@@ -93,8 +98,8 @@ func (evaluator *MatchingEvaluationService) prepareManualSealed(
 			return prepared, fmt.Errorf("sealed matching release graph differs from selected catalog identities")
 		}
 	}
-	releasesByFile := make(map[uuid.UUID][]string, len(memberIDs))
-	searchKeysByFile := make(map[uuid.UUID]MatchingSearchKeys, len(memberIDs))
+	releasesByFile := make(map[domain.MediaVariantID][]string, len(memberIDs))
+	searchKeysByFile := make(map[domain.MediaVariantID]MatchingSearchKeys, len(memberIDs))
 	for id := range memberIDs {
 		releasesByFile[id] = append([]string(nil), releaseKeys...)
 		searchKeysByFile[id] = MatchingSearchKeys{}

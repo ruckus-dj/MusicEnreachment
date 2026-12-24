@@ -1,7 +1,6 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -9,24 +8,26 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
 // IncomingActiveRevision binds a revision from the raw grouping projection to
 // the exact ready subset that can still be matched. Keeping the raw revision
 // inside this witness avoids a second version of the capture identity hash.
-func IncomingActiveRevision(raw string, readyCount int, active []uuid.UUID) string {
+func IncomingActiveRevision(raw string, readyCount int, active []domain.IncomingMemberID) string {
 	if len(active) == readyCount {
 		return raw
 	}
 	members := slices.Clone(active)
-	slices.SortFunc(members, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	slices.SortFunc(members, func(a, b domain.IncomingMemberID) int { return strings.Compare(a.String(), b.String()) })
 	hash := sha256.New()
 	_, _ = hash.Write([]byte("melo:incoming-active:v1\x00" + raw + "\x00"))
 	for _, member := range members {
-		_, _ = hash.Write(member[:])
+		_, _ = hash.Write([]byte(member.String()))
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -34,8 +35,8 @@ func IncomingActiveRevision(raw string, readyCount int, active []uuid.UUID) stri
 type incomingActiveGroupFence struct {
 	RawRevision          string
 	ActiveRevision       string
-	ActiveMembers        []uuid.UUID
-	ActiveUnreadyMembers []uuid.UUID
+	ActiveMembers        []domain.MediaVariantID
+	ActiveUnreadyMembers []domain.IncomingMemberID
 }
 
 func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, fence incomingActiveGroupFence) (bool, error) {
@@ -60,11 +61,11 @@ func incomingEvaluationMatchesRevisionAndMembers(ctx context.Context, db bun.IDB
 	return incomingEvaluationMembersEqual(ctx, db, header.GroupID, fence.ActiveMembers)
 }
 
-func incomingEvaluationMembersEqual(ctx context.Context, db bun.IDB, groupID uuid.UUID, members []uuid.UUID) (bool, error) {
+func incomingEvaluationMembersEqual(ctx context.Context, db bun.IDB, groupID uuid.UUID, members []domain.MediaVariantID) (bool, error) {
 	if len(members) == 0 {
 		return false, nil
 	}
-	var evaluated []uuid.UUID
+	var evaluated []domain.MediaVariantID
 	if err := db.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &evaluated); err != nil {
 		return false, fmt.Errorf("read members of incoming evaluation: %w", err)
 	}
@@ -97,10 +98,10 @@ func readIncomingActiveGroupFenceWithQuery(ctx context.Context, tx bun.Tx, group
 		return fence, err
 	}
 	fence.ActiveMembers = activity.ActiveReady
-	fence.ActiveRevision = IncomingActiveRevision(fence.RawRevision, activity.ReadyCount, activity.ActiveReady)
-	ready := make(map[uuid.UUID]bool, len(fence.ActiveMembers))
+	fence.ActiveRevision = IncomingActiveRevision(fence.RawRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady))
+	ready := make(map[domain.IncomingMemberID]bool, len(fence.ActiveMembers))
 	for _, id := range fence.ActiveMembers {
-		ready[id] = true
+		ready[domain.MediaMember(id)] = true
 	}
 	for _, id := range activity.ActiveMembers {
 		if !ready[id] {
@@ -110,20 +111,20 @@ func readIncomingActiveGroupFenceWithQuery(ctx context.Context, tx bun.Tx, group
 	return fence, nil
 }
 
-func activeIncomingGroupMemberIDs(fence incomingActiveGroupFence) []uuid.UUID {
-	members := make([]uuid.UUID, 0, len(fence.ActiveMembers)+len(fence.ActiveUnreadyMembers))
-	members = append(members, fence.ActiveMembers...)
+func activeIncomingGroupMemberIDs(fence incomingActiveGroupFence) []domain.IncomingMemberID {
+	members := make([]domain.IncomingMemberID, 0, len(fence.ActiveMembers)+len(fence.ActiveUnreadyMembers))
+	members = append(members, domain.MediaMembers(fence.ActiveMembers)...)
 	members = append(members, fence.ActiveUnreadyMembers...)
-	slices.SortFunc(members, func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+	slices.SortFunc(members, func(a, b domain.IncomingMemberID) int { return strings.Compare(a.String(), b.String()) })
 	return members
 }
 
 func activeIncomingGroupingGroup(group IncomingGroupingGroup, fence incomingActiveGroupFence) IncomingGroupingGroup {
-	active := make(map[uuid.UUID]bool, len(fence.ActiveMembers)+len(fence.ActiveUnreadyMembers))
+	active := make(map[domain.IncomingMemberID]bool, len(fence.ActiveMembers)+len(fence.ActiveUnreadyMembers))
 	for _, id := range activeIncomingGroupMemberIDs(fence) {
 		active[id] = true
 	}
-	group.Members = fence.ActiveMembers
+	group.Members = domain.MediaMembers(fence.ActiveMembers)
 	group.UnreadyMembers = fence.ActiveUnreadyMembers
 	locations := make([]IncomingGroupingMemberLocation, 0, len(group.Locations))
 	for _, location := range group.Locations {

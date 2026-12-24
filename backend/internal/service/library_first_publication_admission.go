@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -72,7 +73,7 @@ func automaticFirstSourceChoiceWithReason(snapshot *persistence.LibraryFirstPubl
 			continue
 		}
 		lossless := source.Quality.Lossless
-		candidate := publication.QualityCandidate{VariantUUID: source.Selection.MediaVariantID.String(), LocationUUID: source.Selection.LocationID.String(), StreamIndex: source.Quality.StreamIndex,
+		candidate := publication.QualityCandidate{VariantID: source.Selection.MediaVariantID, LocationUUID: source.Selection.LocationID.String(), StreamIndex: source.Quality.StreamIndex,
 			Lossless: lossless, Codec: source.Quality.Codec, Channels: source.Quality.Channels, Layout: source.ChannelLayout,
 			BitDepth: source.Quality.BitDepth, SampleRate: source.Quality.SampleRate, Bitrate: source.Quality.Bitrate}
 		candidates = append(candidates, candidate)
@@ -88,7 +89,7 @@ func automaticFirstSourceChoiceWithReason(snapshot *persistence.LibraryFirstPubl
 		return FirstPublicationSourceChoice{}, "", persistence.ErrPublicationAdmissionConflict
 	}
 	for _, source := range snapshot.Sources {
-		if source.Selection.MediaVariantID.String() == selection.Candidate.VariantUUID && source.Selection.LocationID.String() == selection.Candidate.LocationUUID && source.Quality.StreamIndex == selection.Candidate.StreamIndex {
+		if source.Selection.MediaVariantID == selection.Candidate.VariantID && source.Selection.LocationID.String() == selection.Candidate.LocationUUID && source.Quality.StreamIndex == selection.Candidate.StreamIndex {
 			return FirstPublicationSourceChoice{LocationID: source.Selection.LocationID, MediaVariantID: source.Selection.MediaVariantID, StreamIndex: source.Quality.StreamIndex}, "", nil
 		}
 	}
@@ -203,7 +204,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	if publicationCoverDerivativePending(snapshot.EffectiveCoverInput) {
 		return uuid.Nil, ErrProviderArtworkPending
 	}
-	var receiptVariantID uuid.UUID
+	var receiptVariantID domain.MediaVariantID
 	if hasReceipt {
 		if snapshot.Library.Current != nil {
 			return uuid.Nil, persistence.ErrPublicationAdmissionConflict
@@ -355,7 +356,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				}
 				return cause
 			}
-			var transactionReceiptVariantID uuid.UUID
+			var transactionReceiptVariantID domain.MediaVariantID
 			if hasReceipt {
 				if authoritative.Context.Library.Current != nil {
 					return nil, persistence.ErrPublicationAdmissionConflict

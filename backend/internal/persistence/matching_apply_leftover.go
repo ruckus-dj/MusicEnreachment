@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -16,16 +17,16 @@ import (
 // every member of an automatically split leftover group. Its JSON shape matches
 // the historical grouping diagnostics written by the service layer.
 type matchingLeftoverReviewDiagnostic struct {
-	VariantID uuid.UUID `json:"VariantID"`
-	Code      string    `json:"Code"`
-	Values    []string  `json:"Values"`
+	VariantID domain.MediaVariantID `json:"VariantID"`
+	Code      string                `json:"Code"`
+	Values    []string              `json:"Values"`
 }
 
 const matchingLeftoverReviewDiagnosticCode = "matching_leftover_review_required"
 
 // The caller has already validated the omitted members and their locations
 // against the full target and holds the matching/source mutation locks.
-func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.UUID, seed string, omittedIDs []uuid.UUID, locations []IncomingGroupingMemberLocation) error {
+func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.UUID, seed string, omittedIDs []domain.MediaVariantID, locations []IncomingGroupingMemberLocation) error {
 	if len(omittedIDs) == 0 {
 		return nil
 	}
@@ -35,8 +36,8 @@ func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.U
 		return fmt.Errorf("persist matching leftover group: applied group is missing: %w", ErrIncomingMatchConflict)
 	}
 	var present []struct {
-		VariantID uuid.UUID `bun:"variant_id"`
-		Ready     bool      `bun:"ready"`
+		VariantID domain.MediaVariantID `bun:"variant_id"`
+		Ready     bool                  `bun:"ready"`
 	}
 	if err := tx.NewRaw(`SELECT variant_id, ready FROM incoming_group_member WHERE group_id=? AND variant_id IN (?) ORDER BY variant_id FOR UPDATE`,
 		groupID, bun.List(omittedIDs)).Scan(ctx, &present); err != nil {
@@ -72,7 +73,7 @@ func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.U
 		ID:          leftoverGroupID,
 		Manual:      true,
 		Revision:    matchingLeftoverGroupRevision(seed, omittedIDs),
-		Members:     omittedIDs,
+		Members:     domain.MediaMembers(omittedIDs),
 		Diagnostics: diagnostics,
 		Locations:   locations,
 	}); err != nil {
@@ -90,7 +91,7 @@ func persistMatchingLeftoverGroup(ctx context.Context, tx bun.Tx, groupID uuid.U
 	return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 }
 
-func leftoverReviewDiagnostics(memberIDs []uuid.UUID) []matchingLeftoverReviewDiagnostic {
+func leftoverReviewDiagnostics(memberIDs []domain.MediaVariantID) []matchingLeftoverReviewDiagnostic {
 	diagnostics := make([]matchingLeftoverReviewDiagnostic, 0, len(memberIDs))
 	for _, memberID := range memberIDs {
 		diagnostics = append(diagnostics, matchingLeftoverReviewDiagnostic{VariantID: memberID, Code: matchingLeftoverReviewDiagnosticCode})
@@ -101,8 +102,8 @@ func leftoverReviewDiagnostics(memberIDs []uuid.UUID) []matchingLeftoverReviewDi
 // matchingLeftoverGroupRevision binds the transient persisted revision to the
 // immutable target capture and exact omitted membership. A following grouping
 // refresh replaces it with the canonical group revision.
-func matchingLeftoverGroupRevision(seed string, omittedIDs []uuid.UUID) string {
-	ids := append([]uuid.UUID(nil), omittedIDs...)
+func matchingLeftoverGroupRevision(seed string, omittedIDs []domain.MediaVariantID) string {
+	ids := append([]domain.MediaVariantID(nil), omittedIDs...)
 	sort.Slice(ids, func(i, j int) bool { return ids[i].String() < ids[j].String() })
 	hash := sha256.New()
 	_, _ = hash.Write([]byte("melo:matching-leftover:v1\x00" + seed + "\x00"))

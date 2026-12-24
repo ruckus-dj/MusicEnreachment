@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -53,9 +54,10 @@ func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(
 
 	operation := uuid.New()
 	target := MatchingLocalRecheckTarget{ID: uuid.New(), Next: time.Now().UTC().Truncate(time.Microsecond)}
+	variant := domain.MediaVariantID{1}
 	snapshot := matchingLocalRecheckSnapshot{
 		Version: 1, LocalApplyOperationID: operation, ProviderReleaseID: incumbentProviderRelease, LocalReleaseID: incumbentRelease,
-		Sources: []matchingLocalRecheckSnapshotSource{{ReleaseTrackID: incumbent}},
+		Sources: []matchingLocalRecheckSnapshotSource{{ReleaseTrackID: incumbent, MediaVariantID: variant, Capture: IncomingGroupingCapture{VariantID: &variant, MediaVariantID: &variant}}},
 	}
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,started_at,finished_at)
 		VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,1,now(),now())`, operation)

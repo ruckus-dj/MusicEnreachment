@@ -856,23 +856,25 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 
 	// Hold River deliveries until all competing admissions have returned.
 	session.stop()
-	type observations struct{ variant, probe uuid.UUID }
+	type observations struct {
+		variant domain.MediaVariantID
+		probe   uuid.UUID
+	}
 	variants := make(map[string]observations)
 	file := func(t *testing.T, name, content string, duration int) domain.IdentificationFile {
 		t.Helper()
 		work := seedWork(t, name, duration, content)
 		ids, exists := variants[content]
 		if !exists {
-			ids = observations{uuid.New(), uuid.New()}
+			ids = observations{sha256.Sum256([]byte(content)), uuid.New()}
 			variants[content] = ids
-			digest := sha256.Sum256([]byte(content))
 			if _, err := db.ExecContext(ctx, `WITH variant AS (INSERT INTO media_variant
-				(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-				VALUES (?,?,?,now(),'sha256') RETURNING size_bytes,source_sha256)
+				(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+				VALUES (?,?,now(),'sha256') RETURNING size_bytes,source_sha256)
 				INSERT INTO media_probe_result(id,size_bytes,source_sha256,analysis_policy_version,
 				ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
 				SELECT ?,size_bytes,source_sha256,1,'1','{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}','{}',now(),1 FROM variant`,
-				ids.variant, len(content), digest[:], ids.probe); err != nil {
+				len(content), ids.variant, ids.probe); err != nil {
 				t.Fatal(err)
 			}
 		}

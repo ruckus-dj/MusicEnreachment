@@ -353,7 +353,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 		t.Fatalf("read CURRENT metadata baseline: captures=%+v err=%v", captures, err)
 	}
 	capture := captures[0]
-	if capture.WorkID != workID || capture.VariantID != variantID || capture.LocationID != location.ID || !capture.Ready ||
+	if capture.WorkID != workID || !capture.VariantID.Equal(&variantID) || capture.LocationID != location.ID || !capture.Ready ||
 		capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID != metadataID ||
 		capture.MetadataWinner == nil || *capture.MetadataWinner != metadataID {
 		t.Fatalf("fixture did not select CURRENT metadata for work %s: capture=%+v", workID, capture)

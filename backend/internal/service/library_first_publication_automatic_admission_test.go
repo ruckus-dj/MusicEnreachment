@@ -2,12 +2,14 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -22,7 +24,7 @@ func automaticFirstSourceChoice(snapshot *persistence.LibraryFirstPublicationCon
 
 func TestAutomaticFirstSourceChoiceUsesOnlySuitableSingleAudioCandidates(t *testing.T) {
 	firstLocation, secondLocation := uuid.New(), uuid.New()
-	firstVariant, secondVariant := uuid.New(), uuid.New()
+	firstVariant, secondVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	channels := 2
 	lossless := false
 	snapshot := &persistence.LibraryFirstPublicationContext{Sources: []persistence.FirstPublicationSource{
@@ -43,11 +45,11 @@ func TestAutomaticFirstSourceChoiceUsesEligibleUnselectedSources(t *testing.T) {
 	lossless, lossy := true, false
 	bitDepth, sampleRate := 24, 96000
 	selected := persistence.FirstPublicationSource{
-		Selected: true, Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()},
+		Selected: true, Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))},
 		Quality: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "aac", Lossless: &lossy, Channels: &channels}, ChannelLayout: "stereo", AudioStreamCount: 1,
 	}
 	unselected := persistence.FirstPublicationSource{
-		Selected: false, Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()},
+		Selected: false, Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))},
 		Quality: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels,
 			BitDepth: &bitDepth, SampleRate: &sampleRate}, ChannelLayout: "stereo", AudioStreamCount: 1,
 	}
@@ -94,7 +96,7 @@ func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceReposito
 		Version:                      "ffmpeg 7.0.0 + ffprobe 7.0.0",
 		ExecutableVerificationOutput: json.RawMessage(`{"ffmpeg":"ffmpeg version 7.0.0 verified","ffprobe":"ffprobe version 7.0.0 verified"}`),
 	}
-	makeSource := func(location, variant uuid.UUID, codec string, lossless bool, streamCount int) persistence.FirstPublicationSource {
+	makeSource := func(location uuid.UUID, variant domain.MediaVariantID, codec string, lossless bool, streamCount int) persistence.FirstPublicationSource {
 		channels := 2
 		root, work := uuid.New(), uuid.New()
 		sourceRoot := t.TempDir()
@@ -114,8 +116,8 @@ func automaticAdmissionFixture(t *testing.T) (*automaticAdmissionServiceReposito
 		source.Input.AudioFacts = source.Quality
 		return source
 	}
-	first := makeSource(uuid.New(), uuid.New(), "flac", true, 1)
-	second := makeSource(uuid.New(), uuid.New(), "aac", false, 1)
+	first := makeSource(uuid.New(), domain.MediaVariantID{1}, "flac", true, 1)
+	second := makeSource(uuid.New(), domain.MediaVariantID{2}, "aac", false, 1)
 	makeSnapshot := func(sources []persistence.FirstPublicationSource) *persistence.LibraryFirstPublicationContext {
 		associations := make([]persistence.PublicationSourceAssociation, 0, len(sources))
 		for _, source := range sources {
@@ -184,7 +186,7 @@ func TestAutomaticFirstSourceChoiceRequiresUnambiguousQualityWinner(t *testing.T
 	makeSource := func(channelCount int) persistence.FirstPublicationSource {
 		channels := channelCount
 		lossless := false
-		return persistence.FirstPublicationSource{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()}, Selected: true, Quality: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "aac", Lossless: &lossless, Channels: &channels}, ChannelLayout: "stereo", AudioStreamCount: 1}
+		return persistence.FirstPublicationSource{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))}, Selected: true, Quality: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "aac", Lossless: &lossless, Channels: &channels}, ChannelLayout: "stereo", AudioStreamCount: 1}
 	}
 	snapshot := &persistence.LibraryFirstPublicationContext{Sources: []persistence.FirstPublicationSource{makeSource(2), makeSource(6)}}
 	if _, err := automaticFirstSourceChoice(snapshot, publication.AudioFormatMKA); err == nil {

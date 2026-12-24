@@ -5,16 +5,17 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestValidateMatchingPlanQueryScopeAcoustIDFences(t *testing.T) {
 	valid := func() (persistence.IncomingMatchEvaluation, MatchingEvaluationQueryScope) {
-		member, groupID := uuid.New(), uuid.New()
+		member, groupID := domain.MediaVariantID{1}, uuid.New()
 		scope := MatchingEvaluationQueryScope{
-			ReleaseKeysByFile:  map[uuid.UUID][]string{member: {"release-key"}},
-			SearchKeysByFile:   map[uuid.UUID]MatchingSearchKeys{member: {Release: "release-query", Recording: "recording-query"}},
-			AcoustIDKeysByFile: map[uuid.UUID]string{member: "acoustid-key"},
+			ReleaseKeysByFile:  map[domain.MediaVariantID][]string{member: {"release-key"}},
+			SearchKeysByFile:   map[domain.MediaVariantID]MatchingSearchKeys{member: {Release: "release-query", Recording: "recording-query"}},
+			AcoustIDKeysByFile: map[domain.MediaVariantID]string{member: "acoustid-key"},
 		}
 		revision := "payload-hash"
 		evidence, _ := json.Marshal(map[string]any{"files": []any{map[string]any{
@@ -45,7 +46,7 @@ func TestValidateMatchingPlanQueryScopeAcoustIDFences(t *testing.T) {
 			e.Groups[0].Evidence = json.RawMessage(`{"files":[{"file_member_id":"` + e.Groups[0].Members[0].FileMemberID.String() + `","release_query_key":"release-query","recording_query_key":"recording-query"}]}`)
 		}},
 		{name: "extra source", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
-			e.Provider.AcoustIDSources = append(e.Provider.AcoustIDSources, persistence.IncomingMatchAcoustIDSourceFence{FileMemberID: uuid.New(), CacheKey: "extra"})
+			e.Provider.AcoustIDSources = append(e.Provider.AcoustIDSources, persistence.IncomingMatchAcoustIDSourceFence{FileMemberID: domain.MediaVariantID{10}, CacheKey: "extra"})
 		}},
 		{name: "missing source", mutate: func(e *persistence.IncomingMatchEvaluation, _ *MatchingEvaluationQueryScope) {
 			e.Provider.AcoustIDSources = nil

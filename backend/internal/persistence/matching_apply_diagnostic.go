@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -16,7 +17,7 @@ import (
 type MatchingApplyDiagnostic struct {
 	Unavailable      string
 	Evidence         json.RawMessage
-	Members          []uuid.UUID
+	Members          []domain.MediaVariantID
 	Input            CurrentArtistCalculationInput
 	TargetChanged    bool
 	GraphChanged     bool

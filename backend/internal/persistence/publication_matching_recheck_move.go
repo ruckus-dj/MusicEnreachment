@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -21,7 +22,7 @@ type MatchingRecheckMoveSnapshot struct {
 	Predecessor         TrackPublication
 	PredecessorClaim    PublicationNamespaceClaim
 	SourceAssociationID uuid.UUID
-	MediaVariantID      uuid.UUID
+	MediaVariantID      domain.MediaVariantID
 	LocationID          uuid.UUID
 }
 
@@ -35,12 +36,15 @@ type matchingRecheckMove struct {
 }
 
 func readMatchingRecheckMovesTx(
-	ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot, destinations map[uuid.UUID]uuid.UUID, epoch uuid.UUID,
+	ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot, destinations map[domain.MediaVariantID]uuid.UUID, epoch uuid.UUID,
 ) ([]matchingRecheckMove, error) {
 	moves := make([]matchingRecheckMove, 0)
 	seen := make(map[uuid.UUID]uuid.UUID, len(incumbent.Sources))
 	for _, source := range incumbent.Sources {
-		destination := destinations[source.Capture.VariantID]
+		if source.Capture.VariantID == nil {
+			return nil, ErrIncomingMatchConflict
+		}
+		destination := destinations[*source.Capture.VariantID]
 		if destination == uuid.Nil {
 			return nil, ErrIncomingMatchConflict
 		}
@@ -88,7 +92,7 @@ func readMatchingRecheckMovesTx(
 		for _, candidate := range incumbent.Sources {
 			if candidate.ReleaseTrackID == source.ReleaseTrackID && candidate.MediaVariantID == move.authority.MediaVariantID &&
 				candidate.SourceLocationID == move.authority.SourceLocationID &&
-				destinations[candidate.Capture.VariantID] == destination && candidate.TrackSourceInserted {
+				candidate.Capture.VariantID != nil && destinations[*candidate.Capture.VariantID] == destination && candidate.TrackSourceInserted {
 				move.source = candidate
 				break
 			}

@@ -54,7 +54,7 @@ func compareMatchingControl(dsn string) (status string) {
 	if err != nil {
 		return "error"
 	}
-	if !first.Equal(second) {
+	if !first.SameSnapshot(second) {
 		return "different"
 	}
 	return "equal"

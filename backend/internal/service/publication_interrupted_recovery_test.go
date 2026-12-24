@@ -101,7 +101,7 @@ func TestInterruptedPublicationRequiresMatchingEncodedAudio(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hold := persistence.PublicationSourceHold{HoldUUID: uuid.New(), SourceRootID: uuid.New(), SourceLocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: uuid.New(),
+	hold := persistence.PublicationSourceHold{HoldUUID: uuid.New(), SourceRootID: uuid.New(), SourceLocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: sha256.Sum256(data),
 		ConfiguredPath: root, InventoryPath: root, RelativePath: filepath.Base(name), SizeBytes: info.Size(), Mtime: sourceScanMtime(info.ModTime())}
 	repo := &scriptedPublicationExecutorRepository{
 		sourceHold: func(context.Context, persistence.PublicationDeliveryGuard) (uuid.UUID, bool, error) {
@@ -114,8 +114,8 @@ func TestInterruptedPublicationRequiresMatchingEncodedAudio(t *testing.T) {
 	input := persistence.PublicationInputs{Format: publication.AudioFormatSource, Audio: &persistence.PublicationAudioInput{
 		RootID: hold.SourceRootID, LocationID: hold.SourceLocationID, WorkID: hold.WorkID, MediaVariantID: hold.MediaVariantID,
 		ConfiguredRootPath: root, InventoryRootPath: root, RelativePath: hold.RelativePath, SizeBytes: hold.SizeBytes, MTime: hold.Mtime,
-		SourceSHA256: fmt.Sprintf("%x", sha256.Sum256(data)),
-		AudioFacts:   persistence.PersistedAudioFacts{Codec: "flac", Container: publication.AudioContainerFLAC, SupportedSourceContainer: true, Lossless: new(true), Channels: new(2)},
+
+		AudioFacts: persistence.PersistedAudioFacts{Codec: "flac", Container: publication.AudioContainerFLAC, SupportedSourceContainer: true, Lossless: new(true), Channels: new(2)},
 	}}
 	executor := &PublicationExecutor{repository: repo}
 	for _, foreign := range []bool{false, true} {

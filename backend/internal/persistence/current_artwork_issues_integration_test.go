@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -186,7 +187,7 @@ func TestCurrentArtworkIssuesVerifyNoCoverAndSavedSourceEvidence(t *testing.T) {
 	f.exec(`UPDATE cover_art_archive_release SET front_absence_verified=true WHERE release_mbid=?`, edition)
 	f.requireIssue(release, false)
 
-	track, variant, metadata, generation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	track, variant, metadata, generation := uuid.New(), domain.MediaVariantID{1}, uuid.New(), uuid.New()
 	data := []byte("saved source cover")
 	digest := sha256.Sum256(data)
 	f.exec(`INSERT INTO local_track(id) VALUES (?)`, track)
@@ -197,7 +198,7 @@ func TestCurrentArtworkIssuesVerifyNoCoverAndSavedSourceEvidence(t *testing.T) {
 		SELECT DISTINCT release_id, medium FROM fixture_position
 		ON CONFLICT (release_id,medium) DO NOTHING
 	) SELECT 1 FROM fixture_position`, release, track)
-	f.exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
+	f.exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variant)
 	f.exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin)
 		VALUES (?,?,?,true,true,'automatic','matching')`, uuid.New(), track, variant)
 	f.requireIssue(release, true) // No observation for the selected source.

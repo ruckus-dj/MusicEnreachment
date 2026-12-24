@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 // ErrIncomingMatchingTargetInactive distinguishes an exact automatic target
@@ -17,14 +17,14 @@ var ErrIncomingMatchingTargetInactive = errors.New("incoming matching target is 
 // requireActiveIncomingMembers binds the exact ready subset. A formerly active
 // member becoming dormant never licenses applying just the surviving subset of
 // an old evaluation. A new capture must be evaluated for that subset instead.
-func requireActiveIncomingMembers(activity IncomingMembershipActivity, memberIDs []uuid.UUID) error {
+func requireActiveIncomingMembers(activity IncomingMembershipActivity, memberIDs []domain.MediaVariantID) error {
 	if len(activity.ActiveReady) == 0 {
 		return fmt.Errorf("incoming matching target has no active ready member: %w", ErrIncomingMatchingTargetInactive)
 	}
 	if len(activity.ActiveReady) != len(memberIDs) {
 		return fmt.Errorf("incoming matching target membership changed: %w", ErrIncomingMatchConflict)
 	}
-	active := make(map[uuid.UUID]struct{}, len(activity.ActiveReady))
+	active := make(map[domain.MediaVariantID]struct{}, len(activity.ActiveReady))
 	for _, memberID := range activity.ActiveReady {
 		active[memberID] = struct{}{}
 	}

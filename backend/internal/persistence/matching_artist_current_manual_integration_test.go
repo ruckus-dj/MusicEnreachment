@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -93,13 +95,13 @@ func testManualCurrentArtistConfirmation(t *testing.T, detachSource bool) {
 		t.Fatalf("invalid position: %v", err)
 	}
 	invalid = assignment
-	invalid.FileMemberID = uuid.New()
+	invalid.FileMemberID = domain.MediaVariantID{99}
 	if _, err := preview(fixture.releaseID, invalid); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 		t.Fatalf("out-of-scope member: %v", err)
 	}
 	before, err := preview(fixture.releaseID, assignment)
 	if err != nil || len(before.SelectedRelease.Positions) != 1 || before.SelectedRelease.Positions[0].TrackID != fixture.trackID ||
-		!reflect.DeepEqual(before.OmittedMemberIDs, []uuid.UUID{fixture.memberB}) {
+		!reflect.DeepEqual(before.OmittedMemberIDs, []domain.MediaVariantID{fixture.memberB}) {
 		t.Fatalf("preview from live edition without old fences: %+v %v", before, err)
 	}
 	position := before.SelectedRelease.Positions[0]
@@ -136,7 +138,7 @@ func testManualCurrentArtistConfirmation(t *testing.T, detachSource bool) {
 			BEGIN
 				UPDATE source_analysis_work work SET current_location_id=NULL, invalidated_at=now()
 				FROM source_work_variant_identity identity, jsonb_array_elements(NEW.response->'confirmed_sources') source
-				WHERE identity.work_id=work.id AND identity.media_variant_id=(source->>'media_variant_id')::uuid;
+				WHERE identity.work_id=work.id AND identity.media_variant_id=decode(source->>'media_variant_id','hex');
 				RETURN NEW;
 			END $$`)
 		exec(`CREATE TRIGGER test_detach_confirmed_work AFTER INSERT ON manual_matching_receipt
@@ -170,6 +172,14 @@ func testManualCurrentArtistConfirmation(t *testing.T, detachSource bool) {
 	if !detachSource {
 		verifyManualAutoPublicationGrant(t, db, request, result.LocalReleaseID, result.ConfirmedSources[0], persistence.MatchingReceiptKindManual)
 		return
+	}
+	snapshot, err := persistence.NewIncomingGroupingRepository(db).MatchingReconcileSnapshot(ctx)
+	if err != nil || len(snapshot.Groups) != 1 {
+		t.Fatalf("reconcile after work retirement: %+v, %v", snapshot, err)
+	}
+	active := snapshot.Groups[0]
+	if active.Group.ID != fixture.group.ID || !slices.Equal(active.Group.Members, []domain.IncomingMemberID{domain.MediaMember(fixture.memberB)}) || len(active.MemberCaptures) != 1 || len(active.MemberCaptures[domain.MediaMember(fixture.memberB)]) == 0 {
+		t.Fatalf("linked member became active after work retirement: %+v", active)
 	}
 	outcomes, err := setup.ListRecentAutomaticPublicationOutcomes(ctx)
 	if err != nil || len(outcomes) != 1 || outcomes[0].State != "blocked" ||

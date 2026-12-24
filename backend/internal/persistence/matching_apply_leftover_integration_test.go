@@ -13,12 +13,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
 type leftoverTestMember struct {
-	id        uuid.UUID
+	id        domain.MediaVariantID
 	locations []IncomingGroupingMemberLocation
 }
 
@@ -27,8 +28,8 @@ type leftoverTestFixture struct {
 	seed             string
 	kept             leftoverTestMember
 	omitted          leftoverTestMember
-	initialMembers   []uuid.UUID
-	initialUnready   []uuid.UUID
+	initialMembers   []domain.IncomingMemberID
+	initialUnready   []domain.IncomingMemberID
 	initialLocations []IncomingGroupingMemberLocation
 }
 
@@ -38,28 +39,28 @@ type leftoverTestFixture struct {
 func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omittedReady, omittedPresent bool) leftoverTestFixture {
 	t.Helper()
 	mtime := time.Date(2026, time.November, 29, 10, 30, 0, 123456000, time.UTC)
-	kept := leftoverTestMember{id: uuid.New()}
+	kept := leftoverTestMember{id: domain.MediaVariantID{1}}
 	kept.locations = []IncomingGroupingMemberLocation{
 		{
-			VariantID: kept.id, RootID: uuid.New(), LocationID: uuid.New(),
+			VariantID: domain.MediaMember(kept.id), RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/kept", InventoryPath: "/inventory/kept", RelativePath: "disc-1/01.flac",
 			SizeBytes: 101, Mtime: mtime,
 		},
 		{
-			VariantID: kept.id, RootID: uuid.New(), LocationID: uuid.New(),
+			VariantID: domain.MediaMember(kept.id), RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/kept", InventoryPath: "/inventory/kept", RelativePath: "disc-2/01.flac",
 			SizeBytes: 102, Mtime: mtime.Add(time.Minute),
 		},
 	}
-	omitted := leftoverTestMember{id: uuid.New()}
+	omitted := leftoverTestMember{id: domain.MediaVariantID{2}}
 	omitted.locations = []IncomingGroupingMemberLocation{
 		{
-			VariantID: omitted.id, RootID: uuid.New(), LocationID: uuid.New(),
+			VariantID: domain.MediaMember(omitted.id), RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/omitted", InventoryPath: "/inventory/omitted", RelativePath: "disc-1/02.flac",
 			SizeBytes: 201, Mtime: mtime,
 		},
 		{
-			VariantID: omitted.id, RootID: uuid.New(), LocationID: uuid.New(),
+			VariantID: domain.MediaMember(omitted.id), RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/omitted", InventoryPath: "/inventory/omitted", RelativePath: "disc-2/02.flac",
 			SizeBytes: 202, Mtime: mtime.Add(time.Minute),
 		},
@@ -71,7 +72,7 @@ func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omitte
 		seed:           "leftover-test-target-capture",
 		kept:           kept,
 		omitted:        omitted,
-		initialMembers: []uuid.UUID{kept.id},
+		initialMembers: []domain.IncomingMemberID{domain.MediaMember(kept.id)},
 		initialLocations: append(
 			append([]IncomingGroupingMemberLocation(nil), kept.locations...),
 			func() []IncomingGroupingMemberLocation {
@@ -84,9 +85,9 @@ func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omitte
 	}
 	if omittedPresent {
 		if omittedReady {
-			fixture.initialMembers = append(fixture.initialMembers, omitted.id)
+			fixture.initialMembers = append(fixture.initialMembers, domain.MediaMember(omitted.id))
 		} else {
-			fixture.initialUnready = []uuid.UUID{omitted.id}
+			fixture.initialUnready = []domain.IncomingMemberID{domain.MediaMember(omitted.id)}
 		}
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -118,12 +119,12 @@ func readLeftoverTestGroups(t *testing.T, ctx context.Context, db *bun.DB) map[u
 	return groups
 }
 
-func assertLeftoverTestMembers(t *testing.T, label string, got, want []uuid.UUID) {
+func assertLeftoverTestMembers(t *testing.T, label string, got, want []domain.IncomingMemberID) {
 	t.Helper()
-	got = append([]uuid.UUID(nil), got...)
-	want = append([]uuid.UUID(nil), want...)
-	slices.SortFunc(got, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
-	slices.SortFunc(want, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+	got = append([]domain.IncomingMemberID(nil), got...)
+	want = append([]domain.IncomingMemberID(nil), want...)
+	slices.SortFunc(got, func(a, b domain.IncomingMemberID) int { return strings.Compare(a.String(), b.String()) })
+	slices.SortFunc(want, func(a, b domain.IncomingMemberID) int { return strings.Compare(a.String(), b.String()) })
 	if !slices.Equal(got, want) {
 		t.Fatalf("%s members = %v; want %v", label, got, want)
 	}
@@ -175,7 +176,7 @@ func TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *test
 	}
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
+		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []domain.MediaVariantID{fixture.omitted.id}, fixture.omitted.locations)
 	}); err != nil {
 		t.Fatalf("persist frozen matching leftover group: %v", err)
 	}
@@ -191,7 +192,7 @@ func TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *test
 	if original.Manual || original.Revision != "captured-revision" {
 		t.Fatalf("original group = %+v; want unchanged non-manual captured revision", original)
 	}
-	assertLeftoverTestMembers(t, "original ready", original.Members, []uuid.UUID{fixture.kept.id})
+	assertLeftoverTestMembers(t, "original ready", original.Members, []domain.IncomingMemberID{domain.MediaMember(fixture.kept.id)})
 	assertLeftoverTestMembers(t, "original unready", original.UnreadyMembers, nil)
 	assertLeftoverTestLocations(t, "original", original.Locations, fixture.kept.locations)
 
@@ -208,11 +209,11 @@ func TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *test
 	if !leftover.Manual {
 		t.Fatalf("review group = %+v; want manual grouping correction", leftover)
 	}
-	wantRevision := matchingLeftoverGroupRevision(fixture.seed, []uuid.UUID{fixture.omitted.id})
+	wantRevision := matchingLeftoverGroupRevision(fixture.seed, []domain.MediaVariantID{fixture.omitted.id})
 	if leftover.Revision != wantRevision {
 		t.Fatalf("review group revision = %q; want %q", leftover.Revision, wantRevision)
 	}
-	assertLeftoverTestMembers(t, "review ready", leftover.Members, []uuid.UUID{fixture.omitted.id})
+	assertLeftoverTestMembers(t, "review ready", leftover.Members, []domain.IncomingMemberID{domain.MediaMember(fixture.omitted.id)})
 	assertLeftoverTestMembers(t, "review unready", leftover.UnreadyMembers, nil)
 	assertLeftoverTestLocations(t, "review", leftover.Locations, fixture.omitted.locations)
 
@@ -282,7 +283,7 @@ func TestPersistMatchingLeftoverGroupRejectsStaleMembershipPostgreSQL(t *testing
 			}
 
 			err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
+				return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []domain.MediaVariantID{fixture.omitted.id}, fixture.omitted.locations)
 			})
 			if !errors.Is(err, ErrIncomingMatchConflict) {
 				t.Fatalf("stale leftover error = %v; want ErrIncomingMatchConflict", err)
@@ -339,7 +340,7 @@ $function$`); err != nil {
 	}
 
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []uuid.UUID{fixture.omitted.id}, fixture.omitted.locations)
+		return persistMatchingLeftoverGroup(ctx, tx, fixture.groupID, fixture.seed, []domain.MediaVariantID{fixture.omitted.id}, fixture.omitted.locations)
 	})
 	if err == nil || !strings.Contains(err.Error(), "persist review authority") {
 		t.Fatalf("review authority failure = %v; want a persisted-authority error", err)

@@ -11,13 +11,14 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLayoutRecheckPolicy(t *testing.T) {
-	first, second := uuid.New(), uuid.New()
+	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	root := uuid.New()
 	firstLocal, secondLocal := uuid.New(), uuid.New()
 	firstMusicBrainz, secondMusicBrainz := uuid.New(), uuid.New()
@@ -118,7 +119,7 @@ func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
 	input := MatchingGroupEvaluationInput{ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: releaseKey, Complete: true}}}
 	var localEdges []MatchingInput
 	for pos, confidence := range []float64{1, nearOne, 0.75} {
-		file := uuid.New()
+		file := domain.MediaVariantID{byte(pos)}
 		input.Members = append(input.Members, persistence.IncomingMatchMemberFence{FileMemberID: file})
 		input.Files = append(input.Files, IncomingFile{
 			VariantID: file,
@@ -157,11 +158,11 @@ func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
 }
 
 func matchingLayoutRecheckCapture(
-	fileID, root uuid.UUID, title string, position int,
+	fileID domain.MediaVariantID, root uuid.UUID, title string, position int,
 ) persistence.IncomingGroupingCapture {
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
-		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
+		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
 		CaptureAnalysisID: &analysisID, Ready: true, Fingerprint: new("fp"),
 		RelativePath: fmt.Sprintf("%s.flac", fileID), ConfiguredPath: "/music", InventoryPath: "/music",
 		Mtime: time.Unix(1, 0),

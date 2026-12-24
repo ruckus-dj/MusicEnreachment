@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -14,18 +15,18 @@ import (
 // release_track row at the confirmed medium/position; TrackSourceID is the
 // exact track_source link for the attached media variant.
 type MatchingConfirmedSource struct {
-	FileMemberID   uuid.UUID `json:"file_member_id"`
-	PositionID     uuid.UUID `json:"position_id"`
-	TrackSourceID  uuid.UUID `json:"track_source_id"`
-	MediaVariantID uuid.UUID `json:"media_variant_id"`
+	FileMemberID   domain.MediaVariantID `json:"file_member_id"`
+	PositionID     uuid.UUID             `json:"position_id"`
+	TrackSourceID  uuid.UUID             `json:"track_source_id"`
+	MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
 }
 
 // readMatchingConfirmedSource follows the library track established by
 // materialization. Reusing a track does not move its library position when the
 // provider reorders the release. A missing or ambiguous library position is a
 // conflict, not permission to choose a position by its provider ordinal.
-func readMatchingConfirmedSource(ctx context.Context, tx bun.Tx, fileMemberID, releaseID, localTrackID, variantID uuid.UUID) (MatchingConfirmedSource, error) {
-	if fileMemberID == uuid.Nil || releaseID == uuid.Nil || localTrackID == uuid.Nil || variantID == uuid.Nil {
+func readMatchingConfirmedSource(ctx context.Context, tx bun.Tx, fileMemberID domain.MediaVariantID, releaseID, localTrackID uuid.UUID, variantID domain.MediaVariantID) (MatchingConfirmedSource, error) {
+	if releaseID == uuid.Nil || localTrackID == uuid.Nil {
 		return MatchingConfirmedSource{}, errors.New("confirmed matching source identity is invalid")
 	}
 	var links []MatchingConfirmedSource

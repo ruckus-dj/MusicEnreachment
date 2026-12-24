@@ -4,11 +4,13 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -92,7 +94,7 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	published := fixtures[1]
-	if _, err := db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, published.position, uuid.New(), uuid.New()).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, published.position, uuid.New(), uuid.New()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 
@@ -462,12 +464,12 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 
 	// Candidate reads use actual source-location/variant associations and only
 	// current publications in the current configured output namespace.
-	rootID, variantID, unlocatedVariantID := uuid.New(), uuid.New(), uuid.New()
+	rootID, variantID, unlocatedVariantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	if _, err := db.NewRaw(`INSERT INTO source_root(id,configured_path,display_name,processing_mode,scan_generation,inventory_path,status) VALUES (?, '/candidate-root','candidate','in_place',1,'/candidate-root','available')`, rootID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []uuid.UUID{variantID, unlocatedVariantID} {
-		if _, err := db.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, id).Exec(ctx); err != nil {
+	for _, id := range []domain.MediaVariantID{variantID, unlocatedVariantID} {
+		if _, err := db.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,123,now(),'SHA-256')`, id).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -491,14 +493,14 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(candidates) != 1 || candidates[0].Kind != "source" || candidates[0].RelativePath != "album/source.flac" || candidates[0].RootPath != "/candidate-root" || candidates[0].VariantID != variantID {
+	if len(candidates) != 1 || candidates[0].Kind != "source" || candidates[0].RelativePath != "album/source.flac" || candidates[0].RootPath != "/candidate-root" || !candidates[0].VariantID.Equal(&variantID) {
 		t.Fatalf("source candidates = %#v", candidates)
 	}
-	availableSourceVariants := map[uuid.UUID]map[uuid.UUID]bool{
+	availableSourceVariants := map[uuid.UUID]map[domain.MediaVariantID]bool{
 		// An observed variant that is no longer linked to the position must not
 		// contribute to the count; the linked but unobserved variant must not
 		// either.
-		fixtures[0].position: {variantID: true, uuid.New(): true},
+		fixtures[0].position: {variantID: true, domain.MediaVariantID{1}: true},
 	}
 	sourceVariantPositions, err := repository.ReadLibraryPositions(ctx, LibraryCatalogRequest{Limit: 50, Publication: "all", AvailableSourceVariantIDs: availableSourceVariants})
 	if err != nil {

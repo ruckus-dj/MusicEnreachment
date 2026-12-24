@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -87,7 +88,7 @@ type PublicationFirstLyricsWriteWitness struct {
 	OutputEpoch      uuid.UUID
 	MetadataRevision int64
 	AssociationID    uuid.UUID
-	MediaVariantID   uuid.UUID
+	MediaVariantID   domain.MediaVariantID
 	DecisionMethod   string
 	SourceMetadata   PublicationAnalysedMetadata
 }
@@ -103,7 +104,7 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 ) error {
 	if args.ApplyOperationID == uuid.Nil || args.PositionID == uuid.Nil || client == nil ||
 		witness.ReleaseID == uuid.Nil || witness.OutputEpoch == uuid.Nil || witness.AssociationID == uuid.Nil ||
-		witness.MediaVariantID == uuid.Nil || witness.SourceMetadata.MetadataResultID == uuid.Nil {
+		witness.SourceMetadata.MetadataResultID == uuid.Nil {
 		return errors.New("save first publication lyrics: invalid inputs")
 	}
 	if _, err := result.Prepared(); err != nil {

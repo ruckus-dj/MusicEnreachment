@@ -30,7 +30,7 @@ type Candidates struct {
 	SearchScores                 map[string]map[string]domain.MatchingSearchScore
 	Shortlist                    []string
 	CacheKeys                    []string
-	SearchKeys                   map[uuid.UUID]SearchKeys
+	SearchKeys                   map[domain.MediaVariantID]SearchKeys
 	Evidence                     []domain.MatchingProviderLayoutEvidence
 	NoResult                     bool
 	Reason                       string

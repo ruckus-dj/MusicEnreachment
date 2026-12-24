@@ -81,6 +81,7 @@ func newPublicationExecutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id) VALUES (?,'publish_track_v1','queued','queued',?::jsonb,1,?)`, operationID, snapshot, jobID); err != nil {
 		t.Fatal(err)
 	}
+	seedPublicationAudioEvidence(t, ctx, tx, inputs.Audio)
 	// Audio fixtures carry the preflight settled-absence receipt so executor
 	// tests exercise the admitted track phase rather than an asset job.
 	if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication_attempt
@@ -497,5 +498,16 @@ func runPublicationDeliverySnapshotCASRollsBackOnLoss(t *testing.T, db *bun.DB) 
 				t.Fatalf("losing CAS wrote phase=%s stage=%s milestone=%s", phase, stage, milestone)
 			}
 		})
+	}
+}
+
+func seedPublicationAudioEvidence(t *testing.T, ctx context.Context, db bun.IDB, audio *PublicationAudioInput) {
+	t.Helper()
+
+	if _, err := db.ExecContext(ctx, `WITH variant AS (
+ INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256') RETURNING source_sha256,size_bytes
+ ) INSERT INTO media_probe_result(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at)
+ SELECT ?,source_sha256,size_bytes,?,?,'{"format":{"duration":"42"}}','{}',now() FROM variant`, audio.MediaVariantID, audio.SizeBytes, audio.ProbeResultID, audio.AnalysisPolicyVersion, audio.FFProbeVersion); err != nil {
+		t.Fatal(err)
 	}
 }

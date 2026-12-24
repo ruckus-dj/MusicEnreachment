@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -95,7 +96,7 @@ func TestSourceRepublishGuardedReadersRequireCurrentAndAuthorityPostgreSQL(t *te
 		SourceAuthority: PublicationSourceAuthority{
 			Present: true, PositionID: authority.PositionID, Mode: authority.Mode, Revision: authority.Revision,
 			PublicationEpoch: authority.PublicationEpoch, PublicationGeneration: authority.PublicationGeneration,
-			SourceLocationID: authority.SourceLocationID, MediaVariantID: authority.MediaVariantID,
+			SourceLocationID: authority.SourceLocationID, MediaVariantID: &authority.MediaVariantID,
 		},
 		Association:     PublicationRepublishAssociation{ID: uuid.New(), LocationID: input.Audio.LocationID, MediaVariantID: input.Audio.MediaVariantID},
 		Lyrics:          PublicationRepublishLyrics{State: "value", Origin: "manual", Text: manualLyrics, SHA256: testAssetDigest(manualLyrics)},
@@ -429,8 +430,9 @@ func prepareSourceRepublishResultFixture(t *testing.T, db *bun.DB, scope string)
 		input.Audio.LocationID = uuid.New()
 	}
 	for input.Audio.MediaVariantID == authority.MediaVariantID {
-		input.Audio.MediaVariantID = uuid.New()
+		input.Audio.MediaVariantID = domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	}
+	seedPublicationAudioEvidence(t, ctx, db, input.Audio)
 	manualEmpty := librarymetadata.FieldValue{
 		State: librarymetadata.StateExplicitEmpty, Authority: librarymetadata.AuthorityManual,
 		Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceManual},
@@ -444,7 +446,7 @@ func prepareSourceRepublishResultFixture(t *testing.T, db *bun.DB, scope string)
 		SourceAuthority: PublicationSourceAuthority{
 			Present: true, PositionID: authority.PositionID, Mode: authority.Mode, Revision: authority.Revision,
 			PublicationEpoch: authority.PublicationEpoch, PublicationGeneration: authority.PublicationGeneration,
-			SourceLocationID: authority.SourceLocationID, MediaVariantID: authority.MediaVariantID,
+			SourceLocationID: authority.SourceLocationID, MediaVariantID: &authority.MediaVariantID,
 		},
 		Association:     PublicationRepublishAssociation{ID: uuid.New(), LocationID: input.Audio.LocationID, MediaVariantID: input.Audio.MediaVariantID},
 		Lyrics:          PublicationRepublishLyrics{State: "absent", Origin: "none"},

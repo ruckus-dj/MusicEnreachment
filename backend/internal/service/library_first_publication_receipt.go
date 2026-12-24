@@ -9,12 +9,13 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 type matchingReceiptPublicationSourceReader interface {
-	ReadMatchingReceiptPublicationSource(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, persistence.MatchingReceiptPublicationSource) error
+	ReadMatchingReceiptPublicationSource(context.Context, uuid.UUID, uuid.UUID, domain.MediaVariantID, persistence.MatchingReceiptPublicationSource) error
 }
 
 // PreviewFirstFromMatchingReceipt plans ordinary first publication only from
@@ -72,10 +73,10 @@ func (service *LibraryPublications) PreviewFirstFromMatchingReceipt(ctx context.
 // candidates to the exact confirmed association. The association witnesses in
 // SourceAssociations are deliberately left untouched: selection admission still
 // compares the complete association set before changing track_source.
-func scopeFirstPublicationSnapshotToMatchingReceipt(snapshot *persistence.LibraryFirstPublicationContext, receipt persistence.MatchingReceiptPublicationSource) (*persistence.LibraryFirstPublicationContext, uuid.UUID, error) {
+func scopeFirstPublicationSnapshotToMatchingReceipt(snapshot *persistence.LibraryFirstPublicationContext, receipt persistence.MatchingReceiptPublicationSource) (*persistence.LibraryFirstPublicationContext, domain.MediaVariantID, error) {
 	variantID, err := matchingReceiptVariantID(snapshot, receipt.TrackSourceID)
 	if err != nil {
-		return nil, uuid.Nil, err
+		return nil, domain.MediaVariantID{}, err
 	}
 	scoped := *snapshot
 	scoped.Sources = make([]persistence.FirstPublicationSource, 0)
@@ -84,23 +85,23 @@ func scopeFirstPublicationSnapshotToMatchingReceipt(snapshot *persistence.Librar
 			continue
 		}
 		if source.Selection.MediaVariantID != variantID {
-			return nil, uuid.Nil, persistence.ErrPublicationAdmissionConflict
+			return nil, domain.MediaVariantID{}, persistence.ErrPublicationAdmissionConflict
 		}
 		scoped.Sources = append(scoped.Sources, source)
 	}
 	return &scoped, variantID, nil
 }
 
-func matchingReceiptVariantID(snapshot *persistence.LibraryFirstPublicationContext, associationID uuid.UUID) (uuid.UUID, error) {
+func matchingReceiptVariantID(snapshot *persistence.LibraryFirstPublicationContext, associationID uuid.UUID) (domain.MediaVariantID, error) {
 	if snapshot == nil || associationID == uuid.Nil {
-		return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+		return domain.MediaVariantID{}, persistence.ErrPublicationAdmissionConflict
 	}
 	for _, association := range snapshot.SourceAssociations {
-		if association.ID == associationID && association.Compatible && association.MediaVariantID != uuid.Nil {
+		if association.ID == associationID && association.Compatible {
 			return association.MediaVariantID, nil
 		}
 	}
-	return uuid.Nil, persistence.ErrPublicationAdmissionConflict
+	return domain.MediaVariantID{}, persistence.ErrPublicationAdmissionConflict
 }
 
 // firstPublicationSoleReceiptChoice resolves the only unambiguous audio stream
@@ -124,17 +125,17 @@ func firstPublicationSoleReceiptChoice(snapshot *persistence.LibraryFirstPublica
 // foldFirstPublicationReceiptDigest binds the preview to the receipt selector
 // and its exact variant. It runs after namespace planning so a receipt cannot
 // be swapped between a preview and its confirmation.
-func foldFirstPublicationReceiptDigest(preview *FirstPublicationPreview, receipt persistence.MatchingReceiptPublicationSource, variantID uuid.UUID) error {
-	if preview == nil || variantID == uuid.Nil || !validMatchingReceiptPublicationSource(receipt) {
+func foldFirstPublicationReceiptDigest(preview *FirstPublicationPreview, receipt persistence.MatchingReceiptPublicationSource, variantID domain.MediaVariantID) error {
+	if preview == nil || !validMatchingReceiptPublicationSource(receipt) {
 		return persistence.ErrPublicationAdmissionConflict
 	}
 	encoded, err := json.Marshal(struct {
-		Version        string    `json:"version"`
-		Previous       string    `json:"previous"`
-		Kind           string    `json:"kind"`
-		RequestID      uuid.UUID `json:"request_id"`
-		TrackSourceID  uuid.UUID `json:"track_source_id"`
-		MediaVariantID uuid.UUID `json:"media_variant_id"`
+		Version        string                `json:"version"`
+		Previous       string                `json:"previous"`
+		Kind           string                `json:"kind"`
+		RequestID      uuid.UUID             `json:"request_id"`
+		TrackSourceID  uuid.UUID             `json:"track_source_id"`
+		MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
 	}{"melo:first-publication-matching-receipt:v1", preview.ContextDigest, receipt.Kind, receipt.RequestID, receipt.TrackSourceID, variantID})
 	if err != nil {
 		return fmt.Errorf("encode first publication matching receipt digest: %w", err)

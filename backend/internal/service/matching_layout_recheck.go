@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -63,7 +64,7 @@ type MatchingLayoutRecheck struct {
 }
 
 type matchingLayoutRecheckEdgeKey struct {
-	fileID   uuid.UUID
+	fileID   domain.MediaVariantID
 	medium   int
 	position int
 }
@@ -188,7 +189,7 @@ func matchingLayoutRecheckLocalPairs(
 	if len(assignments) != len(files) {
 		return nil, "current Local assignment does not cover the saved file set"
 	}
-	fileIDs := make(map[uuid.UUID]bool, len(files))
+	fileIDs := make(map[domain.MediaVariantID]bool, len(files))
 	for _, file := range files {
 		fileIDs[file.VariantID] = true
 	}

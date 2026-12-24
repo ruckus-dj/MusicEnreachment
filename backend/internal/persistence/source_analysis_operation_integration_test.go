@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -137,10 +138,10 @@ func runSuccessfulNormalizedAnalysisEmitsOneDurableMatchingEvent(t *testing.T, d
 	// as immutable input, never a synthetic late success.
 	digest := make([]byte, 32)
 	digest[0] = 1
-	shaResultID := uuid.New()
+	shaResultID := domain.MediaVariantID(digest)
 	if _, err := fixture.database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES (?,?,?,?,?,?)`, shaResultID, fixture.work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
+		(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES (?,?,?,?,?)`, fixture.work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
 		t.Fatalf("insert successful SHA result: %v", err)
 	}
 	if _, err := fixture.database.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_sha_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='sha256'`, shaResultID, fixture.work.ID).Exec(ctx); err != nil {
@@ -580,23 +581,23 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 		SELECT 1 FROM source_analysis_work w
 		JOIN source_location l ON l.id=w.current_location_id
 		JOIN source_analysis_step s ON s.work_id=w.id AND s.step='sha256'
-		JOIN media_variant v ON v.id=l.media_variant_id AND v.id=s.success_sha_variant_id
+		JOIN media_variant v ON v.source_sha256=l.media_variant_id AND v.source_sha256=s.success_sha_variant_id
 		WHERE l.id=? AND w.id=? AND s.state='succeeded' AND s.last_operation_id=?
-			AND v.id=? AND v.source_sha256=?
+			AND v.source_sha256=?
 			AND EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=w.id AND step='probe' AND state='failed')
 			AND EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=w.id AND step='fingerprint'
 				AND state='pending' AND execution_operation_id IS NULL)
 	) AND NOT EXISTS (SELECT 1 FROM media_variant WHERE source_sha256=?)`,
-		fixture.location.ID, next.Work.ID, successor.ID, selected.ID, newDigest[:], oldDigest[:]).Scan(ctx, &preserved); err != nil || !preserved {
+		fixture.location.ID, next.Work.ID, successor.ID, newDigest[:], oldDigest[:]).Scan(ctx, &preserved); err != nil || !preserved || selected.ID != newDigest {
 		t.Fatalf("unexpected successor step state or stale digest after late delivery: preserved=%t err=%v", preserved, err)
 	}
 }
 
-func seedSuccessfulSHA(t *testing.T, db *bun.DB, work *persistence.SourceAnalysisWork) uuid.UUID {
+func seedSuccessfulSHA(t *testing.T, db *bun.DB, work *persistence.SourceAnalysisWork) domain.MediaVariantID {
 	t.Helper()
 	digest := sha256.Sum256(work.ID[:])
-	id := uuid.New()
-	if _, err := db.ExecContext(t.Context(), `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,?,now(),'SHA-256',?)`, id, work.SizeBytes, digest[:], uuid.New()); err != nil {
+	id := domain.MediaVariantID(digest)
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,now(),'SHA-256',?)`, work.SizeBytes, digest[:], uuid.New()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(t.Context(), `INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)

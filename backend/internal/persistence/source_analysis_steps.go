@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -110,13 +111,12 @@ type SourceStepFailure struct {
 }
 
 type lockedSourceStep struct {
-	SHAVariantID uuid.UUID
-	Digest       []byte
-	Root         SourceRoot
-	Location     SourceLocation
-	Work         SourceAnalysisWork
-	Operation    Operation
-	Step         SourceAnalysisStep
+	Digest    []byte
+	Root      SourceRoot
+	Location  SourceLocation
+	Work      SourceAnalysisWork
+	Operation Operation
+	Step      SourceAnalysisStep
 }
 
 func validSourceStep(step SourceStepName) bool {
@@ -286,7 +286,7 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if err := checkSourceStepApplyFence(locked, apply.StepAttempt); err != nil {
 			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == apply.StepAttempt && sameUUID(locked.Step.LastOperationID, apply.OperationID) && locked.Step.SuccessSHAVariantID != nil {
 				canonical = new(SourceMediaVariant)
-				if scanErr := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, *locked.Step.SuccessSHAVariantID).Scan(ctx, canonical); scanErr == nil && string(canonical.SourceSHA256) == string(apply.SHA256) {
+				if scanErr := tx.NewRaw(`SELECT * FROM media_variant WHERE source_sha256=?`, *locked.Step.SuccessSHAVariantID).Scan(ctx, canonical); scanErr == nil && canonical.ID == domain.MediaVariantID(apply.SHA256) {
 					if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 						return fmt.Errorf("apply source sha256: %w", err)
 					}
@@ -298,8 +298,8 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("apply source sha256: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO media_variant (id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-			VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (source_sha256) DO NOTHING`, uuid.New(), locked.Work.SizeBytes, apply.SHA256, apply.CalculatedAt, apply.Algorithm, apply.OperationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant (size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+			VALUES (?, ?, ?, ?, ?) ON CONFLICT (source_sha256) DO NOTHING`, locked.Work.SizeBytes, apply.SHA256, apply.CalculatedAt, apply.Algorithm, apply.OperationID).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source sha256: insert canonical digest: %w", err)
 		}
 		canonical = new(SourceMediaVariant)
@@ -629,12 +629,11 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 		if err != nil {
 			return fmt.Errorf("reuse source fingerprint: %w", err)
 		}
-		variant := new(SourceMediaVariant)
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR SHARE`, locked.SHAVariantID).Scan(ctx, variant); err != nil {
+		if err := tx.NewRaw(`SELECT 1 FROM media_variant WHERE source_sha256=? FOR SHARE`, locked.Digest).Scan(ctx, new(int)); err != nil {
 			return fmt.Errorf("reuse source fingerprint: read current digest: %w", err)
 		}
 		selected = new(SourceFingerprintResult)
-		if err := tx.NewRaw(`SELECT * FROM media_fingerprint_result WHERE source_sha256=?`, variant.SourceSHA256).Scan(ctx, selected); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM media_fingerprint_result WHERE source_sha256=?`, locked.Digest).Scan(ctx, selected); err != nil {
 			return fmt.Errorf("reuse source fingerprint: cached result does not exist: %w", err)
 		}
 		if err := checkSourceStepApplyFence(locked, capturedStepAttempt); err != nil {
@@ -688,16 +687,15 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if err != nil {
 			return fmt.Errorf("reuse source probe: %w", err)
 		}
-		var digest []byte
-		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, locked.SHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
-			return fmt.Errorf("reuse source probe: selected SHA identity is unavailable")
+		if err := tx.NewRaw(`SELECT 1 FROM media_variant WHERE source_sha256=? FOR SHARE`, locked.Digest).Scan(ctx, new(int)); err != nil {
+			return fmt.Errorf("reuse source probe: selected SHA identity is unavailable: %w", err)
 		}
 		selected = new(MediaProbeResult)
 		if err := tx.NewRaw(`SELECT result.* FROM media_probe_cache cache
 			JOIN media_probe_result result ON result.id=cache.result_id AND result.source_sha256=cache.source_sha256
 			AND result.ffprobe_version=cache.ffprobe_version AND result.analysis_policy_version=cache.analysis_policy_version
 			WHERE cache.source_sha256=? AND cache.ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND cache.ffprobe_version=? AND cache.analysis_policy_version=?
-			AND result.id=? AND result.size_bytes=?`, digest, ffprobeVersion, ffprobeVersion, policy, resultID, locked.Work.SizeBytes).Scan(ctx, selected); err != nil {
+			AND result.id=? AND result.size_bytes=?`, locked.Digest, ffprobeVersion, ffprobeVersion, policy, resultID, locked.Work.SizeBytes).Scan(ctx, selected); err != nil {
 			return fmt.Errorf("reuse source probe: cache result does not match current digest, size, version, and policy: %w", err)
 		}
 		if selected.AudioStreamCount == nil {
@@ -854,11 +852,11 @@ func lockDigestStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUI
 }
 
 func readStepDigest(ctx context.Context, tx bun.Tx, locked *lockedSourceStep) error {
-	return tx.NewRaw(`SELECT v.id,v.source_sha256 FROM source_analysis_step sha
-		JOIN media_variant v ON v.id=sha.success_sha_variant_id
+	return tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step sha
+		JOIN media_variant v ON v.source_sha256=sha.success_sha_variant_id
 		WHERE sha.work_id=? AND sha.step='sha256' AND sha.state='succeeded'
-		AND v.id=? AND v.size_bytes=? AND octet_length(v.source_sha256)=32`,
-		locked.Work.ID, locked.Location.MediaVariantID, locked.Work.SizeBytes).Scan(ctx, &locked.SHAVariantID, &locked.Digest)
+		AND v.source_sha256=? AND v.size_bytes=?`,
+		locked.Work.ID, locked.Location.MediaVariantID, locked.Work.SizeBytes).Scan(ctx, &locked.Digest)
 }
 
 func checkSourceStepApplyFence(locked *lockedSourceStep, attempt int) error {
@@ -909,7 +907,7 @@ func promoteSourceProbe(ctx context.Context, tx bun.Tx, workID uuid.UUID, canoni
 	}
 	changed, err := artistSearchWrite(tx, artistSearchProbeMutation, `UPDATE media_probe_result
 	SET source_sha256=? WHERE id=? AND size_bytes=? AND source_sha256 IS NULL`,
-		canonical.SourceSHA256, id, canonical.SizeBytes).Exec(ctx)
+		canonical.ID[:], id, canonical.SizeBytes).Exec(ctx)
 	if err != nil {
 		return err
 	}
@@ -920,7 +918,7 @@ func promoteSourceProbe(ctx context.Context, tx bun.Tx, workID uuid.UUID, canoni
 	if count != 0 {
 		shared.probe = &id
 	}
-	return registerSourceProbeCache(ctx, tx, canonical.SourceSHA256, id)
+	return registerSourceProbeCache(ctx, tx, canonical.ID[:], id)
 }
 
 func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, canonical *SourceMediaVariant, shared *incomingSharedAnalysisResults) error {
@@ -933,10 +931,10 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if err := tx.NewRaw(`SELECT * FROM media_fingerprint_result WHERE id=?`, *fingerprintStep.SuccessFingerprintResultID).Scan(ctx, result); err != nil {
 			return err
 		}
-		if len(canonical.SourceSHA256) != 32 || result.SourceSHA256 != nil && string(result.SourceSHA256) != string(canonical.SourceSHA256) {
+		if result.SourceSHA256 != nil && string(result.SourceSHA256) != string(canonical.ID[:]) {
 			return fmt.Errorf("selected fingerprint result belongs to a different SHA identity")
 		}
-		current, err := upsertCanonicalFingerprintResult(ctx, tx, canonical.SourceSHA256, *result)
+		current, err := upsertCanonicalFingerprintResult(ctx, tx, canonical.ID[:], *result)
 		if err != nil {
 			return err
 		}
@@ -963,10 +961,10 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if err := tx.NewRaw(`SELECT * FROM media_metadata_result WHERE id=?`, *metadataStep.SuccessMetadataResultID).Scan(ctx, result); err != nil {
 			return err
 		}
-		if len(canonical.SourceSHA256) != 32 || len(result.SourceSHA256) != 0 && string(result.SourceSHA256) != string(canonical.SourceSHA256) {
+		if len(result.SourceSHA256) != 0 && string(result.SourceSHA256) != string(canonical.ID[:]) {
 			return fmt.Errorf("selected metadata result belongs to a different SHA identity")
 		}
-		current, err := upsertCanonicalMetadataResult(ctx, tx, canonical.SourceSHA256, *result)
+		current, err := upsertCanonicalMetadataResult(ctx, tx, canonical.ID[:], *result)
 		if err != nil {
 			return fmt.Errorf("promote selected metadata result: %w", err)
 		}

@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -148,9 +149,9 @@ type libraryDeletionRecordingMapping struct {
 }
 
 type libraryDeletionTrackSource struct {
-	ID             uuid.UUID `bun:"id" json:"id"`
-	TrackID        uuid.UUID `bun:"track_id" json:"track_id"`
-	MediaVariantID uuid.UUID `bun:"media_variant_id" json:"media_variant_id"`
+	ID             uuid.UUID             `bun:"id" json:"id"`
+	TrackID        uuid.UUID             `bun:"track_id" json:"track_id"`
+	MediaVariantID domain.MediaVariantID `bun:"media_variant_id" json:"media_variant_id"`
 }
 
 type libraryDeletionTrackCredit struct {

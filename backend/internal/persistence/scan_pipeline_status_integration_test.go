@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestScanPipelineCompletionRequiresAutomaticSettlement(t *testing.T) {
@@ -32,7 +33,7 @@ func TestScanPipelineCompletionRequiresAutomaticSettlement(t *testing.T) {
 	manualGroup, otherGroup := uuid.New(), uuid.New()
 	f.exec(`INSERT INTO incoming_group(id,manual,revision) VALUES (?,true,'manual'), (?,true,'other')`, manualGroup, otherGroup)
 	f.exec(`INSERT INTO incoming_group_member(group_id,variant_id) VALUES (?,?), (?,?)`,
-		manualGroup, uuid.New(), otherGroup, uuid.New())
+		manualGroup, domain.MediaVariantID{1}, otherGroup, domain.MediaVariantID{2})
 	f.exec(`INSERT INTO scan_pipeline_match_request VALUES (?,1,?,0,true), (?,2,?,0,true)`,
 		f.scan, manualGroup, f.scan, otherGroup)
 	f.exec(`INSERT INTO automatic_publication_outcome(apply_operation_id,output_epoch,release_id,position_id,state,reason)

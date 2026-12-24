@@ -4,10 +4,12 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -21,7 +23,7 @@ func TestReadReleaseCoverCandidatesWithPostgreSQL(t *testing.T) {
 	otherProviderID, otherProviderReleaseID := uuid.New(), uuid.New()
 	otherSecondReleaseID := uuid.New()
 	trackA, trackB := uuid.New(), uuid.New()
-	variantA, variantB, variantC := uuid.New(), uuid.New(), uuid.New()
+	variantA, variantB, variantC := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	resultA := uuid.MustParse("00000000-0000-0000-0000-000000000001")
 	resultB := uuid.MustParse("00000000-0000-0000-0000-000000000002")
 	winningA, winningB := uuid.New(), uuid.New()
@@ -52,7 +54,7 @@ func TestReadReleaseCoverCandidatesWithPostgreSQL(t *testing.T) {
 			SELECT DISTINCT release_id, medium FROM fixture_position
 			ON CONFLICT (release_id,medium) DO NOTHING
 		) SELECT 1 FROM fixture_position`, []any{uuid.New(), releaseID, trackA, uuid.New(), releaseID, trackB}},
-		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1),(?,1),(?,1)`, []any{variantA, variantB, variantC}},
+		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256'),(?,1,now(),'SHA-256'),(?,1,now(),'SHA-256')`, []any{variantA, variantB, variantC}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id,cover_observed,cover_data,cover_mime,cover_sha256,cover_size_bytes)
 			VALUES (?, '{}','{}',now(),?,?,true,?,'image/png',?,?),(?, '{}','{}',now(),?,?,true,?,'image/jpeg',?,?)`,
 			[]any{resultA, winningA, uuid.New(), []byte("cover-a"), make([]byte, 32), int64(len("cover-a")), resultB, winningB, uuid.New(), []byte("cover-b"), make([]byte, 32), int64(len("cover-b"))}},

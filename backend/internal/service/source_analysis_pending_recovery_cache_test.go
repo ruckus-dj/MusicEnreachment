@@ -341,7 +341,7 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 		fixture.details[workID] = &persistence.SourceLocationDetailSnapshot{
 			Root: &work.Root, Location: &work.Location, Work: &work.Work,
 			Steps:      []persistence.SourceAnalysisStep{{Step: "sha256", State: "succeeded"}},
-			SHAVariant: &persistence.SourceMediaVariant{SourceSHA256: rawSHA[:]},
+			SHAVariant: &persistence.SourceMediaVariant{ID: rawSHA},
 		}
 	}
 	fixture.normalizedWork = &fixture.works[0].Work

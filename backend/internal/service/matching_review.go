@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -37,10 +39,10 @@ type MatchingReview struct {
 	Candidates                        []MatchingReviewCandidate                  `json:"candidates"`
 	AutomaticAssignment               *MatchingReviewAutomaticAssignment         `json:"automatic_assignment,omitempty"`
 	AutomaticHistory                  *persistence.IncomingMatchAutomaticHistory `json:"automatic_history,omitempty"`
-	Members                           []uuid.UUID                                `json:"members"`
+	Members                           []domain.MediaVariantID                    `json:"members"`
 	AuthorityMode                     string                                     `json:"authority_mode"`
 	AuthorityRevision                 int64                                      `json:"authority_revision"`
-	CurrentLinkedManualMediaSourceIDs []uuid.UUID                                `json:"current_linked_manual_media_source_ids"`
+	CurrentLinkedManualMediaSourceIDs []domain.MediaVariantID                    `json:"current_linked_manual_media_source_ids"`
 }
 
 // MatchingReviewAutomaticAssignment is the validated unique matching decision
@@ -54,8 +56,8 @@ type MatchingReviewAutomaticAssignment struct {
 
 // MatchingReviewTrackAssignment is one exact saved file-to-provider-track pair.
 type MatchingReviewTrackAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
+	FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+	ProviderTrackID uuid.UUID             `json:"provider_track_id"`
 }
 
 type MatchingReviewRelease struct {
@@ -76,7 +78,7 @@ type MatchingReviewLayoutPosition struct {
 }
 
 type MatchingReviewCandidate struct {
-	FileMemberID      uuid.UUID                `json:"file_member_id"`
+	FileMemberID      domain.MediaVariantID    `json:"file_member_id"`
 	ReleaseID         uuid.UUID                `json:"release_id"`
 	ReleaseConfidence float64                  `json:"release_confidence"`
 	Positions         []MatchingReviewPosition `json:"positions"`
@@ -97,7 +99,7 @@ type reviewProposal struct {
 	SelectedRelease *reviewProposalRelease  `json:"selected_release"`
 	Releases        []reviewProposalRelease `json:"releases"`
 	Files           []struct {
-		FileMemberID uuid.UUID                    `json:"file_member_id"`
+		FileMemberID domain.MediaVariantID        `json:"file_member_id"`
 		RawTags      map[string][]string          `json:"raw_tags"`
 		Diagnostics  []IncomingGroupingDiagnostic `json:"diagnostics"`
 	} `json:"files"`
@@ -120,7 +122,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		return MatchingReview{}, err
 	}
 	if snapshot == nil {
-		return MatchingReview{GroupID: groupID, AuthorityMode: "automatic", Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []uuid.UUID{}, CurrentLinkedManualMediaSourceIDs: []uuid.UUID{}}, nil
+		return MatchingReview{GroupID: groupID, AuthorityMode: "automatic", Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []domain.MediaVariantID{}, CurrentLinkedManualMediaSourceIDs: []domain.MediaVariantID{}}, nil
 	}
 	if snapshot.Header == nil {
 		mode := snapshot.AuthorityMode
@@ -129,13 +131,13 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		}
 		return MatchingReview{GroupID: groupID, AuthorityMode: mode, AuthorityRevision: snapshot.AuthorityRevision,
 			AutomaticHistory:                  snapshot.AutomaticHistory,
-			CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs, Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []uuid.UUID{}}, nil
+			CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs, Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []domain.MediaVariantID{}}, nil
 	}
 	result := MatchingReview{Evaluated: true, GroupID: groupID, EvaluationRevision: snapshot.Header.EvaluationRevision,
 		AuthorityMode: snapshot.AuthorityMode, AuthorityRevision: snapshot.AuthorityRevision,
 		AutomaticHistory:                  snapshot.AutomaticHistory,
 		CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs,
-		Releases:                          []MatchingReviewRelease{}, Candidates: make([]MatchingReviewCandidate, 0, len(snapshot.Candidates)), Members: append([]uuid.UUID(nil), snapshot.Members...)}
+		Releases:                          []MatchingReviewRelease{}, Candidates: make([]MatchingReviewCandidate, 0, len(snapshot.Candidates)), Members: append([]domain.MediaVariantID(nil), snapshot.Members...)}
 	var envelope struct {
 		Proposal json.RawMessage `json:"review_proposal"`
 	}
@@ -199,10 +201,10 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		return result, nil
 	}
 	for _, candidate := range snapshot.Candidates {
-		if candidate.FileMemberID == uuid.Nil || candidate.ProviderID == uuid.Nil || candidate.ProviderSourceID == uuid.Nil || candidate.ReleaseID == uuid.Nil || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) {
+		if candidate.ProviderID == uuid.Nil || candidate.ProviderSourceID == uuid.Nil || candidate.ReleaseID == uuid.Nil || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) {
 			return MatchingReview{}, fmt.Errorf("persisted matching review candidate identity is invalid")
 		}
-		if !containsUUID(snapshot.Members, candidate.FileMemberID) {
+		if !slices.Contains(snapshot.Members, candidate.FileMemberID) {
 			return MatchingReview{}, fmt.Errorf("persisted matching review candidate is outside group scope")
 		}
 		item := MatchingReviewCandidate{FileMemberID: candidate.FileMemberID, ReleaseID: candidate.ReleaseID, ReleaseConfidence: candidate.Score, Positions: make([]MatchingReviewPosition, 0, len(candidate.Positions)), Edges: make([]json.RawMessage, 0)}
@@ -257,7 +259,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 // Every projected pair must reference a saved group member and a provider
 // track from that saved layout; any other persisted shape is omitted instead
 // of being inferred or surfaced as a partial assignment.
-func automaticReviewAssignment(evidence json.RawMessage, groupID uuid.UUID, members []uuid.UUID, selected *reviewProposalRelease) *MatchingReviewAutomaticAssignment {
+func automaticReviewAssignment(evidence json.RawMessage, groupID uuid.UUID, members []domain.MediaVariantID, selected *reviewProposalRelease) *MatchingReviewAutomaticAssignment {
 	if selected == nil || len(members) == 0 {
 		return nil
 	}
@@ -272,7 +274,7 @@ func automaticReviewAssignment(evidence json.RawMessage, groupID uuid.UUID, memb
 	}
 	assignments := make([]MatchingReviewTrackAssignment, 0, len(decision.Assignments))
 	for _, assignment := range decision.Assignments {
-		if !containsUUID(members, assignment.FileMemberID) {
+		if !slices.Contains(members, assignment.FileMemberID) {
 			return nil
 		}
 		if _, saved := savedTracks[assignment.ProviderTrackID]; !saved {
@@ -288,10 +290,10 @@ func automaticReviewAssignment(evidence json.RawMessage, groupID uuid.UUID, memb
 	return &MatchingReviewAutomaticAssignment{ProviderReleaseID: selected.ProviderReleaseID, Assignments: assignments}
 }
 
-func validateReviewProposal(proposal reviewProposal, members []uuid.UUID) error {
-	seenMembers := make(map[uuid.UUID]bool, len(proposal.Files))
+func validateReviewProposal(proposal reviewProposal, members []domain.MediaVariantID) error {
+	seenMembers := make(map[domain.MediaVariantID]bool, len(proposal.Files))
 	for _, file := range proposal.Files {
-		if file.FileMemberID == uuid.Nil || seenMembers[file.FileMemberID] || !containsUUID(members, file.FileMemberID) {
+		if seenMembers[file.FileMemberID] || !slices.Contains(members, file.FileMemberID) {
 			return fmt.Errorf("persisted matching review file scope is invalid")
 		}
 		seenMembers[file.FileMemberID] = true
@@ -330,13 +332,4 @@ func validateReviewProposalRelease(release reviewProposalRelease, seenReleases m
 		return fmt.Errorf("persisted matching review release layout is incomplete")
 	}
 	return nil
-}
-
-func containsUUID(ids []uuid.UUID, id uuid.UUID) bool {
-	for _, candidate := range ids {
-		if candidate == id {
-			return true
-		}
-	}
-	return false
 }

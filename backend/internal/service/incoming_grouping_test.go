@@ -1,10 +1,12 @@
 package service
 
 import (
+	"crypto/sha256"
 	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestGroupIncomingFilesMBIDDoesNotCrossFolders(t *testing.T) {
@@ -47,10 +49,10 @@ func TestGroupIncomingFilesFolderBoundaries(t *testing.T) {
 
 func TestReplayIncomingGroupingActionsUsesCurrentPartition(t *testing.T) {
 	firstID, secondID := uuid.New(), uuid.New()
-	firstMember, secondMember := uuid.New(), uuid.New()
+	firstMember, secondMember := domain.MediaMember(domain.MediaVariantID{1}), domain.MediaMember(domain.MediaVariantID{2})
 	groups := []IncomingGroup{
-		{ID: firstID, Revision: "one", Members: []uuid.UUID{firstMember}},
-		{ID: secondID, Revision: "two", Members: []uuid.UUID{secondMember}},
+		{ID: firstID, Revision: "one", Members: []domain.IncomingMemberID{firstMember}},
+		{ID: secondID, Revision: "two", Members: []domain.IncomingMemberID{secondMember}},
 	}
 	base, err := IncomingGroupsRevision(groups)
 	if err != nil {
@@ -66,7 +68,7 @@ func TestReplayIncomingGroupingActionsUsesCurrentPartition(t *testing.T) {
 	if _, err := ReplayIncomingGroupingActions(groups, "stale", nil); err == nil {
 		t.Fatal("expected stale base revision to be rejected")
 	}
-	if _, err := ReplayIncomingGroupingActions(groups, base, []IncomingGroupingAction{{Kind: "move", MemberIDs: []uuid.UUID{uuid.New()}, TargetGroupID: firstID}}); err == nil {
+	if _, err := ReplayIncomingGroupingActions(groups, base, []IncomingGroupingAction{{Kind: "move", MemberIDs: []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())}, TargetGroupID: firstID}}); err == nil {
 		t.Fatal("expected nonexistent member reference to be rejected")
 	}
 }
@@ -122,7 +124,7 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 	assertAlbumSequence("malformed MBID is only a diagnostic")
 	groups, err = GroupIncomingFiles([]IncomingFile{a, b})
 	wantDiagnostics := []IncomingGroupingDiagnostic{{
-		VariantID: b.VariantID, Code: "invalid_release_mbid", Values: []string{"not-an-id"},
+		VariantID: domain.MediaMember(b.VariantID), Code: "invalid_release_mbid", Values: []string{"not-an-id"},
 	}}
 	if err != nil || len(groups) != 1 || !reflect.DeepEqual(groups[0].Diagnostics, wantDiagnostics) {
 		t.Fatalf("grouping override lost MBID diagnostics: groups=%v err=%v", groups, err)
@@ -178,9 +180,13 @@ func TestGroupIncomingFilesEditionFieldsAndDiscNumber(t *testing.T) {
 	if err != nil || len(assessments) != 1 {
 		t.Fatalf("assessments=%v err=%v", assessments, err)
 	}
+	expectedMembers := []domain.IncomingMemberID{domain.MediaMember(a.VariantID), domain.MediaMember(b.VariantID)}
+	if expectedMembers[0].String() > expectedMembers[1].String() {
+		expectedMembers[0], expectedMembers[1] = expectedMembers[1], expectedMembers[0]
+	}
 	wantAssessment := IncomingAlbumSequenceAssessment{
 		RootID: a.Locations[0].RootID, Folder: "mix", Disc: 1, Album: "sampler", ReleaseMBID: releaseMBID,
-		Members: []uuid.UUID{a.VariantID, b.VariantID}, Outcome: IncomingAlbumSequenceStrongCandidate,
+		Members: expectedMembers, Outcome: IncomingAlbumSequenceStrongCandidate,
 		Reason: "continuous_track_sequence",
 	}
 	if !reflect.DeepEqual(assessments[0], wantAssessment) {
@@ -355,17 +361,9 @@ func TestGroupIncomingFilesLocationsDeduplicateAndMBIDDiagnostics(t *testing.T) 
 	}
 }
 
-func TestGroupIncomingFilesRequiresStableVariantIdentity(t *testing.T) {
-	file := incomingTestFile("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000011", "00000000-0000-4000-8000-000000000021", "song.flac", nil)
-	file.VariantID = uuid.Nil
-	if _, err := GroupIncomingFiles([]IncomingFile{file}); err == nil {
-		t.Fatal("missing variant ID accepted")
-	}
-}
-
 func TestIncomingGroupDraftOperationsArePureAndValidateReferences(t *testing.T) {
-	a, b, c := uuid.New(), uuid.New(), uuid.New()
-	groups := []IncomingGroup{{ID: uuid.New(), Revision: "r1", Members: []uuid.UUID{a, b}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: a, Code: "diag-a", Values: []string{"a"}}, {VariantID: b, Code: "diag-b", Values: []string{"b"}}}}, {ID: uuid.New(), Revision: "r2", Members: []uuid.UUID{c}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: c, Code: "diag-c", Values: []string{"c"}}}}}
+	a, b, c := domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New())
+	groups := []IncomingGroup{{ID: uuid.New(), Revision: "r1", Members: []domain.IncomingMemberID{a, b}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: a, Code: "diag-a", Values: []string{"a"}}, {VariantID: b, Code: "diag-b", Values: []string{"b"}}}}, {ID: uuid.New(), Revision: "r2", Members: []domain.IncomingMemberID{c}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: c, Code: "diag-c", Values: []string{"c"}}}}}
 	original := cloneIncomingGroups(groups)
 	base, err := IncomingGroupsRevision(groups)
 	if err != nil {
@@ -375,27 +373,27 @@ func TestIncomingGroupDraftOperationsArePureAndValidateReferences(t *testing.T) 
 	if err != nil || len(merged.Groups) != 1 || len(merged.Groups[0].Members) != 3 {
 		t.Fatalf("merge failed: %#v %v", merged, err)
 	}
-	split, err := DraftIncomingSplit(groups, base, groups[0].ID, []uuid.UUID{a})
+	split, err := DraftIncomingSplit(groups, base, groups[0].ID, []domain.IncomingMemberID{a})
 	if err != nil || len(split.Groups) != 3 {
 		t.Fatalf("split failed: %#v %v", split, err)
 	}
-	moved, err := DraftIncomingMove(groups, base, []uuid.UUID{c}, groups[0].ID)
+	moved, err := DraftIncomingMove(groups, base, []domain.IncomingMemberID{c}, groups[0].ID)
 	if err != nil || len(moved.Groups) != 1 || len(moved.Groups[0].Members) != 3 {
 		t.Fatalf("move failed: %#v %v", moved, err)
 	}
 	if !reflect.DeepEqual(groups, original) {
 		t.Fatal("draft helper mutated originals")
 	}
-	assertIncomingDraftDiagnosticMembers(t, merged.Groups, map[uuid.UUID]bool{a: true, b: true, c: true})
-	assertIncomingDraftDiagnosticMembers(t, split.Groups, map[uuid.UUID]bool{a: true, b: true, c: true})
-	assertIncomingDraftDiagnosticMembers(t, moved.Groups, map[uuid.UUID]bool{a: true, b: true, c: true})
+	assertIncomingDraftDiagnosticMembers(t, merged.Groups, map[domain.IncomingMemberID]bool{a: true, b: true, c: true})
+	assertIncomingDraftDiagnosticMembers(t, split.Groups, map[domain.IncomingMemberID]bool{a: true, b: true, c: true})
+	assertIncomingDraftDiagnosticMembers(t, moved.Groups, map[domain.IncomingMemberID]bool{a: true, b: true, c: true})
 	if _, err := DraftIncomingMerge(groups, base, uuid.New(), groups[1].ID); err == nil {
 		t.Fatal("unknown group reference accepted")
 	}
-	if _, err := DraftIncomingSplit(groups, base, groups[0].ID, []uuid.UUID{uuid.New()}); err == nil {
+	if _, err := DraftIncomingSplit(groups, base, groups[0].ID, []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())}); err == nil {
 		t.Fatal("unknown split member accepted")
 	}
-	if _, err := DraftIncomingMove(groups, base, []uuid.UUID{uuid.New()}, groups[0].ID); err == nil {
+	if _, err := DraftIncomingMove(groups, base, []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())}, groups[0].ID); err == nil {
 		t.Fatal("unknown move member accepted")
 	}
 	if _, err := DraftIncomingMerge(groups, "stale", groups[0].ID, groups[1].ID); err == nil {
@@ -404,17 +402,17 @@ func TestIncomingGroupDraftOperationsArePureAndValidateReferences(t *testing.T) 
 }
 
 func TestDraftIncomingMoveReassignsDiagnosticsAndChangesAggregateRevision(t *testing.T) {
-	a, b, c, d := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	a, b, c, d := domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New())
 	groups := []IncomingGroup{
-		{ID: uuid.New(), Revision: "source-revision", Members: []uuid.UUID{a, b}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: a, Code: "source-a"}, {VariantID: b, Code: "source-b"}}},
-		{ID: uuid.New(), Revision: "target-revision", Members: []uuid.UUID{c, d}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: c, Code: "target-c"}, {VariantID: d, Code: "target-d"}}},
+		{ID: uuid.New(), Revision: "source-revision", Members: []domain.IncomingMemberID{a, b}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: a, Code: "source-a"}, {VariantID: b, Code: "source-b"}}},
+		{ID: uuid.New(), Revision: "target-revision", Members: []domain.IncomingMemberID{c, d}, Diagnostics: []IncomingGroupingDiagnostic{{VariantID: c, Code: "target-c"}, {VariantID: d, Code: "target-d"}}},
 	}
 	original := cloneIncomingGroups(groups)
 	baseRevision, err := IncomingGroupsRevision(groups)
 	if err != nil {
 		t.Fatal(err)
 	}
-	draft, err := DraftIncomingMove(groups, baseRevision, []uuid.UUID{a}, groups[1].ID)
+	draft, err := DraftIncomingMove(groups, baseRevision, []domain.IncomingMemberID{a}, groups[1].ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +422,7 @@ func TestDraftIncomingMoveReassignsDiagnosticsAndChangesAggregateRevision(t *tes
 	if len(draft.Groups) != 2 {
 		t.Fatalf("move should keep both non-empty groups: %#v", draft.Groups)
 	}
-	assertIncomingDraftDiagnosticMembers(t, draft.Groups, map[uuid.UUID]bool{a: true, b: true, c: true, d: true})
+	assertIncomingDraftDiagnosticMembers(t, draft.Groups, map[domain.IncomingMemberID]bool{a: true, b: true, c: true, d: true})
 	for _, group := range draft.Groups {
 		for _, diagnostic := range group.Diagnostics {
 			contains := false
@@ -448,11 +446,11 @@ func TestDraftIncomingMoveReassignsDiagnosticsAndChangesAggregateRevision(t *tes
 	}
 }
 
-func assertIncomingDraftDiagnosticMembers(t *testing.T, groups []IncomingGroup, expected map[uuid.UUID]bool) {
+func assertIncomingDraftDiagnosticMembers(t *testing.T, groups []IncomingGroup, expected map[domain.IncomingMemberID]bool) {
 	t.Helper()
-	seen := make(map[uuid.UUID]bool)
+	seen := make(map[domain.IncomingMemberID]bool)
 	for _, group := range groups {
-		members := make(map[uuid.UUID]bool, len(group.Members))
+		members := make(map[domain.IncomingMemberID]bool, len(group.Members))
 		for _, member := range group.Members {
 			members[member] = true
 		}
@@ -471,5 +469,5 @@ func assertIncomingDraftDiagnosticMembers(t *testing.T, groups []IncomingGroup, 
 }
 
 func incomingTestFile(variant, analysis, root, relative string, tags map[string][]string) IncomingFile {
-	return IncomingFile{VariantID: uuid.MustParse(variant), CaptureAnalysisID: uuid.MustParse(analysis), Locations: []IncomingLocation{{RootID: uuid.MustParse(root), RelativePath: relative, SizeBytes: 10, Mtime: "mtime"}}, Tags: tags}
+	return IncomingFile{VariantID: sha256.Sum256([]byte(variant)), CaptureAnalysisID: uuid.MustParse(analysis), Locations: []IncomingLocation{{RootID: uuid.MustParse(root), RelativePath: relative, SizeBytes: 10, Mtime: "mtime"}}, Tags: tags}
 }

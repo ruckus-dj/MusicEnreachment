@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -64,7 +65,7 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		Stage: MatchingLayoutStage{
 			Decision:          MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected},
 			ProviderReleaseID: &releaseID,
-			Assignments:       []MatchingLayoutAssignment{{FileMemberID: uuid.New(), ProviderTrackID: uuid.New()}},
+			Assignments:       []MatchingLayoutAssignment{{FileMemberID: domain.MediaVariantID{10}, ProviderTrackID: uuid.New()}},
 		},
 		HeaderDigest: "headers",
 		ReleaseIDs:   []uuid.UUID{releaseID},

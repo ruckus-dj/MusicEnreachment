@@ -69,7 +69,7 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 	// A rewrite scores the original recording. Neither the selected path nor
 	// CURRENT's rewritten tags identify the generation's source.
 	var capture IncomingGroupingCapture
-	err := tx.NewRaw(`SELECT v.id AS variant_id, v.id AS media_variant_id, v.source_sha256, v.size_bytes,
+	err := tx.NewRaw(`SELECT v.source_sha256 AS variant_id, v.source_sha256 AS media_variant_id, v.size_bytes,
 		m.id AS capture_analysis_id, m.observed_tags AS tags, m.tag_encoding,
 		m.winning_result_id AS metadata_winner, m.observed_at AS metadata_observed_at,
 		m.provenance AS metadata_provenance, probe.ffprobe_json AS probe_result,

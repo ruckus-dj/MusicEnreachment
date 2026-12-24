@@ -42,14 +42,13 @@ func readAcoustIDLookupIdentity(ctx context.Context, tx bun.Tx, workID uuid.UUID
 	var identity AcoustIDLookupRequestIdentity
 	var digest []byte
 	err := tx.NewRaw(`SELECT f.fingerprint, f.algorithm_namespace, f.algorithm_id,
-			f.fpcalc_version, f.parser_contract_version, f.reported_duration, COALESCE(NULLIF(f.source_sha256, ''::bytea), v.source_sha256)
+			f.fpcalc_version, f.parser_contract_version, f.reported_duration, COALESCE(NULLIF(f.source_sha256, ''::bytea), sha.success_sha_variant_id)
 			FROM source_analysis_work w
 			JOIN source_root r ON r.id=w.source_root_id AND r.inventory_path=r.configured_path
 			JOIN source_location l ON l.id=w.current_location_id AND l.id=w.location_id AND l.source_root_id=r.id
 			JOIN source_analysis_step s ON s.work_id=w.id AND s.step='fingerprint' AND s.state='succeeded'
 			JOIN media_fingerprint_result f ON f.id=s.success_fingerprint_result_id
 			LEFT JOIN source_analysis_step sha ON sha.work_id=w.id AND sha.step='sha256' AND sha.state='succeeded'
-			LEFT JOIN media_variant v ON v.id=sha.success_sha_variant_id
 			WHERE w.id=? AND w.invalidated_at IS NULL AND w.configured_path=r.configured_path AND w.inventory_path=r.inventory_path
 			AND w.relative_path=l.relative_path AND w.size_bytes=l.size_bytes AND w.mtime=l.mtime`,
 		workID).Scan(ctx, &identity.WinnerFingerprint, &identity.AlgorithmNamespace, &identity.AlgorithmID, &identity.FPCalcVersion,

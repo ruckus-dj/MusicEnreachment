@@ -249,7 +249,7 @@ function LibraryReleaseScreen({
 
 const releaseID = "release-1";
 const positionID = "position-1";
-const mediaVariantID = "123e4567-e89b-42d3-a456-426614174001";
+const mediaVariantID = "a".repeat(64);
 const validatedAt = "2026-10-20T12:34:56Z";
 
 class DataChangeEventSource extends EventTarget {
@@ -368,7 +368,7 @@ function twoPositionRelease(): LibraryReleaseDetailResponse {
           {
             ...linked,
             selected: false,
-            media_variant_id: "another-variant",
+            media_variant_id: "b".repeat(64),
             locations: [
               { ...location, location_id: "offline", root_status: "offline" },
             ],

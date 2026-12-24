@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -20,8 +21,8 @@ type MatchingLocalArtist struct {
 	Name string `json:"name"`
 }
 type MatchingLocalAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
+	FileMemberID    *domain.MediaVariantID `json:"file_member_id" pattern:"^[0-9a-f]{64}$"`
+	ProviderTrackID uuid.UUID              `json:"provider_track_id"`
 }
 type MatchingLocalTrack struct {
 	ProviderTrackID     uuid.UUID             `json:"provider_track_id"`
@@ -43,10 +44,10 @@ type MatchingLocalIntent struct {
 	Assignments               []MatchingLocalAssignment `json:"assignments"`
 }
 type MatchingLocalSource struct {
-	FileMemberID         uuid.UUID   `json:"file_member_id"`
-	MediaIDs             []uuid.UUID `json:"media_ids"`
-	Locations            []string    `json:"locations"`
-	CurrentLocalTrackIDs []uuid.UUID `json:"current_local_track_ids"`
+	FileMemberID         domain.MediaVariantID   `json:"file_member_id"`
+	MediaIDs             []domain.MediaVariantID `json:"media_ids"`
+	Locations            []string                `json:"locations"`
+	CurrentLocalTrackIDs []uuid.UUID             `json:"current_local_track_ids"`
 }
 type MatchingLocalPreview struct {
 	GroupID              uuid.UUID                 `json:"group_id"`
@@ -58,7 +59,7 @@ type MatchingLocalPreview struct {
 	ReleaseArtists       []MatchingLocalArtist     `json:"release_artists"`
 	Tracks               []MatchingLocalTrack      `json:"tracks"`
 	Sources              []MatchingLocalSource     `json:"sources"`
-	OmittedFileMemberIDs []uuid.UUID               `json:"omitted_file_member_ids"`
+	OmittedFileMemberIDs []domain.MediaVariantID   `json:"omitted_file_member_ids"`
 	ConfirmedSources     []MatchingConfirmedSource `json:"confirmed_sources,omitempty"`
 	PreviewDigest        string                    `json:"preview_digest"`
 	LocalCatalog         *MatchingLocalRelease     `json:"local_catalog,omitempty"`
@@ -117,13 +118,13 @@ func validateMatchingLocalIntent(groupID uuid.UUID, intent MatchingLocalIntent) 
 	if groupID == uuid.Nil || strings.TrimSpace(intent.ExpectedGroupRevision) == "" || intent.ExpectedAuthorityRevision < 0 || len(intent.Assignments) == 0 {
 		return intent, ErrMatchingLocalInvalid
 	}
-	seenMembers := map[uuid.UUID]bool{}
+	seenMembers := map[domain.MediaVariantID]bool{}
 	for i := range intent.Assignments {
 		assignment := &intent.Assignments[i]
-		if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || seenMembers[assignment.FileMemberID] {
+		if assignment.FileMemberID == nil || assignment.ProviderTrackID == uuid.Nil || seenMembers[*assignment.FileMemberID] {
 			return intent, ErrMatchingLocalInvalid
 		}
-		seenMembers[assignment.FileMemberID] = true
+		seenMembers[*assignment.FileMemberID] = true
 	}
 	sort.Slice(intent.Assignments, func(i, j int) bool {
 		return intent.Assignments[i].FileMemberID.String() < intent.Assignments[j].FileMemberID.String()
@@ -135,7 +136,7 @@ func toPersistenceMatchingLocalIntent(intent MatchingLocalIntent) persistence.Ma
 	result := persistence.MatchingLocalIntent{ProviderReleaseID: intent.ProviderReleaseID, ExpectedGroupRevision: intent.ExpectedGroupRevision, ExpectedAuthorityRevision: intent.ExpectedAuthorityRevision,
 		Assignments: make([]persistence.MatchingLocalAssignment, 0, len(intent.Assignments))}
 	for _, assignment := range intent.Assignments {
-		result.Assignments = append(result.Assignments, persistence.MatchingLocalAssignment{FileMemberID: assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID})
+		result.Assignments = append(result.Assignments, persistence.MatchingLocalAssignment{FileMemberID: *assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID})
 	}
 	return result
 }
@@ -143,7 +144,7 @@ func toPersistenceMatchingLocalIntent(intent MatchingLocalIntent) persistence.Ma
 func matchingLocalResult(value persistence.MatchingLocalPreview) MatchingLocalPreview {
 	result := MatchingLocalPreview{GroupID: value.GroupID, GroupRevision: value.GroupRevision, AuthorityRevision: value.AuthorityRevision,
 		ProviderReleaseID: value.ProviderReleaseID, ReleaseTitle: value.ReleaseTitle, PreviewDigest: value.PreviewDigest, LocalReleaseID: value.LocalReleaseID,
-		OmittedFileMemberIDs: append([]uuid.UUID(nil), value.OmittedFileMemberIDs...), Sources: make([]MatchingLocalSource, 0, len(value.Sources)),
+		OmittedFileMemberIDs: append([]domain.MediaVariantID(nil), value.OmittedFileMemberIDs...), Sources: make([]MatchingLocalSource, 0, len(value.Sources)),
 		ReleaseArtists: make([]MatchingLocalArtist, 0, len(value.ReleaseArtists)), Tracks: make([]MatchingLocalTrack, 0, len(value.Tracks)),
 		ConfirmedSources: matchingConfirmedSources(value.ConfirmedSources)}
 	for _, artist := range value.ReleaseArtists {
@@ -162,7 +163,7 @@ func matchingLocalResult(value persistence.MatchingLocalPreview) MatchingLocalPr
 		result.LocalCatalog = &catalog
 	}
 	for _, source := range value.Sources {
-		result.Sources = append(result.Sources, MatchingLocalSource{FileMemberID: source.FileMemberID, MediaIDs: append([]uuid.UUID(nil), source.MediaIDs...), Locations: append([]string(nil), source.Locations...), CurrentLocalTrackIDs: append([]uuid.UUID(nil), source.CurrentLocalTrackIDs...)})
+		result.Sources = append(result.Sources, MatchingLocalSource{FileMemberID: source.FileMemberID, MediaIDs: append([]domain.MediaVariantID(nil), source.MediaIDs...), Locations: append([]string(nil), source.Locations...), CurrentLocalTrackIDs: append([]uuid.UUID(nil), source.CurrentLocalTrackIDs...)})
 	}
 	return result
 }

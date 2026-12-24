@@ -311,7 +311,7 @@ CREATE TABLE public.incoming_group_matching_authority (
 
 CREATE TABLE public.incoming_group_member (
     group_id uuid NOT NULL,
-    variant_id uuid NOT NULL,
+    variant_id bytea CHECK (octet_length(variant_id) IN (16, 32)) NOT NULL,
     ready boolean DEFAULT true NOT NULL
 );
 
@@ -322,7 +322,7 @@ CREATE TABLE public.incoming_group_member (
 
 CREATE TABLE public.incoming_group_member_location (
     group_id uuid NOT NULL,
-    variant_id uuid NOT NULL,
+    variant_id bytea CHECK (octet_length(variant_id) IN (16, 32)) NOT NULL,
     source_root_id uuid NOT NULL,
     location_id uuid NOT NULL,
     configured_path text NOT NULL,
@@ -466,7 +466,7 @@ END AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS
 
 CREATE TABLE public.incoming_match_evaluation_location (
     group_id uuid NOT NULL,
-    file_member_id uuid NOT NULL,
+    file_member_id bytea CHECK (octet_length(file_member_id) = 32) NOT NULL,
     source_root_id uuid NOT NULL,
     location_id uuid NOT NULL,
     configured_path text NOT NULL,
@@ -484,10 +484,8 @@ CREATE TABLE public.incoming_match_evaluation_location (
 
 CREATE TABLE public.incoming_match_evaluation_member (
     group_id uuid NOT NULL,
-    file_member_id uuid NOT NULL,
-    work_id uuid NOT NULL,
-    source_sha256 bytea,
-    CONSTRAINT incoming_match_evaluation_member_source_sha256_check CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32)))
+    file_member_id bytea CHECK (octet_length(file_member_id) = 32) NOT NULL,
+    work_id uuid NOT NULL
 );
 
 
@@ -1108,7 +1106,7 @@ CREATE TABLE public.matching_local_recheck_source (
     work_id uuid NOT NULL,
     source_location_id uuid NOT NULL,
     source_root_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     unlink_target text NOT NULL,
     CONSTRAINT matching_local_recheck_source_unlink_target_check CHECK ((unlink_target <> ''::text))
 );
@@ -1339,15 +1337,14 @@ CREATE TABLE public.media_probe_cache (
 --
 
 CREATE TABLE public.media_variant (
-    id uuid NOT NULL,
     size_bytes bigint NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    source_sha256 bytea,
-    sha256_calculated_at timestamp with time zone,
-    sha256_algorithm text,
+    source_sha256 bytea NOT NULL,
+    sha256_calculated_at timestamp with time zone NOT NULL,
+    sha256_algorithm text NOT NULL,
     sha256_applied_operation_id uuid,
-    CONSTRAINT media_variant_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
-    CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text)))),
+    CONSTRAINT media_variant_sha256_length CHECK (octet_length(source_sha256) = 32),
+    CONSTRAINT media_variant_sha256_provenance CHECK (sha256_algorithm <> ''),
     CONSTRAINT media_variant_size_not_negative CHECK ((size_bytes >= 0))
 );
 
@@ -1719,7 +1716,7 @@ CREATE TABLE public.position_source_authority (
     publication_epoch uuid NOT NULL,
     publication_generation uuid NOT NULL,
     source_location_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     CONSTRAINT position_source_authority_mode_check CHECK ((mode = ANY (ARRAY['manual'::text, 'automatic'::text])))
 );
@@ -2655,7 +2652,7 @@ CREATE TABLE public.publication_source_hold (
     source_root_id uuid NOT NULL,
     source_location_id uuid NOT NULL,
     work_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     configured_path text NOT NULL,
     inventory_path text NOT NULL,
     relative_path text NOT NULL,
@@ -3064,7 +3061,7 @@ CREATE TABLE public.source_analysis_step (
     execution_operation_attempt integer,
     execution_job_id bigint,
     last_operation_id uuid,
-    success_sha_variant_id uuid,
+    success_sha_variant_id bytea CHECK (octet_length(success_sha_variant_id) = 32),
     success_probe_result_id uuid,
     success_fingerprint_result_id uuid,
     success_reuse_origin text,
@@ -3159,7 +3156,7 @@ CREATE TABLE public.source_cleanup_completion (
     work_id uuid NOT NULL,
     source_root_id uuid NOT NULL,
     source_location_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     configured_path text NOT NULL,
     inventory_path text NOT NULL,
     relative_path text NOT NULL,
@@ -3356,7 +3353,7 @@ CREATE TABLE public.source_location (
     safe_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
-    media_variant_id uuid,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32),
     CONSTRAINT source_location_generation_positive CHECK ((last_seen_scan_generation > 0)),
     CONSTRAINT source_location_probe_error_has_error CHECK (((probe_status <> 'probe_error'::text) OR (safe_error IS NOT NULL))),
     CONSTRAINT source_location_probe_status_allowed CHECK ((probe_status = ANY (ARRAY['not_analyzed'::text, 'audio'::text, 'no_audio'::text, 'probe_error'::text]))),
@@ -3413,7 +3410,7 @@ CREATE TABLE public.source_scan_candidate (
 
 CREATE TABLE public.source_work_variant_identity (
     work_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
@@ -3500,9 +3497,8 @@ CREATE TABLE public.track_edition_revision (
 
 CREATE TABLE public.track_publication (
     position_id uuid NOT NULL,
-    source_sha256 bytea,
-    source_probe_result_id uuid,
-    CONSTRAINT track_publication_source_pair CHECK ((source_sha256 IS NULL) = (source_probe_result_id IS NULL)),
+    source_sha256 bytea NOT NULL,
+    source_probe_result_id uuid NOT NULL,
     epoch uuid NOT NULL,
     generation uuid NOT NULL,
     relative_path text NOT NULL,
@@ -3613,7 +3609,7 @@ CREATE TABLE public.track_publication_attempt (
 CREATE TABLE public.track_source (
     id uuid NOT NULL,
     track_id uuid NOT NULL,
-    media_variant_id uuid NOT NULL,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) NOT NULL,
     selected boolean DEFAULT false NOT NULL,
     compatible boolean DEFAULT true NOT NULL,
     decision_method text NOT NULL,
@@ -4272,15 +4268,7 @@ ALTER TABLE ONLY public.media_probe_cache
 --
 
 ALTER TABLE ONLY public.media_variant
-    ADD CONSTRAINT media_variant_pkey PRIMARY KEY (id);
-
-
---
--- Name: media_variant media_variant_source_sha256_unique; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.media_variant
-    ADD CONSTRAINT media_variant_source_sha256_unique UNIQUE (source_sha256);
+    ADD CONSTRAINT media_variant_pkey PRIMARY KEY (source_sha256);
 
 
 --
@@ -7633,7 +7621,7 @@ ALTER TABLE ONLY public.publication_source_hold
 --
 
 ALTER TABLE ONLY public.publication_source_hold
-    ADD CONSTRAINT publication_source_hold_variant_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT publication_source_hold_variant_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --
@@ -7817,7 +7805,7 @@ ALTER TABLE ONLY public.source_analysis_step
 --
 
 ALTER TABLE ONLY public.source_analysis_step
-    ADD CONSTRAINT source_analysis_step_success_sha_variant_id_fkey FOREIGN KEY (success_sha_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT source_analysis_step_success_sha_variant_id_fkey FOREIGN KEY (success_sha_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --
@@ -7882,7 +7870,7 @@ ALTER TABLE ONLY public.source_analysis_work_execution
 --
 
 ALTER TABLE ONLY public.source_cleanup_completion
-    ADD CONSTRAINT source_cleanup_completion_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(id) ON DELETE CASCADE;
+    ADD CONSTRAINT source_cleanup_completion_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE CASCADE;
 
 
 --
@@ -8058,7 +8046,7 @@ ALTER TABLE ONLY public.source_cleanup_explicit_retry
 --
 
 ALTER TABLE ONLY public.source_location
-    ADD CONSTRAINT source_location_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT source_location_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --
@@ -8082,7 +8070,7 @@ ALTER TABLE ONLY public.source_scan_candidate
 --
 
 ALTER TABLE ONLY public.source_work_variant_identity
-    ADD CONSTRAINT source_work_variant_identity_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT source_work_variant_identity_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --
@@ -8158,7 +8146,7 @@ ALTER TABLE ONLY public.track_publication
 --
 
 ALTER TABLE ONLY public.track_source
-    ADD CONSTRAINT track_source_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT track_source_media_variant_id_fkey FOREIGN KEY (media_variant_id) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --
@@ -8177,7 +8165,7 @@ ALTER TABLE ONLY public.track_source
     ADD CONSTRAINT track_source_track_id_fkey FOREIGN KEY (track_id) REFERENCES public.local_track(id) ON DELETE CASCADE;
 
 CREATE TABLE public.track_source_visibility (
-    media_variant_id uuid PRIMARY KEY REFERENCES public.media_variant(id) ON DELETE CASCADE,
+    media_variant_id bytea CHECK (octet_length(media_variant_id) = 32) PRIMARY KEY REFERENCES public.media_variant(source_sha256) ON DELETE CASCADE,
     links bigint NOT NULL CHECK (links >= 0)
 );
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -136,14 +137,14 @@ func (report *recoveryReport) add(input persistence.RecoveryDiagnosticInput, pro
 	files := make([]service.IncomingFile, len(tags))
 	for i, member := range intent.CapturedMembers {
 		file := &files[i]
-		if member.CaptureAnalysisID == nil || !slices.Contains(group.Members, member.MemberID) ||
+		if member.CaptureAnalysisID == nil || !slices.Contains(group.Members, domain.MediaMember(member.MemberID)) ||
 			json.Unmarshal(member.Tags, &file.Tags) != nil {
 			report.Rejected++
 			return
 		}
 		file.VariantID, file.CaptureAnalysisID = member.MemberID, *member.CaptureAnalysisID
 		for _, location := range group.Locations {
-			if location.VariantID == member.MemberID {
+			if location.VariantID == domain.MediaMember(member.MemberID) {
 				file.Locations = append(file.Locations, service.IncomingLocation{
 					RootID: location.RootID, RelativePath: location.RelativePath,
 				})

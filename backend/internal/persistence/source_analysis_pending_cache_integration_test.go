@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -54,12 +55,12 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 
 	digest, _ := hex.DecodeString("7a00000000000000000000000000000000000000000000000000000000000000")
 	originalOperation := uuid.New()
-	shaVariantID := uuid.New()
+	shaVariantID := domain.MediaVariantID(digest)
 	probeResultID := uuid.New()
 	inspected := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := database.NewRaw(`INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES (?,?,?,?,'SHA-256',?)`, shaVariantID, location.SizeBytes, digest, inspected, originalOperation).Exec(ctx); err != nil {
+		(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES (?,?,?,'SHA-256',?)`, location.SizeBytes, digest, inspected, originalOperation).Exec(ctx); err != nil {
 		t.Fatalf("insert current digest variant: %v", err)
 	}
 	if _, err := database.NewRaw(`UPDATE source_location SET media_variant_id=? WHERE id=?`, shaVariantID, location.ID).Exec(ctx); err != nil {
@@ -189,7 +190,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	var retainedSHACalculated time.Time
 	var retainedSHAAlgorithm string
 	var retainedSHAOperation uuid.UUID
-	if err := database.NewRaw(`SELECT source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id FROM media_variant WHERE id=?`, shaVariantID).
+	if err := database.NewRaw(`SELECT source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id FROM media_variant WHERE source_sha256=?`, shaVariantID).
 		Scan(ctx, &retainedSHA, &retainedSHACalculated, &retainedSHAAlgorithm, &retainedSHAOperation); err != nil {
 		t.Fatalf("read immutable canonical SHA provenance: %v", err)
 	}
@@ -203,13 +204,13 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		t.Fatalf("fingerprint state = %q; want pending", fpState)
 	}
 	fingerprintID, foreignID := uuid.New(), uuid.New()
-	foreignVariant := insertAssociationCleanupVariant(t, ctx, database, true)
+	foreignVariant := insertAssociationCleanupVariant(t, ctx, database)
 	if _, err := database.NewRaw(`INSERT INTO media_fingerprint_result
 		(id, fpcalc_version, version_banner, algorithm_namespace, algorithm_id, fingerprint,
 		 reported_duration, calculated_at, applied_operation_id, parser_contract_version, source_sha256, winning_result_id)
 		VALUES (?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'cached-fingerprint', 1, ?, ?, 1, ?, ?),
 		(?, '1.4.0', 'fpcalc version 1.4.0', 'chromaprint', 1, 'other-fingerprint', 1, ?, ?, 1,
-		 (SELECT source_sha256 FROM media_variant WHERE id=?), ?)`,
+		 ?, ?)`,
 		fingerprintID, inspected, originalOperation, digest, fingerprintID,
 		foreignID, inspected, originalOperation, foreignVariant, foreignID).Exec(ctx); err != nil {
 		t.Fatalf("insert canonical fingerprint cache: %v", err)
@@ -253,7 +254,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if fpState != "succeeded" || selected != fingerprintID || origin != "sha256" {
 		t.Fatalf("fingerprint selection = state %q, id %s, origin %q", fpState, selected, origin)
 	}
-	var canonicalID uuid.UUID
+	var canonicalID domain.MediaVariantID
 	if err := database.NewRaw(`SELECT media_variant_id FROM source_location WHERE id=?`, location.ID).Scan(ctx, &canonicalID); err != nil || canonicalID != shaVariantID {
 		t.Fatalf("canonical location SHA identity = %s, %v; want %s", canonicalID, err, shaVariantID)
 	}

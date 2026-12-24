@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -115,7 +116,7 @@ func prepareManualLyricsCommitFixtureFromResult(t *testing.T, f publicationExecu
 		if _, err := tx.ExecContext(ctx, `UPDATE track_publication_attempt SET expected_generation=?,intent_kind='rewrite',phase='preparing',frozen_inputs=?::jsonb,namespace_manifest=?::jsonb WHERE operation_id=?`, currentGeneration, string(mustJSON(input)), string(manifest), f.guard.OperationID); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`,
+		if _, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now())`,
 			f.guard.ExpectedPositionID, f.guard.Epoch, currentGeneration, input.Rewrite.RelativePath, string(currentOwnership), string(currentAudio), string(currentMetadata), string(currentAssets), input.QualityPolicyVersion); err != nil {
 			return err
 		}
@@ -123,7 +124,7 @@ func prepareManualLyricsCommitFixtureFromResult(t *testing.T, f publicationExecu
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?,?,?)`,
-			f.guard.ExpectedPositionID, uuid.New(), f.guard.Epoch, currentGeneration, uuid.New(), uuid.New()); err != nil {
+			f.guard.ExpectedPositionID, uuid.New(), f.guard.Epoch, currentGeneration, uuid.New(), sha256.Sum256([]byte(uuid.NewString()))); err != nil {
 			return err
 		}
 		for _, node := range nodes {

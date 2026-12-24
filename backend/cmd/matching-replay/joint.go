@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -221,7 +221,7 @@ func (a editionAudit) recordingReleases(input persistence.RecoveryDiagnosticInpu
 	}
 	byRecording := make(map[string][]edition)
 	codes := make(map[string][]string)
-	tags := make(map[uuid.UUID]map[string][]string)
+	tags := make(map[domain.MediaVariantID]map[string][]string)
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}
@@ -239,7 +239,7 @@ func (a editionAudit) recordingReleases(input persistence.RecoveryDiagnosticInpu
 	releaseID := snapshot.Releases[0].ProviderKey
 	common := make(map[string]int)
 	commonYear := make(map[string]int)
-	seen := make(map[uuid.UUID]bool)
+	seen := make(map[domain.MediaVariantID]bool)
 	for _, edge := range edges {
 		if edge.ReleaseID != releaseID || a.recordings[edge.FileID] != edge.RecordingID || seen[edge.FileID] {
 			continue

@@ -2,7 +2,7 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
+
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -505,15 +505,14 @@ func (s *SourceAnalysisOperations) reusePendingCache(
 			return nil, fmt.Errorf("read pending cache identity: %w", err)
 		}
 		if detail == nil || detail.Work == nil || detail.Work.ID != pending.Work.ID ||
-			detail.SHAVariant == nil || len(detail.SHAVariant.SourceSHA256) != sha256.Size {
+			detail.SHAVariant == nil {
 			continue
 		}
 		sha, ok := findAnalysisStep(detail.Steps, persistence.SourceStepSHA256)
 		if !ok || sha.State != "succeeded" {
 			continue
 		}
-		var digest [sha256.Size]byte
-		copy(digest[:], detail.SHAVariant.SourceSHA256)
+		digest := detail.SHAVariant.ID
 		var resultID uuid.UUID
 		if step == persistence.SourceStepProbe {
 			result, hit, err := repository.LookupSourceProbe(ctx, digest, probeVersion, persistence.SourceAnalysisPolicyVersion)

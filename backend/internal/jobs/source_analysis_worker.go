@@ -642,9 +642,8 @@ func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, opera
 			return nil, &sourceAnalysisStepFailure{safeError: applyErr.Error(), facts: analysisSaveDiagnostic("invalid_input")}
 		}
 		err = applyErr
-		if err == nil && applied != nil && len(applied.SourceSHA256) == 32 {
-			var digest domain.MediaVariantID
-			copy(digest[:], applied.SourceSHA256)
+		if err == nil && applied != nil {
+			digest := applied.ID
 			return &digest, nil
 		}
 		if err == nil {

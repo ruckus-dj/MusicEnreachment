@@ -1,9 +1,7 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -32,9 +31,6 @@ type MatchingReceiptAudioUpgradeAdmission struct {
 	CurrentClaimID uuid.UUID
 	// OutputRoot is the configured native output directory the caller opened.
 	OutputRoot string
-	// SourceSHA256 is the canonical source digest read from the selected
-	// FirstPublicationSource. It may be nil when no digest was established.
-	SourceSHA256 []byte
 }
 
 type matchingReceiptAudioUpgradeHook struct {
@@ -42,7 +38,6 @@ type matchingReceiptAudioUpgradeHook struct {
 	expectedAuthority PositionSourceAuthority
 	currentClaimID    uuid.UUID
 	outputRoot        string
-	sourceSHA256      []byte
 }
 
 // AdmitMatchingReceiptAudioUpgrade is the only admission path allowed to create
@@ -61,7 +56,6 @@ func (repository *SetupManagerRepository) AdmitMatchingReceiptAudioUpgrade(ctx c
 	authority := upgrade.ExpectedAuthority
 	if input.Version != PublicationAudioUpgradeInputsVersion || input.AudioUpgrade == nil || input.Audio == nil ||
 		marker == nil || *marker != upgrade.Receipt.TrackSourceID || !validMatchingReceiptPublicationSource(upgrade.Receipt) ||
-		len(upgrade.SourceSHA256) != 0 && len(upgrade.SourceSHA256) != sha256.Size ||
 		request.IntentKind != "audio" || request.ExpectedGeneration == nil || request.Source == nil ||
 		request.ExpectedReleaseID == uuid.Nil || request.ExpectedEpoch == uuid.Nil || request.CandidateGeneration == uuid.Nil ||
 		!request.ToolsReadRequired || len(request.Tools) != 2 || upgrade.CurrentClaimID == uuid.Nil || upgrade.OutputRoot == "" ||
@@ -72,8 +66,7 @@ func (repository *SetupManagerRepository) AdmitMatchingReceiptAudioUpgrade(ctx c
 		authority.Mode != input.SourceAuthorityMode || authority.PublicationEpoch != request.ExpectedEpoch ||
 		authority.PublicationGeneration != input.AudioUpgrade.Current.Generation ||
 		authority.Revision != input.AudioUpgrade.SourceAuthorityRevision ||
-		authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil ||
-		*request.ExpectedGeneration != input.AudioUpgrade.Current.Generation ||
+		authority.SourceLocationID == uuid.Nil || *request.ExpectedGeneration != input.AudioUpgrade.Current.Generation ||
 		!publicationSourceMatchesInput(*request.Source, *input.Audio) {
 		return uuid.Nil, fmt.Errorf("admit matching receipt audio upgrade: invalid frozen request: %w", ErrPublicationAdmissionConflict)
 	}
@@ -83,7 +76,6 @@ func (repository *SetupManagerRepository) AdmitMatchingReceiptAudioUpgrade(ctx c
 		expectedAuthority: authority,
 		currentClaimID:    upgrade.CurrentClaimID,
 		outputRoot:        upgrade.OutputRoot,
-		sourceSHA256:      append([]byte(nil), upgrade.SourceSHA256...),
 	}
 	return repository.AdmitPublication(ctx, request, client)
 }
@@ -193,7 +185,7 @@ func (repository *SetupManagerRepository) validateAudioUpgradeAdmission(ctx cont
 		if err := readMatchingReceiptPublicationSource(ctx, tx, request.ExpectedReleaseID, request.PositionID, request.Source.MediaVariantID, hook.receipt); err != nil {
 			return err
 		}
-		if err := validateMatchingReceiptAudioUpgradeDigests(ctx, tx, request.Source.MediaVariantID, authority.MediaVariantID, hook.sourceSHA256); err != nil {
+		if err := validateMatchingReceiptAudioUpgradeDigests(request.Source.MediaVariantID, authority.MediaVariantID); err != nil {
 			return err
 		}
 		return validateMatchingReceiptAudioUpgradeNamespace(ctx, tx, request, current, request.audioUpgradeAdmission.target)
@@ -269,18 +261,17 @@ func automaticAudioUpgradeAssociation(sources []FirstPublicationSource, receiptB
 			continue
 		}
 		facts := source.Quality
-		candidates = append(candidates, publication.QualityCandidate{VariantUUID: source.Selection.MediaVariantID.String(), LocationUUID: source.Selection.LocationID.String(), StreamIndex: facts.StreamIndex,
+		candidates = append(candidates, publication.QualityCandidate{VariantID: source.Selection.MediaVariantID, LocationUUID: source.Selection.LocationID.String(), StreamIndex: facts.StreamIndex,
 			Lossless: facts.Lossless, Codec: facts.Codec, Channels: facts.Channels, Layout: source.ChannelLayout, BitDepth: facts.BitDepth, SampleRate: facts.SampleRate, Bitrate: facts.Bitrate})
 		if publicationSourceMatchesInput(selected, source.Input) && reflect.DeepEqual(input.Audio.AudioFacts, facts) {
 			associationID = source.AssociationID
 		}
 	}
 	currentCandidate := qualityCandidateFromPersisted(input.AudioUpgrade.Current.AudioFacts)
-	currentCandidate.VariantUUID = uuid.Nil.String()
 	currentCandidate.LocationUUID = uuid.Nil.String()
 	selection := publication.SelectQuality(candidates, &currentCandidate)
 	if associationID == uuid.Nil || input.Audio.ApprovedAssociationID != nil && associationID != *input.Audio.ApprovedAssociationID ||
-		!selection.ReplacesCurrent || selection.Candidate == nil || selection.Candidate.VariantUUID != input.Audio.MediaVariantID.String() ||
+		!selection.ReplacesCurrent || selection.Candidate == nil || selection.Candidate.VariantID != input.Audio.MediaVariantID ||
 		selection.Candidate.LocationUUID != input.Audio.LocationID.String() || selection.Candidate.StreamIndex != input.Audio.AudioFacts.StreamIndex {
 		return uuid.Nil, fmt.Errorf("admit audio upgrade: selected source is not the strictly better candidate: %w", ErrPublicationAdmissionConflict)
 	}
@@ -329,11 +320,10 @@ func validateMatchingReceiptAudioUpgradeQuality(ctx context.Context, tx bun.Tx, 
 			break
 		}
 	}
-	if selected == nil || !reflect.DeepEqual(selected.Quality, input.Audio.AudioFacts) ||
-		!bytes.Equal(selected.CanonicalSourceSHA256, hook.sourceSHA256) {
+	if selected == nil || !reflect.DeepEqual(selected.Quality, input.Audio.AudioFacts) || selected.Selection.MediaVariantID != request.Source.MediaVariantID {
 		return fmt.Errorf("admit matching receipt audio upgrade: confirmed source or successful probe changed: %w", ErrPublicationAdmissionConflict)
 	}
-	if err := validateMatchingReceiptAudioUpgradeDigests(ctx, tx, request.Source.MediaVariantID, authority.MediaVariantID, hook.sourceSHA256); err != nil {
+	if err := validateMatchingReceiptAudioUpgradeDigests(request.Source.MediaVariantID, authority.MediaVariantID); err != nil {
 		return err
 	}
 	better, err := ReceiptAudioUpgradeStrictlyBetter(selected.Quality, input.AudioUpgrade.Current.AudioFacts, input.Format)
@@ -350,15 +340,8 @@ func validateMatchingReceiptAudioUpgradeQuality(ctx context.Context, tx bun.Tx, 
 	return nil
 }
 
-func validateMatchingReceiptAudioUpgradeDigests(ctx context.Context, tx bun.Tx, selectedVariant, currentVariant uuid.UUID, digest []byte) error {
-	var selectedMatches, sameAsCurrent bool
-	if err := tx.NewRaw(`WITH witness AS (SELECT NULLIF(?::bytea,''::bytea) AS digest)
-		SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=? AND source_sha256 IS NOT DISTINCT FROM witness.digest),
-			EXISTS(SELECT 1 FROM media_variant WHERE id=? AND source_sha256=witness.digest)
-		FROM witness`, digest, selectedVariant, currentVariant).Scan(ctx, &selectedMatches, &sameAsCurrent); err != nil {
-		return fmt.Errorf("admit matching receipt audio upgrade: compare source digests: %w", err)
-	}
-	if !selectedMatches || sameAsCurrent {
+func validateMatchingReceiptAudioUpgradeDigests(selectedVariant, currentVariant domain.MediaVariantID) error {
+	if selectedVariant == currentVariant {
 		return fmt.Errorf("admit matching receipt audio upgrade: source digest changed or source audio is unchanged: %w", ErrPublicationAdmissionConflict)
 	}
 	return nil

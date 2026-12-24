@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -81,7 +82,7 @@ func (inserter *publicationSourceCleanupTestInserter) InsertTx(ctx context.Conte
 	return &rivertype.JobInsertResult{Job: &rivertype.JobRow{ID: jobID}}, nil
 }
 
-func publicationSourceCleanupReadyFixture(t *testing.T) (publicationExecutionFixture, *SetupManagerRepository, uuid.UUID) {
+func publicationSourceCleanupReadyFixture(t *testing.T) (publicationExecutionFixture, *SetupManagerRepository, domain.MediaVariantID) {
 	t.Helper()
 	f := preparePublicationResultFixture(t)
 	return publicationSourceCleanupReadyFixtureFromResult(t, f)
@@ -90,13 +91,13 @@ func publicationSourceCleanupReadyFixture(t *testing.T) (publicationExecutionFix
 // publicationSourceCleanupReadyFixtureWithDatabase reuses the caller's migrated
 // database; it sets publication_remove_sources=true, so shared-db callers own
 // saving and restoring that global setting around their fixture group.
-func publicationSourceCleanupReadyFixtureWithDatabase(t *testing.T, db *bun.DB, scope string) (publicationExecutionFixture, *SetupManagerRepository, uuid.UUID) {
+func publicationSourceCleanupReadyFixtureWithDatabase(t *testing.T, db *bun.DB, scope string) (publicationExecutionFixture, *SetupManagerRepository, domain.MediaVariantID) {
 	t.Helper()
 	f := preparePublicationResultFixtureWithDatabase(t, db, scope)
 	return publicationSourceCleanupReadyFixtureFromResult(t, f)
 }
 
-func publicationSourceCleanupReadyFixtureFromResult(t *testing.T, f publicationExecutionFixture) (publicationExecutionFixture, *SetupManagerRepository, uuid.UUID) {
+func publicationSourceCleanupReadyFixtureFromResult(t *testing.T, f publicationExecutionFixture) (publicationExecutionFixture, *SetupManagerRepository, domain.MediaVariantID) {
 	t.Helper()
 	ctx := context.Background()
 	repo := NewSetupManagerRepository(f.db)

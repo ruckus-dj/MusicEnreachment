@@ -262,13 +262,14 @@ func measurementInputs(t *testing.T, root, ffprobe string) []measurementInput {
 			t.Fatalf("probe MP3 %q: %+v, %v", file.name, stream, err)
 		}
 		lossless := false
+		variantID := publicationFixtureDigest(t, filepath.Join(root, file.name))
 		input := persistence.PublicationInputs{
 			Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 			IntentKind: "audio", Format: publication.AudioFormatM4A, InitialLyrics: &persistence.PublicationInitialLyricsInput{},
 			DesiredTags: map[string][]string{"ARTIST": {"Measurement"}, "ALBUM": {"Measurement"}, "TITLE": {file.info.Name()}},
 			Tools:       selections,
 			Audio: &persistence.PublicationAudioInput{
-				WorkID: id, RootID: id, LocationID: id, MediaVariantID: id, ProbeResultID: id,
+				WorkID: id, RootID: id, LocationID: id, MediaVariantID: variantID, ProbeResultID: id,
 				ConfiguredRootPath: root, InventoryRootPath: root, RelativePath: file.name,
 				SizeBytes: file.info.Size(), MTime: sourceScanMtime(file.info.ModTime()).UTC(), AnalysisPolicyVersion: 1, FFProbeVersion: version,
 				AudioFacts: persistence.PersistedAudioFacts{

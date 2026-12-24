@@ -230,12 +230,13 @@ func preparedFilesAudioInput(t *testing.T) persistence.PublicationInputs {
 	_, pinned, _ := pinnedToolFixture(t, true)
 	lossless, duration, channels := false, 1.0, 2
 	tags := map[string][]string{"TITLE": {"Candidate title"}, "ARTIST": {"Candidate artist"}}
+	variantID := publicationFixtureDigest(t, filepath.Join(root, relative))
 	return persistence.PublicationInputs{
 		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", Format: publication.AudioFormatM4A, DesiredTags: tags, Tools: pinned,
 		InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 7},
 		Audio: &persistence.PublicationAudioInput{
-			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID, ProbeResultID: uuid.New(),
 			ConfiguredRootPath: root, InventoryRootPath: root, RelativePath: relative,
 			SizeBytes: info.SizeBytes, MTime: info.MTime, AnalysisPolicyVersion: 1, FFProbeVersion: "test",
 			AudioFacts: persistence.PersistedAudioFacts{

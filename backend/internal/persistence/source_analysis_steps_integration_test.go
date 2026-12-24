@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -42,9 +43,8 @@ func TestSourceAnalysisApplyCacheAndRetryLifecycleWithPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		digest := sha256.Sum256([]byte("size conflict"))
-		id := uuid.New()
-		if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
- VALUES(?,512,?,now(),'sha256',?)`, id, digest[:], op.ID); err != nil {
+		if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+ VALUES(512,?,now(),'sha256',?)`, digest[:], op.ID); err != nil {
 			t.Fatal(err)
 		}
 		_, err = f.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: claim.JobID, StepAttempt: attempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256"})
@@ -54,8 +54,8 @@ func TestSourceAnalysisApplyCacheAndRetryLifecycleWithPostgreSQL(t *testing.T) {
 		var state, diagnostic string
 		var intact bool
 		if err := database.NewRaw(`SELECT s.state,coalesce(s.safe_error,''),s.success_sha_variant_id IS NULL AND l.media_variant_id IS NULL
- AND EXISTS(SELECT 1 FROM media_variant WHERE id=? AND source_sha256=? AND size_bytes=512)
- FROM source_analysis_step s CROSS JOIN source_location l WHERE s.work_id=? AND s.step='sha256' AND l.id=?`, id, digest[:], f.work.ID, f.location.ID).Scan(ctx, &state, &diagnostic, &intact); err != nil {
+ AND EXISTS(SELECT 1 FROM media_variant WHERE source_sha256=? AND size_bytes=512)
+ FROM source_analysis_step s CROSS JOIN source_location l WHERE s.work_id=? AND s.step='sha256' AND l.id=?`, digest[:], f.work.ID, f.location.ID).Scan(ctx, &state, &diagnostic, &intact); err != nil {
 			t.Fatal(err)
 		}
 		if state != "failed" || !strings.Contains(diagnostic, "conflicting size") || !intact {
@@ -161,7 +161,7 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 		t.Fatalf("location after hash promotion = %+v, %v; want canonical variant %s", locationAfterHash, err, canonical.ID)
 	}
 	storedProbe, err := repository.GetMediaProbeResult(ctx, probeResult.ID)
-	if err != nil || probeResult.ID == canonical.ID || string(storedProbe.SourceSHA256) != string(lookupDigest[:]) ||
+	if err != nil || string(storedProbe.SourceSHA256) != string(lookupDigest[:]) ||
 		storedProbe.FFProbeVersion == nil || *storedProbe.FFProbeVersion != probe.FFProbeVersion ||
 		storedProbe.AppliedOperationID == nil || *storedProbe.AppliedOperationID != operation.ID {
 		t.Fatalf("selected probe provenance = %+v, %v", storedProbe, err)
@@ -223,7 +223,7 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
         AND NOT EXISTS(SELECT 1 FROM source_analysis_work_execution WHERE operation_id=? AND work_id=?)`, operation.ID, operation.ID, work.ID).Scan(ctx, &retired); err != nil || !retired {
 		t.Fatalf("unreferenced analysis execution or operation retained: %v", err)
 	}
-	if _, err := database.ExecContext(ctx, `WITH cleared AS (UPDATE media_probe_result SET applied_operation_id=NULL WHERE id=?) UPDATE media_variant SET sha256_applied_operation_id=NULL WHERE id=?`, probeResult.ID, canonical.ID); err != nil {
+	if _, err := database.ExecContext(ctx, `WITH cleared AS (UPDATE media_probe_result SET applied_operation_id=NULL WHERE id=?) UPDATE media_variant SET sha256_applied_operation_id=NULL WHERE source_sha256=?`, probeResult.ID, canonical.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.ExecContext(ctx, `UPDATE media_fingerprint_result SET applied_operation_id=NULL WHERE id=?`, winner.ID); err != nil {
@@ -369,7 +369,7 @@ func runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t *testing.T,
 		CalculatedAt: shared.CalculatedAt.Add(-time.Second), AppliedOperationID: uuid.New(), ParserContractVersion: 1,
 	}
 	canonical.WinningResultID = canonical.ID
-	if _, err := database.NewRaw(`INSERT INTO media_variant (id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,?,?,?,?,?)`, uuid.New(), workA.SizeBytes, digest, time.Now().UTC().Truncate(time.Microsecond), "SHA-256", fixtureA.operation.ID).Exec(ctx); err != nil {
+	if _, err := database.NewRaw(`INSERT INTO media_variant (size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,?,?,?,?)`, workA.SizeBytes, digest, time.Now().UTC().Truncate(time.Microsecond), "SHA-256", fixtureA.operation.ID).Exec(ctx); err != nil {
 		t.Fatalf("insert canonical SHA variant: %v", err)
 	}
 	if _, err := database.NewInsert().Model(canonical).Exec(ctx); err != nil {
@@ -440,7 +440,8 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 	digest := sha256.Sum256([]byte("probe-cache-sha-first"))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var audio persistence.PublicationAudioInput
-	var first, canonicalID uuid.UUID
+	var first uuid.UUID
+	var canonicalID domain.MediaVariantID
 	// Each owner settles before the next observation. The oldest observation arrives last.
 	for i, file := range copies {
 		location := insertAnalysisLocation(t, ctx, database, root.ID, file.path, 4096, probeMtime())
@@ -613,8 +614,8 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	}
 	digest := make([]byte, 32)
 	digest[0] = 0x5c
-	shaID := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,?,now(),'SHA-256',?)`, shaID, location.SizeBytes, digest, retry.operation.ID); err != nil {
+
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,now(),'SHA-256',?)`, location.SizeBytes, digest, retry.operation.ID); err != nil {
 		t.Fatalf("insert SHA cache identity: %v", err)
 	}
 	cached := &persistence.SourceFingerprintResult{
@@ -665,7 +666,7 @@ func runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t *testing.T, databas
 		inputs[index] = persistence.SourceSHA256Apply{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: jobID, StepAttempt: stepAttempt, SHA256: append([]byte(nil), digest...), CalculatedAt: time.Now().UTC().Truncate(time.Microsecond), Algorithm: "SHA-256"}
 	}
 	type outcome struct {
-		id  uuid.UUID
+		id  domain.MediaVariantID
 		err error
 	}
 	outcomes := make(chan outcome, len(inputs))
@@ -684,14 +685,12 @@ func runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t *testing.T, databas
 	}
 	wait.Wait()
 	close(outcomes)
-	var canonical uuid.UUID
+	canonical := domain.MediaVariantID(digest)
 	for got := range outcomes {
 		if got.err != nil {
 			t.Fatalf("concurrent SHA apply: %v", got.err)
 		}
-		if canonical == uuid.Nil {
-			canonical = got.id
-		} else if got.id != canonical {
+		if got.id != canonical {
 			t.Fatalf("canonical IDs differ: %s / %s", canonical, got.id)
 		}
 	}
@@ -728,9 +727,9 @@ func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
 	digestB := sha256.Sum256([]byte("independent digest"))
 	first := makeApply("a/track.flac", digestA[:])
 	second := makeApply("b/track.flac", digestB[:])
-	canonical := uuid.New()
-	if _, err := database.NewRaw(`INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES(?,512,?,?,'SHA-256',?)`, canonical, digestA[:], stamp, first.OperationID).Exec(ctx); err != nil {
+	canonical := domain.MediaVariantID(digestA)
+	if _, err := database.NewRaw(`INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES(512,?,?,'SHA-256',?)`, digestA[:], stamp, first.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	holder, err := database.BeginTx(ctx, nil)
@@ -739,7 +738,7 @@ func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
 	}
 	defer func() { _ = holder.Rollback() }()
 	var holderPID int
-	if err := holder.NewRaw(`SELECT pg_backend_pid() FROM media_variant WHERE id=? FOR NO KEY UPDATE`, canonical).Scan(ctx, &holderPID); err != nil {
+	if err := holder.NewRaw(`SELECT pg_backend_pid() FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, canonical).Scan(ctx, &holderPID); err != nil {
 		t.Fatal(err)
 	}
 	result := make(chan error, 1)
@@ -779,15 +778,16 @@ func runFailedAnalysisStepRetryRetainsPriorSelection(t *testing.T, database *bun
 				persistence.SourceAnalysisStepInput{Step: step, State: "failed", SafeError: &priorFailure},
 			)
 
-			selectedID := uuid.New()
+			var selectedID any
 			if step == persistence.SourceStepProbe {
 				variantID := seedSuccessfulSHA(t, database, work)
 				selectedID = insertProbeRow(t, ctx, database, location.SizeBytes, uuid.New(), &variantID)
 			} else {
 				digest := make([]byte, 32)
 				digest[0] = 0x37
-				if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-					VALUES(?,?,?,now(),'SHA-256',?)`, selectedID, location.SizeBytes, digest, uuid.New()); err != nil {
+				selectedID = domain.MediaVariantID(digest)
+				if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+					VALUES(?,?,now(),'SHA-256',?)`, location.SizeBytes, digest, uuid.New()); err != nil {
 					t.Fatalf("insert prior SHA selection: %v", err)
 				}
 			}
@@ -825,9 +825,9 @@ func runFailedAnalysisStepRetryRetainsPriorSelection(t *testing.T, database *bun
 					t.Fatalf("probe retry safe error = %q, %v", safeError, err)
 				}
 			}
-			var retained uuid.UUID
-			if err := database.NewRaw(`SELECT `+column+` FROM source_analysis_step WHERE work_id=? AND step=?`, work.ID, step).Scan(ctx, &retained); err != nil || retained != selectedID {
-				t.Fatalf("failed retry selected %s, %v; want retained prior result %s", retained, err, selectedID)
+			var retained bool
+			if err := database.NewRaw(`SELECT `+column+`=? FROM source_analysis_step WHERE work_id=? AND step=?`, selectedID, work.ID, step).Scan(ctx, &retained); err != nil || !retained {
+				t.Fatalf("failed retry retained %v, %v; want retained prior result %s", retained, err, selectedID)
 			}
 			if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, fixture.operation.ID, "failed", string(step), "retry failed"); err != nil {
 				t.Fatalf("settle failed exact-step retry: %v", err)

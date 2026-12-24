@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -51,7 +52,8 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	evaluation := fixture.evaluation(nil)
-	var omitted uuid.UUID
+	var omitted domain.MediaVariantID
+	var foundOmitted bool
 	if split || !fallback {
 		captures, err := persistence.NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
 		if err != nil {
@@ -59,14 +61,15 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 		for _, capture := range captures {
 			if capture.RelativePath == paths[2] {
-				omitted = capture.VariantID
+				omitted = *capture.VariantID
+				foundOmitted = true
 				evaluation.Groups[0].Members = append(evaluation.Groups[0].Members, persistence.IncomingMatchMemberFence{
-					FileMemberID: omitted, WorkID: capture.WorkID, SourceSHA256: capture.SourceSHA256,
+					FileMemberID: omitted, WorkID: capture.WorkID,
 				})
 				break
 			}
 		}
-		if omitted == uuid.Nil {
+		if !foundOmitted {
 			t.Fatal("missing leftover fixture capture")
 		}
 	}
@@ -133,7 +136,8 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		current_artist_input=?::jsonb, fence_version=3, target_run_id=?, provider_fences=NULL,
 		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence=?::jsonb WHERE group_id=?`,
 		persistence.MatchingArtistCurrentResultKind, string(input), runID, string(evidence), fixture.group.ID)
-	var otherGroup, otherVariant uuid.UUID
+	var otherGroup uuid.UUID
+	var otherVariant domain.MediaVariantID
 	if !split && !fallback {
 		// Model two independently evaluated incoming groups targeting the same
 		// provider position, with distinct canonical media variants.
@@ -248,7 +252,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	// A revision-only change before apply start does not invalidate the current
 	// automatic authority. Its lock is held from the new read through commit.
 	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, fixture.group.ID)
-	var linkedVariant uuid.UUID
+	var linkedVariant domain.MediaVariantID
 	if err := db.NewRaw(`SELECT identity.media_variant_id FROM incoming_group_location_execution location
 		JOIN source_work_variant_identity identity ON identity.work_id=location.work_id
 		WHERE location.group_id=? AND location.variant_id=? LIMIT 1`, fixture.group.ID, fixture.memberA).Scan(ctx, &linkedVariant); err != nil {
@@ -338,7 +342,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	winners := make(map[uuid.UUID]uuid.UUID)
+	winners := make(map[domain.MediaVariantID]uuid.UUID)
 	for _, capture := range captures {
 		if capture.MediaVariantID != nil && capture.CaptureAnalysisID != nil {
 			winners[*capture.MediaVariantID] = *capture.CaptureAnalysisID
@@ -357,7 +361,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			t.Fatal(err)
 		}
 		defer func() { _ = holder.Rollback() }()
-		if _, err := holder.ExecContext(ctx, `SELECT id FROM media_variant WHERE id=? FOR NO KEY UPDATE`, linkedVariant); err != nil {
+		if _, err := holder.ExecContext(ctx, `SELECT source_sha256 FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, linkedVariant); err != nil {
 			t.Fatal(err)
 		}
 		blockedCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
@@ -401,7 +405,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		Title      string
 		Recording  string
 		Winner     uuid.UUID
-		VariantID  uuid.UUID
+		VariantID  domain.MediaVariantID
 		Provenance string
 	}
 	if err := db.NewRaw(`SELECT t.title,r.title AS recording,s.source_metadata_result_id AS winner,s.media_variant_id AS variant_id,
@@ -421,7 +425,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	if otherGroup != uuid.Nil {
-		if linkedVariant == uuid.Nil || otherVariant == uuid.Nil || linkedVariant == otherVariant || rows[0].VariantID != linkedVariant {
+		if linkedVariant == otherVariant || rows[0].VariantID != linkedVariant {
 			t.Fatalf("first position and second group must use distinct canonical variants: first=%s second=%s first row=%s", linkedVariant, otherVariant, rows[0].VariantID)
 		}
 		if outcome, err := setup.MaterializeCurrentArtistOperationForTest(ctx, runID, otherGroup, mode, "second-evaluation"); err != nil || outcome != "applied" {

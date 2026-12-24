@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -182,7 +183,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	groups := service.NewIncomingGroups(grouping)
 	active, err := groups.Snapshot(ctx)
 	if err != nil || active.Epoch != fixture.groupingEpoch || len(active.Groups) != 1 ||
-		active.Groups[0].ID != fixture.group.ID || !slices.Equal(active.Groups[0].Members, []uuid.UUID{fixture.memberB}) ||
+		active.Groups[0].ID != fixture.group.ID || !slices.Equal(active.Groups[0].Members, []domain.IncomingMemberID{domain.MediaMember(fixture.memberB)}) ||
 		active.Groups[0].Revision == fixture.group.Revision {
 		t.Fatalf("Incoming after saving one link = %+v err=%v; want only the unmatched member in the original group", active.Groups, err)
 	}
@@ -193,7 +194,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if count, err := groups.Count(ctx); err != nil || count != len(active.Groups) {
 		t.Fatalf("Incoming count = %d err=%v; want %d visible group", count, err, len(active.Groups))
 	}
-	var sourceID uuid.UUID
+	var sourceID domain.MediaVariantID
 	if err := db.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, fixture.workA).Scan(ctx, &sourceID); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +210,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 		TrackSourceID: associationID, MediaVariantID: sourceID,
 	}
 	if !slices.Equal(receipt.ConfirmedSources, []persistence.MatchingConfirmedSource{expected}) ||
-		!slices.Equal(receipt.OmittedMemberIDs, []uuid.UUID{fixture.memberB}) {
+		!slices.Equal(receipt.OmittedMemberIDs, []domain.MediaVariantID{fixture.memberB}) {
 		t.Fatalf("manual receipt = %+v; want one exact link and the omitted member", receipt)
 	}
 	receiptSource := persistence.MatchingReceiptPublicationSource{
@@ -268,7 +269,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 		detachedMetadataID, receiptSource.TrackSourceID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := candidates.UnlinkIncomingGroupMatching(ctx, fixture.group.ID, active.Groups[0].Revision, authority.Revision, []uuid.UUID{sourceID}, uuid.New()); err != nil {
+	if _, err := candidates.UnlinkIncomingGroupMatching(ctx, fixture.group.ID, active.Groups[0].Revision, authority.Revision, []domain.MediaVariantID{sourceID}, uuid.New()); err != nil {
 		t.Fatalf("unlink manual association: %v", err)
 	}
 	assertTrackSourceCount(t, ctx, db, sourceID, 0)

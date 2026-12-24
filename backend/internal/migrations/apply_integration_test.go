@@ -45,6 +45,18 @@ func TestApplyInstallsBaselineAndIsIdempotent(t *testing.T) {
 	if relationName(t, db, "operation") == nil {
 		t.Fatal("reapplying the baseline removed the application schema")
 	}
+
+	// A reused baseline number alone cannot authorize starting workers.
+	if _, err := db.ExecContext(ctx, "ALTER TABLE media_variant RENAME COLUMN source_sha256 TO id"); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrations.Apply(ctx, db); err == nil || !strings.Contains(err.Error(), "incompatible media variant primary key") {
+		t.Fatalf("reapply with a different primary key: %v", err)
+	}
+	assertBaselineHistory(t, db, 1)
+	if !columnExists(t, db, "media_variant", "id") {
+		t.Fatal("refusal changed the incompatible schema")
+	}
 }
 
 func TestApplyRequiresAnExplicitSourceRootProcessingMode(t *testing.T) {

@@ -233,7 +233,7 @@ func sourceRepublishCurrent(current TrackPublication, authority PositionSourceAu
 	return frozen.Validate(input.SourceRepublish.Current.Generation) == nil &&
 		authority.PositionID == frozen.PositionID && authority.Mode == frozen.Mode && authority.Revision == frozen.Revision &&
 		authority.PublicationEpoch == frozen.PublicationEpoch && authority.PublicationGeneration == frozen.PublicationGeneration &&
-		authority.SourceLocationID == frozen.SourceLocationID && authority.MediaVariantID == frozen.MediaVariantID &&
+		authority.SourceLocationID == frozen.SourceLocationID && frozen.MediaVariantID != nil && authority.MediaVariantID == *frozen.MediaVariantID &&
 		authority.PublicationEpoch == epoch && authority.PublicationGeneration == current.Generation
 }
 

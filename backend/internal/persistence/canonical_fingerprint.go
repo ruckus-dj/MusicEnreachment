@@ -20,7 +20,7 @@ func upsertCanonicalFingerprintResult(ctx context.Context, tx bun.IDB, digest []
 	}
 	// All SHA-keyed writers arbitrate on the canonical variant, including
 	// the first fingerprint insertion before a result row exists.
-	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(uuid.UUID)); err != nil {
+	if err := tx.NewRaw(`SELECT 1 FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(int)); err != nil {
 		return nil, fmt.Errorf("upsert canonical source fingerprint: lock source digest: %w", err)
 	}
 

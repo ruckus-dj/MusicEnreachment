@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -23,20 +24,20 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 	collections := newCollectionTestRepository(database)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/root-association-cleanup")
 
-	shaVariant := insertAssociationCleanupVariant(t, ctx, database, true)
-	digestlessVariant := insertAssociationCleanupVariant(t, ctx, database, false)
+	shaVariant := insertAssociationCleanupVariant(t, ctx, database)
+	alternateVariant := insertAssociationCleanupVariant(t, ctx, database)
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "sha.flac", shaVariant)
-	insertAssociationCleanupLocation(t, ctx, database, root.ID, "digestless.flac", digestlessVariant)
+	insertAssociationCleanupLocation(t, ctx, database, root.ID, "alternate.flac", alternateVariant)
 
 	automaticOrigin := persistence.DecisionOriginMatching
 	for _, association := range []struct {
-		variant  uuid.UUID
+		variant  domain.MediaVariantID
 		method   string
 		selectIt bool
 		origin   *string
 	}{
 		{variant: shaVariant, method: "manual", selectIt: true},
-		{variant: digestlessVariant, method: "automatic", origin: &automaticOrigin},
+		{variant: alternateVariant, method: "automatic", origin: &automaticOrigin},
 	} {
 		trackID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Root deletion association')`, trackID); err != nil {
@@ -52,7 +53,7 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 	if err := deleteInventoryRoot(ctx, inventory, root.ID); err != nil {
 		t.Fatalf("delete source root: %v", err)
 	}
-	for _, id := range []uuid.UUID{shaVariant, digestlessVariant} {
+	for _, id := range []domain.MediaVariantID{shaVariant, alternateVariant} {
 		assertTrackSourceCount(t, ctx, database, id, 1)
 		if !mediaVariantExists(t, ctx, database, id) {
 			t.Fatalf("root deletion lost variant %s", id)
@@ -62,7 +63,7 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 	if err := database.NewRaw(`SELECT
 		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND selected AND decision_method='manual'),
 		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND NOT selected AND decision_method='automatic' AND decision_origin=?)`,
-		shaVariant, digestlessVariant, automaticOrigin).Scan(ctx, &manual, &automatic); err != nil || !manual || !automatic {
+		shaVariant, alternateVariant, automaticOrigin).Scan(ctx, &manual, &automatic); err != nil || !manual || !automatic {
 		t.Fatalf("retained manual=%v automatic=%v, %v", manual, automatic, err)
 	}
 }
@@ -73,7 +74,7 @@ func TestDeleteSourceRootPreservesConcurrentAssociationWithPostgreSQL(t *testing
 	ctx := context.Background()
 	inventory := persistence.NewSourceInventoryRepository(database)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/root-association-writer-race")
-	variant := insertAssociationCleanupVariant(t, ctx, database, true)
+	variant := insertAssociationCleanupVariant(t, ctx, database)
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "writer.flac", variant)
 	trackID := uuid.New()
 	if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Concurrent association')`, trackID); err != nil {
@@ -120,31 +121,19 @@ func TestDeleteSourceRootPreservesConcurrentAssociationWithPostgreSQL(t *testing
 	}
 }
 
-func insertAssociationCleanupVariant(t *testing.T, ctx context.Context, database *bun.DB, withSHA bool) uuid.UUID {
+func insertAssociationCleanupVariant(t *testing.T, ctx context.Context, database *bun.DB) domain.MediaVariantID {
 	t.Helper()
-	id := uuid.New()
-	if !withSHA {
-		if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, id); err != nil {
-			t.Fatalf("insert digestless variant: %v", err)
-		}
-		return id
-	}
-	digest := make([]byte, 32)
-	copy(digest, id[:])
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,123,?,now(),'SHA-256',?)`, id, digest, uuid.New()); err != nil {
-		t.Fatalf("insert SHA variant: %v", err)
-	}
-	return id
+	return insertMediaVariantRow(t, ctx, database, 123, uuid.New())
 }
 
-func insertAssociationCleanupLocation(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, path string, variantID uuid.UUID) {
+func insertAssociationCleanupLocation(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, path string, variantID domain.MediaVariantID) {
 	t.Helper()
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,?,?,?,1,'audio',?)`, uuid.New(), rootID, path, 123, time.Now(), variantID); err != nil {
 		t.Fatalf("insert source location %s: %v", path, err)
 	}
 }
 
-func assertTrackSourceCount(t *testing.T, ctx context.Context, database *bun.DB, variantID uuid.UUID, want int) {
+func assertTrackSourceCount(t *testing.T, ctx context.Context, database *bun.DB, variantID domain.MediaVariantID, want int) {
 	t.Helper()
 	var count int
 	if err := database.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, variantID).Scan(ctx, &count); err != nil {

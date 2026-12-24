@@ -77,22 +77,22 @@ type SourceFile struct {
 	ProbeStatus            string    `bun:"probe_status"`
 	SafeError              *string   `bun:"safe_error,nullzero"`
 	// MediaVariantID is the nullable storage reference for this file version.
-	MediaVariantID *uuid.UUID `bun:"media_variant_id,type:uuid,nullzero"`
-	CreatedAt      time.Time  `bun:"created_at,nullzero"`
-	UpdatedAt      time.Time  `bun:"updated_at,nullzero"`
+	MediaVariantID *MediaVariantID `bun:"media_variant_id,type:bytea"`
+	CreatedAt      time.Time       `bun:"created_at,nullzero"`
+	UpdatedAt      time.Time       `bun:"updated_at,nullzero"`
 }
 
 type IncomingGroup struct {
 	ID             uuid.UUID
 	Revision       string
 	Manual         bool
-	Members        []uuid.UUID
-	UnreadyMembers []uuid.UUID
+	Members        []IncomingMemberID
+	UnreadyMembers []IncomingMemberID
 	Diagnostics    []IncomingGroupingDiagnostic
 }
 
 type IncomingGroupingDiagnostic struct {
-	VariantID uuid.UUID
+	VariantID IncomingMemberID
 	Code      string
 	Values    []string
 }

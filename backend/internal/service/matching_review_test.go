@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -19,7 +20,7 @@ func (reader matchingReviewSnapshotReader) GetReviewSnapshot(context.Context, uu
 }
 
 func TestMatchingReviewProjectsSavedReleaseAndAssignmentConfidenceSeparately(t *testing.T) {
-	groupID, memberID, providerID, sourceID, releaseID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	groupID, memberID, providerID, sourceID, releaseID := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New(), uuid.New()
 	trackA, trackB := uuid.New(), uuid.New()
 	proposal := map[string]any{
 		"version": 1, "group_id": groupID,
@@ -45,7 +46,7 @@ func TestMatchingReviewProjectsSavedReleaseAndAssignmentConfidenceSeparately(t *
 		`{"schema_version":1,"medium":2,"position":1,"assignment_profile":{"profile":"recording_release","confidence":0.82}}]}`)
 	reader := matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "revision", EvaluationEvidence: evidence},
-		Members: []uuid.UUID{memberID},
+		Members: []domain.MediaVariantID{memberID},
 		Candidates: []persistence.IncomingMatchCandidate{{
 			FileMemberID: memberID, ProviderID: providerID, ProviderSourceID: sourceID, ReleaseID: releaseID,
 			Score: 0.91, Evidence: candidateEvidence,
@@ -86,8 +87,8 @@ func TestMatchingReviewProjectsSavedReleaseAndAssignmentConfidenceSeparately(t *
 }
 
 func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
-	member := uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{member}}
+	member := domain.MediaVariantID{1}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{member})}
 	makeRelease := func(key, title string, tracks ...catalogdb.MatchingReleaseTrack) catalogdb.MatchingRelease {
 		return catalogdb.MatchingRelease{ID: uuid.New(), ProviderKey: key, Name: title, Complete: true, Tracks: tracks}
 	}
@@ -125,7 +126,7 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 	}
 	snapshot := &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "writer-revision", EvaluationEvidence: result.Groups[0].Evidence},
-		Members: []uuid.UUID{member}, Candidates: result.Groups[0].Candidates,
+		Members: []domain.MediaVariantID{member}, Candidates: result.Groups[0].Candidates,
 	}
 	got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: snapshot}).Get(t.Context(), group.ID)
 	if err != nil {
@@ -165,8 +166,8 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 }
 
 func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing.T) {
-	member := uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{member}}
+	member := domain.MediaVariantID{1}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{member})}
 	selectedID, alternativeID := uuid.New(), uuid.New()
 	selectedTrack, edgeLessTrack := uuid.New(), uuid.New()
 	provider := persistence.ProviderMatchingSnapshot{
@@ -194,7 +195,7 @@ func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing
 	}
 	snapshot := &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "writer-revision", EvaluationEvidence: result.Groups[0].Evidence},
-		Members: []uuid.UUID{member}, Candidates: result.Groups[0].Candidates,
+		Members: []domain.MediaVariantID{member}, Candidates: result.Groups[0].Candidates,
 	}
 	got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: snapshot}).Get(t.Context(), group.ID)
 	if err != nil {
@@ -210,7 +211,7 @@ func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing
 }
 
 func TestMatchingReviewMarksUnsupportedOrIncompleteProposalUnavailable(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	for _, test := range []struct {
 		name     string
 		proposal string
@@ -224,7 +225,7 @@ func TestMatchingReviewMarksUnsupportedOrIncompleteProposalUnavailable(t *testin
 				t.Fatal(err)
 			}
 			got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
-				Header: &persistence.IncomingMatchEvaluationHeader{EvaluationEvidence: encoded}, Members: []uuid.UUID{memberID},
+				Header: &persistence.IncomingMatchEvaluationHeader{EvaluationEvidence: encoded}, Members: []domain.MediaVariantID{memberID},
 			}}).Get(context.Background(), groupID)
 			if err != nil {
 				t.Fatalf("review should remain readable: %v", err)
@@ -248,7 +249,7 @@ func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmptyAndKeepsEdgeLess
 
 	evaluatedEmpty, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 		Header:     &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "empty-revision", EvaluationEvidence: json.RawMessage(`{}`)},
-		Candidates: []persistence.IncomingMatchCandidate{}, Members: []uuid.UUID{},
+		Candidates: []persistence.IncomingMatchCandidate{}, Members: []domain.MediaVariantID{},
 	}}).Get(context.Background(), groupID)
 	if err != nil {
 		t.Fatal(err)
@@ -257,10 +258,10 @@ func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmptyAndKeepsEdgeLess
 		t.Fatalf("evaluated-empty group response = %+v", evaluatedEmpty)
 	}
 
-	memberWithCandidate, memberWithoutCandidate := uuid.New(), uuid.New()
+	memberWithCandidate, memberWithoutCandidate := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	withEdgeLessCandidate, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "members-revision", EvaluationEvidence: json.RawMessage(`{}`)},
-		Members: []uuid.UUID{memberWithCandidate, memberWithoutCandidate},
+		Members: []domain.MediaVariantID{memberWithCandidate, memberWithoutCandidate},
 		Candidates: []persistence.IncomingMatchCandidate{{
 			FileMemberID: memberWithCandidate, ProviderID: uuid.New(), ProviderSourceID: uuid.New(), ReleaseID: uuid.New(),
 			Score: .7, Evidence: json.RawMessage(`{}`), Positions: []persistence.IncomingMatchPosition{},
@@ -275,7 +276,7 @@ func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmptyAndKeepsEdgeLess
 }
 
 func TestMatchingReviewRejectsDuplicateLayoutCoordinatesButAllowsRepeatedRecording(t *testing.T) {
-	groupID, memberID, firstTrack, secondTrack := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	groupID, memberID, firstTrack, secondTrack := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New()
 	proposal := func(secondMedium int) json.RawMessage {
 		value := map[string]any{
 			"version": 1, "group_id": groupID,
@@ -296,7 +297,7 @@ func TestMatchingReviewRejectsDuplicateLayoutCoordinatesButAllowsRepeatedRecordi
 	}{{"same coordinates", 1, false}, {"different medium", 2, true}} {
 		t.Run(test.name, func(t *testing.T) {
 			got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
-				Header: &persistence.IncomingMatchEvaluationHeader{EvaluationEvidence: proposal(test.secondMedium)}, Members: []uuid.UUID{memberID},
+				Header: &persistence.IncomingMatchEvaluationHeader{EvaluationEvidence: proposal(test.secondMedium)}, Members: []domain.MediaVariantID{memberID},
 			}}).Get(context.Background(), groupID)
 			if err != nil {
 				t.Fatal(err)
@@ -311,7 +312,7 @@ func TestMatchingReviewRejectsDuplicateLayoutCoordinatesButAllowsRepeatedRecordi
 func TestMatchingReviewProjectsOnlySavedUniqueAutomaticAssignment(t *testing.T) {
 	groupID, otherGroupID := uuid.New(), uuid.New()
 	releaseID, otherReleaseID := uuid.New(), uuid.New()
-	memberA, memberB, unsavedMember := uuid.New(), uuid.New(), uuid.New()
+	memberA, memberB, unsavedMember := domain.MediaVariantID{1}, domain.MediaVariantID{2}, domain.MediaVariantID{3}
 	trackA, trackB, unsavedTrack := uuid.New(), uuid.New(), uuid.New()
 	proposal := func(t *testing.T, version int) json.RawMessage {
 		t.Helper()
@@ -355,7 +356,7 @@ func TestMatchingReviewProjectsOnlySavedUniqueAutomaticAssignment(t *testing.T) 
 		}
 		got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 			Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "revision", EvaluationEvidence: evidence},
-			Members: []uuid.UUID{memberA, memberB}, Candidates: []persistence.IncomingMatchCandidate{},
+			Members: []domain.MediaVariantID{memberA, memberB}, Candidates: []persistence.IncomingMatchCandidate{},
 		}}).Get(t.Context(), groupID)
 		if err != nil {
 			t.Fatalf("review should remain readable: %v", err)

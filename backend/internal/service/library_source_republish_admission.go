@@ -390,8 +390,7 @@ func sourceRepublishIsUnchanged(
 	audio := comparison.AudioEvidence
 	return comparison.Generation != uuid.Nil && audio != nil && audio.SourceAuthorityStatus == "present" &&
 		audio.SourceAuthorityRevision != uuid.Nil && audio.SourceAuthorityEpoch != uuid.Nil && audio.SourceAuthorityGeneration == comparison.Generation &&
-		audio.SourceLocationID != uuid.Nil && audio.MediaVariantID != uuid.Nil &&
-		audio.SelectedSourceLocationID == audio.SourceLocationID && audio.SelectedMediaVariantID == audio.MediaVariantID &&
+		audio.SourceLocationID != uuid.Nil && audio.SelectedSourceLocationID == audio.SourceLocationID && audio.SelectedMediaVariantID == audio.MediaVariantID &&
 		sourceRepublishCopyAudioMatches(preview.Transform, selected, current, format) &&
 		comparison.AudioStatus == "matches" && comparison.TagDifferences != nil && len(comparison.TagDifferences) == 0 && comparison.CoverStatus == "matches" &&
 		comparison.LyricsStatus == "matches" && comparison.RenderedMatches && comparison.ResolvedMatches &&
@@ -553,8 +552,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("read source-republish baseline authority: %w", err)
 	}
 	if authority == nil || authority.Revision == uuid.Nil || authority.PublicationEpoch != current.Record.Epoch ||
-		authority.PublicationGeneration != current.Record.Generation || authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil ||
-		current.SourceAuthority == nil || current.SourceAuthority.Status != "present" ||
+		authority.PublicationGeneration != current.Record.Generation || authority.SourceLocationID == uuid.Nil || current.SourceAuthority == nil || current.SourceAuthority.Status != "present" ||
 		current.SourceAuthority.Revision != authority.Revision || current.SourceAuthority.PublicationEpoch != authority.PublicationEpoch ||
 		current.SourceAuthority.PublicationGeneration != authority.PublicationGeneration ||
 		current.SourceAuthority.SourceLocationID != authority.SourceLocationID || current.SourceAuthority.MediaVariantID != authority.MediaVariantID {
@@ -698,7 +696,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	sourceAuthority := persistence.PublicationSourceAuthority{
 		Present: true, PositionID: positionID, Mode: authority.Mode, Revision: authority.Revision,
 		PublicationEpoch: authority.PublicationEpoch, PublicationGeneration: authority.PublicationGeneration,
-		SourceLocationID: authority.SourceLocationID, MediaVariantID: authority.MediaVariantID,
+		SourceLocationID: authority.SourceLocationID, MediaVariantID: &authority.MediaVariantID,
 	}
 	input := persistence.PublicationInputs{
 		Version: persistence.PublicationSourceRepublishInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,

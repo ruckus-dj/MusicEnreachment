@@ -6,43 +6,44 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestRequireAutomaticLocalFallbackActiveMembers(t *testing.T) {
-	first, second, third := uuid.New(), uuid.New(), uuid.New()
+	first, second, third := domain.MediaVariantID{1}, domain.MediaVariantID{2}, domain.MediaVariantID{3}
 	for _, test := range []struct {
 		name     string
 		activity IncomingMembershipActivity
-		expected []uuid.UUID
+		expected []domain.MediaVariantID
 		want     error
 	}{
 		{
 			name:     "exact active-ready membership",
-			activity: IncomingMembershipActivity{ActiveMembers: []uuid.UUID{first, second}, ActiveReady: []uuid.UUID{first, second}},
-			expected: []uuid.UUID{first, second},
+			activity: IncomingMembershipActivity{ActiveMembers: domain.MediaMembers([]domain.MediaVariantID{first, second}), ActiveReady: []domain.MediaVariantID{first, second}},
+			expected: []domain.MediaVariantID{first, second},
 		},
 		{
 			name:     "captured member became dormant",
-			activity: IncomingMembershipActivity{ActiveMembers: []uuid.UUID{first}, ActiveReady: []uuid.UUID{first}},
-			expected: []uuid.UUID{first, second},
+			activity: IncomingMembershipActivity{ActiveMembers: domain.MediaMembers([]domain.MediaVariantID{first}), ActiveReady: []domain.MediaVariantID{first}},
+			expected: []domain.MediaVariantID{first, second},
 			want:     ErrIncomingMatchConflict,
 		},
 		{
 			name:     "new active unready member",
-			activity: IncomingMembershipActivity{ActiveMembers: []uuid.UUID{first, second, third}, ActiveReady: []uuid.UUID{first, second}},
-			expected: []uuid.UUID{first, second},
+			activity: IncomingMembershipActivity{ActiveMembers: domain.MediaMembers([]domain.MediaVariantID{first, second, third}), ActiveReady: []domain.MediaVariantID{first, second}},
+			expected: []domain.MediaVariantID{first, second},
 			want:     ErrIncomingMatchConflict,
 		},
 		{
 			name:     "new active ready member",
-			activity: IncomingMembershipActivity{ActiveMembers: []uuid.UUID{first, second, third}, ActiveReady: []uuid.UUID{first, second, third}},
-			expected: []uuid.UUID{first, second},
+			activity: IncomingMembershipActivity{ActiveMembers: domain.MediaMembers([]domain.MediaVariantID{first, second, third}), ActiveReady: []domain.MediaVariantID{first, second, third}},
+			expected: []domain.MediaVariantID{first, second},
 			want:     ErrIncomingMatchConflict,
 		},
 		{
 			name:     "different member identity",
-			activity: IncomingMembershipActivity{ActiveMembers: []uuid.UUID{first, third}, ActiveReady: []uuid.UUID{first, third}},
-			expected: []uuid.UUID{first, second},
+			activity: IncomingMembershipActivity{ActiveMembers: domain.MediaMembers([]domain.MediaVariantID{first, third}), ActiveReady: []domain.MediaVariantID{first, third}},
+			expected: []domain.MediaVariantID{first, second},
 			want:     ErrIncomingMatchConflict,
 		},
 	} {
@@ -70,11 +71,11 @@ func TestMapMatchingLocalCatalogLockError(t *testing.T) {
 }
 
 func TestAutomaticLocalFallbackTargetMembersCollapsesLocations(t *testing.T) {
-	member := uuid.New()
+	member := domain.MediaVariantID{1}
 	captures := []IncomingGroupingCapture{
-		{VariantID: member, LocationID: uuid.New()},
-		{VariantID: member, LocationID: uuid.New()},
-		{VariantID: uuid.New(), LocationID: uuid.New()},
+		{VariantID: &member, LocationID: uuid.New()},
+		{VariantID: &member, LocationID: uuid.New()},
+		{VariantID: &domain.MediaVariantID{2}, LocationID: uuid.New()},
 	}
 	members := automaticLocalFallbackTargetMembers(captures)
 	if len(members) != 2 || members[0] != member {

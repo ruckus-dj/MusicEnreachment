@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -43,9 +44,8 @@ func TestPendingPublicationUpdateGenerationAndRetainedAttemptPostgreSQL(t *testi
 		t.Fatalf("unpublished input must persist latent demand: generation=%d requires_current=%v err=%v", latentGeneration, requiresCurrent, err)
 	}
 	currentGeneration := uuid.New()
-	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, currentGeneration)
+	exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, currentGeneration)
 	rollback := errors.New("roll back fixture request")
 	if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := request(ctx, tx); err != nil {
@@ -155,9 +155,8 @@ func TestPendingPublicationAcknowledgementConflictingWriterPostgreSQL(t *testing
 			t.Fatal(err)
 		}
 	}
-	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New())
+	exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New())
 	parent := uuid.New()
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 		VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, parent)
@@ -299,9 +298,8 @@ func TestReconciliationDemandSurvivesFirstPublicationSettlementPostgreSQL(t *tes
 			}
 			defer func() { _ = settlement.Rollback() }()
 			if outcome == "installed" {
-				if _, err := settlement.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-					VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, f.guard.CandidateGeneration); err != nil {
+				if _, err := settlement.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, f.guard.CandidateGeneration); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -477,9 +475,8 @@ func TestLatentDemandCrossesFirstPublicationCommitPostgreSQL(t *testing.T) {
 					VALUES (?,?,?,NULL,?,'audio','queued','{}','{}')`, operation, position, epoch, generation); err != nil {
 					return err
 				}
-				if _, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-					VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, generation); err != nil {
+				if _, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+					ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, generation); err != nil {
 					return err
 				}
 				if _, err := tx.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, operation); err != nil {

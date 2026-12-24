@@ -36,9 +36,8 @@ var ErrMatchingTargetNeedsRefresh = errors.New("automatic matching target needs 
 // IncomingMatchMemberFence identifies a file member without retaining a
 // foreign-key reference to the inventory or media-variant tables.
 type IncomingMatchMemberFence struct {
-	FileMemberID uuid.UUID
+	FileMemberID domain.MediaVariantID
 	WorkID       uuid.UUID
-	SourceSHA256 *domain.MediaVariantID
 }
 
 type IncomingMatchPosition struct {
@@ -48,7 +47,7 @@ type IncomingMatchPosition struct {
 }
 
 type IncomingMatchCandidate struct {
-	FileMemberID     uuid.UUID
+	FileMemberID     domain.MediaVariantID
 	ProviderID       uuid.UUID
 	ProviderSourceID uuid.UUID
 	ReleaseID        uuid.UUID
@@ -92,7 +91,7 @@ type IncomingMatchProviderFence struct {
 // IncomingMatchAcoustIDFence binds optional scoring evidence to its exact
 // per-file request key and accepted payload revision.
 type IncomingMatchAcoustIDFence struct {
-	FileMemberID     uuid.UUID                               `json:"file_member_id"`
+	FileMemberID     domain.MediaVariantID                   `json:"file_member_id"`
 	CacheKey         string                                  `json:"cache_key"`
 	AcceptedRevision string                                  `json:"accepted_revision"`
 	SourceInputs     []IncomingMatchAcoustIDSourceInputFence `json:"source_inputs"`
@@ -101,7 +100,7 @@ type IncomingMatchAcoustIDFence struct {
 // IncomingMatchAcoustIDSourceFence retains every current source-work identity
 // used for a requested per-file key, even when no accepted response exists.
 type IncomingMatchAcoustIDSourceFence struct {
-	FileMemberID             uuid.UUID                               `json:"file_member_id"`
+	FileMemberID             domain.MediaVariantID                   `json:"file_member_id"`
 	CacheKey                 string                                  `json:"cache_key"`
 	ExpectedAcceptedRevision *string                                 `json:"expected_accepted_revision"`
 	SourceInputs             []IncomingMatchAcoustIDSourceInputFence `json:"source_inputs"`
@@ -180,10 +179,10 @@ type IncomingMatchReviewSnapshot struct {
 	AutomaticHistory                  *IncomingMatchAutomaticHistory
 	Header                            *IncomingMatchEvaluationHeader
 	Candidates                        []IncomingMatchCandidate
-	Members                           []uuid.UUID
+	Members                           []domain.MediaVariantID
 	AuthorityMode                     string
 	AuthorityRevision                 int64
-	CurrentLinkedManualMediaSourceIDs []uuid.UUID
+	CurrentLinkedManualMediaSourceIDs []domain.MediaVariantID
 	CurrentArtist                     *IncomingMatchCurrentReviewInputs
 	CurrentFallback                   *IncomingMatchFallbackReviewInputs
 }
@@ -589,16 +588,16 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 	if !canonicalReleaseKeys(evaluation.Provider.ReleaseKeys) {
 		return fmt.Errorf("replace incoming matches: evaluated release keys must be sorted, deduplicated, and individually non-empty")
 	}
-	seenAcoustID := make(map[uuid.UUID]bool, len(evaluation.Provider.AcoustID))
+	seenAcoustID := make(map[domain.MediaVariantID]bool, len(evaluation.Provider.AcoustID))
 	for _, fence := range evaluation.Provider.AcoustID {
-		if fence.FileMemberID == uuid.Nil || fence.CacheKey == "" || fence.AcceptedRevision == "" || len(fence.SourceInputs) == 0 || seenAcoustID[fence.FileMemberID] {
+		if fence.CacheKey == "" || fence.AcceptedRevision == "" || len(fence.SourceInputs) == 0 || seenAcoustID[fence.FileMemberID] {
 			return fmt.Errorf("replace incoming matches: AcoustID cache fence is invalid")
 		}
 		matchedKey := false
 		seenWork := make(map[uuid.UUID]bool, len(fence.SourceInputs))
 		for _, input := range fence.SourceInputs {
 			capture := input.Capture
-			if capture.WorkID == uuid.Nil || capture.VariantID != fence.FileMemberID || capture.FingerprintResultID == nil || capture.FingerprintWinner == nil || capture.Fingerprint == nil || capture.FingerprintVersion == nil || capture.FingerprintAlgorithmNamespace == nil || capture.FingerprintAlgorithmID == nil || capture.FingerprintParserVersion == nil || input.RequestCacheKey == "" || seenWork[capture.WorkID] {
+			if capture.WorkID == uuid.Nil || !capture.VariantID.Equal(&fence.FileMemberID) || capture.FingerprintResultID == nil || capture.FingerprintWinner == nil || capture.Fingerprint == nil || capture.FingerprintVersion == nil || capture.FingerprintAlgorithmNamespace == nil || capture.FingerprintAlgorithmID == nil || capture.FingerprintParserVersion == nil || input.RequestCacheKey == "" || seenWork[capture.WorkID] {
 				return fmt.Errorf("replace incoming matches: AcoustID source input is invalid")
 			}
 			seenWork[capture.WorkID] = true
@@ -615,16 +614,16 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 		}
 		seenAcoustID[fence.FileMemberID] = true
 	}
-	seenAcoustIDSources := make(map[uuid.UUID]bool, len(evaluation.Provider.AcoustIDSources))
+	seenAcoustIDSources := make(map[domain.MediaVariantID]bool, len(evaluation.Provider.AcoustIDSources))
 	for _, fence := range evaluation.Provider.AcoustIDSources {
-		if fence.FileMemberID == uuid.Nil || fence.CacheKey == "" || fence.ExpectedAcceptedRevision != nil && *fence.ExpectedAcceptedRevision == "" || len(fence.SourceInputs) == 0 || seenAcoustIDSources[fence.FileMemberID] {
+		if fence.CacheKey == "" || fence.ExpectedAcceptedRevision != nil && *fence.ExpectedAcceptedRevision == "" || len(fence.SourceInputs) == 0 || seenAcoustIDSources[fence.FileMemberID] {
 			return fmt.Errorf("replace incoming matches: AcoustID source fence is invalid")
 		}
 		matchedKey := false
 		seenWork := make(map[uuid.UUID]bool, len(fence.SourceInputs))
 		for _, input := range fence.SourceInputs {
 			capture := input.Capture
-			if capture.WorkID == uuid.Nil || capture.VariantID != fence.FileMemberID || input.RequestCacheKey == "" || seenWork[capture.WorkID] {
+			if capture.WorkID == uuid.Nil || !capture.VariantID.Equal(&fence.FileMemberID) || input.RequestCacheKey == "" || seenWork[capture.WorkID] {
 				return fmt.Errorf("replace incoming matches: AcoustID source input is invalid")
 			}
 			seenWork[capture.WorkID] = true
@@ -655,15 +654,15 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 		}
 	}
 	seenGroups := make(map[uuid.UUID]bool, len(evaluation.Groups))
-	evaluatedMembers := make(map[uuid.UUID]bool)
+	evaluatedMembers := make(map[domain.MediaVariantID]bool)
 	for _, group := range evaluation.Groups {
 		if group.GroupID == uuid.Nil || group.GroupRevision == "" || len(group.Members) == 0 || seenGroups[group.GroupID] {
 			return fmt.Errorf("replace incoming matches: group identity or members are invalid")
 		}
 		seenGroups[group.GroupID] = true
-		members := make(map[uuid.UUID]bool, len(group.Members))
+		members := make(map[domain.MediaVariantID]bool, len(group.Members))
 		for _, member := range group.Members {
-			if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || members[member.FileMemberID] {
+			if member.WorkID == uuid.Nil || members[member.FileMemberID] {
 				return fmt.Errorf("replace incoming matches: member fence is invalid")
 			}
 			members[member.FileMemberID] = true
@@ -748,7 +747,7 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 		Members  []string `json:"members"`
 	}, 0, len(currentGroups))
 	for _, group := range currentGroups {
-		var members []uuid.UUID
+		var members []domain.MediaVariantID
 		if err := tx.NewRaw(`SELECT variant_id FROM incoming_group_member WHERE group_id=? AND ready=true ORDER BY variant_id`, group.ID).Scan(ctx, &members); err != nil {
 			return fmt.Errorf("replace incoming matches: read current group members: %w", err)
 		}
@@ -782,8 +781,8 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 			return ErrIncomingMatchConflict
 		}
 		var actual []struct {
-			VariantID uuid.UUID `bun:"variant_id"`
-			Ready     bool      `bun:"ready"`
+			VariantID domain.IncomingMemberID `bun:"variant_id"`
+			Ready     bool                    `bun:"ready"`
 		}
 		if err := tx.NewRaw(`SELECT variant_id, ready FROM incoming_group_member WHERE group_id=? ORDER BY variant_id FOR SHARE`, expected.GroupID).Scan(ctx, &actual); err != nil {
 			return fmt.Errorf("replace incoming matches: read current group members: %w", err)
@@ -794,7 +793,7 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 		members := append([]IncomingMatchMemberFence(nil), expected.Members...)
 		sort.Slice(members, func(i, j int) bool { return members[i].FileMemberID.String() < members[j].FileMemberID.String() })
 		for i, member := range actual {
-			if !member.Ready || member.VariantID != members[i].FileMemberID {
+			if !member.Ready || member.VariantID != domain.MediaMember(members[i].FileMemberID) {
 				return ErrIncomingMatchConflict
 			}
 		}
@@ -808,7 +807,7 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 			captures := byVariant[member.FileMemberID]
 			matched := false
 			for _, capture := range captures {
-				if capture.Ready && capture.WorkID == member.WorkID && capture.SourceSHA256.Equal(member.SourceSHA256) {
+				if capture.Ready && capture.WorkID == member.WorkID {
 					matched = true
 					break
 				}
@@ -860,7 +859,7 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 	for _, member := range expected.Members {
 		matched := false
 		for _, capture := range byVariant[member.FileMemberID] {
-			if capture.Ready && capture.WorkID == member.WorkID && capture.SourceSHA256.Equal(member.SourceSHA256) {
+			if capture.Ready && capture.WorkID == member.WorkID {
 				matched = true
 				break
 			}
@@ -868,7 +867,7 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 		if !matched {
 			return matchConflict("active_member_work", slog.String("group_id", expected.GroupID.String()),
 				slog.String("member_id", member.FileMemberID.String()), slog.String("expected_work_id", member.WorkID.String()),
-				slog.String("expected_source_sha256", hex.EncodeToString(member.SourceSHA256.Bytes())),
+
 				slog.Int("observed_capture_count", len(byVariant[member.FileMemberID])))
 		}
 	}
@@ -878,13 +877,13 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 // loadCurrentMatchWitnessCaptures reads exactly the saved locations of the
 // evaluated members. The caller holds the matching prelude's source and group
 // fences; a different copy of the variant cannot stand in for a saved witness.
-func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []IncomingMatchGroupEvaluation) (map[uuid.UUID][]IncomingGroupingCapture, error) {
+func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []IncomingMatchGroupEvaluation) (map[domain.MediaVariantID][]IncomingGroupingCapture, error) {
 	var locations []IncomingGroupingMemberLocation
 	for _, group := range groups {
 		if len(group.Members) == 0 {
 			return nil, ErrIncomingMatchConflict
 		}
-		members := make([]uuid.UUID, 0, len(group.Members))
+		members := make([]domain.MediaVariantID, 0, len(group.Members))
 		for _, member := range group.Members {
 			members = append(members, member.FileMemberID)
 		}
@@ -897,7 +896,7 @@ func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []In
 		}
 		locations = append(locations, saved...)
 	}
-	byVariant := make(map[uuid.UUID][]IncomingGroupingCapture)
+	byVariant := make(map[domain.MediaVariantID][]IncomingGroupingCapture)
 	if len(locations) == 0 {
 		return byVariant, nil
 	}
@@ -915,10 +914,10 @@ func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []In
 	}
 	for _, location := range locations {
 		capture, ok := byLocation[location.LocationID]
-		if !ok || !matchingLayoutTargetLocationMatches(location, capture) {
+		if !ok || capture.VariantID == nil || !matchingLayoutTargetLocationMatches(location, capture) {
 			return nil, matchConflict("member_location", slog.String("location_id", location.LocationID.String()))
 		}
-		byVariant[location.VariantID] = append(byVariant[location.VariantID], capture)
+		byVariant[*capture.VariantID] = append(byVariant[*capture.VariantID], capture)
 	}
 	return byVariant, nil
 }
@@ -985,8 +984,8 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 			FROM provider_source source JOIN provider ON provider.id=source.provider_id WHERE provider.code='acoustid'`).Scan(ctx, &sourceID, &providerID, &endpoint, &identity); err != nil || identity != acoustIDSourceIdentity || endpoint != acoustIDOfficialEndpoint {
 			return ErrIncomingMatchConflict
 		}
-		seenFiles := make(map[uuid.UUID]bool, len(fence.AcoustIDSources))
-		var capturesByFile map[uuid.UUID][]IncomingGroupingCapture
+		seenFiles := make(map[domain.MediaVariantID]bool, len(fence.AcoustIDSources))
+		var capturesByFile map[domain.MediaVariantID][]IncomingGroupingCapture
 		if len(fence.AcoustIDSources) != 0 {
 			var err error
 			capturesByFile, err = loadCurrentMatchWitnessCaptures(ctx, tx, evaluation.Groups)
@@ -1166,7 +1165,7 @@ func equalOptionalString(a, b *string) bool {
 
 func copyIncomingMatchMembers(ctx context.Context, tx bun.Tx, group IncomingMatchGroupEvaluation) error {
 	for _, member := range group.Members {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member(group_id, file_member_id, work_id, source_sha256) VALUES (?, ?, ?, ?)`, group.GroupID, member.FileMemberID, member.WorkID, member.SourceSHA256).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member(group_id, file_member_id, work_id) VALUES (?, ?, ?)`, group.GroupID, member.FileMemberID, member.WorkID).Exec(ctx); err != nil {
 			return fmt.Errorf("replace incoming matches: copy member fence: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_location
@@ -1243,7 +1242,7 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 		if err := tx.NewRaw(`SELECT mode,revision FROM incoming_group_matching_authority WHERE group_id=?`, groupID).Scan(ctx, &result.AuthorityMode, &result.AuthorityRevision); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("get incoming match review authority: %w", err)
 		}
-		result.CurrentLinkedManualMediaSourceIDs = make([]uuid.UUID, 0)
+		result.CurrentLinkedManualMediaSourceIDs = make([]domain.MediaVariantID, 0)
 		if err := tx.NewRaw(`SELECT DISTINCT member.media_variant_id
 			FROM incoming_group_member_media member
 			JOIN track_source source ON source.media_variant_id=member.media_variant_id AND source.decision_method='manual'
@@ -1274,7 +1273,7 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 		}
 		result.Members = activity.ActiveReady
 		active := incomingActiveGroupFence{
-			RawRevision: rawRevision, ActiveRevision: IncomingActiveRevision(rawRevision, activity.ReadyCount, activity.ActiveReady),
+			RawRevision: rawRevision, ActiveRevision: IncomingActiveRevision(rawRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)),
 			ActiveMembers: activity.ActiveReady,
 		}
 		current, err := incomingEvaluationMatchesActiveMembers(ctx, tx, header, active)

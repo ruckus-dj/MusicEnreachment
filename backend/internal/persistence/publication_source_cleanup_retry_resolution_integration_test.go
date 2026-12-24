@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -34,7 +35,7 @@ func newRetryResolutionFixtureWithDatabase(t *testing.T, db *bun.DB, scope strin
 	ctx := context.Background()
 	var fixture publicationExecutionFixture
 	var repository *SetupManagerRepository
-	var variantID uuid.UUID
+	var variantID domain.MediaVariantID
 	if db == nil {
 		fixture, repository, variantID = publicationSourceCleanupReadyFixture(t)
 	} else {

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -53,7 +54,7 @@ func (admission *fallbackActivationAdmission) AdmitAutomaticFallbackMatchingRun(
 }
 
 func TestCurrentReconcileActivatesArtistlessFallbackAtObservedGeneration(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	snapshot := fallbackActivationSnapshot(groupID, memberID, `{"ALBUM":["Album"],"TITLE":["Track"]}`)
 	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{GroupID: groupID, RequestedGeneration: 12}}}
 	provider := &fallbackActivationProvider{plan: fallbackActivationSource()}
@@ -74,7 +75,7 @@ func TestCurrentReconcileActivatesArtistlessFallbackAtObservedGeneration(t *test
 }
 
 func TestCurrentReconcileAdmitsEmptyFallbackWithoutProviderChild(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	snapshot := fallbackActivationSnapshot(groupID, memberID, `{}`)
 	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{GroupID: groupID, RequestedGeneration: 3}}}
 	provider := &fallbackActivationProvider{plan: fallbackActivationSource()}
@@ -88,13 +89,13 @@ func TestCurrentReconcileAdmitsEmptyFallbackWithoutProviderChild(t *testing.T) {
 	}
 }
 
-func fallbackActivationSnapshot(groupID, memberID uuid.UUID, tags string) persistence.IncomingMatchingReconcileSnapshot {
+func fallbackActivationSnapshot(groupID uuid.UUID, memberID domain.MediaVariantID, tags string) persistence.IncomingMatchingReconcileSnapshot {
 	capture := selectedReconcileCapture(tags)
-	capture.VariantID = memberID
+	capture.VariantID = &memberID
 	return persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 	}}}
 }
 

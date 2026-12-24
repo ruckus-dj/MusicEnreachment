@@ -4,12 +4,14 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -54,8 +56,8 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 	write(`UPDATE release_track SET position=position, recording_id=recording_id, metadata='{"test":true}',
 		metadata_revision=2, displayed_number='1a', duration_ms=10 WHERE id=?`, position)
 	exec(`UPDATE local_track SET metadata_revision=metadata_revision+1 WHERE id=?`, first)
-	variant := uuid.New()
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
+	variant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
+	exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, variant)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), first, variant)
 	exec(`UPDATE track_source SET selected=true WHERE track_id=?`, first)
 	exec(`DELETE FROM track_source WHERE track_id=?`, first)

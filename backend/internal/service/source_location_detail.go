@@ -2,12 +2,12 @@ package service
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -123,7 +123,7 @@ type SourceLocationDetail struct {
 	ProbeStatus  string
 	SafeError    *string
 	// MediaVariantID is the inventory location's canonical result link.
-	MediaVariantID *uuid.UUID
+	MediaVariantID *domain.MediaVariantID
 	// Result is the last successful technical analysis, or nil when the file was
 	// never analyzed or its result was unlinked by a changed inventory.
 	Result *SourceTechnicalResult
@@ -132,13 +132,13 @@ type SourceLocationDetail struct {
 	// so a client can adopt an ongoing operation instead of showing the previous
 	// result alone.
 	ActiveAnalysisOperationID *uuid.UUID
-	// SelectedProbeVariantID is the variant used by the selected analysis work;
+	// SelectedProbeResultID identifies the observation used by the selected analysis work;
 	// it can differ from the canonical location link after an independent retry.
-	SelectedProbeVariantID *uuid.UUID
-	ActiveFPCalcVersion    *string
-	Steps                  []SourceAnalysisStepDetail
-	MatchingEligible       bool
-	StagedArtifact         SourceStagedArtifactDetail
+	SelectedProbeResultID *uuid.UUID
+	ActiveFPCalcVersion   *string
+	Steps                 []SourceAnalysisStepDetail
+	MatchingEligible      bool
+	StagedArtifact        SourceStagedArtifactDetail
 }
 
 // SourceLocationDetails reads one location of a root for the inspector. It never
@@ -187,8 +187,8 @@ func (s *SourceLocationDetails) Read(ctx context.Context, rootID, locationID uui
 		if variant.AppliedOperationID != nil {
 			operationID = *variant.AppliedOperationID
 		}
-		selectedProbeVariantID := variant.ID
-		detail.SelectedProbeVariantID = &selectedProbeVariantID
+		selectedProbeResultID := variant.ID
+		detail.SelectedProbeResultID = &selectedProbeResultID
 		analysis, err := ParseSourceTechnicalAnalysis(variant.FFProbeJSON)
 		if err != nil {
 			return SourceLocationDetail{}, fmt.Errorf("read source location detail: the stored technical result cannot be read: %w", err)
@@ -230,7 +230,7 @@ func (s *SourceLocationDetails) Read(ctx context.Context, rootID, locationID uui
 			if step.Step == string(persistence.SourceStepSHA256) && snapshot.SHAVariant != nil {
 				sha := snapshot.SHAVariant
 				stepDetail.SHA256 = &SourceSHA256Result{
-					Value: hex.EncodeToString(sha.SourceSHA256), Algorithm: sha.SHA256Algorithm,
+					Value: sha.ID.String(), Algorithm: sha.SHA256Algorithm,
 					CalculatedAt: sha.SHA256CalculatedAt, AppliedOperationID: sha.SHA256AppliedOperationID,
 				}
 			}

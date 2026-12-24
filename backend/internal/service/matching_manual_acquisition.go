@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -83,9 +84,9 @@ func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
 	if err := json.Unmarshal(snapshot.OriginalMembers, &members); err != nil || len(members) == 0 {
 		return prepared, fmt.Errorf("%w: manual matching captured member scope is invalid", errManualReviewUnprovable)
 	}
-	evidenceKeys := make(map[uuid.UUID][]string, len(members))
+	evidenceKeys := make(map[domain.MediaVariantID][]string, len(members))
 	for _, member := range members {
-		if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil {
+		if member.WorkID == uuid.Nil {
 			return prepared, fmt.Errorf("%w: manual matching captured member fence is invalid", errManualReviewUnprovable)
 		}
 		evidenceKeys[member.FileMemberID] = []string{snapshot.CacheKey}

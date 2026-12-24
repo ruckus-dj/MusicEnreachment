@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -60,15 +61,15 @@ type LocalTrack struct {
 
 type TrackSource struct {
 	bun.BaseModel          `bun:"table:track_source"`
-	ID                     uuid.UUID       `bun:"id,pk,type:uuid"`
-	TrackID                uuid.UUID       `bun:"track_id,type:uuid"`
-	MediaVariantID         uuid.UUID       `bun:"media_variant_id,type:uuid"`
-	SourceMetadataResultID *uuid.UUID      `bun:"source_metadata_result_id,type:uuid,nullzero"`
-	Selected               bool            `bun:"selected"`
-	Compatible             bool            `bun:"compatible"`
-	DecisionMethod         string          `bun:"decision_method"`
-	DecisionOrigin         *string         `bun:"decision_origin,nullzero"`
-	Metadata               json.RawMessage `bun:"metadata,type:jsonb"`
-	CreatedAt              time.Time       `bun:"created_at"`
-	UpdatedAt              time.Time       `bun:"updated_at"`
+	ID                     uuid.UUID             `bun:"id,pk,type:uuid"`
+	TrackID                uuid.UUID             `bun:"track_id,type:uuid"`
+	MediaVariantID         domain.MediaVariantID `bun:"media_variant_id,type:bytea"`
+	SourceMetadataResultID *uuid.UUID            `bun:"source_metadata_result_id,type:uuid,nullzero"`
+	Selected               bool                  `bun:"selected"`
+	Compatible             bool                  `bun:"compatible"`
+	DecisionMethod         string                `bun:"decision_method"`
+	DecisionOrigin         *string               `bun:"decision_origin,nullzero"`
+	Metadata               json.RawMessage       `bun:"metadata,type:jsonb"`
+	CreatedAt              time.Time             `bun:"created_at"`
+	UpdatedAt              time.Time             `bun:"updated_at"`
 }

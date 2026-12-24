@@ -5,6 +5,7 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -167,11 +168,11 @@ func seedGalleryEligibleEdition(t *testing.T, ctx context.Context, db *bun.DB, e
 		SELECT DISTINCT release_id, medium FROM position
 		ON CONFLICT (release_id,medium) DO NOTHING
 	), variant AS (
-		INSERT INTO media_variant(id,size_bytes) VALUES (?,1) RETURNING id
+		INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256') RETURNING source_sha256 AS id
 	)
 	INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method)
 	SELECT ?,track.id,variant.id,false,true,'manual' FROM track,variant`,
-		uuid.New(), uuid.New(), releaseID, uuid.New(), uuid.New()); err != nil {
+		uuid.New(), uuid.New(), releaseID, sha256.Sum256([]byte(uuid.NewString())), uuid.New()); err != nil {
 		t.Fatal(err)
 	}
 	return releaseID

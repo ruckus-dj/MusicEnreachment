@@ -13,8 +13,8 @@ func TestPublicationLyricsLookupKeyBindsExactIntent(t *testing.T) {
 	revision := uuid.New()
 	canonical := sha256.Sum256([]byte("source"))
 	selected := &persistence.FirstPublicationSource{
-		AssociationID: uuid.New(), CanonicalSourceSHA256: canonical[:],
-		Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()},
+		AssociationID: uuid.New(),
+		Selection:     persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: canonical},
 	}
 	current := &persistence.LibraryPublicationCurrent{
 		Record:          persistence.TrackPublication{Generation: uuid.New()},

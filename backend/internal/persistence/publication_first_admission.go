@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -35,7 +36,7 @@ type PrepareFirstPublicationAdmission func(context.Context, FirstPublicationAdmi
 type PublicationSourceAssociation struct {
 	ID                     uuid.UUID
 	TrackID                uuid.UUID
-	MediaVariantID         uuid.UUID
+	MediaVariantID         domain.MediaVariantID
 	SourceMetadataResultID *uuid.UUID
 	Selected               bool
 	Compatible             bool

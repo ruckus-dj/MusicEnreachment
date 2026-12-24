@@ -24,23 +24,23 @@ const publicationAutoAlbumLocalLayoutVersion = 1
 // Local automatic-album grant. It is intentionally independent of the incoming
 // group and of the replaceable recheck obligation.
 type publicationAutoAlbumLocalSource struct {
-	FileMemberID        uuid.UUID              `json:"file_member_id"`
-	WorkID              uuid.UUID              `json:"work_id"`
-	SourceRootID        uuid.UUID              `json:"source_root_id"`
-	SourceLocationID    uuid.UUID              `json:"source_location_id"`
-	MediaVariantID      uuid.UUID              `json:"media_variant_id"`
-	ProviderTrackID     uuid.UUID              `json:"provider_track_id"`
-	ReleaseTrackID      uuid.UUID              `json:"release_track_id"`
-	LocalTrackID        uuid.UUID              `json:"local_track_id"`
-	TrackSourceID       uuid.UUID              `json:"track_source_id"`
-	TrackSourceInserted bool                   `json:"track_source_inserted"`
-	ConfiguredPath      string                 `json:"configured_path"`
-	InventoryPath       string                 `json:"inventory_path"`
-	RelativePath        string                 `json:"relative_path"`
-	SizeBytes           int64                  `json:"size_bytes"`
-	MTime               time.Time              `json:"mtime"`
-	SourceSHA256        *domain.MediaVariantID `json:"source_sha256,omitempty"`
-	TagEncoding         json.RawMessage        `json:"tag_encoding,omitempty"`
+	FileMemberID        domain.MediaVariantID `json:"file_member_id"`
+	WorkID              uuid.UUID             `json:"work_id"`
+	SourceRootID        uuid.UUID             `json:"source_root_id"`
+	SourceLocationID    uuid.UUID             `json:"source_location_id"`
+	MediaVariantID      domain.MediaVariantID `json:"media_variant_id"`
+	ProviderTrackID     uuid.UUID             `json:"provider_track_id"`
+	ReleaseTrackID      uuid.UUID             `json:"release_track_id"`
+	LocalTrackID        uuid.UUID             `json:"local_track_id"`
+	TrackSourceID       uuid.UUID             `json:"track_source_id"`
+	TrackSourceInserted bool                  `json:"track_source_inserted"`
+	ConfiguredPath      string                `json:"configured_path"`
+	InventoryPath       string                `json:"inventory_path"`
+	RelativePath        string                `json:"relative_path"`
+	SizeBytes           int64                 `json:"size_bytes"`
+	MTime               time.Time             `json:"mtime"`
+
+	TagEncoding json.RawMessage `json:"tag_encoding,omitempty"`
 }
 
 // publicationAutoAlbumLocalLayout is the durable Local side of
@@ -235,7 +235,7 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 
 func publicationLocalAlbumSource(source matchingLocalRecheckSnapshotSource) publicationAutoAlbumLocalSource {
 	return publicationAutoAlbumLocalSource{
-		FileMemberID:        source.Capture.VariantID,
+		FileMemberID:        source.MediaVariantID,
 		WorkID:              source.WorkID,
 		SourceRootID:        source.SourceRootID,
 		SourceLocationID:    source.SourceLocationID,
@@ -250,8 +250,8 @@ func publicationLocalAlbumSource(source matchingLocalRecheckSnapshotSource) publ
 		RelativePath:        source.Capture.RelativePath,
 		SizeBytes:           source.Capture.SizeBytes,
 		MTime:               fileversion.NormalizeMTime(source.Capture.Mtime),
-		SourceSHA256:        source.Capture.SourceSHA256,
-		TagEncoding:         append(json.RawMessage(nil), source.TagEncoding...),
+
+		TagEncoding: append(json.RawMessage(nil), source.TagEncoding...),
 	}
 }
 
@@ -318,9 +318,8 @@ func validatePublicationLocalLayoutShape(layout publicationAutoAlbumLocalLayout,
 	seen := make(map[uuid.UUID]bool, len(layout.Sources))
 	sourceWorks := make(map[uuid.UUID]map[uuid.UUID]bool, len(layout.Sources))
 	for _, source := range layout.Sources {
-		if source.FileMemberID == uuid.Nil || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil ||
-			source.SourceLocationID == uuid.Nil || source.MediaVariantID == uuid.Nil ||
-			source.ProviderTrackID == uuid.Nil || source.ReleaseTrackID == uuid.Nil ||
+		if source.FileMemberID != source.MediaVariantID || source.WorkID == uuid.Nil || source.SourceRootID == uuid.Nil ||
+			source.SourceLocationID == uuid.Nil || source.ProviderTrackID == uuid.Nil || source.ReleaseTrackID == uuid.Nil ||
 			source.LocalTrackID == uuid.Nil || source.TrackSourceID == uuid.Nil ||
 			source.ConfiguredPath == "" || source.InventoryPath == "" || source.RelativePath == "" ||
 			source.SizeBytes < 0 || source.MTime.IsZero() {
@@ -376,8 +375,7 @@ func publicationLocalSourceMatchesCapture(source publicationAutoAlbumLocalSource
 		capture.LocationID == source.SourceLocationID && capture.MediaVariantID != nil &&
 		*capture.MediaVariantID == source.MediaVariantID && capture.ConfiguredPath == source.ConfiguredPath &&
 		capture.InventoryPath == source.InventoryPath && capture.RelativePath == source.RelativePath &&
-		fileversion.Same(capture.SizeBytes, capture.Mtime, source.SizeBytes, source.MTime) &&
-		capture.SourceSHA256.Equal(source.SourceSHA256)
+		fileversion.Same(capture.SizeBytes, capture.Mtime, source.SizeBytes, source.MTime)
 }
 
 func publicationLocalSourceForPosition(
@@ -530,7 +528,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	}
 	for _, source := range layout.Sources {
 		capture, ok := capturesByLocation[source.SourceLocationID]
-		if !ok || capture.VariantID != source.FileMemberID || !publicationLocalSourceMatchesCapture(source, capture) {
+		if !ok || capture.VariantID == nil || *capture.VariantID != source.FileMemberID || !publicationLocalSourceMatchesCapture(source, capture) {
 			return ErrAutomaticAlbumPositionSuperseded
 		}
 		if _, err := readMatchingLocalRecheckSourceBinding(ctx, tx, layout.ProviderReleaseID, layout.LocalReleaseID, matchingLocalMaterializedSource{

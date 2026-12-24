@@ -32,8 +32,8 @@ type IncomingGroupingGroup struct {
 	ID             uuid.UUID
 	Manual         bool
 	Revision       string
-	Members        []uuid.UUID
-	UnreadyMembers []uuid.UUID
+	Members        []domain.IncomingMemberID
+	UnreadyMembers []domain.IncomingMemberID
 	Diagnostics    json.RawMessage
 	Locations      []IncomingGroupingMemberLocation
 }
@@ -43,7 +43,7 @@ type IncomingGroupingGroup struct {
 // loadIncomingGroupingCapturesForLocations. It does not prove a work row
 // exists or authorize a write. Only file-version fields are persisted.
 type IncomingGroupingMemberLocation struct {
-	VariantID      uuid.UUID
+	VariantID      domain.IncomingMemberID
 	RootID         uuid.UUID
 	WorkID         uuid.UUID
 	LocationID     uuid.UUID
@@ -60,9 +60,10 @@ type IncomingGroupingMemberLocation struct {
 type IncomingGroupingCapture struct {
 	// WorkID falls back to the physical location until analysis is scheduled.
 	WorkID uuid.UUID
-	// VariantID is a storage key only. It stays empty for provisional members.
-	VariantID         uuid.UUID
-	MediaVariantID    *uuid.UUID
+	// VariantID comes from the current successful SHA step. MediaVariantID
+	// can also identify an existing association after work retirement.
+	VariantID         *domain.MediaVariantID
+	MediaVariantID    *domain.MediaVariantID
 	CaptureAnalysisID *uuid.UUID
 	RootID            uuid.UUID
 	RootStatus        string
@@ -77,13 +78,13 @@ type IncomingGroupingCapture struct {
 	// TagEncoding is the saved full tagencoding.Report for the selected metadata
 	// result. It is view-only: the field is excluded from JSON so the canonical
 	// capture bytes and existing matching target digests are unchanged.
-	TagEncoding                   json.RawMessage `bun:"tag_encoding,type:jsonb,nullzero" json:"-"`
-	ProbeResult                   json.RawMessage
-	ProbeWinner                   *uuid.UUID
-	ProbeVersion                  *string
-	ProbePolicy                   *int
-	ProbeInspectedAt              *time.Time
-	SourceSHA256                  *domain.MediaVariantID
+	TagEncoding      json.RawMessage `bun:"tag_encoding,type:jsonb,nullzero" json:"-"`
+	ProbeResult      json.RawMessage
+	ProbeWinner      *uuid.UUID
+	ProbeVersion     *string
+	ProbePolicy      *int
+	ProbeInspectedAt *time.Time
+
 	MetadataWinner                *uuid.UUID
 	MetadataObservedAt            *time.Time
 	MetadataProvenance            json.RawMessage
@@ -111,14 +112,21 @@ type IncomingGroupingCapture struct {
 	NonAudioAnalysisSettled bool `bun:"non_audio_analysis_settled" json:"-"`
 }
 
+func (capture IncomingGroupingCapture) MemberID() domain.IncomingMemberID {
+	if capture.VariantID != nil {
+		return domain.MediaMember(*capture.VariantID)
+	}
+	return domain.ProvisionalMember(capture.WorkID)
+}
+
 // Variant projects confirmed content only. A path or work without a digest
 // can block folder readiness but cannot be used for identification.
 func (capture IncomingGroupingCapture) Variant() *domain.MediaVariant {
-	if capture.SourceSHA256 == nil {
+	if capture.VariantID == nil {
 		return nil
 	}
 	return &domain.MediaVariant{
-		ID: *capture.SourceSHA256, SizeBytes: capture.SizeBytes,
+		ID: *capture.VariantID, SizeBytes: capture.SizeBytes,
 		Fingerprint: capture.selectedFingerprint(),
 	}
 }
@@ -141,7 +149,7 @@ func (capture IncomingGroupingCapture) selectedFingerprint() *domain.Fingerprint
 type IncomingMatchingReconcileGroup struct {
 	Group          IncomingGroupingGroup
 	Authority      IncomingGroupMatchingAuthority
-	MemberCaptures map[uuid.UUID][]IncomingGroupingCapture
+	MemberCaptures map[domain.IncomingMemberID][]IncomingGroupingCapture
 }
 
 type IncomingMatchingReconcileSnapshot struct {
@@ -332,8 +340,8 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 			if !ok {
 				authority = IncomingGroupMatchingAuthority{GroupID: group.ID, Mode: "automatic"}
 			}
-			memberCaptures := make(map[uuid.UUID][]IncomingGroupingCapture, len(group.Members)+len(group.UnreadyMembers))
-			dormant := make(map[uuid.UUID]bool)
+			memberCaptures := make(map[domain.IncomingMemberID][]IncomingGroupingCapture, len(group.Members)+len(group.UnreadyMembers))
+			dormant := make(map[domain.IncomingMemberID]bool)
 			for _, location := range group.Locations {
 				capture, ok := byLocation[location.LocationID]
 				if !ok || !currentIncomingGroupingWitness(location, capture) {
@@ -345,8 +353,8 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 				}
 			}
 			readyCount := len(group.Members)
-			group.Members = slices.DeleteFunc(group.Members, func(id uuid.UUID) bool { return dormant[id] })
-			group.UnreadyMembers = slices.DeleteFunc(group.UnreadyMembers, func(id uuid.UUID) bool { return dormant[id] })
+			group.Members = slices.DeleteFunc(group.Members, func(id domain.IncomingMemberID) bool { return dormant[id] })
+			group.UnreadyMembers = slices.DeleteFunc(group.UnreadyMembers, func(id domain.IncomingMemberID) bool { return dormant[id] })
 			group.Locations = slices.DeleteFunc(group.Locations, func(location IncomingGroupingMemberLocation) bool {
 				return dormant[location.VariantID]
 			})
@@ -362,10 +370,10 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 }
 
 func currentIncomingGroupingWitness(location IncomingGroupingMemberLocation, capture IncomingGroupingCapture) bool {
-	provisional := capture.VariantID == uuid.Nil
+	provisional := capture.VariantID == nil
 	ready := capture.Ready && capture.CaptureAnalysisID != nil
-	sameMember := !provisional && capture.VariantID == location.VariantID ||
-		(provisional && !ready && capture.MediaVariantID != nil && *capture.MediaVariantID == location.VariantID)
+	sameMember := !provisional && domain.MediaMember(*capture.VariantID) == location.VariantID ||
+		(provisional && !ready && capture.MediaVariantID != nil && domain.MediaMember(*capture.MediaVariantID) == location.VariantID)
 	return sameMember && !capture.RootStale &&
 		location.LocationID == capture.LocationID && location.RootID == capture.RootID && location.WorkID == capture.WorkID &&
 		location.ConfiguredPath == capture.ConfiguredPath && location.InventoryPath == capture.InventoryPath &&
@@ -396,7 +404,6 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 			COALESCE(probe_result.ffprobe_json, '{}'::jsonb) AS probe_result,
 			probe_result.id AS probe_winner, probe_result.ffprobe_version AS probe_version,
 			probe_result.analysis_policy_version AS probe_policy, probe_result.inspected_at AS probe_inspected_at,
-			sha_variant.source_sha256,
 			fingerprint_result.fingerprint,
 			fingerprint_result.id AS fingerprint_result_id,
 			fingerprint_result.winning_result_id AS fingerprint_winner,
@@ -446,7 +453,7 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 			SELECT link.media_variant_id FROM track_source link
 			WHERE link.media_variant_id=location.media_variant_id LIMIT 1
 		) association ON true
-		LEFT JOIN media_variant sha_variant ON sha_variant.id=sha.success_sha_variant_id
+		LEFT JOIN media_variant sha_variant ON sha_variant.source_sha256=sha.success_sha_variant_id
 		LEFT JOIN media_probe_result probe_result ON probe_result.id=probe.success_probe_result_id
 			AND probe_result.source_sha256=sha_variant.source_sha256 AND probe_result.size_bytes=sha_variant.size_bytes
 		LEFT JOIN media_fingerprint_result fingerprint_result ON fingerprint_result.id=fingerprint.success_fingerprint_result_id
@@ -571,8 +578,8 @@ func (repository *IncomingGroupingRepository) publishGroupingPartition(
 }
 
 func incomingGroupingLinksUnchanged(ctx context.Context, tx bun.Tx, captures []IncomingGroupingCapture) (bool, error) {
-	expected := make(map[uuid.UUID]bool)
-	var variants []uuid.UUID
+	expected := make(map[domain.MediaVariantID]bool)
+	var variants []domain.MediaVariantID
 	for _, capture := range captures {
 		if capture.MediaVariantID == nil {
 			continue
@@ -586,7 +593,7 @@ func incomingGroupingLinksUnchanged(ctx context.Context, tx bun.Tx, captures []I
 	if len(variants) == 0 {
 		return true, nil
 	}
-	var linked []uuid.UUID
+	var linked []domain.MediaVariantID
 	if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM track_source WHERE media_variant_id IN (?)`, bun.List(variants)).Scan(ctx, &linked); err != nil {
 		return false, fmt.Errorf("recheck source links for incoming grouping correction: %w", err)
 	}
@@ -723,7 +730,7 @@ func incomingGroupReadinessChanged(previous, next IncomingGroupingGroup) bool {
 	if len(previous.Members) != len(next.Members) || len(previous.UnreadyMembers) != len(next.UnreadyMembers) {
 		return true
 	}
-	ready := make(map[uuid.UUID]bool, len(previous.Members))
+	ready := make(map[domain.IncomingMemberID]bool, len(previous.Members))
 	for _, member := range previous.Members {
 		ready[member] = true
 	}
@@ -732,7 +739,7 @@ func incomingGroupReadinessChanged(previous, next IncomingGroupingGroup) bool {
 			return true
 		}
 	}
-	unready := make(map[uuid.UUID]bool, len(previous.UnreadyMembers))
+	unready := make(map[domain.IncomingMemberID]bool, len(previous.UnreadyMembers))
 	for _, member := range previous.UnreadyMembers {
 		unready[member] = true
 	}
@@ -767,11 +774,11 @@ func normalizedIncomingGroupingDiagnostics(raw json.RawMessage) json.RawMessage 
 	return raw
 }
 
-func incomingUUIDSetEqual(left, right []uuid.UUID) bool {
+func incomingUUIDSetEqual(left, right []domain.IncomingMemberID) bool {
 	if len(left) != len(right) {
 		return false
 	}
-	set := make(map[uuid.UUID]struct{}, len(left))
+	set := make(map[domain.IncomingMemberID]struct{}, len(left))
 	for _, id := range left {
 		set[id] = struct{}{}
 	}
@@ -785,7 +792,7 @@ func incomingUUIDSetEqual(left, right []uuid.UUID) bool {
 
 // Compare only persisted location fields. WorkID is resolved at read time.
 type incomingGroupingLocationKey struct {
-	VariantID      uuid.UUID
+	VariantID      domain.IncomingMemberID
 	RootID         uuid.UUID
 	LocationID     uuid.UUID
 	ConfiguredPath string
@@ -839,20 +846,20 @@ func requestChangedAutomaticIncomingGroupsWith(ctx context.Context, tx bun.IDB, 
 // single projection read. Only member and location presence are pointers;
 // joined payload columns are non-null whenever their presence ID is present.
 type incomingGroupingGroupRow struct {
-	GroupID                uuid.UUID       `bun:"group_id"`
-	Manual                 bool            `bun:"manual"`
-	Revision               string          `bun:"revision"`
-	Diagnostics            json.RawMessage `bun:"diagnostics"`
-	MemberVariantID        *uuid.UUID      `bun:"member_variant_id"`
-	MemberReady            bool            `bun:"member_ready"`
-	LocationID             *uuid.UUID      `bun:"location_id"`
-	LocationRootID         uuid.UUID       `bun:"location_root_id"`
-	LocationWorkID         uuid.UUID       `bun:"location_work_id"`
-	LocationConfiguredPath string          `bun:"location_configured_path"`
-	LocationInventoryPath  string          `bun:"location_inventory_path"`
-	LocationRelativePath   string          `bun:"location_relative_path"`
-	LocationSizeBytes      int64           `bun:"location_size_bytes"`
-	LocationMtime          time.Time       `bun:"location_mtime"`
+	GroupID                uuid.UUID                `bun:"group_id"`
+	Manual                 bool                     `bun:"manual"`
+	Revision               string                   `bun:"revision"`
+	Diagnostics            json.RawMessage          `bun:"diagnostics"`
+	MemberVariantID        *domain.IncomingMemberID `bun:"member_variant_id"`
+	MemberReady            bool                     `bun:"member_ready"`
+	LocationID             *uuid.UUID               `bun:"location_id"`
+	LocationRootID         uuid.UUID                `bun:"location_root_id"`
+	LocationWorkID         uuid.UUID                `bun:"location_work_id"`
+	LocationConfiguredPath string                   `bun:"location_configured_path"`
+	LocationInventoryPath  string                   `bun:"location_inventory_path"`
+	LocationRelativePath   string                   `bun:"location_relative_path"`
+	LocationSizeBytes      int64                    `bun:"location_size_bytes"`
+	LocationMtime          time.Time                `bun:"location_mtime"`
 }
 
 // loadIncomingGroupingGroups reads the whole projection in one ordered,
@@ -877,7 +884,7 @@ func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]Incomi
 		return nil, fmt.Errorf("load incoming groups: %w", err)
 	}
 	groups := make([]IncomingGroupingGroup, 0)
-	var previousMember *uuid.UUID
+	var previousMember *domain.IncomingMemberID
 	for _, row := range rows {
 		if len(groups) == 0 || groups[len(groups)-1].ID != row.GroupID {
 			groups = append(groups, IncomingGroupingGroup{

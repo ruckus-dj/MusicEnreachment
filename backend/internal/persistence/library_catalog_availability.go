@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -14,7 +15,7 @@ import (
 // filesystem observation. It does not authorize filesystem mutation.
 type LibraryCatalogAudioCandidate struct {
 	PositionID   uuid.UUID
-	VariantID    uuid.UUID `bun:"variant_id"`
+	VariantID    *domain.MediaVariantID `bun:"variant_id"`
 	RootPath     string
 	RelativePath string
 	SizeBytes    int64
@@ -52,7 +53,7 @@ func (repository *LibraryRepository) ReadLibraryAudioCandidates(ctx context.Cont
 			WHERE (?::uuid IS NULL OR r.id=?)
 			AND (?::uuid IS NULL OR (EXISTS(SELECT 1 FROM release_artist ra WHERE ra.release_id=r.id AND ra.artist_id=?) AND EXISTS(SELECT 1 FROM local_artist requested_artist WHERE requested_artist.id=? AND requested_artist.catalog_visible IS TRUE)))
 			UNION ALL
-			SELECT rt.id AS position_id,NULL::uuid AS variant_id,setting.setting_value AS root_path,tp.relative_path,0::bigint AS size_bytes,NULL::timestamptz AS mtime,'publication' AS kind
+			SELECT rt.id AS position_id,NULL::bytea AS variant_id,setting.setting_value AS root_path,tp.relative_path,0::bigint AS size_bytes,NULL::timestamptz AS mtime,'publication' AS kind
 			FROM track_publication tp
 			JOIN publication_namespace_state ns ON ns.singleton=true AND tp.epoch=ns.output_epoch
 			JOIN app_setting setting ON setting.setting_name='output_directory' AND setting.setting_value<>''

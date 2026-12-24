@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -272,8 +271,7 @@ func firstPublicationCurrentLyricsTiedToSource(current *persistence.LibraryPubli
 	if authority.SourceLocationID != selected.Selection.LocationID || authority.MediaVariantID != selected.Selection.MediaVariantID {
 		return false
 	}
-	if len(authority.CanonicalSourceSHA256) != sha256.Size || len(selected.CanonicalSourceSHA256) != sha256.Size ||
-		!bytes.Equal(authority.CanonicalSourceSHA256, selected.CanonicalSourceSHA256) {
+	if authority.MediaVariantID != selected.Selection.MediaVariantID {
 		return false
 	}
 	if projection := current.InitialLyrics; projection != nil && projection.SHA256 != "" && projection.SHA256 != lyricsSHA256(lyrics) {

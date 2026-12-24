@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
@@ -49,7 +50,7 @@ type CurrentFallbackCalculationStart struct {
 
 type CurrentFallbackCalculationResult struct {
 	Witness   CurrentFallbackInputV1
-	MemberIDs []uuid.UUID
+	MemberIDs []domain.MediaVariantID
 	Evidence  json.RawMessage
 }
 

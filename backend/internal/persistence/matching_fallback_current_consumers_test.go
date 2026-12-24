@@ -6,12 +6,13 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 	t.Parallel()
-	groupID, memberID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	groupID, memberID, releaseID, trackID := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New()
 	key, recording := uuid.NewString(), uuid.NewString()
 	stage := 0
 	evidence, err := json.Marshal(map[string]any{

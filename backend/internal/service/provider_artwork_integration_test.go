@@ -5,6 +5,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"image/color"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -327,7 +329,7 @@ func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db
 	artistID := uuid.New()
 	trackID := uuid.New()
 	positionID := uuid.New()
-	variantID := uuid.New()
+	variantID := domain.MediaVariantID(sha256.Sum256([]byte(releaseMBID)))
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO provider(id,code) VALUES (?, 'musicbrainz')`, providerID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert provider: %w", err)
@@ -363,7 +365,7 @@ func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db
 			positionID, localReleaseID, trackID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert release track: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variantID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variantID).Exec(ctx); err != nil {
 			return fmt.Errorf("insert media variant: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method) VALUES (?,?,?,false,true,'manual')`,

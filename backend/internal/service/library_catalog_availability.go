@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -57,7 +58,7 @@ func observeCatalogAudioAvailability(
 	opener sourcefs.Opener,
 	candidates []persistence.LibraryCatalogAudioCandidate,
 	collectSourceVariants bool,
-) ([]uuid.UUID, map[uuid.UUID]map[uuid.UUID]bool, error) {
+) ([]uuid.UUID, map[uuid.UUID]map[domain.MediaVariantID]bool, error) {
 	roots := make(map[string]sourcefs.Directory)
 	defer func() {
 		for _, root := range roots {
@@ -74,9 +75,9 @@ func observeCatalogAudioAvailability(
 	observed := make(map[observationKey]bool)
 	available := make(map[uuid.UUID]bool)
 	ids := make([]uuid.UUID, 0)
-	var availableSourceVariants map[uuid.UUID]map[uuid.UUID]bool
+	var availableSourceVariants map[uuid.UUID]map[domain.MediaVariantID]bool
 	if collectSourceVariants {
-		availableSourceVariants = make(map[uuid.UUID]map[uuid.UUID]bool)
+		availableSourceVariants = make(map[uuid.UUID]map[domain.MediaVariantID]bool)
 	}
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
@@ -93,7 +94,7 @@ func observeCatalogAudioAvailability(
 				continue
 			}
 			// A variant only needs one confirmed location.
-			if candidate.Kind == "source" && candidate.VariantID != uuid.Nil && availableSourceVariants[candidate.PositionID][candidate.VariantID] {
+			if candidate.Kind == "source" && candidate.VariantID != nil && availableSourceVariants[candidate.PositionID][*candidate.VariantID] {
 				continue
 			}
 		}
@@ -122,13 +123,13 @@ func observeCatalogAudioAvailability(
 				available[candidate.PositionID] = true
 				ids = append(ids, candidate.PositionID)
 			}
-			if collectSourceVariants && candidate.Kind == "source" && candidate.VariantID != uuid.Nil {
+			if collectSourceVariants && candidate.Kind == "source" && candidate.VariantID != nil {
 				variants := availableSourceVariants[candidate.PositionID]
 				if variants == nil {
-					variants = make(map[uuid.UUID]bool)
+					variants = make(map[domain.MediaVariantID]bool)
 					availableSourceVariants[candidate.PositionID] = variants
 				}
-				variants[candidate.VariantID] = true
+				variants[*candidate.VariantID] = true
 			}
 		}
 	}

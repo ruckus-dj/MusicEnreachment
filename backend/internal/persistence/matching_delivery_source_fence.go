@@ -6,15 +6,16 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
 type matchingDeliverySourceLocation struct {
-	GroupID    uuid.UUID `bun:"group_id"`
-	RootID     uuid.UUID `bun:"source_root_id"`
-	LocationID uuid.UUID `bun:"location_id"`
-	WorkID     uuid.UUID `bun:"work_id"`
-	VariantID  uuid.UUID `bun:"media_variant_id"`
+	GroupID    uuid.UUID              `bun:"group_id"`
+	RootID     uuid.UUID              `bun:"source_root_id"`
+	LocationID uuid.UUID              `bun:"location_id"`
+	WorkID     uuid.UUID              `bun:"work_id"`
+	VariantID  *domain.MediaVariantID `bun:"media_variant_id"`
 }
 
 // Acquire source evidence before grouping state, then group and generation:
@@ -112,13 +113,13 @@ func lockMatchingSourceEvidence(ctx context.Context, tx bun.Tx, readScope func()
 		rootIDs := make([]uuid.UUID, 0, len(scope))
 		locationIDs := make([]uuid.UUID, 0, len(scope))
 		savedWorkIDs := make([]uuid.UUID, 0, len(scope))
-		variantIDs := make([]uuid.UUID, 0, len(scope))
+		variantIDs := make([]domain.MediaVariantID, 0, len(scope))
 		for _, location := range scope {
 			rootIDs = append(rootIDs, location.RootID)
 			locationIDs = append(locationIDs, location.LocationID)
 			savedWorkIDs = append(savedWorkIDs, location.WorkID)
-			if location.VariantID != uuid.Nil {
-				variantIDs = append(variantIDs, location.VariantID)
+			if location.VariantID != nil {
+				variantIDs = append(variantIDs, *location.VariantID)
 			}
 		}
 		var ids, workIDs []uuid.UUID
@@ -168,29 +169,32 @@ func lockMatchingSourceEvidence(ctx context.Context, tx bun.Tx, readScope func()
 		if err != nil {
 			return fmt.Errorf("recheck matching delivery source scope: %w", err)
 		}
-		if !slices.Equal(scope, current) {
+		if !slices.EqualFunc(scope, current, func(a, b matchingDeliverySourceLocation) bool {
+			return a.GroupID == b.GroupID && a.RootID == b.RootID && a.LocationID == b.LocationID &&
+				a.WorkID == b.WorkID && a.VariantID.Equal(b.VariantID)
+		}) {
 			return ErrMatchingTargetNeedsRefresh
 		}
 	}
 	return nil
 }
 
-func lockMatchingDeliveryAnalysisResults(ctx context.Context, tx bun.Tx, workIDs, variantIDs []uuid.UUID, writeLinks bool) error {
-	var variants []uuid.UUID
+func lockMatchingDeliveryAnalysisResults(ctx context.Context, tx bun.Tx, workIDs []uuid.UUID, variantIDs []domain.MediaVariantID, writeLinks bool) error {
+	var variants []domain.MediaVariantID
 	// Lock variants before probe, fingerprint and metadata. Use
-	// digest order as in prepared scans, then ID for digest-less variants. A
+	// digest order as in prepared scans. A
 	// variant row is also the lock on the entire set of its track_source links,
 	// including when no link exists yet.
-	sql := `SELECT id FROM media_variant WHERE id IN (
+	sql := `SELECT source_sha256 FROM media_variant WHERE source_sha256 IN (
 		SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id IN (?)
 		UNION SELECT media_variant_id FROM source_work_variant_identity WHERE work_id IN (?)
 	)`
 	args := []any{bun.List(workIDs), bun.List(workIDs)}
 	if len(variantIDs) != 0 {
-		sql += ` OR id IN (?)`
+		sql += ` OR source_sha256 IN (?)`
 		args = append(args, bun.List(variantIDs))
 	}
-	sql += ` ORDER BY source_sha256 NULLS LAST,id`
+	sql += ` ORDER BY source_sha256`
 	if writeLinks {
 		sql += ` FOR NO KEY UPDATE`
 	} else {

@@ -381,7 +381,7 @@ func TestCopyHeldPublicationSourceRejectsChangedStampOrDigest(t *testing.T) {
 				t.Fatal(err)
 			}
 			input := &persistence.PublicationAudioInput{
-				ConfiguredRootPath: root, RelativePath: "source.flac", SizeBytes: int64(len(original)), MTime: sourceScanMtime(originalInfo.ModTime()),
+				MediaVariantID: sha256.Sum256(original), ConfiguredRootPath: root, RelativePath: "source.flac", SizeBytes: int64(len(original)), MTime: sourceScanMtime(originalInfo.ModTime()),
 			}
 			if _, err := resolveSimpleAudioSourcePath(context.Background(), root, input.RelativePath, input.SizeBytes, input.MTime); err != nil {
 				t.Fatalf("initial frozen-source check failed: %v", err)
@@ -409,7 +409,7 @@ func TestCopyHeldPublicationSourceRejectsChangedStampOrDigest(t *testing.T) {
 
 			destination := filepath.Join(t.TempDir(), "private-source.flac")
 			if changed == "digest" {
-				input.SourceSHA256 = fmt.Sprintf("%x", sha256.Sum256(original))
+
 				if _, err := resolveSimpleAudioSourcePath(t.Context(), root, input.RelativePath, input.SizeBytes, input.MTime); err != nil {
 					t.Fatalf("replacement must pass the stamp check: %v", err)
 				}
@@ -444,7 +444,7 @@ func TestCopyHeldPublicationSourceCopiesFrozenBytes(t *testing.T) {
 	}
 	destination := filepath.Join(t.TempDir(), "private-source.flac")
 	input := &persistence.PublicationAudioInput{
-		SourceSHA256:       fmt.Sprintf("%x", sha256.Sum256(want)),
+		MediaVariantID:     sha256.Sum256(want),
 		ConfiguredRootPath: root, RelativePath: "source.flac", SizeBytes: int64(len(want)), MTime: sourceScanMtime(info.ModTime()),
 	}
 	if err := copyHeldPublicationSource(context.Background(), input, destination); err != nil {
@@ -481,7 +481,7 @@ func TestCopyHeldPublicationSourceAcceptsMaximumLengthInputName(t *testing.T) {
 	}
 	destination := filepath.Join(t.TempDir(), simplePublicationPrivateInputName)
 	input := &persistence.PublicationAudioInput{
-		ConfiguredRootPath: root, RelativePath: name, SizeBytes: int64(len(contents)), MTime: sourceScanMtime(info.ModTime()),
+		MediaVariantID: sha256.Sum256(contents), ConfiguredRootPath: root, RelativePath: name, SizeBytes: int64(len(contents)), MTime: sourceScanMtime(info.ModTime()),
 	}
 	if err := copyHeldPublicationSource(context.Background(), input, destination); err != nil {
 		t.Fatalf("copy maximum-length source name: %v", err)

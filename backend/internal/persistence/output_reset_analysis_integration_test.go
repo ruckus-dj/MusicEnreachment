@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -102,13 +103,13 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 	// the result provenance.
 	digest := make([]byte, 32)
 	digest[0] = 0xa5
-	shaVariant := uuid.New()
+	shaVariant := domain.MediaVariantID(digest)
 	probeResult := uuid.New()
 	fingerprintID := uuid.New()
 	inspected := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES(?,?,?,now(),'SHA-256',?)`, shaVariant, location.SizeBytes, digest, firstOperation.ID); err != nil {
+		(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES(?,?,now(),'SHA-256',?)`, location.SizeBytes, digest, firstOperation.ID); err != nil {
 		t.Fatalf("insert successful SHA variant: %v", err)
 	}
 	if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result
@@ -126,7 +127,7 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 	for _, selection := range []struct {
 		step   string
 		column string
-		id     uuid.UUID
+		id     any
 	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_result_id", probeResult}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
 		if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',`+selection.column+`=?,success_reuse_origin='executed',last_operation_id=? WHERE work_id=? AND step=?`, selection.id, firstOperation.ID, work.ID, selection.step); err != nil {
 			t.Fatalf("preserve successful %s selection: %v", selection.step, err)
@@ -205,20 +206,20 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 	for _, selection := range []struct {
 		step   string
 		column string
-		want   uuid.UUID
+		want   any
 	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_result_id", probeResult}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
-		var retained uuid.UUID
+		var retained bool
 		var origin string
 		var lastOperation uuid.UUID
-		if err := database.NewRaw(`SELECT `+selection.column+`,success_reuse_origin,last_operation_id FROM source_analysis_step WHERE work_id=? AND step=?`, work.ID, selection.step).Scan(ctx, &retained, &origin, &lastOperation); err != nil {
+		if err := database.NewRaw(`SELECT `+selection.column+`=?,success_reuse_origin,last_operation_id FROM source_analysis_step WHERE work_id=? AND step=?`, selection.want, work.ID, selection.step).Scan(ctx, &retained, &origin, &lastOperation); err != nil {
 			t.Fatal(err)
 		}
-		if retained != selection.want || origin != "executed" || lastOperation != firstOperation.ID {
-			t.Errorf("successful %s fence after reset = %s origin=%q last-operation=%s; want %s executed by %s", selection.step, retained, origin, lastOperation, selection.want, firstOperation.ID)
+		if !retained || origin != "executed" || lastOperation != firstOperation.ID {
+			t.Errorf("successful %s fence after reset retained = %v origin=%q last-operation=%s; want %s executed by %s", selection.step, retained, origin, lastOperation, selection.want, firstOperation.ID)
 		}
 	}
 	var variants, fingerprints int
-	if err := database.NewRaw(`SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=? AND p.id=?`, shaVariant, probeResult).Scan(ctx, &variants); err != nil {
+	if err := database.NewRaw(`SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.source_sha256=? AND p.id=?`, shaVariant, probeResult).Scan(ctx, &variants); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.NewRaw(`SELECT count(*) FROM media_fingerprint_result WHERE id=?`, fingerprintID).Scan(ctx, &fingerprints); err != nil {

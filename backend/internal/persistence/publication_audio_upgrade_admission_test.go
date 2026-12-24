@@ -1,10 +1,12 @@
 package persistence
 
 import (
+	"crypto/sha256"
 	"errors"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestAutomaticAudioUpgradeAssociationUsesEligibleSnapshotWinner(t *testing.T) {
@@ -26,7 +28,7 @@ func TestAutomaticAudioUpgradeAssociationUsesEligibleSnapshotWinner(t *testing.T
 	}
 	other := selected
 	other.AssociationID = uuid.New()
-	other.Selection.MediaVariantID = uuid.New()
+	other.Selection.MediaVariantID = domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	other.Input.MediaVariantID = other.Selection.MediaVariantID
 	other.Quality.BitDepth = new(32)
 	multiStream := selected

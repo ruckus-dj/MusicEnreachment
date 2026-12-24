@@ -74,7 +74,7 @@ func (repository *SetupManagerRepository) SettlePublicationSourceCleanup(ctx con
 			if err := decodeStrictJSON(item.SourceSnapshot, &frozen); err != nil {
 				return fmt.Errorf("settle publication source cleanup: decode frozen source identity: %w", err)
 			}
-			if frozen.Version != 1 || frozen.WorkID == uuid.Nil || frozen.SourceRootID == uuid.Nil || frozen.SourceLocationID == uuid.Nil || frozen.MediaVariantID == uuid.Nil || frozen.ConfiguredPath == "" || frozen.RelativePath == "" {
+			if frozen.Version != 1 || frozen.WorkID == uuid.Nil || frozen.SourceRootID == uuid.Nil || frozen.SourceLocationID == uuid.Nil || frozen.ConfiguredPath == "" || frozen.RelativePath == "" {
 				return nil
 			}
 			if owner.ItemID != item.ID || owner.OperationID != guard.OperationID || owner.ApplicationAttempt != guard.ApplicationAttempt || owner.RiverJobID != guard.RiverJobID || owner.OwnerUUID == uuid.Nil || owner.SourceRootID != frozen.SourceRootID || owner.SourceLocationID != frozen.SourceLocationID || owner.WorkID != frozen.WorkID {

@@ -6,10 +6,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestValidateIncomingMatchEvaluationPreservesUnroundedScoresAndOptionalSHA(t *testing.T) {
-	providerID, sourceID, groupID, memberID, workID, releaseID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	providerID, sourceID, groupID, memberID, workID, releaseID := uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID{4}, uuid.New(), uuid.New()
 	evaluation := IncomingMatchEvaluation{
 		ExpectedGroupsRevision: "groups-revision",
 		ExpectedGroupingEpoch:  8,
@@ -43,7 +44,7 @@ func TestValidateIncomingMatchEvaluationPreservesUnroundedScoresAndOptionalSHA(t
 
 func TestValidateIncomingMatchEvaluationAllowsPositionReuseAcrossFiles(t *testing.T) {
 	providerID, sourceID, groupID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	firstMember, secondMember := uuid.New(), uuid.New()
+	firstMember, secondMember := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	evaluation := IncomingMatchEvaluation{
 		ExpectedGroupsRevision: "groups-revision", ExpectedGroupingEpoch: 1,
 		Provider: IncomingMatchProviderFence{ProviderID: providerID, ProviderSourceID: sourceID, Namespace: "fixture", Endpoint: "https://provider.example", ConfigurationIdentity: "config", CacheKey: "cache", AcceptedProjectionRevision: "accepted-projection-revision", ReleaseKeys: []string{"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}},

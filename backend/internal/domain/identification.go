@@ -6,7 +6,7 @@ import "github.com/google/uuid"
 // evidence and never participates in response identity.
 type IdentificationFile struct {
 	FileID    string
-	VariantID uuid.UUID
+	VariantID MediaVariantID
 	WorkID    uuid.UUID
 }
 
@@ -22,7 +22,7 @@ const (
 
 type IdentificationResult struct {
 	FileID           string
-	VariantID        uuid.UUID
+	VariantID        MediaVariantID
 	ProviderSourceID uuid.UUID
 	Code             string
 	State            IdentificationState

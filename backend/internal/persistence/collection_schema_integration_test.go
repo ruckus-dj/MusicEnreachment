@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -62,43 +64,42 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 		t.Fatalf("repeated ordered credits = %d, %v; want 2", credits, err)
 	}
 
-	variantWithoutSHA, variantWithSHA := uuid.New(), uuid.New()
+	variantWithoutProbe, secondVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	// A decision can reference a variant without a probe.
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, variantWithoutSHA); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,123,now(),'SHA-256')`, variantWithoutProbe); err != nil {
 		t.Fatal(err)
 	}
-	digest := make([]byte, 32)
-	digest[0] = 0x42
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,123,?,now(),'SHA-256',?)`, variantWithSHA, digest, uuid.New()); err != nil {
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,123,now(),'SHA-256',?)`, secondVariant, uuid.New()); err != nil {
 		t.Fatalf("insert SHA-enabled media variant: %v", err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithoutSHA, Method: "manual", Compatible: true,
+		TrackID: localTrack, MediaVariantID: variantWithoutProbe, Method: "manual", Compatible: true,
 		Metadata: json.RawMessage(`{}`),
 	}); err != nil {
-		t.Fatalf("associate digestless variant: %v", err)
+		t.Fatalf("associate variant without probe: %v", err)
 	}
 	secondTrack := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'Second track')`, secondTrack); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: secondTrack, MediaVariantID: variantWithoutSHA, Method: "manual", Compatible: true,
+		TrackID: secondTrack, MediaVariantID: variantWithoutProbe, Method: "manual", Compatible: true,
 		Metadata: json.RawMessage(`{}`),
 	}); err != nil {
 		t.Fatalf("associate one variant to multiple tracks: %v", err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithoutSHA, Method: "automatic", DecisionOrigin: &origin,
+		TrackID: localTrack, MediaVariantID: variantWithoutProbe, Method: "automatic", DecisionOrigin: &origin,
 		Selected: true, Compatible: true, Metadata: json.RawMessage(`{}`),
 	}); err == nil {
 		t.Fatal("automatic update replaced manual decision")
 	}
-	if err := repository.removeTrackSourceDecision(ctx, localTrack, variantWithoutSHA, "automatic"); err == nil {
+	if err := repository.removeTrackSourceDecision(ctx, localTrack, variantWithoutProbe, "automatic"); err == nil {
 		t.Fatal("automatic removal deleted manual decision")
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithSHA, Method: "manual", Compatible: true,
+		TrackID: localTrack, MediaVariantID: secondVariant, Method: "manual", Compatible: true,
 		Metadata: json.RawMessage(`{}`),
 	}); err != nil {
 		t.Fatalf("associate SHA-enabled variant: %v", err)
@@ -108,13 +109,13 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 		t.Fatalf("new associations selected by default = %d, %v; want none", selected, err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithSHA, Method: "manual", Selected: true, Compatible: true,
+		TrackID: localTrack, MediaVariantID: secondVariant, Method: "manual", Selected: true, Compatible: true,
 		Metadata: json.RawMessage(`{}`),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithoutSHA, Method: "manual", Selected: true, Compatible: true,
+		TrackID: localTrack, MediaVariantID: variantWithoutProbe, Method: "manual", Selected: true, Compatible: true,
 		Metadata: json.RawMessage(`{}`),
 	}); err == nil {
 		t.Fatal("multiple selected sources for one track succeeded")
@@ -136,7 +137,7 @@ type collectionProviderFixtures struct {
 	manualArtist, manualRelease, manualRecording, manualTrack             uuid.UUID
 	automaticArtist, automaticRelease, automaticRecording, automaticTrack uuid.UUID
 
-	mediaVariant uuid.UUID
+	mediaVariant domain.MediaVariantID
 }
 
 // seedCollectionProviderFixtures materializes one provider entity of every
@@ -166,7 +167,7 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 		automaticRelease:     uuid.New(),
 		automaticRecording:   uuid.New(),
 		automaticTrack:       uuid.New(),
-		mediaVariant:         uuid.New(),
+		mediaVariant:         domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))),
 	}
 	for index, provider := range []uuid.UUID{fixtures.manualProvider, fixtures.automaticProvider} {
 		if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,?)`, provider, []string{"provider-manual", "provider-automatic"}[index]); err != nil {
@@ -236,7 +237,7 @@ func seedCollectionProviderFixtures(t *testing.T, db *bun.DB) collectionProvider
 	}
 	// Identity only: every probe column stays NULL, so the all-or-none probe
 	// group holds without fabricating an ffprobe result for a decision fixture.
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, fixtures.mediaVariant); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,123,now(),'SHA-256')`, fixtures.mediaVariant); err != nil {
 		t.Fatalf("insert media variant: %v", err)
 	}
 	return fixtures

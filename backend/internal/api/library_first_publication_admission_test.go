@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -61,7 +63,7 @@ func TestLibraryFirstPublicationAdmissionHTTP(t *testing.T) {
 		t.Fatalf("queued operation = %+v", queued)
 	}
 
-	locationID, variantID := uuid.New(), uuid.New()
+	locationID, variantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	response = libraryPublicationRequest(t, handler, http.MethodPost, path,
 		`{"preview_digest":"`+digest+`","expected_epoch":"`+epoch.String()+`","location_id":"`+locationID.String()+`"}`)
 	if response.Code != http.StatusBadRequest || fake.admitCalls != 1 {
@@ -103,7 +105,7 @@ func TestLibraryFirstPublicationAdmissionHTTP(t *testing.T) {
 
 func TestMatchingReceiptPublicationHTTPUsesOnlyExactOrdinaryWorkflow(t *testing.T) {
 	releaseID, positionID, epoch, generation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	choice := service.FirstPublicationSourceChoice{LocationID: uuid.New(), MediaVariantID: uuid.New(), StreamIndex: 3}
+	choice := service.FirstPublicationSourceChoice{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), StreamIndex: 3}
 	receipt := persistence.MatchingReceiptPublicationSource{Kind: "local", RequestID: uuid.New(), TrackSourceID: uuid.New()}
 	operationID := uuid.New()
 	store := apiSettingsStore{}

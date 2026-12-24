@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -12,11 +13,11 @@ func notifySourceRootLibraryChanges(ctx context.Context, tx bun.IDB, rootID uuid
 	return notifySourceLibraryChanges(ctx, tx, `SELECT media_variant_id FROM source_location WHERE source_root_id=?`, rootID)
 }
 
-func notifySourceVariantLibraryChanges(ctx context.Context, tx bun.IDB, variantIDs []uuid.UUID) error {
+func notifySourceVariantLibraryChanges(ctx context.Context, tx bun.IDB, variantIDs []domain.MediaVariantID) error {
 	if len(variantIDs) == 0 {
 		return nil
 	}
-	return notifySourceLibraryChanges(ctx, tx, `SELECT unnest(ARRAY[?]::uuid[])`, bun.List(variantIDs))
+	return notifySourceLibraryChanges(ctx, tx, `SELECT unnest(ARRAY[?]::bytea[])`, bun.List(variantIDs))
 }
 
 func notifySourceLibraryChanges(ctx context.Context, tx bun.IDB, variantsSQL string, args ...any) error {
@@ -42,13 +43,13 @@ const sourceLocationChangeColumns = `old.media_variant_id AS old_variant, new.me
 	(new.media_variant_id, new.source_root_id, new.relative_path, new.size_bytes, new.mtime, new.probe_status, new.safe_error) AS changed`
 
 type sourceLocationChange struct {
-	OldVariant *uuid.UUID
-	NewVariant *uuid.UUID
+	OldVariant *domain.MediaVariantID
+	NewVariant *domain.MediaVariantID
 	Changed    bool
 }
 
 func notifySourceLocationChanges(ctx context.Context, tx bun.IDB, changes []sourceLocationChange) error {
-	var variants []uuid.UUID
+	var variants []domain.MediaVariantID
 	for _, change := range changes {
 		if !change.Changed {
 			continue
@@ -56,7 +57,7 @@ func notifySourceLocationChanges(ctx context.Context, tx bun.IDB, changes []sour
 		if change.OldVariant != nil {
 			variants = append(variants, *change.OldVariant)
 		}
-		if change.NewVariant != nil && !sameUUID(change.OldVariant, *change.NewVariant) {
+		if change.NewVariant != nil && !change.OldVariant.Equal(change.NewVariant) {
 			variants = append(variants, *change.NewVariant)
 		}
 	}

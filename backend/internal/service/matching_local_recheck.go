@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -429,15 +430,18 @@ func (service *MatchingLocalRecheckService) postpone(ctx context.Context, target
 
 // matchingLocalRecheckMembers is the exact saved file set used by both sides of
 // the comparison. Several captures may share one member.
-func matchingLocalRecheckMembers(captures []persistence.IncomingGroupingCapture) []uuid.UUID {
-	members := make([]uuid.UUID, 0, len(captures))
-	seen := make(map[uuid.UUID]struct{}, len(captures))
+func matchingLocalRecheckMembers(captures []persistence.IncomingGroupingCapture) []domain.MediaVariantID {
+	members := make([]domain.MediaVariantID, 0, len(captures))
+	seen := make(map[domain.MediaVariantID]struct{}, len(captures))
 	for _, capture := range captures {
-		if _, ok := seen[capture.VariantID]; ok {
+		if capture.VariantID == nil {
 			continue
 		}
-		seen[capture.VariantID] = struct{}{}
-		members = append(members, capture.VariantID)
+		if _, ok := seen[*capture.VariantID]; ok {
+			continue
+		}
+		seen[*capture.VariantID] = struct{}{}
+		members = append(members, *capture.VariantID)
 	}
 	return members
 }

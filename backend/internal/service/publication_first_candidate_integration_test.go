@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -42,10 +43,11 @@ type t11FirstPublication struct {
 	publications *LibraryPublications
 	deliveries   *sync.Map // fixture pickup stamps keyed by job and attempt
 
-	releaseID, positionID, trackID, artistID, variantID, epoch uuid.UUID
-	output, sourceFile, target                                 string
-	operationID                                                uuid.UUID
-	riverJobID                                                 int64
+	releaseID, positionID, trackID, artistID, epoch uuid.UUID
+	variantID                                       domain.MediaVariantID
+	output, sourceFile, target                      string
+	operationID                                     uuid.UUID
+	riverJobID                                      int64
 }
 
 // t11TestRunner counts ffmpeg encode launches and can gate them so a test can
@@ -100,7 +102,8 @@ func runT11FirstPublication(t *testing.T, run func(*t11FirstPublication), templa
 		if err != nil || !configured {
 			t.Fatalf("read fixture output directory = %q, %v", output, err)
 		}
-		var artistID, variantID uuid.UUID
+		var artistID uuid.UUID
+		var variantID domain.MediaVariantID
 		if err := db.NewRaw(`SELECT artist_id FROM release_artist WHERE release_id=? ORDER BY position LIMIT 1`, releaseID).Scan(ctx, &artistID); err != nil {
 			t.Fatalf("read fixture artist: %v", err)
 		}

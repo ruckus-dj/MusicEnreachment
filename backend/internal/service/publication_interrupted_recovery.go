@@ -639,7 +639,7 @@ func (executor *PublicationExecutor) recoverInterruptedFirstAudio(
 	if observation.SHA256 != digest {
 		return false, errors.New("interrupted publication inspection snapshot changed during validation")
 	}
-	if !recorded && input.Audio.SourceSHA256 != "" {
+	if !recorded {
 		if err := executor.verifyInterruptedPublicationAudio(ctx, guard, input, commands, toolPair.FFmpeg, tempDir, inspectionPath); err != nil {
 			return false, err
 		}
@@ -943,7 +943,7 @@ func (executor *PublicationExecutor) recoverInterruptedSourceRepublish(
 	if observation.SHA256 != digest {
 		return false, false, errors.New("interrupted source-republish snapshot changed during validation")
 	}
-	if !recorded && input.Audio.SourceSHA256 != "" {
+	if !recorded {
 		if err := executor.verifyInterruptedPublicationAudio(ctx, guard, input, commands, toolPair.FFmpeg, inspectionDir, inspectionPath); err != nil {
 			return false, false, err
 		}

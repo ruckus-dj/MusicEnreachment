@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -33,11 +34,11 @@ func TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupin
 
 	manual := IncomingGroupingGroup{
 		ID: uuid.New(), Manual: true, Revision: "manual-correction",
-		Members: []uuid.UUID{uuid.New()},
+		Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{1})},
 	}
 	stale := IncomingGroupingGroup{
 		ID: uuid.New(), Revision: "stale-automatic",
-		Members: []uuid.UUID{uuid.New()},
+		Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{2})},
 	}
 
 	computing, releaseCompute := make(chan struct{}), make(chan struct{})
@@ -112,8 +113,8 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		t.Fatal(err)
 	}
 
-	stale := IncomingGroupingGroup{ID: uuid.New(), Revision: "stale", Members: []uuid.UUID{uuid.New()}}
-	fresh := IncomingGroupingGroup{ID: uuid.New(), Revision: "fresh", Members: []uuid.UUID{uuid.New()}}
+	stale := IncomingGroupingGroup{ID: uuid.New(), Revision: "stale", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{3})}}
+	fresh := IncomingGroupingGroup{ID: uuid.New(), Revision: "fresh", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{4})}}
 	var calls int
 	err = repository.RefreshIfNeeded(ctx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
 		calls++
@@ -173,7 +174,7 @@ func TestIncomingGroupingConfirmRejectsInvalidationDuringComputePostgreSQL(t *te
 			t.Fatal(err)
 		}
 		return []IncomingGroupingGroup{{
-			ID: uuid.New(), Manual: true, Revision: "obsolete", Members: []uuid.UUID{uuid.New()},
+			ID: uuid.New(), Manual: true, Revision: "obsolete", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{5})},
 		}}, nil
 	})
 	if !errors.Is(err, ErrIncomingGroupingConflict) || calls != 1 {

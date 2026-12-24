@@ -8,6 +8,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"golang.org/x/text/unicode/norm"
 )
@@ -195,9 +196,9 @@ type LibraryCatalogPosition struct {
 	SourceVariantCount int                           `json:"source_variant_count"`
 	// AvailableSourceVariantCount is optional because the shared position shape
 	// is also used where the caller does not observe source variants.
-	AvailableSourceVariantCount *int       `json:"available_source_variant_count,omitempty"`
-	AudioAvailable              bool       `json:"audio_available"`
-	SelectedMediaVariantID      *uuid.UUID `json:"selected_media_variant_id"`
+	AvailableSourceVariantCount *int                   `json:"available_source_variant_count,omitempty"`
+	AudioAvailable              bool                   `json:"audio_available"`
+	SelectedMediaVariantID      *domain.MediaVariantID `json:"selected_media_variant_id"`
 	// SourceAudio is the selected source's stored audio facts. It is optional
 	// because a position may have no unambiguous stored observation.
 	SourceAudio            *LibrarySourceAudio          `json:"source_audio,omitempty"`

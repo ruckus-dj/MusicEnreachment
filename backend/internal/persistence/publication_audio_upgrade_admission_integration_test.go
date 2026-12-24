@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"path"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -62,7 +64,7 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 				f.authority.Mode = "automatic"
 				write(`UPDATE position_source_authority SET mode='automatic' WHERE position_id=?`, f.position)
 			} else {
-				f.authority.MediaVariantID = uuid.New()
+				f.authority.MediaVariantID = domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 				write(`UPDATE position_source_authority SET media_variant_id=? WHERE position_id=?`, f.authority.MediaVariantID, f.position)
 				write(`UPDATE track_source SET selected=false WHERE id=?`, association)
 				group := uuid.New()
@@ -71,7 +73,7 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 				write(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?,?,?::jsonb)`,
 					receipt.RequestID, group, strings.Repeat("a", 64), strings.Repeat("b", 64), string(mustPublicationJSON(map[string]any{
 						"local_release_id": request.ExpectedReleaseID,
-						"confirmed_sources": []MatchingConfirmedSource{{FileMemberID: base.workID,
+						"confirmed_sources": []MatchingConfirmedSource{{FileMemberID: base.variantID,
 							PositionID: f.position, TrackSourceID: association, MediaVariantID: base.variantID}},
 					})))
 				if err := db.NewRaw(`SELECT id FROM publication_namespace_claim WHERE epoch=? AND owner_position_id=? AND relative_path=?`,
@@ -82,8 +84,8 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 			}
 			input.SourceAuthorityMode = f.authority.Mode
 			request.FrozenInputs = mustPublicationJSON(input)
-			phantomVariant := uuid.New()
-			write(`INSERT INTO media_variant(id,size_bytes) VALUES (?,100)`, phantomVariant)
+			phantomVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
+			write(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,100,now(),'SHA-256')`, phantomVariant)
 			requestDemand := func(ctx context.Context) error {
 				return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 					if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout='300ms'`); err != nil {

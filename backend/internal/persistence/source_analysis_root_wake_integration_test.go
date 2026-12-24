@@ -69,11 +69,11 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group(id,manual,revision) VALUES (?,true,'manual')`, groupID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,false)`, groupID, work.ID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,uuid_send(?::uuid),false)`, groupID, work.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
- SELECT ?,id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`, groupID, work.ID); err != nil {
+ SELECT ?,uuid_send(id),source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`, groupID, work.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := NewSetupManagerRepository(db).DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
@@ -83,7 +83,7 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 		t.Fatalf("origin scan retained: %d, %v", count, err)
 	}
 	groups, err := NewIncomingGroupingRepository(db).List(ctx)
-	if err != nil || len(groups) != 1 || groups[0].ID != groupID || !groups[0].Manual || groups[0].Revision != "manual" || len(groups[0].Locations) != 1 || groups[0].Locations[0].WorkID != work.ID || groups[0].Locations[0].VariantID != work.ID {
+	if err != nil || len(groups) != 1 || groups[0].ID != groupID || !groups[0].Manual || groups[0].Revision != "manual" || len(groups[0].Locations) != 1 || groups[0].Locations[0].WorkID != work.ID || groups[0].Locations[0].VariantID != domain.ProvisionalMember(work.ID) {
 		t.Fatalf("provisional manual group after cleanup: %+v, %v", groups, err)
 	}
 

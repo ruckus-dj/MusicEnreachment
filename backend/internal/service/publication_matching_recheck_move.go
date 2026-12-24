@@ -39,7 +39,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckMovedPublication(ctx c
 		return persistence.PublicationAdmission{}, persistence.ErrPublicationAdmissionConflict
 	}
 	if len(snapshot.Settings) == 0 || len(snapshot.Installations) == 0 ||
-		snapshot.SourceAssociationID == uuid.Nil || snapshot.MediaVariantID == uuid.Nil || snapshot.LocationID == uuid.Nil {
+		snapshot.SourceAssociationID == uuid.Nil || snapshot.LocationID == uuid.Nil {
 		return persistence.PublicationAdmission{}, persistence.ErrPublicationAdmissionConflict
 	}
 	if snapshot.Predecessor.PositionID == uuid.Nil || snapshot.Predecessor.PositionID == contextSnapshot.Library.PositionID ||

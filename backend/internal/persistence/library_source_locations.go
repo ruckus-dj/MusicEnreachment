@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -18,13 +18,13 @@ import (
 // The observation join deliberately does not require an available root: an
 // offline root keeps its stored analysis. A canonical identity variant is not a
 // substitute for success_probe_result_id, and a publication is never used.
-func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, observationVariantIDs []uuid.UUID) (map[uuid.UUID][]LibrarySourceLocationDetail, error) {
-	result := make(map[uuid.UUID][]LibrarySourceLocationDetail)
+func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, observationVariantIDs []domain.MediaVariantID) (map[domain.MediaVariantID][]LibrarySourceLocationDetail, error) {
+	result := make(map[domain.MediaVariantID][]LibrarySourceLocationDetail)
 	if len(variantIDs) == 0 {
 		return result, nil
 	}
 	var locations []struct {
-		MediaVariantID uuid.UUID `bun:"media_variant_id"`
+		MediaVariantID domain.MediaVariantID `bun:"media_variant_id"`
 		LibrarySourceLocationDetail
 	}
 	if err := tx.NewRaw(`SELECT location.media_variant_id,root.id AS root_id,location.id AS location_id,
@@ -32,7 +32,7 @@ func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, obs
 		root.configured_path AS root_configured_path,root.inventory_path AS root_inventory_path,
 		observation.ffprobe_json AS observation_json
 		FROM source_location location JOIN source_root root ON root.id=location.source_root_id
-		JOIN media_variant variant ON variant.id=location.media_variant_id
+		JOIN media_variant variant ON variant.source_sha256=location.media_variant_id
 		LEFT JOIN source_analysis_work work ON work.current_location_id=location.id
 			AND work.location_id=location.id AND work.invalidated_at IS NULL
 			AND work.source_root_id=location.source_root_id

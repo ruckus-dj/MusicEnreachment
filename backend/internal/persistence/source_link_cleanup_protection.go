@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -14,7 +14,7 @@ var ErrSourceCleanupOwned = errors.New("source variant is owned by cleanup")
 // rejectCleanupOwnedSourceVariant protects track/source associations while a
 // cleanup owner retains the work identity for the variant. Owners remain
 // authoritative independently of the associated operation's state.
-func rejectCleanupOwnedSourceVariant(ctx context.Context, tx bun.IDB, variantID uuid.UUID) error {
+func rejectCleanupOwnedSourceVariant(ctx context.Context, tx bun.IDB, variantID domain.MediaVariantID) error {
 	var owned bool
 	err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1

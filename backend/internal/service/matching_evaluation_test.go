@@ -18,10 +18,10 @@ import (
 )
 
 func TestMatchingEvaluationDoesNotAdoptRevisionPublishedAfterBaseline(t *testing.T) {
-	fileA, fileB, groupAID, groupBID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	fileA, fileB, groupAID, groupBID := domain.MediaVariantID{1}, domain.MediaVariantID{2}, uuid.New(), uuid.New()
 	workA, workB, analysisA, analysisB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	groupA := IncomingGroup{ID: groupAID, Revision: "group-a-r1", Members: []uuid.UUID{fileA}}
-	groupB := IncomingGroup{ID: groupBID, Revision: "group-b-r1", Members: []uuid.UUID{fileB}}
+	groupA := IncomingGroup{ID: groupAID, Revision: "group-a-r1", Members: domain.MediaMembers([]domain.MediaVariantID{fileA})}
+	groupB := IncomingGroup{ID: groupBID, Revision: "group-b-r1", Members: domain.MediaMembers([]domain.MediaVariantID{fileB})}
 	locationA := IncomingLocation{RootID: uuid.New(), WorkID: workA, LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "album-a/track.flac", SizeBytes: 10, Mtime: "1970-01-01T00:00:01Z"}
 	locationB := IncomingLocation{RootID: uuid.New(), WorkID: workB, LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "album-b/track.flac", SizeBytes: 10, Mtime: "1970-01-01T00:00:01Z"}
 	grouping := IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{groupA, groupB}, Files: []IncomingFile{
@@ -44,8 +44,8 @@ func TestMatchingEvaluationDoesNotAdoptRevisionPublishedAfterBaseline(t *testing
 	captures := &blockingMatchingCaptures{
 		entered: entered, resume: resume,
 		captures: []persistence.IncomingGroupingCapture{
-			{WorkID: workA, VariantID: fileA, CaptureAnalysisID: &analysisA, RootID: locationA.RootID, LocationID: locationA.LocationID, ConfiguredPath: locationA.ConfiguredPath, InventoryPath: locationA.InventoryPath, RelativePath: locationA.RelativePath, SizeBytes: locationA.SizeBytes, Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album A"]}`), ProbeResult: json.RawMessage(`{}`), Ready: true},
-			{WorkID: workB, VariantID: fileB, CaptureAnalysisID: &analysisB, RootID: locationB.RootID, LocationID: locationB.LocationID, ConfiguredPath: locationB.ConfiguredPath, InventoryPath: locationB.InventoryPath, RelativePath: locationB.RelativePath, SizeBytes: locationB.SizeBytes, Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album B"]}`), ProbeResult: json.RawMessage(`{}`), Ready: true},
+			{WorkID: workA, VariantID: &fileA, CaptureAnalysisID: &analysisA, RootID: locationA.RootID, LocationID: locationA.LocationID, ConfiguredPath: locationA.ConfiguredPath, InventoryPath: locationA.InventoryPath, RelativePath: locationA.RelativePath, SizeBytes: locationA.SizeBytes, Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album A"]}`), ProbeResult: json.RawMessage(`{}`), Ready: true},
+			{WorkID: workB, VariantID: &fileB, CaptureAnalysisID: &analysisB, RootID: locationB.RootID, LocationID: locationB.LocationID, ConfiguredPath: locationB.ConfiguredPath, InventoryPath: locationB.InventoryPath, RelativePath: locationB.RelativePath, SizeBytes: locationB.SizeBytes, Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album B"]}`), ProbeResult: json.RawMessage(`{}`), Ready: true},
 		},
 	}
 	evaluator := newMatchingEvaluationService(
@@ -55,8 +55,8 @@ func TestMatchingEvaluationDoesNotAdoptRevisionPublishedAfterBaseline(t *testing
 	)
 	scope := MatchingEvaluationQueryScope{
 		GroupIDs:          []uuid.UUID{groupAID, groupBID},
-		ReleaseKeysByFile: map[uuid.UUID][]string{fileA: {}, fileB: {}},
-		SearchKeysByFile:  map[uuid.UUID]MatchingSearchKeys{fileA: {Release: "release-query", Recording: "recording-query"}, fileB: {Release: "release-query", Recording: "recording-query"}},
+		ReleaseKeysByFile: map[domain.MediaVariantID][]string{fileA: {}, fileB: {}},
+		SearchKeysByFile:  map[domain.MediaVariantID]MatchingSearchKeys{fileA: {Release: "release-query", Recording: "recording-query"}, fileB: {Release: "release-query", Recording: "recording-query"}},
 	}
 	aDone := make(chan error, 1)
 	go func() { _, err := evaluator.EvaluateAndPersist(context.Background(), scope); aDone <- err }()
@@ -99,14 +99,14 @@ func TestMatchingEvaluationDoesNotAdoptRevisionPublishedAfterBaseline(t *testing
 }
 
 func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
-	workID, variantID, analysisID, groupID, fingerprintID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	workID, variantID, analysisID, groupID, fingerprintID := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New(), uuid.New()
 	fingerprint, namespace, version := "witness-fingerprint", "chromaprint", "1.5.1"
 	algorithm, parser, duration := int16(1), 1, 120.0
 	witness := persistence.IncomingGroupingCapture{
-		WorkID: workID, VariantID: variantID, CaptureAnalysisID: &analysisID, Ready: true,
+		WorkID: workID, VariantID: &variantID, CaptureAnalysisID: &analysisID, Ready: true,
 		RootID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music",
 		RelativePath: "selected/track.flac", SizeBytes: 10, Mtime: time.Unix(1, 0),
-		Tags: json.RawMessage(`{"ALBUM":["Album"]}`), ProbeResult: json.RawMessage(`{}`), SourceSHA256: &domain.MediaVariantID{},
+		Tags: json.RawMessage(`{"ALBUM":["Album"]}`), ProbeResult: json.RawMessage(`{}`),
 		Fingerprint: &fingerprint, FingerprintWinner: &fingerprintID, FingerprintResultID: &fingerprintID,
 		FingerprintAlgorithmNamespace: &namespace, FingerprintAlgorithmID: &algorithm, FingerprintVersion: &version,
 		FingerprintParserVersion: &parser, FingerprintDuration: &duration,
@@ -118,7 +118,7 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	grouping := IncomingGroupingSnapshot{
-		Epoch: 1, Groups: []IncomingGroup{{ID: groupID, Revision: "group-r1", Members: []uuid.UUID{variantID}}},
+		Epoch: 1, Groups: []IncomingGroup{{ID: groupID, Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{variantID})}},
 		Files: []IncomingFile{{VariantID: variantID, CaptureAnalysisID: analysisID, Locations: []IncomingLocation{location}}},
 	}
 	key, err := persistence.AcoustIDRequestCacheKeyForCapture(witness)
@@ -147,9 +147,9 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 				&baselineRaceStore{}, staticMatchingConfig{config: settings.MusicBrainzConfig{Mode: "self-hosted", BaseURL: "https://mb.example", Identity: "config"}},
 			)
 			scope := MatchingEvaluationQueryScope{
-				GroupIDs: []uuid.UUID{groupID}, ReleaseKeysByFile: map[uuid.UUID][]string{variantID: {}},
-				SearchKeysByFile:   map[uuid.UUID]MatchingSearchKeys{variantID: {Release: "release-query", Recording: "recording-query"}},
-				AcoustIDKeysByFile: map[uuid.UUID]string{variantID: key},
+				GroupIDs: []uuid.UUID{groupID}, ReleaseKeysByFile: map[domain.MediaVariantID][]string{variantID: {}},
+				SearchKeysByFile:   map[domain.MediaVariantID]MatchingSearchKeys{variantID: {Release: "release-query", Recording: "recording-query"}},
+				AcoustIDKeysByFile: map[domain.MediaVariantID]string{variantID: key},
 			}
 			prepared, err := evaluator.Prepare(t.Context(), scope)
 			if err != nil {
@@ -171,7 +171,7 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			evaluator.WithReleaseReader(reader)
 			sealed, err := evaluator.prepareManualSealed(t.Context(),
 				scope.GroupIDs, []string{releaseKey},
-				map[uuid.UUID][]string{variantID: {"release-query"}},
+				map[domain.MediaVariantID][]string{variantID: {"release-query"}},
 				providerSnapshot,
 			)
 			if err != nil {
@@ -292,9 +292,9 @@ func (store *baselineRaceStore) ReplaceIfCurrent(_ context.Context, evaluation p
 }
 
 func baselineRaceEvaluation(group IncomingGroup, provider persistence.ProviderMatchingSnapshot, candidate persistence.IncomingMatchCandidate) persistence.IncomingMatchEvaluation {
-	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: group.Members[0], WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
+	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: candidate.FileMemberID, WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
 }
-func baselineRaceCandidate(file, provider, source, release uuid.UUID, score float64) persistence.IncomingMatchCandidate {
+func baselineRaceCandidate(file domain.MediaVariantID, provider, source, release uuid.UUID, score float64) persistence.IncomingMatchCandidate {
 	return persistence.IncomingMatchCandidate{FileMemberID: file, ProviderID: provider, ProviderSourceID: source, ReleaseID: release, Score: score, Evidence: json.RawMessage(`{"kind":"race-test"}`), Positions: []persistence.IncomingMatchPosition{{TrackID: uuid.New(), Medium: 0, Position: 0}}}
 }
 func baselineRaceStringPointer(value string) *string { return &value }
@@ -323,9 +323,9 @@ func equalRaceCandidates(a, b []persistence.IncomingMatchCandidate) bool {
 }
 
 func TestMatchingEvaluationUsesSeparateReleaseAndAssignmentProfiles(t *testing.T) {
-	fileID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New()
+	fileID, releaseID, trackID := domain.MediaVariantID{1}, uuid.New(), uuid.New()
 	runnerUpID, runnerUpTrackID := uuid.New(), uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{fileID}}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{fileID})}
 	inputs := []MatchingInput{
 		syntheticMatchingInput(fileID, "release-a", 0, 0, .95, .2),
 		syntheticMatchingInput(fileID, "release-b", 0, 1, .8, .99),
@@ -371,10 +371,10 @@ func TestMatchingEvaluationUsesSeparateReleaseAndAssignmentProfiles(t *testing.T
 }
 
 func TestMatchingEvaluationPersistsExactUniqueSolverAssignmentDeterministically(t *testing.T) {
-	fileA, fileB := uuid.New(), uuid.New()
+	fileA, fileB := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	releaseID := uuid.New()
 	trackOne, trackTwo := uuid.New(), uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{fileA, fileB}}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{fileA, fileB})}
 	rootID := uuid.New()
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:                     persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
@@ -420,7 +420,7 @@ func TestMatchingEvaluationPersistsExactUniqueSolverAssignmentDeterministically(
 	if first.Outcome != MatchingDecisionOutcomeUnique || first.SelectedRelease == nil || first.SelectedRelease.ProviderReleaseID != releaseID || first.SelectedRelease.ProviderReleaseKey != "release-key" {
 		t.Fatalf("decision release/outcome = %#v", first)
 	}
-	want := map[uuid.UUID]uuid.UUID{fileA: trackTwo, fileB: trackOne}
+	want := map[domain.MediaVariantID]uuid.UUID{fileA: trackTwo, fileB: trackOne}
 	if len(first.Assignments) != len(want) {
 		t.Fatalf("assignments = %#v", first.Assignments)
 	}
@@ -444,8 +444,8 @@ func TestMatchingEvaluationPersistsExactUniqueSolverAssignmentDeterministically(
 }
 
 func TestMatchingEvaluationTieRetainsSelectedReleaseWithoutAssignments(t *testing.T) {
-	fileID, releaseID, trackOne, trackTwo := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{fileID}}
+	fileID, releaseID, trackOne, trackTwo := domain.MediaVariantID{1}, uuid.New(), uuid.New(), uuid.New()
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{fileID})}
 	provider := persistence.ProviderMatchingSnapshot{
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
 		Releases: []catalogdb.MatchingRelease{{ID: releaseID, ProviderKey: "release-key", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackOne, Medium: 1, Position: 1}, {ID: trackTwo, Medium: 1, Position: 2}}}},
@@ -472,12 +472,12 @@ func TestMatchingEvaluationTieRetainsSelectedReleaseWithoutAssignments(t *testin
 }
 
 func TestMatchingEvaluationInfeasibleSelectedReleaseDoesNotAbortOtherGroup(t *testing.T) {
-	badA, badB, good := uuid.New(), uuid.New(), uuid.New()
+	badA, badB, good := domain.MediaVariantID{1}, domain.MediaVariantID{2}, domain.MediaVariantID{3}
 	releaseAID, releaseBID := uuid.New(), uuid.New()
 	trackA, trackB1, trackB2 := uuid.New(), uuid.New(), uuid.New()
 	rootID := uuid.New()
-	badGroup := IncomingGroup{ID: uuid.New(), Revision: "bad-r1", Members: []uuid.UUID{badA, badB}}
-	goodGroup := IncomingGroup{ID: uuid.New(), Revision: "good-r1", Members: []uuid.UUID{good}}
+	badGroup := IncomingGroup{ID: uuid.New(), Revision: "bad-r1", Members: domain.MediaMembers([]domain.MediaVariantID{badA, badB})}
+	goodGroup := IncomingGroup{ID: uuid.New(), Revision: "good-r1", Members: domain.MediaMembers([]domain.MediaVariantID{good})}
 	provider := persistence.ProviderMatchingSnapshot{
 		Source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
 		Releases: []catalogdb.MatchingRelease{
@@ -502,7 +502,8 @@ func TestMatchingEvaluationInfeasibleSelectedReleaseDoesNotAbortOtherGroup(t *te
 	evaluate := func(group IncomingGroup) MatchingGroupEvaluationResult {
 		members := make([]persistence.IncomingMatchMemberFence, 0, len(group.Members))
 		groupInputs := make([]MatchingInput, 0)
-		for _, member := range group.Members {
+		for _, key := range group.Members {
+			member, _ := key.MediaID()
 			members = append(members, persistence.IncomingMatchMemberFence{FileMemberID: member, WorkID: uuid.New()})
 			for _, input := range inputs {
 				if input.FileID == member {
@@ -554,9 +555,9 @@ func TestMatchingEvaluationInfeasibleSelectedReleaseDoesNotAbortOtherGroup(t *te
 }
 
 func TestMatchingEvaluationDoesNotDropMembersWithoutEdgesOrFallback(t *testing.T) {
-	first, second := uuid.New(), uuid.New()
+	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	releaseA, releaseB := uuid.New(), uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{first, second}}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{first, second})}
 	inputs := []MatchingInput{
 		syntheticMatchingInput(first, "release-a", 0, 0, .9, .9),
 		syntheticMatchingInput(first, "release-b", 0, 1, .8, .99),
@@ -592,8 +593,8 @@ func TestMatchingEvaluationDoesNotDropMembersWithoutEdgesOrFallback(t *testing.T
 }
 
 func TestMatchingEvaluationEqualReleaseSumsAreReview(t *testing.T) {
-	one, two := uuid.New(), uuid.New()
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: []uuid.UUID{one, two}}
+	one, two := domain.MediaVariantID{1}, domain.MediaVariantID{2}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers([]domain.MediaVariantID{one, two})}
 	inputs := []MatchingInput{
 		syntheticMatchingInput(one, "release-a", 0, 0, .8, .9), syntheticMatchingInput(two, "release-a", 0, 1, .7, .9),
 		syntheticMatchingInput(one, "release-b", 0, 2, .7, .9), syntheticMatchingInput(two, "release-b", 0, 3, .8, .9),
@@ -615,10 +616,10 @@ func TestMatchingEvaluationEqualReleaseSumsAreReview(t *testing.T) {
 }
 
 func TestMatchingEvaluationDefersWholeSnapshotWhenAnyGroupUnready(t *testing.T) {
-	readyID, pendingID := uuid.New(), uuid.New()
+	readyID, pendingID := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	snapshot := MatchingEvaluationSnapshot{Grouping: IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{
-		{ID: uuid.New(), Revision: "ready", Members: []uuid.UUID{readyID}},
-		{ID: uuid.New(), Revision: "pending", Members: []uuid.UUID{pendingID}, UnreadyMembers: []uuid.UUID{pendingID}},
+		{ID: uuid.New(), Revision: "ready", Members: []domain.IncomingMemberID{domain.MediaMember(readyID)}},
+		{ID: uuid.New(), Revision: "pending", Members: []domain.IncomingMemberID{domain.MediaMember(pendingID)}, UnreadyMembers: []domain.IncomingMemberID{domain.MediaMember(pendingID)}},
 	}, Files: []IncomingFile{
 		{VariantID: readyID, CaptureAnalysisID: uuid.New(), CaptureIdentity: "ready-capture", Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "ready/track.flac"}}},
 		{VariantID: pendingID, CaptureAnalysisID: uuid.New(), CaptureIdentity: "pending-capture", Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "pending/track.flac"}}},
@@ -652,7 +653,7 @@ func TestMatchingEvaluationKeepsMissingQueryScoreDistinctFromZero(t *testing.T) 
 	}
 }
 
-func syntheticMatchingInput(file uuid.UUID, release string, medium, position int, releaseScore, assignmentScore float64) MatchingInput {
+func syntheticMatchingInput(file domain.MediaVariantID, release string, medium, position int, releaseScore, assignmentScore float64) MatchingInput {
 	return MatchingInput{FileID: file, ReleaseID: release, RecordingID: "recording", Medium: medium, Track: position,
 		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: releaseScore},
 		AssignmentScore: matching.MatchingScore{Profile: matching.RecordingReleaseMatchingProfile, Confidence: assignmentScore}}

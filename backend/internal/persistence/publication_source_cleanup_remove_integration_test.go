@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -240,7 +241,7 @@ func setupStartedCleanupRemovalWithDatabase(t *testing.T, db *bun.DB, scope stri
 	ctx := context.Background()
 	var f publicationExecutionFixture
 	var repo *SetupManagerRepository
-	var variantID uuid.UUID
+	var variantID domain.MediaVariantID
 	if db == nil {
 		f, repo, variantID = publicationSourceCleanupReadyFixture(t)
 	} else {

@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -196,7 +197,7 @@ func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtis
 	if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
 		return err
 	}
-	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, activity.ActiveReady)
+	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady))
 	return readCurrentArtistTargetCaptures(ctx, tx, input, activity.ActiveReady, activity.ActiveLocations)
 }
 
@@ -204,16 +205,20 @@ func readCurrentArtistTargetCaptures(
 	ctx context.Context,
 	tx bun.Tx,
 	input *CurrentArtistCalculationInput,
-	memberIDs []uuid.UUID,
+	memberIDs []domain.MediaVariantID,
 	locations []IncomingGroupingMemberLocation,
 ) error {
-	members := make(map[uuid.UUID]struct{}, len(memberIDs))
+	members := make(map[domain.MediaVariantID]struct{}, len(memberIDs))
 	for _, id := range memberIDs {
 		members[id] = struct{}{}
 	}
 	locationIDs := make([]uuid.UUID, 0, len(locations))
 	for _, location := range locations {
-		if _, ok := members[location.VariantID]; ok {
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		if _, ok := members[mediaID]; ok {
 			locationIDs = append(locationIDs, location.LocationID)
 		}
 	}
@@ -229,24 +234,31 @@ func readCurrentArtistTargetCaptures(
 
 func projectArtistTargetCaptures(
 	input *CurrentArtistCalculationInput,
-	memberIDs []uuid.UUID,
+	memberIDs []domain.MediaVariantID,
 	locations []IncomingGroupingMemberLocation,
 	captures []IncomingGroupingCapture,
 ) error {
 	target := automaticArtistTargetCapture{GroupID: input.GroupID}
-	members := make(map[uuid.UUID]int, len(memberIDs))
+	members := make(map[domain.MediaVariantID]int, len(memberIDs))
 	for _, id := range memberIDs {
 		members[id] = len(target.Members)
 		target.Members = append(target.Members, automaticArtistTargetMember{VariantID: id, Ready: true})
 	}
 	for _, location := range locations {
-		if i, ok := members[location.VariantID]; ok {
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		if i, ok := members[mediaID]; ok {
 			target.Members[i].Locations = append(target.Members[i].Locations, location)
 			input.Locations = append(input.Locations, location)
 		}
 	}
 	for _, capture := range captures {
-		if i, ok := members[capture.VariantID]; ok {
+		if capture.VariantID == nil {
+			continue
+		}
+		if i, ok := members[*capture.VariantID]; ok {
 			target.Members[i].Captures = append(target.Members[i].Captures, capture)
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -83,7 +84,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 			t.Fatal("control conflated historical lookup failures with missing cards")
 		}
 		second, err := persistence.ReadMatchingControl(ctx, db)
-		if err != nil || !first.Equal(second) || !second.Equal(first) {
+		if err != nil || !first.SameSnapshot(second) || !second.SameSnapshot(first) {
 			t.Fatalf("control changed on repeat (%s): %v", kind, err)
 		}
 		if queue() != before {
@@ -359,7 +360,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	result = calculateUnique(newestStart)
 	for _, invalid := range []persistence.CurrentArtistCalculationResult{
 		{GroupID: result.GroupID, MemberIDs: result.MemberIDs, Evidence: result.Evidence},
-		{GroupID: result.GroupID, ReleaseIDs: result.ReleaseIDs, MemberIDs: []uuid.UUID{fixture.memberA, fixture.memberA}, Evidence: result.Evidence},
+		{GroupID: result.GroupID, ReleaseIDs: result.ReleaseIDs, MemberIDs: []domain.MediaVariantID{result.MemberIDs[0], result.MemberIDs[0]}, Evidence: result.Evidence},
 	} {
 		if changed, err := setup.PublishCurrentArtistCalculationForDelivery(ctx, newest.runID, 1, newest.jobID, claim, newestStart, invalid); changed || err == nil {
 			t.Fatalf("bad publication scope: changed=%v err=%v", changed, err)
@@ -448,7 +449,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		t.Fatal("control omitted the two-file group")
 	}
 	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
-	if selected.Equal(control("selected", 1)) {
+	if selected.SameSnapshot(control("selected", 1)) {
 		t.Fatal("control missed grouping readiness change")
 	}
 	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
@@ -482,11 +483,11 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	during, err := persistence.ReadMatchingControl(readCtx, db.WithQueryHook(commit))
-	if err != nil || !commit.done || commit.err != nil || !during.Equal(selected) {
+	if err != nil || !commit.done || commit.err != nil || !during.SameSnapshot(selected) {
 		t.Fatalf("inconsistent control during receipt commit: read=%v committed=%t err=%v", err, commit.done, commit.err)
 	}
 	// The stale threshold receipt and the newly committed review both count.
-	if selected.Equal(control("write_rejected", 2)) {
+	if selected.SameSnapshot(control("write_rejected", 2)) {
 		t.Fatal("next snapshot missed committed receipt")
 	}
 	checkReview := func(changed bool) {
@@ -516,8 +517,27 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
 	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID, fixture.provider, fixture.releaseID)
 	applied := control("applied", 1)
-	if applied.Count("assignment") != 2 || applied.Count("local_recording") != 1 || applied.Count("local_release") != 1 || applied.Count("local_position") != 2 {
+	if applied.Count("assignment") != 2 || applied.Count("local_recording") != 1 || applied.Count("local_release") != 1 || applied.Count("local_position") != 2 || applied.Count("position_content") != 2 {
 		t.Fatal("control lost applied identities")
+	}
+	// Check replay inputs independently of the stored evaluation envelope.
+	if err := setup.SetCatalogPolicy(ctx, "musicbrainz", 3, true); err != nil {
+		t.Fatal(err)
+	}
+	policy := control("applied", 1)
+	if policy.Count("catalog_policy") == 0 || policy.Equal(applied) {
+		t.Fatal("control missed catalog policy")
+	}
+	var album uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM local_release`).Scan(ctx, &album); err != nil {
+		t.Fatal(err)
+	}
+	if err := setup.SetMetadataEdition(ctx, album, uuid.Nil, fixture.releaseID); err != nil {
+		t.Fatal(err)
+	}
+	edition := control("applied", 1)
+	if edition.Count("metadata_edition") == 0 || edition.Equal(policy) {
+		t.Fatal("control missed pinned metadata edition")
 	}
 	parent, err := setup.GetOperation(ctx, last.runID)
 	if err != nil || parent.State != "running" || parent.Stage != "waiting_provider" {

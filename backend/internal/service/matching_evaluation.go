@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -113,7 +114,7 @@ func (evaluator *MatchingEvaluationService) readMatchingWitnessCaptures(ctx cont
 				capture, ok := byLocation[location.LocationID]
 				technicalIdentity := location.TechnicalIdentity
 				location.TechnicalIdentity = "" // Compare the physical witness separately.
-				if !ok || location.LocationID == uuid.Nil || capture.VariantID != member || capture.RootStale ||
+				if !ok || location.LocationID == uuid.Nil || capture.MemberID() != member || capture.RootStale ||
 					incomingInventoryLocation(capture) != location {
 					return nil, fmt.Errorf("%w: selected member location changed", ErrMatchingEvaluationDeferred)
 				}
@@ -180,8 +181,8 @@ func combineMatchingGroupResults(results []MatchingGroupEvaluationResult, provid
 	}
 	combined.Provider.CacheKey = queryKeys[0]
 	combined.Provider.CacheRevision = copyString(combined.Provider.CacheRevisions[combined.Provider.CacheKey])
-	acoustIDByFile := make(map[uuid.UUID]persistence.IncomingMatchAcoustIDFence)
-	acoustIDSourcesByFile := make(map[uuid.UUID]persistence.IncomingMatchAcoustIDSourceFence)
+	acoustIDByFile := make(map[domain.MediaVariantID]persistence.IncomingMatchAcoustIDFence)
+	acoustIDSourcesByFile := make(map[domain.MediaVariantID]persistence.IncomingMatchAcoustIDSourceFence)
 	for _, result := range results {
 		if len(result.Result.Groups) != 1 {
 			return persistence.IncomingMatchEvaluation{}, fmt.Errorf("matching evaluation result must contain one group")
@@ -225,15 +226,15 @@ type MatchingEvaluationSnapshot struct {
 	Provider               persistence.ProviderMatchingSnapshot
 	RequestedGroupIDs      []uuid.UUID
 	TargetFenceVersion     int
-	ReleaseKeysByFile      map[uuid.UUID][]string
-	SearchKeysByFile       map[uuid.UUID]MatchingSearchKeys
+	ReleaseKeysByFile      map[domain.MediaVariantID][]string
+	SearchKeysByFile       map[domain.MediaVariantID]MatchingSearchKeys
 	allowMissingSearchKeys bool
 	layoutThreshold        *float64
 	acoustIDScores         map[MatchingAcoustIDKey]float64
 	acoustIDResponses      map[string]*persistence.ProviderCachedResponse
-	acoustIDKeysByFile     map[uuid.UUID]string
-	acoustIDSourceInputs   map[uuid.UUID][]persistence.IncomingMatchAcoustIDSourceInputFence
-	acoustIDDiagnostics    map[uuid.UUID]string
+	acoustIDKeysByFile     map[domain.MediaVariantID]string
+	acoustIDSourceInputs   map[domain.MediaVariantID][]persistence.IncomingMatchAcoustIDSourceInputFence
+	acoustIDDiagnostics    map[domain.MediaVariantID]string
 }
 
 type MatchingGroupDecision string
@@ -259,7 +260,7 @@ type MatchingGroupEvaluationInput struct {
 	Inputs                  []MatchingInput
 	Files                   []IncomingFile
 	ReleaseLayouts          []catalogdb.MatchingRelease
-	ConflictingFingerprints map[uuid.UUID]bool
+	ConflictingFingerprints map[domain.MediaVariantID]bool
 }
 
 // MatchingGroupEvaluationDecisionResult contains only calculated decision data,
@@ -277,7 +278,7 @@ type MatchingGroupEvaluationDecisionResult struct {
 }
 
 type matchingGroupEdgeKey struct {
-	file    uuid.UUID
+	file    domain.MediaVariantID
 	release string
 }
 
@@ -289,16 +290,16 @@ func EvaluateMatchingGroupFromInputs(ctx context.Context, input MatchingGroupEva
 	if len(input.Members) == 0 {
 		return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation group has no members")
 	}
-	members := make(map[uuid.UUID]bool, len(input.Members))
+	members := make(map[domain.MediaVariantID]bool, len(input.Members))
 	for _, member := range input.Members {
-		if member.FileMemberID == uuid.Nil || members[member.FileMemberID] {
+		if members[member.FileMemberID] {
 			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation group member identity is invalid or duplicated")
 		}
 		members[member.FileMemberID] = true
 	}
-	files := make(map[uuid.UUID]IncomingFile, len(input.Files))
+	files := make(map[domain.MediaVariantID]IncomingFile, len(input.Files))
 	for _, file := range input.Files {
-		if file.VariantID == uuid.Nil || files[file.VariantID].VariantID != uuid.Nil {
+		if _, exists := files[file.VariantID]; exists {
 			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation file identity is invalid or duplicated")
 		}
 		if !members[file.VariantID] {
@@ -433,9 +434,13 @@ func EvaluateMatchingGroupFromInputs(ctx context.Context, input MatchingGroupEva
 		return result.AssignmentCandidates[i].CandidateID < result.AssignmentCandidates[j].CandidateID
 	})
 	if result.AllMembersReleaseReady {
-		eligible := make(map[uuid.UUID]bool)
+		eligible := make(map[domain.MediaVariantID]bool)
 		for _, candidate := range result.AssignmentCandidates {
-			eligible[uuid.MustParse(candidate.FileVariantID)] = true
+			var id domain.MediaVariantID
+			if err := id.UnmarshalText([]byte(candidate.FileVariantID)); err != nil {
+				return result, err
+			}
+			eligible[id] = true
 		}
 		for _, member := range input.Members {
 			if !eligible[member.FileMemberID] {
@@ -516,13 +521,16 @@ func EvaluateMatchingSnapshot(ctx context.Context, snapshot MatchingEvaluationSn
 			return results, nil
 		}
 	}
-	files := make(map[uuid.UUID]IncomingFile, len(snapshot.Grouping.Files))
+	files := make(map[domain.MediaVariantID]IncomingFile, len(snapshot.Grouping.Files))
 	for _, file := range snapshot.Grouping.Files {
 		files[file.VariantID] = file
 	}
-	capturesByFile := make(map[uuid.UUID][]persistence.IncomingGroupingCapture)
+	capturesByFile := make(map[domain.MediaVariantID][]persistence.IncomingGroupingCapture)
 	for _, capture := range snapshot.Captures {
-		capturesByFile[capture.VariantID] = append(capturesByFile[capture.VariantID], capture)
+		if capture.VariantID == nil {
+			continue
+		}
+		capturesByFile[*capture.VariantID] = append(capturesByFile[*capture.VariantID], capture)
 	}
 	results := make([]MatchingGroupEvaluationResult, 0, len(groups))
 	for _, group := range groups {
@@ -581,19 +589,23 @@ func evaluateMatchingGroup(
 	snapshot MatchingEvaluationSnapshot,
 	groupsRevision string,
 	group IncomingGroup,
-	files map[uuid.UUID]IncomingFile,
-	capturesByFile map[uuid.UUID][]persistence.IncomingGroupingCapture,
+	files map[domain.MediaVariantID]IncomingFile,
+	capturesByFile map[domain.MediaVariantID][]persistence.IncomingGroupingCapture,
 ) (persistence.IncomingMatchEvaluation, MatchingGroupDecision, string, error) {
 	if group.ID == uuid.Nil || group.Revision == "" || len(group.Members) == 0 {
 		return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("matching evaluation group identity or members are invalid")
 	}
-	memberSet := make(map[uuid.UUID]bool, len(group.Members))
+	memberSet := make(map[domain.MediaVariantID]bool, len(group.Members))
 	allCaptures := make([]persistence.IncomingGroupingCapture, 0)
-	searchKeys := make(map[uuid.UUID]MatchingSearchKeys, len(group.Members))
+	searchKeys := make(map[domain.MediaVariantID]MatchingSearchKeys, len(group.Members))
 	providerReleaseKeys := make(map[string]bool)
 	cacheRevisions := make(map[string]*string)
 	memberFences := make([]persistence.IncomingMatchMemberFence, 0, len(group.Members))
-	for _, memberID := range group.Members {
+	for _, member := range group.Members {
+		memberID, confirmed := member.MediaID()
+		if !confirmed {
+			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("matching requires confirmed members")
+		}
 		if memberSet[memberID] {
 			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("matching evaluation group has duplicate members")
 		}
@@ -653,7 +665,7 @@ func evaluateMatchingGroup(
 			}
 			snapshot.acoustIDDiagnostics[memberID] = "shared source locations have conflicting selected fingerprint identities; group requires review"
 		}
-		memberFences = append(memberFences, persistence.IncomingMatchMemberFence{FileMemberID: memberID, WorkID: first.WorkID, SourceSHA256: first.SourceSHA256})
+		memberFences = append(memberFences, persistence.IncomingMatchMemberFence{FileMemberID: memberID, WorkID: first.WorkID})
 		allCaptures = append(allCaptures, captures...)
 	}
 
@@ -697,7 +709,8 @@ func evaluateMatchingGroup(
 		}
 		return renderMatchingGroupResult(ctx, snapshot, groupsRevision, group, memberFences, inputs, providerKeys, cacheRevisions, &stage)
 	}
-	for _, memberID := range group.Members {
+	for _, fence := range memberFences {
+		memberID := fence.FileMemberID
 		memberKeys := make(map[string]bool)
 		for _, key := range snapshot.ReleaseKeysByFile[memberID] {
 			memberKeys[key] = true
@@ -710,7 +723,7 @@ func evaluateMatchingGroup(
 			}
 		}
 		perFileInputs, err := buildMatchingInputs(allCapturesForMember(allCaptures, memberID), perFileSnapshot, matchingScoringOptions{
-			releaseReader: snapshot.releaseReader, searchKeys: map[uuid.UUID]MatchingSearchKeys{memberID: searchKeys[memberID]}, acoustIDScores: snapshot.acoustIDScores,
+			releaseReader: snapshot.releaseReader, searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{memberID: searchKeys[memberID]}, acoustIDScores: snapshot.acoustIDScores,
 		})
 		if err != nil {
 			return persistence.IncomingMatchEvaluation{}, "", "", err
@@ -744,7 +757,7 @@ func renderMatchingGroupResult(
 	cacheRevisions map[string]*string,
 	layout *MatchingLayoutStage,
 ) (persistence.IncomingMatchEvaluation, MatchingGroupDecision, string, error) {
-	conflicts := make(map[uuid.UUID]bool)
+	conflicts := make(map[domain.MediaVariantID]bool)
 	groupFiles := make([]IncomingFile, 0, len(members))
 	for _, member := range members {
 		conflicts[member.FileMemberID] = snapshot.acoustIDDiagnostics[member.FileMemberID] != ""
@@ -832,18 +845,19 @@ func renderMatchingGroupResult(
 			if selectedEdge == nil {
 				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("selected assignment %q for file %q is absent from solver candidates", candidateID, fileID)
 			}
-			fileUUID, err := uuid.Parse(fileID)
+			var fileDigest domain.MediaVariantID
+			err := fileDigest.UnmarshalText([]byte(fileID))
 			if err != nil {
 				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("parse selected assignment file member: %w", err)
 			}
 			var trackID uuid.UUID
-			for _, edge := range byFileRelease[edgeKey{fileUUID, selectedRelease}] {
+			for _, edge := range byFileRelease[edgeKey{fileDigest, selectedRelease}] {
 				if fmt.Sprintf("%s/%d/%d", selectedRelease, edge.input.Medium, edge.input.Track) == selectedEdge.PositionID {
 					trackID = matchingTrackID(snapshot.Provider, selectedRelease, edge.input.Medium, edge.input.Track)
 					if trackID != uuid.Nil {
 						// Matching inputs and solver positions are zero-based layout
 						// indices; persisted decisions use one-based layout coordinates.
-						decisionAssignments = append(decisionAssignments, MatchingDecisionAssignment{FileMemberID: fileUUID, ProviderTrackID: trackID, Medium: edge.input.Medium + 1, Position: edge.input.Track + 1})
+						decisionAssignments = append(decisionAssignments, MatchingDecisionAssignment{FileMemberID: fileDigest, ProviderTrackID: trackID, Medium: edge.input.Medium + 1, Position: edge.input.Track + 1})
 					}
 					break
 				}
@@ -852,7 +866,7 @@ func renderMatchingGroupResult(
 				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("selected provider track for file %q is absent from the provider snapshot", fileID)
 			}
 		}
-		assignedMembers := make(map[uuid.UUID]struct{}, len(decisionAssignments))
+		assignedMembers := make(map[domain.MediaVariantID]struct{}, len(decisionAssignments))
 		for _, selected := range decisionAssignments {
 			assignedMembers[selected.FileMemberID] = struct{}{}
 		}
@@ -1109,17 +1123,17 @@ func makeMatchingReviewProposal(snapshot MatchingEvaluationSnapshot, group Incom
 	return map[string]any{"version": 1, "group_id": group.ID, "selected_release": selected, "releases": releases, "files": files}
 }
 
-func memberDiagnostics(group IncomingGroup, memberID uuid.UUID) []IncomingGroupingDiagnostic {
+func memberDiagnostics(group IncomingGroup, memberID domain.MediaVariantID) []IncomingGroupingDiagnostic {
 	var out []IncomingGroupingDiagnostic
 	for _, diagnostic := range group.Diagnostics {
-		if diagnostic.VariantID == memberID {
+		if diagnostic.VariantID == domain.MediaMember(memberID) {
 			out = append(out, diagnostic)
 		}
 	}
 	return out
 }
 
-func matchingAcoustIDEvidence(snapshot MatchingEvaluationSnapshot, fileID uuid.UUID) any {
+func matchingAcoustIDEvidence(snapshot MatchingEvaluationSnapshot, fileID domain.MediaVariantID) any {
 	if diagnostic := snapshot.acoustIDDiagnostics[fileID]; diagnostic != "" {
 		return map[string]any{"diagnostic": diagnostic}
 	}
@@ -1136,16 +1150,16 @@ func matchingAcoustIDEvidence(snapshot MatchingEvaluationSnapshot, fileID uuid.U
 	}
 }
 
-func allCapturesForMember(captures []persistence.IncomingGroupingCapture, id uuid.UUID) []persistence.IncomingGroupingCapture {
+func allCapturesForMember(captures []persistence.IncomingGroupingCapture, id domain.MediaVariantID) []persistence.IncomingGroupingCapture {
 	result := make([]persistence.IncomingGroupingCapture, 0)
 	for _, capture := range captures {
-		if capture.VariantID == id {
+		if capture.VariantID.Equal(&id) {
 			result = append(result, capture)
 		}
 	}
 	return result
 }
-func findIncomingFile(files []IncomingFile, id uuid.UUID) IncomingFile {
+func findIncomingFile(files []IncomingFile, id domain.MediaVariantID) IncomingFile {
 	for _, file := range files {
 		if file.VariantID == id {
 			return file

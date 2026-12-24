@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -29,11 +30,11 @@ func (r *matchingLocalTestRepository) ConfirmMatchingLocal(_ context.Context, _ 
 
 func TestMatchingLocalServicePassesProviderAssignmentsInCanonicalOrder(t *testing.T) {
 	groupID, releaseID, trackA, trackB := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	memberA := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	memberB := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	memberA := domain.MediaVariantID{1}
+	memberB := domain.MediaVariantID{2}
 	repository := &matchingLocalTestRepository{}
 	intent := MatchingLocalIntent{ProviderReleaseID: releaseID, ExpectedGroupRevision: "group-r1", ExpectedAuthorityRevision: 2,
-		Assignments: []MatchingLocalAssignment{{FileMemberID: memberB, ProviderTrackID: trackB}, {FileMemberID: memberA, ProviderTrackID: trackA}}}
+		Assignments: []MatchingLocalAssignment{{FileMemberID: &memberB, ProviderTrackID: trackB}, {FileMemberID: &memberA, ProviderTrackID: trackA}}}
 	if _, err := NewMatchingLocalService(repository).Preview(context.Background(), groupID, intent); err != nil {
 		t.Fatal(err)
 	}
@@ -51,7 +52,7 @@ func TestMatchingLocalServiceMapsProviderReleaseGraph(t *testing.T) {
 		LocalCatalog: &persistence.MatchingLocalRelease{ID: releaseID, Title: "Local", Tracks: []persistence.MatchingLocalTrack{{ProviderTrackID: trackID, RecordingID: recordingID}}},
 	}}
 	result, err := NewMatchingLocalService(repository).Preview(context.Background(), groupID, MatchingLocalIntent{
-		ProviderReleaseID: releaseID, ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: uuid.New(), ProviderTrackID: trackID}},
+		ProviderReleaseID: releaseID, ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: &domain.MediaVariantID{}, ProviderTrackID: trackID}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -63,12 +64,12 @@ func TestMatchingLocalServiceMapsProviderReleaseGraph(t *testing.T) {
 }
 
 func TestMatchingLocalServiceRejectsInvalidAssignmentsBeforeRepository(t *testing.T) {
-	member, trackID := uuid.New(), uuid.New()
+	member, trackID := domain.MediaVariantID{1}, uuid.New()
 	for name, intent := range map[string]MatchingLocalIntent{
-		"missing provider release": {ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: member, ProviderTrackID: trackID}}},
+		"missing provider release": {ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: &member, ProviderTrackID: trackID}}},
 		"missing member":           {ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{ProviderTrackID: trackID}}},
-		"missing provider track":   {ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: member}}},
-		"duplicate member":         {ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: member, ProviderTrackID: trackID}, {FileMemberID: member, ProviderTrackID: uuid.New()}}},
+		"missing provider track":   {ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: &member}}},
+		"duplicate member":         {ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", Assignments: []MatchingLocalAssignment{{FileMemberID: &member, ProviderTrackID: trackID}, {FileMemberID: &member, ProviderTrackID: uuid.New()}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repository := &matchingLocalTestRepository{}

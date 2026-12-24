@@ -122,11 +122,11 @@ func canonicalVerifiedFixtureVersion(t *testing.T, kind tools.PackageKind, versi
 	}
 }
 
-func insertMediaVariantRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) uuid.UUID {
+func insertMediaVariantRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) domain.MediaVariantID {
 	t.Helper()
 	digest := sha256.Sum256(appliedOperationID[:])
 	variant := &persistence.SourceMediaVariant{
-		ID: uuid.New(), SizeBytes: sizeBytes, SourceSHA256: digest[:],
+		ID: digest, SizeBytes: sizeBytes,
 		SHA256Algorithm: new("SHA-256"), SHA256CalculatedAt: new(time.Now().UTC()), SHA256AppliedOperationID: &appliedOperationID,
 	}
 	if _, err := database.NewInsert().Model(variant).Exec(ctx); err != nil {
@@ -135,19 +135,19 @@ func insertMediaVariantRow(t *testing.T, ctx context.Context, database *bun.DB, 
 	return variant.ID
 }
 
-func insertProbeRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, operation uuid.UUID, variantID *uuid.UUID) uuid.UUID {
+func insertProbeRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, operation uuid.UUID, variantID *domain.MediaVariantID) uuid.UUID {
 	t.Helper()
 	id := uuid.New()
 	if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result
 		(id,source_sha256,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES (?,(SELECT source_sha256 FROM media_variant WHERE id=?),?,'7.1','{"format":{"format_name":"flac"}}',?,'{}',now(),?,1)`,
+		VALUES (?,?,?,'7.1','{"format":{"format_name":"flac"}}',?,'{}',now(),?,1)`,
 		id, variantID, sizeBytes, persistence.SourceAnalysisPolicyVersion, operation); err != nil {
 		t.Fatal(err)
 	}
 	return id
 }
 
-func linkLocationVariant(t *testing.T, ctx context.Context, database *bun.DB, locationID, variantID uuid.UUID) {
+func linkLocationVariant(t *testing.T, ctx context.Context, database *bun.DB, locationID uuid.UUID, variantID domain.MediaVariantID) {
 	t.Helper()
 	if _, err := database.NewUpdate().Model((*persistence.SourceLocation)(nil)).
 		Set("media_variant_id = ?", variantID).Set("updated_at = now()").
@@ -156,10 +156,10 @@ func linkLocationVariant(t *testing.T, ctx context.Context, database *bun.DB, lo
 	}
 }
 
-func mediaVariantExists(t *testing.T, ctx context.Context, database *bun.DB, id uuid.UUID) bool {
+func mediaVariantExists(t *testing.T, ctx context.Context, database *bun.DB, id domain.MediaVariantID) bool {
 	t.Helper()
 	var count int
-	if err := database.NewRaw("SELECT count(*) FROM media_variant WHERE id = ?", id).Scan(ctx, &count); err != nil {
+	if err := database.NewRaw("SELECT count(*) FROM media_variant WHERE source_sha256=?", id).Scan(ctx, &count); err != nil {
 		t.Fatalf("read media variant %s: %v", id, err)
 	}
 	return count == 1

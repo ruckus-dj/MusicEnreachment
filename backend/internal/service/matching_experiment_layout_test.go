@@ -2,6 +2,7 @@ package service
 
 import (
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -16,7 +17,7 @@ func experimentLayoutRelease(id string) catalogdb.MatchingRelease {
 	}
 }
 
-func experimentLayoutEdge(file uuid.UUID, release string, medium, position int, releaseConfidence, assignmentConfidence float64) MatchingInput {
+func experimentLayoutEdge(file domain.MediaVariantID, release string, medium, position int, releaseConfidence, assignmentConfidence float64) MatchingInput {
 	return MatchingInput{
 		FileID: file, ReleaseID: release, Medium: medium, Track: position,
 		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: releaseConfidence},

@@ -945,7 +945,9 @@ export interface ErrorModel {
 
 export interface FirstPublicationAudioEvidence {
   canonical_source_sha256?: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   selected_media_variant_id: string;
   selected_source_location_id: string;
   selected_source_sha256?: string;
@@ -1025,6 +1027,7 @@ export interface FirstPublicationPreviewSource {
   codec: string;
   language: string;
   location_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id: string;
   requires_explicit_stream_selection: boolean;
   root_id: string;
@@ -1121,6 +1124,7 @@ export interface IncomingFileResponse {
   locations: IncomingLocationResponse[] | null;
   tag_correction?: IncomingTagCorrectionResponse;
   tags: IncomingFileResponseTags;
+  /** @pattern ^[0-9a-f]{64}$ */
   variant_id: string;
 }
 
@@ -1289,6 +1293,7 @@ export interface IncomingTagEncodingMemberBody {
   stored: boolean;
   tags: IncomingTagEncodingMemberBodyTags;
   user_revision?: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   variant_id: string;
 }
 
@@ -1309,6 +1314,7 @@ export interface IncomingTagEncodingCorrectionBody {
   candidate_indexes?: number[] | null;
   metadata_result_id: string;
   undo?: boolean;
+  /** @pattern ^[0-9a-f]{64}$ */
   variant_id: string;
 }
 
@@ -1582,6 +1588,7 @@ export interface LibraryFirstPublicationAdmissionInputBody {
   expected_epoch: string;
   expected_generation?: string;
   location_id?: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id?: string;
   mode?: string;
   /**
@@ -1814,7 +1821,10 @@ export interface LibraryPositionSummary {
   recording_id: string | null;
   recording_provider_links?: LibraryProviderLinkResponse[];
   release: LibraryPositionReleaseResponse;
-  /** @nullable */
+  /**
+     * @nullable
+     * @pattern ^[0-9a-f]{64}$
+     */
   selected_media_variant_id: string | null;
   source_audio?: LibrarySourceAudioResponse;
   source_variant_count: number;
@@ -2148,6 +2158,7 @@ export interface LibraryTrackSourceResponse {
   decision_origin?: string;
   /** @nullable */
   locations: LibrarySourceLocationResponse[] | null;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id: string;
   metadata: unknown;
   selected: boolean;
@@ -2653,6 +2664,7 @@ export interface MatchingLocalArtist {
 }
 
 export interface MatchingLocalAssignment {
+  /** @pattern ^[0-9a-f]{64}$ */
   file_member_id: string;
   provider_track_id: string;
 }
@@ -2738,6 +2750,7 @@ export interface MatchingLocalPreviewBody {
 
 export interface MatchingManualAssignment {
   artist_overrides?: string[];
+  /** @pattern ^[0-9a-f]{64}$ */
   file_member_id: string;
   medium: number;
   position: number;
@@ -2747,6 +2760,7 @@ export interface MatchingManualAssignment {
 
 export interface MatchingManualAssignmentBody {
   artist_overrides?: string[];
+  /** @pattern ^[0-9a-f]{64}$ */
   file_member_id: string;
   medium: number;
   position: number;
@@ -3730,6 +3744,7 @@ export interface SourceLocationDetailResponse {
   analysis_state: SourceLocationDetailResponseAnalysisState;
   location_id: string;
   matching_eligible: boolean;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id?: string;
   mtime: string;
   probe_status: SourceLocationDetailResponseProbeStatus;
@@ -3738,7 +3753,7 @@ export interface SourceLocationDetailResponse {
   root: SourceLocationRootStateResponse;
   root_id: string;
   safe_error?: string;
-  selected_probe_variant_id?: string;
+  selected_probe_result_id?: string;
   size_bytes: number;
   staged_artifact: SourceStagedArtifactResponse;
   /** @nullable */
@@ -3758,6 +3773,7 @@ export const SourceLocationResponseProbeStatus = {
 export interface SourceLocationResponse {
   has_result: boolean;
   id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
   media_variant_id?: string;
   mtime: string;
   probe_status: SourceLocationResponseProbeStatus;

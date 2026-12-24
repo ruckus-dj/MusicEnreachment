@@ -36,7 +36,7 @@ func TestSourceLocationDetailDoesNotClassifyMissingVariantAsMissingRoot(t *testi
 }
 
 func TestSourceLocationDetailKeepsCanonicalAndSelectedProbeIdentityAndActiveVersionSeparate(t *testing.T) {
-	canonicalID, selectedID := uuid.New(), uuid.New()
+	canonicalID, selectedID := domain.MediaVariantID{1}, uuid.New()
 	rootID, locationID := uuid.New(), uuid.New()
 	detail, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 		snapshot: &persistence.SourceLocationDetailSnapshot{
@@ -59,8 +59,8 @@ func TestSourceLocationDetailKeepsCanonicalAndSelectedProbeIdentityAndActiveVers
 	if detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID {
 		t.Fatalf("canonical media variant = %v, want %s", detail.MediaVariantID, canonicalID)
 	}
-	if detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != selectedID {
-		t.Fatalf("selected probe variant = %v, want %s", detail.SelectedProbeVariantID, selectedID)
+	if detail.SelectedProbeResultID == nil || *detail.SelectedProbeResultID != selectedID {
+		t.Fatalf("selected probe variant = %v, want %s", detail.SelectedProbeResultID, selectedID)
 	}
 	if detail.ActiveFPCalcVersion == nil || *detail.ActiveFPCalcVersion != "1.6.0" {
 		t.Fatalf("active fpcalc version = %v, want parsed version 1.6.0", detail.ActiveFPCalcVersion)

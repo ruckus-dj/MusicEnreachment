@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/uptrace/bun"
 )
@@ -46,7 +47,7 @@ func (repository *SetupManagerRepository) AdmitSourceRepublishRetainingSelection
 	}
 	if !input.SourceRepublish.SourceAuthority.Present || input.SourceRepublish.Association.ID == uuid.Nil ||
 		input.SourceRepublish.SourceAuthority.SourceLocationID != input.SourceRepublish.Association.LocationID ||
-		input.SourceRepublish.SourceAuthority.MediaVariantID != input.SourceRepublish.Association.MediaVariantID ||
+		input.SourceRepublish.SourceAuthority.MediaVariantID == nil || *input.SourceRepublish.SourceAuthority.MediaVariantID != input.SourceRepublish.Association.MediaVariantID ||
 		input.SourceRepublish.Mode != "ordinary" && input.SourceRepublish.Mode != "forced" {
 		return uuid.Nil, fmt.Errorf("admit source republish retaining selection: source authority is required: %w", ErrPublicationAdmissionConflict)
 	}
@@ -269,12 +270,12 @@ func validateSourceRepublishAdmissionTx(ctx context.Context, tx bun.Tx, request 
 		return fmt.Errorf("admit source republish: lyrics authority changed: %w", ErrPublicationAdmissionConflict)
 	}
 	var association struct {
-		ID             uuid.UUID `bun:"id,type:uuid"`
-		TrackID        uuid.UUID `bun:"track_id,type:uuid"`
-		LocationID     uuid.UUID `bun:"source_location_id,type:uuid"`
-		MediaVariantID uuid.UUID `bun:"media_variant_id,type:uuid"`
-		Selected       bool      `bun:"selected"`
-		Compatible     bool      `bun:"compatible"`
+		ID             uuid.UUID             `bun:"id,type:uuid"`
+		TrackID        uuid.UUID             `bun:"track_id,type:uuid"`
+		LocationID     uuid.UUID             `bun:"source_location_id,type:uuid"`
+		MediaVariantID domain.MediaVariantID `bun:"media_variant_id,type:bytea"`
+		Selected       bool                  `bun:"selected"`
+		Compatible     bool                  `bun:"compatible"`
 	}
 	err = tx.NewRaw(`SELECT association.id, association.track_id, work.current_location_id AS source_location_id,
 		association.media_variant_id, association.selected, association.compatible

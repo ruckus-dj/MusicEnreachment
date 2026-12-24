@@ -8,6 +8,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -114,7 +115,7 @@ type SourceLocationResponse struct {
 	// MediaVariantID is the stored technical result of this file, or absent when
 	// it was never analyzed. The list never carries the result itself: an
 	// inspector reads it from the location detail endpoint.
-	MediaVariantID *uuid.UUID `json:"media_variant_id,omitempty"`
+	MediaVariantID *domain.MediaVariantID `json:"media_variant_id,omitempty" pattern:"^[0-9a-f]{64}$"`
 	// HasResult is the availability of a stored result, exposed separately so a
 	// client does not have to treat the variant identifier as a boolean.
 	HasResult bool `json:"has_result"`

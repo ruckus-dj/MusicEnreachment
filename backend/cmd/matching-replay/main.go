@@ -10,14 +10,14 @@ import (
 	"os"
 	"slices"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type row struct {
 	Kind           string
-	Members        []uuid.UUID
+	Members        []domain.MediaVariantID
 	Evidence       json.RawMessage
 	databaseArtist *persistence.CurrentArtistCalculationInput
 	historical     bool
@@ -53,7 +53,7 @@ type totals struct {
 type decision struct {
 	service.MatchingEvaluationDecision
 	reviewOnly  bool
-	assignments map[uuid.UUID]service.MatchingDecisionAssignment
+	assignments map[domain.MediaVariantID]service.MatchingDecisionAssignment
 }
 
 func main() {
@@ -102,13 +102,13 @@ func (t totals) write(output io.Writer) int {
 }
 
 func (t *totals) addRow(r row) {
-	members := make(map[uuid.UUID]struct{}, len(r.Members))
+	members := make(map[domain.MediaVariantID]struct{}, len(r.Members))
 	for _, id := range r.Members {
 		members[id] = struct{}{}
 	}
-	_, hasNil := members[uuid.Nil]
+
 	baseline, ok := decodeDecision(r.Evidence, members)
-	if !ok || hasNil || len(members) != len(r.Members) || len(members) == 0 {
+	if !ok || len(members) != len(r.Members) || len(members) == 0 {
 		t.InvalidRows++
 		return
 	}
@@ -151,8 +151,8 @@ func (t *totals) addRow(r row) {
 	}
 	expected := r.Members
 	// UUIDs are arrays, so compare using their byte order.
-	slices.SortFunc(expected, compareUUID)
-	slices.SortFunc(replayMembers, compareUUID)
+	slices.SortFunc(expected, compareMediaID)
+	slices.SortFunc(replayMembers, compareMediaID)
 	if !slices.Equal(expected, replayMembers) {
 		t.NotComparable++
 		return
@@ -173,7 +173,7 @@ func (t *totals) addRow(r row) {
 	}
 }
 
-func compareUUID(a, b uuid.UUID) int {
+func compareMediaID(a, b domain.MediaVariantID) int {
 	return bytes.Compare(a[:], b[:])
 }
 
@@ -185,7 +185,7 @@ const (
 	replayFailed
 )
 
-func (r row) replay(baseline decision) (evidence json.RawMessage, members []uuid.UUID, status replayStatus) {
+func (r row) replay(baseline decision) (evidence json.RawMessage, members []domain.MediaVariantID, status replayStatus) {
 	// Don't let an unexpected panic from a malformed detached graph dump data.
 	defer func() {
 		if recover() != nil {
@@ -202,7 +202,7 @@ func (r row) replay(baseline decision) (evidence json.RawMessage, members []uuid
 	return result.Evidence, result.MemberIDs, replayed
 }
 
-func decodeDecision(raw json.RawMessage, members map[uuid.UUID]struct{}) (decision, bool) {
+func decodeDecision(raw json.RawMessage, members map[domain.MediaVariantID]struct{}) (decision, bool) {
 	d, ok := decodeMatchingDecision(raw)
 	if !ok {
 		return decision{}, false
@@ -217,7 +217,7 @@ func decodeDecision(raw json.RawMessage, members map[uuid.UUID]struct{}) (decisi
 	result := decision{
 		MatchingEvaluationDecision: d,
 		reviewOnly:                 len(envelope.ManualAuthority) != 0 || len(envelope.RefreshReview) != 0,
-		assignments:                make(map[uuid.UUID]service.MatchingDecisionAssignment, len(d.Assignments)),
+		assignments:                make(map[domain.MediaVariantID]service.MatchingDecisionAssignment, len(d.Assignments)),
 	}
 	for _, assignment := range d.Assignments {
 		if _, ok := members[assignment.FileMemberID]; !ok || d.SelectedRelease == nil {
@@ -233,7 +233,7 @@ func decodeMatchingDecision(raw json.RawMessage) (service.MatchingEvaluationDeci
 	return d, err == nil
 }
 
-func (d decision) automatic(id uuid.UUID) bool {
+func (d decision) automatic(id domain.MediaVariantID) bool {
 	_, assigned := d.assignments[id]
 	return assigned && !d.reviewOnly && d.Outcome == service.MatchingDecisionOutcomeUnique
 }
@@ -242,7 +242,7 @@ func (d decision) ambiguous() bool {
 	return d.Outcome == service.MatchingDecisionOutcomeTie
 }
 
-func (t *totals) compareFile(id uuid.UUID, before, after decision) {
+func (t *totals) compareFile(id domain.MediaVariantID, before, after decision) {
 	t.ComparedFiles++
 	oldSlot, wasAssigned := before.assignments[id]
 	newSlot, isAssigned := after.assignments[id]

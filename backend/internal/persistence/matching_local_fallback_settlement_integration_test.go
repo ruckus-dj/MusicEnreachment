@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -72,7 +73,7 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 			settlement.GroupID).Scan(run.ctx, &rootID, &configured, &inventory, &relative, &sizeBytes); err != nil {
 			t.Fatalf("read an existing member location: %v", err)
 		}
-		newVariant := uuid.New()
+		newVariant := domain.ProvisionalMember(uuid.New())
 		if _, err := run.db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES(?,?,false)`,
 			settlement.GroupID, newVariant).Exec(run.ctx); err != nil {
 			t.Fatalf("insert new active unready member: %v", err)

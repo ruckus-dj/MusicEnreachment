@@ -620,11 +620,8 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 	}
 	copyErr := source.Borrow(ctx, func(file *os.File) error {
 		reader := inspectionContextReader{ctx: ctx, reader: file}
-		var writer io.Writer = output
 		digest := sha256.New()
-		if input.SourceSHA256 != "" {
-			writer = io.MultiWriter(output, digest)
-		}
+		writer := io.MultiWriter(output, digest)
 		written, err := io.Copy(writer, io.LimitReader(reader, input.SizeBytes))
 		if err != nil {
 			return err
@@ -632,7 +629,7 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 		if written != input.SizeBytes {
 			return io.ErrUnexpectedEOF
 		}
-		if input.SourceSHA256 != "" && hex.EncodeToString(digest.Sum(nil)) != input.SourceSHA256 {
+		if !bytes.Equal(digest.Sum(nil), input.MediaVariantID[:]) {
 			return fmt.Errorf("held publication source SHA-256 changed: %w", persistence.ErrPublicationAdmissionConflict)
 		}
 		return nil

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -50,7 +51,7 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, fullEdition, input.Projection.Releases[0]) {
 		return matchConflict("apply_fallback_tracklist")
 	}
-	var evaluated []uuid.UUID
+	var evaluated []domain.MediaVariantID
 	if err := tx.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, header.GroupID).Scan(ctx, &evaluated); err != nil {
 		return fmt.Errorf("read current artist evaluated members: %w", err)
 	}
@@ -127,17 +128,17 @@ type currentArtistApplyPlan struct {
 	source            ProviderSource
 	release           FrozenSelectedRelease
 	assignments       []currentArtistApplyAssignment
-	omitted           []uuid.UUID
+	omitted           []domain.MediaVariantID
 	leftoverLocations []IncomingGroupingMemberLocation
 }
 
 type currentArtistApplyAssignment struct {
 	track       FrozenRecordingTrack
 	recordingID uuid.UUID
-	sources     map[uuid.UUID]uuid.UUID // media variant -> current successful metadata result
+	sources     map[domain.MediaVariantID]uuid.UUID // media variant -> current successful metadata result
 }
 
-func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []uuid.UUID, decision persistedMatchingDecision) (currentArtistApplyPlan, error) {
+func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []domain.MediaVariantID, decision persistedMatchingDecision) (currentArtistApplyPlan, error) {
 	var plan currentArtistApplyPlan
 	materialization, release := input.Materializations[0], input.Projection.Releases[0]
 	if materialization.Release.ID != decision.SelectedRelease.ProviderReleaseID ||
@@ -150,15 +151,15 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []uui
 	for _, track := range materialization.Tracks {
 		tracks[track.ProviderTrackID] = track
 	}
-	active := make(map[uuid.UUID]map[uuid.UUID]uuid.UUID, len(evaluated))
+	active := make(map[domain.MediaVariantID]map[domain.MediaVariantID]uuid.UUID, len(evaluated))
 	for _, capture := range input.Captures {
-		if capture.MediaVariantID == nil || *capture.MediaVariantID == uuid.Nil || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID == uuid.Nil {
+		if capture.MediaVariantID == nil || capture.VariantID == nil || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID == uuid.Nil {
 			return plan, ErrIncomingMatchConflict
 		}
-		if active[capture.VariantID] == nil {
-			active[capture.VariantID] = make(map[uuid.UUID]uuid.UUID)
+		if active[*capture.VariantID] == nil {
+			active[*capture.VariantID] = make(map[domain.MediaVariantID]uuid.UUID)
 		}
-		sources := active[capture.VariantID]
+		sources := active[*capture.VariantID]
 		if result, exists := sources[*capture.MediaVariantID]; exists && result != *capture.CaptureAnalysisID {
 			return plan, ErrIncomingMatchConflict
 		}
@@ -172,17 +173,21 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []uui
 			return plan, ErrIncomingMatchConflict
 		}
 	}
-	locations := make(map[uuid.UUID][]IncomingGroupingMemberLocation, len(evaluated))
+	locations := make(map[domain.MediaVariantID][]IncomingGroupingMemberLocation, len(evaluated))
 	for _, location := range input.Locations {
-		locations[location.VariantID] = append(locations[location.VariantID], location)
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		locations[mediaID] = append(locations[mediaID], location)
 	}
 	type folderTrack struct {
 		root   uuid.UUID
 		folder string
 		track  uuid.UUID
 	}
-	folderOwners := make(map[folderTrack]uuid.UUID)
-	variantTracks := make(map[uuid.UUID]uuid.UUID)
+	folderOwners := make(map[folderTrack]domain.MediaVariantID)
+	variantTracks := make(map[domain.MediaVariantID]uuid.UUID)
 	for _, assignment := range decision.Assignments {
 		track, exists := tracks[assignment.ProviderTrackID]
 		sources := active[assignment.FileMemberID]
@@ -342,7 +347,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 		if err := writeCredits(trackCreated, localTrack, "track_artist", track.Credits); err != nil {
 			return nil, err
 		}
-		variants := slices.SortedFunc(maps.Keys(assignment.sources), func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
+		variants := slices.SortedFunc(maps.Keys(assignment.sources), func(a, b domain.MediaVariantID) int { return bytes.Compare(a[:], b[:]) })
 		for _, variant := range variants {
 			resultID := assignment.sources[variant]
 			if err := attachAutomaticTrackSource(ctx, tx, localTrack, variant, origin, &resultID); err != nil {

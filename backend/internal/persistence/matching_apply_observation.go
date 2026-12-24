@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -21,7 +21,7 @@ type MatchingApplyObservation struct {
 	SourceConflict   bool
 }
 
-func observeApplyPlan(ctx context.Context, tx bun.Tx, input CurrentArtistCalculationInput, members []uuid.UUID, decision persistedMatchingDecision) (MatchingApplyObservation, error) {
+func observeApplyPlan(ctx context.Context, tx bun.Tx, input CurrentArtistCalculationInput, members []domain.MediaVariantID, decision persistedMatchingDecision) (MatchingApplyObservation, error) {
 	var observation MatchingApplyObservation
 	if decision.SelectedRelease == nil {
 		return observation, nil
@@ -68,7 +68,7 @@ func observeApplyPlan(ctx context.Context, tx bun.Tx, input CurrentArtistCalcula
 			return MatchingApplyObservation{}, err
 		}
 
-		variants := make([]uuid.UUID, 0, len(assignment.sources))
+		variants := make([]domain.MediaVariantID, 0, len(assignment.sources))
 		for variant := range assignment.sources {
 			variants = append(variants, variant)
 		}

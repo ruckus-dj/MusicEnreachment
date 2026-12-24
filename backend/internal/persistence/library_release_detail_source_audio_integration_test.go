@@ -4,12 +4,14 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"reflect"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -25,7 +27,7 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 	now := time.Date(2025, time.January, 2, 3, 4, 5, 123456000, time.UTC)
 	releaseID, trackID, positionID, artistID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	staleTrackID, stalePositionID := uuid.New(), uuid.New()
-	selectedVariantID, unselectedVariantID, staleVariantID := uuid.New(), uuid.New(), uuid.New()
+	selectedVariantID, unselectedVariantID, staleVariantID := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	selectedProbeA, selectedProbeB, staleProbe := uuid.New(), uuid.New(), uuid.New()
 	selectedLocationA, selectedLocationB, unselectedLocation, staleLocation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	selectedWorkA, selectedWorkB, unselectedWork, staleWork := uuid.New(), uuid.New(), uuid.New(), uuid.New()
@@ -47,12 +49,12 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 			{`INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number) VALUES (?,?,?,1,1,'2')`, []any{stalePositionID, releaseID, staleTrackID}},
 			{`INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status) VALUES (?,?,'Available',1,?,'in_place','available')`, []any{availableRootID, rootAvailable, rootAvailable}},
 			{`INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status,safe_error) VALUES (?,?,'Offline',1,?,'in_place','unavailable','offline')`, []any{offlineRootID, rootOffline, rootOffline}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,42)`, []any{selectedVariantID}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,43)`, []any{unselectedVariantID}},
-			{`INSERT INTO media_variant(id,size_bytes) VALUES (?,44)`, []any{staleVariantID}},
-			{`INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedProbeA, probeJSON, now, uuid.New()}},
-			{`INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedProbeB, probeJSON, now, uuid.New()}},
-			{`INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,44,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{staleProbe, probeJSON, now, uuid.New()}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,42,now(),'SHA-256')`, []any{selectedVariantID}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,43,now(),'SHA-256')`, []any{unselectedVariantID}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,44,now(),'SHA-256')`, []any{staleVariantID}},
+			{`INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedVariantID, selectedProbeA, probeJSON, now, uuid.New()}},
+			{`INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?,42,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{selectedVariantID, selectedProbeB, probeJSON, now, uuid.New()}},
+			{`INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?,44,1,'ffprobe 1',?,'{}'::jsonb,?,?,1)`, []any{staleVariantID, staleProbe, probeJSON, now, uuid.New()}},
 			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'a/song.flac',42,?,1,'audio',?)`, []any{selectedLocationA, availableRootID, now, selectedVariantID}},
 			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'b/song.flac',42,?,1,'audio',?)`, []any{selectedLocationB, offlineRootID, now, selectedVariantID}},
 			{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,'c/other.flac',43,?,1,'not_analyzed',?)`, []any{unselectedLocation, availableRootID, now, unselectedVariantID}},
@@ -182,11 +184,11 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 		candidates[candidate.RelativePath] = candidate
 	}
 	candidate, ok := candidates["a/song.flac"]
-	if !ok || candidate.PositionID != positionID || candidate.VariantID != selectedVariantID || candidate.RootPath != rootAvailable ||
+	if !ok || candidate.PositionID != positionID || !candidate.VariantID.Equal(&selectedVariantID) || candidate.RootPath != rootAvailable ||
 		candidate.SizeBytes != 42 || !candidate.MTime.Equal(now) || candidate.Kind != "source" {
 		t.Fatalf("availability candidate = %+v", candidate)
 	}
-	if staleCandidate, ok := candidates["d/stale.flac"]; !ok || staleCandidate.PositionID != stalePositionID || staleCandidate.VariantID != staleVariantID {
+	if staleCandidate, ok := candidates["d/stale.flac"]; !ok || staleCandidate.PositionID != stalePositionID || !staleCandidate.VariantID.Equal(&staleVariantID) {
 		t.Fatalf("stale availability candidate = %+v", staleCandidate)
 	}
 }

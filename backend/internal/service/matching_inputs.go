@@ -23,20 +23,20 @@ type MatchingSearchKeys = catalog.SearchKeys
 // MatchingAcoustIDKey scopes a fingerprint result to the exact candidate
 // recording that the provider matched.
 type MatchingAcoustIDKey struct {
-	FileID      uuid.UUID
+	FileID      domain.MediaVariantID
 	RecordingID string
 }
 
 // MatchingInput is one file/release/recording edge projected from saved
 // evidence. It contains no selected assignment or filesystem-derived data.
 type MatchingInput struct {
-	FileID               uuid.UUID
-	CaptureAnalysisID    uuid.UUID
-	CaptureIdentity      string
-	MetadataWinner       *uuid.UUID
-	ProbeWinner          *uuid.UUID
-	ProbeResult          []byte
-	SourceSHA256         *domain.MediaVariantID
+	FileID            domain.MediaVariantID
+	CaptureAnalysisID uuid.UUID
+	CaptureIdentity   string
+	MetadataWinner    *uuid.UUID
+	ProbeWinner       *uuid.UUID
+	ProbeResult       []byte
+
 	Fingerprint          *string
 	FingerprintWinner    *uuid.UUID
 	Diagnostics          []IncomingGroupingDiagnostic
@@ -55,7 +55,7 @@ type MatchingInput struct {
 type matchingScoringOptions struct {
 	acceptedPublication     bool
 	releaseReader           catalogdb.ReleaseReader
-	searchKeys              map[uuid.UUID]MatchingSearchKeys
+	searchKeys              map[domain.MediaVariantID]MatchingSearchKeys
 	acoustIDScores          map[MatchingAcoustIDKey]float64
 	recordingArtists        map[string][]string
 	ignoreCompilationCredit bool
@@ -66,7 +66,7 @@ type matchingScoringOptions struct {
 func BuildLayoutMatchingInputs(
 	captures []persistence.IncomingGroupingCapture,
 	snapshot persistence.ProviderMatchingSnapshot,
-	searchKeys map[uuid.UUID]MatchingSearchKeys,
+	searchKeys map[domain.MediaVariantID]MatchingSearchKeys,
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 ) ([]MatchingInput, error) {
 	return buildMatchingInputs(captures, snapshot, matchingScoringOptions{
@@ -268,8 +268,8 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 				inputs = append(inputs, MatchingInput{
 					FileID: file.VariantID, CaptureAnalysisID: file.CaptureAnalysisID, CaptureIdentity: file.CaptureIdentity,
 					MetadataWinner: cloneUUID(capture.MetadataWinner), ProbeWinner: cloneUUID(capture.ProbeWinner),
-					ProbeResult:  append([]byte(nil), capture.ProbeResult...),
-					SourceSHA256: capture.SourceSHA256, Fingerprint: cloneString(capture.Fingerprint),
+					ProbeResult:          append([]byte(nil), capture.ProbeResult...),
+					Fingerprint:          cloneString(capture.Fingerprint),
 					FingerprintWinner:    cloneUUID(capture.FingerprintWinner),
 					Diagnostics:          append([]IncomingGroupingDiagnostic(nil), mbidDiagnostics...),
 					SourceReleaseMBIDs:   append([]string(nil), matchingSourceMBIDList(fields["release_mbid"])...),
@@ -310,11 +310,11 @@ func cloneFloat(value *float64) *float64 {
 	return &copy
 }
 
-func matchingCaptureForFile(captures []persistence.IncomingGroupingCapture, id uuid.UUID) (persistence.IncomingGroupingCapture, error) {
+func matchingCaptureForFile(captures []persistence.IncomingGroupingCapture, id domain.MediaVariantID) (persistence.IncomingGroupingCapture, error) {
 	var selected *persistence.IncomingGroupingCapture
 	fingerprintConflict := false
 	for _, capture := range captures {
-		if capture.VariantID != id {
+		if !capture.VariantID.Equal(&id) {
 			continue
 		}
 		if selected == nil {
@@ -322,7 +322,7 @@ func matchingCaptureForFile(captures []persistence.IncomingGroupingCapture, id u
 			selected = &copy
 			continue
 		}
-		if !bytes.Equal(selected.ProbeResult, capture.ProbeResult) || !selected.SourceSHA256.Equal(capture.SourceSHA256) ||
+		if !bytes.Equal(selected.ProbeResult, capture.ProbeResult) ||
 			!reflect.DeepEqual(selected.MetadataWinner, capture.MetadataWinner) || !reflect.DeepEqual(selected.ProbeWinner, capture.ProbeWinner) ||
 			!reflect.DeepEqual(selected.CaptureAnalysisID, capture.CaptureAnalysisID) {
 			return persistence.IncomingGroupingCapture{}, fmt.Errorf("incoming variant has conflicting saved matching evidence")
@@ -394,7 +394,7 @@ func matchingSourceMBIDList(values []string) []string {
 	return valid
 }
 
-func matchingMBIDDiagnostics(fileID uuid.UUID, fields map[string][]string) []IncomingGroupingDiagnostic {
+func matchingMBIDDiagnostics(fileID domain.MediaVariantID, fields map[string][]string) []IncomingGroupingDiagnostic {
 	diagnostics := make([]IncomingGroupingDiagnostic, 0, 4)
 	for _, field := range []struct {
 		name string
@@ -402,10 +402,10 @@ func matchingMBIDDiagnostics(fileID uuid.UUID, fields map[string][]string) []Inc
 	}{{"release_mbid", "release"}, {"recording_mbid", "recording"}} {
 		valid, invalid := incomingMBIDs(fields[field.name])
 		if len(invalid) != 0 {
-			diagnostics = append(diagnostics, IncomingGroupingDiagnostic{VariantID: fileID, Code: "invalid_" + field.code + "_mbid", Values: append([]string(nil), invalid...)})
+			diagnostics = append(diagnostics, IncomingGroupingDiagnostic{VariantID: domain.MediaMember(fileID), Code: "invalid_" + field.code + "_mbid", Values: append([]string(nil), invalid...)})
 		}
 		if len(valid) > 1 {
-			diagnostics = append(diagnostics, IncomingGroupingDiagnostic{VariantID: fileID, Code: "multiple_" + field.code + "_mbids", Values: append([]string(nil), valid...)})
+			diagnostics = append(diagnostics, IncomingGroupingDiagnostic{VariantID: domain.MediaMember(fileID), Code: "multiple_" + field.code + "_mbids", Values: append([]string(nil), valid...)})
 		}
 	}
 	return diagnostics

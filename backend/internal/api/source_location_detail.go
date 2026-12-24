@@ -9,6 +9,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -36,12 +37,12 @@ type SourceLocationDetailResponse struct {
 
 	Root SourceLocationRootStateResponse `json:"root"`
 
-	MediaVariantID *uuid.UUID                     `json:"media_variant_id,omitempty"`
+	MediaVariantID *domain.MediaVariantID         `json:"media_variant_id,omitempty" pattern:"^[0-9a-f]{64}$"`
 	AnalysisState  string                         `json:"analysis_state" enum:"not_analyzed,analyzed"`
 	Result         *SourceTechnicalResultResponse `json:"result,omitempty"`
 
 	ActiveAnalysisOperationID *uuid.UUID                   `json:"active_analysis_operation_id,omitempty"`
-	SelectedProbeVariantID    *uuid.UUID                   `json:"selected_probe_variant_id,omitempty"`
+	SelectedProbeResultID     *uuid.UUID                   `json:"selected_probe_result_id,omitempty"`
 	ActiveFPCalcVersion       *string                      `json:"active_fpcalc_version,omitempty"`
 	Steps                     []SourceAnalysisStepResponse `json:"steps"`
 	MatchingEligible          bool                         `json:"matching_eligible"`
@@ -186,7 +187,7 @@ func sourceLocationDetailResponse(detail service.SourceLocationDetail) (SourceLo
 		SafeError:      detail.SafeError,
 		MediaVariantID: detail.MediaVariantID, AnalysisState: "not_analyzed",
 		ActiveAnalysisOperationID: detail.ActiveAnalysisOperationID,
-		SelectedProbeVariantID:    detail.SelectedProbeVariantID,
+		SelectedProbeResultID:     detail.SelectedProbeResultID,
 		ActiveFPCalcVersion:       detail.ActiveFPCalcVersion,
 		Steps:                     make([]SourceAnalysisStepResponse, 0, len(detail.Steps)),
 		MatchingEligible:          detail.MatchingEligible,

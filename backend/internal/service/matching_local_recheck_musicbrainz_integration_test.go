@@ -82,7 +82,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			analysis := uuid.New()
 			captures := []persistence.IncomingGroupingCapture{{
-				VariantID: uuid.New(), WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
+				VariantID: &domain.MediaVariantID{1}, WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
 				RelativePath: "album/song.flac", CaptureAnalysisID: &analysis, Ready: true, ProbeResult: []byte(matchingAudioProbe), Fingerprint: new("fp"),
 				Tags: []byte(fmt.Sprintf(`{"RELEASEMBID":[%q],"ALBUM":["Album"],"TITLE":["Song"],"TRACKNUMBER":["1"]}`, test.id)),
 			}}
@@ -191,7 +191,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 	analysis := uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
-		VariantID: uuid.New(), WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
+		VariantID: &domain.MediaVariantID{1}, WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(),
 		RelativePath: "album/song.flac", CaptureAnalysisID: &analysis, Ready: true, ProbeResult: []byte(matchingAudioProbe), Fingerprint: new("fp"),
 		Tags: []byte(`{"ALBUM":["Album"]}`),
 	}}

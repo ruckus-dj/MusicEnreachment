@@ -64,8 +64,7 @@ func TestPublicationReconciliationListenerCommittedRequestPostgreSQL(t *testing.
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()); err != nil {
 		t.Fatal(err)
 	}
 

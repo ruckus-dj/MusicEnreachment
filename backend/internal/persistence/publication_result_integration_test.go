@@ -6,13 +6,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -111,25 +111,11 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
 	repository := NewSetupManagerRepository(f.db)
-	digest := sha256.Sum256([]byte("original source"))
-	// Seed only durable evidence. No location, analysis work or source selection
-	// can supply a capture once publication history is gone.
-	if _, err := f.db.NewRaw(`WITH frozen AS (
-		UPDATE track_publication_attempt SET matching_confidence=0,
-			frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
-		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
-	), variant AS (
-		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-		SELECT (audio->>'media_variant_id')::uuid,(audio->>'size_bytes')::bigint,?,now(),'sha256' FROM frozen RETURNING source_sha256,size_bytes
-	), observation AS (
-		INSERT INTO media_probe_result(id,size_bytes,source_sha256,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
-		SELECT (audio->>'probe_result_id')::uuid,size_bytes,source_sha256,audio->>'ffprobe_version',
-			'{"format":{"duration":"42"}}',(audio->>'analysis_policy_version')::integer,'{}',now()
-		FROM frozen CROSS JOIN variant
-	)
-	INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
-	SELECT ?,?,source_sha256,'{"TITLE":["Original title"]}','{}',now() FROM variant`,
-		digest[:], f.guard.OperationID, digest[:], uuid.New(), uuid.New()).Exec(ctx); err != nil {
+	var digest domain.MediaVariantID
+	if err := f.db.NewRaw(`WITH frozen AS (
+ UPDATE track_publication_attempt SET matching_confidence=0 WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
+ ) INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+ SELECT ?,?,decode(audio->>'media_variant_id','hex'),'{"TITLE":["Original title"]}','{}',now() FROM frozen RETURNING source_sha256`, f.guard.OperationID, uuid.New(), uuid.New()).Scan(ctx, &digest); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
@@ -241,21 +227,18 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	// The digest exists and has the correct size, but belongs to another variant.
 	digest := sha256.Sum256([]byte("other source"))
 	if _, err := f.db.ExecContext(ctx, `WITH frozen AS (
-		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,media_variant_id}',to_jsonb(encode(?::bytea,'hex')))
 		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
-	), probe AS (
-		INSERT INTO media_probe_result(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
-		SELECT (audio->>'probe_result_id')::uuid,(audio->>'size_bytes')::bigint,
-			audio->>'ffprobe_version','{}',(audio->>'analysis_policy_version')::integer,'{}',now() FROM frozen
 	)
-	INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-	SELECT ?, (audio->>'size_bytes')::bigint, ?, now(),'SHA-256' FROM frozen`, digest[:], f.guard.OperationID, uuid.New(), digest[:]); err != nil {
+	INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+	SELECT (audio->>'size_bytes')::bigint, ?, now(),'SHA-256' FROM frozen`, digest[:], f.guard.OperationID, digest[:]); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := NewSetupManagerRepository(f.db).CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("settled with another variant's digest: %v, %v", ok, err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=frozen_inputs #- '{audio,source_sha256}' WHERE operation_id=?`, f.guard.OperationID); err != nil {
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt a SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,media_variant_id}',to_jsonb(encode(p.source_sha256,'hex')))
+ FROM media_probe_result p WHERE a.operation_id=? AND p.id=(a.frozen_inputs #>> '{audio,probe_result_id}')::uuid`, f.guard.OperationID); err != nil {
 		t.Fatal(err)
 	}
 	var generation uuid.UUID
@@ -333,7 +316,7 @@ func PublicationCapturesAcrossRootRemoval(t *testing.T, db *bun.DB, audio Public
 	input := publicationInputsFixture(t, "audio")
 	input.Audio.WorkID, input.Audio.MediaVariantID, input.Audio.ProbeResultID = audio.WorkID, audio.MediaVariantID, audio.ProbeResultID
 	input.Audio.RootID, input.Audio.LocationID = audio.RootID, audio.LocationID
-	input.Audio.SourceSHA256, input.Audio.SizeBytes = hex.EncodeToString(digest[:]), before.SizeBytes
+	input.Audio.SizeBytes = before.SizeBytes
 	input.Audio.FFProbeVersion, input.Audio.AnalysisPolicyVersion = *before.ProbeVersion, *before.ProbePolicy
 	if _, err := db.ExecContext(ctx, "UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?", string(mustJSON(input)), f.guard.OperationID); err != nil {
 		t.Fatal(err)

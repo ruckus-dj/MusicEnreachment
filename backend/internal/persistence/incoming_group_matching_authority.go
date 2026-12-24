@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -21,11 +22,11 @@ type IncomingGroupMatchingAuthority struct {
 }
 
 type IncomingGroupUnlinkResult struct {
-	GroupID           uuid.UUID   `json:"group_id"`
-	Mode              string      `json:"mode"`
-	AuthorityRevision int64       `json:"authority_revision"`
-	GroupRevision     string      `json:"group_revision"`
-	RemovedSourceIDs  []uuid.UUID `json:"removed_source_ids"`
+	GroupID           uuid.UUID               `json:"group_id"`
+	Mode              string                  `json:"mode"`
+	AuthorityRevision int64                   `json:"authority_revision"`
+	GroupRevision     string                  `json:"group_revision"`
+	RemovedSourceIDs  []domain.MediaVariantID `json:"removed_source_ids"`
 }
 
 type IncomingGroupReturnAutomaticResult struct {
@@ -102,24 +103,24 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 	groupID uuid.UUID,
 	expectedGroupRevision string,
 	expectedAuthorityRevision int64,
-	sourceIDs []uuid.UUID,
+	sourceIDs []domain.MediaVariantID,
 	requestID uuid.UUID,
 ) (IncomingGroupUnlinkResult, error) {
 	if repository == nil || groupID == uuid.Nil || expectedGroupRevision == "" || expectedAuthorityRevision < 0 || requestID == uuid.Nil || len(sourceIDs) == 0 {
 		return IncomingGroupUnlinkResult{}, errors.New("unlink matching intent is incomplete")
 	}
-	canonicalIDs := append([]uuid.UUID(nil), sourceIDs...)
+	canonicalIDs := append([]domain.MediaVariantID(nil), sourceIDs...)
 	sort.Slice(canonicalIDs, func(i, j int) bool { return canonicalIDs[i].String() < canonicalIDs[j].String() })
 	for i, id := range canonicalIDs {
-		if id == uuid.Nil || i > 0 && id == canonicalIDs[i-1] {
+		if i > 0 && id == canonicalIDs[i-1] {
 			return IncomingGroupUnlinkResult{}, errors.New("unlink source identities are invalid")
 		}
 	}
 	intent, err := json.Marshal(struct {
-		GroupID           uuid.UUID   `json:"group_id"`
-		GroupRevision     string      `json:"group_revision"`
-		AuthorityRevision int64       `json:"authority_revision"`
-		SourceIDs         []uuid.UUID `json:"source_ids"`
+		GroupID           uuid.UUID               `json:"group_id"`
+		GroupRevision     string                  `json:"group_revision"`
+		AuthorityRevision int64                   `json:"authority_revision"`
+		SourceIDs         []domain.MediaVariantID `json:"source_ids"`
 	}{groupID, expectedGroupRevision, expectedAuthorityRevision, canonicalIDs})
 	if err != nil {
 		return IncomingGroupUnlinkResult{}, err
@@ -165,11 +166,11 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 		}
 		// Group member identities may be work IDs or SHA-coalesced media IDs.
 		// Locations retain the actual work IDs for both forms of grouping.
-		var memberMediaIDs []uuid.UUID
+		var memberMediaIDs []domain.MediaVariantID
 		if err := tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id IN (?) ORDER BY media_variant_id FOR SHARE`, bun.List(memberWorkIDs)).Scan(ctx, &memberMediaIDs); err != nil {
 			return fmt.Errorf("unlink matching: resolve current member identities: %w", err)
 		}
-		memberSet := make(map[uuid.UUID]bool, len(memberMediaIDs))
+		memberSet := make(map[domain.MediaVariantID]bool, len(memberMediaIDs))
 		for _, member := range memberMediaIDs {
 			memberSet[member] = true
 		}
@@ -200,7 +201,7 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 				return fmt.Errorf("unlink matching: %w", err)
 			}
 		}
-		var removed []uuid.UUID
+		var removed []domain.MediaVariantID
 		for _, sourceID := range canonicalIDs {
 			if _, err := deleteTrackSources(ctx, tx, `DELETE FROM track_source WHERE media_variant_id=? AND decision_method='manual'`, sourceID); err != nil {
 				return fmt.Errorf("unlink matching: remove manual source association: %w", err)
@@ -307,7 +308,7 @@ func (repository *IncomingMatchCandidateRepository) ReturnIncomingGroupMatchingT
 	return result, err
 }
 
-func lockIncomingGroupMatchingAuthoritySourceLinks(ctx context.Context, tx bun.Tx, ids []uuid.UUID) error {
+func lockIncomingGroupMatchingAuthoritySourceLinks(ctx context.Context, tx bun.Tx, ids []domain.MediaVariantID) error {
 	if len(ids) == 0 {
 		return nil
 	}

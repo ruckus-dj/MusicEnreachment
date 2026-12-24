@@ -12,6 +12,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -251,16 +252,16 @@ func reconcileTestSnapshot(t *testing.T, groups map[uuid.UUID]string, _ []uuid.U
 	t.Helper()
 	snapshot := persistence.IncomingMatchingReconcileSnapshot{}
 	for groupID, artist := range groups {
-		memberID := uuid.New()
+		memberID := domain.MediaVariantID{1}
 		tags := `{"ARTIST":["` + artist + `"]}`
 		if artist == "" {
 			tags = `{}`
 		}
-		capture := persistence.IncomingGroupingCapture{VariantID: memberID, CaptureAnalysisID: reconcileUUIDPointer(uuid.New()), Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"), Tags: json.RawMessage(tags)}
+		capture := persistence.IncomingGroupingCapture{VariantID: &memberID, CaptureAnalysisID: reconcileUUIDPointer(uuid.New()), Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"), Tags: json.RawMessage(tags)}
 		snapshot.Groups = append(snapshot.Groups, persistence.IncomingMatchingReconcileGroup{
-			Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: []uuid.UUID{memberID}},
+			Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 			Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-			MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+			MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 		})
 	}
 	return snapshot

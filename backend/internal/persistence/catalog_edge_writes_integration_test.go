@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -202,8 +203,8 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 		before = after
 	}
 
-	variant := uuid.New()
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
+	variant := domain.MediaVariantID{1}
+	exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variant)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), track, variant)
 	exec(`UPDATE track_source SET selected=true WHERE track_id=?`, track)
 	write(releasePositionMutation, `UPDATE release_track SET medium=1, position=2, metadata='{"test":true}' WHERE id=?`, position)

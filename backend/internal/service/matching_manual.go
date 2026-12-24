@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -21,26 +22,26 @@ type matchingManualRepository interface {
 }
 
 type MatchingManualAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
-	Medium          int       `json:"medium"`
-	Position        int       `json:"position"`
-	TitleOverride   *string   `json:"title_override,omitempty"`
-	ArtistOverrides *[]string `json:"artist_overrides,omitempty"`
+	FileMemberID    *domain.MediaVariantID `json:"file_member_id" pattern:"^[0-9a-f]{64}$"`
+	ProviderTrackID uuid.UUID              `json:"provider_track_id"`
+	Medium          int                    `json:"medium"`
+	Position        int                    `json:"position"`
+	TitleOverride   *string                `json:"title_override,omitempty"`
+	ArtistOverrides *[]string              `json:"artist_overrides,omitempty"`
 }
 
 type MatchingManualMember struct {
-	FileMemberID uuid.UUID                 `json:"file_member_id"`
+	FileMemberID domain.MediaVariantID     `json:"file_member_id"`
 	Locations    []string                  `json:"locations"`
 	Assignment   *MatchingManualAssignment `json:"assignment,omitempty"`
 }
 
 // MatchingConfirmedSource identifies the exact library link saved by confirmation.
 type MatchingConfirmedSource struct {
-	FileMemberID   uuid.UUID `json:"file_member_id"`
-	PositionID     uuid.UUID `json:"position_id"`
-	TrackSourceID  uuid.UUID `json:"track_source_id"`
-	MediaVariantID uuid.UUID `json:"media_variant_id"`
+	FileMemberID   domain.MediaVariantID `json:"file_member_id"`
+	PositionID     uuid.UUID             `json:"position_id"`
+	TrackSourceID  uuid.UUID             `json:"track_source_id"`
+	MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
 }
 
 func matchingConfirmedSources(sources []persistence.MatchingConfirmedSource) []MatchingConfirmedSource {
@@ -59,7 +60,7 @@ type MatchingManualPreview struct {
 	LocalReleaseID     uuid.UUID                 `json:"local_release_id,omitempty"`
 	PreviewDigest      string                    `json:"preview_digest"`
 	Members            []MatchingManualMember    `json:"members"`
-	OmittedMemberIDs   []uuid.UUID               `json:"omitted_member_ids"`
+	OmittedMemberIDs   []domain.MediaVariantID   `json:"omitted_member_ids"`
 	ConfirmedSources   []MatchingConfirmedSource `json:"confirmed_sources,omitempty"`
 }
 
@@ -107,14 +108,14 @@ func validateMatchingManualRequest(groupID uuid.UUID, revision string, releaseID
 		return nil, fmt.Errorf("%w: group, evaluation revision, and provider release are required", ErrMatchingManualInvalid)
 	}
 	canonical := make([]persistence.MatchingManualAssignment, 0, len(assignments))
-	seenMembers := make(map[uuid.UUID]bool, len(assignments))
+	seenMembers := make(map[domain.MediaVariantID]bool, len(assignments))
 	titles := make(map[uuid.UUID]*string)
 	artists := make(map[uuid.UUID]*[]string)
 	for _, assignment := range assignments {
-		if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || assignment.Medium < 1 || assignment.Position < 1 || seenMembers[assignment.FileMemberID] {
+		if assignment.FileMemberID == nil || assignment.ProviderTrackID == uuid.Nil || assignment.Medium < 1 || assignment.Position < 1 || seenMembers[*assignment.FileMemberID] {
 			return nil, fmt.Errorf("%w: assignments must name unique members and valid positions", ErrMatchingManualInvalid)
 		}
-		seenMembers[assignment.FileMemberID] = true
+		seenMembers[*assignment.FileMemberID] = true
 		if assignment.TitleOverride != nil {
 			if previous, ok := titles[assignment.ProviderTrackID]; ok && *previous != *assignment.TitleOverride {
 				return nil, fmt.Errorf("%w: conflicting overrides for provider track", ErrMatchingManualInvalid)
@@ -127,7 +128,7 @@ func validateMatchingManualRequest(groupID uuid.UUID, revision string, releaseID
 			}
 			artists[assignment.ProviderTrackID] = assignment.ArtistOverrides
 		}
-		canonical = append(canonical, persistence.MatchingManualAssignment{FileMemberID: assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID, Medium: assignment.Medium, Position: assignment.Position, TitleOverride: copyManualString(assignment.TitleOverride), ArtistOverrides: copyManualStrings(assignment.ArtistOverrides)})
+		canonical = append(canonical, persistence.MatchingManualAssignment{FileMemberID: *assignment.FileMemberID, ProviderTrackID: assignment.ProviderTrackID, Medium: assignment.Medium, Position: assignment.Position, TitleOverride: copyManualString(assignment.TitleOverride), ArtistOverrides: copyManualStrings(assignment.ArtistOverrides)})
 	}
 	sort.Slice(canonical, func(i, j int) bool { return canonical[i].FileMemberID.String() < canonical[j].FileMemberID.String() })
 	return canonical, nil
@@ -169,7 +170,7 @@ func matchingManualResult(value persistence.MatchingManualPreview) MatchingManua
 	result := MatchingManualPreview{GroupID: value.GroupID, EvaluationRevision: value.EvaluationRevision,
 		ProviderReleaseID: value.ProviderReleaseID, LocalReleaseID: value.LocalReleaseID,
 		PreviewDigest: value.PreviewDigest, Members: make([]MatchingManualMember, 0, len(value.Members)),
-		OmittedMemberIDs: append([]uuid.UUID{}, value.OmittedMemberIDs...),
+		OmittedMemberIDs: append([]domain.MediaVariantID{}, value.OmittedMemberIDs...),
 		ConfirmedSources: matchingConfirmedSources(value.ConfirmedSources)}
 	result.SelectedRelease = MatchingReviewRelease{
 		ProviderReleaseID: value.SelectedRelease.ProviderReleaseID,
@@ -187,7 +188,7 @@ func matchingManualResult(value persistence.MatchingManualPreview) MatchingManua
 	for _, member := range value.Members {
 		item := MatchingManualMember{FileMemberID: member.FileMemberID, Locations: append([]string{}, member.Locations...)}
 		if member.Assignment != nil {
-			assignment := MatchingManualAssignment{FileMemberID: member.Assignment.FileMemberID, ProviderTrackID: member.Assignment.ProviderTrackID, Medium: member.Assignment.Medium, Position: member.Assignment.Position, TitleOverride: copyManualString(member.Assignment.TitleOverride), ArtistOverrides: copyManualStrings(member.Assignment.ArtistOverrides)}
+			assignment := MatchingManualAssignment{FileMemberID: &member.Assignment.FileMemberID, ProviderTrackID: member.Assignment.ProviderTrackID, Medium: member.Assignment.Medium, Position: member.Assignment.Position, TitleOverride: copyManualString(member.Assignment.TitleOverride), ArtistOverrides: copyManualStrings(member.Assignment.ArtistOverrides)}
 			item.Assignment = &assignment
 		}
 		result.Members = append(result.Members, item)

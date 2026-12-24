@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -112,7 +113,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 		t.Skip("layout stage test uses exact scoring helpers")
 	}
 	root := uuid.New()
-	files := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	files := []domain.MediaVariantID{{1}, {2}, {3}}
 	captures := make([]persistence.IncomingGroupingCapture, 0, len(files))
 	for index, id := range files {
 		captures = append(captures, matchingLayoutIncomingCapture(id, root, index+1))
@@ -134,7 +135,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 		tagEvidence := make([]map[string]any, 0, len(captures))
 		for _, capture := range captures {
 			location := persistence.IncomingGroupingMemberLocation{
-				VariantID: capture.VariantID, RootID: capture.RootID, WorkID: capture.WorkID,
+				VariantID: capture.MemberID(), RootID: capture.RootID, WorkID: capture.WorkID,
 				LocationID: capture.LocationID, RelativePath: capture.RelativePath,
 				ConfiguredPath: capture.ConfiguredPath, InventoryPath: capture.InventoryPath,
 				SizeBytes: capture.SizeBytes, Mtime: capture.Mtime,
@@ -203,7 +204,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 		if len(stage.Assignments) != 2 || len(stage.Decision.Choices) != 2 {
 			t.Fatalf("assignments = %#v choices = %#v", stage.Assignments, stage.Decision.Choices)
 		}
-		assigned := make(map[uuid.UUID]bool, len(stage.Assignments))
+		assigned := make(map[domain.MediaVariantID]bool, len(stage.Assignments))
 		for _, assignment := range stage.Assignments {
 			assigned[assignment.FileMemberID] = true
 		}
@@ -249,11 +250,11 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 }
 
 func TestEvaluateMatchingSnapshotEnablesSplitOnlyForV2Layouts(t *testing.T) {
-	files := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	files := []domain.MediaVariantID{{1}, {2}, {3}}
 	root := uuid.New()
 	captures := make([]persistence.IncomingGroupingCapture, 0, len(files))
 	groupingFiles := make([]IncomingFile, 0, len(files))
-	members := make([]uuid.UUID, 0, len(files))
+	members := make([]domain.MediaVariantID, 0, len(files))
 	for index, id := range files {
 		capture := matchingLayoutIncomingCapture(id, root, index+1)
 		captures = append(captures, capture)
@@ -273,12 +274,12 @@ func TestEvaluateMatchingSnapshotEnablesSplitOnlyForV2Layouts(t *testing.T) {
 		Source:   persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Namespace: "mb", Endpoint: "https://mb.example", ConfigurationIdentity: "config"},
 		Releases: []catalogdb.MatchingRelease{release},
 	}
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: members}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers(members)}
 	threshold := 0.5
 	base := MatchingEvaluationSnapshot{
 		Grouping: IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{group}, Files: groupingFiles},
 		Captures: captures, Provider: provider, RequestedGroupIDs: []uuid.UUID{group.ID},
-		ReleaseKeysByFile: map[uuid.UUID][]string{}, SearchKeysByFile: map[uuid.UUID]MatchingSearchKeys{},
+		ReleaseKeysByFile: map[domain.MediaVariantID][]string{}, SearchKeysByFile: map[domain.MediaVariantID]MatchingSearchKeys{},
 		allowMissingSearchKeys: true, layoutThreshold: &threshold,
 	}
 	for _, id := range members {
@@ -322,8 +323,8 @@ func TestEvaluateMatchingSnapshotEnablesSplitOnlyForV2Layouts(t *testing.T) {
 
 func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 	root := uuid.New()
-	files := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
-	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: files}
+	files := []domain.MediaVariantID{{1}, {2}, {3}}
+	group := IncomingGroup{ID: uuid.New(), Revision: "group-r1", Members: domain.MediaMembers(files)}
 	members := make([]persistence.IncomingMatchMemberFence, 0, len(files))
 	groupingFiles := make([]IncomingFile, 0, len(files))
 	for _, id := range files {
@@ -436,10 +437,10 @@ func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 	})
 }
 
-func matchingLayoutIncomingCapture(id, root uuid.UUID, position int) persistence.IncomingGroupingCapture {
+func matchingLayoutIncomingCapture(id domain.MediaVariantID, root uuid.UUID, position int) persistence.IncomingGroupingCapture {
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
-		VariantID: id, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
+		VariantID: &id, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
 		CaptureAnalysisID: &analysisID, Ready: true, Fingerprint: new("fp"),
 		RelativePath: fmt.Sprintf("%s.flac", id), ConfiguredPath: "/music", InventoryPath: "/music",
 		Mtime: time.Unix(1, 0),
@@ -466,7 +467,7 @@ func matchingLayoutIncomingRelease(key string, positions int, fields string) cat
 	return release
 }
 
-func matchingLayoutIncomingExactEdge(file uuid.UUID, release string, position int) MatchingInput {
+func matchingLayoutIncomingExactEdge(file domain.MediaVariantID, release string, position int) MatchingInput {
 	edge := experimentLayoutEdge(file, release, 0, position, .9, .9)
 	edge.AssignmentScore.Factors = []matching.MatchingFactor{{
 		Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1,

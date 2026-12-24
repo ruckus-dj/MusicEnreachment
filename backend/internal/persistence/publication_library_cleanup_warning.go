@@ -104,7 +104,7 @@ func readLibraryPublicationSourceCleanupWarningsTx(ctx context.Context, tx bun.I
 			continue
 		}
 		var frozen publicationSourceCleanupSnapshot
-		if decodeStrictJSON(row.Snapshot, &frozen) != nil || frozen.Version != 1 || frozen.WorkID != row.OwnerWork || frozen.SourceRootID != row.OwnerRootID || frozen.SourceLocationID != row.OwnerLocation || frozen.MediaVariantID == uuid.Nil || strings.TrimSpace(frozen.RelativePath) == "" || len(frozen.SourceLinks) == 0 {
+		if decodeStrictJSON(row.Snapshot, &frozen) != nil || frozen.Version != 1 || frozen.WorkID != row.OwnerWork || frozen.SourceRootID != row.OwnerRootID || frozen.SourceLocationID != row.OwnerLocation || strings.TrimSpace(frozen.RelativePath) == "" || len(frozen.SourceLinks) == 0 {
 			continue
 		}
 		linksMatch := true

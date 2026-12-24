@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"maps"
 	"slices"
@@ -12,11 +13,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// MatchingControl holds only a multiset of row digests. Each row includes its
-// own identity and references, so swapping assignments preserves neither key.
-// No query order, collection payload, or score matrix is retained.
+// MatchingControl retains digest multisets only. Snapshot facts include row
+// identities, while content uses source bytes and catalogue keys across runs.
 type MatchingControl struct {
-	facts map[controlFact]int
+	facts   map[controlFact]int
+	content map[controlFact]int
 }
 
 type controlFact struct {
@@ -24,15 +25,30 @@ type controlFact struct {
 	digest [32]byte
 }
 
+// Equal compares files, decisions and applied positions across installations.
 func (c MatchingControl) Equal(other MatchingControl) bool {
-	return c.facts != nil && other.facts != nil && maps.Equal(c.facts, other.facts)
+	return c.content != nil && other.content != nil && maps.Equal(c.content, other.content)
+}
+
+// SameSnapshot also detects changes in internal identities and execution state.
+func (c MatchingControl) SameSnapshot(other MatchingControl) bool {
+	return c.Equal(other) && c.facts != nil && other.facts != nil && maps.Equal(c.facts, other.facts)
+}
+
+func (c MatchingControl) inventory(kind string) map[controlFact]int {
+	switch kind {
+	case "variant", "file_content", "decision_content", "position_content", "catalog_policy":
+		return c.content
+	default:
+		return c.facts
+	}
 }
 
 // Count is for in-process checks only. Evaluation, acquisition and application
 // observations are independent, not a partition of the current groups.
 func (c MatchingControl) Count(kind string) int {
 	n := 0
-	for fact, count := range c.facts {
+	for fact, count := range c.inventory(kind) {
 		if fact.kind == kind {
 			n += count
 		}
@@ -43,7 +59,7 @@ func (c MatchingControl) Count(kind string) int {
 // ReadMatchingControl opens a fresh snapshot on every call. Do not retry
 // missing inputs, resolve them over HTTP, or substitute a newer evaluation.
 func ReadMatchingControl(ctx context.Context, db *bun.DB) (MatchingControl, error) {
-	c := MatchingControl{facts: make(map[controlFact]int)}
+	c := MatchingControl{facts: make(map[controlFact]int), content: make(map[controlFact]int)}
 	err := db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var ok bool
 		if err := tx.NewRaw(`SELECT current_setting('transaction_read_only')='on'
@@ -86,7 +102,7 @@ func (c MatchingControl) readFacts(ctx context.Context, tx bun.Tx, kind, query s
 		if len(digest) != 32 {
 			return errors.New("invalid matching control digest")
 		}
-		c.facts[controlFact{kind, [32]byte(digest)}]++
+		c.inventory(kind)[controlFact{kind, [32]byte(digest)}]++
 	}
 	return rows.Err()
 }
@@ -94,7 +110,7 @@ func (c MatchingControl) readFacts(ctx context.Context, tx bun.Tx, kind, query s
 var controlQueries = []struct{ kind, query string }{
 	{"root", `SELECT id,configured_path,inventory_path,processing_mode FROM source_root`},
 	{"file", `SELECT id,source_root_id,relative_path,size_bytes,mtime,probe_status,media_variant_id FROM source_location`},
-	{"variant", `SELECT id,size_bytes,source_sha256 FROM media_variant`},
+	{"variant", `SELECT source_sha256,size_bytes FROM media_variant`},
 	{"probe", `SELECT id,size_bytes,source_sha256,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,audio_stream_count FROM media_probe_result`},
 	{"work", `SELECT id,location_id,current_location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,invalidated_at FROM source_analysis_work`},
 	{"analysis", `SELECT work_id,step,state,success_sha_variant_id,success_probe_result_id,success_metadata_result_id FROM source_analysis_step`},
@@ -127,6 +143,8 @@ var controlQueries = []struct{ kind, query string }{
 	{"canonical_dependency", `SELECT * FROM incoming_match_canonical_dependency`},
 
 	// Catalogue identities, source-specific full cards, credits and positions.
+	{"catalog_policy", `SELECT code,priority,enabled FROM catalog_policy`},
+	{"metadata_edition", `SELECT release_id,position_id,provider_id,provider_release_id,pinned,admitted FROM metadata_edition`},
 	{"provider", `SELECT id,code FROM provider`},
 	{"source", `SELECT id,provider_id,namespace,configuration_identity FROM provider_source`},
 	{"card", `SELECT provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,raw_source,complete,authority,content_revision FROM provider_source_entity`},
@@ -176,6 +194,38 @@ var controlQueries = []struct{ kind, query string }{
 		FROM track_publication_attempt a LEFT JOIN operation o ON o.id=a.operation_id`},
 	{"publication_receipt", `SELECT * FROM publication_result_receipt`},
 	{"publication", `SELECT * FROM track_publication`},
+
+	{"file_content", `SELECT r.configured_path,l.relative_path,l.size_bytes,l.media_variant_id
+		FROM source_location l JOIN source_root r ON r.id=l.source_root_id`},
+	{"decision_content", `SELECT p.code,e.canonical_review_stale,d->>'outcome' AS outcome,
+		d->'selected_release'->>'provider_release_key' AS edition,
+		ARRAY(SELECT m.file_member_id FROM incoming_match_evaluation_member m
+			WHERE m.group_id=e.group_id ORDER BY m.file_member_id) AS members,
+		ARRAY(SELECT jsonb_build_array(a->>'file_member_id',a->'medium',a->'position')
+			FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d->'assignments')='array'
+				THEN d->'assignments' ELSE '[]'::jsonb END) a ORDER BY 1) AS assignments
+		FROM incoming_match_evaluation e JOIN provider p ON p.id=e.provider_id
+		CROSS JOIN LATERAL (SELECT e.evaluation_evidence->'evaluation_decision' AS d) decision`},
+
+	// Compare applied content independently of regenerated row IDs. Keep the
+	// accepted observation tied to its publication even after cache replacement.
+	{"position_content", `SELECT r.title AS album,t.title AS track,rec.title AS recording,
+		rt.medium,rt.position,rt.displayed_number,ts.media_variant_id,ts.selected,ts.compatible,
+		ARRAY(SELECT jsonb_build_array(p.code,b.binding_provider_key,e.position_id IS NOT NULL,e.pinned,e.admitted)
+			FROM provider_local_release b JOIN provider p ON p.id=b.provider_id
+			LEFT JOIN metadata_edition e ON e.release_id=b.local_release_id AND e.provider_id=b.provider_id
+				AND e.provider_release_id=b.provider_release_id AND (e.position_id IS NULL OR e.position_id=rt.id)
+			WHERE b.local_release_id=rt.release_id
+			ORDER BY p.code,b.binding_provider_key,e.position_id IS NOT NULL) AS editions,
+		ARRAY(SELECT jsonb_build_array(p.code,b.binding_provider_key)
+			FROM provider_local_recording b JOIN provider p ON p.id=b.provider_id
+			WHERE b.local_recording_id=rt.recording_id ORDER BY p.code,b.binding_provider_key) AS recordings,
+		pub.relative_path,pub.source_sha256,probe.ffprobe_json,probe.observed_tags,probe.audio_stream_count
+		FROM release_track rt JOIN local_release r ON r.id=rt.release_id
+		JOIN local_track t ON t.id=rt.track_id LEFT JOIN local_recording rec ON rec.id=rt.recording_id
+		LEFT JOIN track_source ts ON ts.track_id=rt.track_id
+		LEFT JOIN track_publication pub ON pub.position_id=rt.id
+		LEFT JOIN media_probe_result probe ON probe.id=pub.source_probe_result_id AND probe.source_sha256=pub.source_sha256`},
 }
 
 type controlEvaluation struct {
@@ -184,6 +234,7 @@ type controlEvaluation struct {
 	ProviderSourceID uuid.UUID
 	ResultKind       string
 	Outcome          string
+	Evidence         json.RawMessage
 	Artist           *CurrentArtistInputV1   `bun:"artist,type:jsonb"`
 	Fallback         *CurrentFallbackInputV1 `bun:"fallback,type:jsonb"`
 }
@@ -192,7 +243,9 @@ func (c MatchingControl) readEvaluations(ctx context.Context, tx bun.Tx) error {
 	var evaluations []controlEvaluation
 	if err := tx.NewRaw(`SELECT group_id,provider_id,provider_source_id,result_kind,
 		evaluation_evidence->'evaluation_decision'->>'outcome' AS outcome,
-		current_artist_input AS artist,current_fallback_input AS fallback FROM incoming_match_evaluation`).Scan(ctx, &evaluations); err != nil {
+		current_artist_input AS artist,current_fallback_input AS fallback,
+		CASE WHEN current_fallback_input->>'selected_stage_index' IS NOT NULL THEN evaluation_evidence END AS evidence
+		FROM incoming_match_evaluation`).Scan(ctx, &evaluations); err != nil {
 		return err
 	}
 	// Every decision in the comparison must also have a disposition.
@@ -216,22 +269,48 @@ func (e controlEvaluation) classify(ctx context.Context, tx bun.Tx) (string, err
 		// Provider fences do not establish the complete candidate inventory.
 		return "unknown", nil
 	case MatchingArtistCurrentResultKind:
-		if e.Artist == nil || e.Artist.ReleaseIDs == nil {
+		if e.Artist == nil || !validMatchingReleaseIDs(e.Artist.ReleaseIDs) {
 			return "unknown", nil
 		}
-		keys = e.Artist.ReleaseIDs
+		keys = slices.Clone(e.Artist.ReleaseIDs)
 	case MatchingFallbackCurrentResultKind:
-		if e.Fallback == nil {
+		f := e.Fallback
+		if f == nil || f.ScoredStages == nil || (e.Outcome == "unique") != (f.SelectedStageIndex != nil) {
 			return "unknown", nil
 		}
-		if e.Fallback.Completion == "no_query" {
+		if f.Completion == "no_query" && len(f.ScoredStages) == 0 && f.TerminalInventory == nil && f.SelectedStageIndex == nil {
 			return "no_query", nil
 		}
-		for _, stage := range e.Fallback.ScoredStages {
+		if len(f.ScoredStages) == 0 {
+			return "unknown", nil
+		}
+		for i, stage := range f.ScoredStages {
+			if !validMatchingReleaseIDs(stage.RankedReleaseIDs) || i > 0 && f.ScoredStages[i-1].StageIndex >= stage.StageIndex {
+				return "unknown", nil
+			}
 			keys = append(keys, stage.RankedReleaseIDs...)
 		}
-		if inventory := e.Fallback.TerminalInventory; inventory != nil {
+		// The selected release must first occur in the claimed scored stage.
+		if f.SelectedStageIndex != nil {
+			if _, err := currentFallbackScope(IncomingMatchEvaluationHeader{
+				GroupID: e.GroupID, ResultKind: e.ResultKind, CurrentFallbackInput: f, EvaluationEvidence: e.Evidence,
+			}); err != nil {
+				return "unknown", nil
+			}
+		}
+		switch f.Completion {
+		case "exhausted":
+			inventory := f.TerminalInventory
+			if inventory == nil || !validMatchingReleaseIDs(inventory.ReleaseIDs) || inventory.StageIndex != f.ScoredStages[len(f.ScoredStages)-1].StageIndex {
+				return "unknown", nil
+			}
 			keys = append(keys, inventory.ReleaseIDs...)
+		case "full_edition":
+			if f.TerminalInventory != nil || f.SelectedStageIndex == nil || len(keys) == 0 {
+				return "unknown", nil
+			}
+		default:
+			return "unknown", nil
 		}
 	default:
 		return "", errInvalidMatchingResultKind

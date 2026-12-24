@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -66,7 +67,6 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 	}
 	scan(root, localCandidates)
 	scan(foreignRoot, foreignCandidates)
-	exec(`UPDATE source_analysis_step SET state='failed',safe_error='Hash failed' WHERE state='pending'`)
 	groups := make([]persistence.IncomingGroupingGroup, 0, len(fixtures))
 	for _, f := range fixtures {
 		member := persistence.IncomingGroupingMemberLocation{
@@ -79,9 +79,10 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 			Scan(ctx, &member.LocationID, &member.WorkID); err != nil {
 			t.Fatal(err)
 		}
-		member.VariantID = member.WorkID
+		digest := seedSuccessfulSHA(t, db, &persistence.SourceAnalysisWork{ID: member.WorkID, LocationID: member.LocationID, SizeBytes: member.SizeBytes})
+		member.VariantID = domain.MediaMember(digest)
 		groups = append(groups, persistence.IncomingGroupingGroup{
-			ID: f.id, Revision: f.name, Members: []uuid.UUID{member.VariantID},
+			ID: f.id, Revision: f.name, Members: []domain.IncomingMemberID{member.VariantID},
 			Locations: []persistence.IncomingGroupingMemberLocation{member},
 		})
 	}

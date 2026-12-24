@@ -5,12 +5,12 @@ package persistence
 import (
 	"context"
 	"encoding/json"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -204,9 +204,8 @@ func TestPublicationBindingChangeCannotSupersedeFailedProviderRefresh(t *testing
 func seedBindingReconciliationCurrent(t *testing.T, repo *SetupManagerRepository, epoch, position, generation uuid.UUID) {
 	t.Helper()
 	audio := `{"version":1,"facts":{"stream_index":0,"codec":"mp3","channels":2,"channel_layout":"stereo","sample_rate":44100,"lossless":false,"container":"mp3","supported_source_container":true}}`
-	if _, err := repo.db.ExecContext(t.Context(), `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'track.mp3','{}',?::jsonb,'{}','{}',?,now())`,
+	if _, err := repo.db.ExecContext(t.Context(), testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.mp3','{}',?::jsonb,'{}','{}',?,now())`,
 		position, epoch, generation, audio, publication.QualityPolicyVersion); err != nil {
 		t.Fatal(err)
 	}

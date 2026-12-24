@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -19,9 +20,9 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	}
 	var input struct {
 		Files []struct {
-			FileMemberID uuid.UUID `json:"file_member_id"`
-			ReleaseKey   string    `json:"release_query_key"`
-			RecordingKey string    `json:"recording_query_key"`
+			FileMemberID domain.MediaVariantID `json:"file_member_id"`
+			ReleaseKey   string                `json:"release_query_key"`
+			RecordingKey string                `json:"recording_query_key"`
 		} `json:"files"`
 	}
 	if err := json.Unmarshal(evidence, &input); err != nil {
@@ -31,7 +32,7 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	for _, release := range review.Releases {
 		releaseKeys = append(releaseKeys, release.ReleaseID)
 	}
-	searchKeys := make(map[uuid.UUID]MatchingSearchKeys)
+	searchKeys := make(map[domain.MediaVariantID]MatchingSearchKeys)
 	cacheKeys := make([]string, 0, 2*len(input.Files))
 	for _, file := range input.Files {
 		searchKeys[file.FileMemberID] = MatchingSearchKeys{Release: file.ReleaseKey, Recording: file.RecordingKey}
@@ -52,7 +53,7 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	return scoreMatchingReview(review, captures, provider, searchKeys)
 }
 
-func scoreMatchingReview(review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[uuid.UUID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
+func scoreMatchingReview(review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[domain.MediaVariantID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
 	if !review.ProposalAvailable || len(review.Releases) == 0 {
 		return []MatchingReviewCandidate{}, nil
 	}
@@ -87,7 +88,7 @@ func matchingReviewCandidates(review MatchingReview, graph []catalogdb.MatchingR
 	byFileRelease := make(map[matchingGroupEdgeKey]int)
 	for _, edge := range edges {
 		release, ok := releases[edge.ReleaseID]
-		if !ok || !containsUUID(review.Members, edge.FileID) {
+		if !ok || !slices.Contains(review.Members, edge.FileID) {
 			continue
 		}
 		trackID := matchingGroupTrackID(graph, edge.ReleaseID, edge.Medium, edge.Track)

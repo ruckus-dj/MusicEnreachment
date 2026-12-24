@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
@@ -33,22 +34,31 @@ type PublicationSourceRepublishInput struct {
 // PublicationSourceAuthority distinguishes an explicitly absent authority
 // from a present authority revision.
 type PublicationSourceAuthority struct {
-	Present               bool      `json:"present"`
-	PositionID            uuid.UUID `json:"position_id,omitempty"`
-	Mode                  string    `json:"mode,omitempty"`
-	Revision              uuid.UUID `json:"revision,omitempty"`
-	PublicationEpoch      uuid.UUID `json:"publication_epoch,omitempty"`
-	PublicationGeneration uuid.UUID `json:"publication_generation,omitempty"`
-	SourceLocationID      uuid.UUID `json:"source_location_id,omitempty"`
-	MediaVariantID        uuid.UUID `json:"media_variant_id,omitempty"`
+	Present               bool                   `json:"present"`
+	PositionID            uuid.UUID              `json:"position_id,omitempty"`
+	Mode                  string                 `json:"mode,omitempty"`
+	Revision              uuid.UUID              `json:"revision,omitempty"`
+	PublicationEpoch      uuid.UUID              `json:"publication_epoch,omitempty"`
+	PublicationGeneration uuid.UUID              `json:"publication_generation,omitempty"`
+	SourceLocationID      uuid.UUID              `json:"source_location_id,omitempty"`
+	MediaVariantID        *domain.MediaVariantID `json:"media_variant_id,omitempty"`
+}
+
+func (authority PublicationSourceAuthority) equal(other PublicationSourceAuthority) bool {
+	if !authority.MediaVariantID.Equal(other.MediaVariantID) {
+		return false
+	}
+	// The plan and the admitted command are decoded independently.
+	authority.MediaVariantID, other.MediaVariantID = nil, nil
+	return authority == other
 }
 
 // PublicationRepublishAssociation ties the selected association to the frozen
 // audio location and canonical media variant.
 type PublicationRepublishAssociation struct {
-	ID             uuid.UUID `json:"id"`
-	LocationID     uuid.UUID `json:"location_id"`
-	MediaVariantID uuid.UUID `json:"media_variant_id"`
+	ID             uuid.UUID             `json:"id"`
+	LocationID     uuid.UUID             `json:"location_id"`
+	MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
 }
 
 // PublicationRepublishLyrics is the exact selected lyrics value or absence.
@@ -101,7 +111,7 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 	if err := input.SourceAuthority.Validate(input.Current.Generation); err != nil {
 		return err
 	}
-	if input.Association.ID == uuid.Nil || input.Association.LocationID == uuid.Nil || input.Association.LocationID != audio.LocationID || input.Association.MediaVariantID == uuid.Nil || input.Association.MediaVariantID != audio.MediaVariantID {
+	if input.Association.ID == uuid.Nil || input.Association.LocationID == uuid.Nil || input.Association.LocationID != audio.LocationID || input.Association.MediaVariantID != audio.MediaVariantID {
 		return errors.New("source republish requires a selected association identity")
 	}
 	if err := input.Lyrics.Validate(); err != nil {
@@ -163,12 +173,12 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 
 func (authority PublicationSourceAuthority) Validate(currentGeneration uuid.UUID) error {
 	if !authority.Present {
-		if authority.PositionID != uuid.Nil || authority.Mode != "" || authority.Revision != uuid.Nil || authority.PublicationEpoch != uuid.Nil || authority.PublicationGeneration != uuid.Nil || authority.SourceLocationID != uuid.Nil || authority.MediaVariantID != uuid.Nil {
+		if authority.PositionID != uuid.Nil || authority.Mode != "" || authority.Revision != uuid.Nil || authority.PublicationEpoch != uuid.Nil || authority.PublicationGeneration != uuid.Nil || authority.SourceLocationID != uuid.Nil || authority.MediaVariantID != nil {
 			return errors.New("absent source authority must not contain identity fields")
 		}
 		return nil
 	}
-	if authority.PositionID == uuid.Nil || authority.Revision == uuid.Nil || authority.PublicationEpoch == uuid.Nil || authority.PublicationGeneration == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil || authority.PublicationGeneration != currentGeneration || (authority.Mode != "manual" && authority.Mode != "automatic") {
+	if authority.MediaVariantID == nil || authority.PositionID == uuid.Nil || authority.Revision == uuid.Nil || authority.PublicationEpoch == uuid.Nil || authority.PublicationGeneration == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.PublicationGeneration != currentGeneration || (authority.Mode != "manual" && authority.Mode != "automatic") {
 		return errors.New("present source authority does not match its frozen publication baseline")
 	}
 	return nil
@@ -288,6 +298,10 @@ func validRepublishCoverFailure(value string) bool {
 
 func (input PublicationSourceRepublishInput) Clone() PublicationSourceRepublishInput {
 	input.Current = clonePublicationCurrentWitness(input.Current)
+	if id := input.SourceAuthority.MediaVariantID; id != nil {
+		value := *id
+		input.SourceAuthority.MediaVariantID = &value
+	}
 	if input.LyricsAuthority.Desired != nil {
 		field := *input.LyricsAuthority.Desired
 		field.Value = clonePublicationJSONValue(field.Value)

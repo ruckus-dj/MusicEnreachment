@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matchingfit"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
@@ -14,15 +15,15 @@ import (
 // member ID order. Callers validate the target and its duplicate observations
 // before using this representative view. Tags and corrections stay separate.
 func MatchingMembersFromCaptures(captures []IncomingGroupingCapture) []MatchingAcquisitionCapturedMember {
-	seen := make(map[uuid.UUID]bool)
+	seen := make(map[domain.MediaVariantID]bool)
 	members := make([]MatchingAcquisitionCapturedMember, 0, len(captures))
 	for _, capture := range captures {
-		if !capture.Ready || capture.CaptureAnalysisID == nil || seen[capture.VariantID] {
+		if capture.VariantID == nil || !capture.Ready || capture.CaptureAnalysisID == nil || seen[*capture.VariantID] {
 			continue
 		}
-		seen[capture.VariantID] = true
+		seen[*capture.VariantID] = true
 		members = append(members, MatchingAcquisitionCapturedMember{
-			MemberID: capture.VariantID, WorkID: capture.WorkID, CaptureAnalysisID: capture.CaptureAnalysisID,
+			MemberID: *capture.VariantID, WorkID: capture.WorkID, CaptureAnalysisID: capture.CaptureAnalysisID,
 			Tags: capture.Tags, TagEncoding: capture.TagEncoding,
 		})
 	}
@@ -64,11 +65,8 @@ func MatchingCapturedArtistFit(members []MatchingAcquisitionCapturedMember, arti
 	if strings.TrimSpace(artist) == "" {
 		return 0, false, nil
 	}
-	seen := make(map[uuid.UUID]bool, len(members))
+	seen := make(map[domain.MediaVariantID]bool, len(members))
 	for _, member := range members {
-		if member.MemberID == uuid.Nil {
-			continue
-		}
 		if seen[member.MemberID] {
 			return 0, false, fmt.Errorf("matching artist fit capture contains duplicate member id %q", member.MemberID)
 		}

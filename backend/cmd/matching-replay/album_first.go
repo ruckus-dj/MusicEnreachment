@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -89,7 +90,7 @@ func readAlbumFirst(dsn string) (report albumFirstReport) {
 	}
 	saved := make(map[uuid.UUID]decision)
 	err = persistence.ReadMatchingDiagnosticSnapshot(ctx, db, func(row persistence.MatchingDiagnosticDatabaseRow) {
-		members := make(map[uuid.UUID]struct{}, len(row.Members))
+		members := make(map[domain.MediaVariantID]struct{}, len(row.Members))
 		for _, id := range row.Members {
 			members[id] = struct{}{}
 		}
@@ -136,7 +137,7 @@ func (r *albumFirstReport) addGroup(
 	captures := make([]persistence.IncomingGroupingCapture, 0, len(group.Locations))
 	for _, location := range group.Locations {
 		capture, ok := byLocation[location.LocationID]
-		if !ok || capture.RootStale || capture.VariantID != location.VariantID ||
+		if !ok || capture.RootStale || capture.MemberID() != location.VariantID ||
 			capture.WorkID != location.WorkID || capture.RootID != location.RootID ||
 			capture.ConfiguredPath != location.ConfiguredPath || capture.InventoryPath != location.InventoryPath ||
 			capture.RelativePath != location.RelativePath || capture.SizeBytes != location.SizeBytes ||
@@ -166,12 +167,14 @@ func (r *albumFirstReport) addGroup(
 	var assigned int
 	if baseline.SelectedRelease != nil {
 		for _, id := range group.Members {
-			if _, ok := baseline.assignments[id]; ok {
+			media, confirmed := id.MediaID()
+			if _, ok := baseline.assignments[media]; confirmed && ok {
 				assigned++
 			}
 		}
 		for _, id := range group.UnreadyMembers {
-			if _, ok := baseline.assignments[id]; ok {
+			media, confirmed := id.MediaID()
+			if _, ok := baseline.assignments[media]; confirmed && ok {
 				assigned++
 			}
 		}

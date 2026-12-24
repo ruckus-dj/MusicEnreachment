@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -53,7 +54,7 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingReviewInputs(
 				return ErrIncomingMatchConflict
 			}
 		} else {
-			var evaluatedMembers []uuid.UUID
+			var evaluatedMembers []domain.MediaVariantID
 			if err := tx.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &evaluatedMembers); err != nil {
 				return fmt.Errorf("read matching review inputs: read evaluated members: %w", err)
 			}
@@ -137,13 +138,17 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingReviewInputs(
 }
 
 func readActiveReviewCaptures(ctx context.Context, tx bun.Tx, activity IncomingMembershipActivity) ([]IncomingGroupingCapture, error) {
-	ready := make(map[uuid.UUID]bool, len(activity.ActiveReady))
+	ready := make(map[domain.MediaVariantID]bool, len(activity.ActiveReady))
 	for _, member := range activity.ActiveReady {
 		ready[member] = true
 	}
 	locationIDs := make([]uuid.UUID, 0, len(activity.ActiveLocations))
 	for _, location := range activity.ActiveLocations {
-		if ready[location.VariantID] {
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		if ready[mediaID] {
 			locationIDs = append(locationIDs, location.LocationID)
 		}
 	}

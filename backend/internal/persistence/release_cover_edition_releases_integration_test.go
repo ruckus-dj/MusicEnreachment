@@ -4,9 +4,11 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -57,7 +59,7 @@ func TestReadLibraryReleaseIDsForMusicBrainzReleaseWithPostgreSQL(t *testing.T) 
 			if !withSource {
 				return nil
 			}
-			trackID, variantID := uuid.New(), uuid.New()
+			trackID, variantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 			if _, err := tx.NewRaw(`INSERT INTO local_track(id,title) VALUES (?, 'Track')`, trackID).Exec(ctx); err != nil {
 				return err
 			}
@@ -71,7 +73,7 @@ func TestReadLibraryReleaseIDsForMusicBrainzReleaseWithPostgreSQL(t *testing.T) 
 				uuid.New(), releaseID, trackID).Exec(ctx); err != nil {
 				return err
 			}
-			if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variantID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, variantID).Exec(ctx); err != nil {
 				return err
 			}
 			if _, err := tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method) VALUES (?,?,?,false,true,'manual')`,

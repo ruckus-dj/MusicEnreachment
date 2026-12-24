@@ -48,7 +48,7 @@ func (repository *SetupManagerRepository) WithIdentificationGroup(ctx context.Co
 		ordered := make([]IncomingGroupingCapture, len(files))
 		for i, file := range files {
 			c, ok := byWork[file.WorkID]
-			if !ok || c.VariantID != file.VariantID || c.RootStale || c.InventoryPath == "" {
+			if !ok || c.VariantID == nil || *c.VariantID != file.VariantID || c.RootStale || c.InventoryPath == "" {
 				return ErrSourceAnalysisStale
 			}
 			ordered[i] = c

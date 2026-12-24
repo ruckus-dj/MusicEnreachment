@@ -135,8 +135,7 @@ func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,?,?::jsonb,'{}','{}','{}',1,now())`, item.positionID, epoch, item.generation, item.path, string(ownership)); err != nil {
+		if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?,?::jsonb,'{}','{}','{}',1,now())`, item.positionID, epoch, item.generation, item.path, string(ownership)); err != nil {
 			t.Fatalf("seed CURRENT publication %s: %v", item.path, err)
 		}
 		claimID := uuid.New()

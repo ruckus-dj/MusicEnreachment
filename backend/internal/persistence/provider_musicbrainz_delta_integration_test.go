@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -130,8 +131,8 @@ func TestMusicBrainzPublicationDeltaPersistencePostgreSQL(t *testing.T) {
 		}
 	}
 	finishAttempt()
-	exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'A.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New())
+	exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'A.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New())
 	source := uuid.New()
 	delta := func(before, after string) PublicationMusicBrainzDelta {
 		return PublicationMusicBrainzDelta{

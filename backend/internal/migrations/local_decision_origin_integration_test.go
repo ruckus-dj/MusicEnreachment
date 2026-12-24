@@ -44,7 +44,7 @@ func TestLocalAutomaticDecisionRejectsUnknownOrigin(t *testing.T) {
 	} {
 		t.Run(table.name, func(t *testing.T) {
 			query := `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin)
-				VALUES (?,?,?,'automatic',?)`
+				VALUES (?,?,sha256(uuid_send(?)),'automatic',?)`
 			if table.kind != "" {
 				query = testpostgres.BindingSQL(table.kind, `VALUES (?,?,?,'automatic',?)`)
 			}

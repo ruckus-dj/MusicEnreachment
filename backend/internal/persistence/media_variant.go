@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -28,9 +29,9 @@ type MediaProbeResult struct {
 type SourceMediaVariant struct {
 	bun.BaseModel `bun:"table:media_variant"`
 
-	ID                       uuid.UUID  `bun:"id,pk,type:uuid"`
-	SizeBytes                int64      `bun:"size_bytes"`
-	SourceSHA256             []byte     `bun:"source_sha256,nullzero"`
+	ID        domain.MediaVariantID `bun:"source_sha256,pk,type:bytea"`
+	SizeBytes int64                 `bun:"size_bytes"`
+
 	SHA256CalculatedAt       *time.Time `bun:"sha256_calculated_at,nullzero"`
 	SHA256Algorithm          *string    `bun:"sha256_algorithm,nullzero"`
 	SHA256AppliedOperationID *uuid.UUID `bun:"sha256_applied_operation_id,type:uuid,nullzero"`
@@ -94,21 +95,21 @@ type SourceAnalysisWork struct {
 
 type SourceAnalysisStep struct {
 	bun.BaseModel              `bun:"table:source_analysis_step"`
-	WorkID                     uuid.UUID       `bun:"work_id,pk,type:uuid"`
-	Step                       string          `bun:"step,pk"`
-	State                      string          `bun:"state"`
-	StepAttempt                int             `bun:"step_attempt"`
-	SafeError                  *string         `bun:"safe_error,nullzero"`
-	SkipReason                 *string         `bun:"skip_reason,nullzero"`
-	UpdatedAt                  time.Time       `bun:"updated_at,nullzero"`
-	ExecutionOperationID       *uuid.UUID      `bun:"execution_operation_id,type:uuid,nullzero"`
-	ExecutionOperationAttempt  *int            `bun:"execution_operation_attempt,nullzero"`
-	ExecutionJobID             *int64          `bun:"execution_job_id,nullzero"`
-	LastOperationID            *uuid.UUID      `bun:"last_operation_id,type:uuid,nullzero"`
-	SuccessSHAVariantID        *uuid.UUID      `bun:"success_sha_variant_id,type:uuid,nullzero"`
-	SuccessProbeResultID       *uuid.UUID      `bun:"success_probe_result_id,type:uuid,nullzero"`
-	SuccessFingerprintResultID *uuid.UUID      `bun:"success_fingerprint_result_id,type:uuid,nullzero"`
-	SuccessMetadataResultID    *uuid.UUID      `bun:"success_metadata_result_id,type:uuid,nullzero"`
-	SuccessReuseOrigin         *string         `bun:"success_reuse_origin,nullzero"`
-	InputSnapshot              json.RawMessage `bun:"input_snapshot,type:jsonb,nullzero"`
+	WorkID                     uuid.UUID              `bun:"work_id,pk,type:uuid"`
+	Step                       string                 `bun:"step,pk"`
+	State                      string                 `bun:"state"`
+	StepAttempt                int                    `bun:"step_attempt"`
+	SafeError                  *string                `bun:"safe_error,nullzero"`
+	SkipReason                 *string                `bun:"skip_reason,nullzero"`
+	UpdatedAt                  time.Time              `bun:"updated_at,nullzero"`
+	ExecutionOperationID       *uuid.UUID             `bun:"execution_operation_id,type:uuid,nullzero"`
+	ExecutionOperationAttempt  *int                   `bun:"execution_operation_attempt,nullzero"`
+	ExecutionJobID             *int64                 `bun:"execution_job_id,nullzero"`
+	LastOperationID            *uuid.UUID             `bun:"last_operation_id,type:uuid,nullzero"`
+	SuccessSHAVariantID        *domain.MediaVariantID `bun:"success_sha_variant_id,type:bytea"`
+	SuccessProbeResultID       *uuid.UUID             `bun:"success_probe_result_id,type:uuid,nullzero"`
+	SuccessFingerprintResultID *uuid.UUID             `bun:"success_fingerprint_result_id,type:uuid,nullzero"`
+	SuccessMetadataResultID    *uuid.UUID             `bun:"success_metadata_result_id,type:uuid,nullzero"`
+	SuccessReuseOrigin         *string                `bun:"success_reuse_origin,nullzero"`
+	InputSnapshot              json.RawMessage        `bun:"input_snapshot,type:jsonb,nullzero"`
 }

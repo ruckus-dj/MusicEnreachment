@@ -8,6 +8,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -82,16 +83,16 @@ type firstPublicationCurrentComparison struct {
 }
 
 type firstPublicationAudioEvidence struct {
-	SourceAuthorityStatus     string    `json:"source_authority_status"`
-	SourceAuthorityRevision   uuid.UUID `json:"source_authority_revision"`
-	SourceAuthorityEpoch      uuid.UUID `json:"source_authority_epoch"`
-	SourceAuthorityGeneration uuid.UUID `json:"source_authority_generation"`
-	SourceLocationID          uuid.UUID `json:"source_location_id"`
-	MediaVariantID            uuid.UUID `json:"media_variant_id"`
-	CanonicalSourceSHA256     string    `json:"canonical_source_sha256,omitempty"`
-	SelectedSourceLocationID  uuid.UUID `json:"selected_source_location_id"`
-	SelectedMediaVariantID    uuid.UUID `json:"selected_media_variant_id"`
-	SelectedSourceSHA256      string    `json:"selected_source_sha256,omitempty"`
+	SourceAuthorityStatus     string                `json:"source_authority_status"`
+	SourceAuthorityRevision   uuid.UUID             `json:"source_authority_revision"`
+	SourceAuthorityEpoch      uuid.UUID             `json:"source_authority_epoch"`
+	SourceAuthorityGeneration uuid.UUID             `json:"source_authority_generation"`
+	SourceLocationID          uuid.UUID             `json:"source_location_id"`
+	MediaVariantID            domain.MediaVariantID `json:"media_variant_id" pattern:"^[0-9a-f]{64}$"`
+	CanonicalSourceSHA256     string                `json:"canonical_source_sha256,omitempty"`
+	SelectedSourceLocationID  uuid.UUID             `json:"selected_source_location_id"`
+	SelectedMediaVariantID    domain.MediaVariantID `json:"selected_media_variant_id" pattern:"^[0-9a-f]{64}$"`
+	SelectedSourceSHA256      string                `json:"selected_source_sha256,omitempty"`
 }
 
 type firstPublicationCoverPlan struct {
@@ -121,17 +122,17 @@ type firstPublicationPreviewTransform struct {
 }
 
 type firstPublicationPreviewSource struct {
-	RootID                          uuid.UUID `json:"root_id"`
-	LocationID                      uuid.UUID `json:"location_id"`
-	MediaVariantID                  uuid.UUID `json:"media_variant_id"`
-	StreamIndex                     int       `json:"stream_index"`
-	Codec                           string    `json:"codec"`
-	Title                           string    `json:"title"`
-	Language                        string    `json:"language"`
-	Channels                        *int      `json:"channels,omitempty"`
-	RequiresExplicitStreamSelection bool      `json:"requires_explicit_stream_selection"`
-	AudioStreamCount                int       `json:"audio_stream_count"`
-	UnsupportedAudioStreamCount     int       `json:"unsupported_audio_stream_count"`
+	RootID                          uuid.UUID             `json:"root_id"`
+	LocationID                      uuid.UUID             `json:"location_id"`
+	MediaVariantID                  domain.MediaVariantID `json:"media_variant_id" pattern:"^[0-9a-f]{64}$"`
+	StreamIndex                     int                   `json:"stream_index"`
+	Codec                           string                `json:"codec"`
+	Title                           string                `json:"title"`
+	Language                        string                `json:"language"`
+	Channels                        *int                  `json:"channels,omitempty"`
+	RequiresExplicitStreamSelection bool                  `json:"requires_explicit_stream_selection"`
+	AudioStreamCount                int                   `json:"audio_stream_count"`
+	UnsupportedAudioStreamCount     int                   `json:"unsupported_audio_stream_count"`
 }
 
 func registerLibraryFirstPublicationPreview(api huma.API, dependencies Dependencies) {
@@ -255,9 +256,10 @@ func previewSourceChoiceFromQuery(locationID, variantID, streamIndex string) (*s
 		return nil, nil
 	}
 	location, locationErr := uuid.Parse(locationID)
-	variant, variantErr := uuid.Parse(variantID)
+	var variant domain.MediaVariantID
+	variantErr := variant.UnmarshalText([]byte(variantID))
 	index, indexErr := strconv.Atoi(streamIndex)
-	if locationErr != nil || variantErr != nil || indexErr != nil || location == uuid.Nil || variant == uuid.Nil || index < 0 {
+	if locationErr != nil || variantErr != nil || indexErr != nil || location == uuid.Nil || index < 0 {
 		return nil, errors.New("invalid source selection")
 	}
 	return &service.FirstPublicationSourceChoice{LocationID: location, MediaVariantID: variant, StreamIndex: index}, nil
@@ -282,7 +284,7 @@ func matchingReceiptSourceFromQuery(kind, requestIDRaw, trackSourceIDRaw string)
 	return &persistence.MatchingReceiptPublicationSource{Kind: kind, RequestID: requestID, TrackSourceID: trackSourceID}, nil
 }
 
-func previewSourceChoice(locationID, variantID *uuid.UUID, streamIndex *int) (*service.FirstPublicationSourceChoice, error) {
+func previewSourceChoice(locationID *uuid.UUID, variantID *domain.MediaVariantID, streamIndex *int) (*service.FirstPublicationSourceChoice, error) {
 	count := 0
 	if locationID != nil {
 		count++
@@ -296,7 +298,7 @@ func previewSourceChoice(locationID, variantID *uuid.UUID, streamIndex *int) (*s
 	if count == 0 {
 		return nil, nil
 	}
-	if count != 3 || *locationID == uuid.Nil || *variantID == uuid.Nil || *streamIndex < 0 {
+	if count != 3 || *locationID == uuid.Nil || *streamIndex < 0 {
 		return nil, errors.New("incomplete source selection")
 	}
 	return &service.FirstPublicationSourceChoice{LocationID: *locationID, MediaVariantID: *variantID, StreamIndex: *streamIndex}, nil

@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -162,7 +163,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		// The admission fence binds the exact active-ready subset. The raw group
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
-		if IncomingActiveRevision(group.Revision, activity.ReadyCount, activity.ActiveReady) != admission.ExpectedGroupRevision {
+		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
 			return ErrIncomingMatchConflict
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)

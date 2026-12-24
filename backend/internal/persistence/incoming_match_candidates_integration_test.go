@@ -42,10 +42,10 @@ func matchingApplyEvidence(t *testing.T, fixture *incomingMatchFixture, trackID 
 			ProviderReleaseKey string    `json:"provider_release_key"`
 		} `json:"selected_release"`
 		Assignments []struct {
-			FileMemberID    uuid.UUID `json:"file_member_id"`
-			ProviderTrackID uuid.UUID `json:"provider_track_id"`
-			Medium          int       `json:"medium"`
-			Position        int       `json:"position"`
+			FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+			ProviderTrackID uuid.UUID             `json:"provider_track_id"`
+			Medium          int                   `json:"medium"`
+			Position        int                   `json:"position"`
 		} `json:"assignments"`
 	}{
 		Version: 1, GroupID: fixture.group.ID, Outcome: "unique",
@@ -54,10 +54,10 @@ func matchingApplyEvidence(t *testing.T, fixture *incomingMatchFixture, trackID 
 			ProviderReleaseKey string    `json:"provider_release_key"`
 		}{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"},
 		Assignments: []struct {
-			FileMemberID    uuid.UUID `json:"file_member_id"`
-			ProviderTrackID uuid.UUID `json:"provider_track_id"`
-			Medium          int       `json:"medium"`
-			Position        int       `json:"position"`
+			FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+			ProviderTrackID uuid.UUID             `json:"provider_track_id"`
+			Medium          int                   `json:"medium"`
+			Position        int                   `json:"position"`
 		}{
 			{FileMemberID: fixture.memberA, ProviderTrackID: trackID, Medium: 1, Position: 1},
 			{FileMemberID: fixture.memberB, ProviderTrackID: trackID, Medium: 1, Position: 1},
@@ -91,12 +91,10 @@ func mustIncomingMatchResult(t *testing.T, ctx context.Context, repository *pers
 
 type incomingMatchFixture struct {
 	group                 persistence.IncomingGroupingGroup
-	memberA, memberB      uuid.UUID
+	memberA, memberB      domain.MediaVariantID
 	workA, workB          uuid.UUID
 	provider, source      uuid.UUID
 	releaseID, trackID    uuid.UUID
-	sourceSHA256A         *domain.MediaVariantID
-	sourceSHA256B         *domain.MediaVariantID
 	groupingEpoch         int64
 	groupsRevision        string
 	acceptedProjectionRev string
@@ -194,7 +192,7 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	}
 	for _, capture := range captures {
 		byWork[capture.WorkID] = capture
-		if !capture.Ready || capture.SourceSHA256 == nil || capture.VariantID == capture.WorkID {
+		if !capture.Ready || capture.VariantID == nil {
 			t.Fatalf("analysis fixture for work %s is not ready: %+v", capture.WorkID, capture)
 		}
 	}
@@ -314,11 +312,10 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	return &incomingMatchFixture{
 		group: persistence.IncomingGroupingGroup{
 			ID: groupSnapshot.Groups[0].ID, Revision: groupSnapshot.Groups[0].Revision,
-			Members: append([]uuid.UUID(nil), groupSnapshot.Groups[0].Members...),
+			Members: append([]domain.IncomingMemberID(nil), groupSnapshot.Groups[0].Members...),
 		},
-		memberA: byWork[works[0].ID].VariantID, memberB: byWork[works[1].ID].VariantID, workA: works[0].ID, workB: works[1].ID,
+		memberA: *byWork[works[0].ID].VariantID, memberB: *byWork[works[1].ID].VariantID, workA: works[0].ID, workB: works[1].ID,
 		provider: provider.ID, source: source.ID, releaseID: releaseID, trackID: trackID, releaseKeys: releaseKeys,
-		sourceSHA256A: byWork[works[0].ID].SourceSHA256, sourceSHA256B: byWork[works[1].ID].SourceSHA256,
 		groupingEpoch: state.Revision, groupsRevision: groupRevision,
 		acceptedProjectionRev: snapshot.AcceptedProjectionRevision, cacheKey: cacheKey, lookupRevisions: lookupRevisions, graph: graph,
 	}
@@ -337,8 +334,8 @@ func (f *incomingMatchFixture) evaluation(candidates []persistence.IncomingMatch
 		},
 		Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: f.group.ID, GroupRevision: f.group.Revision,
 			Members: []persistence.IncomingMatchMemberFence{
-				{FileMemberID: f.memberA, WorkID: f.workA, SourceSHA256: f.sourceSHA256A},
-				{FileMemberID: f.memberB, WorkID: f.workB, SourceSHA256: f.sourceSHA256B},
+				{FileMemberID: f.memberA, WorkID: f.workA},
+				{FileMemberID: f.memberB, WorkID: f.workB},
 			},
 			Candidates: candidates,
 			Evidence:   f.evaluationEvidence(),
@@ -348,9 +345,9 @@ func (f *incomingMatchFixture) evaluation(candidates []persistence.IncomingMatch
 
 func (f *incomingMatchFixture) evaluationEvidence() json.RawMessage {
 	type queryEvidence struct {
-		FileMemberID      uuid.UUID `json:"file_member_id"`
-		ReleaseQueryKey   string    `json:"release_query_key"`
-		RecordingQueryKey string    `json:"recording_query_key"`
+		FileMemberID      domain.MediaVariantID `json:"file_member_id"`
+		ReleaseQueryKey   string                `json:"release_query_key"`
+		RecordingQueryKey string                `json:"recording_query_key"`
 	}
 	evidence, _ := json.Marshal(struct {
 		Files []queryEvidence `json:"files"`
@@ -361,7 +358,7 @@ func (f *incomingMatchFixture) evaluationEvidence() json.RawMessage {
 	return evidence
 }
 
-func (f *incomingMatchFixture) candidate(member uuid.UUID, score float64) persistence.IncomingMatchCandidate {
+func (f *incomingMatchFixture) candidate(member domain.MediaVariantID, score float64) persistence.IncomingMatchCandidate {
 	return persistence.IncomingMatchCandidate{
 		FileMemberID: member, ProviderID: f.provider, ProviderSourceID: f.source,
 		ReleaseID: f.releaseID, Score: score, Evidence: json.RawMessage(`{"kind":"test"}`),
@@ -565,7 +562,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	intent := service.MatchingLocalIntent{
 		ProviderReleaseID: created.ID, ExpectedGroupRevision: fixture.group.Revision,
 		ExpectedAuthorityRevision: 0,
-		Assignments:               []service.MatchingLocalAssignment{{FileMemberID: fixture.memberA, ProviderTrackID: created.Tracks[0].ID}},
+		Assignments:               []service.MatchingLocalAssignment{{FileMemberID: &fixture.memberA, ProviderTrackID: created.Tracks[0].ID}},
 	}
 	preview, err := matching.Preview(ctx, fixture.group.ID, intent)
 	if err != nil {
@@ -675,7 +672,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	// The confirmation response must name the exact release position and the
 	// actual association for the attached variant.
-	var expectedVariantID, expectedPositionID, expectedTrackSourceID uuid.UUID
+	var expectedVariantID domain.MediaVariantID
+	var expectedPositionID, expectedTrackSourceID uuid.UUID
 	if err := db.NewRaw(`SELECT identity.media_variant_id, position.id, source.id
 		FROM provider_local_track link
 		JOIN release_track position ON position.release_id=? AND position.track_id=link.local_track_id AND position.medium=0 AND position.position=0
@@ -775,7 +773,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	intent.ExpectedGroupRevision = remaining.Groups[0].Revision
 	intent.Assignments = slices.Clone(intent.Assignments)
-	intent.Assignments[0].FileMemberID = fixture.memberB
+	intent.Assignments[0].FileMemberID = &fixture.memberB
 	reorderedPreview, err := matching.Preview(ctx, fixture.group.ID, intent)
 	if err != nil {
 		t.Fatalf("preview reordered Local release: %v", err)
@@ -959,7 +957,7 @@ func seedMatchingAudio(t *testing.T, db *bun.DB, workID uuid.UUID) {
 	if _, err := db.ExecContext(t.Context(), `WITH probe AS (
 		INSERT INTO media_probe_result(id,size_bytes,source_sha256,ffprobe_version,analysis_policy_version,ffprobe_json,audio_stream_count,inspected_at,observed_tags)
 		SELECT ?,size_bytes,source_sha256,'fixture',1,'{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}',1,now(),'{}'
-		FROM media_variant WHERE id=(SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256')
+		FROM media_variant WHERE source_sha256=(SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256')
 		RETURNING id,source_sha256
 	), fingerprint AS (
 		INSERT INTO media_fingerprint_result(id,fpcalc_version,version_banner,algorithm_namespace,

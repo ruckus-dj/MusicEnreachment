@@ -8,9 +8,9 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-
 	"github.com/uptrace/bun"
 )
 
@@ -83,7 +83,7 @@ func runSourceAnalysisFailureSerializesOnItsOperationRow(t *testing.T, database 
 	}
 }
 
-func newWriteLockAnalysisFixtureWithDB(t *testing.T, ctx context.Context, database *bun.DB, path string) (normalizedAnalysisFixture, *persistence.Operation, uuid.UUID) {
+func newWriteLockAnalysisFixtureWithDB(t *testing.T, ctx context.Context, database *bun.DB, path string) (normalizedAnalysisFixture, *persistence.Operation, domain.MediaVariantID) {
 	t.Helper()
 	fixture := normalizedWorkOperationWithDatabase(t, database, path, false,
 		[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepProbe, State: "pending"}})

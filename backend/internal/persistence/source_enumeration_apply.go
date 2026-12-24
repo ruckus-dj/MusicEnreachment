@@ -160,7 +160,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if isNew {
 				current = SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: candidate.RelativePath}}
 			}
-			status, safeError, mediaVariant := SourceProbeStatusNotAnalyzed, (*string)(nil), (*uuid.UUID)(nil)
+			status, safeError, mediaVariant := SourceProbeStatusNotAnalyzed, (*string)(nil), (*domain.MediaVariantID)(nil)
 			if unchanged {
 				status, safeError, mediaVariant = current.ProbeStatus, current.SafeError, current.MediaVariantID
 			}

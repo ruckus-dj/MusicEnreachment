@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -17,8 +17,8 @@ import (
 func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) {
 	t.Parallel()
 	captured := []persistence.MatchingAcquisitionCapturedMember{
-		{MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUM":["Album"]}`)},
-		{MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUM":["Album"]}`)},
+		{MemberID: domain.MediaVariantID{10}, Tags: json.RawMessage(`{"ALBUM":["Album"]}`)},
+		{MemberID: domain.MediaVariantID{11}, Tags: json.RawMessage(`{"ALBUM":["Album"]}`)},
 	}
 	id := func(index int) string { return fmt.Sprintf("00000000-0000-4000-8000-%012d", index) }
 	header := func(index int, count *int) MatchingReleaseHeader {

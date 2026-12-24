@@ -215,7 +215,7 @@ func recoverInterruptedNormalizedSourceAnalysis(
 				SELECT 1 FROM source_analysis_work w
 				JOIN source_root r ON r.id=w.source_root_id
 				JOIN source_location l ON l.id=w.current_location_id
-				JOIN media_variant v ON v.id=l.media_variant_id
+				JOIN media_variant v ON v.source_sha256=l.media_variant_id
 				JOIN media_variant_analysis a ON a.source_sha256=v.source_sha256 AND a.owner_work_id=w.id
 				WHERE w.id=? AND w.location_id=? AND w.current_location_id=w.location_id AND w.invalidated_at IS NULL
 				AND r.configured_path=w.configured_path AND r.inventory_path=w.inventory_path

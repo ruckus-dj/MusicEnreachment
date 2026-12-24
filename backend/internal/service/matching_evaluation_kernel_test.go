@@ -8,13 +8,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestEvaluateMatchingGroupFromInputsSelectsUniqueReleaseAndAssignment(t *testing.T) {
-	first, second := uuid.New(), uuid.New()
+	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	trackA, trackB := uuid.New(), uuid.New()
 	files := []IncomingFile{
 		{VariantID: first, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/one.flac"}}},
@@ -47,7 +48,7 @@ func TestEvaluateMatchingGroupFromInputsSelectsUniqueReleaseAndAssignment(t *tes
 }
 
 func TestEvaluateMatchingGroupFromInputsReviewsTiedAndInfeasibleAssignments(t *testing.T) {
-	first, second := uuid.New(), uuid.New()
+	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	root := uuid.New()
 	files := []IncomingFile{
 		{VariantID: first, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/one.flac"}}},
@@ -77,7 +78,7 @@ func TestEvaluateMatchingGroupFromInputsReviewsTiedAndInfeasibleAssignments(t *t
 }
 
 func TestEvaluateMatchingGroupFromInputsValidatesScopeAndReleaseEligibility(t *testing.T) {
-	member, foreign := uuid.New(), uuid.New()
+	member, foreign := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	track := catalogdb.MatchingReleaseTrack{ID: uuid.New(), Medium: 0, Position: 0}
 	base := MatchingGroupEvaluationInput{
 		Members:        []persistence.IncomingMatchMemberFence{{FileMemberID: member}},
@@ -109,7 +110,7 @@ func TestEvaluateMatchingGroupFromInputsValidatesScopeAndReleaseEligibility(t *t
 }
 
 func TestEvaluateMatchingGroupFromInputsRejectsMalformedScoresAndLayoutsBeforeSelection(t *testing.T) {
-	member, trackID := uuid.New(), uuid.New()
+	member, trackID := domain.MediaVariantID{1}, uuid.New()
 	base := MatchingGroupEvaluationInput{
 		Members:        []persistence.IncomingMatchMemberFence{{FileMemberID: member}},
 		Files:          []IncomingFile{{VariantID: member, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/song.flac"}}}},
@@ -151,8 +152,8 @@ func TestEvaluateMatchingGroupFromInputsRejectsMalformedScoresAndLayoutsBeforeSe
 }
 
 func TestEvaluateMatchingGroupFromInputsSortsInfeasibleCandidatesDeterministically(t *testing.T) {
-	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	second := uuid.MustParse("00000000-0000-0000-0000-000000000002")
+	first := domain.MediaVariantID{1}
+	second := domain.MediaVariantID{2}
 	root := uuid.New()
 	files := []IncomingFile{
 		{VariantID: first, Locations: []IncomingLocation{{RootID: root, RelativePath: "album/one.flac"}}},
@@ -198,7 +199,7 @@ func TestEvaluateMatchingGroupFromInputsSortsInfeasibleCandidatesDeterministical
 	}
 }
 
-func kernelEdge(file uuid.UUID, release string, medium, position int, confidence float64) MatchingInput {
+func kernelEdge(file domain.MediaVariantID, release string, medium, position int, confidence float64) MatchingInput {
 	return MatchingInput{
 		FileID: file, ReleaseID: release, Medium: medium, Track: position,
 		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: confidence},

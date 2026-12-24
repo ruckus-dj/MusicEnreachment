@@ -12,7 +12,6 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivermigrate"
-
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -96,22 +95,27 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	}
 }
 
-func TestBaselineRollbackRefusesLiveMusicBrainzCatalogJob(t *testing.T) {
+func TestBaselineRollbackRefusesLiveRecoveryJobs(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	var jobID int64
-	if err := db.NewRaw(`INSERT INTO river_job(kind,args) VALUES ('musicbrainz_catalog_entity_v1','{}') RETURNING id`).Scan(ctx, &jobID); err != nil {
-		t.Fatal(err)
-	}
+	for _, kind := range []string{"musicbrainz_catalog_entity_v1", "publish_track_v1", "cleanup_publication_sources_v1"} {
+		var jobID int64
+		if err := db.NewRaw(`INSERT INTO river_job(kind,args) VALUES (?, '{}') RETURNING id`, kind).Scan(ctx, &jobID); err != nil {
+			t.Fatal(err)
+		}
 
-	if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "MusicBrainz enrichment while jobs are live") {
-		t.Fatalf("rollback with a live catalog job = %v; want a refusal", err)
-	}
-	assertBaselineHistory(t, db, 1)
-	var state string
-	if err := db.NewRaw(`SELECT state::text FROM river_job WHERE id=?`, jobID).Scan(ctx, &state); err != nil || state != "available" {
-		t.Fatalf("catalog job after refused rollback = %q, %v; want available", state, err)
+		if _, err := migrations.RollbackLastGroup(ctx, db); err == nil || !strings.Contains(err.Error(), "recovery obligations while jobs are live") {
+			t.Fatalf("rollback with a live recovery job = %v; want a refusal", err)
+		}
+		assertBaselineHistory(t, db, 1)
+		var state string
+		if err := db.NewRaw(`SELECT state::text FROM river_job WHERE id=?`, jobID).Scan(ctx, &state); err != nil || state != "available" {
+			t.Fatalf("recovery job after refused rollback = %q, %v; want available", state, err)
+		}
+		if _, err := db.ExecContext(ctx, "DELETE FROM river_job WHERE id=?", jobID); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

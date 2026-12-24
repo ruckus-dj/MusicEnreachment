@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -23,7 +25,7 @@ func (fixture libraryReleaseDetailReaderFixture) ReadReleaseDetail(context.Conte
 }
 
 func TestLibraryReleaseDetailsMapsPersistenceReadModel(t *testing.T) {
-	artistID, releaseID, trackID, positionID, variantID, rootID, locationID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	artistID, releaseID, trackID, positionID, variantID, rootID, locationID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New(), uuid.New()
 	artistName := "Local Artist"
 	origin := "matching"
 	reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
@@ -91,11 +93,11 @@ func TestLibraryReleaseDetailsMapsStoredSelectedSourceAudio(t *testing.T) {
 			ID: positionID,
 			Sources: []persistence.LibraryTrackSourceDetail{
 				{
-					MediaVariantID: uuid.New(), Selected: false,
+					MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), Selected: false,
 					Locations: []persistence.LibrarySourceLocationDetail{{Observation: observation}},
 				},
 				{
-					MediaVariantID: uuid.New(), Selected: true,
+					MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), Selected: true,
 					Locations: []persistence.LibrarySourceLocationDetail{
 						{RootID: uuid.New(), LocationID: uuid.New()},
 						{Observation: observation},
@@ -135,7 +137,7 @@ func TestLibraryReleaseDetailsLeavesAmbiguousAndMalformedSourceAudioUnresolved(t
 				Tracks: []persistence.LibraryReleaseTrackDetail{{
 					ID: uuid.New(),
 					Sources: []persistence.LibraryTrackSourceDetail{{
-						MediaVariantID: uuid.New(), Selected: true,
+						MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), Selected: true,
 						Locations: []persistence.LibrarySourceLocationDetail{{Observation: test.observation}},
 					}},
 				}},
@@ -168,7 +170,7 @@ func TestLibraryReleaseDetailsCountsCurrentlyAvailableSourceVariants(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	positionID, availableVariantID, missingVariantID := uuid.New(), uuid.New(), uuid.New()
+	positionID, availableVariantID, missingVariantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	reader := libraryReleaseDetailReaderFixture{detail: &persistence.LibraryReleaseDetail{
 		Tracks: []persistence.LibraryReleaseTrackDetail{{
 			ID: positionID,
@@ -178,8 +180,8 @@ func TestLibraryReleaseDetailsCountsCurrentlyAvailableSourceVariants(t *testing.
 			},
 		}},
 		AudioCandidates: []persistence.LibraryCatalogAudioCandidate{
-			{PositionID: positionID, VariantID: availableVariantID, RootPath: root, RelativePath: "song.flac", SizeBytes: info.Size(), MTime: info.ModTime(), Kind: "source"},
-			{PositionID: positionID, VariantID: missingVariantID, RootPath: root, RelativePath: "absent.flac", Kind: "source"},
+			{PositionID: positionID, VariantID: &availableVariantID, RootPath: root, RelativePath: "song.flac", SizeBytes: info.Size(), MTime: info.ModTime(), Kind: "source"},
+			{PositionID: positionID, VariantID: &missingVariantID, RootPath: root, RelativePath: "absent.flac", Kind: "source"},
 		},
 	}}
 	detail, err := NewLibraryReleaseDetails(reader).Read(context.Background(), uuid.New())

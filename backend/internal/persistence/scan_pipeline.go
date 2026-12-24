@@ -31,7 +31,7 @@ const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group
 	LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
 	WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
 		AND member.work_id=COALESCE(work.id,location.id)
-		AND member.variant_id=COALESCE(sha.success_sha_variant_id,work.id,location.id)
+		AND member.variant_id=COALESCE(sha.success_sha_variant_id,uuid_send(work.id),uuid_send(location.id))
 		AND NOT EXISTS (SELECT 1 FROM incoming_group_member_media witness
 			JOIN track_source link ON link.media_variant_id=witness.media_variant_id
 			WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id)`

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -136,18 +137,18 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group(id,manual,revision) VALUES(?,false,'other')`, otherGroupID); err != nil {
 					t.Fatalf("save group referencing the shared fingerprint: %v", err)
 				}
-				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id) VALUES(?,?)`, otherGroupID, otherWorkID); err != nil {
+				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id) VALUES(?,uuid_send(?::uuid))`, otherGroupID, otherWorkID); err != nil {
 					t.Fatalf("save other group member: %v", err)
 				}
 				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-					SELECT ?,id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`,
+					SELECT ?,uuid_send(id),source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`,
 					otherGroupID, otherWorkID); err != nil {
 					t.Fatalf("save other group location: %v", err)
 				}
 			}
 
 			locked := &lockedSourceStep{Work: SourceAnalysisWork{ID: workID}}
-			canonical := &SourceMediaVariant{ID: canonicalVariantID, SourceSHA256: digest}
+			canonical := &SourceMediaVariant{ID: canonicalVariantID}
 			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 				if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 					return err
@@ -223,10 +224,10 @@ func fingerprintCandidate(id uuid.UUID, calculated time.Time, fingerprint string
 	}
 }
 
-func insertFingerprintDigestVariant(t *testing.T, ctx context.Context, db *bun.DB, digest []byte) uuid.UUID {
+func insertFingerprintDigestVariant(t *testing.T, ctx context.Context, db *bun.DB, digest []byte) domain.MediaVariantID {
 	t.Helper()
-	id := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,1,?,?,?,?)`, id, digest, time.Now().UTC(), "SHA-256", uuid.New()); err != nil {
+	id := domain.MediaVariantID(digest)
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(1,?,?,?,?)`, digest, time.Now().UTC(), "SHA-256", uuid.New()); err != nil {
 		t.Fatalf("insert fingerprint digest variant: %v", err)
 	}
 	return id

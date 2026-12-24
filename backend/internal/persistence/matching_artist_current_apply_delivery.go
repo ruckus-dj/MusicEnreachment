@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -178,8 +179,8 @@ func readCurrentArtistAutoAlbumWorks(ctx context.Context, tx bun.IDB, groupID, p
 	decision persistedMatchingDecision, byTrack map[uuid.UUID][]PublicationAutoAlbumSource,
 ) error {
 	var rows []struct {
-		MemberID                   uuid.UUID `bun:"variant_id"`
-		TrackID                    uuid.UUID `bun:"provider_track_id"`
+		MemberID                   domain.MediaVariantID `bun:"variant_id"`
+		TrackID                    uuid.UUID             `bun:"provider_track_id"`
 		PublicationAutoAlbumSource `bun:",extend"`
 	}
 	if err := tx.NewRaw(`SELECT DISTINCT location.variant_id,binding.provider_track_id,location.work_id,
@@ -193,11 +194,11 @@ func readCurrentArtistAutoAlbumWorks(ctx context.Context, tx bun.IDB, groupID, p
 		providerID, groupID).Scan(ctx, &rows); err != nil {
 		return fmt.Errorf("read current artist automatic album linked works: %w", err)
 	}
-	memberTrack := make(map[uuid.UUID]uuid.UUID, len(decision.Assignments))
+	memberTrack := make(map[domain.MediaVariantID]uuid.UUID, len(decision.Assignments))
 	for _, assignment := range decision.Assignments {
 		memberTrack[assignment.FileMemberID] = assignment.ProviderTrackID
 	}
-	matched := make(map[uuid.UUID]bool, len(memberTrack))
+	matched := make(map[domain.MediaVariantID]bool, len(memberTrack))
 	for _, row := range rows {
 		if memberTrack[row.MemberID] != row.TrackID {
 			continue

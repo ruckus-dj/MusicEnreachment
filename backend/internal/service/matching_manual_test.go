@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -30,11 +31,14 @@ func (repository *matchingManualTestRepository) ConfirmMatchingManual(context.Co
 
 func TestMatchingManualServiceValidatesAndCanonicalizesExplicitAssignments(t *testing.T) {
 	groupID, releaseID := uuid.New(), uuid.New()
-	memberA, memberB := uuid.New(), uuid.New()
+	memberA, memberB := domain.MediaVariantID{}, domain.MediaVariantID{2}
 	service := NewMatchingManualService(&matchingManualTestRepository{})
+	if _, err := service.Preview(t.Context(), groupID, "r1", releaseID, []MatchingManualAssignment{{ProviderTrackID: uuid.New(), Medium: 1, Position: 1}}); err == nil {
+		t.Fatal("missing member accepted")
+	}
 	_, err := service.Preview(context.Background(), groupID, "r1", releaseID, []MatchingManualAssignment{
-		{FileMemberID: memberB, ProviderTrackID: uuid.New(), Medium: 1, Position: 2},
-		{FileMemberID: memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
+		{FileMemberID: &memberB, ProviderTrackID: uuid.New(), Medium: 1, Position: 2},
+		{FileMemberID: &memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -44,15 +48,15 @@ func TestMatchingManualServiceValidatesAndCanonicalizesExplicitAssignments(t *te
 		t.Fatalf("assignments were not canonicalized: %#v", repo.assignments)
 	}
 	_, err = service.Preview(context.Background(), groupID, "r1", releaseID, []MatchingManualAssignment{
-		{FileMemberID: memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
-		{FileMemberID: memberB, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
+		{FileMemberID: &memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
+		{FileMemberID: &memberB, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
 	})
 	if err != nil {
 		t.Fatalf("same coordinate in separate member assignments should reach repository for folder-scoped validation: %v", err)
 	}
 	_, err = service.Preview(context.Background(), groupID, "r1", releaseID, []MatchingManualAssignment{
-		{FileMemberID: memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
-		{FileMemberID: memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 2},
+		{FileMemberID: &memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 1},
+		{FileMemberID: &memberA, ProviderTrackID: uuid.New(), Medium: 1, Position: 2},
 	})
 	if !errors.Is(err, ErrMatchingManualInvalid) {
 		t.Fatalf("duplicate member error = %v, want invalid request", err)
@@ -64,14 +68,14 @@ func TestMatchingManualServiceValidatesAndCanonicalizesExplicitAssignments(t *te
 
 func TestMatchingManualServicePropagatesEmptyOverridesAndRejectsConflicts(t *testing.T) {
 	groupID, releaseID, providerTrackID := uuid.New(), uuid.New(), uuid.New()
-	memberA, memberB := uuid.New(), uuid.New()
+	memberA, memberB := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	emptyTitle := ""
 	emptyArtists := []string{}
 	repository := &matchingManualTestRepository{}
 	manual := NewMatchingManualService(repository)
 	_, err := manual.Preview(context.Background(), groupID, "r1", releaseID, []MatchingManualAssignment{
-		{FileMemberID: memberA, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &emptyTitle},
-		{FileMemberID: memberB, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, ArtistOverrides: &emptyArtists},
+		{FileMemberID: &memberA, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &emptyTitle},
+		{FileMemberID: &memberB, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, ArtistOverrides: &emptyArtists},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -90,8 +94,8 @@ func TestMatchingManualServicePropagatesEmptyOverridesAndRejectsConflicts(t *tes
 	}
 	conflict := "different"
 	_, err = manual.Preview(context.Background(), groupID, "r1", releaseID, []MatchingManualAssignment{
-		{FileMemberID: memberA, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &emptyTitle},
-		{FileMemberID: memberB, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &conflict},
+		{FileMemberID: &memberA, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &emptyTitle},
+		{FileMemberID: &memberB, ProviderTrackID: providerTrackID, Medium: 1, Position: 1, TitleOverride: &conflict},
 	})
 	if !errors.Is(err, ErrMatchingManualInvalid) {
 		t.Fatalf("conflicting explicit values error = %v, want invalid", err)

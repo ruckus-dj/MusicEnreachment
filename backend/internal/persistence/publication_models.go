@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -23,8 +24,8 @@ type TrackPublication struct {
 	PositionID           uuid.UUID       `bun:"position_id,pk,type:uuid"`
 	Epoch                uuid.UUID       `bun:"epoch,type:uuid"`
 	Generation           uuid.UUID       `bun:"generation,type:uuid"`
-	SourceSHA256         []byte          `bun:"source_sha256,nullzero"`
-	SourceProbeResultID  *uuid.UUID      `bun:"source_probe_result_id,type:uuid,nullzero"`
+	SourceSHA256         []byte          `bun:"source_sha256,notnull"`
+	SourceProbeResultID  *uuid.UUID      `bun:"source_probe_result_id,type:uuid,notnull"`
 	RelativePath         string          `bun:"relative_path"`
 	Ownership            json.RawMessage `bun:"ownership,type:jsonb"`
 	ActualAudio          json.RawMessage `bun:"actual_audio,type:jsonb"`
@@ -41,14 +42,14 @@ type TrackPublication struct {
 // including for publications predating this model.
 type PositionSourceAuthority struct {
 	bun.BaseModel         `bun:"table:position_source_authority"`
-	PositionID            uuid.UUID `bun:"position_id,pk,type:uuid"`
-	Mode                  string    `bun:"mode"`
-	Revision              uuid.UUID `bun:"revision,type:uuid"`
-	PublicationEpoch      uuid.UUID `bun:"publication_epoch,type:uuid"`
-	PublicationGeneration uuid.UUID `bun:"publication_generation,type:uuid"`
-	SourceLocationID      uuid.UUID `bun:"source_location_id,type:uuid"`
-	MediaVariantID        uuid.UUID `bun:"media_variant_id,type:uuid"`
-	UpdatedAt             time.Time `bun:"updated_at"`
+	PositionID            uuid.UUID             `bun:"position_id,pk,type:uuid"`
+	Mode                  string                `bun:"mode"`
+	Revision              uuid.UUID             `bun:"revision,type:uuid"`
+	PublicationEpoch      uuid.UUID             `bun:"publication_epoch,type:uuid"`
+	PublicationGeneration uuid.UUID             `bun:"publication_generation,type:uuid"`
+	SourceLocationID      uuid.UUID             `bun:"source_location_id,type:uuid"`
+	MediaVariantID        domain.MediaVariantID `bun:"media_variant_id,type:bytea"`
+	UpdatedAt             time.Time             `bun:"updated_at"`
 }
 
 // TrackPublicationAttempt is the single unfinished publication attempt for a

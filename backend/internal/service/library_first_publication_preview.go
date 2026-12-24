@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -77,16 +78,16 @@ type FirstPublicationCurrentComparison struct {
 }
 
 type FirstPublicationAudioEvidence struct {
-	SourceAuthorityStatus     string    `json:"source_authority_status"`
-	SourceAuthorityRevision   uuid.UUID `json:"source_authority_revision"`
-	SourceAuthorityEpoch      uuid.UUID `json:"source_authority_epoch"`
-	SourceAuthorityGeneration uuid.UUID `json:"source_authority_generation"`
-	SourceLocationID          uuid.UUID `json:"source_location_id"`
-	MediaVariantID            uuid.UUID `json:"media_variant_id"`
-	CanonicalSourceSHA256     string    `json:"canonical_source_sha256,omitempty"`
-	SelectedSourceLocationID  uuid.UUID `json:"selected_source_location_id"`
-	SelectedMediaVariantID    uuid.UUID `json:"selected_media_variant_id"`
-	SelectedSourceSHA256      string    `json:"selected_source_sha256,omitempty"`
+	SourceAuthorityStatus     string                `json:"source_authority_status"`
+	SourceAuthorityRevision   uuid.UUID             `json:"source_authority_revision"`
+	SourceAuthorityEpoch      uuid.UUID             `json:"source_authority_epoch"`
+	SourceAuthorityGeneration uuid.UUID             `json:"source_authority_generation"`
+	SourceLocationID          uuid.UUID             `json:"source_location_id"`
+	MediaVariantID            domain.MediaVariantID `json:"media_variant_id"`
+	CanonicalSourceSHA256     string                `json:"canonical_source_sha256,omitempty"`
+	SelectedSourceLocationID  uuid.UUID             `json:"selected_source_location_id"`
+	SelectedMediaVariantID    domain.MediaVariantID `json:"selected_media_variant_id"`
+	SelectedSourceSHA256      string                `json:"selected_source_sha256,omitempty"`
 }
 
 type FirstPublicationTagDifference struct {
@@ -108,7 +109,7 @@ type FirstPublicationPreviewSource struct {
 	WorkID                          uuid.UUID                       `json:"work_id"`
 	AssociationID                   uuid.UUID                       `json:"-"`
 	Selected                        bool                            `json:"-"`
-	MediaVariantID                  uuid.UUID                       `json:"media_variant_id"`
+	MediaVariantID                  domain.MediaVariantID           `json:"media_variant_id"`
 	StreamIndex                     int                             `json:"stream_index"`
 	Codec                           string                          `json:"codec"`
 	Quality                         persistence.PersistedAudioFacts `json:"quality"`
@@ -121,9 +122,9 @@ type FirstPublicationPreviewSource struct {
 
 // FirstPublicationSourceChoice identifies one server-verified source stream.
 type FirstPublicationSourceChoice struct {
-	LocationID     uuid.UUID `json:"location_id"`
-	MediaVariantID uuid.UUID `json:"media_variant_id"`
-	StreamIndex    int       `json:"stream_index"`
+	LocationID     uuid.UUID             `json:"location_id"`
+	MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
+	StreamIndex    int                   `json:"stream_index"`
 }
 
 // PreviewFirst constructs a preview from a coherent database snapshot and the
@@ -283,16 +284,14 @@ func foldFirstPublicationCurrentAudioEvidenceDigest(preview *FirstPublicationPre
 		}
 	}
 	input := struct {
-		AuthorityStatus     string    `json:"authority_status"`
-		AuthorityRevision   uuid.UUID `json:"authority_revision"`
-		AuthorityEpoch      uuid.UUID `json:"authority_epoch"`
-		AuthorityGeneration uuid.UUID `json:"authority_generation"`
-		AuthorityLocation   uuid.UUID `json:"authority_location"`
-		AuthorityVariant    uuid.UUID `json:"authority_variant"`
-		AuthoritySHA256     string    `json:"authority_sha256"`
-		SelectedLocation    uuid.UUID `json:"selected_location"`
-		SelectedVariant     uuid.UUID `json:"selected_variant"`
-		SelectedSHA256      string    `json:"selected_sha256"`
+		AuthorityStatus     string                `json:"authority_status"`
+		AuthorityRevision   uuid.UUID             `json:"authority_revision"`
+		AuthorityEpoch      uuid.UUID             `json:"authority_epoch"`
+		AuthorityGeneration uuid.UUID             `json:"authority_generation"`
+		AuthorityLocation   uuid.UUID             `json:"authority_location"`
+		AuthorityVariant    domain.MediaVariantID `json:"authority_variant"`
+		SelectedLocation    uuid.UUID             `json:"selected_location"`
+		SelectedVariant     domain.MediaVariantID `json:"selected_variant"`
 	}{}
 	if authority := snapshot.Library.Current.SourceAuthority; authority != nil {
 		input.AuthorityStatus = authority.Status
@@ -301,12 +300,10 @@ func foldFirstPublicationCurrentAudioEvidenceDigest(preview *FirstPublicationPre
 		input.AuthorityGeneration = authority.PublicationGeneration
 		input.AuthorityLocation = authority.SourceLocationID
 		input.AuthorityVariant = authority.MediaVariantID
-		input.AuthoritySHA256 = digestString(authority.CanonicalSourceSHA256)
 	}
 	if selected != nil {
 		input.SelectedLocation = selected.Selection.LocationID
 		input.SelectedVariant = selected.Selection.MediaVariantID
-		input.SelectedSHA256 = digestString(selected.CanonicalSourceSHA256)
 	}
 	encoded, err := json.Marshal(input)
 	if err != nil {
@@ -569,26 +566,19 @@ func compareFirstPublicationCurrent(preview FirstPublicationPreview, current *pe
 			SourceAuthorityStatus: authority.Status, SourceAuthorityRevision: authority.Revision,
 			SourceAuthorityEpoch: authority.PublicationEpoch, SourceAuthorityGeneration: authority.PublicationGeneration,
 			SourceLocationID: authority.SourceLocationID, MediaVariantID: authority.MediaVariantID,
-			CanonicalSourceSHA256: digestString(authority.CanonicalSourceSHA256),
+			CanonicalSourceSHA256: authority.MediaVariantID.String(),
 		}
 		if selected != nil {
 			evidence.SelectedSourceLocationID = selected.Selection.LocationID
 			evidence.SelectedMediaVariantID = selected.Selection.MediaVariantID
-			evidence.SelectedSourceSHA256 = digestString(selected.CanonicalSourceSHA256)
+			evidence.SelectedSourceSHA256 = selected.Selection.MediaVariantID.String()
 		}
 		comparison.AudioEvidence = evidence
 		if authority.Status == "present" && selected != nil {
-			switch {
-			case authority.MediaVariantID != uuid.Nil &&
-				selected.Selection.MediaVariantID != uuid.Nil &&
-				authority.MediaVariantID == selected.Selection.MediaVariantID:
+			if authority.MediaVariantID == selected.Selection.MediaVariantID {
 				comparison.AudioStatus = "matches"
-			case len(authority.CanonicalSourceSHA256) == sha256.Size && len(selected.CanonicalSourceSHA256) == sha256.Size:
-				if string(authority.CanonicalSourceSHA256) == string(selected.CanonicalSourceSHA256) {
-					comparison.AudioStatus = "matches"
-				} else {
-					comparison.AudioStatus = "differs"
-				}
+			} else {
+				comparison.AudioStatus = "differs"
 			}
 		}
 	}
@@ -661,13 +651,6 @@ func firstPublicationTagValuesMatch(desired []string, desiredPresent bool, curre
 		return true
 	}
 	return desiredPresent == currentPresent && reflect.DeepEqual(desired, current)
-}
-
-func digestString(digest []byte) string {
-	if len(digest) == 0 {
-		return ""
-	}
-	return hex.EncodeToString(digest)
 }
 
 // firstPublicationPreviewCoverInput reports whether the coherent snapshot

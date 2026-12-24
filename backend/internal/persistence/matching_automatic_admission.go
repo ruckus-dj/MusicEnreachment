@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
@@ -59,7 +60,7 @@ type automaticArtistTargetCapture struct {
 }
 
 type automaticArtistTargetMember struct {
-	VariantID      uuid.UUID                        `json:"variant_id"`
+	VariantID      domain.MediaVariantID            `json:"variant_id"`
 	Ready          bool                             `json:"ready"`
 	Locations      []IncomingGroupingMemberLocation `json:"locations"`
 	Captures       []IncomingGroupingCapture        `json:"captures"`
@@ -76,7 +77,7 @@ type automaticArtistAnalysisInput struct {
 	State            string          `json:"state"`
 	InputSnapshot    json.RawMessage `json:"input_snapshot"`
 	InputDigest      *string         `json:"input_digest"`
-	ResultReference  *uuid.UUID      `json:"result_reference"`
+	ResultReference  *string         `json:"result_reference"`
 }
 
 // AdmitAutomaticArtistMatchingRun fences and captures one current group and
@@ -179,7 +180,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		// The admission fence binds the exact active-ready subset. The raw group
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
-		if IncomingActiveRevision(group.Revision, activity.ReadyCount, activity.ActiveReady) != admission.ExpectedGroupRevision {
+		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
 			return ErrIncomingMatchConflict
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)
@@ -420,26 +421,26 @@ func validateAutomaticArtistEventFence(ctx context.Context, tx bun.Tx, admission
 // evidence. A non-nil set captures exactly those active-ready members, verifies
 // their exact identity, and freezes the computed active revision. The raw
 // revision stays in GroupRevision for seals and historical recheck evidence.
-func captureAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []uuid.UUID, readyCount int) (automaticArtistTargetCapture, error) {
+func captureAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []domain.MediaVariantID, readyCount int) (automaticArtistTargetCapture, error) {
 	return readAutomaticArtistTarget(ctx, tx, groupID, revision, authorityRevision, activeMembers, readyCount, true)
 }
 
-func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []uuid.UUID, readyCount int, locking bool) (automaticArtistTargetCapture, error) {
+func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, authorityRevision int64, activeMembers []domain.MediaVariantID, readyCount int, locking bool) (automaticArtistTargetCapture, error) {
 	capture := automaticArtistTargetCapture{SchemaVersion: 2, GroupID: groupID, GroupRevision: revision, AuthorityRevision: authorityRevision, Members: make([]automaticArtistTargetMember, 0)}
-	var expectedMembers map[uuid.UUID]bool
+	var expectedMembers map[domain.MediaVariantID]bool
 	if activeMembers != nil {
-		expectedMembers = make(map[uuid.UUID]bool, len(activeMembers))
+		expectedMembers = make(map[domain.MediaVariantID]bool, len(activeMembers))
 		for _, member := range activeMembers {
-			if member == uuid.Nil || expectedMembers[member] {
+			if expectedMembers[member] {
 				return capture, fmt.Errorf("automatic artist matching target membership is invalid: %w", ErrIncomingMatchConflict)
 			}
 			expectedMembers[member] = true
 		}
-		capture.ActiveGroupRevision = IncomingActiveRevision(revision, readyCount, activeMembers)
+		capture.ActiveGroupRevision = IncomingActiveRevision(revision, readyCount, domain.MediaMembers(activeMembers))
 	}
 	var members []struct {
-		ID    uuid.UUID `bun:"variant_id"`
-		Ready bool      `bun:"ready"`
+		ID    domain.IncomingMemberID `bun:"variant_id"`
+		Ready bool                    `bun:"ready"`
 	}
 	memberQuery := `SELECT variant_id,ready FROM incoming_group_member WHERE group_id=?`
 	memberArgs := []any{groupID}
@@ -459,7 +460,8 @@ func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID
 			return capture, fmt.Errorf("automatic artist matching target membership changed: %w", ErrIncomingMatchConflict)
 		}
 		for _, member := range members {
-			if !expectedMembers[member.ID] || !member.Ready {
+			id, confirmed := member.ID.MediaID()
+			if !confirmed || !expectedMembers[id] || !member.Ready {
 				return capture, fmt.Errorf("automatic artist matching target membership changed: %w", ErrIncomingMatchConflict)
 			}
 		}
@@ -493,14 +495,18 @@ func readAutomaticArtistTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID
 		return capture, err
 	}
 	for _, member := range members {
-		entry := automaticArtistTargetMember{VariantID: member.ID, Ready: member.Ready, Locations: make([]IncomingGroupingMemberLocation, 0), Captures: make([]IncomingGroupingCapture, 0), AnalysisInputs: make([]automaticArtistAnalysisInput, 0)}
+		id, confirmed := member.ID.MediaID()
+		if !confirmed {
+			return capture, ErrIncomingMatchConflict
+		}
+		entry := automaticArtistTargetMember{VariantID: id, Ready: member.Ready, Locations: make([]IncomingGroupingMemberLocation, 0), Captures: make([]IncomingGroupingCapture, 0), AnalysisInputs: make([]automaticArtistAnalysisInput, 0)}
 		for _, location := range locations {
 			if location.VariantID == member.ID {
 				entry.Locations = append(entry.Locations, location)
 			}
 		}
 		for _, source := range captures {
-			if source.VariantID == member.ID {
+			if source.VariantID.Equal(&id) {
 				entry.Captures = append(entry.Captures, source)
 				entry.AnalysisInputs = append(entry.AnalysisInputs, analysisInputs[source.WorkID]...)
 			}
@@ -532,22 +538,12 @@ func loadAutomaticArtistAnalysisInputs(ctx context.Context, tx bun.Tx, captures 
 	if len(workIDs) == 0 {
 		return inputs, nil
 	}
-	type analysisStep struct {
-		WorkID                  uuid.UUID       `bun:"work_id"`
-		Step                    string          `bun:"step"`
-		State                   string          `bun:"state"`
-		InputSnapshot           json.RawMessage `bun:"input_snapshot"`
-		SuccessSHAVariantID     *uuid.UUID      `bun:"success_sha_variant_id"`
-		SuccessProbeResultID    *uuid.UUID      `bun:"success_probe_result_id"`
-		SuccessFingerprintID    *uuid.UUID      `bun:"success_fingerprint_result_id"`
-		SuccessMetadataResultID *uuid.UUID      `bun:"success_metadata_result_id"`
-	}
-	var rows []analysisStep
+	var rows []automaticArtistAnalysisStep
 	if err := tx.NewRaw(`SELECT work_id,step,state,input_snapshot,success_sha_variant_id,success_probe_result_id,success_fingerprint_result_id,success_metadata_result_id
 		FROM source_analysis_step WHERE work_id IN (?) ORDER BY work_id,step`, bun.List(workIDs)).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("capture automatic artist analysis inputs: %w", err)
 	}
-	byKey := make(map[string]analysisStep, len(rows))
+	byKey := make(map[string]automaticArtistAnalysisStep, len(rows))
 	for _, row := range rows {
 		byKey[row.WorkID.String()+":"+row.Step] = row
 	}
@@ -564,7 +560,7 @@ func loadAutomaticArtistAnalysisInputs(ctx context.Context, tx bun.Tx, captures 
 			}
 			if found {
 				input.State = row.State
-				input.ResultReference = automaticArtistAnalysisResultReference(row, step)
+				input.ResultReference = row.resultReference()
 				if len(row.InputSnapshot) != 0 {
 					canonical, err := canonicalMatchingJSON(row.InputSnapshot)
 					if err != nil {
@@ -590,26 +586,33 @@ func automaticArtistTargetCaptureDigest(raw json.RawMessage) (json.RawMessage, [
 	return canonical, sha256.Sum256(canonical), nil
 }
 
-func automaticArtistAnalysisResultReference(row struct {
-	WorkID                  uuid.UUID       `bun:"work_id"`
-	Step                    string          `bun:"step"`
-	State                   string          `bun:"state"`
-	InputSnapshot           json.RawMessage `bun:"input_snapshot"`
-	SuccessSHAVariantID     *uuid.UUID      `bun:"success_sha_variant_id"`
-	SuccessProbeResultID    *uuid.UUID      `bun:"success_probe_result_id"`
-	SuccessFingerprintID    *uuid.UUID      `bun:"success_fingerprint_result_id"`
-	SuccessMetadataResultID *uuid.UUID      `bun:"success_metadata_result_id"`
-}, step string) *uuid.UUID {
-	switch step {
-	case "metadata":
-		return row.SuccessMetadataResultID
-	case "probe":
-		return row.SuccessProbeResultID
-	case "fingerprint":
-		return row.SuccessFingerprintID
+type automaticArtistAnalysisStep struct {
+	WorkID                  uuid.UUID              `bun:"work_id"`
+	Step                    string                 `bun:"step"`
+	State                   string                 `bun:"state"`
+	InputSnapshot           json.RawMessage        `bun:"input_snapshot"`
+	SuccessSHAVariantID     *domain.MediaVariantID `bun:"success_sha_variant_id"`
+	SuccessProbeResultID    *uuid.UUID             `bun:"success_probe_result_id"`
+	SuccessFingerprintID    *uuid.UUID             `bun:"success_fingerprint_result_id"`
+	SuccessMetadataResultID *uuid.UUID             `bun:"success_metadata_result_id"`
+}
+
+func (row automaticArtistAnalysisStep) resultReference() *string {
+	var id *uuid.UUID
+	switch row.Step {
 	case "sha256":
-		return row.SuccessSHAVariantID
-	default:
+		if row.SuccessSHAVariantID != nil {
+			return new(row.SuccessSHAVariantID.String())
+		}
+	case "metadata":
+		id = row.SuccessMetadataResultID
+	case "probe":
+		id = row.SuccessProbeResultID
+	case "fingerprint":
+		id = row.SuccessFingerprintID
+	}
+	if id == nil {
 		return nil
 	}
+	return new(id.String())
 }

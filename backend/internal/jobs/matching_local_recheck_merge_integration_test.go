@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -32,7 +33,8 @@ func testLocalRecheckRecordingMerge(t *testing.T, ctx context.Context, fixture a
 	if err != nil {
 		t.Fatal(err)
 	}
-	var position, variant, owner uuid.UUID
+	var position, owner uuid.UUID
+	var variant domain.MediaVariantID
 	var receiptBefore, holdBefore string
 	if err := db.NewRaw(`SELECT (r.incumbent_snapshot->'sources'->0->>'release_track_id')::uuid,
 		s.media_variant_id,rt.recording_id,r.incumbent_snapshot::text,to_jsonb(s)::text

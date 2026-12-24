@@ -49,7 +49,7 @@ func (repository *SourceInventoryRepository) ListNormalizedSourceAnalysisExecuti
 				return fmt.Errorf("read normalized source analysis step: %w", err)
 			}
 			execution := SourceAnalysisExecution{Work: *work, Step: *step}
-			if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.id=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.state='succeeded' AND s.success_sha_variant_id IS NOT NULL`, work.ID).Scan(ctx, &execution.ExistingSHA256); err != nil && err != sql.ErrNoRows {
+			if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.source_sha256=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.state='succeeded' AND s.success_sha_variant_id IS NOT NULL`, work.ID).Scan(ctx, &execution.ExistingSHA256); err != nil && err != sql.ErrNoRows {
 				return fmt.Errorf("read existing source digest: %w", err)
 			}
 			result = append(result, execution)

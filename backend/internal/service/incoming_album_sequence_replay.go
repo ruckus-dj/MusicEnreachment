@@ -1,7 +1,7 @@
 package service
 
 import (
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -12,7 +12,7 @@ type IncomingAlbumSequenceReplay struct {
 	Baseline       []IncomingGroup
 	FreshBaseline  []IncomingGroup
 	Reconciled     []IncomingGroup
-	Linked         map[uuid.UUID]bool
+	Linked         map[domain.IncomingMemberID]bool
 	SkippedFolders int
 }
 
@@ -21,13 +21,13 @@ type IncomingAlbumSequenceReplay struct {
 func PrepareIncomingAlbumSequenceReplay(partition persistence.IncomingGroupingPartition) (IncomingAlbumSequenceReplay, error) {
 	pending := pendingIncomingFolders(partition.Captures)
 	captures := make([]persistence.IncomingGroupingCapture, 0, len(partition.Captures))
-	linked := make(map[uuid.UUID]bool)
+	linked := make(map[domain.IncomingMemberID]bool)
 	for _, capture := range partition.Captures {
 		if capture.RootStale {
 			continue
 		}
 		if capture.Linked {
-			linked[capture.VariantID] = true
+			linked[capture.MemberID()] = true
 		}
 		folder := incomingDirectFolder(capture.RootID, capture.RelativePath)
 		if !pending[folder] && !capture.NonAudioAnalysisSettled && incomingCaptureReady(capture) {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -20,7 +21,7 @@ type LibraryFirstPublicationAdmissionInput struct {
 		ExpectedEpoch      uuid.UUID                   `json:"expected_epoch"`
 		ExpectedGeneration *uuid.UUID                  `json:"expected_generation,omitempty"`
 		LocationID         *uuid.UUID                  `json:"location_id,omitempty"`
-		MediaVariantID     *uuid.UUID                  `json:"media_variant_id,omitempty"`
+		MediaVariantID     *domain.MediaVariantID      `json:"media_variant_id,omitempty" pattern:"^[0-9a-f]{64}$"`
 		StreamIndex        *int                        `json:"stream_index,omitempty" minimum:"0"`
 		Receipt            *LibraryMatchingReceiptBody `json:"receipt,omitempty"`
 	}

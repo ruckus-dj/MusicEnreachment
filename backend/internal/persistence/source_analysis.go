@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 const analysisSourceOperationKind = "analyze_source"
@@ -53,9 +54,9 @@ func (repository *SourceInventoryRepository) GetMediaProbeResult(ctx context.Con
 }
 
 // GetSourceMediaVariant reads a stored content identity.
-func (repository *SourceInventoryRepository) GetSourceMediaVariant(ctx context.Context, id uuid.UUID) (*SourceMediaVariant, error) {
+func (repository *SourceInventoryRepository) GetSourceMediaVariant(ctx context.Context, id domain.MediaVariantID) (*SourceMediaVariant, error) {
 	variant := new(SourceMediaVariant)
-	if err := repository.db.NewSelect().Model(variant).Where("id = ?", id).Scan(ctx); err != nil {
+	if err := repository.db.NewSelect().Model(variant).Where("source_sha256 = ?", id).Scan(ctx); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, fmt.Errorf("get source media variant: %w", ErrMediaVariantNotFound)
 		}

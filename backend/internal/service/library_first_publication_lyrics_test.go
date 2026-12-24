@@ -92,8 +92,8 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 	duration := 60.0
 	canonical := sha256.Sum256([]byte("source bytes"))
 	selected := &persistence.FirstPublicationSource{
-		AssociationID: uuid.New(), CanonicalSourceSHA256: canonical[:],
-		Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()},
+		AssociationID: uuid.New(),
+		Selection:     persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: canonical},
 		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{
 			Tags: map[string][]string{"ARTIST": {"A"}, "TITLE": {"T"}}, DurationSeconds: &duration,
 		},
@@ -105,7 +105,6 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 		}},
 		SourceAuthority: &persistence.CurrentSourceAuthority{
 			Status: "present", SourceLocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID,
-			CanonicalSourceSHA256: canonical[:],
 		},
 	}
 	tied, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "lookup-key", nil)
@@ -116,7 +115,7 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 		t.Fatalf("tied CURRENT comparison = %#v", tied)
 	}
 
-	current.SourceAuthority.CanonicalSourceSHA256 = sha256.New().Sum(nil)
+	current.SourceAuthority.MediaVariantID[0] ^= 1
 	pending, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "lookup-key", nil)
 	if err != nil || pending.State != firstPublicationLyricsStatePending {
 		t.Fatalf("untied CURRENT lyrics must require exact lookup: %#v, %v", pending, err)

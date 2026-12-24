@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"sort"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -29,7 +31,7 @@ func TestIncomingGroupingCorrectionsCASAndInvalidationWithPostgreSQL(t *testing.
 	if err != nil || empty == nil || len(empty) != 0 {
 		t.Fatalf("empty groups = %#v, %v; want a nonnil empty projection", empty, err)
 	}
-	ready, unready, plain := uuid.New(), uuid.New(), uuid.New()
+	ready, unready, plain := domain.MediaMember(domain.MediaVariantID{1}), domain.ProvisionalMember(uuid.New()), domain.MediaMember(domain.MediaVariantID{2})
 	groupIDs := []uuid.UUID{uuid.New(), uuid.New()}
 	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i].String() < groupIDs[j].String() })
 	firstID, secondID := groupIDs[0], groupIDs[1]
@@ -52,12 +54,12 @@ func TestIncomingGroupingCorrectionsCASAndInvalidationWithPostgreSQL(t *testing.
 	// Insert groups and locations out of database order: the read must restore
 	// ascending group, member, and location order from the folded statement.
 	groups := []IncomingGroupingGroup{
-		{ID: secondID, Manual: true, Revision: "r2", Members: []uuid.UUID{plain}},
+		{ID: secondID, Manual: true, Revision: "r2", Members: []domain.IncomingMemberID{plain}},
 		{
 			ID: firstID, Manual: true, Revision: "r1",
 			Diagnostics:    json.RawMessage(`[{"code":"invalid_release_mbid","values":["not-a-uuid"]}]`),
-			Members:        []uuid.UUID{ready},
-			UnreadyMembers: []uuid.UUID{unready},
+			Members:        []domain.IncomingMemberID{ready},
+			UnreadyMembers: []domain.IncomingMemberID{unready},
 			Locations:      []IncomingGroupingMemberLocation{highLocation, lowLastLocation, lowFirstLocation},
 		},
 	}
@@ -132,15 +134,15 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	rootID := uuid.New()
 	newLocation := func(path string) IncomingGroupingMemberLocation {
 		return IncomingGroupingMemberLocation{
-			VariantID: uuid.New(), RootID: rootID, WorkID: uuid.New(), LocationID: uuid.New(),
+			VariantID: domain.MediaMember(sha256.Sum256([]byte(path))), RootID: rootID, WorkID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/source", InventoryPath: "/source", RelativePath: path,
 			SizeBytes: 1, Mtime: time.Now().UTC(),
 		}
 	}
 	changed := newLocation("first/song.flac")
 	unrelated := newLocation("second/song.flac")
-	first := IncomingGroupingGroup{ID: uuid.New(), Revision: "first", Members: []uuid.UUID{changed.VariantID}, Locations: []IncomingGroupingMemberLocation{changed}}
-	second := IncomingGroupingGroup{ID: uuid.New(), Revision: "second", Members: []uuid.UUID{unrelated.VariantID}, Locations: []IncomingGroupingMemberLocation{unrelated}}
+	first := IncomingGroupingGroup{ID: uuid.New(), Revision: "first", Members: []domain.IncomingMemberID{changed.VariantID}, Locations: []IncomingGroupingMemberLocation{changed}}
+	second := IncomingGroupingGroup{ID: uuid.New(), Revision: "second", Members: []domain.IncomingMemberID{unrelated.VariantID}, Locations: []IncomingGroupingMemberLocation{unrelated}}
 	invalidate := func(location uuid.UUID) {
 		t.Helper()
 		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -206,15 +208,15 @@ func TestIncomingGroupingConfirmRetainsUnreadyOnlyManualGroupWithPostgreSQL(t *t
 	if err != nil || state.Revision != 0 || !state.NeedsRefresh {
 		t.Fatalf("initial state = %+v, %v", state, err)
 	}
-	readyLeft, readyRight, unready := uuid.New(), uuid.New(), uuid.New()
+	readyLeft, readyRight, unready := domain.MediaMember(domain.MediaVariantID{1}), domain.MediaMember(domain.MediaVariantID{2}), domain.ProvisionalMember(uuid.New())
 	leftID, rightID, priorID := uuid.New(), uuid.New(), uuid.New()
 	// A split gives the ready parts two fresh identities; the members that cannot
 	// be regrouped stay under the previous manual identity, exactly as the
 	// service-layer retainUnreadyMembers step builds them.
 	groups := []IncomingGroupingGroup{
-		{ID: leftID, Manual: true, Revision: "left", Members: []uuid.UUID{readyLeft}},
-		{ID: rightID, Manual: true, Revision: "right", Members: []uuid.UUID{readyRight}},
-		{ID: priorID, Manual: true, Revision: "prior", UnreadyMembers: []uuid.UUID{unready}},
+		{ID: leftID, Manual: true, Revision: "left", Members: []domain.IncomingMemberID{readyLeft}},
+		{ID: rightID, Manual: true, Revision: "right", Members: []domain.IncomingMemberID{readyRight}},
+		{ID: priorID, Manual: true, Revision: "prior", UnreadyMembers: []domain.IncomingMemberID{unready}},
 	}
 	compute := func(computed []IncomingGroupingGroup) IncomingGroupingCompute {
 		return func([]IncomingGroupingCapture, []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
@@ -260,9 +262,9 @@ func TestIncomingGroupingConfirmRetainsUnreadyOnlyManualGroupWithPostgreSQL(t *t
 		name  string
 		group IncomingGroupingGroup
 	}{
-		{name: "nil identity", group: IncomingGroupingGroup{Manual: true, Revision: "nil", Members: []uuid.UUID{uuid.New()}}},
+		{name: "nil identity", group: IncomingGroupingGroup{Manual: true, Revision: "nil", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{1})}}},
 		{name: "empty manual correction", group: IncomingGroupingGroup{ID: uuid.New(), Manual: true, Revision: "empty"}},
-		{name: "automatic unready only", group: IncomingGroupingGroup{ID: uuid.New(), Revision: "automatic", UnreadyMembers: []uuid.UUID{uuid.New()}}},
+		{name: "automatic unready only", group: IncomingGroupingGroup{ID: uuid.New(), Revision: "automatic", UnreadyMembers: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{2})}}},
 	}
 	for _, item := range invalid {
 		computed := append(append([]IncomingGroupingGroup(nil), groups...), item.group)

@@ -138,7 +138,7 @@ func (repository *workerGroupRepository) ApplySourceSHA256(_ context.Context, ap
 	if repository.shaErr != nil {
 		return nil, repository.shaErr
 	}
-	return &persistence.SourceMediaVariant{SourceSHA256: append([]byte(nil), apply.SHA256...)}, nil
+	return &persistence.SourceMediaVariant{ID: domain.MediaVariantID(apply.SHA256)}, nil
 }
 
 func (repository *workerGroupRepository) ApplySourceProbe(context.Context, persistence.SourceProbeApply) (*persistence.MediaProbeResult, error) {

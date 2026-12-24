@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -76,10 +76,10 @@ func TestSourceAnalysisFailureWakesSubscriberPostgreSQL(t *testing.T) {
 
 // insertLinkedPreviousVariant writes one stored variant and links the fixture's
 // location to it, which is the previous result a failing analysis must keep.
-func (fixture *analysisDispatchFixture) insertLinkedPreviousVariant(t *testing.T, ctx context.Context) uuid.UUID {
+func (fixture *analysisDispatchFixture) insertLinkedPreviousVariant(t *testing.T, ctx context.Context) domain.MediaVariantID {
 	t.Helper()
 	variant := &persistence.SourceMediaVariant{
-		ID: uuid.New(), SizeBytes: fixture.track.SizeBytes,
+		ID: domain.MediaVariantID{1}, SizeBytes: fixture.track.SizeBytes, SHA256CalculatedAt: new(time.Now()), SHA256Algorithm: new("sha256"),
 	}
 	if _, err := fixture.database.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatalf("insert the previous variant: %v", err)

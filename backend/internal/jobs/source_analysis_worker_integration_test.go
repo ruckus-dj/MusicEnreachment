@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/analysisstore"
@@ -41,8 +42,8 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		ctx := t.Context()
 		f := newAnalysisDispatchFixture(t)
 		digest := sha256.Sum256([]byte("audio bytes"))
-		if _, err := f.database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-            VALUES (?,512,?,now(),'sha256')`, uuid.New(), digest[:]); err != nil {
+		if _, err := f.database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+            VALUES (512,?,now(),'sha256')`, digest[:]); err != nil {
 			t.Fatal(err)
 		}
 		op := f.start(t, ctx)
@@ -117,7 +118,7 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	requireAnalysisStepSafeError(t, ctx, fixture, failed.ID, persistence.SourceStepProbe, analysisSafeProbe)
 	requireAnalysisHolds(t, ctx, fixture, failed.ID, nil, nil)
 	failedVariant := fixture.requireLinkedVariant(t, ctx)
-	var failedSHA uuid.UUID
+	var failedSHA domain.MediaVariantID
 	if err := fixture.database.NewRaw(`SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256'`, fixture.work.ID).Scan(ctx, &failedSHA); err != nil {
 		t.Fatalf("read SHA identity after failed probe: %v", err)
 	}
@@ -222,9 +223,9 @@ waitForApplyFailure:
 	}
 }
 
-func requireLinkedCanonicalSHAIdentity(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, linked uuid.UUID) {
+func requireLinkedCanonicalSHAIdentity(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, linked domain.MediaVariantID) {
 	t.Helper()
-	var canonical uuid.UUID
+	var canonical domain.MediaVariantID
 	if err := fixture.database.NewRaw(`SELECT success_sha_variant_id FROM source_analysis_step
 		WHERE work_id = ? AND step = 'sha256'`, fixture.work.ID).Scan(ctx, &canonical); err != nil {
 		t.Fatalf("read canonical SHA identity: %v", err)
@@ -310,7 +311,7 @@ func runVariantRecovery(t *testing.T) {
 		t.Fatalf("late probe: %v", err)
 	}
 	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256)
-		WHERE v.id=? AND v.sha256_applied_operation_id=? AND p.applied_operation_id=? AND p.ffprobe_json->'late' IS NULL
+		WHERE v.source_sha256=? AND v.sha256_applied_operation_id=? AND p.applied_operation_id=? AND p.ffprobe_json->'late' IS NULL
 		AND (SELECT count(*) FROM media_probe_result WHERE source_sha256=v.source_sha256)=1`, variant.ID, op.ID, next.ID) != 1 {
 		t.Fatal("recovery repeated SHA or late probe replaced the result")
 	}
@@ -487,7 +488,7 @@ func runVariantCopies(t *testing.T, missing bool) {
 		}
 		if _, err := f.database.ExecContext(ctx, `UPDATE source_analysis_step SET
  state=CASE WHEN step='sha256' THEN 'succeeded' ELSE 'not_requested' END,
- success_sha_variant_id=CASE WHEN step='sha256' THEN ?::uuid END,
+ success_sha_variant_id=CASE WHEN step='sha256' THEN ?::bytea END,
  success_reuse_origin=CASE WHEN step='sha256' THEN 'executed' END
  WHERE work_id=?`, id, idle.work.ID); err != nil {
 			t.Fatal(err)
@@ -520,14 +521,14 @@ func runVariantCopies(t *testing.T, missing bool) {
 	if duplicate.requireLinkedVariant(t, ctx) != id {
 		t.Fatal("copy lost the shared digest")
 	}
-	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=?`, id) != 1 {
+	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.source_sha256=?`, id) != 1 {
 		t.Fatal("expected one probe for both copies")
 	}
 	if missing {
 		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM source_analysis_work WHERE id=? AND invalidated_at IS NOT NULL", f.work.ID) != 1 {
 			t.Fatal("missing owner is still current")
 		}
-		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=? AND p.applied_operation_id=?", id, second.ID) != 1 {
+		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.source_sha256=? AND p.applied_operation_id=?", id, second.ID) != 1 {
 			t.Fatal("surviving copy did not finish the probe")
 		}
 		return
@@ -542,8 +543,8 @@ func runVariantCopies(t *testing.T, missing bool) {
 	}
 	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM source_analysis_step a JOIN source_analysis_step b USING(step)
  WHERE a.work_id=? AND b.work_id=? AND a.state='succeeded' AND b.state='succeeded'
- AND coalesce(a.success_sha_variant_id,a.success_probe_result_id,a.success_metadata_result_id,a.success_fingerprint_result_id)
- =coalesce(b.success_sha_variant_id,b.success_probe_result_id,b.success_metadata_result_id,b.success_fingerprint_result_id)`, f.work.ID, duplicate.work.ID) != 4 {
+ AND ROW(a.success_sha_variant_id,a.success_probe_result_id,a.success_metadata_result_id,a.success_fingerprint_result_id)
+ IS NOT DISTINCT FROM ROW(b.success_sha_variant_id,b.success_probe_result_id,b.success_metadata_result_id,b.success_fingerprint_result_id)`, f.work.ID, duplicate.work.ID) != 4 {
 		t.Fatal("copies did not retain the same four successful selections")
 	}
 }

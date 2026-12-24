@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -119,19 +120,14 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 
 		// The SHA step selection is the actual digest for this immutable work. Do
 		// not infer or backfill one from a cache hit.
-		var shaVariantID uuid.UUID
-		if err := tx.NewRaw(`SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='succeeded' AND success_sha_variant_id IS NOT NULL`, workID).Scan(ctx, &shaVariantID); err != nil {
+		var digest domain.MediaVariantID
+		if err := tx.NewRaw(`SELECT sha.success_sha_variant_id FROM source_analysis_step sha
+            JOIN media_variant v ON v.source_sha256=sha.success_sha_variant_id
+            WHERE sha.work_id=? AND sha.step='sha256' AND sha.state='succeeded' FOR SHARE OF v`, workID).Scan(ctx, &digest); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}
 			return fmt.Errorf("reuse pending source analysis cache: read successful SHA selection: %w", err)
-		}
-		var digest []byte
-		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, shaVariantID).Scan(ctx, &digest); err != nil {
-			return fmt.Errorf("reuse pending source analysis cache: read successful SHA digest: %w", err)
-		}
-		if len(digest) != 32 {
-			return nil
 		}
 
 		var update *bun.UpdateQuery

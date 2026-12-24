@@ -1,10 +1,12 @@
 package service
 
 import (
+	"crypto/sha256"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -61,7 +63,7 @@ func TestFirstPublicationDefaultPathUsesUnbracketedEightCharacterMBIDParts(t *te
 			Position: publication.PositionTags{Title: "Трек", Artist: []librarymetadata.ArtistCredit{credit}},
 		},
 		Sources: []persistence.FirstPublicationSource{{
-			Selection: persistence.PublicationSourceSelection{RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: uuid.New()}, Selected: true,
+			Selection: persistence.PublicationSourceSelection{RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))}, Selected: true,
 			Quality: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Container: publication.AudioContainerFLAC, SupportedSourceContainer: true},
 		}},
 	}
@@ -100,7 +102,7 @@ func TestFirstPublicationDefaultCreditPathDoesNotRequirePrimaryArtist(t *testing
 		},
 		Sources: []persistence.FirstPublicationSource{{
 			Selection: persistence.PublicationSourceSelection{
-				RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: uuid.New(),
+				RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))),
 			},
 			Selected: true,
 			Quality: persistence.PersistedAudioFacts{

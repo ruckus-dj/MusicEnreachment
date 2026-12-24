@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/uptrace/bun"
 )
@@ -34,13 +35,12 @@ type LibraryPublicationCurrent struct {
 // CurrentSourceAuthority preserves the raw CURRENT authority row separately
 // from its freshness state. A stale row is evidence, not missing evidence.
 type CurrentSourceAuthority struct {
-	Status                string    `json:"-"`
-	Revision              uuid.UUID `json:"-"`
-	PublicationEpoch      uuid.UUID `json:"-"`
-	PublicationGeneration uuid.UUID `json:"-"`
-	SourceLocationID      uuid.UUID `json:"-"`
-	MediaVariantID        uuid.UUID `json:"-"`
-	CanonicalSourceSHA256 []byte    `json:"-"`
+	Status                string                `json:"-"`
+	Revision              uuid.UUID             `json:"-"`
+	PublicationEpoch      uuid.UUID             `json:"-"`
+	PublicationGeneration uuid.UUID             `json:"-"`
+	SourceLocationID      uuid.UUID             `json:"-"`
+	MediaVariantID        domain.MediaVariantID `json:"-"`
 }
 
 type LibraryPublicationNamespaceNode struct {

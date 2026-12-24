@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -110,7 +111,7 @@ type PublicationSourceSelection struct {
 	RootID         uuid.UUID
 	LocationID     uuid.UUID
 	WorkID         uuid.UUID
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 	ConfiguredPath string
 	InventoryPath  string
 	RelativePath   string

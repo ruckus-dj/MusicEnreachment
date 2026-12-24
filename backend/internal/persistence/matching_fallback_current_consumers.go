@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -118,7 +119,7 @@ func currentFallbackSelectedDecision(header IncomingMatchEvaluationHeader) (pers
 	return *scope.decision, scope.fullEdition, nil
 }
 
-func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, members []uuid.UUID, captures []IncomingGroupingCapture) (json.RawMessage, *IncomingMatchFallbackReviewInputs, error) {
+func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (json.RawMessage, *IncomingMatchFallbackReviewInputs, error) {
 	scope, err := currentFallbackScope(header)
 	if err != nil {
 		return nil, nil, err
@@ -156,10 +157,13 @@ func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header In
 		evidence, err := json.Marshal(envelope)
 		return evidence, nil, err
 	}
-	tags := make(map[uuid.UUID]json.RawMessage, len(members))
+	tags := make(map[domain.MediaVariantID]json.RawMessage, len(members))
 	for _, capture := range captures {
-		if _, exists := tags[capture.VariantID]; !exists {
-			tags[capture.VariantID] = capture.Tags
+		if capture.VariantID == nil {
+			continue
+		}
+		if _, exists := tags[*capture.VariantID]; !exists {
+			tags[*capture.VariantID] = capture.Tags
 		}
 	}
 	for _, id := range members {
@@ -177,7 +181,7 @@ func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header In
 	return evidence, scoring, err
 }
 
-func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, selected manualProposalRelease, source ProviderSource, members []uuid.UUID, captures []IncomingGroupingCapture) (*IncomingMatchFallbackReviewInputs, error) {
+func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, selected manualProposalRelease, source ProviderSource, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (*IncomingMatchFallbackReviewInputs, error) {
 	// Scope has already validated the selection against the witness's exact
 	// ranked stage. The terminal list has no confidence semantics, including
 	// alternatives that also happened to occur in an earlier ranked stage.
@@ -203,11 +207,11 @@ func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, header Inc
 		return nil, nil
 	}
 	var ready []IncomingGroupingCapture
-	readyMembers := make(map[uuid.UUID]bool, len(members))
+	readyMembers := make(map[domain.MediaVariantID]bool, len(members))
 	for _, capture := range captures {
-		if capture.Ready && capture.CaptureAnalysisID != nil {
+		if capture.VariantID != nil && capture.Ready && capture.CaptureAnalysisID != nil {
 			ready = append(ready, capture)
-			readyMembers[capture.VariantID] = true
+			readyMembers[*capture.VariantID] = true
 		}
 	}
 	for _, id := range members {

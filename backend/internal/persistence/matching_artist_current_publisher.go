@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -25,7 +26,7 @@ type CurrentArtistCalculationResult struct {
 	RecoveryVersion int
 	GroupID         uuid.UUID
 	ReleaseIDs      []string
-	MemberIDs       []uuid.UUID
+	MemberIDs       []domain.MediaVariantID
 	Evidence        json.RawMessage
 }
 
@@ -252,14 +253,17 @@ func (repository *SetupManagerRepository) lockCurrentMatchingPublicationDelivery
 	return operation, nil
 }
 
-func validateCurrentArtistResult(input CurrentArtistCalculationInput, result CurrentArtistCalculationResult, outcome persistedMatchingOutcome) (map[uuid.UUID]IncomingGroupingCapture, error) {
-	members := make(map[uuid.UUID]IncomingGroupingCapture, len(result.MemberIDs))
+func validateCurrentArtistResult(input CurrentArtistCalculationInput, result CurrentArtistCalculationResult, outcome persistedMatchingOutcome) (map[domain.MediaVariantID]IncomingGroupingCapture, error) {
+	members := make(map[domain.MediaVariantID]IncomingGroupingCapture, len(result.MemberIDs))
 	for _, capture := range input.Captures {
-		if _, ok := members[capture.VariantID]; !ok {
-			members[capture.VariantID] = capture
+		if capture.VariantID == nil {
+			return nil, ErrIncomingMatchConflict
+		}
+		if _, ok := members[*capture.VariantID]; !ok {
+			members[*capture.VariantID] = capture
 		}
 	}
-	seen := make(map[uuid.UUID]bool, len(result.MemberIDs))
+	seen := make(map[domain.MediaVariantID]bool, len(result.MemberIDs))
 	for _, id := range result.MemberIDs {
 		if _, ok := members[id]; !ok || seen[id] {
 			return nil, errors.New("publish current artist calculation: invalid result member")
@@ -326,7 +330,7 @@ type currentMatchingPublication struct {
 	kind            string
 	order           int64
 	live            CurrentArtistCalculationInput
-	members         map[uuid.UUID]IncomingGroupingCapture
+	members         map[domain.MediaVariantID]IncomingGroupingCapture
 	evidence        json.RawMessage
 	artistWitness   json.RawMessage
 	fallbackWitness json.RawMessage
@@ -400,8 +404,8 @@ func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUI
 		return fmt.Errorf("publish current artist calculation: insert result header: %w", err)
 	}
 	for memberID, capture := range publication.members {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member (group_id,file_member_id,work_id,source_sha256)
-			VALUES (?,?,?,?)`, groupID, memberID, capture.WorkID, capture.SourceSHA256).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member (group_id,file_member_id,work_id)
+			VALUES (?,?,?)`, groupID, memberID, capture.WorkID).Exec(ctx); err != nil {
 			return fmt.Errorf("publish current artist calculation: insert evaluated member: %w", err)
 		}
 	}

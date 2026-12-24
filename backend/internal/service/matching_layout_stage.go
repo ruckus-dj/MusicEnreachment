@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -239,29 +240,29 @@ func calculateMatchingLayoutUniverse(
 	return result, nil
 }
 
-func matchingLayoutStageFiles(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, map[uuid.UUID]bool, error) {
+func matchingLayoutStageFiles(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, map[domain.MediaVariantID]bool, error) {
 	if !matchingGroupAudioReady(captures) {
 		return incomingCaptureView{}, nil, fmt.Errorf("matching layout stage requires completed audio analysis")
 	}
-	byMember := make(map[uuid.UUID]persistence.IncomingGroupingCapture)
-	conflicts := make(map[uuid.UUID]bool)
+	byMember := make(map[domain.MediaVariantID]persistence.IncomingGroupingCapture)
+	conflicts := make(map[domain.MediaVariantID]bool)
 	locations := make(map[uuid.UUID]bool)
 	for _, capture := range captures {
 		if !capture.Ready || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID == uuid.Nil ||
-			capture.VariantID == uuid.Nil || capture.RootID == uuid.Nil || capture.WorkID == uuid.Nil ||
+			capture.VariantID == nil || capture.RootID == uuid.Nil || capture.WorkID == uuid.Nil ||
 			capture.LocationID == uuid.Nil || capture.RelativePath == "" || locations[capture.LocationID] {
 			return incomingCaptureView{}, nil, fmt.Errorf("matching layout stage requires distinct, ready saved captures")
 		}
 		locations[capture.LocationID] = true
-		if prior, ok := byMember[capture.VariantID]; ok {
+		if prior, ok := byMember[*capture.VariantID]; ok {
 			if !bytes.Equal(capture.TagEncoding, prior.TagEncoding) {
 				return incomingCaptureView{}, nil, fmt.Errorf("matching layout stage found conflicting saved tag corrections")
 			}
 			bothAbsent := missingMatchingFingerprint(prior) && missingMatchingFingerprint(capture)
-			conflicts[capture.VariantID] = conflicts[capture.VariantID] ||
+			conflicts[*capture.VariantID] = conflicts[*capture.VariantID] ||
 				!bothAbsent && !persistence.SameAcoustIDFingerprintIdentity(prior, capture)
 		} else {
-			byMember[capture.VariantID] = capture
+			byMember[*capture.VariantID] = capture
 		}
 	}
 	view, err := incomingFilesFromCaptures(captures)

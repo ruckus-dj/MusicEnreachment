@@ -412,7 +412,7 @@ func (fixture *analysisDispatchFixture) readOperation(t *testing.T, ctx context.
 	return operation
 }
 
-func (fixture *analysisDispatchFixture) requireLinkedVariant(t *testing.T, ctx context.Context) uuid.UUID {
+func (fixture *analysisDispatchFixture) requireLinkedVariant(t *testing.T, ctx context.Context) domain.MediaVariantID {
 	t.Helper()
 	location, err := fixture.inventory.GetSourceLocation(ctx, fixture.root.ID, fixture.track.ID)
 	if err != nil {

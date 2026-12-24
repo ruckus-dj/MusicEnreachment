@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -25,7 +26,7 @@ import (
 // integration tests, not by this fake.
 type sourceAnalysisAPIRepository struct {
 	*sourceAPIRepository
-	variants      map[uuid.UUID]*persistence.MediaProbeResult
+	variants      map[domain.MediaVariantID]*persistence.MediaProbeResult
 	installations map[uuid.UUID]*persistence.ToolInstallation
 	works         map[uuid.UUID]*persistence.SourceAnalysisWork
 	steps         map[uuid.UUID][]persistence.SourceAnalysisStep
@@ -186,7 +187,7 @@ func newSourceAnalysisAPIFixture(t *testing.T, platform settings.PlatformState, 
 	}
 	repository := &sourceAnalysisAPIRepository{
 		sourceAPIRepository: base,
-		variants:            map[uuid.UUID]*persistence.MediaProbeResult{},
+		variants:            map[domain.MediaVariantID]*persistence.MediaProbeResult{},
 		installations:       map[uuid.UUID]*persistence.ToolInstallation{},
 		works:               map[uuid.UUID]*persistence.SourceAnalysisWork{},
 		steps:               map[uuid.UUID][]persistence.SourceAnalysisStep{},

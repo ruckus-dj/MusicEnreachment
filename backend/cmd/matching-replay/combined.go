@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -319,7 +320,7 @@ func checkAssignments(
 		}
 	}
 	confirmed := make(map[string]bool)
-	tags := make(map[uuid.UUID]map[string][]string, len(input.Tags))
+	tags := make(map[domain.MediaVariantID]map[string][]string, len(input.Tags))
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}

@@ -28,7 +28,7 @@ type LocalSelectionEvidence struct {
 
 // CatalogMember freezes one file in the incoming group.
 type CatalogMember struct {
-	MemberID            uuid.UUID       `json:"member_id"`
+	MemberID            MediaVariantID  `json:"member_id"`
 	WorkID              uuid.UUID       `json:"work_id"`
 	CaptureAnalysisID   *uuid.UUID      `json:"capture_analysis_id,omitempty"`
 	AnalysisInputSHA256 string          `json:"analysis_input_sha256,omitempty"`

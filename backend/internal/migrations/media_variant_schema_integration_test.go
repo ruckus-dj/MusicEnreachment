@@ -4,6 +4,7 @@ package migrations_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -26,8 +27,8 @@ func TestAutomaticSourceAnalysisRollbackRefusesStoredResultsWithoutSchemaChanges
 
 	digest := make([]byte, 32)
 	digest[0] = 0x5a
-	variantID := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,4096,?,now(),'SHA-256',?)`, variantID, digest, uuid.New()); err != nil {
+
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(4096,?,now(),'SHA-256',?)`, digest, uuid.New()); err != nil {
 		t.Fatalf("insert populated analysis result: %v", err)
 	}
 
@@ -41,7 +42,7 @@ func TestAutomaticSourceAnalysisRollbackRefusesStoredResultsWithoutSchemaChanges
 		t.Fatal("source_sha256 column was removed despite rollback refusal")
 	}
 	var count int
-	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE id=? AND source_sha256=?`, variantID, digest).Scan(ctx, &count); err != nil || count != 1 {
+	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE source_sha256=?`, digest).Scan(ctx, &count); err != nil || count != 1 {
 		t.Fatalf("stored result after refused rollback = %d, %v; want it unchanged", count, err)
 	}
 }
@@ -58,7 +59,7 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 	t.Run("locations_start_without_a_variant", func(t *testing.T) {
 		rootID := newVariantRoot(t, ctx, database, "/srv/variant-null")
 		locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
-		var variantID *uuid.UUID
+		var variantID *domain.MediaVariantID
 		if err := database.NewRaw("SELECT media_variant_id FROM source_location WHERE id = ?", locationID).Scan(ctx, &variantID); err != nil {
 			t.Fatalf("read the initial variant link: %v", err)
 		}
@@ -86,11 +87,9 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 	})
 	t.Run("media_variant_value_checks", func(t *testing.T) {
 		operationID := newTerminalAnalysisOperation(t, ctx, database, newVariantRoot(t, ctx, database, "/srv/variant-values"))
-		valid := newVariant(t, ctx, database, 0, operationID)
-		if valid == uuid.Nil {
-			t.Fatal("a variant with size 0 was not stored")
-		}
-		requireViolation(t, execError(ctx, database, "INSERT INTO media_variant(id,size_bytes) VALUES (?,-1)", uuid.New()), "media_variant_size_not_negative")
+		newVariant(t, ctx, database, 0, operationID)
+		requireViolation(t, execError(ctx, database, "INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'sha256')", make([]byte, 31)), "media_variant_sha256_length")
+		requireViolation(t, execError(ctx, database, "INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,-1,now(),'sha256')", make([]byte, 32)), "media_variant_size_not_negative")
 		const insertProbe = `INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at) VALUES (?,?,?,?,'{}','{}',now())`
 		requireViolation(t, execError(ctx, database, insertProbe, uuid.New(), -1, 1, "7.1"), "media_probe_result_size_not_negative")
 		requireViolation(t, execError(ctx, database, insertProbe, uuid.New(), 128, 0, "7.1"), "media_probe_result_analysis_policy_version_positive")
@@ -223,11 +222,11 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 			VALUES (?,'sha256','succeeded',?,'executed')`, workID, variantID); err != nil {
 			t.Fatalf("select successful normalized SHA-256 result: %v", err)
 		}
-		requireViolation(t, execError(ctx, database, "DELETE FROM media_variant WHERE id = ?", variantID),
+		requireViolation(t, execError(ctx, database, "DELETE FROM media_variant WHERE source_sha256=?", variantID),
 			"source_analysis_step_success_sha_variant_id_fkey")
 		probeID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at)
-			SELECT ?,source_sha256,size_bytes,1,'7.1','{}','{}',now() FROM media_variant WHERE id=?`, probeID, variantID); err != nil {
+			SELECT ?,source_sha256,size_bytes,1,'7.1','{}','{}',now() FROM media_variant WHERE source_sha256=?`, probeID, variantID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, workID, probeID); err != nil {
@@ -245,14 +244,14 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 			Where("id = ?", locationID).Exec(ctx); err != nil {
 			t.Fatalf("link a location to the variant: %v", err)
 		}
-		requireViolation(t, execError(ctx, database, "DELETE FROM media_variant WHERE id = ?", linkedVariantID),
+		requireViolation(t, execError(ctx, database, "DELETE FROM media_variant WHERE source_sha256=?", linkedVariantID),
 			"source_location_media_variant_id_fkey")
 		if _, err := database.NewUpdate().Model((*persistence.SourceLocation)(nil)).
 			Set("media_variant_id = NULL").Set("updated_at = now()").
 			Where("id = ?", locationID).Exec(ctx); err != nil {
 			t.Fatalf("unlink the location from the variant: %v", err)
 		}
-		if _, err := database.ExecContext(ctx, "DELETE FROM media_variant WHERE id = ?", linkedVariantID); err != nil {
+		if _, err := database.ExecContext(ctx, "DELETE FROM media_variant WHERE source_sha256=?", linkedVariantID); err != nil {
 			t.Fatalf("delete the unlinked variant: %v", err)
 		}
 	})
@@ -431,10 +430,10 @@ func newTerminalAnalysisOperation(t *testing.T, ctx context.Context, database *b
 	})
 }
 
-func newVariant(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) uuid.UUID {
+func newVariant(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) domain.MediaVariantID {
 	t.Helper()
-	id := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,sha256(?::bytea),now(),'SHA-256',?)`, id, sizeBytes, id[:], appliedOperationID); err != nil {
+	id := domain.MediaVariantID(sha256.Sum256(appliedOperationID[:]))
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,now(),'SHA-256',?)`, sizeBytes, id[:], appliedOperationID); err != nil {
 		t.Fatal(err)
 	}
 	return id

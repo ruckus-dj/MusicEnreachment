@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -223,23 +224,23 @@ func validateMatchingRecheckPublicationPlanTx(
 	ctx context.Context,
 	tx bun.Tx,
 	incumbent matchingLocalRecheckSnapshot,
-	destinations map[uuid.UUID]uuid.UUID,
+	destinations map[domain.MediaVariantID]uuid.UUID,
 	epoch uuid.UUID,
 	plan MatchingRecheckPublicationPlan,
 ) error {
-	incumbentPosition := make(map[uuid.UUID]uuid.UUID, len(incumbent.Sources))
+	incumbentPosition := make(map[domain.MediaVariantID]uuid.UUID, len(incumbent.Sources))
 	for _, source := range incumbent.Sources {
 		member := source.Capture.VariantID
-		if member == uuid.Nil || source.ReleaseTrackID == uuid.Nil {
+		if member == nil || source.ReleaseTrackID == uuid.Nil {
 			return fmt.Errorf("admit matching recheck publications: incumbent member identity is incomplete: %w", ErrIncomingMatchConflict)
 		}
-		if position, exists := incumbentPosition[member]; exists {
+		if position, exists := incumbentPosition[*member]; exists {
 			if position != source.ReleaseTrackID {
 				return fmt.Errorf("admit matching recheck publications: incumbent member has ambiguous positions: %w", ErrIncomingMatchConflict)
 			}
 			continue
 		}
-		incumbentPosition[member] = source.ReleaseTrackID
+		incumbentPosition[*member] = source.ReleaseTrackID
 	}
 	if len(destinations) != len(incumbentPosition) {
 		return fmt.Errorf("admit matching recheck publications: derived destination set is incomplete: %w", ErrIncomingMatchConflict)

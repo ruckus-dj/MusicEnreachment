@@ -11,9 +11,9 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
-	"github.com/uptrace/bun"
-
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
+	"github.com/uptrace/bun"
 )
 
 var (
@@ -34,7 +34,7 @@ var (
 // the capture has never been reviewed. Candidates are therefore visible even
 // when detection found no automatic repair and persisted NULL.
 type IncomingTagEncodingMember struct {
-	VariantID        uuid.UUID
+	VariantID        domain.MediaVariantID
 	MetadataResultID uuid.UUID
 	Tags             map[string][]string
 	Stored           bool
@@ -70,7 +70,7 @@ type IncomingTagEncodingGroup struct {
 //     keeps unresolved candidates, and leaves a non-NULL report that suppresses
 //     automatic re-detection. Undo is not offered for a pure preview.
 type IncomingTagEncodingCorrection struct {
-	VariantID        uuid.UUID
+	VariantID        domain.MediaVariantID
 	MetadataResultID uuid.UUID
 	CandidateIndexes []int
 	Undo             bool
@@ -182,18 +182,22 @@ func loadIncomingTagEncodingGroup(ctx context.Context, database bun.IDB, groupID
 		return IncomingTagEncodingGroup{}, err
 	}
 	memberIDs := activity.ActiveReady
-	memberSet := make(map[uuid.UUID]struct{}, len(memberIDs))
+	memberSet := make(map[domain.MediaVariantID]struct{}, len(memberIDs))
 	for _, member := range memberIDs {
 		memberSet[member] = struct{}{}
 	}
 	if len(memberIDs) == 0 {
 		return IncomingTagEncodingGroup{}, ErrIncomingTagEncodingUnavailable
 	}
-	groupRevision = IncomingActiveRevision(groupRevision, activity.ReadyCount, memberIDs)
+	groupRevision = IncomingActiveRevision(groupRevision, activity.ReadyCount, domain.MediaMembers(memberIDs))
 
 	locationIDs := make([]uuid.UUID, 0, len(activity.ActiveLocations))
 	for _, location := range activity.ActiveLocations {
-		if _, ready := memberSet[location.VariantID]; ready {
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		if _, ready := memberSet[mediaID]; ready {
 			locationIDs = append(locationIDs, location.LocationID)
 		}
 	}
@@ -205,15 +209,18 @@ func loadIncomingTagEncodingGroup(ctx context.Context, database bun.IDB, groupID
 		return IncomingTagEncodingGroup{}, err
 	}
 
-	captureByVariant := make(map[uuid.UUID]IncomingGroupingCapture, len(memberIDs))
+	captureByVariant := make(map[domain.MediaVariantID]IncomingGroupingCapture, len(memberIDs))
 	for _, capture := range captures {
-		if _, member := memberSet[capture.VariantID]; !member || !capture.Ready ||
+		if capture.VariantID == nil {
+			continue
+		}
+		if _, member := memberSet[*capture.VariantID]; !member || !capture.Ready ||
 			capture.CaptureAnalysisID == nil || capture.MetadataWinner == nil || *capture.MetadataWinner == uuid.Nil {
 			continue
 		}
-		existing, exists := captureByVariant[capture.VariantID]
+		existing, exists := captureByVariant[*capture.VariantID]
 		if !exists {
-			captureByVariant[capture.VariantID] = capture
+			captureByVariant[*capture.VariantID] = capture
 			continue
 		}
 		if *existing.CaptureAnalysisID != *capture.CaptureAnalysisID ||
@@ -379,16 +386,13 @@ func incomingTagEncodingHash(value any) (string, error) {
 }
 
 func applyIncomingTagEncodingConfirmations(ctx context.Context, tx bun.IDB, group IncomingTagEncodingGroup, corrections []IncomingTagEncodingCorrection) ([]uuid.UUID, error) {
-	byVariant := make(map[uuid.UUID]IncomingTagEncodingMember, len(group.Members))
+	byVariant := make(map[domain.MediaVariantID]IncomingTagEncodingMember, len(group.Members))
 	for _, member := range group.Members {
 		byVariant[member.VariantID] = member
 	}
-	seen := make(map[uuid.UUID]struct{}, len(corrections))
+	seen := make(map[domain.MediaVariantID]struct{}, len(corrections))
 	var updated []uuid.UUID
 	for _, correction := range corrections {
-		if correction.VariantID == uuid.Nil {
-			return nil, fmt.Errorf("%w: member identity is required", ErrIncomingTagEncodingInvalid)
-		}
 		if _, duplicated := seen[correction.VariantID]; duplicated {
 			return nil, fmt.Errorf("%w: member is duplicated", ErrIncomingTagEncodingInvalid)
 		}

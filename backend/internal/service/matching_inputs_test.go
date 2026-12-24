@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -17,7 +18,7 @@ const matchingAudioProbe = `{"format":{"duration":"180"},"streams":[{"codec_type
 func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing.T) {
 	analysisID := uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
-		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
+		VariantID: &domain.MediaVariantID{1}, CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
 		Tags: json.RawMessage(`{"ALBUM":["Compilation"],"ALBUMARTIST":["Performer"],"ARTIST":["Performer"],"TITLE":["Song"]}`),
 	}}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
@@ -44,9 +45,9 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 }
 
 func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
-	fileID, analysisID := uuid.New(), uuid.New()
+	fileID, analysisID := domain.MediaVariantID{1}, uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
-		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
+		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
 		CaptureAnalysisID: &analysisID, Ready: true, RelativePath: "disc/track.flac",
 		ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
 		Tags:        json.RawMessage(`{"ALBUM":["Album","Album"],"ARTIST":["Artist"],"TRACKNUMBER":["2/12"],"DISCNUMBER":["01/02"],"MUSICBRAINZ_ALBUMID":["bad","also-bad"],"RELEASECOUNTRY":["ZZ"]}`),
@@ -86,14 +87,14 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		t.Fatalf("live publication confidence = %v, %v", before, err)
 	}
 	retained := persistence.IncomingGroupingCapture{
-		VariantID: fileID, MediaVariantID: &fileID, CaptureAnalysisID: &analysisID, Ready: true,
+		VariantID: &fileID, MediaVariantID: &fileID, CaptureAnalysisID: &analysisID, Ready: true,
 		Tags: live.Tags, ProbeResult: live.ProbeResult,
 	}
 	after, err := ScorePublicationMatchingCapture(retained, provider)
 	if err != nil || after == nil || *after != *before {
 		t.Fatalf("retained publication confidence = %v, %v, want %v", after, err, *before)
 	}
-	inputs, err := buildMatchingInputs(captures, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, recordingArtists: map[string][]string{"recording": {"Recording Artist"}}})
+	inputs, err := buildMatchingInputs(captures, snapshot, matchingScoringOptions{searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, recordingArtists: map[string][]string{"recording": {"Recording Artist"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,9 +188,9 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 }
 
 func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
-	fileID, analysisID := uuid.New(), uuid.New()
+	fileID, analysisID := domain.MediaVariantID{1}, uuid.New()
 	capture := persistence.IncomingGroupingCapture{
-		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
+		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(`{"ARTIST":["Recording Artist"],"TITLE":["Song"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(`{"format":{"duration":"200"},"streams":[{"codec_type":"audio","duration":"200"}]}`),
 	}
@@ -222,20 +223,20 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 func int64Pointer(value int64) *int64 { return &value }
 
 func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T) {
-	fileOne, fileTwo := uuid.New(), uuid.New()
+	fileOne, fileTwo := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	analysisOne, analysisTwo := uuid.New(), uuid.New()
-	capture := func(file, analysis uuid.UUID, path string) persistence.IncomingGroupingCapture {
-		return persistence.IncomingGroupingCapture{VariantID: file, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysis, Ready: true, RelativePath: path, ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"TITLE":["Song"],"ARTIST":["Artist"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe)}
+	capture := func(file domain.MediaVariantID, analysis uuid.UUID, path string) persistence.IncomingGroupingCapture {
+		return persistence.IncomingGroupingCapture{VariantID: &file, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysis, Ready: true, RelativePath: path, ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"TITLE":["Song"],"ARTIST":["Artist"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe)}
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{ProviderKey: "r", Name: "Album", Tracks: []catalogdb.MatchingReleaseTrack{{Position: 1, Medium: 0, RecordingProviderKey: "rec", RecordingTitle: "Song"}}}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{"query-one": {"r": {Value: 95, Present: true}}}}
-	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture(fileOne, analysisOne, "one.flac"), capture(fileTwo, analysisTwo, "two.flac")}, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileOne: {Release: "query-one"}, fileTwo: {Release: "query-two"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{{FileID: fileTwo, RecordingID: "rec"}: .75}})
+	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture(fileOne, analysisOne, "one.flac"), capture(fileTwo, analysisTwo, "two.flac")}, snapshot, matchingScoringOptions{searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{fileOne: {Release: "query-one"}, fileTwo: {Release: "query-two"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{{FileID: fileTwo, RecordingID: "rec"}: .75}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(inputs) != 2 {
 		t.Fatalf("got %d inputs, want two", len(inputs))
 	}
-	byFile := map[uuid.UUID]matching.MatchingScoreInput{inputs[0].FileID: inputs[0].AssignmentInput, inputs[1].FileID: inputs[1].AssignmentInput}
+	byFile := map[domain.MediaVariantID]matching.MatchingScoreInput{inputs[0].FileID: inputs[0].AssignmentInput, inputs[1].FileID: inputs[1].AssignmentInput}
 	if score := byFile[fileOne].ReleaseMusicBrainzScore; score == nil || *score != 95 {
 		t.Fatalf("file one's query score absent: %v", score)
 	}
@@ -259,9 +260,9 @@ func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T)
 }
 
 func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testing.T) {
-	fileID, analysisID := uuid.New(), uuid.New()
+	fileID, analysisID := domain.MediaVariantID{1}, uuid.New()
 	capture := persistence.IncomingGroupingCapture{
-		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
+		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
 		CaptureAnalysisID: &analysisID, Ready: true, RelativePath: "song.flac", ConfiguredPath: "/music", InventoryPath: "/music",
 		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
 	}
@@ -275,7 +276,7 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 			"recording-search": {"recording-wrong": {Value: 0, Present: true}, "recording-exact": {Value: 100, Present: true}},
 		},
 	}
-	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "release-search", Recording: "recording-search"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{
+	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{fileID: {Release: "release-search", Recording: "recording-search"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{
 		{FileID: fileID, RecordingID: "recording-wrong"}: 0.1,
 		{FileID: fileID, RecordingID: "recording-exact"}: 0.95,
 	}})
@@ -336,9 +337,9 @@ func TestMatchingSourceFieldsBlankAlbumArtistFallbackPreservesRawValues(t *testi
 }
 
 func TestBuildMatchingInputsDoesNotInventTotalsForIncompleteTracks(t *testing.T) {
-	fileID, analysisID := uuid.New(), uuid.New()
+	fileID, analysisID := domain.MediaVariantID{1}, uuid.New()
 	capture := persistence.IncomingGroupingCapture{
-		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
+		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(`{"ALBUM":["Album"],"ARTIST":["Artist"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
 	}

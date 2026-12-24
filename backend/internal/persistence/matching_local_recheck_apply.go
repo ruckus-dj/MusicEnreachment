@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -82,12 +83,15 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 		}
 		preflight.Observation = observation
 		seen := make(map[uuid.UUID]bool, len(incumbent.Sources))
-		tracks := make(map[uuid.UUID]uuid.UUID, len(decision.Assignments))
+		tracks := make(map[domain.MediaVariantID]uuid.UUID, len(decision.Assignments))
 		for _, assignment := range decision.Assignments {
 			tracks[assignment.FileMemberID] = assignment.ProviderTrackID
 		}
 		positions := make([]uuid.UUID, 0, len(incumbent.Sources))
 		for _, source := range incumbent.Sources {
+			if source.Capture.VariantID == nil {
+				return ErrIncomingMatchConflict
+			}
 			if seen[source.ReleaseTrackID] {
 				continue
 			}
@@ -101,7 +105,7 @@ func (repository *IncomingMatchCandidateRepository) ReadMatchingLocalRecheckPubl
 				JOIN provider_source_release_track track ON track.track_id=binding.provider_track_id AND track.provider_id=p.id
 				WHERE track.provider_source_id=? AND position.id=? AND rel.provider_release_id=? AND track.track_id=? AND track.release_id=rel.provider_release_id
 					AND track.present AND track.medium=position.medium AND track.position=position.position
-			)`, providerSourceID, source.ReleaseTrackID, *decision.ProviderReleaseID, tracks[source.Capture.VariantID]).Scan(ctx, &samePosition); err != nil {
+			)`, providerSourceID, source.ReleaseTrackID, *decision.ProviderReleaseID, tracks[*source.Capture.VariantID]).Scan(ctx, &samePosition); err != nil {
 				return fmt.Errorf("read exact MusicBrainz same-position candidate: %w", err)
 			}
 			if !samePosition {
@@ -256,7 +260,7 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
-		ready := make([]uuid.UUID, 0, len(target.Assignments))
+		ready := make([]domain.MediaVariantID, 0, len(target.Assignments))
 		for _, assignment := range target.Assignments {
 			ready = append(ready, assignment.FileMemberID)
 		}
@@ -469,7 +473,7 @@ func validateMatchingRecheckPublicationSlots(ctx context.Context, tx bun.Tx, pos
 func materializeMatchingRecheckPositions(
 	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, bindings matchingBindingChanges,
 	transition *matchingRecheckTransition,
-) (map[uuid.UUID]uuid.UUID, error) {
+) (map[domain.MediaVariantID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
 	if err != nil {
 		return nil, err
@@ -487,7 +491,7 @@ func materializeMatchingRecheckPositions(
 		ProviderID: evidence.ProviderID, ProviderSourceID: evidence.ProviderSourceID, ReleaseKeys: evidence.ReleaseKeys,
 		AcceptedProjectionRevision: snapshot.AcceptedProjectionRevision,
 	}
-	destinations := make(map[uuid.UUID]uuid.UUID, len(group.Members))
+	destinations := make(map[domain.MediaVariantID]uuid.UUID, len(group.Members))
 	_, err = materializeMatchingDecision(ctx, tx, client, group, persisted, fence, DecisionOriginLocalFallback, transition.acceptRelease,
 		func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error {
 			var id uuid.UUID
@@ -513,7 +517,7 @@ func materializeMatchingRecheckPositions(
 // authority writes.
 func lockMatchingRecheckManualAuthority(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot) error {
 	ids := make([]uuid.UUID, 0, len(incumbent.Sources))
-	variants := make([]uuid.UUID, 0, len(incumbent.Sources))
+	variants := make([]domain.MediaVariantID, 0, len(incumbent.Sources))
 	for _, item := range incumbent.Sources {
 		ids = append(ids, item.SourceLocationID)
 		variants = append(variants, item.MediaVariantID)

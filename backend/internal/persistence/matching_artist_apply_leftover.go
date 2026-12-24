@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
@@ -20,8 +21,8 @@ func matchingReleaseAllowsLeftovers(release catalogdb.MatchingRelease) bool {
 		strings.EqualFold(strings.TrimSpace(fields.Group.PrimaryType), "album")
 }
 
-func currentArtistLeftoverMembers(evaluated []uuid.UUID, activeLocations []IncomingGroupingMemberLocation, unassigned map[uuid.UUID]map[uuid.UUID]uuid.UUID) ([]uuid.UUID, []IncomingGroupingMemberLocation) {
-	var members []uuid.UUID
+func currentArtistLeftoverMembers(evaluated []domain.MediaVariantID, activeLocations []IncomingGroupingMemberLocation, unassigned map[domain.MediaVariantID]map[domain.MediaVariantID]uuid.UUID) ([]domain.MediaVariantID, []IncomingGroupingMemberLocation) {
+	var members []domain.MediaVariantID
 	for _, id := range evaluated {
 		if _, omitted := unassigned[id]; omitted {
 			members = append(members, id)
@@ -29,7 +30,11 @@ func currentArtistLeftoverMembers(evaluated []uuid.UUID, activeLocations []Incom
 	}
 	var locations []IncomingGroupingMemberLocation
 	for _, location := range activeLocations {
-		if _, omitted := unassigned[location.VariantID]; omitted {
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		if _, omitted := unassigned[mediaID]; omitted {
 			locations = append(locations, location)
 		}
 	}

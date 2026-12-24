@@ -110,7 +110,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	detailPath := "/sources/" + root.ID.String() + "/locations/" + location.ID.String()
 	detail := decodeSourceLocationDetail(t, sourceRequest(t, handler, http.MethodGet, detailPath, ""))
 	if detail.AnalysisState != "analyzed" || detail.Result == nil || len(detail.Result.Streams) != 2 ||
-		detail.ActiveAnalysisOperationID != nil || detail.MediaVariantID != nil || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != probeResult.ID {
+		detail.ActiveAnalysisOperationID != nil || detail.MediaVariantID != nil || detail.SelectedProbeResultID == nil || *detail.SelectedProbeResultID != probeResult.ID {
 		t.Fatalf("stored detail = %+v", detail)
 	}
 
@@ -536,7 +536,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	algorithm := "SHA-256"
 	shaOperationID := uuid.New()
 	sharedVariant := &persistence.SourceMediaVariant{
-		ID: uuid.New(), SizeBytes: 512, SourceSHA256: digest,
+		ID: domain.MediaVariantID(digest), SizeBytes: 512,
 		SHA256CalculatedAt: &calculatedAt, SHA256Algorithm: &algorithm, SHA256AppliedOperationID: &shaOperationID,
 	}
 	if _, err := database.NewInsert().Model(sharedVariant).Exec(ctx); err != nil {

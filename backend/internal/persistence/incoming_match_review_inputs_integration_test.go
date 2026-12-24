@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -59,7 +60,7 @@ func TestMatchingReviewInputsUseCanonicalCreditsPostgreSQL(t *testing.T) {
 	if len(got.Releases) == 0 || got.Releases[0].Credits[0].Name != "Fixture Artist" {
 		t.Fatalf("canonical embedded credit not used: %+v", got.Releases)
 	}
-	keys := map[uuid.UUID]service.MatchingSearchKeys{fixture.memberA: {Release: fixture.cacheKey}}
+	keys := map[domain.MediaVariantID]service.MatchingSearchKeys{fixture.memberA: {Release: fixture.cacheKey}}
 	wantEdges, err := service.BuildLayoutMatchingInputs(captures, canonical, keys, nil)
 	if err != nil {
 		t.Fatal(err)

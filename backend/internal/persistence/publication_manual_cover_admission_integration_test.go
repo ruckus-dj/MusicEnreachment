@@ -91,9 +91,7 @@ func TestReleaseCoverBatchIncludesConcurrentFirstPublicationWithoutLockingDemand
 	ownership := mustPublicationJSON(PublicationCurrentOwnership{Version: PublicationCurrentOwnershipVersion, Identity: rewrite.Ownership})
 	audio := mustPublicationJSON(PublicationCurrentAudio{Version: 1, Facts: rewrite.AudioFacts})
 	const path = "first.flac"
-	if _, err := installer.ExecContext(ctx, `INSERT INTO track_publication
-		(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,?,?,?,'{"version":1,"tags":{"TITLE":["First"]}}','{}',1,now())`,
+	if _, err := installer.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?,?,?,'{"version":1,"tags":{"TITLE":["First"]}}','{}',1,now())`,
 		position, epoch, rewrite.CurrentGeneration, path, string(ownership), string(audio)); err != nil {
 		t.Fatal(err)
 	}

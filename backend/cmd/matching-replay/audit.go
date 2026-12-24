@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -21,17 +22,17 @@ import (
 // Keep file and recording identities in memory only. The report contains
 // counts over a closed vocabulary, never metadata or provider identifiers.
 type editionAudit struct {
-	recordings map[uuid.UUID]string
+	recordings map[domain.MediaVariantID]string
 	counts     map[string]int
 }
 
 func auditEdition(input persistence.RecoveryDiagnosticInput, release catalogdb.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
-	a := editionAudit{make(map[uuid.UUID]string), make(map[string]int)}
+	a := editionAudit{make(map[domain.MediaVariantID]string), make(map[string]int)}
 	header, err := mbcatalog.RecoveryLocalHeader(release.ProviderKey, release.Fields)
 	if err != nil {
 		return editionAudit{}, err
 	}
-	tags := make(map[uuid.UUID]map[string][]string)
+	tags := make(map[domain.MediaVariantID]map[string][]string)
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}
@@ -39,7 +40,7 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release catalogdb.M
 	for _, track := range release.Tracks {
 		tracks[track.ID] = track
 	}
-	selected := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
+	selected := make(map[domain.MediaVariantID]catalogdb.MatchingReleaseTrack)
 	for _, pair := range assignments {
 		if track, ok := tracks[pair.ProviderTrackID]; ok {
 			selected[pair.FileMemberID] = track

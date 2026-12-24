@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -30,7 +31,7 @@ func TestFirstPublicationPreviewComparesCurrentExactlyAndRemainsBlocked(t *testi
 		Record:   persistence.TrackPublication{Generation: generation, RelativePath: "Artist/Album.m4a"},
 		Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{"ARTIST": {"Artist"}, "TITLE": {"Two", "One"}, "EMPTY_VALUE": nil}},
 	}
-	locationID, variantID := uuid.New(), uuid.New()
+	locationID, variantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	current.SourceAuthority = &persistence.CurrentSourceAuthority{Status: "present", Revision: uuid.New(), PublicationEpoch: uuid.New(), PublicationGeneration: generation, SourceLocationID: locationID, MediaVariantID: variantID}
 	releaseID, positionID := uuid.New(), uuid.New()
 	snapshot := &persistence.LibraryFirstPublicationContext{
@@ -46,7 +47,6 @@ func TestFirstPublicationPreviewComparesCurrentExactlyAndRemainsBlocked(t *testi
 		t.Run(mode, func(t *testing.T) {
 			current.SourceAuthority.Status = "present"
 			current.SourceAuthority.MediaVariantID = variantID
-			current.SourceAuthority.CanonicalSourceSHA256 = nil
 			service := newLibraryPublications(firstPreviewRepository{snapshot: snapshot}, firstPreviewSettings{format: "source", template: "{TRACK_NAME}"}, nil, tools.Platform{})
 			servicePreview, err := service.PreviewFirstSelectedMode(context.Background(), releaseID, positionID, nil, mode)
 			if err != nil || servicePreview.CurrentComparison == nil {
@@ -65,10 +65,8 @@ func TestFirstPublicationPreviewComparesCurrentExactlyAndRemainsBlocked(t *testi
 				SelectedSource:         &FirstPublicationPreviewSource{LocationID: uuid.New(), MediaVariantID: variantID},
 			}
 			snapshot := &persistence.LibraryFirstPublicationContext{Sources: []persistence.FirstPublicationSource{{
-				Selection:             persistence.PublicationSourceSelection{LocationID: preview.SelectedSource.LocationID, MediaVariantID: variantID},
-				CanonicalSourceSHA256: []byte(strings.Repeat("a", 32)),
+				Selection: persistence.PublicationSourceSelection{LocationID: preview.SelectedSource.LocationID, MediaVariantID: variantID},
 			}}}
-			current.SourceAuthority.CanonicalSourceSHA256 = []byte(strings.Repeat("a", 32))
 			preview.CurrentComparison = compareFirstPublicationCurrent(preview, current, snapshot)
 			comparison := preview.CurrentComparison
 			if comparison.Status != "blocked" || comparison.Generation != generation {
@@ -95,19 +93,14 @@ func TestFirstPublicationPreviewComparesCurrentExactlyAndRemainsBlocked(t *testi
 			if comparison.AudioStatus != "matches" || comparison.AudioEvidence == nil || comparison.AudioEvidence.SourceAuthorityStatus != "present" || !strings.Contains(comparison.Reason, "typed source replacement") {
 				t.Fatalf("comparison safety status = %#v", comparison)
 			}
-			current.SourceAuthority.MediaVariantID = uuid.New()
-			if got := compareFirstPublicationCurrent(preview, current, snapshot).AudioStatus; got != "matches" {
-				t.Fatalf("equal canonical source SHA-256 status = %q, want matches", got)
-			}
-			current.SourceAuthority.CanonicalSourceSHA256 = []byte(strings.Repeat("b", 32))
+			current.SourceAuthority.MediaVariantID = domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 			if got := compareFirstPublicationCurrent(preview, current, snapshot).AudioStatus; got != "differs" {
 				t.Fatalf("different canonical source SHA-256 status = %q, want differs", got)
 			}
-			current.SourceAuthority.CanonicalSourceSHA256 = nil
+			current.SourceAuthority.Status = "missing"
 			if got := compareFirstPublicationCurrent(preview, current, snapshot).AudioStatus; got != "unavailable" {
-				t.Fatalf("missing canonical source SHA-256 status = %q, want unavailable", got)
+				t.Fatalf("missing authority status = %q, want unavailable", got)
 			}
-			current.SourceAuthority.CanonicalSourceSHA256 = []byte(strings.Repeat("a", 32))
 			current.SourceAuthority.Status = "stale"
 			if got := compareFirstPublicationCurrent(preview, current, snapshot).AudioStatus; got != "unavailable" {
 				t.Fatalf("stale authority status = %q, want unavailable", got)
@@ -117,7 +110,7 @@ func TestFirstPublicationPreviewComparesCurrentExactlyAndRemainsBlocked(t *testi
 }
 
 func TestSourceRepublishUnchangedEligibilityIsOrdinaryOnlyAndRequiresCompleteEvidence(t *testing.T) {
-	locationID, variantID, generation := uuid.New(), uuid.New(), uuid.New()
+	locationID, variantID, generation := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New()
 	lossless, channels, bitDepth, sampleRate := true, 1, 16, 44100
 	// A real FLAC probe reports no stream bitrate, so both sides are absent.
 	facts := persistence.PersistedAudioFacts{
@@ -204,7 +197,7 @@ func TestSourceRepublishUnchangedEligibilityIsOrdinaryOnlyAndRequiresCompleteEvi
 
 func TestSourceRepublishUsesFirstPublicationEffectiveTitle(t *testing.T) {
 	releaseID, positionID, epoch := uuid.New(), uuid.New(), uuid.New()
-	locationID, variantID, associationID := uuid.New(), uuid.New(), uuid.New()
+	locationID, variantID, associationID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New()
 	lossless := true
 	current := &persistence.LibraryPublicationCurrent{
 		Record:   persistence.TrackPublication{Generation: uuid.New(), RelativePath: "Artist/Album/Track.mka"},
@@ -303,7 +296,7 @@ func (runtime firstPreviewSettings) ReadPublicationPlanningSettings(context.Cont
 }
 
 func TestPreviewFirstPlansExactSourceAndRussianPath(t *testing.T) {
-	releaseID, positionID, epoch, rootID, locationID, workID, variantID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	releaseID, positionID, epoch, rootID, locationID, workID, variantID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	artistID := uuid.New()
 	lossless, channels, bitDepth := true, 2, 16
 	snapshot := &persistence.LibraryFirstPublicationContext{
@@ -403,8 +396,8 @@ func TestPreviewFirstBlocksAmbiguousQualityAndExistingCurrent(t *testing.T) {
 		Library:             &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: epoch, Current: &persistence.LibraryPublicationCurrent{}},
 		EffectiveCoverInput: persistence.PublicationAttemptCoverInput{ReleaseID: releaseID, Revision: 1, Mode: "automatic", State: "absent"},
 		Sources: []persistence.FirstPublicationSource{
-			{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()}, Selected: true, Quality: persistence.PersistedAudioFacts{Codec: "flac", StreamIndex: 0, Lossless: &known}},
-			{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: uuid.New()}, Selected: true, Quality: persistence.PersistedAudioFacts{Codec: "flac", StreamIndex: 0, Lossless: &known}},
+			{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))}, Selected: true, Quality: persistence.PersistedAudioFacts{Codec: "flac", StreamIndex: 0, Lossless: &known}},
+			{Selection: persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))}, Selected: true, Quality: persistence.PersistedAudioFacts{Codec: "flac", StreamIndex: 0, Lossless: &known}},
 		},
 	}
 	service := newLibraryPublications(firstPreviewRepository{snapshot: snapshot}, firstPreviewSettings{format: "mka", template: "Artist/Track", caseSensitive: true}, nil, tools.Platform{})
@@ -422,7 +415,7 @@ func TestPreviewFirstBlocksAmbiguousQualityAndExistingCurrent(t *testing.T) {
 
 func TestPreviewFirstRequiresAndBindsExplicitSourceStreamChoice(t *testing.T) {
 	releaseID, positionID := uuid.New(), uuid.New()
-	location1, variant1, location2, variant2 := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	location1, variant1, location2, variant2 := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	known := true
 	settings := firstPreviewSettings{format: "mka", template: "Artist/Track", caseSensitive: true}
 	makeService := func(sources []persistence.FirstPublicationSource) *LibraryPublications {
@@ -430,7 +423,7 @@ func TestPreviewFirstRequiresAndBindsExplicitSourceStreamChoice(t *testing.T) {
 			Library: &persistence.LibraryPublicationContext{ReleaseID: releaseID, PositionID: positionID, ActiveEpoch: uuid.New()}, Sources: sources,
 		}}, settings, nil, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
 	}
-	stream := func(location, variant uuid.UUID, index int, title string) persistence.FirstPublicationSource {
+	stream := func(location uuid.UUID, variant domain.MediaVariantID, index int, title string) persistence.FirstPublicationSource {
 		return persistence.FirstPublicationSource{Selection: persistence.PublicationSourceSelection{LocationID: location, MediaVariantID: variant}, Selected: true,
 			Quality: persistence.PersistedAudioFacts{Codec: "flac", StreamIndex: index, Lossless: &known, Container: publication.AudioContainerFLAC, SupportedSourceContainer: true}, StreamTitle: title, StreamLanguage: "eng"}
 	}
@@ -471,7 +464,7 @@ func TestPreviewFirstRequiresAndBindsExplicitSourceStreamChoice(t *testing.T) {
 	if selectedStream.SelectedSource == nil || selectedStream.SelectedSource.StreamIndex != 1 {
 		t.Fatalf("stream selection = %#v", selectedStream.SelectedSource)
 	}
-	if _, err := multiStreamService.PreviewFirstSelected(context.Background(), releaseID, positionID, &FirstPublicationSourceChoice{LocationID: location1, MediaVariantID: uuid.New(), StreamIndex: 1}); err == nil {
+	if _, err := multiStreamService.PreviewFirstSelected(context.Background(), releaseID, positionID, &FirstPublicationSourceChoice{LocationID: location1, MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), StreamIndex: 1}); err == nil {
 		t.Fatal("stale/substituted source choice was accepted")
 	}
 	if _, err := multiStreamService.PreviewFirstSelected(context.Background(), releaseID, positionID, &FirstPublicationSourceChoice{LocationID: location1, MediaVariantID: variant1, StreamIndex: 7}); err == nil {
@@ -498,7 +491,7 @@ func TestPreviewFirstRequiresAndBindsExplicitSourceStreamChoice(t *testing.T) {
 }
 
 func TestPreviewFirstUsesEligibleUnselectedAssociationAutomatically(t *testing.T) {
-	releaseID, positionID, locationID, variantID, associationID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	releaseID, positionID, locationID, variantID, associationID := uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New()
 	known := true
 	source := persistence.FirstPublicationSource{
 		Selection:        persistence.PublicationSourceSelection{LocationID: locationID, MediaVariantID: variantID},

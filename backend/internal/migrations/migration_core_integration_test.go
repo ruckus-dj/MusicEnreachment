@@ -232,8 +232,8 @@ func TestSourceRepublishCoverPreparationRollbackRetainsOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	generation := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
-		VALUES (?,?,?,'Track.flac','{}','{}','{}','{}',jsonb_build_object(
+	if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
+		VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'Track.flac','{}','{}','{}','{}',jsonb_build_object(
 		'generation',?::text,'receipt_release_id',?::text,
 		'receipt_revision',1,'receipt_mode','automatic','requested_generation',?::text,
 		'requested_sha256',repeat('a',64),'outcome','preparation_failed','warning_code','decode_failed'),1,now())`,
@@ -282,8 +282,8 @@ func TestCoverProjectionOutcomeConstraintAndBaselineRollback(t *testing.T) {
 			) SELECT 1 FROM fixture_position`, positionID, releaseID, trackID); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
-				VALUES (?,?,(?::jsonb->>'generation')::uuid,'Track.flac','{}','{}','{}','{}',?::jsonb,1,now())`, positionID, uuid.New(), projection, projection)
+			_, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,cover_embedding,quality_policy_version,validated_at)
+				VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,(?::jsonb->>'generation')::uuid,'Track.flac','{}','{}','{}','{}',?::jsonb,1,now())`, positionID, uuid.New(), projection, projection)
 			return err
 		})
 	}

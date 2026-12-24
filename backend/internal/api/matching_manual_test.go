@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -47,7 +48,7 @@ func (repository *manualMatchingHTTPRepository) record(groupID uuid.UUID, revisi
 }
 
 func TestMatchingManualRegisteredRoutesPreviewWholeGroupAndConfirmIntent(t *testing.T) {
-	groupID, member1, member2 := uuid.New(), uuid.New(), uuid.New()
+	groupID, member1, member2 := uuid.New(), domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	releaseID, trackID, requestID := uuid.New(), uuid.New(), uuid.New()
 	repository := &manualMatchingHTTPRepository{preview: persistence.MatchingManualPreview{
 		GroupID: groupID, EvaluationRevision: "evaluation-r1", ProviderReleaseID: releaseID,
@@ -57,7 +58,7 @@ func TestMatchingManualRegisteredRoutesPreviewWholeGroupAndConfirmIntent(t *test
 		Members: []persistence.MatchingManualMember{
 			{FileMemberID: member1, Locations: []string{"/music/one.flac"}, Assignment: &persistence.MatchingManualAssignment{FileMemberID: member1, ProviderTrackID: trackID, Medium: 1, Position: 1}},
 			{FileMemberID: member2, Locations: []string{"/music/two.flac"}},
-		}, OmittedMemberIDs: []uuid.UUID{member2},
+		}, OmittedMemberIDs: []domain.MediaVariantID{member2},
 	}}
 	handler := HandlerWithDependencies(Dependencies{MatchingManual: service.NewMatchingManualService(repository)})
 	payload := map[string]any{"expected_evaluation_revision": "evaluation-r1", "provider_release_id": releaseID,
@@ -97,7 +98,7 @@ func TestMatchingManualRegisteredRoutesPreviewWholeGroupAndConfirmIntent(t *test
 
 func TestMatchingManualAssignmentsPreserveExplicitEmptyOverrides(t *testing.T) {
 	var payload []matchingManualAssignmentBody
-	if err := json.Unmarshal([]byte(`[{"file_member_id":"`+uuid.NewString()+`","provider_track_id":"`+uuid.NewString()+`","medium":1,"position":1,"title_override":"","artist_overrides":[]}]`), &payload); err != nil {
+	if err := json.Unmarshal([]byte(`[{"file_member_id":"`+(domain.MediaVariantID{1}).String()+`","provider_track_id":"`+uuid.NewString()+`","medium":1,"position":1,"title_override":"","artist_overrides":[]}]`), &payload); err != nil {
 		t.Fatal(err)
 	}
 	assignments := matchingManualAssignments(payload)

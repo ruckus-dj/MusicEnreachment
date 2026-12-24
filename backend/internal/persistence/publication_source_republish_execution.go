@@ -227,7 +227,7 @@ func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSo
 	if !validSourceRepublishPreparation(plan.Inputs) ||
 		!reflect.DeepEqual(plan.Inputs.SourceRepublish.Current, authority.Current) ||
 		plan.Inputs.SourceRepublish.Mode != authority.Mode || plan.Inputs.SourceRepublish.Association != authority.Association ||
-		plan.Inputs.SourceRepublish.SourceAuthority != authority.SourceAuthority ||
+		!plan.Inputs.SourceRepublish.SourceAuthority.equal(authority.SourceAuthority) ||
 		plan.Inputs.SourceRepublish.OutputRoot != authority.OutputRoot ||
 		plan.Inputs.Audio.AudioFacts.StreamIndex != admitted.Audio.AudioFacts.StreamIndex {
 		return nil, nil

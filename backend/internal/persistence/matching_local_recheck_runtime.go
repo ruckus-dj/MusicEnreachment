@@ -150,11 +150,11 @@ func matchingLocalRecheckAssignmentSuperseded(ctx context.Context, tx bun.Tx, in
 	}
 	frozen := make(map[uuid.UUID]*domain.MediaVariantID, len(incumbent.Sources))
 	for _, source := range incumbent.Sources {
-		frozen[source.SourceLocationID] = source.Capture.SourceSHA256
+		frozen[source.SourceLocationID] = source.Capture.VariantID
 	}
 	for _, capture := range loaded {
 		old := frozen[capture.LocationID]
-		if old != nil && capture.SourceSHA256 != nil && *old != *capture.SourceSHA256 {
+		if old != nil && capture.VariantID != nil && *old != *capture.VariantID {
 			return true, nil
 		}
 	}
@@ -225,7 +225,7 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 		}
 		live[capture.LocationID] = capture
 	}
-	seen := make(map[uuid.UUID]uuid.UUID)
+	seen := make(map[domain.MediaVariantID]uuid.UUID)
 	for _, source := range incumbent.Sources {
 		identity, ok := matchingLocalRecheckCaptureIdentityOf(source.Capture)
 		if !ok || identity.WorkID != source.WorkID || identity.RootID != source.SourceRootID ||
@@ -239,15 +239,15 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 			return nil, incumbent, nil
 		}
 		target.Captures = append(target.Captures, capture)
-		if track := seen[capture.VariantID]; track != uuid.Nil {
+		if track := seen[*capture.VariantID]; track != uuid.Nil {
 			if track != source.ProviderTrackID {
 				return nil, incumbent, errors.New("local matching recheck has conflicting incumbent positions")
 			}
 			continue
 		}
-		seen[capture.VariantID] = source.ProviderTrackID
+		seen[*capture.VariantID] = source.ProviderTrackID
 		target.Assignments = append(target.Assignments, MatchingLayoutDecisionAssignment{
-			FileMemberID: capture.VariantID, ProviderTrackID: source.ProviderTrackID,
+			FileMemberID: *capture.VariantID, ProviderTrackID: source.ProviderTrackID,
 		})
 	}
 	target.CaptureDigest, err = matchingLocalRecheckCaptureDigest(target.Captures)
@@ -266,7 +266,7 @@ func matchingLocalRecheckSameHeldFile(current, incumbent IncomingGroupingCapture
 		current.ConfiguredPath == incumbent.ConfiguredPath && current.InventoryPath == incumbent.InventoryPath &&
 		current.RelativePath == incumbent.RelativePath &&
 		fileversion.Same(current.SizeBytes, current.Mtime, incumbent.SizeBytes, incumbent.Mtime) &&
-		current.SourceSHA256.Equal(incumbent.SourceSHA256)
+		current.VariantID.Equal(incumbent.VariantID)
 }
 
 func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (string, error) {

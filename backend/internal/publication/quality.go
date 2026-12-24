@@ -1,6 +1,11 @@
 package publication
 
-import "sort"
+import (
+	"bytes"
+	"sort"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+)
 
 // QualityPolicyVersion identifies the approved quality comparator frozen by
 // publication inputs. It is a provenance marker, not a new quality policy.
@@ -11,7 +16,7 @@ const QualityPolicyVersion = 1
 // a default value. Identity fields are used only to make equal selections
 // stable; they do not participate in the quality comparison.
 type QualityCandidate struct {
-	VariantUUID  string
+	VariantID    domain.MediaVariantID
 	LocationUUID string
 	StreamIndex  int
 
@@ -181,8 +186,8 @@ func SelectQuality(candidates []QualityCandidate, current *QualityCandidate) Qua
 }
 
 func stableIdentityLess(a, b QualityCandidate) bool {
-	if a.VariantUUID != b.VariantUUID {
-		return a.VariantUUID < b.VariantUUID
+	if a.VariantID != b.VariantID {
+		return bytes.Compare(a.VariantID[:], b.VariantID[:]) < 0
 	}
 	if a.LocationUUID != b.LocationUUID {
 		return a.LocationUUID < b.LocationUUID

@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -172,7 +173,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	scanID, groupID := uuid.New(), uuid.New()
 	releaseID, delivery := seedAutomaticAlbumArtworkRequest(t, ctx, db, applyID, editionID.String())
 	workID := uuid.New()
-	sourceID, variantID, metadataID, winningID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	sourceID, variantID, metadataID, winningID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), uuid.New(), uuid.New()
 	const sourceTags = `{"ARTIST":["Artist"],"TITLE":["Exact lookup track"]}`
 	for _, step := range []struct {
 		sql  string
@@ -204,7 +205,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
 			VALUES (?,'scan_source','succeeded','finished','{}',clock_timestamp()),
 				(?,'matching_evaluation_v1','succeeded','finished','{}',clock_timestamp())`, []any{scanID, applyID}},
-		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{variantID}},
+		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, []any{variantID}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
 			VALUES (?,?::jsonb,'{}',now(),?,?)`, []any{metadataID, sourceTags, winningID, applyID}},
 		{`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin,source_metadata_result_id)
@@ -240,9 +241,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	) WHERE apply_operation_id=? RETURNING output_epoch,local_layout`, applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
-		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'already-published.flac','{}','{}','{}','{}',1,clock_timestamp())`,
+	if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+		ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'already-published.flac','{}','{}','{}','{}',1,clock_timestamp())`,
 		publishedID, request.OutputEpoch, uuid.New()); err != nil {
 		t.Fatal(err)
 	}

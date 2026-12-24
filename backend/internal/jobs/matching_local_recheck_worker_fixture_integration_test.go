@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"os"
 	"path/filepath"
 	"slices"
@@ -25,6 +24,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -281,8 +281,12 @@ func seedLocalRecheckCurrent(t *testing.T, ctx context.Context, fixture analysis
 	claim, generation := uuid.New(), uuid.New()
 	if _, err := fixture.database.NewRaw(`WITH current AS (
 		INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,
-			actual_assets,quality_policy_version,validated_at)
-		SELECT ?,output_epoch,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now() FROM publication_namespace_state
+			actual_assets,quality_policy_version,validated_at,source_sha256,source_probe_result_id)
+		SELECT ?,output_epoch,?,?,?::jsonb,?::jsonb,?::jsonb,?::jsonb,?,now(),probe.source_sha256,probe.id
+		FROM publication_namespace_state
+		CROSS JOIN source_analysis_step step
+		JOIN media_probe_result probe ON probe.id=step.success_probe_result_id
+		WHERE step.work_id=? AND step.step='probe'
 		RETURNING position_id,epoch,generation
 	), file_claim AS (
 		INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)
@@ -290,7 +294,7 @@ func seedLocalRecheckCurrent(t *testing.T, ctx context.Context, fixture analysis
 	) INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation)
 	SELECT file_claim.id,current.position_id,current.generation FROM file_claim,current`,
 		position, generation, relative, ownership, observed, enc(persistence.PublicationCommitMetadata{Version: 1, Tags: capture.Tags}),
-		enc(assets), publication.QualityPolicyVersion, claim, keyHash[:], relative, relative).Exec(ctx); err != nil {
+		enc(assets), publication.QualityPolicyVersion, fixture.work.ID, claim, keyHash[:], relative, relative).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	return native, digest

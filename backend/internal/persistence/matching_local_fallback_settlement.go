@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -140,18 +141,18 @@ func lockAutomaticLocalFallbackEvidence(
 // authenticated target captures. RecheckMatchingLayoutTargetTx returns one
 // capture per selected location, so multiple locations of one member collapse
 // to a single membership identity.
-func automaticLocalFallbackTargetMembers(captures []IncomingGroupingCapture) []uuid.UUID {
-	members := make([]uuid.UUID, 0, len(captures))
-	seen := make(map[uuid.UUID]struct{}, len(captures))
+func automaticLocalFallbackTargetMembers(captures []IncomingGroupingCapture) []domain.MediaVariantID {
+	members := make([]domain.MediaVariantID, 0, len(captures))
+	seen := make(map[domain.MediaVariantID]struct{}, len(captures))
 	for _, capture := range captures {
-		if capture.VariantID == uuid.Nil {
+		if capture.VariantID == nil {
 			continue
 		}
-		if _, duplicate := seen[capture.VariantID]; duplicate {
+		if _, duplicate := seen[*capture.VariantID]; duplicate {
 			continue
 		}
-		seen[capture.VariantID] = struct{}{}
-		members = append(members, capture.VariantID)
+		seen[*capture.VariantID] = struct{}{}
+		members = append(members, *capture.VariantID)
 	}
 	return members
 }
@@ -160,12 +161,12 @@ func automaticLocalFallbackTargetMembers(captures []IncomingGroupingCapture) []u
 // exact current active membership. A target captured from active-ready members
 // cannot be settled after a member becomes dormant or a new active member,
 // ready or not, appears.
-func requireAutomaticLocalFallbackActiveMembers(activity IncomingMembershipActivity, expected []uuid.UUID) error {
+func requireAutomaticLocalFallbackActiveMembers(activity IncomingMembershipActivity, expected []domain.MediaVariantID) error {
 	if len(activity.ActiveMembers) != len(activity.ActiveReady) ||
 		len(activity.ActiveReady) != len(expected) {
 		return fmt.Errorf("active membership changed: %w", ErrIncomingMatchConflict)
 	}
-	active := make(map[uuid.UUID]struct{}, len(activity.ActiveReady))
+	active := make(map[domain.MediaVariantID]struct{}, len(activity.ActiveReady))
 	for _, memberID := range activity.ActiveReady {
 		active[memberID] = struct{}{}
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -97,11 +98,11 @@ func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnP
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(first, root, nil)); err != nil {
 		t.Fatal(err)
 	}
-	shaVariant := insertAssociationCleanupVariant(t, ctx, database, true)
-	digestlessVariant := insertAssociationCleanupVariant(t, ctx, database, false)
-	sharedVariant := insertAssociationCleanupVariant(t, ctx, database, true)
-	variants := map[string]uuid.UUID{
-		paths[0]: shaVariant, paths[1]: digestlessVariant,
+	shaVariant := insertAssociationCleanupVariant(t, ctx, database)
+	alternateVariant := insertAssociationCleanupVariant(t, ctx, database)
+	sharedVariant := insertAssociationCleanupVariant(t, ctx, database)
+	variants := map[string]domain.MediaVariantID{
+		paths[0]: shaVariant, paths[1]: alternateVariant,
 		paths[2]: sharedVariant, paths[3]: sharedVariant,
 	}
 	for path, variantID := range variants {
@@ -110,8 +111,8 @@ func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnP
 			t.Fatal(err)
 		}
 	}
-	links := make(map[uuid.UUID]uuid.UUID)
-	for _, variantID := range []uuid.UUID{shaVariant, digestlessVariant, sharedVariant} {
+	links := make(map[domain.MediaVariantID]uuid.UUID)
+	for _, variantID := range []domain.MediaVariantID{shaVariant, alternateVariant, sharedVariant} {
 		trackID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Enumeration association')`, trackID); err != nil {
 			t.Fatal(err)
@@ -134,8 +135,8 @@ func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnP
 		INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number)
 		SELECT ?,release_id,track_id,0,0,'1' FROM medium CROSS JOIN track_source WHERE track_source.id=? RETURNING id
 	)
-	INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-	SELECT id,?,?,'published.flac','{}','{}','{}','{}',1,now() FROM slot`, uuid.New(), position, links[shaVariant], epoch, published); err != nil {
+	INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+	SELECT ?,?,id,?,?,'published.flac','{}','{}','{}','{}',1,now() FROM slot`, uuid.New(), position, links[shaVariant], shaVariant, insertProbeRow(t, ctx, database, 123, uuid.New(), &shaVariant), epoch, published); err != nil {
 		t.Fatal(err)
 	}
 	partial := newSourceScanOperation(t, ctx, database, root, "running")
@@ -251,7 +252,7 @@ func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnP
 	}
 	canonical, err := inventory.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
 		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
-		StepAttempt: attempt, SHA256: original.SourceSHA256,
+		StepAttempt: attempt, SHA256: original.ID[:],
 		CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
 	})
 	if err != nil || canonical.ID != shaVariant {
@@ -279,7 +280,7 @@ func TestApplySourceEnumerationChangedFileDoesNotInheritVariantOrCleanItsAssocia
 		t.Fatal(err)
 	}
 	location := readLocation(t, ctx, database, root.ID, "changed.flac")
-	variantID := insertAssociationCleanupVariant(t, ctx, database, true)
+	variantID := insertAssociationCleanupVariant(t, ctx, database)
 	if _, err := database.ExecContext(ctx, `UPDATE source_location SET media_variant_id=? WHERE id=?`, variantID, location.ID); err != nil {
 		t.Fatal(err)
 	}

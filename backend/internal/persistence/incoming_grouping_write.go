@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -25,21 +26,21 @@ type incomingGroupingGroupWriteRow struct {
 }
 
 type incomingGroupingMemberWriteRow struct {
-	GroupID   uuid.UUID `json:"group_id"`
-	VariantID uuid.UUID `json:"variant_id"`
-	Ready     bool      `json:"ready"`
+	GroupID   uuid.UUID               `json:"group_id"`
+	VariantID domain.IncomingMemberID `json:"variant_id"`
+	Ready     bool                    `json:"ready"`
 }
 
 type incomingGroupingLocationWriteRow struct {
-	GroupID        uuid.UUID `json:"group_id"`
-	VariantID      uuid.UUID `json:"variant_id"`
-	SourceRootID   uuid.UUID `json:"source_root_id"`
-	LocationID     uuid.UUID `json:"location_id"`
-	ConfiguredPath string    `json:"configured_path"`
-	InventoryPath  string    `json:"inventory_path"`
-	RelativePath   string    `json:"relative_path"`
-	SizeBytes      int64     `json:"size_bytes"`
-	Mtime          time.Time `json:"mtime"`
+	GroupID        uuid.UUID               `json:"group_id"`
+	VariantID      domain.IncomingMemberID `json:"variant_id"`
+	SourceRootID   uuid.UUID               `json:"source_root_id"`
+	LocationID     uuid.UUID               `json:"location_id"`
+	ConfiguredPath string                  `json:"configured_path"`
+	InventoryPath  string                  `json:"inventory_path"`
+	RelativePath   string                  `json:"relative_path"`
+	SizeBytes      int64                   `json:"size_bytes"`
+	Mtime          time.Time               `json:"mtime"`
 }
 
 // incomingGroupingRows is the prepared, pure payload of one grouping
@@ -71,18 +72,18 @@ func prepareIncomingGroupingRows(groups []IncomingGroupingGroup) (incomingGroupi
 			ID: group.ID, Manual: group.Manual, Revision: group.Revision, Diagnostics: diagnostics,
 		})
 
-		members := make([]uuid.UUID, 0, len(group.Members)+len(group.UnreadyMembers))
+		members := make([]domain.IncomingMemberID, 0, len(group.Members)+len(group.UnreadyMembers))
 		members = append(members, group.Members...)
 		members = append(members, group.UnreadyMembers...)
-		slices.SortFunc(members, func(left, right uuid.UUID) int {
+		slices.SortFunc(members, func(left, right domain.IncomingMemberID) int {
 			return strings.Compare(left.String(), right.String())
 		})
-		unready := make(map[uuid.UUID]bool, len(group.UnreadyMembers))
+		unready := make(map[domain.IncomingMemberID]bool, len(group.UnreadyMembers))
 		for _, member := range group.UnreadyMembers {
 			unready[member] = true
 		}
 		for index, member := range members {
-			if member == uuid.Nil || index > 0 && member == members[index-1] {
+			if member == (domain.IncomingMemberID{}) || index > 0 && member == members[index-1] {
 				return incomingGroupingRows{}, fmt.Errorf("incoming group member identity is invalid")
 			}
 			memberRows = append(memberRows, incomingGroupingMemberWriteRow{
@@ -90,7 +91,7 @@ func prepareIncomingGroupingRows(groups []IncomingGroupingGroup) (incomingGroupi
 			})
 		}
 		for _, location := range group.Locations {
-			if location.VariantID == uuid.Nil || location.RootID == uuid.Nil ||
+			if location.VariantID == (domain.IncomingMemberID{}) || location.RootID == uuid.Nil ||
 				location.LocationID == uuid.Nil || location.ConfiguredPath == "" || location.InventoryPath == "" ||
 				location.RelativePath == "" {
 				return incomingGroupingRows{}, fmt.Errorf("incoming group location fence is invalid")
@@ -153,17 +154,17 @@ func (rows incomingGroupingRows) insert(ctx context.Context, tx bun.Tx) error {
 	}
 	for _, payload := range rows.memberBatches {
 		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_member (group_id, variant_id, ready)
-			SELECT batch.group_id, batch.variant_id, batch.ready
-			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id uuid, ready boolean)`, payload).Exec(ctx); err != nil {
+			SELECT batch.group_id, decode(replace(batch.variant_id, '-', ''), 'hex'), batch.ready
+			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id text, ready boolean)`, payload).Exec(ctx); err != nil {
 			return fmt.Errorf("insert incoming group member: %w", err)
 		}
 	}
 	for _, payload := range rows.locationBatches {
 		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `INSERT INTO incoming_group_member_location
 			(group_id, variant_id, source_root_id, location_id, configured_path, inventory_path, relative_path, size_bytes, mtime)
-			SELECT batch.group_id, batch.variant_id, batch.source_root_id, batch.location_id,
+			SELECT batch.group_id, decode(replace(batch.variant_id, '-', ''), 'hex'), batch.source_root_id, batch.location_id,
 				batch.configured_path, batch.inventory_path, batch.relative_path, batch.size_bytes, batch.mtime
-			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id uuid, source_root_id uuid,
+			FROM jsonb_to_recordset(?::jsonb) AS batch(group_id uuid, variant_id text, source_root_id uuid,
 				location_id uuid, configured_path text, inventory_path text, relative_path text, size_bytes bigint, mtime timestamptz)`, payload).Exec(ctx); err != nil {
 			return fmt.Errorf("insert incoming group location fence: %w", err)
 		}

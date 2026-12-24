@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
@@ -18,12 +19,7 @@ type FrozenMatchingEvaluation struct {
 	Assignments     []FrozenMatchingAssignment `json:"assignments"`
 }
 
-type FrozenMatchingAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
-	Medium          int       `json:"medium"`
-	Position        int       `json:"position"`
-}
+type FrozenMatchingAssignment = domain.MatchingAssignment
 
 // FrozenMatchingReviewReleases converts accepted zero-based provider ordinals
 // to the one-based representation used by review and apply.

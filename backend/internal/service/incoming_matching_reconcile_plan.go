@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -42,7 +43,7 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 }
 
 func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) []persistence.IncomingGroupingCapture {
-	members := append([]uuid.UUID(nil), group.Group.Members...)
+	members := append([]domain.IncomingMemberID(nil), group.Group.Members...)
 	sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
 	captures := make([]persistence.IncomingGroupingCapture, 0)
 	for _, member := range members {

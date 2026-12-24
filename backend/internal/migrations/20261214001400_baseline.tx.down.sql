@@ -173,14 +173,19 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- Catalog jobs can outlive their application rows; do not abandon delivery.
+    -- Catalog and recovery jobs can outlive their application rows; do not abandon delivery.
     IF to_regclass('public.river_job') IS NOT NULL THEN
         IF EXISTS (
             SELECT 1 FROM public.river_job
-            WHERE kind IN ('musicbrainz_artist_card_v1', 'musicbrainz_catalog_entity_v1', 'musicbrainz_catalog_scan_v1')
+            WHERE kind IN ('musicbrainz_artist_card_v1', 'musicbrainz_catalog_entity_v1', 'musicbrainz_catalog_scan_v1',
+                'operation_v1', 'analyze_source_v1', 'scan_source_v1', 'source_analysis_root_wake_v1',
+                'publish_track_v1', 'prepare_publication_assets_v1', 'prepare_publication_lyrics_v1',
+                'publication_source_cleanup_request_v1', 'cleanup_publication_sources_v1', 'retry_publication_sources_v1',
+                'cleanup_source_analysis_artifacts_v1', 'obsolete_publication_output_cleanup_v1',
+                'matching_recheck_moved_finalize_v1', 'delete_library_v1')
               AND state IN ('available', 'pending', 'running', 'retryable', 'scheduled')
         ) THEN
-            RAISE EXCEPTION 'cannot discard MusicBrainz enrichment while jobs are live';
+            RAISE EXCEPTION 'cannot discard recovery obligations while jobs are live';
         END IF;
     END IF;
 

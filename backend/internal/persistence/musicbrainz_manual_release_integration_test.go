@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -204,7 +205,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	}
 	// Retain a Local recheck hold before attaching its variant to the position.
 	// Work and location IDs can outlive inventory, but the root remains valid.
-	holdOperation, recheck, root, variant := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	holdOperation, recheck, root, variant := uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID{1}
 	work, location := uuid.New(), uuid.New()
 	rootPath := t.TempDir()
 	targetPath, err := matchingLocalRecheckUnlinkTarget(rootPath, "album/track.flac")
@@ -212,7 +213,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO source_root(id,configured_path,display_name,processing_mode) VALUES (?,?,'held root','in_place')`, root, rootPath)
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, variant)
+	exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,10,now(),'sha256')`, variant)
 	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,now())`, holdOperation)
 	exec(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot) VALUES (?,?,'waiting',now(),'{"version":1}'::jsonb)`, recheck, holdOperation)
 	exec(`INSERT INTO matching_local_recheck_source(recheck_id,work_id,source_location_id,source_root_id,media_variant_id,unlink_target) VALUES (?,?,?,?,?,?)`, recheck, work, location, root, variant, targetPath)

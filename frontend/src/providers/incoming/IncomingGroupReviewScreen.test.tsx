@@ -46,8 +46,8 @@ const incomingGroupsListRoute: IncomingGroupsRoute = {
 
 const ids = {
   group: "group-1",
-  memberOne: "member-1",
-  memberTwo: "member-2",
+  memberOne: "1".repeat(64),
+  memberTwo: "2".repeat(64),
   releaseOne: "release-1",
   releaseTwo: "release-2",
   trackOne: "track-1",
@@ -1583,7 +1583,7 @@ describe("incoming manual group review", () => {
       file_member_id: ids.memberOne,
       position_id: positionId,
       track_source_id: "9f302b4d-e26b-4798-8c85-a6bcc5c3b2cc",
-      media_variant_id: "7d94800f-99bd-4caf-af42-52b38e1eb01b",
+      media_variant_id: ids.memberOne,
     };
     const publicationPath = `/api/library/releases/${releaseId}/positions/${positionId}/publication`;
     const previewRequests: Record<string, string>[] = [];

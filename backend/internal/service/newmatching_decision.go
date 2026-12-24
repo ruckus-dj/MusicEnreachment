@@ -7,6 +7,7 @@ import (
 	"io"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 const matchingDecisionVersion = 1
@@ -41,12 +42,7 @@ type MatchingDecisionSelectedRelease struct {
 	ProviderReleaseKey string    `json:"provider_release_key"`
 }
 
-type MatchingDecisionAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
-	Medium          int       `json:"medium"`
-	Position        int       `json:"position"`
-}
+type MatchingDecisionAssignment = domain.MatchingAssignment
 
 // DecodeMatchingDecision strictly decodes the typed decision embedded in a
 // persisted matching evidence envelope. Unknown fields and unsupported
@@ -99,9 +95,9 @@ func validateMatchingEvaluationDecision(decision MatchingEvaluationDecision) err
 			return fmt.Errorf("decode matching evaluation decision: leftover split requires a unique selected release")
 		}
 	}
-	seen := make(map[uuid.UUID]struct{}, len(decision.Assignments))
+	seen := make(map[domain.MediaVariantID]struct{}, len(decision.Assignments))
 	for _, assignment := range decision.Assignments {
-		if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || assignment.Medium <= 0 || assignment.Position <= 0 {
+		if assignment.ProviderTrackID == uuid.Nil || assignment.Medium <= 0 || assignment.Position <= 0 {
 			return fmt.Errorf("decode matching evaluation decision: assignment coordinates are invalid")
 		}
 		if _, exists := seen[assignment.FileMemberID]; exists {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -55,7 +56,7 @@ type firstPublicationTemplateScenario struct {
 	recordingTitle      string
 }
 
-func seedFirstPublicationMatchingReceipt(t *testing.T, ctx context.Context, db *bun.DB, releaseID, positionID, trackID, variantID, workID uuid.UUID) *persistence.MatchingReceiptPublicationSource {
+func seedFirstPublicationMatchingReceipt(t *testing.T, ctx context.Context, db *bun.DB, releaseID uuid.UUID, positionID uuid.UUID, trackID uuid.UUID, variantID domain.MediaVariantID, workID uuid.UUID) *persistence.MatchingReceiptPublicationSource {
 	t.Helper()
 	groupID, requestID := uuid.New(), uuid.New()
 	if _, err := db.NewRaw(`INSERT INTO incoming_group(id,manual,revision) VALUES (?,true,'confirmed-first-publication')`, groupID).Exec(ctx); err != nil {
@@ -71,7 +72,7 @@ func seedFirstPublicationMatchingReceipt(t *testing.T, ctx context.Context, db *
 	}{
 		LocalReleaseID: releaseID,
 		ConfirmedSources: []persistence.MatchingConfirmedSource{{
-			FileMemberID: workID, PositionID: positionID, TrackSourceID: associationID, MediaVariantID: variantID,
+			FileMemberID: variantID, PositionID: positionID, TrackSourceID: associationID, MediaVariantID: variantID,
 		}},
 	})
 	if err != nil {
@@ -89,6 +90,8 @@ func seedFirstPublicationMatchingReceipt(t *testing.T, ctx context.Context, db *
 func seedCompetingFirstPublicationSource(t *testing.T, ctx context.Context, db *bun.DB, trackID, sourceWorkID uuid.UUID, root string, content []byte, mtime time.Time) {
 	t.Helper()
 	const relative = "competing.flac"
+	content = append([]byte(nil), content...)
+	content[len(content)-1] ^= 1
 	native := filepath.Join(root, relative)
 	if err := os.WriteFile(native, content, 0o600); err != nil {
 		t.Fatal(err)
@@ -97,16 +100,16 @@ func seedCompetingFirstPublicationSource(t *testing.T, ctx context.Context, db *
 		t.Fatal(err)
 	}
 	copiedProbe := uuid.New()
-	variant, location, work := uuid.New(), uuid.New(), uuid.New()
+	variant, location, work := domain.MediaVariantID(sha256.Sum256(content)), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, stmt := range []struct {
 			query string
 			args  []any
 		}{
-			{`INSERT INTO media_variant(id,size_bytes) SELECT ?,size_bytes FROM source_analysis_work WHERE id=?`, []any{variant, sourceWorkID}},
-			{`INSERT INTO media_probe_result (id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-				SELECT ?,v.size_bytes,v.analysis_policy_version,v.ffprobe_version,v.ffprobe_json,v.observed_tags,v.inspected_at,v.applied_operation_id,v.audio_stream_count
-				FROM media_probe_result v JOIN source_analysis_step i ON i.success_probe_result_id=v.id WHERE i.work_id=? AND i.step='probe'`, []any{copiedProbe, sourceWorkID}},
+			{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) SELECT ?,size_bytes,now(),'SHA-256' FROM source_analysis_work WHERE id=?`, []any{variant, sourceWorkID}},
+			{`INSERT INTO media_probe_result (id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+				SELECT ?,?,v.size_bytes,v.analysis_policy_version,v.ffprobe_version,v.ffprobe_json,v.observed_tags,v.inspected_at,v.applied_operation_id,v.audio_stream_count
+				FROM media_probe_result v JOIN source_analysis_step i ON i.success_probe_result_id=v.id WHERE i.work_id=? AND i.step='probe'`, []any{copiedProbe, variant, sourceWorkID}},
 			{`INSERT INTO source_location (id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
 				SELECT ?,w.source_root_id,?,w.size_bytes,w.mtime,l.last_seen_scan_generation,'audio',?
 				FROM source_analysis_work w JOIN source_location l ON l.id=w.current_location_id WHERE w.id=?`, []any{location, relative, variant, sourceWorkID}},
@@ -227,7 +230,11 @@ func testPublicationSourceExecution(t *testing.T, confirmation ...any) {
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	rootID, locationID, workID, variantID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	sourceBytes, err = os.ReadFile(sourceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootID, locationID, workID, variantID := uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID(sha256.Sum256(sourceBytes))
 	probeID := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_root(id,configured_path,display_name,scan_generation,inventory_path,processing_mode,status) VALUES (?,?, 'Source',1,?,'in_place','available')`, rootID, sourceRoot, sourceRoot); err != nil {
 		t.Fatal(err)
@@ -236,10 +243,10 @@ func testPublicationSourceExecution(t *testing.T, confirmation ...any) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}'::jsonb,now())`, scanOperationID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, variantID, info.Size()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, variantID, info.Size()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?, ?,1,'ffprobe 1','{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"channel_layout":"stereo","sample_rate":"48000","bits_per_raw_sample":"24"}]}'::jsonb,'{}'::jsonb,?,?,1)`, probeID, info.Size(), oldMTime, scanOperationID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?,?,1,'ffprobe 1','{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"channel_layout":"stereo","sample_rate":"48000","bits_per_raw_sample":"24"}]}'::jsonb,'{}'::jsonb,?,?,1)`, variantID, probeID, info.Size(), oldMTime, scanOperationID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?, 'track.flac',?,?,1,'audio',?)`, locationID, rootID, info.Size(), oldMTime, variantID); err != nil {
@@ -263,8 +270,8 @@ func testPublicationSourceExecution(t *testing.T, confirmation ...any) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO media_metadata_result(id,observed_tags,provenance,properties,observed_at,winning_result_id,applied_operation_id) VALUES (?,?::jsonb,'{}'::jsonb,'{}'::jsonb,?,?,?)`,
-			metadataResultID, string(encodedTags), oldMTime, metadataResultID, scanOperationID); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO media_metadata_result(source_sha256,id,observed_tags,provenance,properties,observed_at,winning_result_id,applied_operation_id) VALUES (?,?,?::jsonb,'{}'::jsonb,'{}'::jsonb,?,?,?)`,
+			variantID, metadataResultID, string(encodedTags), oldMTime, metadataResultID, scanOperationID); err != nil {
 			t.Fatalf("insert source encoder metadata result: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=? WHERE track_id=? AND media_variant_id=?`, metadataResultID, trackID, variantID); err != nil {

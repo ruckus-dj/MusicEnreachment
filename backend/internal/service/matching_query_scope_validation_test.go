@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -46,11 +47,11 @@ func TestValidateMatchingPlanQueryScope(t *testing.T) {
 
 func matchingQueryScopeFixture(t *testing.T) (persistence.IncomingMatchEvaluation, MatchingEvaluationQueryScope) {
 	t.Helper()
-	memberIDs := []uuid.UUID{uuid.New(), uuid.New(), uuid.New(), uuid.New()}
+	memberIDs := []domain.MediaVariantID{{1}, {2}, {3}, {4}}
 	groupIDs := []uuid.UUID{uuid.New(), uuid.New()}
 	scope := MatchingEvaluationQueryScope{
-		ReleaseKeysByFile: make(map[uuid.UUID][]string, len(memberIDs)),
-		SearchKeysByFile:  make(map[uuid.UUID]MatchingSearchKeys, len(memberIDs)),
+		ReleaseKeysByFile: make(map[domain.MediaVariantID][]string, len(memberIDs)),
+		SearchKeysByFile:  make(map[domain.MediaVariantID]MatchingSearchKeys, len(memberIDs)),
 	}
 	revisions := make(map[string]*string, len(memberIDs)*2)
 	releases := make([]string, 0, len(memberIDs))
@@ -59,9 +60,9 @@ func matchingQueryScopeFixture(t *testing.T) (persistence.IncomingMatchEvaluatio
 		start := groupIndex * 2
 		members := []persistence.IncomingMatchMemberFence{{FileMemberID: memberIDs[start]}, {FileMemberID: memberIDs[start+1]}}
 		evidenceFiles := make([]struct {
-			FileMemberID      uuid.UUID `json:"file_member_id"`
-			ReleaseQueryKey   string    `json:"release_query_key"`
-			RecordingQueryKey string    `json:"recording_query_key"`
+			FileMemberID      domain.MediaVariantID `json:"file_member_id"`
+			ReleaseQueryKey   string                `json:"release_query_key"`
+			RecordingQueryKey string                `json:"recording_query_key"`
 		}, 0, len(members))
 		for offset, member := range members {
 			ordinal := start + offset
@@ -76,9 +77,9 @@ func matchingQueryScopeFixture(t *testing.T) (persistence.IncomingMatchEvaluatio
 			revisions[releaseKey] = &revision
 			revisions[recordingKey] = &revision
 			evidenceFiles = append(evidenceFiles, struct {
-				FileMemberID      uuid.UUID `json:"file_member_id"`
-				ReleaseQueryKey   string    `json:"release_query_key"`
-				RecordingQueryKey string    `json:"recording_query_key"`
+				FileMemberID      domain.MediaVariantID `json:"file_member_id"`
+				ReleaseQueryKey   string                `json:"release_query_key"`
+				RecordingQueryKey string                `json:"recording_query_key"`
 			}{FileMemberID: member.FileMemberID, ReleaseQueryKey: releaseKey, RecordingQueryKey: recordingKey})
 		}
 		evidence, err := json.Marshal(struct {

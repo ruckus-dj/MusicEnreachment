@@ -1,10 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -37,5 +37,5 @@ func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 }
 
 func matchingRetrievalMember(tags string) persistence.MatchingAcquisitionCapturedMember {
-	return persistence.MatchingAcquisitionCapturedMember{MemberID: uuid.New(), Tags: json.RawMessage(tags)}
+	return persistence.MatchingAcquisitionCapturedMember{MemberID: sha256.Sum256([]byte(tags)), Tags: json.RawMessage(tags)}
 }

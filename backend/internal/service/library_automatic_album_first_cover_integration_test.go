@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -90,8 +91,8 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, linked, fallback
 			t.Fatal(err)
 		}
 		digest := sha256.Sum256(data.Bytes())
-		variant := uuid.New()
-		if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant); err != nil {
+		variant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
+		if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,1,now(),'SHA-256')`, variant); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.ExecContext(ctx, `INSERT INTO media_metadata_result

@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -25,7 +27,7 @@ func TestLibraryFirstPublicationPreviewHTTP(t *testing.T) {
 	fake := &libraryPublicationHTTPFake{preview: service.FirstPublicationPreview{
 		ReleaseID: releaseID, PositionID: positionID, Epoch: epoch, ContextDigest: "digest",
 		SelectedSource: &service.FirstPublicationPreviewSource{
-			RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: uuid.New(),
+			RootID: uuid.New(), LocationID: uuid.New(), WorkID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))),
 			StreamIndex: 2, Codec: "flac",
 		},
 		PathComponents: []string{"Музыка", "Björk"}, MetadataRevisions: map[string]int64{"release": 4},
@@ -55,7 +57,7 @@ func TestLibraryFirstPublicationPreviewHTTP(t *testing.T) {
 	}
 
 	// Query selection is all-or-none and is parsed before dispatch to the service.
-	choiceLocation, choiceVariant := uuid.New(), uuid.New()
+	choiceLocation, choiceVariant := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	selectedPath := path + "?location_id=" + choiceLocation.String()
 	response = libraryPublicationRequest(t, handler, http.MethodGet, selectedPath, "")
 	if response.Code != http.StatusBadRequest || fake.selectedPreviewCalls != 0 {

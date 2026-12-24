@@ -1,9 +1,11 @@
 package persistence
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestFirstAudioCoverSelectionMatchesSelectedGenerationOnly(t *testing.T) {
@@ -64,7 +66,7 @@ func TestSourceRepublishCurrentRequiresExactWitnessAndBaselineAuthority(t *testi
 	epoch, positionID := uuid.New(), uuid.New()
 	authority := PositionSourceAuthority{
 		PositionID: positionID, Mode: "automatic", Revision: uuid.New(), PublicationEpoch: epoch,
-		PublicationGeneration: witness.Generation, SourceLocationID: uuid.New(), MediaVariantID: uuid.New(),
+		PublicationGeneration: witness.Generation, SourceLocationID: uuid.New(), MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))),
 	}
 	input.Version = PublicationSourceRepublishInputsVersion
 	input.SourceAuthorityMode = ""
@@ -82,7 +84,7 @@ func TestSourceRepublishCurrentRequiresExactWitnessAndBaselineAuthority(t *testi
 		SourceAuthority: PublicationSourceAuthority{
 			Present: true, PositionID: authority.PositionID, Mode: authority.Mode, Revision: authority.Revision,
 			PublicationEpoch: authority.PublicationEpoch, PublicationGeneration: authority.PublicationGeneration,
-			SourceLocationID: authority.SourceLocationID, MediaVariantID: authority.MediaVariantID,
+			SourceLocationID: authority.SourceLocationID, MediaVariantID: &authority.MediaVariantID,
 		},
 		Association:     PublicationRepublishAssociation{ID: uuid.New(), LocationID: input.Audio.LocationID, MediaVariantID: input.Audio.MediaVariantID},
 		Lyrics:          PublicationRepublishLyrics{State: "absent", Origin: "none"},

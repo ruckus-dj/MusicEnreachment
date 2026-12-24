@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -23,6 +24,8 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 	outcome := publicationResultForFixture(f)
 	input := publicationInputsFixture(t, "audio")
 	input.SourceAuthorityMode = "automatic"
+	input.Audio.SizeBytes = 10
+	seedPublicationAudioEvidence(t, ctx, f.db, input.Audio)
 	exec := func(statement string, args ...any) {
 		t.Helper()
 		if _, err := f.db.NewRaw(statement, args...).Exec(ctx); err != nil {
@@ -30,7 +33,7 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 		}
 	}
 	position, track, release := uuid.New(), uuid.New(), uuid.New()
-	association, variant, claimID := uuid.New(), uuid.New(), uuid.New()
+	association, variant, claimID := uuid.New(), input.Audio.MediaVariantID, uuid.New()
 	exec(`UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`, string(mustJSON(input)), f.guard.OperationID)
 	// First-audio freshness requires the attempt's immutable cover receipt. This
 	// fixture has no selected cover, so freeze the explicit absent state.
@@ -49,10 +52,9 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 		SELECT DISTINCT release_id, medium FROM fixture_position
 		ON CONFLICT (release_id,medium) DO NOTHING
 	) SELECT 1 FROM fixture_position`, position, release, track)
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, variant)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin,compatible,selected,metadata)
 		VALUES (?,?,?,'automatic',?,true,true,'{}'::jsonb)`, association, track, variant, DecisionOriginLocalFallback)
-	old := TrackPublication{
+	old := TrackPublication{SourceSHA256: variant[:], SourceProbeResultID: &input.Audio.ProbeResultID,
 		PositionID: position, Epoch: f.guard.Epoch, Generation: uuid.New(), RelativePath: outcome.Observation.RelativePath,
 		Ownership: mustJSON(outcome.InstalledOwnership), ActualAudio: outcome.Observation.ActualAudio,
 		ActualMetadata: outcome.Observation.ActualMetadata, ActualAssets: outcome.Observation.ActualAssets,
@@ -305,8 +307,8 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic', decision_origin=? WHERE id=?`, DecisionOriginLocalFallback, association).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	foreignVariant := uuid.New()
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, foreignVariant); err != nil {
+	foreignVariant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,10,now(),'SHA-256')`, foreignVariant); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_source SET media_variant_id=? WHERE id=?`, foreignVariant, association); err != nil {

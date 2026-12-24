@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -23,7 +24,7 @@ func TestIncomingGroupingBatchedWriteIsAtomicPostgreSQL(t *testing.T) {
 	group := IncomingGroupingGroup{ID: uuid.New(), Manual: true, Revision: "valid"}
 	rootID := uuid.New()
 	for i := range incomingGroupingWriteBatchSize + 1 {
-		memberID := uuid.New()
+		memberID := domain.MediaMember(domain.MediaVariantID{byte(i), byte(i >> 8)})
 		group.Members = append(group.Members, memberID)
 		group.Locations = append(group.Locations, IncomingGroupingMemberLocation{
 			VariantID: memberID, RootID: rootID, WorkID: uuid.New(), LocationID: uuid.New(),

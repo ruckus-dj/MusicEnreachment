@@ -31,14 +31,15 @@ func digestCurrentArtistValues(domain string, values any) (string, error) {
 
 func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold string) (string, []IncomingGroupingCapture, error) {
 	type locationValue struct {
-		VariantID, RootID, WorkID, LocationID uuid.UUID
-		ConfiguredPath, RelativePath          string
-		SizeBytes                             int64
-		Mtime                                 time.Time
+		VariantID                    domain.IncomingMemberID
+		RootID, WorkID, LocationID   uuid.UUID
+		ConfiguredPath, RelativePath string
+		SizeBytes                    int64
+		Mtime                        time.Time
 	}
 	type captureValue struct {
 		LocationID     uuid.UUID
-		MediaVariantID *uuid.UUID
+		MediaVariantID *domain.MediaVariantID
 		SourceSHA256   *domain.MediaVariantID
 		Tags           currentArtistTags
 		Probe          currentArtistProbe
@@ -49,36 +50,39 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 		Threshold              string
 		Locations              []locationValue
 		Captures               []captureValue
-		ConflictingFingerprint map[uuid.UUID]bool
+		ConflictingFingerprint map[domain.MediaVariantID]bool
 	}{
 		GroupID: input.GroupID, Threshold: threshold,
 		Locations: make([]locationValue, 0, len(input.Locations)), Captures: make([]captureValue, 0, len(input.Captures)),
-		ConflictingFingerprint: make(map[uuid.UUID]bool),
+		ConflictingFingerprint: make(map[domain.MediaVariantID]bool),
 	}
 	for _, location := range input.Locations {
 		values.Locations = append(values.Locations, locationValue{
-			VariantID: location.VariantID, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
+			VariantID: location.VariantID,
+			RootID:    location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
 			ConfiguredPath: location.ConfiguredPath, RelativePath: location.RelativePath,
 			SizeBytes: location.SizeBytes, Mtime: fileversion.NormalizeMTime(location.Mtime),
 		})
 	}
-	first := make(map[uuid.UUID]int)
+	first := make(map[domain.MediaVariantID]int)
 	scoring := make([]IncomingGroupingCapture, 0, len(input.Captures))
 	for _, capture := range input.Captures {
+		if capture.VariantID == nil {
+			return "", nil, ErrIncomingMatchConflict
+		}
 		tags, err := currentArtistScoringTags(capture.Tags, capture.TagEncoding)
 		if err != nil {
 			return "", nil, err
 		}
 		value := captureValue{
-			LocationID: capture.LocationID, MediaVariantID: capture.MediaVariantID, SourceSHA256: capture.SourceSHA256,
+			LocationID: capture.LocationID, MediaVariantID: capture.MediaVariantID, SourceSHA256: capture.VariantID,
 			Tags: tags, Probe: currentArtistScoringProbe(capture.ProbeResult),
 			HasFingerprint: capture.HasLocalFingerprint(),
 		}
-		if index, ok := first[capture.VariantID]; ok {
+		if index, ok := first[*capture.VariantID]; ok {
 			prior := scoring[index]
 			priorValue := values.Captures[index]
-			if !reflect.DeepEqual(priorValue.Tags, value.Tags) || !reflect.DeepEqual(priorValue.Probe, value.Probe) ||
-				!priorValue.SourceSHA256.Equal(value.SourceSHA256) {
+			if !reflect.DeepEqual(priorValue.Tags, value.Tags) || !reflect.DeepEqual(priorValue.Probe, value.Probe) {
 				return "", nil, fmt.Errorf("current artist member %s has conflicting effective source values: %w", capture.VariantID, ErrIncomingMatchConflict)
 			}
 			// Compare actual values above, then reuse the first real observation
@@ -90,10 +94,10 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 			capture.ProbeResult, capture.ProbeWinner = prior.ProbeResult, prior.ProbeWinner
 			bothAbsent := currentArtistFingerprintAbsent(prior) && currentArtistFingerprintAbsent(capture)
 			if !bothAbsent && !SameAcoustIDFingerprintIdentity(prior, capture) {
-				values.ConflictingFingerprint[capture.VariantID] = true
+				values.ConflictingFingerprint[*capture.VariantID] = true
 			}
 		} else {
-			first[capture.VariantID] = len(scoring)
+			first[*capture.VariantID] = len(scoring)
 		}
 		values.Captures = append(values.Captures, value)
 		scoring = append(scoring, capture)

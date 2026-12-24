@@ -53,7 +53,7 @@ func newPublicationResetFixture(t *testing.T) publicationResetFixture {
 		if err := seedRecordingCreditBaselineTx(ctx, tx, f.position, trackID, "track", "Publication reset artist"); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?,'track.flac','{}','{}','{}','{}',1,now())`, f.position, f.epoch, uuid.New())
+		_, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?, ?, ?,'track.flac','{}','{}','{}','{}',1,now())`, f.position, f.epoch, uuid.New())
 		return err
 	}); err != nil {
 		t.Fatal(err)

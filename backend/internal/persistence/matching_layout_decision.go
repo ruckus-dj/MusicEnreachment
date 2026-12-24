@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
@@ -31,8 +33,25 @@ const (
 
 // MatchingLayoutDecisionAssignment is one exact file-to-position decision.
 type MatchingLayoutDecisionAssignment struct {
-	FileMemberID    uuid.UUID `json:"file_member_id"`
-	ProviderTrackID uuid.UUID `json:"provider_track_id"`
+	FileMemberID    domain.MediaVariantID `json:"file_member_id"`
+	ProviderTrackID uuid.UUID             `json:"provider_track_id"`
+}
+
+func (a *MatchingLayoutDecisionAssignment) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		FileMemberID    *domain.MediaVariantID `json:"file_member_id"`
+		ProviderTrackID uuid.UUID              `json:"provider_track_id"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if wire.FileMemberID == nil {
+		return errors.New("matching layout assignment requires file_member_id")
+	}
+	*a = MatchingLayoutDecisionAssignment{FileMemberID: *wire.FileMemberID, ProviderTrackID: wire.ProviderTrackID}
+	return nil
 }
 
 // MatchingLayoutDecision is the compact, write-once identity of one whole-layout
@@ -79,7 +98,7 @@ func CanonicalMatchingLayoutThreshold(value float64) (string, error) {
 // because the solver can reuse a position for files at distinct locations.
 func (decision MatchingLayoutDecision) Validate(
 	expectedPairThreshold float64,
-	readyMemberIDs []uuid.UUID,
+	readyMemberIDs []domain.MediaVariantID,
 	candidateReleases []catalogdb.MatchingRelease,
 ) error {
 	if err := decision.validate(); err != nil {
@@ -175,9 +194,9 @@ func (decision MatchingLayoutDecision) validate() error {
 		if len(decision.Assignments) == 0 {
 			return errors.New("selected matching layout decision requires assignments")
 		}
-		members := make(map[uuid.UUID]struct{}, len(decision.Assignments))
+		members := make(map[domain.MediaVariantID]struct{}, len(decision.Assignments))
 		for _, assignment := range decision.Assignments {
-			if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil {
+			if assignment.ProviderTrackID == uuid.Nil {
 				return errors.New("matching layout decision assignment identity is invalid")
 			}
 			if _, duplicate := members[assignment.FileMemberID]; duplicate {
@@ -213,15 +232,12 @@ func matchingLayoutDecisionThreshold(value string) error {
 	return nil
 }
 
-func matchingLayoutDecisionReadyMembers(ids []uuid.UUID) (map[uuid.UUID]struct{}, error) {
+func matchingLayoutDecisionReadyMembers(ids []domain.MediaVariantID) (map[domain.MediaVariantID]struct{}, error) {
 	if len(ids) == 0 {
 		return nil, errors.New("matching layout decision requires at least one ready member")
 	}
-	members := make(map[uuid.UUID]struct{}, len(ids))
+	members := make(map[domain.MediaVariantID]struct{}, len(ids))
 	for _, id := range ids {
-		if id == uuid.Nil {
-			return nil, errors.New("matching layout decision ready member identity is invalid")
-		}
 		if _, duplicate := members[id]; duplicate {
 			return nil, fmt.Errorf("matching layout decision ready member %s is duplicated", id)
 		}

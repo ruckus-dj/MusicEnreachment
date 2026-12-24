@@ -37,9 +37,9 @@ func TestAcoustIDCommandAndIdentificationCandidates(t *testing.T) {
 		t.Fatalf("Identify lost the explicit zero or mixed identifier spaces: %+v", candidates)
 	}
 
-	file := domain.IdentificationFile{FileID: "track", WorkID: workID, VariantID: uuid.New()}
+	file := domain.IdentificationFile{FileID: "track", WorkID: workID, VariantID: domain.MediaVariantID{1}}
 	files := []domain.IdentificationFile{file}
-	captures := []persistence.IncomingGroupingCapture{{VariantID: file.VariantID, WorkID: workID, SourceSHA256: new(domain.MediaVariantID)}}
+	captures := []persistence.IncomingGroupingCapture{{VariantID: &file.VariantID, WorkID: workID}}
 	a := identificationStub{"acoustid", uuid.New(), domain.IdentificationResult{State: domain.IdentificationReady, Candidates: candidates}}
 	b := identificationStub{"other", uuid.New(), domain.IdentificationResult{State: domain.IdentificationFailed, OperationID: uuid.New()}}
 	results, err := identifyVariants(t.Context(), files, captures, nil, a, b)
@@ -59,7 +59,7 @@ func TestAcoustIDCommandAndIdentificationCandidates(t *testing.T) {
 	// A different file can still be waiting while this variant is refreshed.
 	settled := bySource[a.id]
 	settled.CacheKey = "accepted"
-	cached := acoustIDIdentifier{keys: map[domain.MediaVariantID]string{*captures[0].SourceSHA256: settled.CacheKey}}
+	cached := acoustIDIdentifier{keys: map[domain.MediaVariantID]string{file.VariantID: settled.CacheKey}}
 	for _, state := range []domain.IdentificationState{domain.IdentificationReady, domain.IdentificationFailed, domain.IdentificationCancelled, domain.IdentificationSkipped} {
 		settled.State = state
 		if state != domain.IdentificationReady {

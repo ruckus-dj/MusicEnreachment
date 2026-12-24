@@ -4,11 +4,13 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -188,7 +190,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 	// Both catalogs cover A. Only MusicBrainz covers B, which must still
 	// follow the album unless the user explicitly pins that position.
 	localRelease, localRecording := uuid.New(), uuid.New()
-	variant := uuid.New()
+	variant := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	for _, row := range []struct {
 		query string
 		args  []any
@@ -196,7 +198,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		{`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,'release-mb','Local')`, []any{localRelease, localProviderID}},
 		{`INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,'recording-a','Local A')`, []any{localRecording, localProviderID}},
 		{testpostgres.ManualBindingSQL("release", 1), []any{localProviderID, localRelease, releaseID}},
-		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, []any{variant}},
+		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,123,now(),'SHA-256')`, []any{variant}},
 		{`INSERT INTO track_source(id,track_id,media_variant_id,selected,decision_method) VALUES (?,?,?,true,'manual')`, []any{uuid.New(), trackA, variant}},
 		{`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id)
 		 VALUES (?,'manual',?,?,?,?,?)`, []any{positionA, uuid.New(), uuid.New(), uuid.New(), uuid.New(), variant}},

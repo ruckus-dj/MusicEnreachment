@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
 // compareAndSetPositionSourceAuthorityTx binds one authority revision to the
 // publication generation. A nil expected revision means authority is unknown.
 func compareAndSetPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, expectedRevision *uuid.UUID, authority PositionSourceAuthority) (bool, error) {
-	if authority.PositionID == uuid.Nil || authority.Revision == uuid.Nil || authority.PublicationGeneration == uuid.Nil || authority.PublicationEpoch == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil || (authority.Mode != "manual" && authority.Mode != "automatic") {
+	if authority.PositionID == uuid.Nil || authority.Revision == uuid.Nil || authority.PublicationGeneration == uuid.Nil || authority.PublicationEpoch == uuid.Nil || authority.SourceLocationID == uuid.Nil || (authority.Mode != "manual" && authority.Mode != "automatic") {
 		return false, fmt.Errorf("compare position source authority: invalid authority")
 	}
 	now := time.Now().UTC()
@@ -22,7 +23,7 @@ func compareAndSetPositionSourceAuthorityTx(ctx context.Context, tx bun.Tx, expe
 	var err error
 	if expectedRevision == nil {
 		result, err = tx.NewRaw(`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id,updated_at)
-			SELECT p.position_id,?,?::uuid,p.epoch,p.generation,?::uuid,?::uuid,?::timestamptz FROM track_publication p
+			SELECT p.position_id,?,?::uuid,p.epoch,p.generation,?::uuid,?::bytea,?::timestamptz FROM track_publication p
 			WHERE p.position_id=? AND p.epoch=? AND p.generation=?
 			ON CONFLICT (position_id) DO NOTHING`, authority.Mode, authority.Revision, authority.SourceLocationID, authority.MediaVariantID, now,
 			authority.PositionID, authority.PublicationEpoch, authority.PublicationGeneration).Exec(ctx)
@@ -120,17 +121,15 @@ func (repository *SetupManagerRepository) ReadPositionSourceAuthority(ctx contex
 func readCurrentSourceAuthorityTx(ctx context.Context, tx bun.IDB, positionID, epoch, generation uuid.UUID) (*CurrentSourceAuthority, error) {
 	result := &CurrentSourceAuthority{Status: "missing"}
 	var row struct {
-		Revision              uuid.UUID `bun:"revision,type:uuid"`
-		PublicationEpoch      uuid.UUID `bun:"publication_epoch,type:uuid"`
-		PublicationGeneration uuid.UUID `bun:"publication_generation,type:uuid"`
-		SourceLocationID      uuid.UUID `bun:"source_location_id,type:uuid"`
-		MediaVariantID        uuid.UUID `bun:"media_variant_id,type:uuid"`
-		SourceSHA256          []byte    `bun:"source_sha256"`
+		Revision              uuid.UUID             `bun:"revision,type:uuid"`
+		PublicationEpoch      uuid.UUID             `bun:"publication_epoch,type:uuid"`
+		PublicationGeneration uuid.UUID             `bun:"publication_generation,type:uuid"`
+		SourceLocationID      uuid.UUID             `bun:"source_location_id,type:uuid"`
+		MediaVariantID        domain.MediaVariantID `bun:"media_variant_id,type:bytea"`
 	}
 	err := tx.NewRaw(`SELECT authority.revision,authority.publication_epoch,authority.publication_generation,
-		authority.source_location_id,authority.media_variant_id,variant.source_sha256
+		authority.source_location_id,authority.media_variant_id
 		FROM position_source_authority authority
-		LEFT JOIN media_variant variant ON variant.id=authority.media_variant_id
 		WHERE authority.position_id=?`, positionID).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
@@ -143,7 +142,6 @@ func readCurrentSourceAuthorityTx(ctx context.Context, tx bun.IDB, positionID, e
 	result.PublicationGeneration = row.PublicationGeneration
 	result.SourceLocationID = row.SourceLocationID
 	result.MediaVariantID = row.MediaVariantID
-	result.CanonicalSourceSHA256 = append([]byte(nil), row.SourceSHA256...)
 	result.Status = "present"
 	if row.PublicationEpoch != epoch || row.PublicationGeneration != generation {
 		result.Status = "stale"

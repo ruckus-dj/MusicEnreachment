@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -13,10 +14,10 @@ import (
 // A file has one key per query family; the evaluator never invents, combines,
 // or fans out provider searches.
 type MatchingEvaluationQueryScope struct {
-	GroupIDs           []uuid.UUID                      `json:"group_ids"`
-	ReleaseKeysByFile  map[uuid.UUID][]string           `json:"release_keys_by_file"`
-	SearchKeysByFile   map[uuid.UUID]MatchingSearchKeys `json:"search_keys_by_file"`
-	AcoustIDKeysByFile map[uuid.UUID]string             `json:"acoustid_keys_by_file,omitempty"`
+	GroupIDs           []uuid.UUID                                  `json:"group_ids"`
+	ReleaseKeysByFile  map[domain.MediaVariantID][]string           `json:"release_keys_by_file"`
+	SearchKeysByFile   map[domain.MediaVariantID]MatchingSearchKeys `json:"search_keys_by_file"`
+	AcoustIDKeysByFile map[domain.MediaVariantID]string             `json:"acoustid_keys_by_file,omitempty"`
 }
 
 // EvaluateAndPersist reads only saved captures and provider cache state. If any
@@ -80,10 +81,14 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 	if config.Identity == "" {
 		return prepared, fmt.Errorf("matching evaluation requires saved MusicBrainz configuration identity")
 	}
-	memberIDs := make(map[uuid.UUID]bool)
+	memberIDs := make(map[domain.MediaVariantID]bool)
 	for _, group := range requestedGroups {
 		for _, member := range group.Members {
-			memberIDs[member] = true
+			id, ok := member.MediaID()
+			if !ok {
+				return prepared, fmt.Errorf("missing digest")
+			}
+			memberIDs[id] = true
 		}
 	}
 	releaseSet, querySet := make(map[string]bool), make(map[string]bool)
@@ -108,7 +113,7 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 		return prepared, err
 	}
 	// These fixtures exercise witness selection with no accepted AcoustID response.
-	acoustIDInputs := make(map[uuid.UUID][]persistence.IncomingMatchAcoustIDSourceInputFence)
+	acoustIDInputs := make(map[domain.MediaVariantID][]persistence.IncomingMatchAcoustIDSourceInputFence)
 	for fileID, key := range scope.AcoustIDKeysByFile {
 		matched := false
 		for _, capture := range allCapturesForMember(captures, fileID) {
@@ -128,7 +133,7 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 		Grouping:      grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: scope.GroupIDs, ReleaseKeysByFile: scope.ReleaseKeysByFile, SearchKeysByFile: scope.SearchKeysByFile,
 		acoustIDKeysByFile:   scope.AcoustIDKeysByFile,
-		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: make(map[uuid.UUID]string),
+		acoustIDSourceInputs: acoustIDInputs, acoustIDDiagnostics: make(map[domain.MediaVariantID]string),
 	})
 	if err != nil {
 		return prepared, err
@@ -155,13 +160,21 @@ func (evaluator *MatchingEvaluationService) Prepare(ctx context.Context, scope M
 }
 
 func exactMatchingEvaluationScope(scope MatchingEvaluationQueryScope, groups []IncomingGroup) (MatchingEvaluationQueryScope, error) {
-	memberIDs := make(map[uuid.UUID]struct{})
+	memberIDs := make(map[domain.MediaVariantID]struct{})
 	for _, group := range groups {
 		for _, member := range group.Members {
-			memberIDs[member] = struct{}{}
+			id, ok := member.MediaID()
+			if !ok {
+				return MatchingEvaluationQueryScope{}, fmt.Errorf("missing digest")
+			}
+			memberIDs[id] = struct{}{}
 		}
 		for _, member := range group.UnreadyMembers {
-			memberIDs[member] = struct{}{}
+			id, ok := member.MediaID()
+			if !ok {
+				return MatchingEvaluationQueryScope{}, fmt.Errorf("missing digest")
+			}
+			memberIDs[id] = struct{}{}
 		}
 	}
 	if len(scope.ReleaseKeysByFile) != len(memberIDs) || len(scope.SearchKeysByFile) != len(memberIDs) {
@@ -169,9 +182,9 @@ func exactMatchingEvaluationScope(scope MatchingEvaluationQueryScope, groups []I
 	}
 	copyScope := MatchingEvaluationQueryScope{
 		GroupIDs:           append([]uuid.UUID(nil), scope.GroupIDs...),
-		ReleaseKeysByFile:  make(map[uuid.UUID][]string, len(memberIDs)),
-		SearchKeysByFile:   make(map[uuid.UUID]MatchingSearchKeys, len(memberIDs)),
-		AcoustIDKeysByFile: make(map[uuid.UUID]string),
+		ReleaseKeysByFile:  make(map[domain.MediaVariantID][]string, len(memberIDs)),
+		SearchKeysByFile:   make(map[domain.MediaVariantID]MatchingSearchKeys, len(memberIDs)),
+		AcoustIDKeysByFile: make(map[domain.MediaVariantID]string),
 	}
 	for member := range memberIDs {
 		releases, releaseOK := scope.ReleaseKeysByFile[member]
@@ -197,12 +210,12 @@ func exactMatchingEvaluationScope(scope MatchingEvaluationQueryScope, groups []I
 }
 
 func validateMatchingPlanQueryScope(scope MatchingEvaluationQueryScope, evaluation persistence.IncomingMatchEvaluation) error {
-	memberGroups := make(map[uuid.UUID]map[uuid.UUID]struct{}, len(evaluation.Groups))
+	memberGroups := make(map[uuid.UUID]map[domain.MediaVariantID]struct{}, len(evaluation.Groups))
 	expectedReleaseKeys := make(map[string]struct{})
 	expectedQueryKeys := make(map[string]struct{})
 	selectedMembers := 0
 	for _, group := range evaluation.Groups {
-		members := make(map[uuid.UUID]struct{}, len(group.Members))
+		members := make(map[domain.MediaVariantID]struct{}, len(group.Members))
 		for _, member := range group.Members {
 			members[member.FileMemberID] = struct{}{}
 		}
@@ -220,7 +233,7 @@ func validateMatchingPlanQueryScope(scope MatchingEvaluationQueryScope, evaluati
 	if len(evaluation.Provider.AcoustIDSources) != len(scope.AcoustIDKeysByFile) {
 		return fmt.Errorf("publish matching evaluation: AcoustID source fences do not cover exactly the admitted scope")
 	}
-	sourceByMember := make(map[uuid.UUID]persistence.IncomingMatchAcoustIDSourceFence, len(evaluation.Provider.AcoustIDSources))
+	sourceByMember := make(map[domain.MediaVariantID]persistence.IncomingMatchAcoustIDSourceFence, len(evaluation.Provider.AcoustIDSources))
 	for _, source := range evaluation.Provider.AcoustIDSources {
 		key, scoped := scope.AcoustIDKeysByFile[source.FileMemberID]
 		if !scoped || source.CacheKey != key {
@@ -253,16 +266,16 @@ func validateMatchingPlanQueryScope(scope MatchingEvaluationQueryScope, evaluati
 	for _, group := range evaluation.Groups {
 		var evidence struct {
 			Files []struct {
-				FileMemberID      uuid.UUID       `json:"file_member_id"`
-				ReleaseQueryKey   string          `json:"release_query_key"`
-				RecordingQueryKey string          `json:"recording_query_key"`
-				AcoustIDEvidence  json.RawMessage `json:"acoustid_cache_evidence"`
+				FileMemberID      domain.MediaVariantID `json:"file_member_id"`
+				ReleaseQueryKey   string                `json:"release_query_key"`
+				RecordingQueryKey string                `json:"recording_query_key"`
+				AcoustIDEvidence  json.RawMessage       `json:"acoustid_cache_evidence"`
 			} `json:"files"`
 		}
 		if err := json.Unmarshal(group.Evidence, &evidence); err != nil || len(evidence.Files) != len(group.Members) {
 			return fmt.Errorf("publish matching evaluation: group evidence does not verify the admitted query scope")
 		}
-		seen := make(map[uuid.UUID]struct{}, len(evidence.Files))
+		seen := make(map[domain.MediaVariantID]struct{}, len(evidence.Files))
 		groupMembers := memberGroups[group.GroupID]
 		for _, file := range evidence.Files {
 			if _, belongsToGroup := groupMembers[file.FileMemberID]; !belongsToGroup {
@@ -361,7 +374,7 @@ func validateMatchingPlanQueryScope(scope MatchingEvaluationQueryScope, evaluati
 			for _, group := range evaluation.Groups {
 				var evidence struct {
 					Files []struct {
-						FileMemberID uuid.UUID `json:"file_member_id"`
+						FileMemberID domain.MediaVariantID `json:"file_member_id"`
 						Evidence     struct {
 							Diagnostic string `json:"diagnostic"`
 						} `json:"acoustid_cache_evidence"`
@@ -399,7 +412,7 @@ func validateMatchingPlanQueryScope(scope MatchingEvaluationQueryScope, evaluati
 	return nil
 }
 
-func matchingQueryScopeContainsMember(memberGroups map[uuid.UUID]map[uuid.UUID]struct{}, memberID uuid.UUID) bool {
+func matchingQueryScopeContainsMember(memberGroups map[uuid.UUID]map[domain.MediaVariantID]struct{}, memberID domain.MediaVariantID) bool {
 	for _, members := range memberGroups {
 		if _, ok := members[memberID]; ok {
 			return true

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -49,13 +50,9 @@ func TestPositionSourceAuthorityIsIndependentAndGenerationBoundPostgreSQL(t *tes
 	}
 	manualRevision, automaticRevision := uuid.New(), uuid.New()
 	for i, mode := range []string{"manual", "automatic"} {
-		epoch, generation, location, variant := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-		if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'Track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now())`, positions[i], epoch, generation); err != nil {
-			t.Fatal(err)
-		}
-		digest := []byte("0123456789abcdef0123456789abcdef")
-		digest[0] += byte(i)
-		if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES (?,0,?,now(),'sha256',?)`, variant, digest, uuid.New()); err != nil {
+		epoch, generation, location := uuid.New(), uuid.New(), uuid.New()
+		var variant domain.MediaVariantID
+		if err := db.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'Track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now()) RETURNING source_sha256`, positions[i], epoch, generation).Scan(ctx, &variant); err != nil {
 			t.Fatal(err)
 		}
 		authority := PositionSourceAuthority{PositionID: positions[i], Mode: mode, Revision: []uuid.UUID{manualRevision, automaticRevision}[i], PublicationEpoch: epoch, PublicationGeneration: generation, SourceLocationID: location, MediaVariantID: variant}
@@ -72,7 +69,7 @@ func TestPositionSourceAuthorityIsIndependentAndGenerationBoundPostgreSQL(t *tes
 			t.Fatalf("position %s authority = %+v, %v", positions[i], got, err)
 		}
 		current, err := readCurrentSourceAuthorityTx(ctx, db, positions[i], epoch, generation)
-		if err != nil || current.Status != "present" || current.MediaVariantID != variant || string(current.CanonicalSourceSHA256) != string(digest) {
+		if err != nil || current.Status != "present" || current.MediaVariantID != variant {
 			t.Fatalf("current authority = %+v, %v; want present authority with canonical source digest", current, err)
 		}
 		stale := uuid.New()
@@ -103,7 +100,7 @@ func TestPositionSourceAuthorityIsIndependentAndGenerationBoundPostgreSQL(t *tes
 			t.Fatalf("authority bound to replaced publication = %+v, %v; want unknown", got, err)
 		}
 		staleAuthority, err := readCurrentSourceAuthorityTx(ctx, db, positions[i], epoch, stale)
-		if err != nil || staleAuthority.Status != "stale" || staleAuthority.PublicationGeneration != generation || staleAuthority.MediaVariantID != variant || string(staleAuthority.CanonicalSourceSHA256) != string(digest) {
+		if err != nil || staleAuthority.Status != "stale" || staleAuthority.PublicationGeneration != generation || staleAuthority.MediaVariantID != variant {
 			t.Fatalf("stale authority lost its raw identity or source digest = %+v, %v", staleAuthority, err)
 		}
 	}

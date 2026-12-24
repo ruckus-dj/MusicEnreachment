@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -41,7 +42,7 @@ func TestSelectMatchingLayoutRequiresEveryMemberInLargeGroup(t *testing.T) {
 	release := catalogdb.MatchingRelease{ProviderKey: "edition", Complete: true}
 	input := MatchingGroupEvaluationInput{}
 	for i := 0; i < members; i++ {
-		file := uuid.New()
+		file := domain.MediaVariantID{byte(i), byte(i >> 8)}
 		input.Members = append(input.Members, persistence.IncomingMatchMemberFence{FileMemberID: file})
 		input.Files = append(input.Files, IncomingFile{
 			VariantID: file,

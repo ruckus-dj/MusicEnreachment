@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -101,7 +102,7 @@ type LibraryPositionPublication struct {
 }
 
 type LibraryTrackSourceDetail struct {
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 	Selected       bool
 	Compatible     bool
 	DecisionMethod string
@@ -157,7 +158,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 		}
 		return LibraryReleaseDetail{}, fmt.Errorf("read library release detail: %w", err)
 	}
-	availableSourceVariants := map[uuid.UUID]map[uuid.UUID]bool(nil)
+	availableSourceVariants := map[uuid.UUID]map[domain.MediaVariantID]bool(nil)
 	if len(detail.AudioCandidates) > 0 {
 		if _, availableSourceVariants, err = observeCatalogAudioAvailability(ctx, sourcefs.NewOpener(), detail.AudioCandidates, true); err != nil {
 			return LibraryReleaseDetail{}, fmt.Errorf("observe library release source availability: %w", err)

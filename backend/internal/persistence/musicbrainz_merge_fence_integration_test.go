@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -30,8 +31,8 @@ func TestMusicBrainzRecordingMergeAllowsBoundTrackSourceInsertPostgreSQL(t *test
 			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			exec := musicBrainzMergeTestExec(t, ctx, db)
 			track, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
-			variant, association := uuid.New(), uuid.New()
-			exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
+			variant, association := domain.MediaVariantID{1}, uuid.New()
+			exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variant)
 			var epoch uuid.UUID
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 				t.Fatal(err)
@@ -378,7 +379,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 	defer cancel()
 	repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 	owner, release, track, position := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	variant, otherVariant, standalone := uuid.New(), uuid.New(), uuid.New()
+	variant, otherVariant, standalone := domain.MediaVariantID{1}, domain.MediaVariantID{2}, domain.MediaVariantID{3}
 	exec := musicBrainzMergeTestExec(t, ctx, db)
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		for _, stmt := range []struct {
@@ -406,7 +407,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1),(?,2),(?,3)`, variant, otherVariant, standalone)
+	exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256'),(?,2,now(),'sha256'),(?,3,now(),'sha256')`, variant, otherVariant, standalone)
 	const insertSource = `INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`
 	association := uuid.New()
 	exec(insertSource, association, track, variant)
@@ -426,7 +427,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 		}
 		return nil
 	}
-	const updateVariantSize = `UPDATE media_variant SET size_bytes=? WHERE id=? AND size_bytes=1`
+	const updateVariantSize = `UPDATE media_variant SET size_bytes=? WHERE source_sha256=? AND size_bytes=1`
 
 	// Pause after the variant validation statement, before admission resumes.
 	// Deleting the unreferenced variant would block even on a validation key
@@ -440,8 +441,8 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 		mergeCtx, stop := context.WithTimeout(ctx, 3*time.Second)
 		defer stop()
 		err := db.RunInTx(mergeCtx, nil, func(ctx context.Context, tx bun.Tx) error {
-			var deleted uuid.UUID
-			if err := tx.NewRaw(`DELETE FROM media_variant WHERE id=? AND size_bytes=3 RETURNING id`, standalone).
+			var deleted domain.MediaVariantID
+			if err := tx.NewRaw(`DELETE FROM media_variant WHERE source_sha256=? AND size_bytes=3 RETURNING source_sha256`, standalone).
 				Scan(ctx, &deleted); err != nil || deleted != standalone {
 				return fmt.Errorf("delete unreferenced variant during validation: id=%s, err=%w", deleted, err)
 			}
@@ -467,7 +468,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return err
 		}
-		return validateMatchingLocalRecheckHoldVariants(ctx, tx, []uuid.UUID{variant, variant, otherVariant, standalone})
+		return validateMatchingLocalRecheckHoldVariants(ctx, tx, []domain.MediaVariantID{variant, variant, otherVariant, standalone})
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -475,7 +476,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 		t.Fatalf("merge did not reach rollback during variant validation: ran=%v, err=%v", ran, mergeErr)
 	}
 	var restored bool
-	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant WHERE id=? AND size_bytes=3)`, standalone).
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant WHERE source_sha256=? AND size_bytes=3)`, standalone).
 		Scan(ctx, &restored); err != nil || !restored {
 		t.Fatalf("standalone variant deletion escaped rollback: restored=%v, err=%v", restored, err)
 	}
@@ -536,7 +537,7 @@ func TestMusicBrainzMergeAllowsOwnerPositionAttemptAndSourceChangesPostgreSQL(t 
 			if err := writeOne(ctx, tx, insertSource, uuid.New(), track, otherVariant); err != nil {
 				return err
 			}
-			return validateMatchingLocalRecheckHoldVariants(ctx, tx, []uuid.UUID{variant, otherVariant})
+			return validateMatchingLocalRecheckHoldVariants(ctx, tx, []domain.MediaVariantID{variant, otherVariant})
 		}); err != nil {
 			return "", fmt.Errorf("source writer while affected merge is open: %w", err)
 		}
@@ -566,7 +567,7 @@ func (mergeHoldVariantValidationHook) BeforeQuery(ctx context.Context, _ *bun.Qu
 }
 
 func (hook mergeHoldVariantValidationHook) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
-	if event.Err == nil && strings.Contains(event.Query, "FROM media_variant WHERE id=ANY(") {
+	if event.Err == nil && strings.Contains(event.Query, "FROM media_variant WHERE source_sha256 IN (") {
 		hook.after(ctx)
 	}
 }

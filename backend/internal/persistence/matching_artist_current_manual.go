@@ -11,6 +11,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -27,7 +28,7 @@ type manualCurrentArtistAssignment struct {
 	choice      MatchingManualAssignment
 	track       FrozenRecordingTrack
 	recordingID uuid.UUID
-	sources     map[uuid.UUID]uuid.UUID
+	sources     map[domain.MediaVariantID]uuid.UUID
 }
 
 func previewManualCurrentArtistTx(ctx context.Context, tx bun.Tx, state manualMatchingTxState, releaseID uuid.UUID, assignments []MatchingManualAssignment) (MatchingManualPreview, manualMatchingTxState, error) {
@@ -90,7 +91,7 @@ func previewManualCurrentArtistTx(ctx context.Context, tx bun.Tx, state manualMa
 	if err := readCurrentArtistMaterializations(ctx, tx, &input); err != nil {
 		return result, state, err
 	}
-	var evaluated []uuid.UUID
+	var evaluated []domain.MediaVariantID
 	if err := tx.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, input.GroupID).Scan(ctx, &evaluated); err != nil {
 		return result, state, fmt.Errorf("read current manual artist member scope: %w", err)
 	}
@@ -109,7 +110,7 @@ func previewManualCurrentArtistTx(ctx context.Context, tx bun.Tx, state manualMa
 	return result, state, err
 }
 
-func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput, evaluated []uuid.UUID, releaseID uuid.UUID, assignments []MatchingManualAssignment) (MatchingManualPreview, manualCurrentArtistPlan, error) {
+func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput, evaluated []domain.MediaVariantID, releaseID uuid.UUID, assignments []MatchingManualAssignment) (MatchingManualPreview, manualCurrentArtistPlan, error) {
 	projection := input.Materializations[0]
 	plan := manualCurrentArtistPlan{source: input.Projection.Source, release: projection.Release, assignments: make([]manualCurrentArtistAssignment, 0, len(assignments))}
 	result := MatchingManualPreview{
@@ -118,7 +119,7 @@ func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input Cu
 			ProviderReleaseID: releaseID, ReleaseID: projection.Release.ProviderKey, Title: projection.Release.Title,
 			TracklistComplete: true, Positions: make([]MatchingManualReleaseLayoutPosition, 0, len(projection.Tracks)),
 		},
-		Members: make([]MatchingManualMember, 0, len(evaluated)), OmittedMemberIDs: make([]uuid.UUID, 0),
+		Members: make([]MatchingManualMember, 0, len(evaluated)), OmittedMemberIDs: make([]domain.MediaVariantID, 0),
 	}
 	tracks := make(map[uuid.UUID]FrozenRecordingTrack, len(projection.Tracks))
 	for _, track := range projection.Tracks {
@@ -128,32 +129,39 @@ func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input Cu
 			DisplayedNumber: track.DisplayedNumber, RecordingID: track.RecordingProviderKey, Title: track.Title,
 		})
 	}
-	paths := make(map[uuid.UUID][]string, len(evaluated))
+	paths := make(map[domain.MediaVariantID][]string, len(evaluated))
 	for _, location := range input.Locations {
-		paths[location.VariantID] = append(paths[location.VariantID], location.ConfiguredPath+"/"+location.RelativePath)
+		mediaID, confirmed := location.VariantID.MediaID()
+		if !confirmed {
+			continue
+		}
+		paths[mediaID] = append(paths[mediaID], location.ConfiguredPath+"/"+location.RelativePath)
 	}
 	if len(paths) != len(evaluated) {
 		return result, plan, ErrIncomingMatchConflict
 	}
-	choices := make(map[uuid.UUID]MatchingManualAssignment, len(assignments))
+	choices := make(map[domain.MediaVariantID]MatchingManualAssignment, len(assignments))
 	for _, assignment := range canonicalManualAssignments(assignments) {
-		if _, ok := slices.BinarySearchFunc(evaluated, assignment.FileMemberID, compareMatchingUUIDs); !ok {
+		if _, ok := slices.BinarySearchFunc(evaluated, assignment.FileMemberID, compareMatchingMedia); !ok {
 			return result, plan, ErrIncomingMatchConflict
 		}
 		choices[assignment.FileMemberID] = assignment
 	}
-	sources := make(map[uuid.UUID]map[uuid.UUID]uuid.UUID, len(choices))
+	sources := make(map[domain.MediaVariantID]map[domain.MediaVariantID]uuid.UUID, len(choices))
 	for _, capture := range input.Captures {
-		if _, assigned := choices[capture.VariantID]; !assigned {
-			continue
-		}
-		if capture.MediaVariantID == nil || *capture.MediaVariantID == uuid.Nil || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID == uuid.Nil {
+		if capture.VariantID == nil {
 			return result, plan, ErrIncomingMatchConflict
 		}
-		byVariant := sources[capture.VariantID]
+		if _, assigned := choices[*capture.VariantID]; !assigned {
+			continue
+		}
+		if capture.MediaVariantID == nil || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID == uuid.Nil {
+			return result, plan, ErrIncomingMatchConflict
+		}
+		byVariant := sources[*capture.VariantID]
 		if byVariant == nil {
-			byVariant = make(map[uuid.UUID]uuid.UUID)
-			sources[capture.VariantID] = byVariant
+			byVariant = make(map[domain.MediaVariantID]uuid.UUID)
+			sources[*capture.VariantID] = byVariant
 		}
 		if previous, ok := byVariant[*capture.MediaVariantID]; ok && previous != *capture.CaptureAnalysisID {
 			return result, plan, ErrIncomingMatchConflict
@@ -185,7 +193,8 @@ func buildManualCurrentArtistPlan(header IncomingMatchEvaluationHeader, input Cu
 	return result, plan, nil
 }
 
-func compareMatchingUUIDs(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) }
+func compareMatchingMedia(a, b domain.MediaVariantID) int { return bytes.Compare(a[:], b[:]) }
+func compareMatchingUUIDs(a, b uuid.UUID) int             { return bytes.Compare(a[:], b[:]) }
 
 type manualCurrentArtistOutput struct {
 	ReleaseID        uuid.UUID
@@ -204,7 +213,7 @@ func readCurrentArtistManualOutput(ctx context.Context, tx bun.Tx, plan manualCu
 	output := manualCurrentArtistOutput{recordingAliases: make(map[uuid.UUID]uuid.UUID)}
 	positions := make([]manualProposalPosition, 0, len(plan.assignments))
 	tracks := make(map[uuid.UUID]bool)
-	owners := make(map[uuid.UUID]uuid.UUID)
+	owners := make(map[domain.MediaVariantID]uuid.UUID)
 	for _, assignment := range plan.assignments {
 		for variant := range assignment.sources {
 			if owner, ok := owners[variant]; ok && owner != assignment.track.ProviderTrackID {
@@ -279,7 +288,7 @@ func readCurrentArtistManualOutput(ctx context.Context, tx bun.Tx, plan manualCu
 func manualCurrentArtistDigest(preview MatchingManualPreview, plan manualCurrentArtistPlan, output manualCurrentArtistOutput, mode string, authorityRevision int64) (string, error) {
 	type assignedValues struct {
 		RecordingID         uuid.UUID
-		Sources             map[uuid.UUID]uuid.UUID
+		Sources             map[domain.MediaVariantID]uuid.UUID
 		TrackLengthMS       *int64
 		MediumTitle         string
 		MediumFormat        string
@@ -413,7 +422,7 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 			applied[track.ProviderTrackID] = true
 		}
 		*touched = append(*touched, localTrack)
-		for _, variant := range slices.SortedFunc(maps.Keys(assignment.sources), compareMatchingUUIDs) {
+		for _, variant := range slices.SortedFunc(maps.Keys(assignment.sources), compareMatchingMedia) {
 			winner := assignment.sources[variant]
 			if err := attachTrackSource(ctx, tx, localTrack, variant, materializationAuthority{method: "manual"}, &winner); err != nil {
 				return err

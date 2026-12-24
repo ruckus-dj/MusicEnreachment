@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
@@ -59,16 +60,16 @@ func matchingBuildLayouts(
 	if len(input.Members) > matchingExperimentMaximumMembers {
 		return nil, 0, fmt.Errorf("matching experiment layout comparison member count exceeds the exact solver cap of %d", matchingExperimentMaximumMembers)
 	}
-	members := make(map[uuid.UUID]bool, len(input.Members))
+	members := make(map[domain.MediaVariantID]bool, len(input.Members))
 	for _, member := range input.Members {
-		if member.FileMemberID == uuid.Nil || members[member.FileMemberID] {
+		if members[member.FileMemberID] {
 			return nil, 0, fmt.Errorf("matching experiment layout member identity is invalid or duplicated")
 		}
 		members[member.FileMemberID] = true
 	}
-	files := make(map[uuid.UUID]IncomingFile, len(input.Files))
+	files := make(map[domain.MediaVariantID]IncomingFile, len(input.Files))
 	for _, file := range input.Files {
-		if file.VariantID == uuid.Nil || files[file.VariantID].VariantID != uuid.Nil {
+		if _, exists := files[file.VariantID]; exists {
 			return nil, 0, fmt.Errorf("matching experiment layout file identity is invalid or duplicated")
 		}
 		if !members[file.VariantID] {
@@ -76,7 +77,7 @@ func matchingBuildLayouts(
 		}
 		files[file.VariantID] = file
 	}
-	locations := make(map[uuid.UUID][]string, len(input.Members))
+	locations := make(map[domain.MediaVariantID][]string, len(input.Members))
 	for memberID := range members {
 		file, exists := files[memberID]
 		if !exists {
@@ -93,8 +94,8 @@ func matchingBuildLayouts(
 		id        string
 		positions []matchingExperimentPosition
 		byCoord   map[[2]int]int
-		rows      map[uuid.UUID]*matchingExperimentRow
-		order     []uuid.UUID
+		rows      map[domain.MediaVariantID]*matchingExperimentRow
+		order     []domain.MediaVariantID
 	}
 	releases := make(map[string]*releaseLayout, len(input.ReleaseLayouts))
 	for _, release := range input.ReleaseLayouts {
@@ -104,7 +105,7 @@ func matchingBuildLayouts(
 		built := &releaseLayout{
 			id:      release.ProviderKey,
 			byCoord: make(map[[2]int]int, len(release.Tracks)),
-			rows:    make(map[uuid.UUID]*matchingExperimentRow, len(members)),
+			rows:    make(map[domain.MediaVariantID]*matchingExperimentRow, len(members)),
 		}
 		for _, track := range release.Tracks {
 			if track.Medium < 0 || track.Position < 0 {

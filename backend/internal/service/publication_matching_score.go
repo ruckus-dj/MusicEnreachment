@@ -4,13 +4,14 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func ScorePublicationMatchingCapture(capture persistence.IncomingGroupingCapture, provider persistence.PublicationProviderTagContext) (*float64, error) {
-	if capture.MediaVariantID == nil || *capture.MediaVariantID == uuid.Nil {
+	if capture.MediaVariantID == nil {
 		return nil, nil
 	}
 	snapshot, ok := PublicationMatchingProviderSnapshot(provider)
@@ -50,7 +51,7 @@ func ScorePublicationMatchingLayoutCapture(capture persistence.IncomingGroupingC
 // persisted provider coordinates (zero-based, as in MatchingInput).
 type PublicationMatchingPair struct {
 	WorkID         uuid.UUID
-	MediaVariantID uuid.UUID
+	MediaVariantID domain.MediaVariantID
 	ReleaseID      string
 	RecordingID    string
 	Medium         int
@@ -61,7 +62,7 @@ type PublicationMatchingPair struct {
 // by assignment scoring. A missing entry stays missing; it is never replaced
 // with a value from another source file, recording, or search response.
 type PublicationMatchingEvidence struct {
-	SearchKeys       map[uuid.UUID]MatchingSearchKeys
+	SearchKeys       map[domain.MediaVariantID]MatchingSearchKeys
 	AcoustIDScores   map[MatchingAcoustIDKey]float64
 	RecordingArtists map[string][]string
 }
@@ -70,7 +71,7 @@ type PublicationMatchingEvidence struct {
 // accepted provider release-position it was assigned. It copies the persisted
 // zero-based coordinates without conversion.
 func PublicationMatchingPairForSource(
-	workID, mediaVariantID uuid.UUID,
+	workID uuid.UUID, mediaVariantID domain.MediaVariantID,
 	release catalogdb.MatchingRelease,
 	position catalogdb.MatchingReleaseTrack,
 ) PublicationMatchingPair {
@@ -117,10 +118,10 @@ func PublicationMatchingProviderSnapshot(provider persistence.PublicationProvide
 func ScorePublicationMatchingProviderContext(
 	captures []persistence.IncomingGroupingCapture,
 	provider persistence.PublicationProviderTagContext,
-	workID, mediaVariantID uuid.UUID,
+	workID uuid.UUID, mediaVariantID domain.MediaVariantID,
 	evidence PublicationMatchingEvidence,
 ) (matching.MatchingScore, bool, error) {
-	if workID == uuid.Nil || mediaVariantID == uuid.Nil {
+	if workID == uuid.Nil {
 		return matching.MatchingScore{}, false, nil
 	}
 	snapshot, ok := PublicationMatchingProviderSnapshot(provider)
@@ -142,8 +143,7 @@ func ScorePublicationMatching(
 	pair PublicationMatchingPair,
 	evidence PublicationMatchingEvidence,
 ) (matching.MatchingScore, bool, error) {
-	if pair.WorkID == uuid.Nil || pair.MediaVariantID == uuid.Nil ||
-		pair.ReleaseID == "" || pair.RecordingID == "" || pair.Medium < 0 || pair.Track < 0 {
+	if pair.WorkID == uuid.Nil || pair.ReleaseID == "" || pair.RecordingID == "" || pair.Medium < 0 || pair.Track < 0 {
 		return matching.MatchingScore{}, false, nil
 	}
 

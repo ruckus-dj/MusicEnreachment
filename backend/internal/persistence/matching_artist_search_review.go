@@ -9,6 +9,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -69,7 +70,7 @@ func persistAutomaticArtistSearchReview(
 		Revision          string    `json:"group_revision"`
 		AuthorityRevision int64     `json:"authority_revision"`
 		Members           []struct {
-			VariantID uuid.UUID                        `json:"variant_id"`
+			VariantID domain.MediaVariantID            `json:"variant_id"`
 			Locations []IncomingGroupingMemberLocation `json:"locations"`
 		} `json:"members"`
 	}
@@ -109,16 +110,18 @@ func persistAutomaticArtistSearchReview(
 	if err != nil {
 		return err
 	}
-	var currentMembers []uuid.UUID
+	var currentMembers []struct {
+		VariantID domain.IncomingMemberID `bun:"variant_id"`
+	}
 	if err := tx.NewRaw(`SELECT variant_id FROM incoming_group_member WHERE group_id=? ORDER BY variant_id`, target.GroupID).Scan(ctx, &currentMembers); err != nil {
 		return fmt.Errorf("read current group members: %w", err)
 	}
 	if len(currentMembers) != len(target.Members) {
 		return fmt.Errorf("current group differs from target capture")
 	}
-	memberCapture := make(map[uuid.UUID]MatchingAcquisitionCapturedMember, len(intent.CapturedMembers))
+	memberCapture := make(map[domain.MediaVariantID]MatchingAcquisitionCapturedMember, len(intent.CapturedMembers))
 	for _, member := range intent.CapturedMembers {
-		if member.MemberID == uuid.Nil || member.WorkID == uuid.Nil || !json.Valid(member.Tags) {
+		if member.WorkID == uuid.Nil || !json.Valid(member.Tags) {
 			return fmt.Errorf("captured member metadata is invalid")
 		}
 		if _, exists := memberCapture[member.MemberID]; exists {
@@ -130,9 +133,9 @@ func persistAutomaticArtistSearchReview(
 		return fmt.Errorf("captured metadata does not cover target members")
 	}
 	proposalFiles := make([]map[string]any, 0, len(target.Members))
-	locationsByMember := make(map[uuid.UUID][]IncomingGroupingMemberLocation, len(target.Members))
+	locationsByMember := make(map[domain.MediaVariantID][]IncomingGroupingMemberLocation, len(target.Members))
 	for index, member := range target.Members {
-		if member.VariantID != currentMembers[index] {
+		if domain.MediaMember(member.VariantID) != currentMembers[index].VariantID {
 			return fmt.Errorf("current group member differs from target capture")
 		}
 		metadata, ok := memberCapture[member.VariantID]
@@ -140,7 +143,7 @@ func persistAutomaticArtistSearchReview(
 			return fmt.Errorf("target member metadata or locations are missing")
 		}
 		for _, location := range member.Locations {
-			if location.VariantID != member.VariantID || location.RootID == uuid.Nil || location.LocationID == uuid.Nil || location.WorkID == uuid.Nil {
+			if location.VariantID != domain.MediaMember(member.VariantID) || location.RootID == uuid.Nil || location.LocationID == uuid.Nil || location.WorkID == uuid.Nil {
 				return fmt.Errorf("target member location fence is invalid")
 			}
 			locationsByMember[member.VariantID] = append(locationsByMember[member.VariantID], location)

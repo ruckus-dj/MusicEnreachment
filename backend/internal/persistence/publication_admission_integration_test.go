@@ -116,7 +116,7 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 		input.Rewrite.CurrentGeneration = uuid.New()
 		ownership, _ := json.Marshal(PublicationCurrentOwnership{Version: 1, Identity: input.Rewrite.Ownership})
 		audio, _ := json.Marshal(PublicationCurrentAudio{Version: 1, Facts: input.Rewrite.AudioFacts})
-		if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?,?,?,'Artist/Album/track.mka',?::jsonb,?::jsonb,'{}'::jsonb,'{}'::jsonb,1,now()) ON CONFLICT(position_id) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation,relative_path=excluded.relative_path,ownership=excluded.ownership,actual_audio=excluded.actual_audio`, position, epoch, input.Rewrite.CurrentGeneration, string(ownership), string(audio)); err != nil {
+		if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'Artist/Album/track.mka',?::jsonb,?::jsonb,'{}'::jsonb,'{}'::jsonb,1,now()) ON CONFLICT(position_id) DO UPDATE SET epoch=excluded.epoch,generation=excluded.generation,relative_path=excluded.relative_path,ownership=excluded.ownership,actual_audio=excluded.actual_audio`, position, epoch, input.Rewrite.CurrentGeneration, string(ownership), string(audio)); err != nil {
 			t.Fatal(err)
 		}
 		frozen, err := json.Marshal(input)

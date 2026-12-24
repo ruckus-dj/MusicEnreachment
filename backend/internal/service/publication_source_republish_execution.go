@@ -113,7 +113,7 @@ func (executor *PublicationExecutor) planCurrentSourceRepublish(ctx context.Cont
 		return nil, &sourceRepublishLyricsPending{lookup: persistence.PublicationLyricsLookupStart{
 			LookupKey: key, ReleaseID: track.Library.ReleaseID, PositionID: track.Library.PositionID,
 			CurrentGeneration: command.Current.Generation, SourceAuthorityRevision: command.SourceAuthority.Revision,
-			AssociationID: command.Association.ID, CanonicalSourceSHA256: append([]byte{}, selected.CanonicalSourceSHA256...),
+			AssociationID: command.Association.ID, CanonicalSourceSHA256: append([]byte{}, selected.Selection.MediaVariantID[:]...),
 			Lookup: lookup, SourceTags: cloneTagMap(sourceTags),
 		}}
 	}

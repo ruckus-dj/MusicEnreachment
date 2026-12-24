@@ -74,8 +74,7 @@ func TestLibraryDeletionSettlementLocksExactDependenciesPostgreSQL(t *testing.T)
 		}); err != nil {
 			t.Fatal(err)
 		}
-		exec(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,?,'{"version":1,"identity":{"size_bytes":11,"mtime":20}}','{}','{}','{}',1,now())`, position, epoch, generation, relativePath)
+		exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?,'{"version":1,"identity":{"size_bytes":11,"mtime":20}}','{}','{}','{}',1,now())`, position, epoch, generation, relativePath)
 		exec(`INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)
 			VALUES (?,?,?::bytea,?,?,'file',?)`, claim, epoch, publicationNamespaceKeyDigest(relativePath), relativePath, relativePath, position)
 		exec(`INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`, claim, position, generation)

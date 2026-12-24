@@ -163,10 +163,8 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if comparison != publication.QualityBetter {
 		return false, nil
 	}
-	if input.Audio.SourceSHA256 != "" || input.AudioUpgrade.ReceiptTrackSourceID != nil {
-		if err := executor.verifyInterruptedPublicationAudio(ctx, guard, input, commands, toolPair.FFmpeg, tempDir, inspectionPath); err != nil {
-			return false, err
-		}
+	if err := executor.verifyInterruptedPublicationAudio(ctx, guard, input, commands, toolPair.FFmpeg, tempDir, inspectionPath); err != nil {
+		return false, err
 	}
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")

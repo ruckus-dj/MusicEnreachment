@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -93,7 +95,7 @@ func incomingCaptures(ids ...uuid.UUID) []persistence.IncomingGroupingCapture {
 		if i == len(ids)-1 {
 			folder = "other-folder"
 		}
-		result[i] = persistence.IncomingGroupingCapture{VariantID: id, WorkID: work, CaptureAnalysisID: &analysis, RootID: root, LocationID: location, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: fmt.Sprintf("%s/%s.flac", folder, id), SizeBytes: 10, Mtime: time.Now(), Tags: json.RawMessage(`{"ALBUM":["A"],"ARTIST":["B"],"DATE":["2020"]}`), Ready: true}
+		result[i] = persistence.IncomingGroupingCapture{VariantID: new(domain.MediaVariantID(sha256.Sum256(id[:]))), WorkID: work, CaptureAnalysisID: &analysis, RootID: root, LocationID: location, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: fmt.Sprintf("%s/%s.flac", folder, id), SizeBytes: 10, Mtime: time.Now(), Tags: json.RawMessage(`{"ALBUM":["A"],"ARTIST":["B"],"DATE":["2020"]}`), Ready: true}
 	}
 	return result
 }
@@ -144,12 +146,12 @@ func TestIncomingGroupsPreviewDraftConfirmsAreStatelessAndFenced(t *testing.T) {
 		}},
 		{"split", func(t *testing.T, snapshot incomingGroupsBody) map[string]any {
 			group := incomingGroupsGroupWithAtLeastMembers(t, snapshot, 2)
-			return map[string]any{"kind": "split", "group_id": group.ID, "member_ids": []uuid.UUID{group.Members[0]}}
+			return map[string]any{"kind": "split", "group_id": group.ID, "member_ids": []domain.IncomingMemberID{group.Members[0]}}
 		}},
 		{"move", func(t *testing.T, snapshot incomingGroupsBody) map[string]any {
 			group := incomingGroupsGroupWithAtLeastMembers(t, snapshot, 2)
 			other := incomingGroupsOtherGroup(t, snapshot, group.ID)
-			return map[string]any{"kind": "move", "member_ids": []uuid.UUID{other.Members[0]}, "target_group_id": group.ID}
+			return map[string]any{"kind": "move", "member_ids": []domain.IncomingMemberID{other.Members[0]}, "target_group_id": group.ID}
 		}},
 	}
 	for _, tc := range cases {
@@ -201,12 +203,12 @@ func TestIncomingGroupsPreviewDraftConfirmsAreStatelessAndFenced(t *testing.T) {
 			multiMemberGroup := incomingGroupsGroupWithAtLeastMembers(t, snapshot, 2)
 			firstMultiMember := multiMemberGroup.Members[0]
 			otherGroup := incomingGroupsOtherGroup(t, snapshot, multiMemberGroup.ID)
-			modifiedAction := map[string]any{"kind": "split", "group_id": multiMemberGroup.ID, "member_ids": []uuid.UUID{firstMultiMember}}
+			modifiedAction := map[string]any{"kind": "split", "group_id": multiMemberGroup.ID, "member_ids": []domain.IncomingMemberID{firstMultiMember}}
 			switch tc.name {
 			case "split":
 				modifiedAction = map[string]any{"kind": "merge", "group_ids": []uuid.UUID{snapshot.Groups[0].ID, snapshot.Groups[1].ID}}
 			case "move":
-				modifiedAction = map[string]any{"kind": "move", "member_ids": []uuid.UUID{firstMultiMember}, "target_group_id": otherGroup.ID}
+				modifiedAction = map[string]any{"kind": "move", "member_ids": []domain.IncomingMemberID{firstMultiMember}, "target_group_id": otherGroup.ID}
 			}
 			modifiedBody, _ := json.Marshal(map[string]any{"epoch": snapshot.Epoch, "base_revision": base, "draft_revision": draft.DraftRevision, "actions": []any{modifiedAction}})
 			modified := incomingGroupsRequest(t, handler, http.MethodPost, "/incoming-groups/confirm", string(modifiedBody))
@@ -239,8 +241,8 @@ func TestIncomingGroupsPreviewDraftConfirmsAreStatelessAndFenced(t *testing.T) {
 
 func TestIncomingGroupsCountDoesNotRefreshDirtyPartition(t *testing.T) {
 	persisted := persistedIncoming([]service.IncomingGroup{
-		{ID: uuid.New(), Members: []uuid.UUID{uuid.New()}},
-		{ID: uuid.New(), Members: []uuid.UUID{uuid.New()}},
+		{ID: uuid.New(), Members: []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())}},
+		{ID: uuid.New(), Members: []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())}},
 		{ID: uuid.New()},
 	})
 	check := func(t *testing.T, store *incomingGroupsTestStore, want int) {

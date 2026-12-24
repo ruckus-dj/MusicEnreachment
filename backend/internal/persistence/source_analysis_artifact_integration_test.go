@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -112,14 +113,14 @@ func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, databa
 	if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(fixture.work.SizeBytes)); err != nil {
 		t.Fatalf("mark staged artifact ready: %v", err)
 	}
-	previousVariantID := uuid.New()
-	if _, err := database.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES(?,?)`, previousVariantID, fixture.work.SizeBytes).Exec(ctx); err != nil {
+	previousVariantID := domain.MediaVariantID(sha256.Sum256(fixture.location.ID[:]))
+	if _, err := database.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,?,now(),'sha256')`, previousVariantID, fixture.work.SizeBytes).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.NewRaw(`UPDATE source_location SET media_variant_id=? WHERE id=?`, previousVariantID, fixture.location.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	var previousLink uuid.UUID
+	var previousLink domain.MediaVariantID
 	if err := database.NewRaw(`SELECT media_variant_id FROM source_location WHERE id=?`, fixture.location.ID).Scan(ctx, &previousLink); err != nil || previousLink != previousVariantID {
 		t.Fatalf("prior source identity baseline: variant=%s err=%v", previousLink, err)
 	}
@@ -138,9 +139,9 @@ func runInvalidationRetainsExecutionAuthorityAndRevokesStep(t *testing.T, databa
 		t.Fatalf("work not atomically invalidated and detached: detached=%v invalidated=%v", detached, invalidated)
 	}
 	var location struct {
-		MediaVariantID *uuid.UUID `bun:"media_variant_id,type:uuid"`
-		SizeBytes      int64      `bun:"size_bytes"`
-		Mtime          time.Time  `bun:"mtime"`
+		MediaVariantID *domain.MediaVariantID `bun:"media_variant_id,type:bytea"`
+		SizeBytes      int64                  `bun:"size_bytes"`
+		Mtime          time.Time              `bun:"mtime"`
 	}
 	if err := database.NewRaw(`SELECT media_variant_id,size_bytes,mtime FROM source_location WHERE id=?`, fixture.location.ID).Scan(ctx, &location); err != nil {
 		t.Fatal(err)
@@ -594,10 +595,10 @@ func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWit
 	}
 	digest := make([]byte, 32)
 	digest[0] = 1
-	resultID := uuid.New()
+	resultID := domain.MediaVariantID(digest)
 	if _, err := fixture.database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
-		VALUES (?,?,?,?,?,?)`, resultID, fixture.work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
+		(size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES (?,?,?,?,?)`, fixture.work.SizeBytes, digest, time.Now().UTC(), "SHA-256", operation.ID); err != nil {
 		t.Fatalf("insert successful SHA result: %v", err)
 	}
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_sha_variant_id=?,success_reuse_origin='executed',execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL WHERE work_id=? AND step='sha256'`, resultID, fixture.work.ID); err != nil {

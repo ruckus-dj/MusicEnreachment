@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -17,7 +18,7 @@ import (
 // Nothing in this type grants authority to remove a source file.
 type PublicationSourceCleanupCandidate struct {
 	TrackID           uuid.UUID
-	MediaVariantID    uuid.UUID
+	MediaVariantID    domain.MediaVariantID
 	WorkID            uuid.UUID
 	SourceRootID      uuid.UUID
 	SourceLocationID  uuid.UUID
@@ -54,25 +55,25 @@ type PublicationSourceCleanupAssessment struct {
 }
 
 type publicationCleanupRow struct {
-	TrackID            uuid.UUID  `bun:"track_id"`
-	VariantID          uuid.UUID  `bun:"media_variant_id"`
-	WorkID             *uuid.UUID `bun:"work_id"`
-	WorkRootID         *uuid.UUID `bun:"source_root_id"`
-	WorkLocationID     *uuid.UUID `bun:"work_location_id"`
-	LocationID         *uuid.UUID `bun:"location_id"`
-	LocationRootID     *uuid.UUID `bun:"location_root_id"`
-	RelativePath       *string    `bun:"relative_path"`
-	LocationVariantID  *uuid.UUID `bun:"location_variant_id"`
-	WorkSizeBytes      *int64     `bun:"work_size_bytes"`
-	LocationSizeBytes  *int64     `bun:"location_size_bytes"`
-	WorkMtime          *time.Time `bun:"work_mtime"`
-	LocationMtime      *time.Time `bun:"location_mtime"`
-	WorkRelativePath   *string    `bun:"work_relative_path"`
-	RootID             *uuid.UUID `bun:"root_id"`
-	RootConfiguredPath *string    `bun:"root_configured_path"`
-	RootInventoryPath  *string    `bun:"root_inventory_path"`
-	WorkConfiguredPath *string    `bun:"work_configured_path"`
-	WorkInventoryPath  *string    `bun:"work_inventory_path"`
+	TrackID            uuid.UUID              `bun:"track_id"`
+	VariantID          domain.MediaVariantID  `bun:"media_variant_id"`
+	WorkID             *uuid.UUID             `bun:"work_id"`
+	WorkRootID         *uuid.UUID             `bun:"source_root_id"`
+	WorkLocationID     *uuid.UUID             `bun:"work_location_id"`
+	LocationID         *uuid.UUID             `bun:"location_id"`
+	LocationRootID     *uuid.UUID             `bun:"location_root_id"`
+	RelativePath       *string                `bun:"relative_path"`
+	LocationVariantID  *domain.MediaVariantID `bun:"location_variant_id"`
+	WorkSizeBytes      *int64                 `bun:"work_size_bytes"`
+	LocationSizeBytes  *int64                 `bun:"location_size_bytes"`
+	WorkMtime          *time.Time             `bun:"work_mtime"`
+	LocationMtime      *time.Time             `bun:"location_mtime"`
+	WorkRelativePath   *string                `bun:"work_relative_path"`
+	RootID             *uuid.UUID             `bun:"root_id"`
+	RootConfiguredPath *string                `bun:"root_configured_path"`
+	RootInventoryPath  *string                `bun:"root_inventory_path"`
+	WorkConfiguredPath *string                `bun:"work_configured_path"`
+	WorkInventoryPath  *string                `bun:"work_inventory_path"`
 }
 
 // ReadPublicationSourceCleanupAssessment reads the current publication witness

@@ -330,9 +330,9 @@ func matchingRecheckPredecessorCanRetireTx(
 	}
 	var protected bool
 	if err := tx.NewRaw(`WITH owned AS (
-		SELECT entry.track_source_id,entry.local_track_id,entry.media_variant_id
+		SELECT entry.track_source_id,entry.local_track_id,decode(entry.media_variant_id,'hex') AS media_variant_id
 		FROM jsonb_to_recordset(?::jsonb->'sources') AS entry(
-			release_track_id uuid,track_source_id uuid,local_track_id uuid,media_variant_id uuid,track_source_inserted boolean)
+			release_track_id uuid,track_source_id uuid,local_track_id uuid,media_variant_id text,track_source_inserted boolean)
 		WHERE entry.release_track_id=? AND entry.track_source_inserted
 	) SELECT EXISTS (
 		SELECT 1 FROM position_source_authority WHERE position_id=? AND mode='manual'
@@ -402,7 +402,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 		AND EXISTS (SELECT 1 FROM jsonb_array_elements(recheck.incumbent_snapshot->'sources') entry
 			WHERE entry->>'release_track_id'=position.id::text AND entry->>'track_source_id'=source.id::text
 			AND entry->>'local_track_id'=source.track_id::text
-			AND entry->>'media_variant_id'=source.media_variant_id::text AND entry->'track_source_inserted'='true'::jsonb)`,
+			AND entry->>'media_variant_id'=encode(source.media_variant_id,'hex') AND entry->'track_source_inserted'='true'::jsonb)`,
 		member.RecheckID, raw, previous.PositionID, DecisionOriginLocalFallback, bun.List(witnesses))
 	if err != nil {
 		return fmt.Errorf("retire moved automatic matching association: %w", err)

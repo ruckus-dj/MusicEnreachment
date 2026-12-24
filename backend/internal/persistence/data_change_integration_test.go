@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -159,8 +160,8 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 
 	// Verify CURRENT and cover changes independently of catalog creation.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-			VALUES (?,?,?,'track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now())`, positionID, uuid.New(), uuid.New()).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+			VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'track.flac','{}'::jsonb,'{}'::jsonb,'{}'::jsonb,'{}'::jsonb,1,now())`, positionID, uuid.New(), uuid.New()).Exec(ctx); err != nil {
 			return err
 		}
 		return advancePublicationCurrent(ctx, tx, positionID)
@@ -330,10 +331,10 @@ func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
 	repository := NewIncomingGroupingRepository(db)
 	ctx := t.Context()
 	mtime := time.Date(2026, time.December, 2, 12, 0, 0, 123456000, time.UTC)
-	memberID := uuid.New()
+	memberID := domain.ProvisionalMember(uuid.New())
 	group := IncomingGroupingGroup{
 		ID: uuid.New(), Manual: true, Revision: "r1",
-		Members: []uuid.UUID{memberID},
+		Members: []domain.IncomingMemberID{memberID},
 		Locations: []IncomingGroupingMemberLocation{{
 			VariantID: memberID, RootID: uuid.New(), WorkID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac",
@@ -386,13 +387,13 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 	listener := newDataChangeListener(t, db)
 	ctx := t.Context()
 	mtime := time.Now().UTC().Truncate(time.Microsecond)
-	rootID, locationID, variantID, workID, groupID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	rootID, locationID, variantID, workID, groupID := uuid.New(), uuid.New(), domain.MediaVariantID{1}, uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO source_root(id,configured_path,display_name,inventory_path,scan_generation,status,processing_mode)
 			VALUES (?,?,?,?,1,'available','in_place')`, rootID, "/music", "Music", "/music").Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variantID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variantID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
@@ -407,9 +408,9 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
-			ID: groupID, Revision: "group-1", Members: []uuid.UUID{variantID},
+			ID: groupID, Revision: "group-1", Members: []domain.IncomingMemberID{domain.MediaMember(variantID)},
 			Locations: []IncomingGroupingMemberLocation{{
-				VariantID: variantID, RootID: rootID, WorkID: workID, LocationID: locationID,
+				VariantID: domain.MediaMember(variantID), RootID: rootID, WorkID: workID, LocationID: locationID,
 				ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac",
 				SizeBytes: 1, Mtime: mtime,
 			}},
@@ -474,7 +475,7 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 	groupID := uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
-			ID: groupID, Revision: "group-1", Members: []uuid.UUID{uuid.New()},
+			ID: groupID, Revision: "group-1", Members: []domain.IncomingMemberID{domain.ProvisionalMember(uuid.New())},
 		})
 	}); err != nil {
 		t.Fatalf("insert incoming group: %v", err)
@@ -646,7 +647,7 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 	ctx := t.Context()
 	mtime := time.Now().UTC().Truncate(time.Microsecond)
 	rootID, locationID, workID, groupID, resultID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	memberID := uuid.New()
+	memberID := domain.ProvisionalMember(uuid.New())
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO source_root(id,configured_path,display_name,inventory_path,scan_generation,status,processing_mode)
 			VALUES (?,?,?,?,1,'available','in_place')`, rootID, "/music", "Music", "/music").Exec(ctx); err != nil {
@@ -669,7 +670,7 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
-			ID: groupID, Revision: "group-1", Members: []uuid.UUID{memberID},
+			ID: groupID, Revision: "group-1", Members: []domain.IncomingMemberID{memberID},
 			Locations: []IncomingGroupingMemberLocation{{
 				VariantID: memberID, RootID: rootID, WorkID: workID, LocationID: locationID,
 				ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac",
@@ -706,13 +707,13 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	listener := newDataChangeListener(t, db)
 	ctx := t.Context()
 	mtime := time.Now().UTC().Truncate(time.Microsecond)
-	rootID, locationID, variantID, workID, groupID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	rootID, locationID, variantID, workID, groupID, trackID := uuid.New(), uuid.New(), domain.MediaVariantID{1}, uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO source_root(id,configured_path,display_name,inventory_path,scan_generation,status,processing_mode)
 			VALUES (?,?,?,?,1,'available','in_place')`, rootID, "/music", "Music", "/music").Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variantID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variantID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
@@ -734,9 +735,9 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
-			ID: groupID, Revision: "group-1", Members: []uuid.UUID{variantID},
+			ID: groupID, Revision: "group-1", Members: []domain.IncomingMemberID{domain.MediaMember(variantID)},
 			Locations: []IncomingGroupingMemberLocation{{
-				VariantID: variantID, RootID: rootID, WorkID: workID, LocationID: locationID,
+				VariantID: domain.MediaMember(variantID), RootID: rootID, WorkID: workID, LocationID: locationID,
 				ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac",
 				SizeBytes: 1, Mtime: mtime,
 			}},
@@ -797,11 +798,11 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 			}
 		}
 		activity, err := ReadIncomingMembershipActivity(ctx, db, groupID)
-		if err != nil || len(activity.ActiveMembers) != 0 || !reflect.DeepEqual(activity.DormantMembers, []uuid.UUID{variantID}) {
+		if err != nil || len(activity.ActiveMembers) != 0 || !reflect.DeepEqual(activity.DormantMembers, []domain.IncomingMemberID{domain.MediaMember(variantID)}) {
 			t.Fatalf("%s activity = %+v, %v", stage, activity, err)
 		}
 		review, err := NewIncomingMatchCandidateRepository(db).GetReviewSnapshot(ctx, groupID)
-		if err != nil || !reflect.DeepEqual(review.CurrentLinkedManualMediaSourceIDs, []uuid.UUID{variantID}) {
+		if err != nil || !reflect.DeepEqual(review.CurrentLinkedManualMediaSourceIDs, []domain.MediaVariantID{variantID}) {
 			t.Fatalf("%s manual review = %+v, %v", stage, review, err)
 		}
 		captures, err := NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
@@ -836,13 +837,13 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 	listener := newDataChangeListener(t, db)
 	ctx := t.Context()
 	mtime := time.Now().UTC().Truncate(time.Microsecond)
-	rootID, locationID, variantID, workID, groupID, trackID, linkID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	rootID, locationID, variantID, workID, groupID, trackID, linkID := uuid.New(), uuid.New(), domain.MediaVariantID{1}, uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.NewRaw(`INSERT INTO source_root(id,configured_path,display_name,inventory_path,scan_generation,status,processing_mode)
 			VALUES (?,?,?,?,1,'available','in_place')`, rootID, "/music", "Music", "/music").Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variantID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variantID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
@@ -864,9 +865,9 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
-			ID: groupID, Revision: "group-1", Members: []uuid.UUID{variantID},
+			ID: groupID, Revision: "group-1", Members: []domain.IncomingMemberID{domain.MediaMember(variantID)},
 			Locations: []IncomingGroupingMemberLocation{{
-				VariantID: variantID, RootID: rootID, WorkID: workID, LocationID: locationID,
+				VariantID: domain.MediaMember(variantID), RootID: rootID, WorkID: workID, LocationID: locationID,
 				ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac",
 				SizeBytes: 1, Mtime: mtime,
 			}},
@@ -977,9 +978,9 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 
 	// Once the location feeds a library position, its availability changes are
 	// visible.
-	mediaVariantID, trackID := uuid.New(), uuid.New()
+	mediaVariantID, trackID := domain.MediaVariantID{1}, uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, mediaVariantID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, mediaVariantID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`UPDATE source_location SET media_variant_id=? WHERE id=?`, mediaVariantID, locationID).Exec(ctx); err != nil {

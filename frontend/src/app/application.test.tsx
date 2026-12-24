@@ -479,7 +479,7 @@ describe("application integration", () => {
 
   it("restores a direct incoming group matching link with a back link to the list", async () => {
     const groupId = "11111111-1111-4111-8111-111111111111";
-    const memberId = "22222222-2222-4222-8222-222222222222";
+    const memberId = "2".repeat(64);
     server.use(
       http.get("/api/setup", () => HttpResponse.json(completedState)),
       http.get("/api/incoming-groups", () =>

@@ -22,7 +22,7 @@ type matchingRetrievalRank struct {
 }
 
 type matchingRetrievalSourceFile struct {
-	id     uuid.UUID
+	id     domain.MediaVariantID
 	fields map[string][]string
 }
 
@@ -30,9 +30,9 @@ type matchingRetrievalSourceFile struct {
 // candidate is compared against identical source evidence.
 func matchingRetrievalSourceFiles(captured []domain.CatalogMember) ([]matchingRetrievalSourceFile, error) {
 	files := make([]matchingRetrievalSourceFile, 0, len(captured))
-	seenFiles := make(map[uuid.UUID]struct{}, len(captured))
+	seenFiles := make(map[domain.MediaVariantID]struct{}, len(captured))
 	for _, member := range captured {
-		if member.MemberID == uuid.Nil || len(member.Tags) == 0 {
+		if len(member.Tags) == 0 {
 			return nil, fmt.Errorf("matching retrieval capture is incomplete")
 		}
 		if _, exists := seenFiles[member.MemberID]; exists {

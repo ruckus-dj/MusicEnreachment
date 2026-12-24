@@ -7,7 +7,7 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -42,7 +42,7 @@ func runApplyConflicts(dsn string, output io.Writer) (exit int) {
 }
 
 func (report conflictReport) compare(ctx context.Context, row persistence.MatchingApplyDiagnostic) {
-	members := make(map[uuid.UUID]struct{}, len(row.Members))
+	members := make(map[domain.MediaVariantID]struct{}, len(row.Members))
 	for _, id := range row.Members {
 		members[id] = struct{}{}
 	}
@@ -82,7 +82,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 		count("replay_error")
 		return
 	}
-	slices.SortFunc(result.MemberIDs, compareUUID)
+	slices.SortFunc(result.MemberIDs, compareMediaID)
 	if !slices.Equal(row.Members, result.MemberIDs) {
 		count("different_members")
 		return

@@ -4,13 +4,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 func TestCombineMatchingGroupResultsMergesAcoustIDFences(t *testing.T) {
-	fileA := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	fileB := uuid.MustParse("00000000-0000-0000-0000-000000000002")
-	input := func(file uuid.UUID, key string, expected *string) persistence.IncomingMatchAcoustIDSourceFence {
+	fileA := domain.MediaVariantID{1}
+	fileB := domain.MediaVariantID{2}
+	input := func(file domain.MediaVariantID, key string, expected *string) persistence.IncomingMatchAcoustIDSourceFence {
 		return persistence.IncomingMatchAcoustIDSourceFence{FileMemberID: file, CacheKey: key, ExpectedAcceptedRevision: expected}
 	}
 	rev := "accepted-payload-hash"

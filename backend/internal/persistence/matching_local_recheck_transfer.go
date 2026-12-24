@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -66,11 +67,11 @@ type MatchingLocalRecheckTransferAssociation struct {
 	TrackSourceID uuid.UUID `json:"track_source_id"`
 	// ProviderTrackID and LocalTrackID are the incumbent Local provider track
 	// and local track recorded in the immutable incumbent snapshot.
-	ProviderTrackID uuid.UUID   `json:"provider_track_id"`
-	LocalTrackID    uuid.UUID   `json:"local_track_id"`
-	ReleaseTrackID  uuid.UUID   `json:"release_track_id"`
-	MediaVariantID  uuid.UUID   `json:"media_variant_id"`
-	FileMemberIDs   []uuid.UUID `json:"file_member_ids"`
+	ProviderTrackID uuid.UUID               `json:"provider_track_id"`
+	LocalTrackID    uuid.UUID               `json:"local_track_id"`
+	ReleaseTrackID  uuid.UUID               `json:"release_track_id"`
+	MediaVariantID  domain.MediaVariantID   `json:"media_variant_id"`
+	FileMemberIDs   []domain.MediaVariantID `json:"file_member_ids"`
 
 	// Inserted reports whether the incumbent layout inserted the row. A reused
 	// row is never owned by this recheck.
@@ -105,27 +106,27 @@ type MatchingLocalRecheckTransferResult struct {
 }
 
 type matchingLocalRecheckHeldSource struct {
-	WorkID         uuid.UUID `bun:"work_id"`
-	LocationID     uuid.UUID `bun:"source_location_id"`
-	RootID         uuid.UUID `bun:"source_root_id"`
-	MediaVariantID uuid.UUID `bun:"media_variant_id"`
-	UnlinkTarget   string    `bun:"unlink_target"`
+	WorkID         uuid.UUID             `bun:"work_id"`
+	LocationID     uuid.UUID             `bun:"source_location_id"`
+	RootID         uuid.UUID             `bun:"source_root_id"`
+	MediaVariantID domain.MediaVariantID `bun:"media_variant_id"`
+	UnlinkTarget   string                `bun:"unlink_target"`
 }
 
 type matchingLocalRecheckTransferGroup struct {
 	source                    matchingLocalRecheckSnapshotSource
-	fileMembers               []uuid.UUID
+	fileMembers               []domain.MediaVariantID
 	destinationReleaseTrackID uuid.UUID
 }
 
 type matchingLocalRecheckIncumbentAssociation struct {
-	TrackID                uuid.UUID  `bun:"track_id"`
-	MediaVariantID         uuid.UUID  `bun:"media_variant_id"`
-	Selected               bool       `bun:"selected"`
-	Compatible             bool       `bun:"compatible"`
-	DecisionMethod         string     `bun:"decision_method"`
-	DecisionOrigin         *string    `bun:"decision_origin"`
-	SourceMetadataResultID *uuid.UUID `bun:"source_metadata_result_id"`
+	TrackID                uuid.UUID             `bun:"track_id"`
+	MediaVariantID         domain.MediaVariantID `bun:"media_variant_id"`
+	Selected               bool                  `bun:"selected"`
+	Compatible             bool                  `bun:"compatible"`
+	DecisionMethod         string                `bun:"decision_method"`
+	DecisionOrigin         *string               `bun:"decision_origin"`
+	SourceMetadataResultID *uuid.UUID            `bun:"source_metadata_result_id"`
 }
 
 // transferMatchingLocalRecheckSourcesTx moves exactly the automatic Local
@@ -160,7 +161,7 @@ func transferMatchingLocalRecheckSourcesTx(
 	ctx context.Context,
 	tx bun.Tx,
 	incumbent matchingLocalRecheckSnapshot,
-	destinations map[uuid.UUID]uuid.UUID,
+	destinations map[domain.MediaVariantID]uuid.UUID,
 	providerID, providerSourceID uuid.UUID,
 	decision MatchingLayoutDecision,
 	movePositions map[uuid.UUID]uuid.UUID,
@@ -252,7 +253,7 @@ func transferMatchingLocalRecheckSourcesTx(
 // returns groups in deterministic track_source order.
 func validateMatchingLocalRecheckTransfer(
 	incumbent matchingLocalRecheckSnapshot,
-	destinations map[uuid.UUID]uuid.UUID,
+	destinations map[domain.MediaVariantID]uuid.UUID,
 ) ([]matchingLocalRecheckTransferGroup, error) {
 	if incumbent.Version != 1 || incumbent.LocalApplyOperationID == uuid.Nil ||
 		incumbent.ProviderReleaseID == uuid.Nil || incumbent.LocalReleaseID == uuid.Nil ||
@@ -265,19 +266,19 @@ func validateMatchingLocalRecheckTransfer(
 
 	seenCapture := make(map[matchingLocalRecheckCaptureIdentity]bool, len(incumbent.Sources))
 	seenWork := make(map[uuid.UUID]bool, len(incumbent.Sources))
-	memberSeen := make(map[uuid.UUID]bool, len(incumbent.Sources))
+	memberSeen := make(map[domain.MediaVariantID]bool, len(incumbent.Sources))
 	groups := make(map[uuid.UUID]*matchingLocalRecheckTransferGroup, len(incumbent.Sources))
 	for _, source := range incumbent.Sources {
 		if source.WorkID == uuid.Nil || source.SourceLocationID == uuid.Nil || source.SourceRootID == uuid.Nil ||
-			source.MediaVariantID == uuid.Nil || source.ProviderTrackID == uuid.Nil ||
+			source.ProviderTrackID == uuid.Nil ||
 			source.ReleaseTrackID == uuid.Nil || source.LocalTrackID == uuid.Nil || source.TrackSourceID == uuid.Nil ||
-			source.Capture.VariantID == uuid.Nil || source.Capture.WorkID != source.WorkID ||
+			source.Capture.VariantID == nil || source.Capture.WorkID != source.WorkID ||
 			source.Capture.LocationID != source.SourceLocationID || source.Capture.RootID != source.SourceRootID ||
 			source.Capture.MediaVariantID == nil || *source.Capture.MediaVariantID != source.MediaVariantID {
 			return nil, fmt.Errorf("transfer Local recheck sources: incumbent source identity is invalid: %w", ErrIncomingMatchConflict)
 		}
 		captureIdentity := matchingLocalRecheckCaptureIdentity{
-			VariantID:      source.Capture.VariantID,
+			VariantID:      *source.Capture.VariantID,
 			WorkID:         source.WorkID,
 			RootID:         source.SourceRootID,
 			LocationID:     source.SourceLocationID,
@@ -288,17 +289,17 @@ func validateMatchingLocalRecheckTransfer(
 		}
 		seenCapture[captureIdentity] = true
 		seenWork[source.WorkID] = true
-		memberSeen[source.Capture.VariantID] = true
+		memberSeen[*source.Capture.VariantID] = true
 
-		destination, exists := destinations[source.Capture.VariantID]
+		destination, exists := destinations[*source.Capture.VariantID]
 		if !exists || destination == uuid.Nil {
-			return nil, fmt.Errorf("transfer Local recheck sources: file member %s has no destination position: %w", source.Capture.VariantID, ErrIncomingMatchConflict)
+			return nil, fmt.Errorf("transfer Local recheck sources: file member %s has no destination position: %w", *source.Capture.VariantID, ErrIncomingMatchConflict)
 		}
 		group, exists := groups[source.TrackSourceID]
 		if !exists {
 			groups[source.TrackSourceID] = &matchingLocalRecheckTransferGroup{
 				source:                    source,
-				fileMembers:               []uuid.UUID{source.Capture.VariantID},
+				fileMembers:               []domain.MediaVariantID{*source.Capture.VariantID},
 				destinationReleaseTrackID: destination,
 			}
 			continue
@@ -315,13 +316,13 @@ func validateMatchingLocalRecheckTransfer(
 		}
 		duplicateMember := false
 		for _, member := range group.fileMembers {
-			if member == source.Capture.VariantID {
+			if member == *source.Capture.VariantID {
 				duplicateMember = true
 				break
 			}
 		}
 		if !duplicateMember {
-			group.fileMembers = append(group.fileMembers, source.Capture.VariantID)
+			group.fileMembers = append(group.fileMembers, *source.Capture.VariantID)
 		}
 	}
 	for member := range destinations {
@@ -455,7 +456,7 @@ func matchingLocalRecheckTransferGroupTx(
 		LocalTrackID:              source.LocalTrackID,
 		ReleaseTrackID:            source.ReleaseTrackID,
 		MediaVariantID:            source.MediaVariantID,
-		FileMemberIDs:             append([]uuid.UUID(nil), group.fileMembers...),
+		FileMemberIDs:             append([]domain.MediaVariantID(nil), group.fileMembers...),
 		Inserted:                  source.TrackSourceInserted,
 		DestinationReleaseTrackID: binding.ReleaseTrackID,
 		DestinationLocalTrackID:   binding.LocalTrackID,

@@ -8,19 +8,20 @@ import (
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
 func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	capture := selectedReconcileCapture(`{"ARTIST":["ignored"],"ALBUMARTIST":["Björk / Guðmundsdóttir; Co.","Second Artist"]}`)
-	capture.VariantID = memberID
+	capture.VariantID = &memberID
 	snapshot := persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-1", Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-1", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 	}}}
 	first, err := PlanIncomingMatchingReconcile(snapshot)
 	if err != nil {
@@ -49,13 +50,13 @@ func TestPlanIncomingMatchingReconcileFallsBackOnlyWhenAlbumArtistAbsent(t *test
 		{name: "present but empty", tags: `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			groupID, memberID := uuid.New(), uuid.New()
+			groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 			capture := selectedReconcileCapture(test.tags)
-			capture.VariantID = memberID
+			capture.VariantID = &memberID
 			snapshot := persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
-				Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: []uuid.UUID{memberID}},
+				Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 				Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-				MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+				MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 			}}}
 			plan, err := PlanIncomingMatchingReconcile(snapshot)
 			if err != nil {
@@ -75,23 +76,23 @@ func TestPlanIncomingMatchingReconcileFallsBackOnlyWhenAlbumArtistAbsent(t *test
 }
 
 func TestPlanIncomingMatchingReconcileSkipsManualAuthorityAndUnreadyGroups(t *testing.T) {
-	manualID, unreadyID, chosenID, memberID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	manualID, unreadyID, chosenID, memberID := uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID{4}
 	group := func(id uuid.UUID, authority string, ready bool) persistence.IncomingMatchingReconcileGroup {
 		capture := selectedReconcileCapture(`{"ARTIST":["Artist"]}`)
-		capture.VariantID = memberID
+		capture.VariantID = &memberID
 		result := persistence.IncomingMatchingReconcileGroup{
-			Group:          persistence.IncomingGroupingGroup{ID: id, Revision: "r", Members: []uuid.UUID{memberID}},
+			Group:          persistence.IncomingGroupingGroup{ID: id, Revision: "r", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 			Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: id, Mode: authority},
-			MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+			MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 		}
 		if !ready {
-			result.Group.UnreadyMembers = []uuid.UUID{memberID}
+			result.Group.UnreadyMembers = []domain.IncomingMemberID{domain.MediaMember(memberID)}
 			result.Group.Members = nil
 		}
 		return result
 	}
 	incomplete := group(uuid.New(), "automatic", true)
-	incomplete.MemberCaptures[memberID][0].Fingerprint = nil
+	incomplete.MemberCaptures[domain.MediaMember(memberID)][0].Fingerprint = nil
 	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{
 		incomplete, group(manualID, "manual", true), group(unreadyID, "automatic", false), group(chosenID, "automatic", true),
 	}})
@@ -105,14 +106,14 @@ func TestPlanIncomingMatchingReconcileSkipsManualAuthorityAndUnreadyGroups(t *te
 
 func TestPlanIncomingMatchingReconcilePlansEveryEligibleGroup(t *testing.T) {
 	firstID, secondID := uuid.MustParse("00000000-0000-4000-8000-000000000001"), uuid.MustParse("00000000-0000-4000-8000-000000000002")
-	firstMember, secondMember := uuid.New(), uuid.New()
-	group := func(id, member uuid.UUID, artist string) persistence.IncomingMatchingReconcileGroup {
+	firstMember, secondMember := domain.MediaVariantID{1}, domain.MediaVariantID{2}
+	group := func(id uuid.UUID, member domain.MediaVariantID, artist string) persistence.IncomingMatchingReconcileGroup {
 		capture := selectedReconcileCapture(`{"ARTIST":["` + artist + `"]}`)
-		capture.VariantID = member
+		capture.VariantID = &member
 		return persistence.IncomingMatchingReconcileGroup{
-			Group:          persistence.IncomingGroupingGroup{ID: id, Revision: "revision", Members: []uuid.UUID{member}},
+			Group:          persistence.IncomingGroupingGroup{ID: id, Revision: "revision", Members: domain.MediaMembers([]domain.MediaVariantID{member})},
 			Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: id, Mode: "automatic"},
-			MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{member: {capture}},
+			MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(member): {capture}},
 		}
 	}
 	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{
@@ -127,17 +128,17 @@ func TestPlanIncomingMatchingReconcilePlansEveryEligibleGroup(t *testing.T) {
 }
 
 func TestPlanIncomingMatchingReconcileUsesSelectedCaptureAcrossLocations(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
-	unready := persistence.IncomingGroupingCapture{WorkID: uuid.New(), VariantID: memberID}
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
+	unready := persistence.IncomingGroupingCapture{WorkID: uuid.New(), VariantID: &memberID}
 	selected := selectedReconcileCapture(`{"ARTIST":["Selected artist"]}`)
 	selected.WorkID = uuid.New()
-	selected.VariantID = memberID
+	selected.VariantID = &memberID
 	selected.RootID = uuid.New()
 	selected.RelativePath = "z/selected.flac"
 	group := persistence.IncomingMatchingReconcileGroup{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {unready, selected}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {unready, selected}},
 	}
 	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{group}})
 	if err != nil {
@@ -149,16 +150,16 @@ func TestPlanIncomingMatchingReconcileUsesSelectedCaptureAcrossLocations(t *test
 }
 
 func TestPlanIncomingMatchingReconcileRejectsConflictingSelectedMetadata(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	first := selectedReconcileCapture(`{"ARTIST":["First"]}`)
-	first.VariantID = memberID
+	first.VariantID = &memberID
 	second := selectedReconcileCapture(`{"ARTIST":["Second"]}`)
-	second.VariantID = memberID
+	second.VariantID = &memberID
 	second.CaptureAnalysisID = first.CaptureAnalysisID
 	group := persistence.IncomingMatchingReconcileGroup{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "r", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {first, second}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {first, second}},
 	}
 	if _, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{group}}); err == nil || !strings.Contains(err.Error(), "conflicting selected metadata captures") {
 		t.Fatalf("error = %v, want conflicting selected metadata error", err)
@@ -166,17 +167,17 @@ func TestPlanIncomingMatchingReconcileRejectsConflictingSelectedMetadata(t *test
 }
 
 func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	capture := selectedReconcileCapture(`{"ALBUM":["Raw album"],"TITLE":["Raw track"]}`)
-	capture.VariantID = memberID
+	capture.VariantID = &memberID
 	capture.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
 		{"key":"ALBUM","index":0,"original":"Raw album","replacement":"Björk / Live; Vol. 2"},
 		{"key":"TITLE","index":0,"original":"Raw track","replacement":"Песня / версия; live"}
 	]}}`)
 	snapshot := persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "rev", Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "rev", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 	}}}
 	initial, err := PlanIncomingMatchingReconcile(snapshot)
 	plans := initial.Fallbacks
@@ -205,7 +206,7 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 }
 
 func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	snapshot := fallbackSnapshot(groupID, memberID, `{"ALBUM":["only album"]}`)
 	assertAlbumOnly := func() {
 		t.Helper()
@@ -228,11 +229,11 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	// Adding the compilation's tracks must not expand the query by their
 	// titles or turn a participant into the release-wide artist.
 	group := &snapshot.Groups[0]
-	first := group.MemberCaptures[memberID]
+	first := group.MemberCaptures[domain.MediaMember(memberID)]
 	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a feat. b"],"TITLE":["first"],"TCMP":["YES"]}`)
 	second := selectedReconcileCapture(`{"ALBUM":["only album"],"ARTIST":["a & c"],"TITLE":["second"]}`)
-	group.Group.Members = append(group.Group.Members, second.VariantID)
-	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+	group.Group.Members = append(group.Group.Members, second.MemberID())
+	group.MemberCaptures[second.MemberID()] = []persistence.IncomingGroupingCapture{second}
 
 	assertCompilationSearch := func(scenario string) {
 		t.Helper()
@@ -253,14 +254,14 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 
 	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a"],"ALBUMARTIST":["A"],"TITLE":["first"],"TRACKNUMBER":["1"]}`)
 	second.Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["b"],"ALBUM ARTIST":["b"],"TITLE":["second"],"TRACKNUMBER":["2"]}`)
-	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+	group.MemberCaptures[second.MemberID()] = []persistence.IncomingGroupingCapture{second}
 	assertCompilationSearch("repeated album artists")
 	first[0].Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["a"],"TITLE":["first"]}`)
 	first[0].RelativePath = "set/01 - Wind.flac"
 	second.Tags = json.RawMessage(`{"ALBUM":["only album"],"ARTIST":["b"],"TITLE":["second"]}`)
 	second.RelativePath = "set/02 - Moon.flac"
 	second.RootID = first[0].RootID
-	group.MemberCaptures[second.VariantID] = []persistence.IncomingGroupingCapture{second}
+	group.MemberCaptures[second.MemberID()] = []persistence.IncomingGroupingCapture{second}
 	assertCompilationSearch("numbers only in filenames")
 	captures := flattenReconcileCaptures(*group)
 	members := persistence.MatchingMembersFromCaptures(captures)
@@ -358,7 +359,7 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 }
 
 func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{"TITLE":["Only title"]}`))
 	plans := initial.Fallbacks
 	if err != nil {
@@ -377,7 +378,7 @@ func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {
 }
 
 func TestPlanIncomingMatchingFallbackRetainsTypedEmptyPlanWhenTagsAbsent(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{}`))
 	plans := initial.Fallbacks
 	if err != nil {
@@ -408,7 +409,7 @@ func TestPlanIncomingMatchingFallbackUsesAlbumBeforeArtist(t *testing.T) {
 		{name: "artist fallback", tags: `{"ARTIST":["Artist / Guest"],"ALBUM":["Album"],"TITLE":["Title"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			groupID, memberID := uuid.New(), uuid.New()
+			groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 			initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, test.tags))
 			plans := initial.Fallbacks
 			if err != nil {
@@ -523,7 +524,7 @@ func assertISRCRecoveryPlan(t *testing.T, tags map[string][]string) {
 }
 
 func TestPlanIncomingMatchingFallbackTreatsEmptyAlbumArtistAsNonArtist(t *testing.T) {
-	groupID, memberID := uuid.New(), uuid.New()
+	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"],"ALBUM":["Album"],"TITLE":["Title"]}`))
 	plans := initial.Fallbacks
 	if err != nil {
@@ -537,20 +538,20 @@ func TestPlanIncomingMatchingFallbackTreatsEmptyAlbumArtistAsNonArtist(t *testin
 	}
 }
 
-func fallbackSnapshot(groupID, memberID uuid.UUID, tags string) persistence.IncomingMatchingReconcileSnapshot {
+func fallbackSnapshot(groupID uuid.UUID, memberID domain.MediaVariantID, tags string) persistence.IncomingMatchingReconcileSnapshot {
 	capture := selectedReconcileCapture(tags)
-	capture.VariantID = memberID
+	capture.VariantID = &memberID
 	return persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
-		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "rev", Members: []uuid.UUID{memberID}},
+		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "rev", Members: domain.MediaMembers([]domain.MediaVariantID{memberID})},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
-		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
+		MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{domain.MediaMember(memberID): {capture}},
 	}}}
 }
 
 func selectedReconcileCapture(tags string) persistence.IncomingGroupingCapture {
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
-		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
+		VariantID: &domain.MediaVariantID{9}, CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
 		Tags: json.RawMessage(tags),
 	}
 }

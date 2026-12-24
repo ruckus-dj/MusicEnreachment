@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -65,7 +66,7 @@ type LibraryReleaseCreatePosition struct {
 	DurationMS             *int64                            `json:"duration_ms,omitempty"`
 	RecordingRef           *LibraryReleaseCreateRecordingRef `json:"recording_ref,omitempty"`
 	Sources                []LibraryReleaseCreateSource      `json:"sources,omitempty"`
-	SelectedMediaVariantID *uuid.UUID                        `json:"selected_media_variant_id,omitempty"`
+	SelectedMediaVariantID *domain.MediaVariantID            `json:"selected_media_variant_id,omitempty"`
 }
 type LibraryReleaseCreateRecordingRef struct {
 	Kind                  string    `json:"kind"`
@@ -77,8 +78,8 @@ type LibraryReleaseCreateRecordingRef struct {
 	ConfigurationIdentity string    `json:"configuration_identity,omitempty"`
 }
 type LibraryReleaseCreateSource struct {
-	MediaVariantID   uuid.UUID  `json:"media_variant_id"`
-	MetadataResultID *uuid.UUID `json:"metadata_result_id,omitempty"`
+	MediaVariantID   domain.MediaVariantID `json:"media_variant_id"`
+	MetadataResultID *uuid.UUID            `json:"metadata_result_id,omitempty"`
 }
 type LibraryReleaseCreateCover struct {
 	MetadataResultID uuid.UUID `json:"metadata_result_id"`
@@ -257,7 +258,8 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 // matching is about to attach. Both writers take the canonical variant row
 // before looking for an association, even when neither has created one yet.
 func lockStandaloneReleaseSources(ctx context.Context, tx bun.Tx, request LibraryReleaseCreateRequest) error {
-	var variants, metadata []uuid.UUID
+	var variants []domain.MediaVariantID
+	var metadata []uuid.UUID
 	for _, medium := range request.Media {
 		for _, position := range medium.Positions {
 			for _, source := range position.Sources {
@@ -278,8 +280,8 @@ func lockStandaloneReleaseSources(ctx context.Context, tx bun.Tx, request Librar
 		return err
 	}
 	if len(variants) != 0 {
-		if _, err := tx.NewRaw(`SELECT id FROM media_variant WHERE id IN (?)
-			ORDER BY source_sha256 NULLS LAST,id FOR NO KEY UPDATE`, bun.List(variants)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE source_sha256 IN (?)
+			ORDER BY source_sha256 FOR NO KEY UPDATE`, bun.List(variants)).Exec(ctx); err != nil {
 			return fmt.Errorf("lock manual release source variants: %w", err)
 		}
 	}
@@ -423,10 +425,10 @@ func validateLibraryReleaseCreate(r LibraryReleaseCreateRequest) error {
 			if p.RecordingRef != nil && p.RecordingRef.Kind != "new" && p.RecordingRef.Kind != "existing" && p.RecordingRef.Kind != "provider" {
 				return errors.New("position recording reference kind is invalid")
 			}
-			seen := map[uuid.UUID]bool{}
+			seen := map[domain.MediaVariantID]bool{}
 			for _, s := range p.Sources {
-				if s.MediaVariantID == uuid.Nil || seen[s.MediaVariantID] {
-					return errors.New("source variants must be nonempty and unique per position")
+				if seen[s.MediaVariantID] {
+					return errors.New("source variants must be unique per position")
 				}
 				seen[s.MediaVariantID] = true
 			}
@@ -610,14 +612,14 @@ func resolveCreateProviderRecording(ctx context.Context, tx bun.Tx, recordingPar
 
 func validateCreateSource(ctx context.Context, tx bun.Tx, s LibraryReleaseCreateSource) error {
 	var exists bool
-	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=?)`, s.MediaVariantID).Scan(ctx, &exists); err != nil {
+	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE source_sha256=?)`, s.MediaVariantID).Scan(ctx, &exists); err != nil {
 		return fmt.Errorf("validate source variant: %w", err)
 	}
 	if !exists {
 		return errors.New("source variant was not found")
 	}
 	if s.MetadataResultID != nil {
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_metadata_result r JOIN media_variant v ON v.source_sha256=r.source_sha256 WHERE r.id=? AND v.id=?)`, *s.MetadataResultID, s.MediaVariantID).Scan(ctx, &exists); err != nil {
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_metadata_result r JOIN media_variant v ON v.source_sha256=r.source_sha256 WHERE r.id=? AND v.source_sha256=?)`, *s.MetadataResultID, s.MediaVariantID).Scan(ctx, &exists); err != nil {
 			return fmt.Errorf("validate source metadata result: %w", err)
 		}
 		if !exists {

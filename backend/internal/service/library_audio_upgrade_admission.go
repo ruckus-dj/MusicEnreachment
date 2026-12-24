@@ -324,7 +324,7 @@ func automaticAudioUpgradeSourceChoice(
 			continue
 		}
 		candidates = append(candidates, publication.QualityCandidate{
-			VariantUUID:  source.Selection.MediaVariantID.String(),
+			VariantID:    source.Selection.MediaVariantID,
 			LocationUUID: source.Selection.LocationID.String(),
 			StreamIndex:  source.Quality.StreamIndex,
 			Lossless:     source.Quality.Lossless,
@@ -344,10 +344,10 @@ func automaticAudioUpgradeSourceChoice(
 	}
 	for _, source := range snapshot.Sources {
 		if !source.RequiresExplicitStreamSelection && source.AudioStreamCount == 1 &&
-			source.Selection.MediaVariantID.String() == selection.Candidate.VariantUUID &&
+			source.Selection.MediaVariantID == selection.Candidate.VariantID &&
 			source.Selection.LocationID.String() == selection.Candidate.LocationUUID &&
 			source.Quality.StreamIndex == selection.Candidate.StreamIndex {
-			if source.Selection.MediaVariantID == uuid.Nil || source.Selection.LocationID == uuid.Nil {
+			if source.Selection.LocationID == uuid.Nil {
 				break
 			}
 			return FirstPublicationSourceChoice{

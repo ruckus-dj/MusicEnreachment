@@ -36,12 +36,12 @@ func addDirectRecordings(snapshot *persistence.ProviderMatchingSnapshot) {
 
 func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	t.Parallel()
-	capture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
+	capture := matchingLayoutIncomingCapture(domain.MediaVariantID{1}, uuid.New(), 1)
 	release := matchingLayoutIncomingRelease("release", 1, `{}`)
 	captures := []persistence.IncomingGroupingCapture{capture}
 	releases := []catalogdb.MatchingRelease{release}
 	review := MatchingReview{
-		Members: []uuid.UUID{capture.VariantID},
+		Members: []domain.MediaVariantID{*capture.VariantID},
 		Releases: []MatchingReviewRelease{{
 			ReleaseID: release.ProviderKey, ProviderReleaseID: release.ID,
 			Positions: []MatchingReviewLayoutPosition{{TrackID: release.Tracks[0].ID}},
@@ -94,7 +94,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 
 func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 	t.Parallel()
-	capture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
+	capture := matchingLayoutIncomingCapture(domain.MediaVariantID{1}, uuid.New(), 1)
 	capture.Tags = json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Track 1"],"TRACKNUMBER":["1"]}`)
 	captures := []persistence.IncomingGroupingCapture{capture}
 	partial := matchingLayoutIncomingRelease("partial", 2, `{}`)
@@ -242,7 +242,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 	t.Run("duplicate copies do not claim exact full-edition coverage", func(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
-		copyCapture := matchingLayoutIncomingCapture(uuid.New(), uuid.New(), 1)
+		copyCapture := matchingLayoutIncomingCapture(domain.MediaVariantID{2}, uuid.New(), 1)
 		input.Target.ScoringCaptures = []persistence.IncomingGroupingCapture{capture, copyCapture}
 		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full)}
 		result, err := CalculateCurrentFallbackLayout(t.Context(), input)

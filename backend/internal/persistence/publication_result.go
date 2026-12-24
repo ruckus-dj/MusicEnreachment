@@ -1001,17 +1001,13 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 // location or selection has changed. A rewrite never selects new audio.
 func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationInputs, previous *TrackPublication) ([]byte, *uuid.UUID, error) {
 	if input.Rewrite != nil {
-		if previous == nil || previous.Generation != input.Rewrite.CurrentGeneration {
+		if previous == nil || previous.Generation != input.Rewrite.CurrentGeneration || len(previous.SourceSHA256) != len(domain.MediaVariantID{}) || previous.SourceProbeResultID == nil {
 			return nil, nil, ErrPublicationAdmissionConflict
 		}
 		return previous.SourceSHA256, previous.SourceProbeResultID, nil
 	}
 	audio := input.Audio
-	if audio == nil || audio.SourceSHA256 == "" {
-		return nil, nil, nil
-	}
-	var digest domain.MediaVariantID
-	if err := digest.UnmarshalText([]byte(audio.SourceSHA256)); err != nil {
+	if audio == nil {
 		return nil, nil, ErrPublicationAdmissionConflict
 	}
 	// Admission verified the selected step against this exact work. Recovery
@@ -1019,16 +1015,16 @@ func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationI
 	var matches bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant v
 		JOIN media_probe_result probe ON probe.id=? AND probe.size_bytes=v.size_bytes AND probe.source_sha256=v.source_sha256
-		WHERE v.id=? AND v.source_sha256=? AND v.size_bytes=?
+		WHERE v.source_sha256=? AND v.size_bytes=?
 		AND probe.ffprobe_version=? AND probe.analysis_policy_version=?)`,
-		audio.ProbeResultID, audio.MediaVariantID, digest, audio.SizeBytes,
+		audio.ProbeResultID, audio.MediaVariantID, audio.SizeBytes,
 		audio.FFProbeVersion, audio.AnalysisPolicyVersion).Scan(ctx, &matches); err != nil {
 		return nil, nil, fmt.Errorf("commit publication result: verify source variant: %w", err)
 	}
 	if !matches {
 		return nil, nil, ErrPublicationAdmissionConflict
 	}
-	return digest[:], &audio.ProbeResultID, nil
+	return audio.MediaVariantID[:], &audio.ProbeResultID, nil
 }
 
 type publicationResultHolds struct {

@@ -287,7 +287,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 						return fmt.Errorf("admit source analysis: cache-only selected tool version is required")
 					}
 					var digest []byte
-					if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.id=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.state='succeeded' AND s.success_sha_variant_id IS NOT NULL`, item.ID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
+					if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.source_sha256=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.state='succeeded' AND s.success_sha_variant_id IS NOT NULL`, item.ID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
 						return fmt.Errorf("admit source analysis: cache-only reuse requires the selected current SHA-256 result")
 					}
 					var cached bool

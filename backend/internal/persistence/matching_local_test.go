@@ -6,13 +6,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestMatchingLocalReceiptIntentHashReplaysSameCanonicalIntent(t *testing.T) {
 	groupID := uuid.New()
 	releaseID := uuid.New()
-	memberA := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	memberB := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	memberA := domain.MediaVariantID{1}
+	memberB := domain.MediaVariantID{2}
 	trackA := uuid.MustParse("00000000-0000-4000-8000-000000000003")
 	trackB := uuid.MustParse("00000000-0000-4000-8000-000000000004")
 	first, err := canonicalMatchingLocalIntent(MatchingLocalIntent{
@@ -54,7 +55,7 @@ func TestMatchingLocalReceiptIntentHashChangesWithIntentOrDigest(t *testing.T) {
 	intent, err := canonicalMatchingLocalIntent(MatchingLocalIntent{
 		ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1", ExpectedAuthorityRevision: 2,
 		Assignments: []MatchingLocalAssignment{{
-			FileMemberID:    uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+			FileMemberID:    domain.MediaVariantID{1},
 			ProviderTrackID: uuid.MustParse("00000000-0000-4000-8000-000000000002"),
 		}},
 	})
@@ -89,7 +90,7 @@ func TestMatchingLocalIntentJSONHasNoRetiredLegacyFields(t *testing.T) {
 	intent, err := canonicalMatchingLocalIntent(MatchingLocalIntent{
 		ProviderReleaseID: uuid.New(), ExpectedGroupRevision: "group-r1",
 		Assignments: []MatchingLocalAssignment{{
-			FileMemberID:    uuid.MustParse("00000000-0000-4000-8000-000000000001"),
+			FileMemberID:    domain.MediaVariantID{1},
 			ProviderTrackID: uuid.MustParse("00000000-0000-4000-8000-000000000002"),
 		}},
 	})

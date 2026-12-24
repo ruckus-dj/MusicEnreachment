@@ -28,18 +28,18 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 	changed.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"First"}, "TRACK": {"1"}}
 	newcomer.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Second"}, "TRACK": {"2"}}
 	unchanged.Tags = map[string][]string{"ALBUM": {"Sampler"}, "ARTIST": {"Third"}, "TRACK": {"3"}}
-	oldLocation := incomingMemberLocations(unchanged.VariantID, []IncomingLocation{incomingTestLocation("00000000-0000-4000-8000-000000000021", "album/unchanged.flac")})
-	oldLocation = append(oldLocation, incomingMemberLocations(changed.VariantID, []IncomingLocation{incomingTestLocation(root, "album/changed.flac")})...)
+	oldLocation := incomingMemberLocations(domain.MediaMember(unchanged.VariantID), []IncomingLocation{incomingTestLocation("00000000-0000-4000-8000-000000000021", "album/unchanged.flac")})
+	oldLocation = append(oldLocation, incomingMemberLocations(domain.MediaMember(changed.VariantID), []IncomingLocation{incomingTestLocation(root, "album/changed.flac")})...)
 	manual, _ := json.Marshal([]IncomingGroupingDiagnostic(nil))
-	persisted := []persistence.IncomingGroupingGroup{{ID: manualID, Manual: true, Revision: "old", Members: []uuid.UUID{unchanged.VariantID, changed.VariantID}, Diagnostics: manual, Locations: oldLocation}}
+	persisted := []persistence.IncomingGroupingGroup{{ID: manualID, Manual: true, Revision: "old", Members: []domain.IncomingMemberID{domain.MediaMember(unchanged.VariantID), domain.MediaMember(changed.VariantID)}, Diagnostics: manual, Locations: oldLocation}}
 	files := []IncomingFile{unchanged, changed, newcomer}
-	physical := make(map[uuid.UUID][]IncomingLocation, len(files))
-	ready := make(map[uuid.UUID]bool, len(files))
+	physical := make(map[domain.IncomingMemberID][]IncomingLocation, len(files))
+	ready := make(map[domain.IncomingMemberID]bool, len(files))
 	for _, file := range files {
-		physical[file.VariantID], ready[file.VariantID] = file.Locations, true
+		physical[domain.MediaMember(file.VariantID)], ready[domain.MediaMember(file.VariantID)] = file.Locations, true
 	}
 	groups, err := reconcileIncomingGroups(incomingCaptureView{
-		Files: files, Locations: physical, Ready: ready, Dormant: map[uuid.UUID]bool{unchanged.VariantID: true},
+		Files: files, Locations: physical, Ready: ready, Dormant: map[domain.IncomingMemberID]bool{domain.MediaMember(unchanged.VariantID): true},
 	}, persisted)
 	if err != nil {
 		t.Fatal(err)
@@ -48,14 +48,14 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 	var retainedRevision string
 	for _, group := range groups {
 		for _, member := range group.Members {
-			if member == unchanged.VariantID {
+			if member == domain.MediaMember(unchanged.VariantID) {
 				retained = group.ID == manualID && group.Manual
 				retainedRevision = group.Revision
 			}
-			if member == changed.VariantID {
+			if member == domain.MediaMember(changed.VariantID) {
 				reset = !group.Manual && group.ID != manualID
 			}
-			if member == newcomer.VariantID {
+			if member == domain.MediaMember(newcomer.VariantID) {
 				newAuto = !group.Manual
 			}
 		}
@@ -63,7 +63,7 @@ func TestReconcileIncomingGroupsPreservesOnlyUnchangedManualMembers(t *testing.T
 	if !retained || !reset || !newAuto || len(groups) != 3 {
 		t.Fatalf("manual reconciliation retained=%v changed-reset=%v newcomer-auto=%v groups=%+v", retained, reset, newAuto, groups)
 	}
-	wantRevision, err := incomingGroupRevision([]uuid.UUID{unchanged.VariantID}, incomingFilesByVariant(files))
+	wantRevision, err := incomingGroupRevision([]domain.IncomingMemberID{domain.MediaMember(unchanged.VariantID)}, incomingFilesByVariant(files))
 	if err != nil || retainedRevision != wantRevision || retainedRevision == "old" {
 		t.Fatalf("canonical capture revision = %q, want refreshed %q (%v)", retainedRevision, wantRevision, err)
 	}
@@ -101,13 +101,13 @@ func TestIncomingCaptureIdentityIncludesPersistedWinnerValues(t *testing.T) {
 }
 
 func TestIncomingCapturesCoalesceSameSHAMetadataButRetainTechnicalPerLocation(t *testing.T) {
-	variantID, workOne, workTwo, rootID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	variantID, workOne, workTwo, rootID := domain.MediaVariantID{1}, uuid.New(), uuid.New(), uuid.New()
 	metadataID, metadataWinner := uuid.New(), uuid.New()
 	base := persistence.IncomingGroupingCapture{
-		WorkID: workOne, VariantID: variantID, CaptureAnalysisID: &metadataID,
+		WorkID: workOne, VariantID: &variantID, CaptureAnalysisID: &metadataID,
 		RootID: rootID, LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music",
 		RelativePath: "a.flac", SizeBytes: 100, Mtime: time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC),
-		Tags: []byte(`{"ALBUM":["A"]}`), ProbeResult: []byte(`{"duration":120}`), SourceSHA256: &domain.MediaVariantID{1},
+		Tags: []byte(`{"ALBUM":["A"]}`), ProbeResult: []byte(`{"duration":120}`),
 		MetadataWinner: &metadataWinner, MetadataObservedAt: timePointer(time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC)),
 		MetadataProvenance: []byte(`{"reader":"one"}`), Ready: true,
 	}
@@ -129,13 +129,13 @@ func TestIncomingCapturesCoalesceSameSHAMetadataButRetainTechnicalPerLocation(t 
 func TestAutomaticGroupsKeepMembershipWhenEvidenceAndInventoryChange(t *testing.T) {
 	root, analysis := uuid.New(), uuid.New()
 	first := persistence.IncomingGroupingCapture{
-		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		WorkID: uuid.New(), VariantID: &domain.MediaVariantID{10}, RootID: root, LocationID: uuid.New(),
 		CaptureAnalysisID: &analysis, RelativePath: "album/a.flac", ConfiguredPath: "/music", InventoryPath: "/music",
 		SizeBytes: 10, Mtime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		Tags: []byte(`{"ALBUM":["Album"],"ARTIST":["Artist"],"DATE":["2000"]}`), Ready: true,
 	}
 	second := first
-	second.WorkID, second.VariantID, second.LocationID = uuid.New(), uuid.New(), uuid.New()
+	second.WorkID, second.VariantID, second.LocationID = uuid.New(), &domain.MediaVariantID{11}, uuid.New()
 	second.RelativePath = "album/b.flac"
 	initial, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{first, second}, nil)
 	if err != nil || len(initial) != 1 || len(initial[0].Members) != 2 {
@@ -143,7 +143,7 @@ func TestAutomaticGroupsKeepMembershipWhenEvidenceAndInventoryChange(t *testing.
 	}
 	first.Tags = []byte(`{"ALBUM":["Changed"],"ARTIST":["Artist"],"DATE":["2001"]}`)
 	newcomer := second
-	newcomer.WorkID, newcomer.VariantID, newcomer.LocationID = uuid.New(), uuid.New(), uuid.New()
+	newcomer.WorkID, newcomer.VariantID, newcomer.LocationID = uuid.New(), &domain.MediaVariantID{12}, uuid.New()
 	newcomer.RelativePath = "album/c.flac"
 	refreshed, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{first, second, newcomer}, initial)
 	if err != nil {
@@ -157,7 +157,7 @@ func TestAutomaticGroupsKeepMembershipWhenEvidenceAndInventoryChange(t *testing.
 		if group.ID == initial[0].ID && reflect.DeepEqual(group.Members, initial[0].Members) {
 			retained = true
 		}
-		if len(group.Members) == 1 && group.Members[0] == newcomer.VariantID {
+		if len(group.Members) == 1 && group.Members[0] == newcomer.MemberID() {
 			added = true
 		}
 	}
@@ -169,7 +169,7 @@ func TestAutomaticGroupsKeepMembershipWhenEvidenceAndInventoryChange(t *testing.
 func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
 	root, analysis := uuid.New(), uuid.New()
 	ready := persistence.IncomingGroupingCapture{
-		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		WorkID: uuid.New(), VariantID: &domain.MediaVariantID{13}, RootID: root, LocationID: uuid.New(),
 		CaptureAnalysisID: &analysis, RelativePath: "album/a.flac", Tags: []byte(`{}`), Ready: true,
 	}
 	pending := persistence.IncomingGroupingCapture{RootID: root, LocationID: uuid.New(), RelativePath: "album/b.flac"}
@@ -180,8 +180,8 @@ func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
 	if pending.Variant() != nil {
 		t.Fatal("unanalysed path has a content identity")
 	}
-	pending.VariantID = uuid.New()
-	pending.SourceSHA256 = &domain.MediaVariantID{1}
+	pending.VariantID = &domain.MediaVariantID{14}
+
 	pending.WorkID, pending.CaptureAnalysisID, pending.Tags, pending.Ready = uuid.New(), uuidPointer(uuid.New()), []byte(`{}`), true
 	snapshot, err = buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)
 	if err != nil || len(snapshot.Groups) != 1 || len(snapshot.Groups[0].Members) != 2 {
@@ -192,18 +192,18 @@ func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
 func TestAutomaticGroupsDoNotBridgeFoldersThroughDuplicateVariant(t *testing.T) {
 	root, analysis := uuid.New(), uuid.New()
 	base := persistence.IncomingGroupingCapture{
-		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
+		WorkID: uuid.New(), VariantID: &domain.MediaVariantID{15}, RootID: root, LocationID: uuid.New(),
 		CaptureAnalysisID: &analysis, RelativePath: "a/shared.flac", Tags: []byte(`{}`),
-		SourceSHA256: &domain.MediaVariantID{2}, Ready: true,
+		Ready: true,
 	}
 	duplicate := base
 	duplicate.WorkID, duplicate.LocationID, duplicate.RelativePath = uuid.New(), uuid.New(), "b/shared.flac"
 	a := base
-	a.WorkID, a.VariantID, a.LocationID, a.RelativePath = uuid.New(), uuid.New(), uuid.New(), "a/other.flac"
-	a.SourceSHA256 = &domain.MediaVariantID{3}
+	a.WorkID, a.VariantID, a.LocationID, a.RelativePath = uuid.New(), &domain.MediaVariantID{16}, uuid.New(), "a/other.flac"
+
 	b := a
-	b.WorkID, b.VariantID, b.LocationID, b.RelativePath = uuid.New(), uuid.New(), uuid.New(), "b/other.flac"
-	b.SourceSHA256 = &domain.MediaVariantID{4}
+	b.WorkID, b.VariantID, b.LocationID, b.RelativePath = uuid.New(), &domain.MediaVariantID{17}, uuid.New(), "b/other.flac"
+
 	check := func(captures []persistence.IncomingGroupingCapture) []persistence.IncomingGroupingGroup {
 		t.Helper()
 		groups, err := computeIncomingGroups(captures, nil)
@@ -214,14 +214,14 @@ func TestAutomaticGroupsDoNotBridgeFoldersThroughDuplicateVariant(t *testing.T) 
 		for _, group := range groups {
 			hasShared, hasA, hasB := false, false, false
 			for _, member := range group.Members {
-				hasShared = hasShared || member == base.VariantID
-				hasA = hasA || member == a.VariantID
-				hasB = hasB || member == b.VariantID
+				hasShared = hasShared || member == base.MemberID()
+				hasA = hasA || member == a.MemberID()
+				hasB = hasB || member == b.MemberID()
 			}
 			paired = paired || (hasShared && hasA && !hasB && len(group.Members) == 2)
 			separate = separate || (hasB && len(group.Members) == 1)
 			for _, location := range group.Locations {
-				if location.VariantID == base.VariantID && location.RelativePath != "a/shared.flac" {
+				if location.VariantID == base.MemberID() && location.RelativePath != "a/shared.flac" {
 					t.Fatalf("duplicate location leaked into group evidence: %+v", group.Locations)
 				}
 			}
@@ -239,10 +239,10 @@ func TestAutomaticGroupsDoNotBridgeFoldersThroughDuplicateVariant(t *testing.T) 
 }
 
 func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
-	variantID, workID, rootID, locationID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	variantID, workID, rootID, locationID := domain.MediaVariantID{1}, uuid.New(), uuid.New(), uuid.New()
 	metadataID, metadataWinner := uuid.New(), uuid.New()
 	capture := persistence.IncomingGroupingCapture{
-		WorkID: workID, VariantID: variantID, CaptureAnalysisID: &metadataID, RootID: rootID, LocationID: locationID,
+		WorkID: workID, VariantID: &variantID, CaptureAnalysisID: &metadataID, RootID: rootID, LocationID: locationID,
 		ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "album/track.flac", SizeBytes: 100,
 		Mtime: time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC), Tags: []byte(`{"ALBUM":["A"]}`),
 		MetadataWinner: &metadataWinner, MetadataObservedAt: timePointer(time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC)),
@@ -250,11 +250,11 @@ func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
 		FingerprintWinner: uuidPointer(uuid.New()), Ready: false,
 	}
 	groupID := uuid.New()
-	fence := incomingMemberLocations(variantID, []IncomingLocation{{
+	fence := incomingMemberLocations(domain.MediaMember(variantID), []IncomingLocation{{
 		RootID: rootID, WorkID: workID, LocationID: locationID, ConfiguredPath: "/music", InventoryPath: "/music",
 		RelativePath: capture.RelativePath, SizeBytes: capture.SizeBytes, Mtime: normalizedIncomingMtime(capture.Mtime),
 	}})
-	persisted := []persistence.IncomingGroupingGroup{{ID: groupID, Manual: true, Members: []uuid.UUID{variantID}, Locations: fence, Revision: "prior"}}
+	persisted := []persistence.IncomingGroupingGroup{{ID: groupID, Manual: true, Members: []domain.IncomingMemberID{domain.MediaMember(variantID)}, Locations: fence, Revision: "prior"}}
 	view, err := incomingFilesFromCaptures([]persistence.IncomingGroupingCapture{capture})
 	if err != nil {
 		t.Fatal(err)
@@ -270,7 +270,7 @@ func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
 	capture.Ready = true
 	newcomer := capture
 	newcomer.WorkID, newcomer.LocationID, newcomer.CaptureAnalysisID = uuid.New(), uuid.New(), uuidPointer(uuid.New())
-	newcomer.VariantID = uuid.New()
+	newcomer.VariantID = &domain.MediaVariantID{18}
 	newcomer.RelativePath = "album/new.flac"
 	newcomer.MetadataWinner = uuidPointer(uuid.New())
 	readyView, err := incomingFilesFromCaptures([]persistence.IncomingGroupingCapture{capture, newcomer})
@@ -284,10 +284,10 @@ func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
 	var manualReturned, newcomerAuto bool
 	for _, group := range returned {
 		for _, member := range group.Members {
-			if member == variantID {
+			if member == domain.MediaMember(variantID) {
 				manualReturned = group.ID == groupID && group.Manual
 			}
-			if member == newcomer.VariantID {
+			if member == newcomer.MemberID() {
 				newcomerAuto = !group.Manual
 			}
 		}
@@ -297,11 +297,11 @@ func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
 	}
 
 	pending := persistence.IncomingGroupingCapture{
-		RootID: rootID, LocationID: uuid.New(), VariantID: uuid.New(),
+		RootID: rootID, LocationID: uuid.New(), VariantID: &domain.MediaVariantID{19},
 		RelativePath: "album/booklet.pdf",
 	}
 	nested := pending
-	nested.LocationID, nested.VariantID, nested.RelativePath = uuid.New(), uuid.New(), "album/CD2/pending.flac"
+	nested.LocationID, nested.VariantID, nested.RelativePath = uuid.New(), &domain.MediaVariantID{20}, "album/CD2/pending.flac"
 	checkFolder := func(wantVisible int) {
 		t.Helper()
 		snapshot, err := buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{capture, newcomer, pending, nested}, stored)
@@ -319,12 +319,12 @@ func timePointer(value time.Time) *time.Time { return &value }
 func uuidPointer(value uuid.UUID) *uuid.UUID { return &value }
 
 func TestApplyIncomingDraftKeepsUnaffectedGroupKinds(t *testing.T) {
-	first, second, third := uuid.New(), uuid.New(), uuid.New()
-	auto := IncomingGroup{ID: uuid.New(), Members: []uuid.UUID{first, second}}
-	manual := IncomingGroup{ID: uuid.New(), Manual: true, Members: []uuid.UUID{third}}
+	first, second, third := domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New()), domain.ProvisionalMember(uuid.New())
+	auto := IncomingGroup{ID: uuid.New(), Members: []domain.IncomingMemberID{first, second}}
+	manual := IncomingGroup{ID: uuid.New(), Manual: true, Members: []domain.IncomingMemberID{third}}
 	proposed := []IncomingGroup{
-		{ID: uuid.New(), Members: []uuid.UUID{first}},
-		{ID: uuid.New(), Members: []uuid.UUID{second}},
+		{ID: uuid.New(), Members: []domain.IncomingMemberID{first}},
+		{ID: uuid.New(), Members: []domain.IncomingMemberID{second}},
 		manual,
 	}
 	result, err := applyIncomingDraft([]IncomingGroup{auto, manual}, proposed)
@@ -340,7 +340,7 @@ func TestApplyIncomingDraftKeepsUnaffectedGroupKinds(t *testing.T) {
 }
 
 func TestManualCorrectionPhysicalFenceIncludesConfiguredInventoryNamespace(t *testing.T) {
-	member, root := uuid.New(), uuid.New()
+	member, root := domain.ProvisionalMember(uuid.New()), uuid.New()
 	old := incomingMemberLocations(member, []IncomingLocation{{RootID: root, ConfiguredPath: "/music-a", InventoryPath: "/music-a", RelativePath: "album/a.flac", SizeBytes: 10, Mtime: "2026-10-09T11:00:00Z"}})
 	current := []IncomingLocation{{RootID: root, ConfiguredPath: "/music-b", InventoryPath: "/music-b", RelativePath: "album/a.flac", SizeBytes: 10, Mtime: "2026-10-09T11:00:00Z"}}
 	if hasSurvivingLocation(member, old, current) {
@@ -351,7 +351,7 @@ func TestManualCorrectionPhysicalFenceIncludesConfiguredInventoryNamespace(t *te
 func TestManualCorrectionPhysicalFenceUsesStoragePrecision(t *testing.T) {
 	t.Parallel()
 
-	member := uuid.New()
+	member := domain.ProvisionalMember(uuid.New())
 	location := IncomingLocation{
 		RootID: uuid.New(), LocationID: uuid.New(), RelativePath: "album/a.flac",
 		SizeBytes: 10, Mtime: "2026-10-09T11:00:00.123456Z",

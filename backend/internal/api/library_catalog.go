@@ -6,6 +6,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -182,9 +183,9 @@ type LibraryPositionSummary struct {
 	// Optional numeric count of source variants confirmed available now. It is
 	// separate from audio_available and omitted where the caller does not
 	// observe variants.
-	AvailableSourceVariantCount *int    `json:"available_source_variant_count,omitempty"`
-	AudioAvailable              bool    `json:"audio_available"`
-	SelectedMediaVariantID      *string `json:"selected_media_variant_id" nullable:"true"`
+	AvailableSourceVariantCount *int                   `json:"available_source_variant_count,omitempty"`
+	AudioAvailable              bool                   `json:"audio_available"`
+	SelectedMediaVariantID      *domain.MediaVariantID `json:"selected_media_variant_id" pattern:"^[0-9a-f]{64}$" nullable:"true"`
 	// SourceAudio is the selected source's stored audio facts. It is omitted
 	// when the position has no unambiguous stored observation.
 	SourceAudio            *LibrarySourceAudioResponse         `json:"source_audio,omitempty"`
@@ -557,7 +558,7 @@ func libraryPosition(value service.LibraryCatalogPosition) LibraryPositionSummar
 	return LibraryPositionSummary{ID: value.ID, LocalTrackID: value.LocalTrackID, RecordingID: apiUUIDString(value.RecordingID),
 		Release: LibraryPositionReleaseResponse{ID: value.Release.ID, Title: value.Release.Title, Artists: libraryCredits(value.Release.Artists)}, Medium: value.Medium, Position: value.Position,
 		DisplayedNumber: value.DisplayedNumber, Title: value.Title, Artists: libraryCredits(value.Artists), ProviderDurationMS: value.ProviderDurationMS,
-		SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: apiUUIDString(value.SelectedMediaVariantID), SourceAudio: librarySourceAudioResponse(value.SourceAudio), Publication: publication,
+		SourceVariantCount: value.SourceVariantCount, AvailableSourceVariantCount: value.AvailableSourceVariantCount, AudioAvailable: value.AudioAvailable, SelectedMediaVariantID: value.SelectedMediaVariantID, SourceAudio: librarySourceAudioResponse(value.SourceAudio), Publication: publication,
 		RecordingProviderLinks: libraryProviderLinks(value.RecordingProviderLinks)}
 }
 

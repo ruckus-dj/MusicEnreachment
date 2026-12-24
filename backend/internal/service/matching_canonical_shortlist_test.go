@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -126,7 +126,7 @@ func TestMatchingCanonicalShortlistUsesFullSetAndCount(t *testing.T) {
 		t.Fatal(err)
 	}
 	captured := []persistence.MatchingAcquisitionCapturedMember{{
-		MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUM":["Album"]}`),
+		MemberID: domain.MediaVariantID{10}, Tags: json.RawMessage(`{"ALBUM":["Album"]}`),
 	}}
 	ranked, err := catalog.RankMatchingReleaseShortlist(captured, headers)
 	if err != nil {

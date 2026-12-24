@@ -116,8 +116,7 @@ function validMatchingReceipt(receipt: PublicationMatchingReceipt) {
     receipt.requestId !== zeroUUID &&
     receipt.trackSourceId !== "" &&
     receipt.trackSourceId !== zeroUUID &&
-    receipt.mediaVariantId !== "" &&
-    receipt.mediaVariantId !== zeroUUID
+    /^[0-9a-f]{64}$/.test(receipt.mediaVariantId)
   );
 }
 

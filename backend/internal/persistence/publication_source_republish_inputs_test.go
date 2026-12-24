@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestPublicationSourceRepublishInputsRoundTripAndClone(t *testing.T) {
@@ -70,10 +71,19 @@ func TestPublicationSourceRepublishInputsRoundTripAndClone(t *testing.T) {
 	}
 	authority := PublicationSourceAuthority{
 		Present: true, PositionID: uuid.New(), Mode: "automatic", Revision: uuid.New(), PublicationEpoch: uuid.New(),
-		PublicationGeneration: current.Generation, SourceLocationID: uuid.New(), MediaVariantID: uuid.New(),
+		PublicationGeneration: current.Generation, SourceLocationID: uuid.New(), MediaVariantID: &domain.MediaVariantID{1},
 	}
 	if err := authority.Validate(current.Generation); err != nil {
 		t.Fatalf("valid baseline source authority for a replaced source rejected: %v", err)
+	}
+	input.SourceRepublish.SourceAuthority = authority
+	copied := input.Clone().SourceRepublish.SourceAuthority
+	if !authority.equal(copied) {
+		t.Fatal("cloned source authority changed")
+	}
+	copied.MediaVariantID[0]++
+	if authority.equal(copied) {
+		t.Fatal("changed source variant retained the original authority")
 	}
 	authority.Revision = uuid.Nil
 	if err := authority.Validate(current.Generation); err == nil {
@@ -85,7 +95,7 @@ func TestPublicationSourceRepublishInputsRoundTripAndClone(t *testing.T) {
 		t.Fatal("present source authority without baseline location was accepted")
 	}
 	authority.SourceLocationID = uuid.New()
-	authority.MediaVariantID = uuid.Nil
+	authority.MediaVariantID = nil
 	if err := authority.Validate(current.Generation); err == nil {
 		t.Fatal("present source authority without baseline variant was accepted")
 	}

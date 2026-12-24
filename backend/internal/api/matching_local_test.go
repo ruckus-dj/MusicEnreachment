@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -37,7 +38,7 @@ func TestMatchingLocalRoutesAcceptProviderReleaseAssignmentsAndReceiptIdentity(t
 	router := chi.NewRouter()
 	api := New(router)
 	registerMatchingLocal(api, service)
-	group, member, request, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	group, member, request, releaseID, trackID := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New(), uuid.New()
 	payload := map[string]any{"expected_group_revision": "r1", "expected_authority_revision": 0, "provider_release_id": releaseID.String(),
 		"assignments": []any{map[string]any{"file_member_id": member.String(), "provider_track_id": trackID.String()}}}
 	encoded, _ := json.Marshal(payload)

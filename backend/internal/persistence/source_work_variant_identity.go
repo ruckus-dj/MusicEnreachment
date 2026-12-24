@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -64,7 +65,7 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 		return nil
 	}
 	anchorID := *shaStep.SuccessSHAVariantID
-	var mappedID uuid.UUID
+	var mappedID domain.MediaVariantID
 	err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=? FOR UPDATE`, work.ID).Scan(ctx, &mappedID)
 	switch err {
 	case nil:

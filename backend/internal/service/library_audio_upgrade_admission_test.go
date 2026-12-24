@@ -1,9 +1,11 @@
 package service
 
 import (
+	"crypto/sha256"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -13,7 +15,7 @@ func TestAutomaticAudioUpgradeSourceChoiceIncludesUnselectedLinkedSources(t *tes
 	channels := 2
 	oldDepth, oldRate := 16, 44100
 	newDepth, newRate := 24, 48000
-	locationID, variantID := uuid.New(), uuid.New()
+	locationID, variantID := uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	better := persistence.FirstPublicationSource{
 		Selection:        persistence.PublicationSourceSelection{LocationID: locationID, MediaVariantID: variantID},
 		Selected:         false,

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
@@ -216,12 +217,13 @@ func TestSimplePreparationInitialLyricsConsumesPreparedReceipt(t *testing.T) {
 			_, tools, _ := pinnedToolFixture(t, true)
 			lossless := true
 			frozenDuration := 183.456789
+			variantID := publicationFixtureDigest(t, inputPath)
 			input := persistence.PublicationInputs{
 				Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 				IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 7, Desired: tc.desired},
 				Format: publication.AudioFormatSource, DesiredTags: map[string][]string{"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}}, Tools: tools,
 				Audio: &persistence.PublicationAudioInput{
-					WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+					WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID, ProbeResultID: uuid.New(),
 					ConfiguredRootPath: filepath.Dir(filepath.Dir(inputPath)), InventoryRootPath: filepath.Dir(filepath.Dir(inputPath)),
 					RelativePath: "album/track.flac", SizeBytes: info.Size(), MTime: info.ModTime().UTC().Truncate(time.Microsecond),
 					AnalysisPolicyVersion: 1, FFProbeVersion: "test", AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 2, Codec: "flac", Lossless: &lossless, Container: "flac", SupportedSourceContainer: true},
@@ -307,12 +309,13 @@ func TestSimplePreparationInitialLyricsWriteFailureRetainsMandatoryTags(t *testi
 	_, tools, _ := pinnedToolFixture(t, true)
 	lossless, channels, sampleRate := true, 2, 44100
 	frozenDuration := 183.456789
+	variantID := publicationFixtureDigest(t, inputPath)
 	input := persistence.PublicationInputs{
 		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 7},
 		Format: publication.AudioFormatMKA, DesiredTags: map[string][]string{"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}}, Tools: tools,
 		Audio: &persistence.PublicationAudioInput{
-			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID, ProbeResultID: uuid.New(),
 			ConfiguredRootPath: filepath.Dir(filepath.Dir(inputPath)), InventoryRootPath: filepath.Dir(filepath.Dir(inputPath)),
 			RelativePath: "album/track.flac", SizeBytes: info.Size(), MTime: info.ModTime().UTC().Truncate(time.Microsecond),
 			AnalysisPolicyVersion: 1, FFProbeVersion: "test",
@@ -645,19 +648,20 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	_, tools, _ := pinnedToolFixture(t, true)
 	metadataResultID, winningResultID := uuid.New(), uuid.New()
 	duration := 183.456789
+	variantID := publicationFixtureDigest(t, sourcePath)
 	input := persistence.PublicationInputs{
 		Version: persistence.PublicationSourceRepublishInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", Format: publication.AudioFormatSource,
 		DesiredTags: map[string][]string{"TITLE": {"Frozen desired title"}, "ARTIST": {"Frozen desired artist"}, "ALBUM": {"Frozen desired album"}}, Tools: tools,
 		Audio: &persistence.PublicationAudioInput{
-			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New(), ProbeResultID: uuid.New(),
+			WorkID: uuid.New(), RootID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID, ProbeResultID: uuid.New(),
 			ConfiguredRootPath: filepath.Dir(sourcePath), InventoryRootPath: filepath.Dir(sourcePath), RelativePath: filepath.Base(sourcePath),
 			SizeBytes: sourceInfo.Size(), MTime: sourceInfo.ModTime().UTC().Truncate(time.Microsecond), AnalysisPolicyVersion: 1, FFProbeVersion: "test",
 			AudioFacts:       persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &sourceLossless, Channels: &sourceChannels, ChannelLayout: "stereo", BitDepth: &sourceDepth, SampleRate: &sourceRate, Container: "flac", SupportedSourceContainer: true},
 			AnalysedMetadata: &persistence.PublicationAnalysedMetadata{Tags: map[string][]string{"ARTIST": {"Selected Artist"}, "TITLE": {"Selected Title"}, "ALBUM": {"Selected Album"}, "LYRICS": {lyrics}}, DurationSeconds: &duration, MetadataResultID: metadataResultID, WinningResultID: winningResultID},
 		},
 		SourceRepublish: &persistence.PublicationSourceRepublishInput{
-			Current: currentWitness, Mode: "ordinary", Association: persistence.PublicationRepublishAssociation{ID: uuid.New(), LocationID: uuid.New(), MediaVariantID: uuid.New()},
+			Current: currentWitness, Mode: "ordinary", Association: persistence.PublicationRepublishAssociation{ID: uuid.New(), LocationID: uuid.New(), MediaVariantID: variantID},
 			Lyrics:          persistence.PublicationRepublishLyrics{State: "value", Origin: "source", Text: lyrics, SHA256: hex.EncodeToString(lyricsHash[:])},
 			LyricsAuthority: persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 3},
 			Cover:           persistence.PublicationRepublishCover{ReleaseID: uuid.New(), AuthorityRevision: 4, AuthorityMode: "manual", SelectedGeneration: uuid.New(), OriginalSHA256: hex.EncodeToString(originalHash[:]), OriginalMIME: "image/jpeg", OriginalSizeBytes: &originalCoverSize, Derivation: "ready", PNG: derivative, SHA256: hex.EncodeToString(derivativeHash[:]), MIME: "image/png", SizeBytes: int64(len(derivative))},
@@ -846,4 +850,13 @@ func TestSimplePreparationAutomaticLyricsUsesExactCurrentDurationAndExcludesCurr
 	if resolved.Source != "none" || lookup.duration != 183.375 {
 		t.Fatalf("resolution=%+v duration=%.3f, want no result at exact duration 183.375", resolved, lookup.duration)
 	}
+}
+
+func publicationFixtureDigest(t *testing.T, path string) domain.MediaVariantID {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sha256.Sum256(data)
 }

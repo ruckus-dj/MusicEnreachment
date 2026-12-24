@@ -25,14 +25,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','mka') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
 		t.Fatal(err)
 	}
-	source := strings.Repeat("3b", 32)
-	if _, err := db.ExecContext(ctx, `UPDATE media_variant SET source_sha256=decode(?,'hex'),
-		sha256_calculated_at=now(),sha256_algorithm='SHA-256',sha256_applied_operation_id=? WHERE id=?`, source, uuid.New(), base.variantID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `UPDATE media_probe_result SET source_sha256=decode(?,'hex') WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe')`, source, base.workID); err != nil {
-		t.Fatal(err)
-	}
+	source := base.variantID.String()
 	fixture := seedSourceRepublishAdmissionFixture(t, base, "prepared-upgrade")
 	fixture.admission.Prepare = sourceRepublishAdmissionPlanner(t, base.selections[0].InstallationID, new(int), false)
 	client := newSourceRepublishRiverClient(t, ctx, db)
@@ -48,11 +41,11 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if input.Audio.SourceSHA256 != source {
-		t.Fatalf("admission froze source SHA-256 %q, want %s", input.Audio.SourceSHA256, source)
+	if input.Audio.MediaVariantID.String() != source {
+		t.Fatalf("admission froze source SHA-256 %q, want %s", input.Audio.MediaVariantID.String(), source)
 	}
 	wrong := *input.Audio
-	wrong.SourceSHA256 = strings.Repeat("f", 64)
+	wrong.MediaVariantID[0] ^= 1
 	if err := validatePublicationSourceIdentity(ctx, db, *fixture.request.Source, wrong); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("unrelated digest accepted for held variant: %v", err)
 	}

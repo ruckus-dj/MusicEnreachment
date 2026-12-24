@@ -1,6 +1,10 @@
 package publication
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+)
 
 func qualityCandidate(lossless *bool, codec string, channels *int, layout string, depth, rate, bitrate *int) QualityCandidate {
 	return QualityCandidate{
@@ -118,22 +122,22 @@ func TestSelectQuality(t *testing.T) {
 		name            string
 		candidates      []QualityCandidate
 		current         *QualityCandidate
-		wantVariant     string
+		wantVariant     domain.MediaVariantID
 		wantManual      bool
 		wantReplacement bool
 	}{
-		{name: "single unknown initial candidate is allowed", candidates: []QualityCandidate{identified(unknown, "v1", "l1", 0)}, wantVariant: "v1"},
-		{name: "multiple incomparable candidates require manual choice", candidates: []QualityCandidate{identified(mp3, "v1", "l1", 0), identified(aac, "v2", "l2", 0)}, wantManual: true},
-		{name: "equal candidates use stable technical identity order", candidates: []QualityCandidate{identified(base, "v2", "l2", 0), identified(losslessCandidate(16, 44100), "v1", "l9", 1)}, wantVariant: "v1"},
-		{name: "unique proven maximum wins", candidates: []QualityCandidate{identified(base, "v1", "l1", 0), identified(higher, "v2", "l2", 0), identified(losslessCandidate(16, 32000), "v3", "l3", 0)}, wantVariant: "v2"},
-		{name: "unknown pair requires manual choice", candidates: []QualityCandidate{identified(base, "v1", "l1", 0), identified(unknown, "v2", "l2", 0)}, wantManual: true},
-		{name: "proven candidate cannot hide incomparable candidate", candidates: []QualityCandidate{identified(mp3, "v1", "l1", 0), identified(lossyCandidate("mp3", 192), "v2", "l2", 0), identified(aac, "v3", "l3", 0)}, wantManual: true},
-		{name: "better candidate replaces current", candidates: []QualityCandidate{identified(higher, "v2", "l2", 0)}, current: ptrCandidate(identified(base, "v1", "l1", 0)), wantVariant: "v2", wantReplacement: true},
-		{name: "equal candidate keeps current", candidates: []QualityCandidate{identified(losslessCandidate(16, 44100), "v2", "l2", 0)}, current: ptrCandidate(identified(base, "v1", "l1", 0)), wantVariant: "v1"},
-		{name: "worse candidate keeps current", candidates: []QualityCandidate{identified(aac, "v2", "l2", 0)}, current: ptrCandidate(identified(base, "v1", "l1", 0)), wantVariant: "v1"},
-		{name: "incomparable candidate keeps current", candidates: []QualityCandidate{identified(aac, "v2", "l2", 0)}, current: ptrCandidate(identified(mp3, "v1", "l1", 0)), wantVariant: "v1"},
-		{name: "unknown candidate keeps current", candidates: []QualityCandidate{identified(unknown, "v2", "l2", 0)}, current: ptrCandidate(identified(base, "v1", "l1", 0)), wantVariant: "v1"},
-		{name: "no candidates retains current", current: ptrCandidate(identified(base, "v1", "l1", 0)), wantVariant: "v1"},
+		{name: "single unknown initial candidate is allowed", candidates: []QualityCandidate{identified(unknown, domain.MediaVariantID{1}, "l1", 0)}, wantVariant: domain.MediaVariantID{1}},
+		{name: "multiple incomparable candidates require manual choice", candidates: []QualityCandidate{identified(mp3, domain.MediaVariantID{1}, "l1", 0), identified(aac, domain.MediaVariantID{2}, "l2", 0)}, wantManual: true},
+		{name: "equal candidates use stable technical identity order", candidates: []QualityCandidate{identified(base, domain.MediaVariantID{2}, "l2", 0), identified(losslessCandidate(16, 44100), domain.MediaVariantID{1}, "l9", 1)}, wantVariant: domain.MediaVariantID{1}},
+		{name: "unique proven maximum wins", candidates: []QualityCandidate{identified(base, domain.MediaVariantID{1}, "l1", 0), identified(higher, domain.MediaVariantID{2}, "l2", 0), identified(losslessCandidate(16, 32000), domain.MediaVariantID{3}, "l3", 0)}, wantVariant: domain.MediaVariantID{2}},
+		{name: "unknown pair requires manual choice", candidates: []QualityCandidate{identified(base, domain.MediaVariantID{1}, "l1", 0), identified(unknown, domain.MediaVariantID{2}, "l2", 0)}, wantManual: true},
+		{name: "proven candidate cannot hide incomparable candidate", candidates: []QualityCandidate{identified(mp3, domain.MediaVariantID{1}, "l1", 0), identified(lossyCandidate("mp3", 192), domain.MediaVariantID{2}, "l2", 0), identified(aac, domain.MediaVariantID{3}, "l3", 0)}, wantManual: true},
+		{name: "better candidate replaces current", candidates: []QualityCandidate{identified(higher, domain.MediaVariantID{2}, "l2", 0)}, current: ptrCandidate(identified(base, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{2}, wantReplacement: true},
+		{name: "equal candidate keeps current", candidates: []QualityCandidate{identified(losslessCandidate(16, 44100), domain.MediaVariantID{2}, "l2", 0)}, current: ptrCandidate(identified(base, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{1}},
+		{name: "worse candidate keeps current", candidates: []QualityCandidate{identified(aac, domain.MediaVariantID{2}, "l2", 0)}, current: ptrCandidate(identified(base, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{1}},
+		{name: "incomparable candidate keeps current", candidates: []QualityCandidate{identified(aac, domain.MediaVariantID{2}, "l2", 0)}, current: ptrCandidate(identified(mp3, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{1}},
+		{name: "unknown candidate keeps current", candidates: []QualityCandidate{identified(unknown, domain.MediaVariantID{2}, "l2", 0)}, current: ptrCandidate(identified(base, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{1}},
+		{name: "no candidates retains current", current: ptrCandidate(identified(base, domain.MediaVariantID{1}, "l1", 0)), wantVariant: domain.MediaVariantID{1}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -144,21 +148,21 @@ func TestSelectQuality(t *testing.T) {
 			if got.ReplacesCurrent != test.wantReplacement {
 				t.Fatalf("ReplacesCurrent = %t, want %t", got.ReplacesCurrent, test.wantReplacement)
 			}
-			if test.wantVariant == "" {
+			if test.wantManual {
 				if got.Candidate != nil {
 					t.Fatalf("Candidate = %#v, want nil", got.Candidate)
 				}
 				return
 			}
-			if got.Candidate == nil || got.Candidate.VariantUUID != test.wantVariant {
+			if got.Candidate == nil || got.Candidate.VariantID != test.wantVariant {
 				t.Fatalf("Candidate = %#v, want variant %q", got.Candidate, test.wantVariant)
 			}
 		})
 	}
 }
 
-func identified(candidate QualityCandidate, variant, location string, stream int) QualityCandidate {
-	candidate.VariantUUID = variant
+func identified(candidate QualityCandidate, variant domain.MediaVariantID, location string, stream int) QualityCandidate {
+	candidate.VariantID = variant
 	candidate.LocationUUID = location
 	candidate.StreamIndex = stream
 	return candidate
@@ -167,8 +171,8 @@ func identified(candidate QualityCandidate, variant, location string, stream int
 func ptrCandidate(candidate QualityCandidate) *QualityCandidate { return &candidate }
 
 func TestSelectQualityUsesLocationAndStreamTieBreakers(t *testing.T) {
-	candidate := identified(losslessCandidate(16, 44100), "same", "loc-b", 8)
-	selected := identified(losslessCandidate(16, 44100), "same", "loc-a", 9)
+	candidate := identified(losslessCandidate(16, 44100), domain.MediaVariantID{1}, "loc-b", 8)
+	selected := identified(losslessCandidate(16, 44100), domain.MediaVariantID{1}, "loc-a", 9)
 	got := SelectQuality([]QualityCandidate{candidate, selected}, nil)
 	if got.Candidate == nil || got.Candidate.LocationUUID != "loc-a" {
 		t.Fatalf("selected candidate = %#v, want location loc-a", got.Candidate)

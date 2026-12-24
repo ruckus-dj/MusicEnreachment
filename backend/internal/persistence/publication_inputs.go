@@ -93,8 +93,7 @@ type PublicationAudioInput struct {
 	WorkID                uuid.UUID                    `json:"work_id"`
 	RootID                uuid.UUID                    `json:"root_id"`
 	LocationID            uuid.UUID                    `json:"location_id"`
-	MediaVariantID        uuid.UUID                    `json:"media_variant_id"`
-	SourceSHA256          string                       `json:"source_sha256,omitempty"`
+	MediaVariantID        domain.MediaVariantID        `json:"media_variant_id"`
 	ProbeResultID         uuid.UUID                    `json:"probe_result_id"`
 	ConfiguredRootPath    string                       `json:"configured_root_path"`
 	InventoryRootPath     string                       `json:"inventory_root_path"`
@@ -369,17 +368,35 @@ func (input PublicationInputs) SupportsExecution() bool {
 	return input.Version == PublicationInputsVersion && input.QualityPolicyVersion == publication.QualityPolicyVersion && input.ManualLyrics == nil && (input.AutomaticLyricsRetry == nil || input.IntentKind == "rewrite" && input.Rewrite != nil)
 }
 
+// A zero digest is valid, but the frozen selector must be explicitly present.
+func (input *PublicationAudioInput) UnmarshalJSON(raw []byte) error {
+	type audioFields PublicationAudioInput
+	var wire struct {
+		audioFields
+		MediaVariantID *domain.MediaVariantID `json:"media_variant_id"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	decoder.UseNumber()
+	if err := decoder.Decode(&wire); err != nil {
+		return err
+	}
+	if wire.MediaVariantID == nil {
+		return errors.New("publication audio requires media_variant_id")
+	}
+	*input = PublicationAudioInput(wire.audioFields)
+	input.MediaVariantID = *wire.MediaVariantID
+	return nil
+}
+
 func (input PublicationAudioInput) Validate() error {
 	if input.ApprovedAssociationID != nil && *input.ApprovedAssociationID == uuid.Nil {
 		return errors.New("approved publication source association must not be empty")
 	}
-	if input.WorkID == uuid.Nil || input.RootID == uuid.Nil || input.LocationID == uuid.Nil || input.MediaVariantID == uuid.Nil || input.ProbeResultID == uuid.Nil {
+	if input.WorkID == uuid.Nil || input.RootID == uuid.Nil || input.LocationID == uuid.Nil || input.ProbeResultID == uuid.Nil {
 		return fmt.Errorf("work, root, location, canonical media variant and probe result selectors are required")
 	}
-	var digest domain.MediaVariantID
-	if input.SourceSHA256 != "" && digest.UnmarshalText([]byte(input.SourceSHA256)) != nil {
-		return errors.New("publication source SHA-256 must be lowercase hexadecimal")
-	}
+
 	if !filepath.IsAbs(input.ConfiguredRootPath) || !filepath.IsAbs(input.InventoryRootPath) {
 		return fmt.Errorf("configured and inventory root paths must be absolute paths")
 	}

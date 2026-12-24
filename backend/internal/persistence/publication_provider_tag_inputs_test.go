@@ -135,6 +135,12 @@ func TestPublicationProviderTagRefreshPathOnly(t *testing.T) {
 			current.SourceProbeResultID = &probe
 		}
 		got, probeID, err := publicationResultSource(t.Context(), nil, input, &current)
+		if source == nil {
+			if err != ErrPublicationAdmissionConflict {
+				t.Fatalf("missing source was not rejected: %v", err)
+			}
+			continue
+		}
 		if err != nil || !sameOptionalUUID(probeID, current.SourceProbeResultID) || string(got) != string(source) || (got == nil) != (source == nil) {
 			t.Fatalf("path-only refresh source = %x, %v, want %x", got, err, source)
 		}

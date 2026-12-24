@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -218,9 +219,9 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 	if decision.Version != 1 || decision.GroupID == uuid.Nil || decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID == uuid.Nil || decision.SelectedRelease.ProviderReleaseKey == "" || len(decision.Assignments) == 0 {
 		return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: persisted decision is not a valid unique assignment")
 	}
-	seen := make(map[uuid.UUID]bool, len(decision.Assignments))
+	seen := make(map[domain.MediaVariantID]bool, len(decision.Assignments))
 	for _, assignment := range decision.Assignments {
-		if assignment.FileMemberID == uuid.Nil || assignment.ProviderTrackID == uuid.Nil || assignment.Medium < 1 || assignment.Position < 1 || seen[assignment.FileMemberID] {
+		if assignment.ProviderTrackID == uuid.Nil || assignment.Medium < 1 || assignment.Position < 1 || seen[assignment.FileMemberID] {
 			return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: persisted assignment is invalid")
 		}
 		seen[assignment.FileMemberID] = true
@@ -303,7 +304,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 			return nil, fmt.Errorf("apply matching evaluation: reactivate retained release artists: %w", err)
 		}
 	}
-	memberByID := make(map[uuid.UUID]IncomingMatchMemberFence, len(group.Members))
+	memberByID := make(map[domain.MediaVariantID]IncomingMatchMemberFence, len(group.Members))
 	for _, member := range group.Members {
 		memberByID[member.FileMemberID] = member
 	}
@@ -1252,11 +1253,11 @@ func optionalOrigin(origin string, manual bool) any {
 	return origin
 }
 
-func attachAutomaticTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.UUID, origin string, metadataResultID ...*uuid.UUID) error {
+func attachAutomaticTrackSource(ctx context.Context, tx bun.Tx, trackID uuid.UUID, variantID domain.MediaVariantID, origin string, metadataResultID ...*uuid.UUID) error {
 	return attachTrackSource(ctx, tx, trackID, variantID, materializationAuthority{method: "automatic", decisionOrigin: &origin}, metadataResultID...)
 }
 
-func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.UUID, authority materializationAuthority, metadataResultID ...*uuid.UUID) error {
+func attachTrackSource(ctx context.Context, tx bun.Tx, trackID uuid.UUID, variantID domain.MediaVariantID, authority materializationAuthority, metadataResultID ...*uuid.UUID) error {
 	var sourceMetadataResultID *uuid.UUID
 	if len(metadataResultID) > 0 {
 		sourceMetadataResultID = metadataResultID[0]

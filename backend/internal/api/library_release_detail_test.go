@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -49,7 +51,7 @@ func TestLibraryReleaseDetailHTTP(t *testing.T) {
 			ID: positionID, LocalTrackID: trackID, Medium: 1, Position: 2, Title: "Song", Metadata: json.RawMessage(`{}`), MetadataVersion: 3,
 			RecordingProviderLinks: []persistence.LibraryCatalogProviderLink{{ProviderCode: "musicbrainz", ProviderKey: "recording-key", Method: "automatic"}},
 			Sources: []persistence.LibraryTrackSourceDetail{{
-				MediaVariantID: uuid.New(), Selected: true,
+				MediaVariantID: domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString()))), Selected: true,
 				Locations: []persistence.LibrarySourceLocationDetail{{Observation: json.RawMessage(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","sample_rate":"44100","bits_per_raw_sample":"16","bit_rate":"1411200"}]}`)}},
 			}},
 			Publication: &persistence.LibraryPositionPublication{

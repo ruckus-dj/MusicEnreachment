@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
@@ -30,7 +31,7 @@ type collectionTestProviderIdentityLink struct {
 type collectionTestTrackSourceDecision struct {
 	ID                     uuid.UUID
 	TrackID                uuid.UUID
-	MediaVariantID         uuid.UUID
+	MediaVariantID         domain.MediaVariantID
 	Selected               bool
 	Compatible             bool
 	Method                 string
@@ -51,7 +52,7 @@ func newCollectionTestRepository(db *bun.DB) *collectionTestRepository {
 // Automatic decisions cannot replace a manual decision; selection remains false
 // unless the caller explicitly asks to select this row.
 func (repository *collectionTestRepository) upsertTrackSourceDecision(ctx context.Context, decision collectionTestTrackSourceDecision) error {
-	if decision.TrackID == uuid.Nil || decision.MediaVariantID == uuid.Nil {
+	if decision.TrackID == uuid.Nil {
 		return fmt.Errorf("upsert track source: track and media variant are required")
 	}
 	if decision.ID == uuid.Nil {
@@ -98,8 +99,8 @@ func (repository *collectionTestRepository) upsertTrackSourceDecision(ctx contex
 
 // removeTrackSourceDecision deletes an association only when the caller's
 // decision authority permits it. Manual rows require a manual removal.
-func (repository *collectionTestRepository) removeTrackSourceDecision(ctx context.Context, trackID, mediaVariantID uuid.UUID, method string) error {
-	if trackID == uuid.Nil || mediaVariantID == uuid.Nil {
+func (repository *collectionTestRepository) removeTrackSourceDecision(ctx context.Context, trackID uuid.UUID, mediaVariantID domain.MediaVariantID, method string) error {
+	if trackID == uuid.Nil {
 		return fmt.Errorf("remove track source: track and media variant are required")
 	}
 	if method != "manual" && method != "automatic" {

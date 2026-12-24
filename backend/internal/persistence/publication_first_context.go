@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -29,7 +30,6 @@ type FirstPublicationSource struct {
 	AssociationID                   uuid.UUID
 	Selected                        bool
 	Input                           PublicationAudioInput
-	CanonicalSourceSHA256           []byte `json:"-"`
 	AnalysedMetadata                *PublicationAnalysedMetadata
 	Quality                         PersistedAudioFacts
 	ChannelLayout                   string
@@ -1491,25 +1491,24 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	// Candidate sources must still point at inventory's current location and
 	// have successful probe provenance for that exact variant.
 	var rows []struct {
-		AssociationID      uuid.UUID        `bun:"association_id,type:uuid"`
-		MetadataResultID   *uuid.UUID       `bun:"metadata_result_id,type:uuid,nullzero"`
-		MetadataTags       json.RawMessage  `bun:"metadata_tags,type:jsonb,nullzero"`
-		MetadataProperties json.RawMessage  `bun:"metadata_properties,type:jsonb,nullzero"`
-		WinningResultID    uuid.UUID        `bun:"winning_result_id,type:uuid"`
-		Selected           bool             `bun:"selected"`
-		AutomaticSettled   bool             `bun:"automatic_settled"`
-		ProbeResultID      uuid.UUID        `bun:"probe_result_id,type:uuid"`
-		RootID             uuid.UUID        `bun:"root_id,type:uuid"`
-		LocationID         uuid.UUID        `bun:"location_id,type:uuid"`
-		WorkID             uuid.UUID        `bun:"work_id,type:uuid"`
-		VariantID          uuid.UUID        `bun:"variant_id,type:uuid"`
-		Configured         string           `bun:"configured_path"`
-		Inventory          string           `bun:"inventory_path"`
-		Relative           string           `bun:"relative_path"`
-		Size               int64            `bun:"size_bytes"`
-		MTime              time.Time        `bun:"mtime"`
-		Variant            MediaProbeResult `bun:"embed:variant__"`
-		CanonicalSourceSHA []byte           `bun:"canonical_source_sha256"`
+		AssociationID      uuid.UUID             `bun:"association_id,type:uuid"`
+		MetadataResultID   *uuid.UUID            `bun:"metadata_result_id,type:uuid,nullzero"`
+		MetadataTags       json.RawMessage       `bun:"metadata_tags,type:jsonb,nullzero"`
+		MetadataProperties json.RawMessage       `bun:"metadata_properties,type:jsonb,nullzero"`
+		WinningResultID    uuid.UUID             `bun:"winning_result_id,type:uuid"`
+		Selected           bool                  `bun:"selected"`
+		AutomaticSettled   bool                  `bun:"automatic_settled"`
+		ProbeResultID      uuid.UUID             `bun:"probe_result_id,type:uuid"`
+		RootID             uuid.UUID             `bun:"root_id,type:uuid"`
+		LocationID         uuid.UUID             `bun:"location_id,type:uuid"`
+		WorkID             uuid.UUID             `bun:"work_id,type:uuid"`
+		VariantID          domain.MediaVariantID `bun:"variant_id,type:bytea"`
+		Configured         string                `bun:"configured_path"`
+		Inventory          string                `bun:"inventory_path"`
+		Relative           string                `bun:"relative_path"`
+		Size               int64                 `bun:"size_bytes"`
+		MTime              time.Time             `bun:"mtime"`
+		Variant            MediaProbeResult      `bun:"embed:variant__"`
 	}
 	var rejected struct {
 		UnavailableRoots int `bun:"unavailable_roots"`
@@ -1542,14 +1541,14 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	}
 	err := tx.NewRaw(`SELECT ts.id AS association_id, ts.source_metadata_result_id AS metadata_result_id, mr.observed_tags AS metadata_tags, mr.properties AS metadata_properties, mr.winning_result_id,
 		 ts.selected, (ts.decision_method='automatic' AND p.execution_operation_id IS NULL) AS automatic_settled,
-		 p.success_probe_result_id AS probe_result_id, identity_variant.source_sha256 AS canonical_source_sha256,
+		 p.success_probe_result_id AS probe_result_id,
 		r.id AS root_id, l.id AS location_id, w.id AS work_id, i.media_variant_id AS variant_id,
 		w.configured_path, w.inventory_path, w.relative_path, l.size_bytes, l.mtime,
 		v.id AS "variant__id", v.size_bytes AS "variant__size_bytes", v.analysis_policy_version AS "variant__analysis_policy_version",
 		v.ffprobe_version AS "variant__ffprobe_version", v.ffprobe_json AS "variant__ffprobe_json", v.observed_tags AS "variant__observed_tags",
 		v.inspected_at AS "variant__inspected_at", v.applied_operation_id AS "variant__applied_operation_id", v.audio_stream_count AS "variant__audio_stream_count"
-		FROM track_source ts LEFT JOIN media_metadata_result mr ON mr.id=ts.source_metadata_result_id JOIN media_variant identity_variant ON identity_variant.id=ts.media_variant_id
-		JOIN source_work_variant_identity i ON i.media_variant_id=identity_variant.id JOIN source_analysis_work w ON w.id=i.work_id
+		FROM track_source ts LEFT JOIN media_metadata_result mr ON mr.id=ts.source_metadata_result_id JOIN media_variant identity_variant ON identity_variant.source_sha256=ts.media_variant_id
+		JOIN source_work_variant_identity i ON i.media_variant_id=identity_variant.source_sha256 JOIN source_analysis_work w ON w.id=i.work_id
 		JOIN source_location l ON l.id=w.current_location_id AND l.id=w.location_id AND l.source_root_id=w.source_root_id
 		JOIN source_root r ON r.id=w.source_root_id
 		JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded' AND p.success_probe_result_id IS NOT NULL
@@ -1580,7 +1579,6 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		selection := PublicationSourceSelection{RootID: row.RootID, LocationID: row.LocationID, WorkID: row.WorkID, MediaVariantID: row.VariantID, ConfiguredPath: row.Configured, InventoryPath: row.Inventory, RelativePath: row.Relative, SizeBytes: row.Size, MTime: row.MTime}
 		input := PublicationAudioInput{
 			RootID: row.RootID, LocationID: row.LocationID, WorkID: row.WorkID, MediaVariantID: row.VariantID,
-			SourceSHA256:  hex.EncodeToString(row.CanonicalSourceSHA),
 			ProbeResultID: row.ProbeResultID, ConfiguredRootPath: row.Configured, InventoryRootPath: row.Inventory,
 			RelativePath: row.Relative, SizeBytes: row.Size, MTime: row.MTime,
 		}
@@ -1626,7 +1624,6 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 			streamInput.AudioFacts = facts
 			*result = append(*result, FirstPublicationSource{
 				Selection: selection, AssociationID: row.AssociationID, Selected: row.Selected, Input: streamInput, AnalysedMetadata: clonePublicationAnalysedMetadata(analysed), Quality: facts, StreamTitle: stream.Title, StreamLanguage: stream.Language,
-				CanonicalSourceSHA256:           append([]byte(nil), row.CanonicalSourceSHA...),
 				ChannelLayout:                   stream.ChannelLayout,
 				RequiresExplicitStreamSelection: len(streams) > 1, AudioStreamCount: len(streams),
 			})

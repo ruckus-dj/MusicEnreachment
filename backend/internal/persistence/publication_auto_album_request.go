@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -54,10 +55,10 @@ type publicationAutoProviderEdition struct {
 // PublicationAutoAlbumSource is the exact association and inventory source
 // accepted for one position, not any source that later appears on its track.
 type PublicationAutoAlbumSource struct {
-	WorkID         uuid.UUID `json:"work_id"`
-	LocationID     uuid.UUID `json:"location_id"`
-	MediaVariantID uuid.UUID `json:"media_variant_id"`
-	TrackSourceID  uuid.UUID `json:"track_source_id"`
+	WorkID         uuid.UUID             `json:"work_id"`
+	LocationID     uuid.UUID             `json:"location_id"`
+	MediaVariantID domain.MediaVariantID `json:"media_variant_id"`
+	TrackSourceID  uuid.UUID             `json:"track_source_id"`
 }
 
 type PublicationAutoAlbumRequest struct {

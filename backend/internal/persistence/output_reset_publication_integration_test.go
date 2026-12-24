@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -63,10 +64,10 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, position, epoch, generation); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, position, epoch, generation); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?,?,?)`, position, uuid.New(), epoch, generation, uuid.New(), uuid.New()); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id) VALUES (?,'manual',?,?,?,?,?)`, position, uuid.New(), epoch, generation, uuid.New(), domain.MediaVariantID{1}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id) VALUES (?, ?, decode(repeat('ab',32),'hex'), 'track.flac', 'track.flac', 'file', ?)`, claimID, epoch, position); err != nil {
@@ -243,13 +244,13 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 		t.Fatalf("retained local position = %d, %v", retainedPositions, err)
 	}
 	newGeneration := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES (?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, position, got, newGeneration); err != nil {
+	if _, err := db.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?, ?, ?, 'track.flac', '{}', '{}', '{}', '{}', 1, now())`, position, got, newGeneration); err != nil {
 		t.Fatalf("republish after reset: %v", err)
 	}
 	var created bool
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		created, err = compareAndSetPositionSourceAuthorityTx(ctx, tx, nil, PositionSourceAuthority{PositionID: position, Mode: "automatic", Revision: uuid.New(), PublicationEpoch: got, PublicationGeneration: newGeneration, SourceLocationID: uuid.New(), MediaVariantID: uuid.New()})
+		created, err = compareAndSetPositionSourceAuthorityTx(ctx, tx, nil, PositionSourceAuthority{PositionID: position, Mode: "automatic", Revision: uuid.New(), PublicationEpoch: got, PublicationGeneration: newGeneration, SourceLocationID: uuid.New(), MediaVariantID: domain.MediaVariantID{1}})
 		return err
 	}); err != nil || !created {
 		t.Fatalf("establish authority after reset: created=%t err=%v", created, err)

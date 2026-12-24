@@ -20,7 +20,7 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 	}
 	// Use the same digest row as SHA promotion and fingerprint arbitration.
 	// It also protects the first insertion, when no metadata row exists yet.
-	if err := tx.NewRaw(`SELECT id FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(uuid.UUID)); err != nil {
+	if err := tx.NewRaw(`SELECT 1 FROM media_variant WHERE source_sha256=? FOR NO KEY UPDATE`, digest).Scan(ctx, new(int)); err != nil {
 		return nil, fmt.Errorf("upsert canonical source metadata: lock source digest: %w", err)
 	}
 	var candidateDigest []byte

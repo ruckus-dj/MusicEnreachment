@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -201,11 +203,11 @@ func TestLibraryCatalogAvailabilityFiltersForwardObservedIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	variantID := uuid.New()
+	variantID := domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 	releaseID := uuid.New()
 	repository := &libraryCatalogRepositoryFixture{artist: artist, audio: []persistence.LibraryCatalogAudioCandidate{
 		{PositionID: id, RootPath: root, RelativePath: "audio", Kind: "publication"},
-		{PositionID: id, VariantID: variantID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: info.Size(), MTime: info.ModTime()},
+		{PositionID: id, VariantID: &variantID, RootPath: root, RelativePath: "audio", Kind: "source", SizeBytes: info.Size(), MTime: info.ModTime()},
 	}}
 	catalog := NewLibraryCatalog(repository)
 	// The general catalogue only needs position-level availability and keeps the

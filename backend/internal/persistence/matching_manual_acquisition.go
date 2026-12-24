@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -55,9 +56,9 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 		return nil, errors.New("manual matching release lookup does not match selected release")
 	}
 	var capturedGroup struct {
-		GroupID  uuid.UUID   `json:"group_id"`
-		Revision string      `json:"revision"`
-		Members  []uuid.UUID `json:"members"`
+		GroupID  uuid.UUID               `json:"group_id"`
+		Revision string                  `json:"revision"`
+		Members  []domain.MediaVariantID `json:"members"`
 	}
 	if json.Unmarshal(plan.GroupContext, &capturedGroup) != nil || capturedGroup.GroupID != groupID || capturedGroup.Revision != expectedGroupRevision || len(capturedGroup.Members) == 0 {
 		return nil, ErrIncomingMatchConflict
@@ -219,7 +220,7 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 		}
 		if expectedEvaluationRevision != nil {
 			var evaluated []IncomingMatchMemberFence
-			if err := tx.NewRaw(`SELECT file_member_id,work_id,source_sha256 FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &evaluated); err != nil || len(evaluated) == 0 || !sameManualMemberFences(evaluated, captured) {
+			if err := tx.NewRaw(`SELECT file_member_id,work_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &evaluated); err != nil || len(evaluated) == 0 || !sameManualMemberFences(evaluated, captured) {
 				return ErrIncomingMatchConflict
 			}
 		}
@@ -362,22 +363,19 @@ func readManualAdmissionEvaluation(ctx context.Context, tx bun.Tx, groupID uuid.
 // currentManualMatchingMembers resolves the exact active ready scope captured by
 // the admission fence. Persisted member rows supply readiness and the existing
 // work/SHA fence; members hidden as dormant are never part of this scope.
-func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.UUID, activeMembers []uuid.UUID) ([]IncomingMatchMemberFence, error) {
-	active := make(map[uuid.UUID]bool, len(activeMembers))
+func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.UUID, activeMembers []domain.MediaVariantID) ([]IncomingMatchMemberFence, error) {
+	active := make(map[domain.MediaVariantID]bool, len(activeMembers))
 	for _, memberID := range activeMembers {
-		if memberID == uuid.Nil {
-			return nil, ErrIncomingMatchConflict
-		}
 		active[memberID] = true
 	}
 	if len(active) == 0 || len(active) != len(activeMembers) {
 		return nil, ErrIncomingMatchConflict
 	}
 	var members []struct {
-		FileMemberID uuid.UUID `bun:"variant_id"`
-		Ready        bool      `bun:"ready"`
+		FileMemberID domain.MediaVariantID `bun:"variant_id"`
+		Ready        bool                  `bun:"ready"`
 	}
-	if err := tx.NewRaw(`SELECT variant_id,ready FROM incoming_group_member WHERE group_id=? ORDER BY variant_id FOR SHARE`, groupID).Scan(ctx, &members); err != nil || len(members) == 0 {
+	if err := tx.NewRaw(`SELECT variant_id,ready FROM incoming_group_member WHERE group_id=? AND variant_id IN (?) ORDER BY variant_id FOR SHARE`, groupID, bun.List(activeMembers)).Scan(ctx, &members); err != nil || len(members) == 0 {
 		return nil, ErrIncomingMatchConflict
 	}
 	scope := IncomingMatchGroupEvaluation{GroupID: groupID}
@@ -403,7 +401,7 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 				capture.RootID == uuid.Nil || capture.LocationID == uuid.Nil || capture.ConfiguredPath == "" || capture.InventoryPath != capture.ConfiguredPath || capture.RelativePath == "" {
 				continue
 			}
-			if capture.SourceSHA256 != nil && (capture.MediaVariantID == nil || *capture.MediaVariantID != member.FileMemberID) {
+			if !capture.VariantID.Equal(&member.FileMemberID) || !capture.MediaVariantID.Equal(&member.FileMemberID) {
 				return nil, ErrIncomingMatchConflict
 			}
 			if current == nil || capture.LocationID.String() < current.LocationID.String() {
@@ -413,7 +411,7 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 		if current == nil {
 			return nil, ErrIncomingMatchConflict
 		}
-		result = append(result, IncomingMatchMemberFence{FileMemberID: member.FileMemberID, WorkID: current.WorkID, SourceSHA256: current.SourceSHA256})
+		result = append(result, IncomingMatchMemberFence{FileMemberID: member.FileMemberID, WorkID: current.WorkID})
 		delete(active, member.FileMemberID)
 	}
 	if len(active) != 0 {
@@ -430,8 +428,8 @@ func sameManualMemberFences(left, right []IncomingMatchMemberFence) bool {
 		// A replacement work is equivalent only for an identified variant.
 		// The live work is still checked against the exact saved locations.
 		a, b := left[index], right[index]
-		if a.FileMemberID != b.FileMemberID || !a.SourceSHA256.Equal(b.SourceSHA256) ||
-			a.WorkID == uuid.Nil || b.WorkID == uuid.Nil || (a.WorkID != b.WorkID && a.SourceSHA256 == nil) {
+		if a.FileMemberID != b.FileMemberID ||
+			a.WorkID == uuid.Nil || b.WorkID == uuid.Nil {
 			return false
 		}
 	}

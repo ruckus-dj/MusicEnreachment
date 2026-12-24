@@ -20,7 +20,7 @@ func publicationReconciliationAudioUpgradeRequired(
 	authority PositionSourceAuthority,
 	format publication.AudioPublicationFormat,
 ) (bool, string, error) {
-	if authority.Revision == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.MediaVariantID == uuid.Nil || authority.PositionID != current.PositionID || authority.PublicationEpoch != current.Epoch || authority.PublicationGeneration != current.Generation {
+	if authority.Revision == uuid.Nil || authority.SourceLocationID == uuid.Nil || authority.PositionID != current.PositionID || authority.PublicationEpoch != current.Epoch || authority.PublicationGeneration != current.Generation {
 		return false, "", fmt.Errorf("reconcile publication audio: source authority is stale: %w", ErrPublicationAdmissionConflict)
 	}
 	switch authority.Mode {
@@ -65,7 +65,7 @@ func publicationReconciliationAudioUpgradeRequired(
 			continue
 		}
 		candidates = append(candidates, publication.QualityCandidate{
-			VariantUUID:  source.Selection.MediaVariantID.String(),
+			VariantID:    source.Selection.MediaVariantID,
 			LocationUUID: source.Selection.LocationID.String(),
 			StreamIndex:  source.Quality.StreamIndex,
 			Lossless:     source.Quality.Lossless,

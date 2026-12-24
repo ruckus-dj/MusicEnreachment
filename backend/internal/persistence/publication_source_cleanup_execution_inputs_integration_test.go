@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -116,7 +118,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		name, query string
 		argument    any
 	}{
-		{"source digest", `UPDATE source_cleanup_item SET source_snapshot=jsonb_set(source_snapshot,'{source_sha256}',to_jsonb(repeat('ab',32))) WHERE operation_id=?`, admitted.OperationID},
+		{"source digest", `UPDATE source_cleanup_item SET source_snapshot=jsonb_set(source_snapshot,'{media_variant_id}',to_jsonb(repeat('ab',32))) WHERE operation_id=?`, admitted.OperationID},
 		{"source size", `UPDATE source_location SET size_bytes=size_bytes+1 WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
 		{"source mtime", `UPDATE source_location SET mtime=mtime+interval '1 microsecond' WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
 		{"source root unavailable", `UPDATE source_root SET status='unavailable',safe_error='source unavailable' WHERE id IN (SELECT source_root_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
@@ -165,7 +167,10 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		t.Fatalf("baseline foreign publication holds = %d, want 0", baselineHolds)
 	}
 	err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var rootID, locationID, workID, variant uuid.UUID
+		var rootID uuid.UUID
+		var locationID uuid.UUID
+		var workID uuid.UUID
+		var variant domain.MediaVariantID
 		var configuredPath, inventoryPath, relativePath string
 		var size int64
 		var mtime time.Time
@@ -319,8 +324,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	) SELECT 1 FROM fixture_position`, borrowerPositionID, request.PositionID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		VALUES (?,?,?,'borrower.flac','{}','{}','{}','{}',1,now())`, borrowerPositionID, f.guard.Epoch, borrowerGeneration).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'borrower.flac','{}','{}','{}','{}',1,now())`, borrowerPositionID, f.guard.Epoch, borrowerGeneration).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	assessment, err := repo.ReadPublicationSourceCleanupAssessment(ctx, borrowerPositionID)
@@ -461,7 +465,10 @@ func insertMatchingLocalRecheckSourceProtection(t *testing.T, ctx context.Contex
 	if _, err := db.ExecContext(ctx, `INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot) VALUES (?,?,'waiting',now(),'{"version":1}'::jsonb)`, recheckID, applyOperationID); err != nil {
 		t.Fatal(err)
 	}
-	var work, location, root, variant uuid.UUID
+	var work uuid.UUID
+	var location uuid.UUID
+	var root uuid.UUID
+	var variant domain.MediaVariantID
 	var rootPath, relativePath string
 	if err := db.NewRaw(`SELECT o.work_id,o.source_location_id,o.source_root_id,l.media_variant_id,w.configured_path,w.relative_path
 		FROM source_cleanup_owner o JOIN source_location l ON l.id=o.source_location_id
@@ -472,7 +479,7 @@ func insertMatchingLocalRecheckSourceProtection(t *testing.T, ctx context.Contex
 	if overlappingRoot {
 		// The durable veto survives pruned inventory rows; use distinct IDs
 		// retained from the overlapping inventory, not the cleanup owner's IDs.
-		work, location, root, variant = uuid.New(), uuid.New(), uuid.New(), uuid.New()
+		work, location, root, variant = uuid.New(), uuid.New(), uuid.New(), domain.MediaVariantID(sha256.Sum256([]byte(uuid.NewString())))
 		relativePath = filepath.ToSlash(filepath.Join(filepath.Base(rootPath), filepath.FromSlash(relativePath)))
 		rootPath = filepath.Dir(rootPath)
 		if _, err := db.ExecContext(ctx, `INSERT INTO source_root(id,configured_path,display_name,processing_mode) VALUES (?,?,'overlapping root','in_place')`, root, rootPath); err != nil {

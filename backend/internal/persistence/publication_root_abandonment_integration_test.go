@@ -236,7 +236,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 		SourceAuthority: PublicationSourceAuthority{
 			Present: true, PositionID: authority.PositionID, Mode: authority.Mode, Revision: authority.Revision,
 			PublicationEpoch: authority.PublicationEpoch, PublicationGeneration: authority.PublicationGeneration,
-			SourceLocationID: input.Audio.LocationID, MediaVariantID: input.Audio.MediaVariantID,
+			SourceLocationID: input.Audio.LocationID, MediaVariantID: &input.Audio.MediaVariantID,
 		},
 		Association:     PublicationRepublishAssociation{ID: uuid.New(), LocationID: input.Audio.LocationID, MediaVariantID: input.Audio.MediaVariantID},
 		Lyrics:          PublicationRepublishLyrics{State: "value", Origin: "manual", Text: lyricsText, SHA256: testAssetDigest(lyricsText)},
@@ -265,7 +265,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 		rootID, rootPath, input.Audio.InventoryRootPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, variantID, input.Audio.SizeBytes); err != nil {
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, variantID, input.Audio.SizeBytes); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,?,?,?,1,'audio',?)`,

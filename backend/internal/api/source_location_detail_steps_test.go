@@ -6,17 +6,18 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 func TestSourceLocationDetailResponseIncludesPersistedAnalysisSteps(t *testing.T) {
 	calculatedAt := time.Date(2026, time.October, 5, 12, 0, 0, 0, time.UTC)
 	operationID := uuid.New()
-	canonicalID, selectedID := uuid.New(), uuid.New()
+	canonicalID, selectedID := domain.MediaVariantID{1}, uuid.New()
 	activeVersion := "1.6.0"
 	detail := service.SourceLocationDetail{
 		RootID: uuid.New(), LocationID: uuid.New(),
-		MediaVariantID: &canonicalID, SelectedProbeVariantID: &selectedID,
+		MediaVariantID: &canonicalID, SelectedProbeResultID: &selectedID,
 		ActiveFPCalcVersion: &activeVersion,
 		Steps: []service.SourceAnalysisStepDetail{
 			{
@@ -48,7 +49,7 @@ func TestSourceLocationDetailResponseIncludesPersistedAnalysisSteps(t *testing.T
 	if fingerprint == nil || fingerprint.Version != "1.6.1" || fingerprint.VersionBanner != "fpcalc version 1.6.1" || fingerprint.ParserContractVersion != 1 || fingerprint.AppliedOperationID != operationID {
 		t.Fatalf("fingerprint provenance = %#v", fingerprint)
 	}
-	if response.ActiveFPCalcVersion == nil || *response.ActiveFPCalcVersion != "1.6.0" || response.SelectedProbeVariantID == nil || *response.SelectedProbeVariantID != selectedID || response.MediaVariantID == nil || *response.MediaVariantID != canonicalID {
+	if response.ActiveFPCalcVersion == nil || *response.ActiveFPCalcVersion != "1.6.0" || response.SelectedProbeResultID == nil || *response.SelectedProbeResultID != selectedID || response.MediaVariantID == nil || *response.MediaVariantID != canonicalID {
 		t.Fatalf("active/current and canonical/selected identities = %#v", response)
 	}
 	encoded, err := json.Marshal(response)
