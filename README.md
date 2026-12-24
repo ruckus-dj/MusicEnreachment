@@ -82,11 +82,21 @@ export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PA
 pkg-config --cflags vips
 ```
 
+Select the [project Go build cache](#go-build-cache) first.
 Install locked frontend dependencies with `task frontend:install`, then run
 `task build`, `task test`, `task generate`, or the complete `task verify` from
-the repository root. Enable the hook with `pre-commit install`. The pre-commit
-hook intentionally runs the complete `task verify`; it can be split into faster
-stages later if repository growth makes that necessary.
+the repository root. Run `pre-commit install` on a fresh checkout to install
+both `pre-commit` and `pre-merge-commit`. If only the standard pre-commit
+hook is already installed, add the missing hook with
+`pre-commit install --hook-type pre-merge-commit`. Inspect existing hooks
+first and preserve custom hooks. Linked worktrees share the hooks directory.
+Every commit,
+including merges and documentation, must pass the full `task verify` through
+the standard hook, including all tests, linters and deadcode. See the
+[slot and light check rules](AGENTS.md#verification-and-coordination).
+Automatic merge commits use `pre-merge-commit`. Merges finished with
+`git commit` use `pre-commit`. The check runs even with no matching files.
+A fast-forward creates no commit.
 
 Run `task check:unused` from the repository root to check for unreachable
 Go functions (`deadcode` v0.53.0), Go `unused` findings (`golangci-lint`), and
@@ -129,6 +139,31 @@ For frontend development, `npm --prefix frontend run dev` starts Vite. Its
 `/api` and `/health` requests are proxied to a backend listening on
 `127.0.0.1:8080`, preserving the production same-origin request model without
 CORS.
+
+### Go build cache
+
+Start a dedicated project shell at the repository root. Before manual Go
+commands, Task runs or commits, select the project cache in that shell only.
+Passing an empty environment to the helper ignores any inherited `GOCACHE`.
+
+```sh
+project_cache=$(node --input-type=module -e 'import { goCacheDir } from "./tools/run-go-tests.mjs"; console.log(goCacheDir({}))') &&
+  test -n "$project_cache" && export GOCACHE="$project_cache"
+```
+
+Stop if setup fails. Worktrees with the same temporary directory share this
+cache. The Go test runner measures it with `du -sk` before and after tests.
+Above 12 GiB it clears the entire selected build cache, even an explicit
+`GOCACHE`. Failed measurements skip cleanup. Manual Go commands and the final
+build can grow the cache beyond that threshold.
+
+Periodically, for example monthly, the owner can inspect the machine's shared
+build cache in a separate shell outside the project with no project overrides.
+Check `go env GOCACHE`, confirm the path belongs to the owner, and measure it
+with `du -sh` on that path. If space is needed and all Go users and jobs are
+idle, the owner can run `go clean -cache` there and recheck usage. Leave module
+caches and other users' data alone. Never automate this with a background job
+or clean the shared cache from the project.
 
 ### Application schema baseline
 
