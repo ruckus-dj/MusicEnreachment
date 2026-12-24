@@ -1,4 +1,4 @@
-package service
+package catalog
 
 import (
 	"fmt"
@@ -9,8 +9,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
 type MatchingRetrievalCandidate = domain.MatchingRetrievalCandidate
@@ -26,16 +26,9 @@ type matchingRetrievalSourceFile struct {
 	fields map[string][]string
 }
 
-// MatchingArtistFit averages one full-value comparison per captured file.
-// Missing artist fields are excluded, and all source values are concatenated
-// before comparison (never individually maximized).
-func MatchingArtistFit(captured []persistence.MatchingAcquisitionCapturedMember, artistCredit string) (float64, bool, error) {
-	return persistence.MatchingCapturedArtistFit(captured, artistCredit)
-}
-
 // matchingRetrievalSourceFiles decodes the frozen capture once so every
 // candidate is compared against identical source evidence.
-func matchingRetrievalSourceFiles(captured []persistence.MatchingAcquisitionCapturedMember) ([]matchingRetrievalSourceFile, error) {
+func matchingRetrievalSourceFiles(captured []domain.CatalogMember) ([]matchingRetrievalSourceFile, error) {
 	files := make([]matchingRetrievalSourceFile, 0, len(captured))
 	seenFiles := make(map[uuid.UUID]struct{}, len(captured))
 	for _, member := range captured {
@@ -46,11 +39,11 @@ func matchingRetrievalSourceFiles(captured []persistence.MatchingAcquisitionCapt
 			return nil, fmt.Errorf("matching retrieval capture contains duplicate member id %q", member.MemberID)
 		}
 		seenFiles[member.MemberID] = struct{}{}
-		tags, err := member.EffectiveTags()
+		tags, err := tagencoding.CatalogTags(member)
 		if err != nil {
 			return nil, fmt.Errorf("decode captured metadata for matching retrieval: %w", err)
 		}
-		fields := matchingSourceFields(tags)
+		fields := SourceFields(tags)
 		fields["date"], fields["catalog_number"] = policy.ReleaseRankHints(tags)
 		files = append(files, matchingRetrievalSourceFile{id: member.MemberID, fields: fields})
 	}

@@ -100,7 +100,7 @@ func (p *liveProbe) compare(
 			}
 		}
 		sources = append(sources, items)
-		ids, err := service.RankRecoveryCandidates(input.Intent.CapturedMembers, sources...)
+		ids, err := mbcatalog.RankRecoveryCandidates(input.Intent.CapturedMembers, sources...)
 		if err != nil {
 			return err
 		}

@@ -35,15 +35,15 @@ func (service *MatchingLocalCatalogSnapshotService) CalculateLayout(
 		return MatchingLocalLayoutStage{}, err
 	}
 	stage, err := CalculateMatchingLayoutStage(
-		ctx, captures, candidates.Shortlist, persistence.ProviderMatchingSnapshot{Releases: candidates.Releases}, nil, nil, threshold,
+		ctx, captures, candidates, nil, threshold,
 	)
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
 	return MatchingLocalLayoutStage{
 		Stage:        stage,
-		HeaderDigest: candidates.Evidence.HeaderDigest,
-		ReleaseIDs:   candidates.Evidence.ReleaseIDs,
-		LayoutDigest: candidates.Evidence.LayoutDigest,
+		HeaderDigest: candidates.Local.HeaderDigest,
+		ReleaseIDs:   candidates.Local.ReleaseIDs,
+		LayoutDigest: candidates.Local.LayoutDigest,
 	}, nil
 }

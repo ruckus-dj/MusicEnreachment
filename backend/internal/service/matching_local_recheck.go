@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -91,8 +92,8 @@ type matchingLocalRecheckPublicationPreparer interface {
 // never applies a layout.
 type matchingLocalRecheckMusicBrainzRetriever interface {
 	ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error)
-	RetrieveMatchingLocalRecheckMusicBrainzAtSource(context.Context, []persistence.IncomingGroupingCapture, float64, persistence.AutomaticFallbackProviderSource) (MatchingLocalRecheckMusicBrainzRetrieval, error)
-	ResumeMatchingLocalRecheckMusicBrainz(context.Context, persistence.AutomaticFallbackProviderSource, []persistence.IncomingGroupingCapture, MatchingLocalRecheckRetrievalResult) (MatchingLocalRecheckMusicBrainzRetrieval, error)
+	RetrieveMatchingLocalRecheckMusicBrainzAtSource(context.Context, []persistence.IncomingGroupingCapture, float64, persistence.AutomaticFallbackProviderSource) (catalog.Candidates, error)
+	ResumeMatchingLocalRecheckMusicBrainz(context.Context, persistence.AutomaticFallbackProviderSource, []persistence.IncomingGroupingCapture, MatchingLocalRecheckRetrievalResult) (catalog.Candidates, error)
 }
 
 // MatchingLocalRecheckService advances due Local matching rechecks. The
@@ -242,7 +243,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 			return errors.New("unknown Local matching recheck retrieval failure")
 		}
 	}
-	var retrieval MatchingLocalRecheckMusicBrainzRetrieval
+	var retrieval catalog.Candidates
 	var result MatchingLocalRecheckRetrievalResult
 	if err = json.Unmarshal(handoff.Retrieval, &result); err != nil {
 		err = fmt.Errorf("%w: invalid durable retrieval", ErrMatchingLocalRecheckMusicBrainzIncomplete)
@@ -276,7 +277,7 @@ func validateLocalRecheckContinuationOwner(target *persistence.MatchingLocalRech
 	return nil
 }
 
-func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *persistence.MatchingLocalRecheckTarget, retrieval MatchingLocalRecheckMusicBrainzRetrieval) error {
+func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *persistence.MatchingLocalRecheckTarget, retrieval catalog.Candidates) error {
 	if len(retrieval.Evidence) == 0 {
 		// A no-result without accepted provider evidence cannot retire the veto:
 		// settlement must be able to revalidate that exact evidence later.
@@ -293,9 +294,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	input := MatchingLayoutRecheckInput{
 		AuthorityMode:           "automatic",
 		Captures:                target.Captures,
-		MusicBrainzShortlist:    retrieval.Shortlist,
-		MusicBrainzSnapshot:     retrieval.Snapshot,
-		MusicBrainzSearchKeys:   retrieval.SearchKeys,
+		MusicBrainz:             retrieval,
 		CurrentLocal:            target.Local,
 		CurrentLocalAssignments: target.Assignments,
 		Threshold:               target.Threshold,
@@ -316,7 +315,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		if err != nil {
 			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 		}
-		if err := decision.Validate(target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Snapshot.Releases); err != nil {
+		if err := decision.Validate(target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Layouts); err != nil {
 			return errors.Join(fmt.Errorf("validate MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 		}
 		return service.apply(ctx, *target, retrieval.Evidence, decision)
@@ -451,7 +450,7 @@ func matchingLocalRecheckWitness(target persistence.MatchingLocalRecheckTarget) 
 	return MatchingLocalRecheckTargetWitness{Threshold: threshold, LocalDigest: target.LocalDigest, CaptureDigest: target.CaptureDigest}, nil
 }
 
-func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {
+func matchingLocalRecheckRetrievalResult(retrieval catalog.Candidates) MatchingLocalRecheckRetrievalResult {
 	return MatchingLocalRecheckRetrievalResult{
 		Recovery:                     retrieval.Recovery,
 		AlbumFirst:                   retrieval.AlbumFirst,
@@ -461,7 +460,7 @@ func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrai
 		Shortlist:                    retrieval.Shortlist,
 		CacheKeys:                    retrieval.CacheKeys,
 		SearchKeys:                   retrieval.SearchKeys,
-		SearchScores:                 retrieval.Snapshot.SearchScores,
+		SearchScores:                 retrieval.SearchScores,
 		NoResult:                     retrieval.NoResult,
 		Reason:                       retrieval.Reason,
 	}

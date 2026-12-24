@@ -8,9 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -30,7 +30,7 @@ func (evaluator *MatchingEvaluationService) PrepareManualReleaseLookup(
 	var prepared PreparedMatchingEvaluation
 	if snapshot.RequestID == uuid.Nil || snapshot.RunID == uuid.Nil || snapshot.GroupID == uuid.Nil ||
 		snapshot.SelectedReleaseMBID == uuid.Nil || snapshot.LookupOperationID == uuid.Nil ||
-		snapshot.CacheKey != "release-lookup:"+strings.ToLower(snapshot.SelectedReleaseMBID.String()) ||
+		snapshot.CacheKey != mbcatalog.LookupKey("release", snapshot.SelectedReleaseMBID.String()) ||
 		snapshot.Pending || len(snapshot.AcceptedPayloadSHA256) != sha256.Size*2 {
 		return prepared, fmt.Errorf("manual matching lookup is not accepted")
 	}

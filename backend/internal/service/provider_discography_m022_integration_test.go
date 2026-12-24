@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -177,13 +178,13 @@ func TestM022ForcedDiscographyVerificationPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		response := persistence.ProviderSuccessfulResponse{
-			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 0, 100)},
+			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 			FetchedAt: time.Now(), Payload: []byte(fmt.Sprintf(`{"release-count":%d,"release-offset":0,"releases":[%s]}`, len(keys), strings.Join(raw, ","))), Graph: graph,
 		}
 		progress := persistence.ArtistDiscographyProgress{Total: len(keys), ReleaseKeys: keys}
 		if fail {
 			// A mismatched page must not replace the previously completed snapshot.
-			response.Ticket.CacheKey = artistReleaseBrowseCacheKey(artist, 100, 100)
+			response.Ticket.CacheKey = mbcatalog.ArtistReleaseBrowseKey(artist, 100, 100)
 			if err := cache.ApplySuccessfulDiscographyPage(ctx, response, owner, artist, progress, 0, claim); err == nil {
 				t.Fatal("invalid page accepted")
 			}
@@ -240,7 +241,7 @@ func TestM022ForcedDiscographyVerificationPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstPage := persistence.ProviderSuccessfulResponse{
-		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 0, 100)},
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 		FetchedAt: time.Now(), Payload: []byte(fmt.Sprintf(`{"release-count":101,"release-offset":0,"releases":[%s]}`, strings.Join(raw, ","))), Graph: graph,
 	}
 	if err := cache.ApplySuccessfulDiscographyPage(ctx, firstPage, owner, artist, persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: keys}, 0, claim); err != nil {
@@ -253,7 +254,7 @@ func TestM022ForcedDiscographyVerificationPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	nextPage := persistence.ProviderSuccessfulResponse{
-		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 100, 100)},
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 100, 100)},
 		FetchedAt: time.Now(), Payload: []byte(`{"release-count":101,"release-offset":100,"releases":[` + duplicateRaw + `]}`), Graph: duplicateGraph,
 	}
 	if err := cache.ApplySuccessfulDiscographyPage(ctx, nextPage, owner, artist, persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: append(keys, keys[0])}, 100, claim); err == nil {
@@ -339,7 +340,7 @@ func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstPage := persistence.ProviderSuccessfulResponse{
-		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: oldSource.ID, ProviderID: oldSource.ProviderID, ConfigurationIdentity: oldConfig.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 0, 100)},
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: oldSource.ID, ProviderID: oldSource.ProviderID, ConfigurationIdentity: oldConfig.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 		FetchedAt: time.Now(), Payload: []byte(fmt.Sprintf(`{"release-count":101,"release-offset":0,"releases":[%s]}`, strings.Join(raw, ","))), Graph: graph,
 	}
 	if err := cache.ApplySuccessfulDiscographyPage(ctx, firstPage, oldOwner, artist, persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: keys}, 0, oldClaim); err != nil {
@@ -366,7 +367,7 @@ func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	response := persistence.ProviderSuccessfulResponse{
-		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: oldSource.ID, ProviderID: oldSource.ProviderID, ConfigurationIdentity: oldConfig.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 100, 100)},
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: oldSource.ID, ProviderID: oldSource.ProviderID, ConfigurationIdentity: oldConfig.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 100, 100)},
 		FetchedAt: time.Now(), Payload: []byte(`{"release-count":101,"release-offset":100,"releases":[` + lastRaw + `]}`), Graph: lastGraph,
 	}
 	allKeys := append(keys, lastID)
@@ -429,7 +430,7 @@ func TestM022ExpiredDiscographyLeaseFencesOldOwnerPostgreSQL(t *testing.T) {
 		t.Fatalf("old claim=%+v err=%v", old, err)
 	}
 	response := persistence.ProviderSuccessfulResponse{
-		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 0, 100)},
+		Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 		FetchedAt: time.Now(), Payload: []byte(`{"release-count":0,"release-offset":0,"releases":[]}`),
 	}
 	progress := persistence.ArtistDiscographyProgress{Total: 0, ReleaseKeys: []string{}}

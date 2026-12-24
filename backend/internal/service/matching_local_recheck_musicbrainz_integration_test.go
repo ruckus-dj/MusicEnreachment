@@ -90,7 +90,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), members, domain.Default)
+			result, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, members, domain.Default)
 			if err != nil || result.NoResult || len(result.Shortlist) != 1 || result.Shortlist[0] != known {
 				t.Fatalf("direct release retrieval: result=%+v err=%v", result, err)
 			}
@@ -103,7 +103,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 				t.Fatalf("HTTP counts: hits=%d misses=%d albums=%d recordings=%d",
 					lookupHits.Load(), lookupMisses.Load(), albumSearches.Load(), recordingSearches.Load())
 			}
-			if len(result.SearchKeys) != 0 || len(result.Snapshot.SearchScores) != 0 {
+			if len(result.SearchKeys) != 0 || len(result.SearchScores) != 0 {
 				t.Fatalf("album-first created search scoring evidence: %+v", result)
 			}
 			continuation := matchingLocalRecheckRetrievalResult(result)
@@ -199,7 +199,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
-		result, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), members, domain.Default)
+		result, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, members, domain.Default)
 		if err != nil {
 			t.Fatalf("retrieval %d: %v", i, err)
 		}
@@ -215,7 +215,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exhausted, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), members, domain.Default)
+	exhausted, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, members, domain.Default)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,16 +243,16 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 
 	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567"]}`)
-	recovered, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), persistence.MatchingMembersFromCaptures(captures), domain.Default)
+	recovered, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, persistence.MatchingMembersFromCaptures(captures), domain.Default)
 	if err != nil {
 		t.Fatalf("recovery after empty artist search: %v", err)
 	}
 	if recovered.NoResult || recovered.Recovery == nil || len(recovered.Shortlist) != 1 || recovered.Shortlist[0] != release {
 		t.Fatalf("unexpected recovery shortlist: %+v", recovered)
 	}
-	if len(recovered.Snapshot.Releases) != 1 || len(recovered.Snapshot.Releases[0].Tracks) != 1 ||
-		recovered.Snapshot.Releases[0].Tracks[0].RecordingTitle != "Direct Song" {
-		t.Fatalf("recovery missing direct recording: %+v", recovered.Snapshot.Releases)
+	if len(recovered.Layouts) != 1 || len(recovered.Layouts[0].Tracks) != 1 ||
+		recovered.Layouts[0].Tracks[0].RecordingTitle != "Direct Song" {
+		t.Fatalf("recovery missing direct recording: %+v", recovered.Layouts)
 	}
 	saved := matchingLocalRecheckRetrievalResult(recovered)
 	saved.Owner = &MatchingLocalRecheckContinuationOwner{RecheckID: uuid.New(), Due: time.Now()}
@@ -283,8 +283,8 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Errorf("resume recovered shortlist: %v (search scores: %+v)", err, restored.SearchScores)
 	} else if len(resumed.Shortlist) != 1 || resumed.Shortlist[0] != release ||
-		len(resumed.Snapshot.Releases) != 1 || len(resumed.Snapshot.Releases[0].Tracks) != 1 ||
-		resumed.Snapshot.Releases[0].Tracks[0].RecordingTitle != "Direct Song" {
+		len(resumed.Layouts) != 1 || len(resumed.Layouts[0].Tracks) != 1 ||
+		resumed.Layouts[0].Tracks[0].RecordingTitle != "Direct Song" {
 		t.Errorf("resume did not restore shortlist: %+v", resumed)
 	}
 	if requests.Load() != requestCount {
@@ -300,7 +300,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	}
 
 	searchCount := recordingSearches.Load()
-	repeated, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), persistence.MatchingMembersFromCaptures(captures), domain.Default)
+	repeated, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, persistence.MatchingMembersFromCaptures(captures), domain.Default)
 	if err != nil {
 		t.Fatalf("recovery with cached recording ISRC: %v", err)
 	}
@@ -314,7 +314,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	captures[0].Tags = []byte(`{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567","USABC1234568"]}`)
-	mixed, err := runCatalog(ctx, fetch.musicBrainzCatalog(scope), persistence.MatchingMembersFromCaptures(captures), domain.Default)
+	mixed, err := fetch.musicBrainzCatalog(scope).Candidates(ctx, persistence.MatchingMembersFromCaptures(captures), domain.Default)
 	if err != nil || mixed.Recovery == nil || recordingSearches.Load() != searchCount+1 {
 		t.Fatalf("expected one search for the missing code: %v", err)
 	}

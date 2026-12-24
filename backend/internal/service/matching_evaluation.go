@@ -12,6 +12,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -871,7 +872,7 @@ func renderMatchingGroupResult(
 	fileEvidence := make([]map[string]any, 0, len(members))
 	for _, member := range members {
 		file := findIncomingFile(snapshot.Grouping.Files, member.FileMemberID)
-		fields := matchingSourceFields(file.Tags)
+		fields := catalog.SourceFields(file.Tags)
 		keys := snapshot.SearchKeysByFile[member.FileMemberID]
 		fileEvidence = append(fileEvidence, map[string]any{
 			"file_member_id":          member.FileMemberID,

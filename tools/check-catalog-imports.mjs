@@ -6,9 +6,12 @@ const graph = execFileSync("go", [
 ], { cwd: "backend", encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 
 const providers = ["providers/local", "providers/musicbrainz"];
+const catalogs = ["catalog/local", "catalog/musicbrainz"];
 const required = new Map([
-  ["app", [...providers, "service", "jobs"]],
+  ["app", [...providers, "catalog/local", "service", "jobs"]],
   ["matching", ["domain"]],
+  ["catalog", ["domain"]],
+  ...catalogs.map(name => [name, ["catalog", "domain"]]),
   ...providers.map(name => [name, ["domain"]]),
 ]);
 
@@ -20,12 +23,15 @@ for (const line of graph.trim().split(/\r?\n/)) {
     if (!direct.has(root + target)) throw new Error(`${name} must import ${target}`);
   }
   required.delete(name);
+  if (/^jobs(\/|$)/.test(name) && [...direct].some(dep => dep.startsWith(root + "catalog/"))) {
+    throw new Error(name + " must deliver through service");
+  }
 
   for (const dep of dependencies.split(" ")) {
     const internal = dep.startsWith(root) ? dep.slice(root.length) : "";
     if (/^(domain|matching|matchingfit)(\/|$)/.test(name)) {
       if (/^(database\/sql|net\/http)$|^github\.com\/(uptrace\/bun|riverqueue|jackc\/pgx)(\/|$)/.test(dep)
-        || /^(app|api|jobs|persistence|providers|service)(\/|$)/.test(internal)
+        || /^(app|api|catalog|jobs|persistence|providers|service)(\/|$)/.test(internal)
         || (name === "domain" && internal)) {
         throw new Error(`${name} depends on ${dep}`);
       }
@@ -35,6 +41,22 @@ for (const line of graph.trim().split(/\r?\n/)) {
     }
     if (name.startsWith("providers/") && internal.startsWith("providers/") &&
         name.split("/")[1] !== internal.split("/")[1]) {
+      throw new Error(`${name} depends on ${dep}`);
+    }
+    if (/^(service|jobs)(\/|$)/.test(name) && /^catalog\/local(\/|$)/.test(internal)) {
+      throw new Error(name + " must receive the Local catalog from app");
+    }
+    if ((name === "catalog" || /^catalog\/local(\/|$)/.test(name)) &&
+        (internal === "persistence" || /^integrations\/musicbrainz(\/|$)/.test(internal))) {
+      throw new Error(`${name} depends on ${dep}`);
+    }
+    if (/^catalog(\/|$)/.test(name)) {
+      if (/^(app|api|jobs|service)(\/|$)/.test(internal) ||
+          (/^(catalog|providers)\//.test(internal) && internal.split("/")[1] !== name.split("/")[1])) {
+        throw new Error(`${name} depends on ${dep}`);
+      }
+    }
+    if (/^(persistence|providers)(\/|$)/.test(name) && /^catalog(\/|$)/.test(internal)) {
       throw new Error(`${name} depends on ${dep}`);
     }
     if ((name.startsWith("providers/") || name === "persistence/catalogdb") &&

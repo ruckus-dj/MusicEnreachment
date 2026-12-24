@@ -26,9 +26,9 @@ func recheckLocalGlobal(
 
 	var tied bool
 	stage, err := calculateMatchingLayoutUniverse(
-		ctx, input.Captures, input.MusicBrainzShortlist, input.MusicBrainzSnapshot.Releases, input.Threshold,
+		ctx, input.Captures, input.MusicBrainz.Shortlist, input.MusicBrainz.Layouts, input.Threshold,
 		func() ([]MatchingInput, error) {
-			return BuildLayoutMatchingInputs(input.Captures, input.MusicBrainzSnapshot, nil, input.MusicBrainzAcoustIDScores)
+			return scoreCatalog(ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores)
 		},
 		func(ctx context.Context, group MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
 			if !reviewTies {

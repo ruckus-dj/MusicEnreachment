@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	shared "github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -15,7 +17,7 @@ import (
 
 // acceptedStages consumes the detached receipt and hydrated projection of
 // each durable stage. A later stage cannot repair a missing earlier witness.
-func acceptedStages(stages []persistence.CurrentFallbackStageInput) (Candidates, error) {
+func acceptedStages(ctx context.Context, stages []persistence.CurrentFallbackStageInput) (shared.Candidates, error) {
 	keys := make([]string, 0)
 	releases := make([]catalogdb.MatchingRelease, 0)
 	releaseIndex := make(map[string]int)
@@ -25,25 +27,28 @@ func acceptedStages(stages []persistence.CurrentFallbackStageInput) (Candidates,
 		expected := make(map[string]bool, len(stageKeys))
 		for _, key := range stageKeys {
 			if expected[key] {
-				return Candidates{}, fmt.Errorf("repeated fallback stage release %q", key)
+				return shared.Candidates{}, fmt.Errorf("repeated fallback stage release %q", key)
 			}
 			expected[key] = true
 		}
 		for _, release := range stage.Projection.Releases {
 			key := release.ProviderKey
 			if !expected[key] {
-				return Candidates{}, fmt.Errorf("unexpected or repeated hydrated fallback stage release %q", key)
+				return shared.Candidates{}, fmt.Errorf("unexpected or repeated hydrated fallback stage release %q", key)
 			}
 			delete(expected, key)
 			if !release.Complete {
-				return Candidates{}, ErrCacheMiss
+				return shared.Candidates{}, ErrCacheMiss
 			}
 			if index, exists := releaseIndex[key]; exists {
 				if release.ID != releases[index].ID {
-					return Candidates{}, fmt.Errorf("inconsistent hydrated fallback release identity %q", key)
+					return shared.Candidates{}, fmt.Errorf("inconsistent hydrated fallback release identity %q", key)
 				}
 				firstStage[key] = min(firstStage[key], stage.Index)
 				continue
+			}
+			if release.CatalogID == uuid.Nil {
+				release.CatalogID = stage.Projection.Source.ProviderID
 			}
 			releaseIndex[key] = len(releases)
 			firstStage[key] = stage.Index
@@ -51,10 +56,24 @@ func acceptedStages(stages []persistence.CurrentFallbackStageInput) (Candidates,
 			releases = append(releases, release)
 		}
 		if len(expected) != 0 {
-			return Candidates{}, ErrCacheMiss
+			return shared.Candidates{}, ErrCacheMiss
 		}
 	}
-	return Candidates{Shortlist: keys, Releases: releases, Evidence: Retrieval{FirstStage: firstStage}}, nil
+	// Stages are independently frozen. A shared recording key can have
+	// different accepted facts in two editions.
+	result := shared.Candidates{Shortlist: keys, Layouts: releases, FirstStage: firstStage}
+	reader := catalogdb.SnapshotReader{ProviderCode: "musicbrainz"}
+	for i := range releases {
+		if err := ctx.Err(); err != nil {
+			return shared.Candidates{}, err
+		}
+		graph, err := reader.LoadReleases(uuid.Nil, releases[i:i+1], domain.ReleaseMatching())
+		if err != nil {
+			return shared.Candidates{}, err
+		}
+		result.Releases = append(result.Releases, graph[0])
+	}
+	return result, nil
 }
 
 type CanonicalReader interface {
@@ -119,7 +138,7 @@ func ArtistSnapshot(ctx context.Context, reader CanonicalReader, catalog *persis
 	return data, nil
 }
 
-func RankDiscography(rank Ranker, members []persistence.MatchingAcquisitionCapturedMember, ids []string, entities []persistence.MatchingCanonicalEntity) ([]string, error) {
+func RankDiscography(members []persistence.MatchingAcquisitionCapturedMember, ids []string, entities []persistence.MatchingCanonicalEntity) ([]string, error) {
 	releases := make([]persistence.MatchingCanonicalEntity, 0, len(ids))
 	for _, entity := range entities {
 		if entity.Ref.Kind == "release" {
@@ -133,7 +152,7 @@ func RankDiscography(rank Ranker, members []persistence.MatchingAcquisitionCaptu
 	if err := ValidateHeaderKeys(ids, headers); err != nil {
 		return nil, err
 	}
-	return rank(members, headers)
+	return shared.RankMatchingReleaseShortlist(members, headers)
 }
 
 // Plan selects the same route for initial admission and Local rechecks.

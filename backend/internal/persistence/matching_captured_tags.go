@@ -1,7 +1,6 @@
 package persistence
 
 import (
-	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -49,20 +48,10 @@ func matchingAdmissionMembers(target automaticArtistTargetCapture, ready []Incom
 	return members
 }
 
-// EffectiveTags projects the saved report onto the raw observation.
-func (member MatchingAcquisitionCapturedMember) EffectiveTags() (map[string][]string, error) {
-	var tags map[string][]string
-	if err := json.Unmarshal(member.Tags, &tags); err != nil {
-		return nil, fmt.Errorf("decode captured matching tags: %w", err)
-	}
-	effective, _, err := tagencoding.ProjectSaved(tags, member.TagEncoding)
-	return effective, err
-}
-
 func MatchingCapturedTagSets(members []MatchingAcquisitionCapturedMember) ([]map[string][]string, error) {
 	tagSets := make([]map[string][]string, 0, len(members))
 	for _, member := range members {
-		tags, err := member.EffectiveTags()
+		tags, err := tagencoding.CatalogTags(member)
 		if err != nil {
 			return nil, err
 		}

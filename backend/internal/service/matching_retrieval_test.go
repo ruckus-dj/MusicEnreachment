@@ -13,11 +13,11 @@ func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 		matchingRetrievalMember(`{"ALBUMARTIST":["Alpha","Beta"]}`),
 		matchingRetrievalMember(`{"TITLE":["No artist"]}`),
 	}
-	fit, available, err := MatchingArtistFit(captured, "Alpha Beta")
+	fit, available, err := persistence.MatchingCapturedArtistFit(captured, "Alpha Beta")
 	if err != nil || !available || fit < 0.7 {
 		t.Fatalf("full artist fit = %v, available=%v, err=%v", fit, available, err)
 	}
-	fit, available, err = MatchingArtistFit(captured, "Alpha")
+	fit, available, err = persistence.MatchingCapturedArtistFit(captured, "Alpha")
 	if err != nil || !available || fit >= 1 {
 		t.Fatalf("artist fit must not maximize individual values: %v, available=%v, err=%v", fit, available, err)
 	}
@@ -25,11 +25,11 @@ func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 	member.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
 		{"key":"ARTIST","index":0,"original":"Unrelated","replacement":"Alpha Beta"}
 	]}}`)
-	fallback, available, err := MatchingArtistFit([]persistence.MatchingAcquisitionCapturedMember{member}, "Alpha Beta")
+	fallback, available, err := persistence.MatchingCapturedArtistFit([]persistence.MatchingAcquisitionCapturedMember{member}, "Alpha Beta")
 	if err != nil || !available || fallback != 1 {
 		t.Fatalf("ARTIST fallback fit = %v, available=%v, err=%v", fallback, available, err)
 	}
-	if _, available, err := MatchingArtistFit([]persistence.MatchingAcquisitionCapturedMember{
+	if _, available, err := persistence.MatchingCapturedArtistFit([]persistence.MatchingAcquisitionCapturedMember{
 		matchingRetrievalMember(`{"TITLE":["No artist"]}`),
 	}, "Alpha"); err != nil || available {
 		t.Fatalf("missing artist evidence should be unavailable, err=%v", err)

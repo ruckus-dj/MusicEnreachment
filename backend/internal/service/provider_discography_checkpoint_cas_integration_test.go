@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -80,7 +81,7 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 						t.Fatal(err)
 					}
 					response := persistence.ProviderSuccessfulResponse{
-						Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 0, 100)},
+						Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 						FetchedAt: time.Now(), Payload: []byte(fmt.Sprintf(`{"release-count":1,"release-offset":0,"releases":[%s]}`, raw)), Graph: graph,
 					}
 					progress := persistence.ArtistDiscographyProgress{Total: 1, ReleaseKeys: []string{release}}

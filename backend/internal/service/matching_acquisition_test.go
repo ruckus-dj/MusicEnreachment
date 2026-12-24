@@ -139,20 +139,3 @@ type matchingAcquisitionRiverFixture struct{}
 func (matchingAcquisitionRiverFixture) InsertTx(context.Context, *sql.Tx, river.JobArgs, *river.InsertOpts) (*rivertype.JobInsertResult, error) {
 	return nil, nil
 }
-
-func TestAcceptedArtistResponseRequiresOwnedReceipt(t *testing.T) {
-	runID, requestID := uuid.New(), uuid.New()
-	key := "artist-search:0:100:artist"
-	repository := &matchingAcquisitionRepositoryFixture{}
-	service := NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
-	payload := []byte(`{"artists":[]}`)
-	repository.acceptArtistResponse(uuid.New(), "provider_artist_search", key, payload)
-	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err == nil {
-		t.Fatal("another request's receipt satisfied the requested response")
-	}
-	repository.acceptArtistResponse(requestID, "provider_artist_search", key, payload)
-	service = NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
-	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err != nil {
-		t.Fatalf("owned receipt unavailable after restart: %v", err)
-	}
-}

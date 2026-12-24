@@ -7,6 +7,8 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -32,10 +34,17 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		return result, fmt.Errorf("current artist calculation requires a group")
 	}
 	captures, shortlist, projection := input.ScoringCaptures, input.Witness.ReleaseIDs, input.Projection
+	membersForCatalog := persistence.MatchingMembersFromCaptures(captures)
+	score := func(ids []string, snapshot persistence.ProviderMatchingSnapshot) ([]MatchingInput, error) {
+		accepted := mbcatalog.ArtistSelection{ReleaseIDs: ids, Projection: snapshot}
+		candidates, err := (mbcatalog.Catalog{Artist: &accepted}).Candidates(ctx, membersForCatalog, domain.CacheOnly)
+		if err != nil {
+			return nil, err
+		}
+		return scoreCatalog(ctx, captures, candidates, nil)
+	}
 	layout, err := calculateIncomingMatchingLayoutStage(ctx, captures, shortlist, projection.Releases, input.PairThreshold,
-		func() ([]MatchingInput, error) {
-			return BuildLayoutMatchingInputs(captures, projection, nil, nil)
-		})
+		func() ([]MatchingInput, error) { return score(shortlist, projection) })
 	if err != nil {
 		return result, err
 	}
@@ -44,7 +53,7 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		otherIDs, otherSnapshot := recoveryAlternatives(projection, layout.Decision.ReleaseID)
 		other, err := calculateIncomingMatchingLayoutStage(ctx, captures, otherIDs, otherSnapshot.Releases, input.PairThreshold,
 			func() ([]MatchingInput, error) {
-				return BuildLayoutMatchingInputs(captures, otherSnapshot, nil, nil)
+				return score(otherIDs, otherSnapshot)
 			})
 		if err != nil {
 			return result, err

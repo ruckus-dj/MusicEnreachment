@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -136,7 +137,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO operation
 		(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
 		VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,12,1,?,?,?)`,
-		id, source.ID, config.Identity, artistDiscographyCacheKey(artist)); err != nil {
+		id, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
 		t.Fatal(err)
 	}
 	fence := persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: 12, ExecutionEpoch: 1}
@@ -156,7 +157,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO operation
 		(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
 		VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,13,1,?,?,?)`,
-		otherID, source.ID, config.Identity, artistDiscographyCacheKey(artist)); err != nil {
+		otherID, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
 		t.Fatal(err)
 	}
 	other := persistence.ArtistDiscographyOwner{Operation: &persistence.ProviderDeliveryFence{
@@ -177,7 +178,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	ticket := persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID,
-		ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 100, 100)}
+		ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 100, 100)}
 	if err := cache.ApplySuccessfulDiscovery(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: time.Now(), Payload: []byte(`{"release-count":1,"release-offset":0,"releases":[` + string(foreignRaw) + `]}`),
 		Graph: foreignGraph,
@@ -210,7 +211,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	}
 	valid := persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: append(append([]string(nil), checkpoint.ReleaseKeys...), actualID)}
 	wrongPage := response
-	wrongPage.Ticket.CacheKey = artistReleaseBrowseCacheKey(artist, 0, 100)
+	wrongPage.Ticket.CacheKey = mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)
 	if err := cache.ApplySuccessfulDiscographyPage(ctx, wrongPage, *owner, artist, valid, 100, claim); err == nil {
 		t.Fatal("wrong page key accepted")
 	}
@@ -227,7 +228,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 			Payload: []byte(`{"release-count":102,"release-offset":100,"releases":[` + string(actualRaw) + `]}`), Graph: actualGraph}},
 		{name: "wrong limit", response: persistence.ProviderSuccessfulResponse{
 			Ticket: persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID,
-				ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(artist, 100, 50)},
+				ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 100, 50)},
 			FetchedAt: time.Now(), Payload: response.Payload, Graph: actualGraph}},
 		{name: "duplicate prior release", response: persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now(),
 			Payload: []byte(`{"release-count":101,"release-offset":100,"releases":[{"id":"00000001-0000-4000-8000-000000000000","title":"Release"}]}`), Graph: actualGraph}},
@@ -335,7 +336,7 @@ func TestArtistDiscographyResumedCursorDriftRestartsPostgreSQL(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `INSERT INTO operation
 				(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
 				VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,12,1,?,?,?)`,
-				id, source.ID, config.Identity, artistDiscographyCacheKey(artist)); err != nil {
+				id, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
 				t.Fatal(err)
 			}
 			owner := &persistence.ArtistDiscographyOwner{Operation: &persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: 12, ExecutionEpoch: 1}}

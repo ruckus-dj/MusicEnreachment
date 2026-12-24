@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	shared "github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -17,10 +18,10 @@ func (service *Catalog) retrieve(
 	ctx context.Context,
 	members []persistence.MatchingAcquisitionCapturedMember,
 	scope *Scope,
-) (Retrieval, error) {
+) (retrieval, error) {
 	tags, err := persistence.MatchingCapturedTagSets(members)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	plan, query := Plan(tags)
 	if query == "" {
@@ -28,20 +29,20 @@ func (service *Catalog) retrieve(
 	}
 	result, err := service.retrieveMatchingArtistCatalog(ctx, members, query, scope)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if result.NoResult && result.Reason == ArtistNoResults {
 		if err := service.recoverLocalSearch(ctx, scope, members, &result); err != nil {
-			return Retrieval{}, err
+			return retrieval{}, err
 		}
 	}
 	if err := sealLocalRecheckProviderRevision(&result); err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	return result, nil
 }
 
-func sealLocalRecheckProviderRevision(result *Retrieval) error {
+func sealLocalRecheckProviderRevision(result *retrieval) error {
 	if len(result.Evidence) != 1 {
 		return ErrIncomplete
 	}
@@ -53,23 +54,23 @@ func sealLocalRecheckProviderRevision(result *Retrieval) error {
 	return nil
 }
 
-func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember, query string, scope *Scope) (Retrieval, error) {
-	searchKey := fmt.Sprintf("artist-search:0:1:%s", strings.TrimSpace(query))
+func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember, query string, scope *Scope) (retrieval, error) {
+	searchKey := artistSearchKey(strings.TrimSpace(query))
 	response, err := service.Transport.SearchArtists(ctx, scope, query, 0, 1)
 	if err != nil {
-		return Retrieval{}, fmt.Errorf("search MusicBrainz artist: %w", err)
+		return retrieval{}, fmt.Errorf("search MusicBrainz artist: %w", err)
 	}
 	expected := map[string][]byte{searchKey: response.Raw}
 	artistID, err := TopArtist(response.Raw)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if artistID == "" {
 		return service.finishLocalRecheckRetrieval(ctx, nil, expected, ArtistNoResults, scope)
 	}
 	artistData, fits, err := service.matchingCatalogArtistFit(ctx, scope, members, artistID)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if !fits {
 		result, err := service.finishLocalRecheckRetrieval(ctx, nil, expected, ArtistNotFit, scope)
@@ -83,12 +84,12 @@ func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, membe
 	catalog, err := service.Transport.Discography(ctx, key, service.force)
 	if err != nil {
 		if errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, ErrInvalidArtistDiscographyEvidence) {
-			return Retrieval{}, fmt.Errorf("%w: %w", ErrIncomplete, err)
+			return retrieval{}, fmt.Errorf("%w: %w", ErrIncomplete, err)
 		}
-		return Retrieval{}, fmt.Errorf("ensure MusicBrainz artist catalog: %w", err)
+		return retrieval{}, fmt.Errorf("ensure MusicBrainz artist catalog: %w", err)
 	}
 	if catalog == nil || catalog.Key != key {
-		return Retrieval{}, fmt.Errorf("%w: artist catalog source changed", ErrIncomplete)
+		return retrieval{}, fmt.Errorf("%w: artist catalog source changed", ErrIncomplete)
 	}
 	canonicalScope := artistData.Dependencies.Scope
 	artistKey := persistence.MatchingCanonicalKey{Kind: "artist", MBID: artistID}
@@ -98,7 +99,7 @@ func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, membe
 	}
 	data, err := service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, []string{artistID})
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	missingHeaders := data.Missing
 	if service.force {
@@ -106,38 +107,38 @@ func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, membe
 	}
 	for _, missing := range missingHeaders {
 		if missing.Kind != "release" {
-			return Retrieval{}, ErrIncomplete
+			return retrieval{}, ErrIncomplete
 		}
 		if _, err := service.lookupRelease(ctx, scope, missing.MBID, false); err != nil {
-			return Retrieval{}, fmt.Errorf("look up MusicBrainz release %s: %w", missing.MBID, err)
+			return retrieval{}, fmt.Errorf("look up MusicBrainz release %s: %w", missing.MBID, err)
 		}
 	}
 	data, err = service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, []string{artistID})
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if len(data.Missing) != 0 || len(data.MissingDiscographies) != 0 || len(data.Discographies) != 1 ||
 		data.Discographies[0].Key != catalog.Key || data.Discographies[0].ContentRevision != catalog.ContentRevision ||
 		!slices.Equal(catalog.ReleaseKeys, data.Discographies[0].ReleaseKeys) ||
 		len(data.Dependencies.Entities) == 0 || len(artistData.Dependencies.Entities) != 1 || data.Dependencies.Entities[0] != artistData.Dependencies.Entities[0] {
-		return Retrieval{}, ErrIncomplete
+		return retrieval{}, ErrIncomplete
 	}
 	if len(catalog.ReleaseKeys) == 0 {
 		result, err := service.finishLocalRecheckRetrieval(ctx, nil, expected, CatalogNoResults, scope)
 		result.CanonicalDependencies = &data.Dependencies
 		return result, err
 	}
-	shortlist, err := RankDiscography(service.Rank, members, catalog.ReleaseKeys, data.Entities)
+	shortlist, err := RankDiscography(members, catalog.ReleaseKeys, data.Entities)
 	if err != nil {
-		return Retrieval{}, fmt.Errorf("rank MusicBrainz release shortlist: %w", err)
+		return retrieval{}, fmt.Errorf("rank MusicBrainz release shortlist: %w", err)
 	}
 	result, err := service.finishLocalRecheckRetrieval(ctx, shortlist, expected, "", scope)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	snapshot := result.Snapshot
 	if !Compatible(&data.Dependencies, snapshot.CanonicalDependencies) {
-		return Retrieval{}, fmt.Errorf("%w: canonical shortlist changed during scoring snapshot", ErrIncomplete)
+		return retrieval{}, fmt.Errorf("%w: canonical shortlist changed during scoring snapshot", ErrIncomplete)
 	}
 	result.CanonicalScoringDependencies = snapshot.CanonicalDependencies
 	result.CanonicalDependencies = &data.Dependencies
@@ -181,7 +182,7 @@ func DiscographyHeaders(catalog *persistence.ArtistDiscographySnapshot) ([]Match
 	return headers, nil
 }
 
-func (service *Catalog) finishLocalRecheckRetrieval(ctx context.Context, shortlist []string, expected map[string][]byte, noResult string, scope *Scope) (Retrieval, error) {
+func (service *Catalog) finishLocalRecheckRetrieval(ctx context.Context, shortlist []string, expected map[string][]byte, noResult string, scope *Scope) (retrieval, error) {
 	shortlist = append([]string(nil), shortlist...)
 	sort.Strings(shortlist)
 	evidence := persistence.MatchingProviderLayoutEvidence{SchemaVersion: persistence.MatchingProviderLayoutEvidenceVersion}
@@ -199,21 +200,21 @@ func (service *Catalog) finishLocalRecheckRetrieval(ctx context.Context, shortli
 		snapshot, err = service.Cache.GetMusicBrainzMatchingSnapshot(ctx, scope.Source.Endpoint, scope.Config.Identity, nil, nil)
 	}
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if snapshot.Source.ID != scope.Source.ID || snapshot.Source.ProviderID != scope.Source.ProviderID {
-		return Retrieval{}, ErrSourceChanged
+		return retrieval{}, ErrSourceChanged
 	}
 	for _, id := range shortlist {
-		evidence.HydrationKeys = append(evidence.HydrationKeys, "release-lookup:"+id)
+		evidence.HydrationKeys = append(evidence.HydrationKeys, LookupKey("release", id))
 	}
 	evidence.ProviderSourceID, evidence.ProviderID = snapshot.Source.ID, snapshot.Source.ProviderID
 	evidence.Namespace, evidence.Endpoint = snapshot.Source.Namespace, snapshot.Source.Endpoint
 	evidence.ConfigurationIdentity, evidence.AcceptedProjectionRevision = scope.Config.Identity, snapshot.AcceptedProjectionRevision
 	evidence.ReleaseKeys = shortlist
-	return Retrieval{
-		Snapshot: snapshot, Shortlist: shortlist, CacheKeys: evidence.HydrationKeys, NoResult: noResult != "",
-		Reason: noResult, Evidence: []persistence.MatchingProviderLayoutEvidence{evidence}, Discovery: expected,
+	return retrieval{
+		Snapshot: snapshot, Discovery: expected, Candidates: shared.Candidates{Shortlist: shortlist, CacheKeys: evidence.HydrationKeys, NoResult: noResult != "",
+			Reason: noResult, Evidence: []persistence.MatchingProviderLayoutEvidence{evidence}},
 	}, nil
 }
 

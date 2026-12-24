@@ -9,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
-	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 )
 
 type matchingLocalLayoutStageRepository struct {
@@ -46,6 +47,34 @@ func (repository *matchingLocalLayoutStageRepository) ReadMatchingLocalSelection
 	}
 	result.Layouts = catalogdb.MatchingLocalSelectionSnapshot{Releases: releases, Digest: repository.digest}
 	return result, nil
+}
+
+func checkCatalogGraph(t *testing.T, provider catalog.CatalogProvider, result catalog.Candidates, code, name string) {
+	t.Helper()
+	if provider.Code() != code || provider.Name() != name || len(result.Releases) == 0 || len(result.Releases) != len(result.Shortlist) {
+		t.Fatalf("invalid %s catalog selection", code)
+	}
+	for i, release := range result.Releases {
+		if release.Key().Key != result.Layouts[i].ProviderKey {
+			t.Fatal("release detached from its evidence")
+		}
+		if _, err := release.ArtistCredits(); err != nil {
+			t.Fatal(err)
+		}
+		tracks, err := release.Tracks()
+		if err != nil || len(tracks) == 0 {
+			t.Fatalf("missing tracks: %v", err)
+		}
+		for _, track := range tracks {
+			recording, err := track.Recording()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := recording.ArtistCredits(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }
 
 func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist(t *testing.T) {
@@ -98,7 +127,7 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 		layouts: layouts,
 		digest:  "local-layout-digest",
 	}
-	provider := local.Catalog[persistence.MatchingAcquisitionCapturedMember]{Repository: repository, Rank: RankLocalHeaders}
+	provider := localcatalog.Catalog{Repository: repository}
 	service := NewMatchingLocalCatalogSnapshotService(provider)
 	stage, err := service.CalculateLayout(t.Context(), captures, 0.99)
 	if err != nil {
@@ -154,11 +183,12 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(candidates.Evidence.ReleaseIDs, rankedReleaseIDs) || len(candidates.Releases) != 10 || len(candidates.Shortlist) != 10 {
+		checkCatalogGraph(t, provider, candidates, "local", "Local")
+		if !slices.Equal(candidates.Local.ReleaseIDs, rankedReleaseIDs) || len(candidates.Releases) != 10 || len(candidates.Shortlist) != 10 {
 			t.Fatalf("mode %d: unexpected shortlist %v", mode, candidates.Shortlist)
 		}
 		for i, key := range candidates.Shortlist {
-			if key != providerKey(i+1) || candidates.Releases[i].ID != rankedReleaseIDs[i] {
+			if key != providerKey(i+1) || candidates.Releases[i].ID() != rankedReleaseIDs[i] {
 				t.Fatalf("mode %d: unexpected release for %q", mode, key)
 			}
 		}
@@ -179,8 +209,8 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	if err == nil {
 		t.Fatal("missing Local hydration returned success")
 	}
-	if len(partial.Shortlist) != 0 || len(partial.Releases) != 0 || len(partial.Evidence.ReleaseIDs) != 0 ||
-		partial.Evidence.HeaderDigest != "" || partial.Evidence.LayoutDigest != "" {
+	if len(partial.Shortlist) != 0 || len(partial.Releases) != 0 || len(partial.Local.ReleaseIDs) != 0 ||
+		partial.Local.HeaderDigest != "" || partial.Local.LayoutDigest != "" {
 		t.Fatal("failed Local hydration leaked candidates or apply evidence")
 	}
 

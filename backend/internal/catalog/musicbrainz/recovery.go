@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -16,7 +17,7 @@ import (
 func (service *Catalog) recoverLocalSearch(
 	ctx context.Context, scope *Scope,
 	members []persistence.MatchingAcquisitionCapturedMember,
-	result *Retrieval,
+	result *retrieval,
 ) error {
 	if len(result.Evidence) != 1 || len(result.Evidence[0].QueryKeys) != 1 {
 		return ErrIncomplete
@@ -32,7 +33,7 @@ func (service *Catalog) recoverLocalSearch(
 	result.SearchKeys = nil
 	result.Snapshot.SearchScores = nil
 	result.CanonicalDependencies = deps
-	evidence.QueryKeys = discovery.queryKeys()
+	evidence.QueryKeys = queryKeys(discovery)
 	if discovery.Truncated || len(discovery.Shortlist) == 0 {
 		// Incomplete discovery is not evidence for replacing an existing
 		// Local assignment. Preserve the reason, not a fictional empty page.
@@ -54,14 +55,14 @@ func (service *Catalog) recoverLocalSearch(
 	result.Snapshot = snapshot
 	result.CanonicalScoringDependencies = snapshot.CanonicalDependencies
 	for _, id := range discovery.Shortlist {
-		result.CacheKeys = append(result.CacheKeys, "release-lookup:"+id)
+		result.CacheKeys = append(result.CacheKeys, LookupKey("release", id))
 	}
 	evidence.ReleaseKeys = result.Shortlist
 	evidence.HydrationKeys = result.CacheKeys
 	return nil
 }
 
-func (d *Recovery) queryKeys() []string {
+func queryKeys(d *Recovery) []string {
 	keys := make([]string, 0, len(d.Receipts))
 	for _, receipt := range d.Receipts {
 		keys = append(keys, receipt.Key)
@@ -72,14 +73,14 @@ func (d *Recovery) queryKeys() []string {
 
 func validateRecoveryContinuation(result Continuation) error {
 	d := result.Recovery
-	if d.Version != policy.RecoveryPlanVersion || len(d.Receipts) < 2 || !strings.HasPrefix(d.Receipts[0].Key, "artist-search:0:1:") || len(result.Evidence) != 1 ||
+	if d.Version != policy.RecoveryPlanVersion || len(d.Receipts) < 2 || !isArtistSearchKey(d.Receipts[0].Key) || len(result.Evidence) != 1 ||
 		result.CanonicalDependencies == nil || len(result.SearchKeys) != 0 || len(result.SearchScores) != 0 ||
 		!slices.IsSorted(d.Shortlist) {
 		return ErrIncomplete
 	}
 	evidence := result.Evidence[0]
 	scope := result.CanonicalDependencies.Scope
-	if !slices.Equal(evidence.QueryKeys, d.queryKeys()) || scope.ProviderSourceID != evidence.ProviderSourceID ||
+	if !slices.Equal(evidence.QueryKeys, queryKeys(d)) || scope.ProviderSourceID != evidence.ProviderSourceID ||
 		scope.ConfigurationIdentity != evidence.ConfigurationIdentity || !slices.Equal(result.CacheKeys, evidence.HydrationKeys) ||
 		!slices.Equal(result.Shortlist, evidence.ReleaseKeys) {
 		return ErrIncomplete
@@ -102,7 +103,7 @@ func validateRecoveryContinuation(result Continuation) error {
 		return ErrIncomplete
 	}
 	for i, id := range d.Shortlist {
-		if result.CacheKeys[i] != "release-lookup:"+id || i > 0 && id == d.Shortlist[i-1] {
+		if result.CacheKeys[i] != LookupKey("release", id) || i > 0 && id == d.Shortlist[i-1] {
 			return ErrIncomplete
 		}
 	}
@@ -110,14 +111,9 @@ func validateRecoveryContinuation(result Continuation) error {
 }
 
 // Only the bounded selection and receipts cross the queue boundary.
-type Recovery struct {
-	Version   int                      `json:"version"`
-	Receipts  []policy.RecoveryReceipt `json:"receipts"`
-	Shortlist []string                 `json:"shortlist"`
-	Truncated bool                     `json:"truncated,omitempty"`
-}
+type Recovery = catalog.Recovery
 
-func (d *Recovery) accept(stage, key string, payload []byte, count int) {
+func accept(d *Recovery, stage, key string, payload []byte, count int) {
 	d.Receipts = append(d.Receipts, policy.RecoveryReceipt{Stage: stage, Key: key, Digest: fmt.Sprintf("%x", sha256.Sum256(payload)), Count: count})
 }
 
@@ -140,7 +136,7 @@ func (service *Catalog) discoverRecovery(
 		return nil, nil, nil
 	}
 	d := &Recovery{Version: policy.RecoveryPlanVersion}
-	d.accept("initial", initialKey, initial, 0)
+	accept(d, "initial", initialKey, initial, 0)
 	canonical := persistence.MatchingCanonicalScope{ProviderSourceID: scope.Source.ID, ConfigurationIdentity: scope.Source.ConfigurationIdentity}
 	dependencies := []persistence.MatchingCanonicalDependencies{{
 		SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
@@ -161,7 +157,7 @@ func (service *Catalog) discoverRecovery(
 			if err != nil {
 				return nil, nil, err
 			}
-			d.accept(stage.Key, "local-isrc:"+stage.Key, observed, len(plan.Candidates))
+			accept(d, stage.Key, "local-isrc:"+stage.Key, observed, len(plan.Candidates))
 			d.Receipts[len(d.Receipts)-1].MissingISRC = plan.MissingCodes[:len(plan.MissingCodes)-plan.OmittedCodes]
 			dependencies = append(dependencies, data.Dependencies)
 			var headers []MatchingReleaseHeader
@@ -221,7 +217,7 @@ func (service *Catalog) discoverRecovery(
 			return nil, nil, ErrIncomplete
 		}
 	}
-	d.Shortlist, err = RankRecoveryCandidates(service.Rank, members, sources...)
+	d.Shortlist, err = RankRecoveryCandidates(members, sources...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -258,7 +254,7 @@ func (service *Catalog) recoveryPage(
 	if len(page.Items) < min(page.Count, stage.Limit) {
 		return page, ErrIncomplete
 	}
-	d.accept(stage.Key, fmt.Sprintf("%s-search:0:%d:%s", kind, stage.Limit, query), page.Raw, len(page.Items))
+	accept(d, stage.Key, SearchKey(kind, 0, stage.Limit, query), page.Raw, len(page.Items))
 	return page, nil
 }
 
@@ -268,7 +264,7 @@ func ValidateRecoveryTarget(members []persistence.MatchingAcquisitionCapturedMem
 		return ErrIncomplete
 	}
 	query := strings.TrimSpace(policy.PlanArtistQuery(tags))
-	if query == "" || len(d.Receipts) < 2 || d.Receipts[0].Key != "artist-search:0:1:"+query {
+	if query == "" || len(d.Receipts) < 2 || d.Receipts[0].Key != artistSearchKey(query) {
 		return ErrIncomplete
 	}
 	stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)

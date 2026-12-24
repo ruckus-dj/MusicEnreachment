@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
@@ -280,14 +281,7 @@ type MatchingFallbackProviderSource struct {
 // attached to one selected group member at admission. Tags are the raw
 // observation; TagEncoding is the saved report for that same observation.
 // Later matching stages must not reread source files or metadata.
-type MatchingAcquisitionCapturedMember struct {
-	MemberID            uuid.UUID       `json:"member_id"`
-	WorkID              uuid.UUID       `json:"work_id"`
-	CaptureAnalysisID   *uuid.UUID      `json:"capture_analysis_id,omitempty"`
-	AnalysisInputSHA256 string          `json:"analysis_input_sha256,omitempty"`
-	Tags                json.RawMessage `json:"tags"`
-	TagEncoding         json.RawMessage `json:"tag_encoding,omitempty"`
-}
+type MatchingAcquisitionCapturedMember = domain.CatalogMember
 
 type MatchingAcquisitionProviderRequest struct {
 	OperationID uuid.UUID       `json:"operation_id"`

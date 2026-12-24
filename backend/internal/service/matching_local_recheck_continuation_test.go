@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -20,7 +21,7 @@ import (
 
 func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testing.T) {
 	member := uuid.New()
-	retrieval := MatchingLocalRecheckMusicBrainzRetrieval{
+	retrieval := catalog.Candidates{
 		SearchKeys: map[uuid.UUID]MatchingSearchKeys{member: {Recording: "recording-search:0:10:query"}},
 		CanonicalDependencies: &persistence.MatchingCanonicalDependencies{
 			SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion,
@@ -34,12 +35,12 @@ func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testin
 			Entities:      []persistence.MatchingCanonicalEntityRef{{Kind: "recording", MBID: "00000000-0000-0000-0000-000000000002", Absent: true}},
 			Discographies: []persistence.MatchingCanonicalDiscographyRef{},
 		},
-		Snapshot: persistence.ProviderMatchingSnapshot{SearchScores: map[string]map[string]persistence.MatchingSearchScore{
+		SearchScores: map[string]map[string]persistence.MatchingSearchScore{
 			"recording-search:0:10:query": {
 				"recording": {Value: 0, Present: true},
 				"missing":   {Present: false},
 			},
-		}},
+		},
 	}
 	encoded, err := json.Marshal(matchingLocalRecheckRetrievalResult(retrieval))
 	if err != nil {
@@ -49,8 +50,8 @@ func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testin
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(decoded.SearchScores, retrieval.Snapshot.SearchScores) {
-		t.Fatalf("scores after continuation = %#v, want %#v", decoded.SearchScores, retrieval.Snapshot.SearchScores)
+	if !reflect.DeepEqual(decoded.SearchScores, retrieval.SearchScores) {
+		t.Fatalf("scores after continuation = %#v, want %#v", decoded.SearchScores, retrieval.SearchScores)
 	}
 	if !reflect.DeepEqual(decoded.CanonicalDependencies, retrieval.CanonicalDependencies) {
 		t.Fatalf("canonical dependencies after continuation = %#v, want %#v", decoded.CanonicalDependencies, retrieval.CanonicalDependencies)
@@ -223,13 +224,13 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		source := persistence.ProviderSource{ID: scope.ProviderSourceID, ProviderID: uuid.New(), ConfigurationIdentity: scope.ConfigurationIdentity, Endpoint: musicbrainz.OfficialEndpoint}
 		pinned := &mbcatalog.Scope{Source: source}
 		pinned.Config.Identity = source.ConfigurationIdentity
-		provider := mbcatalog.Catalog{Scope: pinned, Cache: stub, Transport: stub, Rank: RankMatchingReleaseShortlist}
+		provider := mbcatalog.Catalog{Scope: pinned, Cache: stub, Transport: stub}
 		group := slices.Clone(members)
 		group[0].Tags = json.RawMessage(`{"RELEASEMBID":["10000000-0000-4000-8000-000000000001"]}`)
 		if _, err := provider.Candidates(t.Context(), group, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) || stub.calls != 0 {
 			t.Fatalf("unowned lookup: %v", err)
 		}
-		result, err := runCatalog(t.Context(), provider, group, domain.ForceRefresh)
+		result, err := provider.Candidates(t.Context(), group, domain.ForceRefresh)
 		if err != nil || !result.NoResult || len(result.AlbumFirst) != 1 || stub.calls != 1 {
 			t.Fatalf("direct miss: %+v %v", result, err)
 		}
@@ -237,12 +238,12 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
 		stub.lookupErr = musicbrainz.ErrTemporarilyUnavailable
 		failed, err := provider.Candidates(t.Context(), group, domain.ForceRefresh)
-		if !errors.Is(err, stub.lookupErr) || stub.calls != 2 || failed.Evidence.NoResult || len(failed.Evidence.AlbumFirst) != 0 {
+		if !errors.Is(err, stub.lookupErr) || stub.calls != 2 || failed.NoResult || len(failed.AlbumFirst) != 0 {
 			t.Fatalf("failed refresh produced a negative receipt or reused the previous response: %+v, %v", failed, err)
 		}
 		provider.Accepted = &accepted
 		resumed, err := provider.Candidates(t.Context(), group, domain.CacheOnly)
-		if err != nil || !resumed.Evidence.NoResult || stub.calls != 2 {
+		if err != nil || !resumed.NoResult || stub.calls != 2 {
 			t.Fatalf("resume: %+v %v", resumed, err)
 		}
 		accepted.AlbumFirst[0].Digest = fmt.Sprintf("%064x", 1)
@@ -261,7 +262,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		service := &ProviderFetchService{}
-		result, err := runCatalog(t.Context(), service.musicBrainzCatalog(&mbcatalog.Scope{Source: persistence.ProviderSource{Endpoint: musicbrainz.OfficialEndpoint}}), members, domain.Default)
+		result, err := service.musicBrainzCatalog(&mbcatalog.Scope{Source: persistence.ProviderSource{Endpoint: musicbrainz.OfficialEndpoint}}).Candidates(t.Context(), members, domain.Default)
 		if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) || result.NoResult {
 			t.Fatalf("missing query must fail without claiming an empty provider response: %+v, %v", result, err)
 		}
@@ -284,9 +285,14 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			Threshold: 0.70,
 		}
 		addEdition := func(id, title1, title2 string) {
-			input.MusicBrainzShortlist = append(input.MusicBrainzShortlist, id)
-			input.MusicBrainzSnapshot.Releases = append(input.MusicBrainzSnapshot.Releases,
+			input.MusicBrainz.Shortlist = append(input.MusicBrainz.Shortlist, id)
+			input.MusicBrainz.Layouts = append(input.MusicBrainz.Layouts,
 				matchingLayoutRecheckRelease(id, uuid.New(), uuid.New(), title1, title2))
+			var err error
+			input.MusicBrainz, err = input.MusicBrainz.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		for i := range 11 {
 			addEdition(fmt.Sprintf("a-%02d", i), "Wrong One", "Wrong Two")
@@ -317,10 +323,14 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		input.CurrentLocal.Tracks = append(input.CurrentLocal.Tracks, track)
 		input.CurrentLocalAssignments = append(input.CurrentLocalAssignments,
 			MatchingLayoutAssignment{FileMemberID: third, ProviderTrackID: localThird})
-		split := &input.MusicBrainzSnapshot.Releases[11]
+		split := &input.MusicBrainz.Layouts[11]
 		split.Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
-		input.MusicBrainzSnapshot.Releases = []catalogdb.MatchingRelease{*split}
-		input.MusicBrainzShortlist = []string{split.ProviderKey}
+		input.MusicBrainz.Layouts = []catalogdb.MatchingRelease{*split}
+		input.MusicBrainz.Shortlist = []string{split.ProviderKey}
+		input.MusicBrainz, err = input.MusicBrainz.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		input.Threshold = 1
 		result, err = recheckLocalGlobal(t.Context(), input, false)
 		if err != nil || result.Status != MatchingLayoutRecheckRetained || !result.MusicBrainz.SplitLeftovers {
@@ -377,7 +387,7 @@ func TestLocalEmptyProofsContinueToRetain(t *testing.T) {
 			target := persistence.MatchingLocalRecheckTarget{ID: uuid.New(), Next: time.Now()}
 			repo := &localContinuationRepository{target: target}
 			service := NewMatchingLocalRecheckService(repo, &ProviderFetchService{})
-			if err := service.settle(context.Background(), &target, MatchingLocalRecheckMusicBrainzRetrieval{NoResult: true, Evidence: retrieval.Evidence}); err != nil || !repo.retained {
+			if err := service.settle(context.Background(), &target, catalog.Candidates{NoResult: true, Evidence: retrieval.Evidence}); err != nil || !repo.retained {
 				t.Fatalf("retain: err=%v retained=%v", err, repo.retained)
 			}
 		})
@@ -518,18 +528,24 @@ func TestLocalDiscographyColdRecording(t *testing.T) {
 	cache := &coldDiscography{artist: uuid.NewString(), release: uuid.NewString(), recording: uuid.NewString(), source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Endpoint: musicbrainz.OfficialEndpoint, ConfigurationIdentity: "config"}}
 	scope := &mbcatalog.Scope{Source: cache.source}
 	scope.Config.Identity = cache.source.ConfigurationIdentity
-	provider := mbcatalog.Catalog{Scope: scope, Cache: cache, Transport: cache, Rank: RankMatchingReleaseShortlist}
+	provider := mbcatalog.Catalog{Scope: scope, Cache: cache, Transport: cache}
 	members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ARTIST":["Artist"]}`)}}
-	result, err := runCatalog(t.Context(), provider, members, domain.Default)
-	if err != nil || cache.calls != 1 || len(result.Snapshot.Releases) != 1 {
+	result, err := provider.Candidates(t.Context(), members, domain.Default)
+	if err != nil || cache.calls != 1 || len(result.Layouts) != 1 {
 		t.Fatalf("cold recording calls=%d err=%v", cache.calls, err)
 	}
 	accepted := matchingLocalRecheckRetrievalResult(result)
 	accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
 	provider.Accepted = &accepted
-	provider.Transport = nil
-	if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); err != nil {
+	// Keep transport available so even a conditional network fallback fails.
+	provider.Transport = struct{ mbcatalog.Transport }{}
+	resumed, err := provider.Candidates(t.Context(), members, domain.CacheOnly)
+	if err != nil {
 		t.Fatal(err)
+	}
+	checkCatalogGraph(t, provider, resumed, "musicbrainz", "MusicBrainz")
+	if !slices.Equal(resumed.Shortlist, result.Shortlist) || !reflect.DeepEqual(resumed.Evidence, result.Evidence) {
+		t.Fatal("cache-only resume changed candidates or receipts")
 	}
 	cache.calls = 0
 	if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {

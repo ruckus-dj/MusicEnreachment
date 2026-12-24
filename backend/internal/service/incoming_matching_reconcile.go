@@ -24,9 +24,7 @@ type incomingMatchingReconcileRefresher interface {
 	RefreshIfNeeded(context.Context) error
 }
 
-type incomingMatchingProviderPreparer interface {
-	PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
-}
+type incomingMatchingProviderPreparer = mbcatalog.OperationPreparer
 
 type incomingMatchingFallbackAdmission interface {
 	AdmitAutomaticFallbackMatchingRun(context.Context, persistence.RiverInserter, persistence.AutomaticFallbackMatchingAdmission) (persistence.AutomaticArtistMatchingAdmissionResult, error)
@@ -82,25 +80,23 @@ func (service *IncomingMatchingReconciliation) admitFallback(ctx context.Context
 	if err != nil {
 		return fmt.Errorf("resolve fallback provider source: %w", err)
 	}
-	plan := target.Plan
+	operation, err := target.Prepare(ctx, service.providers)
+	if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
+		return ErrIncomingMatchingReconciliationDeferred
+	}
+	if err != nil {
+		return fmt.Errorf("prepare fallback provider request: %w", err)
+	}
 	var provider persistence.MatchingProviderRequest
 	stage := "waiting_policy"
-	if len(plan.Stages) > 0 {
-		first := plan.Stages[0]
-		operation, err := mbcatalog.PrepareStage(ctx, service.providers, first)
-		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
-			return ErrIncomingMatchingReconciliationDeferred
-		}
-		if err != nil {
-			return fmt.Errorf("prepare fallback provider request: %w", err)
-		}
+	if operation != nil {
 		provider = persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
 		stage = "waiting_provider"
 	}
 	parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: stage}
 	_, err = admissions.AdmitAutomaticFallbackMatchingRun(ctx, service.river, persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID}, Provider: provider, Source: source,
-		GroupID: target.GroupID, ExpectedGroupRevision: target.GroupRevision, Plan: plan,
+		GroupID: target.GroupID, ExpectedGroupRevision: target.GroupRevision, Plan: target.Plan,
 		EventID: delivery.EventID, EventRiverJobID: delivery.RiverJobID, EventRiverAttempt: delivery.RiverAttempt,
 		EventDeliveryEpoch: delivery.Epoch, RequestGeneration: generation,
 	})

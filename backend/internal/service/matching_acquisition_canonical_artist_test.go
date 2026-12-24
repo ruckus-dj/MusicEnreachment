@@ -75,7 +75,7 @@ func TestCanonicalArtistHeaderWave(t *testing.T) {
 			if _, _, err := service.AdvanceDelivery(context.Background(), runID, 1, 1, persistence.MatchingDeliveryClaim{}, 0); err != nil {
 				t.Fatal(err)
 			}
-			var wave artistHeaderWave
+			var wave persistence.MatchingArtistHydrationOutput
 			if json.Unmarshal(repository.snapshot.Output, &wave) != nil || len(wave.Lookups) != missing || repository.snapshot.Phase != "artist_release_headers" {
 				t.Fatalf("unexpected wave: %s", repository.snapshot.Output)
 			}

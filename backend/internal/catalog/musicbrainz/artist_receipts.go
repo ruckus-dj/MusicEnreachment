@@ -31,9 +31,16 @@ type ReleaseReceipt struct {
 	PayloadSHA string    `json:"payload_sha256"`
 }
 
-func (snapshot *ArtistHydration) candidates(ctx context.Context) (Candidates, error) {
+type artistSelection struct {
+	Hydration             persistence.MatchingArtistHydrationOutput
+	Receipts              []ReleaseReceipt
+	CanonicalDependencies *persistence.MatchingCanonicalDependencies
+	Releases              []catalogdb.MatchingRelease
+}
+
+func (snapshot *ArtistHydration) candidates(ctx context.Context) (artistSelection, error) {
 	if snapshot.Read == nil {
-		return Candidates{}, ErrCacheMiss
+		return artistSelection{}, ErrCacheMiss
 	}
 	var phaseInput struct {
 		ReleaseIDs            []string                                   `json:"release_ids"`
@@ -43,38 +50,38 @@ func (snapshot *ArtistHydration) candidates(ctx context.Context) (Candidates, er
 	}
 	var phaseOutput persistence.MatchingArtistHydrationOutput
 	if json.Unmarshal(snapshot.Input, &phaseInput) != nil || json.Unmarshal(snapshot.Output, &phaseOutput) != nil {
-		return Candidates{}, fmt.Errorf("saved matching release hydration manifest is invalid")
+		return artistSelection{}, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
 	if phaseInput.CanonicalMode != "canonical_artist_v1" || phaseOutput.CanonicalMode != phaseInput.CanonicalMode ||
 		phaseInput.CanonicalDependencies == nil || len(phaseInput.ReleaseIDs) != 0 ||
 		phaseOutput.RecordingLookups != nil {
-		return Candidates{}, fmt.Errorf("unsupported or invalid canonical release hydration manifest")
+		return artistSelection{}, fmt.Errorf("unsupported or invalid canonical release hydration manifest")
 	}
 	phaseInput.ReleaseIDs = append([]string(nil), phaseInput.RankedReleaseIDs...)
 	sort.Strings(phaseInput.ReleaseIDs)
 	if len(phaseInput.ReleaseIDs) == 0 || len(phaseInput.ReleaseIDs) > persistence.MatchingReleaseShortlistLimit || len(phaseInput.ReleaseIDs) != len(phaseOutput.Lookups) {
-		return Candidates{}, fmt.Errorf("saved matching release hydration manifest is invalid")
+		return artistSelection{}, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
 	releases := make([]catalogdb.MatchingRelease, 0, len(phaseOutput.Lookups))
 	provenance := make([]ReleaseReceipt, 0, len(phaseOutput.Lookups))
 	for index, lookup := range phaseOutput.Lookups {
 		id, err := CanonicalMBID(lookup.ReleaseID)
 		if err != nil || id == uuid.Nil.String() || id != lookup.ReleaseID || id != phaseInput.ReleaseIDs[index] ||
-			(index > 0 && phaseInput.ReleaseIDs[index-1] == id) || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+id {
-			return Candidates{}, fmt.Errorf("saved matching release lookup descriptor is invalid")
+			(index > 0 && phaseInput.ReleaseIDs[index-1] == id) || lookup.RequestID == uuid.Nil || lookup.CacheKey != LookupKey("release", id) {
+			return artistSelection{}, fmt.Errorf("saved matching release lookup descriptor is invalid")
 		}
 		response, err := snapshot.Read(ctx, snapshot.RunID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
 		if err != nil {
-			return Candidates{}, err
+			return artistSelection{}, err
 		}
 		if response == nil {
-			return Candidates{}, ErrCacheMiss
+			return artistSelection{}, ErrCacheMiss
 		}
 		if err := musicbrainz.ValidateLookupPayload("release", id, response.Payload); err != nil {
-			return Candidates{}, fmt.Errorf("accepted selected release response is malformed: %w", ErrInvalidResponse)
+			return artistSelection{}, fmt.Errorf("accepted selected release response is malformed: %w", ErrInvalidResponse)
 		}
 		if _, err := canonicalSelectedReleaseDependencies(id, response); err != nil {
-			return Candidates{}, err
+			return artistSelection{}, err
 		}
 		found := false
 		for _, ref := range phaseInput.CanonicalDependencies.Entities {
@@ -84,19 +91,19 @@ func (snapshot *ArtistHydration) candidates(ctx context.Context) (Candidates, er
 			}
 		}
 		if !found {
-			return Candidates{}, fmt.Errorf("canonical release header reference is missing")
+			return artistSelection{}, fmt.Errorf("canonical release header reference is missing")
 		}
 		releases = append(releases, response.Projection.Releases[0])
 		payloadDigest := sha256.Sum256(response.Payload)
 		provenance = append(provenance, ReleaseReceipt{RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: fmt.Sprintf("%x", payloadDigest[:])})
 	}
-	return Candidates{Shortlist: phaseInput.RankedReleaseIDs, Releases: releases, Evidence: Retrieval{Hydration: phaseOutput, Receipts: provenance, CanonicalDependencies: phaseInput.CanonicalDependencies}}, nil
+	return artistSelection{Releases: releases, Hydration: phaseOutput, Receipts: provenance, CanonicalDependencies: phaseInput.CanonicalDependencies}, nil
 }
 
 // Selected receipts retain the full projection; header-only receipts cannot
 // authorize release hydration even if they refer to the same cache key.
 func canonicalSelectedReleaseDependencies(id string, receipt *persistence.MatchingArtistResponse) (*persistence.MatchingCanonicalDependencies, error) {
-	if receipt == nil || receipt.Kind != "provider_release_lookup" || receipt.CacheKey != "release-lookup:"+id ||
+	if receipt == nil || receipt.Kind != "provider_release_lookup" || receipt.CacheKey != LookupKey("release", id) ||
 		receipt.Role != "" || receipt.Canonical != nil || receipt.Projection == nil || receipt.Projection.CanonicalDependencies == nil {
 		return nil, fmt.Errorf("selected canonical release receipt is invalid")
 	}

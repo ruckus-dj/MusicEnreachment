@@ -67,7 +67,11 @@ func scoreCurrentFallbackReview(ctx context.Context, review MatchingReview, inpu
 	if len(input.Projection.Releases) != 1 || input.Projection.Releases[0].ID != selectedReleaseID {
 		return []MatchingReviewCandidate{}, nil
 	}
-	edges, err := scoreFallbackReleases(ctx, input.Captures, input.Projection.Releases)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// A discovery hit never contributes its confidence to a fallback pair.
+	edges, err := BuildLayoutMatchingInputs(input.Captures, input.Projection, nil, nil)
 	if err != nil {
 		return nil, err
 	}

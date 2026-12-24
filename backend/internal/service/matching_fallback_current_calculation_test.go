@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -18,15 +20,6 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	release := matchingLayoutIncomingRelease("release", 1, `{}`)
 	captures := []persistence.IncomingGroupingCapture{capture}
 	releases := []catalogdb.MatchingRelease{release}
-	edges, err := scoreFallbackReleases(t.Context(), captures, releases)
-	if err != nil || len(edges) != 1 {
-		t.Fatalf("score fallback: %d pairs, %v", len(edges), err)
-	}
-	edge := edges[0]
-	if edge.ReleaseScoreInput.ReleaseMusicBrainzScore != nil ||
-		edge.AssignmentInput.ReleaseMusicBrainzScore != nil || edge.AssignmentInput.RecordingMusicBrainzScore != nil {
-		t.Fatal("fallback pair scores contain provider search confidence")
-	}
 	review := MatchingReview{
 		Members: []uuid.UUID{capture.VariantID},
 		Releases: []MatchingReviewRelease{{
@@ -45,6 +38,26 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 				Hits: []persistence.MatchingFallbackUniverseHit{{ID: release.ProviderKey, Score: new(0.0)}},
 			},
 		},
+	}
+	input.Fact.Result.ReleaseIDs = []string{release.ProviderKey}
+	input.Projection.Source.ProviderID = uuid.New()
+	provider := mbcatalog.Catalog{Stages: []persistence.CurrentFallbackStageInput{{Fact: input.Fact, Projection: input.Projection}}}
+	selection, err := provider.Candidates(t.Context(), persistence.MatchingMembersFromCaptures(captures), domain.CacheOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkCatalogGraph(t, provider, selection, "musicbrainz", "MusicBrainz")
+	if selection.Releases[0].Key().ProviderID != input.Projection.Source.ProviderID {
+		t.Fatal("lost fallback provider identity")
+	}
+	edges, err := scoreCatalog(t.Context(), captures, selection, nil)
+	if err != nil || len(edges) != 1 {
+		t.Fatalf("score fallback: %d pairs, %v", len(edges), err)
+	}
+	edge := edges[0]
+	if edge.ReleaseScoreInput.ReleaseMusicBrainzScore != nil ||
+		edge.AssignmentInput.ReleaseMusicBrainzScore != nil || edge.AssignmentInput.RecordingMusicBrainzScore != nil {
+		t.Fatal("fallback pair scores contain provider search confidence")
 	}
 	candidates, err := scoreCurrentFallbackReview(t.Context(), review, input, release.ID)
 	if err != nil || len(candidates) != 1 || len(candidates[0].Positions) != 1 {

@@ -10,6 +10,7 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
 func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(t *testing.T) {
@@ -29,12 +30,12 @@ func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(first.PlannedGroups) != 1 || first.PlannedGroups[0] != second.PlannedGroups[0] {
+	if len(first.Artists) != 1 || first.Artists[0] != second.Artists[0] {
 		t.Fatalf("plans are not deterministic: %+v / %+v", first, second)
 	}
 	want := `(artist:"Björk \/ Guðmundsdóttir; Co." OR artist:"björk guðmundsdóttir co" OR artist:"bjork gudmundsdottir co" OR artist:"Second Artist" OR artist:"second artist")`
-	if first.PlannedGroups[0].Query != want {
-		t.Fatalf("query = %q, want %q", first.PlannedGroups[0].Query, want)
+	if first.Artists[0].Query != want {
+		t.Fatalf("query = %q, want %q", first.Artists[0].Query, want)
 	}
 }
 
@@ -61,12 +62,12 @@ func TestPlanIncomingMatchingReconcileFallsBackOnlyWhenAlbumArtistAbsent(t *test
 				t.Fatal(err)
 			}
 			if test.want == "" {
-				if len(plan.PlannedGroups) != 0 || len(plan.DeferredGroupIDs) != 1 || plan.DeferredGroupIDs[0] != groupID {
+				if len(plan.Artists) != 0 || len(plan.Fallbacks) != 1 || plan.Fallbacks[0].GroupID != groupID {
 					t.Fatalf("empty-album-artist result = %+v", plan)
 				}
 				return
 			}
-			if len(plan.PlannedGroups) != 1 || !strings.Contains(plan.PlannedGroups[0].Query, test.want) {
+			if len(plan.Artists) != 1 || !strings.Contains(plan.Artists[0].Query, test.want) {
 				t.Fatalf("plan = %+v, want query %q", plan, test.want)
 			}
 		})
@@ -95,8 +96,8 @@ func TestPlanIncomingMatchingReconcileSkipsManualAuthorityAndUnreadyGroups(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.PlannedGroups) != 1 || plan.PlannedGroups[0].GroupID != chosenID {
-		t.Fatalf("planned groups = %+v, want %s", plan.PlannedGroups, chosenID)
+	if len(plan.Artists) != 1 || plan.Artists[0].GroupID != chosenID {
+		t.Fatalf("planned groups = %+v, want %s", plan.Artists, chosenID)
 	}
 }
 
@@ -118,8 +119,8 @@ func TestPlanIncomingMatchingReconcilePlansEveryEligibleGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.PlannedGroups) != 2 || plan.PlannedGroups[0].GroupID != firstID || plan.PlannedGroups[1].GroupID != secondID {
-		t.Fatalf("planned groups = %+v, want ordered groups %s, %s", plan.PlannedGroups, firstID, secondID)
+	if len(plan.Artists) != 2 || plan.Artists[0].GroupID != firstID || plan.Artists[1].GroupID != secondID {
+		t.Fatalf("planned groups = %+v, want ordered groups %s, %s", plan.Artists, firstID, secondID)
 	}
 }
 
@@ -140,7 +141,7 @@ func TestPlanIncomingMatchingReconcileUsesSelectedCaptureAcrossLocations(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan.PlannedGroups) != 1 || !strings.Contains(plan.PlannedGroups[0].Query, `artist:"Selected artist"`) {
+	if len(plan.Artists) != 1 || !strings.Contains(plan.Artists[0].Query, `artist:"Selected artist"`) {
 		t.Fatalf("plan = %+v, want selected metadata", plan)
 	}
 }
@@ -175,7 +176,8 @@ func TestPlanIncomingMatchingFallbackUsesFiniteTypedStagesAndWholeTagValues(t *t
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},
 		MemberCaptures: map[uuid.UUID][]persistence.IncomingGroupingCapture{memberID: {capture}},
 	}}}
-	plans, err := PlanIncomingMatchingFallbacks(snapshot)
+	initial, err := PlanIncomingMatchingReconcile(snapshot)
+	plans := initial.Fallbacks
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,7 +207,8 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	snapshot := fallbackSnapshot(groupID, memberID, `{"ALBUM":["only album"]}`)
 	assertAlbumOnly := func() {
 		t.Helper()
-		plans, err := PlanIncomingMatchingFallbacks(snapshot)
+		initial, err := PlanIncomingMatchingReconcile(snapshot)
+		plans := initial.Fallbacks
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,11 +238,11 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(artist.PlannedGroups) != 0 {
+		if len(artist.Artists) != 0 {
 			t.Fatalf("%s: artist plan = %+v, want no artist search for compilation", scenario, artist)
 		}
-		plans, err := PlanIncomingMatchingFallbacks(snapshot)
-		if err != nil || len(plans) != 1 || len(plans[0].Plan.Stages) != 2 ||
+		plans := artist.Fallbacks
+		if len(plans) != 1 || len(plans[0].Plan.Stages) != 2 ||
 			plans[0].Plan.Stages[0].Query != `+(release:"only album") (tracksmedium:2^2)` {
 			t.Fatalf("%s: expected album first without a random participant: %+v %v", scenario, plans, err)
 		}
@@ -263,7 +266,7 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 		t.Fatalf("unexpected Local artist query %q: %v", query, err)
 	}
 	for _, member := range members {
-		if tags, err := member.EffectiveTags(); err != nil || tags["TRACKNUMBER"] != nil {
+		if tags, err := tagencoding.CatalogTags(member); err != nil || tags["TRACKNUMBER"] != nil {
 			t.Fatal("filename hints leaked into scoring tags")
 		}
 	}
@@ -354,7 +357,8 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 
 func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {
 	groupID, memberID := uuid.New(), uuid.New()
-	plans, err := PlanIncomingMatchingFallbacks(fallbackSnapshot(groupID, memberID, `{"TITLE":["Only title"]}`))
+	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{"TITLE":["Only title"]}`))
+	plans := initial.Fallbacks
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +376,8 @@ func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {
 
 func TestPlanIncomingMatchingFallbackRetainsTypedEmptyPlanWhenTagsAbsent(t *testing.T) {
 	groupID, memberID := uuid.New(), uuid.New()
-	plans, err := PlanIncomingMatchingFallbacks(fallbackSnapshot(groupID, memberID, `{}`))
+	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{}`))
+	plans := initial.Fallbacks
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +407,8 @@ func TestPlanIncomingMatchingFallbackUsesAlbumBeforeArtist(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			groupID, memberID := uuid.New(), uuid.New()
-			plans, err := PlanIncomingMatchingFallbacks(fallbackSnapshot(groupID, memberID, test.tags))
+			initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, test.tags))
+			plans := initial.Fallbacks
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -516,7 +522,8 @@ func assertISRCRecoveryPlan(t *testing.T, tags map[string][]string) {
 
 func TestPlanIncomingMatchingFallbackTreatsEmptyAlbumArtistAsNonArtist(t *testing.T) {
 	groupID, memberID := uuid.New(), uuid.New()
-	plans, err := PlanIncomingMatchingFallbacks(fallbackSnapshot(groupID, memberID, `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"],"ALBUM":["Album"],"TITLE":["Title"]}`))
+	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"],"ALBUM":["Album"],"TITLE":["Title"]}`))
+	plans := initial.Fallbacks
 	if err != nil {
 		t.Fatal(err)
 	}

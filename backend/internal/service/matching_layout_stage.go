@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -67,14 +68,12 @@ func MatchingLayoutRetrievalMembers(captures []persistence.IncomingGroupingCaptu
 func CalculateMatchingLayoutStage(
 	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
-	shortlist []string,
-	snapshot persistence.ProviderMatchingSnapshot,
-	searchKeys map[uuid.UUID]MatchingSearchKeys,
+	candidates catalog.Candidates,
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 	threshold float64,
 ) (MatchingLayoutStage, error) {
-	return calculateMatchingLayoutStage(ctx, captures, shortlist, snapshot.Releases, threshold, func() ([]MatchingInput, error) {
-		return BuildLayoutMatchingInputs(captures, snapshot, searchKeys, acoustIDScores)
+	return calculateMatchingLayoutStage(ctx, captures, candidates.Shortlist, candidates.Layouts, threshold, func() ([]MatchingInput, error) {
+		return scoreCatalog(ctx, captures, candidates, acoustIDScores)
 	})
 }
 

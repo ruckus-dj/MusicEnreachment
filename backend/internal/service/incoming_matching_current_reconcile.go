@@ -8,6 +8,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -161,21 +162,15 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	if err != nil {
 		return fmt.Errorf("plan current incoming matching reconciliation: %w", err)
 	}
-	planned := make(map[uuid.UUID]IncomingMatchingReconcileTarget, len(plan.PlannedGroups))
-	for _, target := range plan.PlannedGroups {
+	planned := make(map[uuid.UUID]IncomingMatchingReconcileTarget, len(plan.Artists))
+	for _, target := range plan.Artists {
 		planned[target.GroupID] = target
 	}
-	fallbackTargets, err := PlanIncomingMatchingFallbacks(current)
-	if err != nil {
-		return fmt.Errorf("plan current incoming matching fallbacks: %w", err)
-	}
-	fallbacks := make(map[uuid.UUID]IncomingMatchingFallbackTarget, len(fallbackTargets))
-	for _, target := range fallbackTargets {
+	fallbacks := make(map[uuid.UUID]IncomingMatchingFallbackTarget, len(plan.Fallbacks))
+	deferredGroups := make(map[uuid.UUID]struct{}, len(plan.Fallbacks))
+	for _, target := range plan.Fallbacks {
 		fallbacks[target.GroupID] = target
-	}
-	deferredGroups := make(map[uuid.UUID]struct{}, len(plan.DeferredGroupIDs))
-	for _, groupID := range plan.DeferredGroupIDs {
-		deferredGroups[groupID] = struct{}{}
+		deferredGroups[target.GroupID] = struct{}{}
 	}
 	deferred := false
 	for _, groupID := range requestOrder {
@@ -274,7 +269,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			delete(deferredGroups, groupID)
 			continue
 		}
-		providerOperation, err := service.providers.PrepareOperation(ctx, "artist_search", target.Query, 0, 1, false)
+		providerOperation, err := target.Prepare(ctx, service.providers)
 		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
 			return ErrIncomingMatchingReconciliationDeferred
 		}
@@ -286,7 +281,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID},
 			Provider: persistence.MatchingProviderRequest{Operation: providerOperation, Args: ProviderFetchOperationArgs{OperationID: providerOperation.ID}},
 			GroupID:  groupID, ExpectedGroupRevision: target.GroupRevision,
-			ArtistQueryPlanVersion: 1,
+			ArtistQueryPlanVersion: mbcatalog.ArtistQueryPlanVersion,
 			QueryDescriptor:        append([]byte(nil), providerOperation.InputSnapshot...),
 			EventID:                delivery.EventID, EventRiverJobID: delivery.RiverJobID,
 			EventRiverAttempt: delivery.RiverAttempt, EventDeliveryEpoch: delivery.Epoch,

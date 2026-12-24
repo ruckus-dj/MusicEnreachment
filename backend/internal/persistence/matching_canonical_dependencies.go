@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -26,34 +27,15 @@ func isMatchingCanonicalValidationContention(err error) bool {
 	return errors.Is(err, ErrMatchingCanonicalDependenciesStale) && errors.Is(err, errMusicBrainzMergeStale)
 }
 
-type MatchingCanonicalScope struct {
-	ProviderSourceID      uuid.UUID `json:"provider_source_id"`
-	ConfigurationIdentity string    `json:"configuration_identity"`
-}
+type MatchingCanonicalScope = domain.MatchingCanonicalScope
 type MatchingCanonicalKey struct {
 	Kind string `json:"kind"`
 	MBID string `json:"mbid"`
 }
 
-// Absent represents an optional artist or recording without a versioned direct
-// lookup. Mandatory entities must instead be reported missing by the reader.
-// Reverse dependency indexes must store a NULL revision for absent references.
-type MatchingCanonicalEntityRef struct {
-	Kind            string `json:"kind"`
-	MBID            string `json:"mbid"`
-	ContentRevision int64  `json:"content_revision"`
-	Absent          bool   `json:"absent,omitempty"`
-}
-type MatchingCanonicalDiscographyRef struct {
-	ArtistMBID      string `json:"artist_mbid"`
-	ContentRevision int64  `json:"content_revision"`
-}
-type MatchingCanonicalDependencies struct {
-	SchemaVersion int                               `json:"schema_version"`
-	Scope         MatchingCanonicalScope            `json:"scope"`
-	Entities      []MatchingCanonicalEntityRef      `json:"entities"`
-	Discographies []MatchingCanonicalDiscographyRef `json:"discographies"`
-}
+type MatchingCanonicalEntityRef = domain.MatchingCanonicalEntityRef
+type MatchingCanonicalDiscographyRef = domain.MatchingCanonicalDiscographyRef
+type MatchingCanonicalDependencies = domain.MatchingCanonicalDependencies
 type MatchingCanonicalEntity struct {
 	Ref    MatchingCanonicalEntityRef
 	Name   string

@@ -52,7 +52,7 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 	}
 	provider := fetch.musicBrainzCatalog(scope)
 	provider.Initial = &mbcatalog.InitialSearch{Key: intent.InitialProviderInputs[0].CacheKey, Payload: initial}
-	candidates, err := runCatalog(ctx, provider, members, domain.Default)
+	candidates, err := provider.Candidates(ctx, members, domain.Default)
 	if err != nil {
 		return false, err
 	}

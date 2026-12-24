@@ -146,11 +146,11 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			reconcile.Groups[0].MemberCaptures[captures[0].VariantID] = captures
 		}
 		plan, err := service.PlanIncomingMatchingReconcile(reconcile)
-		if err != nil || len(plan.PlannedGroups) != 0 || len(plan.DeferredGroupIDs) != 1 || plan.DeferredGroupIDs[0] != group.ID {
+		if err != nil || len(plan.Artists) != 0 || len(plan.Fallbacks) != 1 || plan.Fallbacks[0].GroupID != group.ID {
 			t.Fatalf("%s: expected album-bearing group to defer artist search: %+v, %v", stage, plan, err)
 		}
-		fallback, err := service.PlanIncomingMatchingFallbacks(reconcile)
-		if err != nil || len(fallback) != 1 || fallback[0].GroupID != group.ID ||
+		fallback := plan.Fallbacks
+		if len(fallback) != 1 || fallback[0].GroupID != group.ID ||
 			len(fallback[0].Plan.Stages) == 0 || fallback[0].Plan.Stages[0].Kind != "album" {
 			t.Fatalf("%s: expected album-first fallback: %+v, %v", stage, fallback, err)
 		}
@@ -166,7 +166,7 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		if err != nil || len(members) != 1 {
 			t.Fatalf("%s: expected one retrieval member: %v", stage, err)
 		}
-		retrievalTags, err := members[0].EffectiveTags()
+		retrievalTags, err := tagencoding.CatalogTags(members[0])
 		if err != nil || !reflect.DeepEqual(retrievalTags, want) || !sameJSON(members[0].Tags, observed) {
 			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
 		}
