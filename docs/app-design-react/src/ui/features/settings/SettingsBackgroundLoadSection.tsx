@@ -23,9 +23,10 @@ const english = {
   queuePublicationPreparation: "Publication audio preparation",
   subprocessLimit: "Heavy subprocesses",
   subprocessHelp: "Shared limit for ffmpeg, ffprobe and fpcalc.",
-  selfHostedConcurrency: "Self-hosted MusicBrainz concurrency",
+  selfHostedConcurrency:
+    "Parallel background tasks for self-hosted MusicBrainz",
   selfHostedHelp:
-    "Maximum simultaneous requests to a self-hosted MusicBrainz server. Applies only in self-hosted mode.",
+    "Limits how many background tasks can run at once for your MusicBrainz server. Concurrent HTTP requests across all clients are limited to this value or four, whichever is lower.",
   detailsLabel: "Details",
   details:
     "Queue limits control how many deliveries may start at once. First-audio preparation runs in parallel and builds a private candidate; installation still serializes writes to the same output resources, so this is not a guarantee of concurrent file writes. Publication installation remains serialized by an exclusive mutex and is not configurable here.",
@@ -48,9 +49,10 @@ const russian: BackgroundLoadCopy = {
   queuePublicationPreparation: "Подготовка аудиопубликации",
   subprocessLimit: "Тяжёлые подпроцессы",
   subprocessHelp: "Общий лимит для ffmpeg, ffprobe и fpcalc.",
-  selfHostedConcurrency: "Параллельные запросы к собственному MusicBrainz",
+  selfHostedConcurrency:
+    "Параллельные фоновые задачи для собственного MusicBrainz",
   selfHostedHelp:
-    "Максимум одновременных запросов к собственному серверу MusicBrainz. Действует только в режиме собственного сервера.",
+    "Задаёт максимум параллельных фоновых задач для собственного сервера MusicBrainz. Все клиенты вместе могут выполнять одновременно не больше HTTP-запросов, чем указано здесь, и не больше четырёх.",
   detailsLabel: "Подробнее",
   details:
     "Лимиты очередей определяют, сколько доставок может начаться одновременно. Подготовка первой аудиопубликации выполняется параллельно и создаёт приватного кандидата; установка по-прежнему сериализует запись в одни и те же ресурсы вывода, поэтому это не гарантия параллельной записи файлов. Установка публикации сериализуется отдельной исключительной блокировкой и здесь не настраивается.",
