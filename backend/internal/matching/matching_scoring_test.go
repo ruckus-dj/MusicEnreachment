@@ -382,6 +382,18 @@ func checkExperimentScore(t *testing.T, got experimentScore, err error, weight i
 }
 
 func TestExperimentTrack(t *testing.T) {
+	// Title and artist each match 7 of 10 characters. With three equal
+	// weights, moving AcoustID by three ULPs moves the mean by one.
+	source := experimentFile{Tags: map[string][]string{"TITLE": {"abcdefghij"}, "ARTIST": {"abcdefghij"}}}
+	candidate := experimentTrack{Title: "abcdefgxyz", Credits: []domain.ArtistCredit{{Name: "abcdefgxyz"}}}
+	for _, want := range []float64{math.Nextafter(trialThreshold, 0), trialThreshold, math.Nextafter(trialThreshold, 1)} {
+		candidate.AcoustID = new(trialThreshold + 3*(want-trialThreshold))
+		got, err := scoreTrack(source, candidate)
+		if err != nil || got != (experimentScore{Value: want, Weight: 12}) {
+			t.Errorf("scoreTrack with AcoustID %g = %+v, %v, want %g with weight 12", *candidate.AcoustID, got, err, want)
+		}
+	}
+
 	file := experimentFile{Filename: "03 Song.flac", Duration: new(100.5), Tags: map[string][]string{
 		"TITLE": {""}, "MUSICBRAINZ_TRACKID": {"11111111-1111-4111-8111-111111111111"},
 	}}
