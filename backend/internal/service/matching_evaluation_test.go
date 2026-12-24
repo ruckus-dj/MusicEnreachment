@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -161,13 +162,23 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			if got := prepared.evaluation.Groups[0].Members[0].WorkID; got != workID {
 				t.Fatalf("member work = %s, want selected witness %s", got, workID)
 			}
+			releaseKey := uuid.NewString()
+			providerSnapshot.Releases = []catalogdb.MatchingRelease{{
+				ID: uuid.New(), ProviderKey: releaseKey, Name: "Album", Complete: true,
+				Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), RecordingProviderKey: uuid.NewString(), RecordingTitle: "Track"}},
+			}}
+			reader := &sealedReleaseReader{}
+			evaluator.WithReleaseReader(reader)
 			sealed, err := evaluator.prepareManualSealed(t.Context(),
-				scope.GroupIDs, nil,
+				scope.GroupIDs, []string{releaseKey},
 				map[uuid.UUID][]string{variantID: {"release-query"}},
 				providerSnapshot,
 			)
 			if err != nil {
 				t.Fatalf("prepare live sealed evaluation: %v", err)
+			}
+			if reader.providerID != providerSnapshot.Source.ProviderID || reader.releaseKey != releaseKey || reader.profile != domain.ReleaseMatching() {
+				t.Fatalf("sealed evaluation did not use the injected reader for the accepted snapshot: %+v", reader)
 			}
 			if got := sealed.evaluation.Groups[0].Members[0].WorkID; got != workID {
 				t.Fatalf("sealed member work = %s, want selected witness %s", got, workID)
@@ -178,6 +189,22 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			}
 		})
 	}
+}
+
+type sealedReleaseReader struct {
+	providerID uuid.UUID
+	releaseKey string
+	profile    domain.ReleaseProfile
+}
+
+func (r *sealedReleaseReader) LoadReleases(
+	providerID uuid.UUID, rows []catalogdb.MatchingRelease, profile domain.ReleaseProfile,
+) ([]domain.Release, error) {
+	r.providerID, r.profile = providerID, profile
+	if len(rows) == 1 {
+		r.releaseKey = rows[0].ProviderKey
+	}
+	return (catalogdb.SnapshotReader{}).LoadReleases(providerID, rows, profile)
 }
 
 type staticMatchingGroups struct{ snapshot IncomingGroupingSnapshot }
