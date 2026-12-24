@@ -59,9 +59,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 		}
 		for _, position := range scope {
 			if position.Prerequisites != nil && !position.consumedCurrent() {
-				// Don't reinterpret an initialized legacy handoff. A dispatch
-				// replay after position delivery is already handled.
-				requested = position.Prerequisites.CurrentData
+				requested = true
 				return nil
 			}
 		}
@@ -235,7 +233,7 @@ func (repository *SetupManagerRepository) automaticAlbumLyricsDemandOwned(ctx co
 			if position == nil {
 				return nil
 			}
-			if position.Prerequisites != nil && position.Prerequisites.CurrentData {
+			if position.Prerequisites != nil {
 				continue
 			}
 			if current := position.FirstLyricsLookup; current != nil && current.Key == lookup.LookupKey && !current.Exhausted {
@@ -361,9 +359,7 @@ const automaticAlbumDispatchPositionAvailableSQL = `
 	album.scope @> jsonb_build_array(jsonb_build_object('position_id',d.position_id::text))
 	AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 		WHERE p.apply_operation_id=d.apply_operation_id AND p.position_id=d.position_id
-		AND (p.done OR p.album_delivery=d.album_delivery))
-	AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-		WHERE p.apply_operation_id=d.apply_operation_id AND p.album_delivery=d.album_delivery AND p.position_id=d.position_id)`
+		AND (p.done OR p.album_delivery=d.album_delivery))`
 
 func replaceAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, previous *automaticFirstLyricsLookup, next automaticFirstLyricsLookup) error {
 	if previous != nil {
@@ -429,7 +425,7 @@ func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, ro
 		if err := insertBlockedAutomaticAlbumDispatchPosition(ctx, tx, row, positionID, position.FirstLyricsLookup); err != nil {
 			return err
 		}
-		position.Prerequisites = &automaticAlbumPrerequisites{CurrentData: true, Done: true, Failed: true}
+		position.Prerequisites = &automaticAlbumPrerequisites{Done: true, Failed: true}
 		if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumLyricsUnavailable), nil); err != nil {
 			return err
 		}
@@ -561,8 +557,6 @@ func wakeFirstLyricsConsumers(ctx context.Context, tx bun.Tx, applyID, positionI
 		WHERE (?::uuid=?::uuid OR apply_operation_id=?)
 			AND (?::uuid=?::uuid OR output_epoch=?)
 			AND scope @> jsonb_build_array(jsonb_build_object('position_id',?::text))
-			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-				WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery)
 			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 				WHERE p.apply_operation_id=album.apply_operation_id
 					AND ((p.done AND p.position_id=?) OR (NOT p.done AND p.album_delivery=album.album_delivery)))

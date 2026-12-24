@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
@@ -262,7 +263,7 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 	if len(phaseInput.ReleaseIDs) == 0 || len(phaseInput.ReleaseIDs) > 10 || len(phaseInput.ReleaseIDs) != len(phaseOutput.Lookups) {
 		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
 	}
-	releases := make([]persistence.MatchingRelease, 0, len(phaseOutput.Lookups))
+	releases := make([]catalogdb.MatchingRelease, 0, len(phaseOutput.Lookups))
 	provenance := make([]matchingArtistReleaseReceipt, 0, len(phaseOutput.Lookups))
 	for index, lookup := range phaseOutput.Lookups {
 		id, err := canonicalMBID(lookup.ReleaseID)
@@ -270,7 +271,7 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 			(index > 0 && phaseInput.ReleaseIDs[index-1] == id) || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+id {
 			return false, true, fmt.Errorf("saved matching release lookup descriptor is invalid")
 		}
-		response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
+		response, err := acquisition.acceptedArtistResponse(ctx, runID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
 		if err != nil {
 			return false, true, err
 		}
@@ -313,11 +314,8 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 // request identity. The cache key and kind are part of that identity: a receipt
 // stored for another request or scope never substitutes for the requested step.
 func (acquisition *MatchingAcquisitionService) acceptedArtistResponse(
-	ctx context.Context, intent persistence.MatchingAcquisitionIntent, runID, requestID uuid.UUID, kind, cacheKey string,
+	ctx context.Context, runID, requestID uuid.UUID, kind, cacheKey string,
 ) (*persistence.MatchingArtistResponse, error) {
-	if intent.SchemaVersion == 1 {
-		return nil, fmt.Errorf("legacy %s: %w", strings.TrimPrefix(kind, "provider_"), ErrMatchingAcquisitionReceiptMissing)
-	}
 	reader, ok := acquisition.repository.(matchingArtistResponseReader)
 	if !ok {
 		return nil, fmt.Errorf("matching artist response reader is unavailable")
@@ -349,7 +347,7 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 		return false, true, fmt.Errorf("matching acquisition initial artist search is invalid")
 	}
 	initial := snapshot.Intent.InitialProviderInputs[0]
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, initial.OperationID, initial.Kind, initial.CacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, initial.OperationID, initial.Kind, initial.CacheKey)
 	if err != nil {
 		return false, true, err
 	}
@@ -414,7 +412,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 	if err != nil || id != cursor.ArtistMBID || cursor.CanonicalMode != "canonical_artist_v1" || cursor.RequestID == uuid.Nil || cursor.CacheKey != "artist-lookup:"+id {
 		return false, true, fmt.Errorf("artist card cursor is invalid")
 	}
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, cursor.RequestID, "provider_artist_lookup", cursor.CacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, cursor.RequestID, "provider_artist_lookup", cursor.CacheKey)
 	if err != nil {
 		return false, true, err
 	}
@@ -537,7 +535,7 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	}
 	cacheKey := "artist-discography:" + prior.ArtistMBID
 	if cacheKey != prior.CacheKey || prior.NextOffset != 0 {
-		return false, true, fmt.Errorf("discography cursor does not match the request: %w", ErrMatchingAcquisitionReceiptMissing)
+		return false, true, fmt.Errorf("invalid artist discography request: %w", ErrMatchingAcquisitionReceiptMissing)
 	}
 	var inputCursor struct {
 		ArtistMBID string `json:"artist_mbid"`
@@ -549,7 +547,7 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 		inputCursor.Offset != 0 || inputCursor.Limit != matchingCatalogPageSize {
 		return false, true, fmt.Errorf("saved matching discography cursor is invalid")
 	}
-	response, err := acquisition.acceptedArtistResponse(ctx, snapshot.Intent, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
+	response, err := acquisition.acceptedArtistResponse(ctx, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
 	if err != nil {
 		return false, true, err
 	}

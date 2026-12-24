@@ -19,7 +19,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -377,13 +376,6 @@ func TestDeleteInstallationAndRetryUseConsistentOperationLockOrder(t *testing.T)
 	defer cancel()
 	repository := persistence.NewSetupManagerRepository(database)
 	driver := riverdatabasesql.New(database.DB)
-	migrator, err := rivermigrate.New(driver, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatal(err)
-	}
 	client, err := river.NewClient(driver, &river.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -695,13 +687,6 @@ func assertTransactionalRiverEnqueue(t *testing.T, ctx context.Context, database
 		t.Fatalf("read tools root for installation enqueue: %q, exists=%v, err=%v", expectedToolsRoot, exists, err)
 	}
 	driver := riverdatabasesql.New(database.DB)
-	migrator, err := rivermigrate.New(driver, nil)
-	if err != nil {
-		t.Fatalf("create River migrator: %v", err)
-	}
-	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatalf("apply River migrations: %v", err)
-	}
 	client, err := river.NewClient(driver, &river.Config{})
 	if err != nil {
 		t.Fatalf("create River client: %v", err)

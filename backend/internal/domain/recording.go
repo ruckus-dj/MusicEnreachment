@@ -57,6 +57,7 @@ type Load uint8
 const (
 	Raise Load = iota
 	SelectIn
+	Joined
 )
 
 var ErrNotLoaded = errors.New("relationship not loaded")

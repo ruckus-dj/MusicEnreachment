@@ -89,7 +89,7 @@ type providerPositionTrackSource struct {
 // the configured MusicBrainz source. It never exposes the SHA1-derived
 // provider_release_track.id and never replays raw_source or the response cache.
 func readProviderPositionLinks(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) ([]LibraryCatalogProviderLink, error) {
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
 	}

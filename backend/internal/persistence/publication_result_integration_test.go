@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -110,6 +111,14 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	if _, err := f.db.NewRaw(`UPDATE track_publication_attempt SET matching_confidence=0 WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	root := t.TempDir()
+	if _, err := f.db.ExecContext(ctx, "INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)", root); err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := repository.RegisterPublicationWorkspace(ctx, f.guard, PublicationWorkspaceOrdinary, root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	result := publicationResultForFixture(f)
 	committed, err := repository.CommitPublicationResult(ctx, f.guard, result)
 	if err != nil || !committed {
@@ -151,6 +160,34 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	}
 	if afterReplay := requirePublicationResultReceipt(t, f.db, f.guard); !afterReplay.Equal(recordedAt) {
 		t.Fatalf("replay rewrote receipt time from %v to %v", recordedAt, afterReplay)
+	}
+	cutoff := time.Now().Add(time.Hour)
+	if err := repository.DeleteSucceededBefore(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repository.GetOperation(ctx, f.guard.OperationID); err != nil {
+		t.Fatalf("workspace lost recovery owner: %v", err)
+	}
+	if err := repository.RetirePublicationWorkspace(ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.DeleteSucceededBefore(ctx, cutoff); err != nil {
+		t.Fatal(err)
+	}
+	reopened := NewSetupManagerRepository(f.db)
+	if _, err := reopened.GetOperation(ctx, f.guard.OperationID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("settled operation after workspace retirement: %v", err)
+	}
+	var releaseID uuid.UUID
+	if err := f.db.NewRaw("SELECT release_id FROM release_track WHERE id=?", current.PositionID).Scan(ctx, &releaseID); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := reopened.ReadLibraryPublicationContext(ctx, releaseID, current.PositionID)
+	if err != nil || snapshot.Current == nil || snapshot.Current.Record.Generation != current.Generation || snapshot.ActiveAttempt != nil {
+		t.Fatalf("publication after history cleanup: %v", err)
+	}
+	if after := requirePublicationResultReceipt(t, f.db, f.guard); !after.Equal(recordedAt) {
+		t.Fatal("cleanup changed generation receipt")
 	}
 }
 

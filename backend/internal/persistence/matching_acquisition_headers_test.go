@@ -19,6 +19,7 @@ func TestArtistReleaseHeadersTransitionScope(t *testing.T) {
 		{"not admitted", "admitted", "artist_release_headers", false},
 		{"not artist card", MatchingAcquisitionArtistCardLookup, "artist_release_headers", false},
 		{"no repeat", "artist_release_headers", "artist_release_headers", false},
+		{"no direct ranking", MatchingAcquisitionArtistCatalogPage, "catalog_ready", false},
 		{"no ranking transition", "artist_release_headers", "catalog_ready", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

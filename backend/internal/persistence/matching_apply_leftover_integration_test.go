@@ -19,7 +19,6 @@ import (
 
 type leftoverTestMember struct {
 	id        uuid.UUID
-	workID    uuid.UUID
 	locations []IncomingGroupingMemberLocation
 }
 
@@ -39,28 +38,28 @@ type leftoverTestFixture struct {
 func seedLeftoverTestGroup(t *testing.T, ctx context.Context, db *bun.DB, omittedReady, omittedPresent bool) leftoverTestFixture {
 	t.Helper()
 	mtime := time.Date(2026, time.November, 29, 10, 30, 0, 123456000, time.UTC)
-	kept := leftoverTestMember{id: uuid.New(), workID: uuid.New()}
+	kept := leftoverTestMember{id: uuid.New()}
 	kept.locations = []IncomingGroupingMemberLocation{
 		{
-			VariantID: kept.id, RootID: uuid.New(), WorkID: kept.workID, LocationID: uuid.New(),
+			VariantID: kept.id, RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/kept", InventoryPath: "/inventory/kept", RelativePath: "disc-1/01.flac",
 			SizeBytes: 101, Mtime: mtime,
 		},
 		{
-			VariantID: kept.id, RootID: uuid.New(), WorkID: kept.workID, LocationID: uuid.New(),
+			VariantID: kept.id, RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/kept", InventoryPath: "/inventory/kept", RelativePath: "disc-2/01.flac",
 			SizeBytes: 102, Mtime: mtime.Add(time.Minute),
 		},
 	}
-	omitted := leftoverTestMember{id: uuid.New(), workID: uuid.New()}
+	omitted := leftoverTestMember{id: uuid.New()}
 	omitted.locations = []IncomingGroupingMemberLocation{
 		{
-			VariantID: omitted.id, RootID: uuid.New(), WorkID: omitted.workID, LocationID: uuid.New(),
+			VariantID: omitted.id, RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/omitted", InventoryPath: "/inventory/omitted", RelativePath: "disc-1/02.flac",
 			SizeBytes: 201, Mtime: mtime,
 		},
 		{
-			VariantID: omitted.id, RootID: uuid.New(), WorkID: omitted.workID, LocationID: uuid.New(),
+			VariantID: omitted.id, RootID: uuid.New(), LocationID: uuid.New(),
 			ConfiguredPath: "/omitted", InventoryPath: "/inventory/omitted", RelativePath: "disc-2/02.flac",
 			SizeBytes: 202, Mtime: mtime.Add(time.Minute),
 		},
@@ -132,26 +131,9 @@ func assertLeftoverTestMembers(t *testing.T, label string, got, want []uuid.UUID
 
 func assertLeftoverTestLocations(t *testing.T, label string, got, want []IncomingGroupingMemberLocation) {
 	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("%s locations = %+v; want %d fences %+v", label, got, len(want), want)
-	}
-	remaining := append([]IncomingGroupingMemberLocation(nil), got...)
-	for _, expected := range want {
-		index := -1
-		for i, actual := range remaining {
-			if actual.VariantID == expected.VariantID && actual.RootID == expected.RootID &&
-				actual.WorkID == expected.WorkID && actual.LocationID == expected.LocationID &&
-				actual.ConfiguredPath == expected.ConfiguredPath && actual.InventoryPath == expected.InventoryPath &&
-				actual.RelativePath == expected.RelativePath && actual.SizeBytes == expected.SizeBytes &&
-				actual.Mtime.Equal(expected.Mtime) {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			t.Fatalf("%s location fence %+v is missing from %+v", label, expected, got)
-		}
-		remaining = append(remaining[:index], remaining[index+1:]...)
+	// Only the saved file versions move. Execution is resolved on each read.
+	if !incomingGroupingLocationsEqual(got, want) {
+		t.Fatalf("%s locations = %+v; want %+v", label, got, want)
 	}
 }
 
@@ -178,8 +160,8 @@ func assertLeftoverTestNoAuthority(t *testing.T, ctx context.Context, db *bun.DB
 
 // TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL
 // exercises the persistence boundary directly: the omitted ready member is
-// detached from the captured group, all of its location fences and work
-// identities move to a new manual review group, the kept member is untouched,
+// detached from the captured group, all of its file versions
+// move to a new manual review group, the kept member is untouched,
 // and the grouping projection is marked stale.
 func TestPersistMatchingLeftoverGroupDetachesOnlyOmittedMemberPostgreSQL(t *testing.T) {
 	t.Parallel()

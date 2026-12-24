@@ -231,11 +231,11 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 				SET reconciled_generation=GREATEST(generation.reconciled_generation, ?),
 					current_run_id=CASE WHEN EXISTS (
 						SELECT 1 FROM matching_run run
-						JOIN operation ON operation.id=run.operation_id
+						LEFT JOIN operation ON operation.id=run.operation_id
 						LEFT JOIN matching_run_target target ON target.run_id=run.id AND target.group_id=generation.group_id
 						WHERE run.id=generation.current_run_id
 							AND run.state IN ('succeeded','failed')
-							AND operation.state IN ('succeeded','failed')
+							AND (operation.state IN ('succeeded','failed') OR (operation.id IS NULL AND run.state='succeeded'))
 							AND (target.run_id IS NULL OR target.target_generation <= ?)
 					) THEN NULL ELSE generation.current_run_id END,
 					updated_at=now()

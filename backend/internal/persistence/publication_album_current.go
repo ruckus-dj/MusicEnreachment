@@ -34,8 +34,7 @@ func (err AutomaticAlbumPositionBusy) Error() string { return err.Unwrap().Error
 func (err AutomaticAlbumPositionBusy) Unwrap() error { return ErrAutomaticAlbumCurrentPositionBusy }
 
 // DispatchCurrentAutomaticAlbum records only delivery ownership, not the
-// inputs that made the positions runnable. An already initialized legacy
-// handoff must finish in its own mode.
+// inputs that made the positions runnable.
 func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx context.Context, request PublicationAutoAlbumRequest, positions []uuid.UUID, client RiverInserter) (bool, error) {
 	type slot struct {
 		positionID uuid.UUID
@@ -63,7 +62,7 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		}
 		for _, position := range scope {
 			if position.Prerequisites != nil && !position.consumedCurrent() {
-				dispatched = position.Prerequisites.CurrentData
+				dispatched = true
 				return nil
 			}
 		}

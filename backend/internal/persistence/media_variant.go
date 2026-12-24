@@ -25,10 +25,8 @@ type MediaVariant struct {
 	FFProbeJSON           json.RawMessage `bun:"ffprobe_json,type:jsonb"`
 	ObservedTags          json.RawMessage `bun:"observed_tags,type:jsonb"`
 	InspectedAt           time.Time       `bun:"inspected_at,nullzero"`
-	// AppliedOperationID is the operation whose result this variant is. It is a
-	// plain uuid without a foreign key, mirroring source_root.last_applied_operation_id:
-	// deleting the succeeded operation later must neither delete the durable
-	// result nor be blocked by it.
+	// AppliedOperationID is optional diagnostic provenance. It never
+	// determines whether a result is complete or reusable.
 	AppliedOperationID uuid.UUID `bun:"applied_operation_id,type:uuid"`
 	CreatedAt          time.Time `bun:"created_at,nullzero"`
 }

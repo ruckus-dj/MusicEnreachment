@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMusicBrainzPathCreditOverlayRetainsLocalIdentity(t *testing.T) {
@@ -30,7 +32,7 @@ func TestBuildMusicBrainzPublicationPathTokens(t *testing.T) {
 	const artist = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"title":"New album","disambiguation":"edition","date":"2001-02-03","release-group":{"primary-type":"Album","secondary-types":["Live"]},"artist-credit":[{"name":"New artist","artist":{"id":"` + artist + `"}}],"normalized_tracks":[{"medium":1,"position":2,"recording_provider_key":"recording-key","title":"New track"}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{
 		"title": {}, "disambiguation": {}, "date": {}, "release-group": {}, "artist-credit": {}, "normalized_tracks": {},
 	}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
@@ -66,7 +68,7 @@ func TestBuildMusicBrainzPublicationPathTokens(t *testing.T) {
 func TestMusicBrainzPathProjectionRequiresEvidenceAndExactArtist(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"title":"Unproven","date":"invalid","artist-credit":[{"name":"Wrong","artist":{"id":"44444444-4444-4444-8444-444444444444"}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"date": {}, "artist-credit": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"date": {}, "artist-credit": {}}
 	base := map[string]string{"ALBUM_NAME": "Local", "ALBUM_YEAR": "1990", "ALBUM_PRIMARY_ARTIST": "Local artist", "ALBUM_PRIMARY_ARTIST_MBID": "55555555-5555-4555-8555-555555555555"}
 	if got := BuildMusicBrainzPublicationPathTokens(&context, base, nil); !reflect.DeepEqual(got, base) {
 		t.Fatalf("projection = %#v, want unchanged %#v", got, base)

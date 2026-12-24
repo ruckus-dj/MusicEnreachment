@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -63,7 +64,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 		return
 	}
 	if !known || before.reviewOnly || before.GroupID != row.Input.GroupID || before.SelectedRelease == nil ||
-		before.PolicyVersion != service.MatchingPolicyVersion || before.Outcome != service.MatchingDecisionOutcomeUnique {
+		before.PolicyVersion != matching.MatchingPolicyVersion || before.Outcome != service.MatchingDecisionOutcomeUnique {
 		count("incompatible_decision")
 		return
 	}

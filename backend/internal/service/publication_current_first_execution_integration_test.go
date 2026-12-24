@@ -206,6 +206,16 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 			t.Fatalf("reclaim reserved native file: %v", err)
 		}
 		fixture.assertCurrent(t, attempt)
+		reopened := persistence.NewSetupManagerRepository(fixture.db)
+		if err := reopened.DeleteSucceededBefore(fixture.ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		snapshot, err := reopened.ReadLibraryPublicationContext(fixture.ctx, fixture.releaseID, fixture.positionID)
+		if err != nil || snapshot.Current == nil || snapshot.Current.CoverEmbedding == nil ||
+			snapshot.Current.CoverEmbedding.RequestedGeneration != *stagedCover.PendingGeneration ||
+			strings.Contains(string(snapshot.Current.Record.CoverEmbedding), "receipt_operation_id") {
+			t.Fatalf("recovered cover after cleanup: %v", err)
+		}
 		if runner.encodeCalls() != 1 {
 			t.Fatalf("recovery launched %d encodes; want 1", runner.encodeCalls())
 		}

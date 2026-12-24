@@ -203,7 +203,7 @@ func runEnumeratedWorkAdmitsPendingMetadataWithoutTools(t *testing.T, database *
 	root := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	scan := newSourceScanOperation(t, ctx, database, root, "running")
 	mtime := probeMtime()
-	if err := repository.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{
+	if err := repository.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("track.flac", 1024, mtime),
 	}); err != nil {
 		t.Fatalf("store enumeration candidate: %v", err)
@@ -502,7 +502,7 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 	// scan-start API rejects a root with an active analysis operation.
 	scan := newSourceScanOperation(t, ctx, db, fixture.root, "running")
 	candidate := enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes+1, fixture.location.Mtime.Add(time.Second))
-	if err := fixture.repository.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+	if err := fixture.repository.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
 		t.Fatal(err)
 	}
 	apply := enumerationApply(scan, fixture.root, nil)
@@ -584,9 +584,12 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 		JOIN media_variant v ON v.id=l.media_variant_id AND v.id=s.success_sha_variant_id
 		WHERE l.id=? AND w.id=? AND s.state='succeeded' AND s.last_operation_id=?
 			AND v.id=? AND v.source_sha256=?
+			AND EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=w.id AND step='probe' AND state='failed')
+			AND EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=w.id AND step='fingerprint'
+				AND state='pending' AND execution_operation_id IS NULL)
 	) AND NOT EXISTS (SELECT 1 FROM media_variant WHERE source_sha256=?)`,
 		fixture.location.ID, next.Work.ID, successor.ID, selected.ID, newDigest[:], oldDigest[:]).Scan(ctx, &preserved); err != nil || !preserved {
-		t.Fatalf("late delivery did not preserve the selected successor SHA-256 or wrote a stale digest: preserved=%t err=%v", preserved, err)
+		t.Fatalf("unexpected successor step state or stale digest after late delivery: preserved=%t err=%v", preserved, err)
 	}
 }
 

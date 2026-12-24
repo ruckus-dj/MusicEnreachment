@@ -115,6 +115,10 @@ func retryNeverStartedRepeatedAbsence(t *testing.T, db *bun.DB, scope string) {
 	if settled, err := f.repository.SettlePublicationSourceCleanupExplicitRetry(f.ctx, guard); err != nil || !settled {
 		t.Fatalf("settle after matching file reappears=%t,%v", settled, err)
 	}
+	receipt, err := f.repository.ReadOperationCompletionReceipt(f.ctx, guard.OperationID)
+	if err != nil || receipt.Kind != "retry_publication_sources_v1" || receipt.Stage != "finished" {
+		t.Fatalf("retry settlement receipt: %+v, %v", receipt, err)
+	}
 }
 
 func retryUnavailableRootPreservesUncertainty(t *testing.T, db *bun.DB, scope string) {

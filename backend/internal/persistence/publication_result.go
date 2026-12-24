@@ -666,25 +666,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return errors.New("commit publication result: cover rewrite changed published metadata or lyrics")
 			}
 		}
-		var upgradeCover, upgradeLyrics json.RawMessage
-		if prepared != nil && validAudioUpgradeExecution(input) {
-			if len(previous.CoverEmbedding) != 0 {
-				projection, err := decodePublicationCoverEmbeddingProjection(previous.CoverEmbedding)
-				if err != nil {
-					return fmt.Errorf("commit publication result: decode current cover embedding: %w", err)
-				}
-				projection.Generation = attempt.CandidateGeneration
-				upgradeCover = mustPublicationJSON(projection)
-			}
-			if len(previous.InitialLyrics) != 0 {
-				var projection PublicationInitialLyricsProjection
-				if err := json.Unmarshal(previous.InitialLyrics, &projection); err != nil {
-					return fmt.Errorf("commit publication result: decode current lyrics summary: %w", err)
-				}
-				projection.Generation = attempt.CandidateGeneration
-				upgradeLyrics = mustPublicationJSON(projection)
-			}
-		}
+		upgrade := prepared != nil && validAudioUpgradeExecution(input)
 		if prepared != nil && attempt.PreparedCandidate != nil && !samePreparedResultForInput(input, attempt.PreparedCandidate.Result, result) {
 			return fmt.Errorf("commit publication result: result does not match the prepared candidate receipt: %w", ErrPublicationAdmissionConflict)
 		}
@@ -695,16 +677,13 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			MatchingConfidence:   attempt.MatchingConfidence,
 			QualityPolicyVersion: observation.QualityPolicyVersion,
 		}
+		cover := result.CoverEmbedding
 		if sourceRepublish {
-			if sourceCoverProjection != nil {
-				publication.CoverEmbedding = mustPublicationJSON(*sourceCoverProjection)
-			}
-		} else if (orderedPreparedInstall || orderedOrdinaryInstall) && result.CoverEmbedding != nil {
-			// Begin already validated this projection against the exact
-			// frozen cover and derivative. The matching permit orders newer
-			// selections after native installation.
-			publication.CoverEmbedding = mustPublicationJSON(*result.CoverEmbedding)
-		} else if result.CoverEmbedding != nil {
+			cover = sourceCoverProjection
+		}
+		// Ordered installs have already checked the exact frozen receipt
+		// before issuing the permit. Later selections apply to a new generation.
+		if cover != nil && !sourceRepublish && !orderedPreparedInstall && !orderedOrdinaryInstall {
 			var receipt PublicationAttemptCoverInput
 			var err error
 			if attempt.CurrentFirstScope != nil {
@@ -717,31 +696,35 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if err != nil {
 				return fmt.Errorf("commit publication result: read frozen cover receipt: %w", err)
 			}
-			projection := *result.CoverEmbedding
-			if attempt.CurrentFirstScope == nil && receipt.TransformVersion > 0 && projection.Outcome == "verified" {
+			if receipt.Derivative.State == "" && receipt.TransformVersion > 0 && cover.Outcome == "verified" {
 				receipt.Derivative, err = readPublicationCoverDerivativeVersion(ctx, tx, receipt.SHA256, receipt.TransformVersion, false)
 				if err != nil {
 					return fmt.Errorf("commit publication result: read frozen cover derivative: %w", err)
 				}
 			}
-			if !validPublicationCoverEmbeddingForReceipt(projection, receipt, attempt.CandidateGeneration, assets) {
+			if !validPublicationCoverEmbeddingForReceipt(*cover, receipt, attempt, assets) {
 				return errors.New("commit publication result: cover embedding does not match frozen receipt")
 			}
-			publication.CoverEmbedding = mustPublicationJSON(projection)
-		} else if prepared != nil && validAudioUpgradeExecution(input) {
-			publication.CoverEmbedding = upgradeCover
-		} else if previous != nil && len(previous.CoverEmbedding) != 0 {
-			previousProjection, err := decodePublicationCoverEmbeddingProjection(previous.CoverEmbedding)
+		} else if cover != nil && (cover.Generation != attempt.CandidateGeneration || cover.Validate() != nil) {
+			return errors.New("commit publication result: invalid cover projection")
+		}
+		if cover != nil {
+			publication.CoverEmbedding = mustPublicationJSON(*cover)
+		} else if !sourceRepublish && previous != nil && len(previous.CoverEmbedding) != 0 {
+			projection, err := decodePublicationCoverEmbeddingProjection(previous.CoverEmbedding)
 			if err != nil {
 				return fmt.Errorf("commit publication result: decode current cover embedding: %w", err)
+			}
+			if projection.Generation != previous.Generation {
+				return errors.New("commit publication result: stale cover projection")
 			}
 			previousAssets, err := DecodePublicationAssetOutcomes(previous.ActualAssets)
 			if err != nil {
 				return fmt.Errorf("commit publication result: decode previous publication assets: %w", err)
 			}
-			if samePublicationCoverOutcome(previousAssets.Cover, assets.Cover) {
-				previousProjection.Generation = attempt.CandidateGeneration
-				publication.CoverEmbedding = mustPublicationJSON(previousProjection)
+			if upgrade || samePublicationCoverOutcome(previousAssets.Cover, assets.Cover) {
+				projection.Generation = attempt.CandidateGeneration
+				publication.CoverEmbedding = mustPublicationJSON(projection)
 			}
 		}
 		if sourceRepublish {
@@ -755,13 +738,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return errors.New("commit publication result: invalid lyrics summary")
 			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
-		} else if prepared != nil && validAudioUpgradeExecution(input) {
-			publication.InitialLyrics = upgradeLyrics
-		} else if !sourceRepublish && previous != nil && input.ManualLyrics == nil && len(previous.InitialLyrics) != 0 &&
-			(!plainTagOnlyRewrite(input) || plainRewriteLyricsUnchanged(*previous, observation, assets)) {
+		} else if previous != nil && len(previous.InitialLyrics) != 0 &&
+			(upgrade || input.ManualLyrics == nil && (!plainTagOnlyRewrite(input) || plainRewriteLyricsUnchanged(*previous, observation, assets))) {
 			var projection PublicationInitialLyricsProjection
-			if err := json.Unmarshal(previous.InitialLyrics, &projection); err != nil {
-				return fmt.Errorf("commit publication result: decode current lyrics summary: %w", err)
+			if err := decodeStrictJSON(previous.InitialLyrics, &projection); err != nil || !validPublicationInitialLyricsProjection(projection, previous.Generation) {
+				return errors.New("commit publication result: invalid current lyrics summary")
 			}
 			projection.Generation = attempt.CandidateGeneration
 			publication.InitialLyrics = mustPublicationJSON(projection)

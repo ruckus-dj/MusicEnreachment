@@ -43,6 +43,23 @@ type libraryRecordingSearchPayload struct {
 	Recordings []libraryRecordingSearchHit `json:"recordings"`
 }
 
+type libraryRecordingSearchIntent struct {
+	SchemaVersion int    `json:"schema_version"`
+	Query         string `json:"query"`
+	Offset        int    `json:"offset"`
+	Limit         int    `json:"limit"`
+}
+
+func parseLibraryRecordingSearchIntent(input []byte, key string) (libraryRecordingSearchIntent, error) {
+	var intent libraryRecordingSearchIntent
+	if json.Unmarshal(input, &intent) != nil || intent.SchemaVersion != 1 || strings.TrimSpace(intent.Query) == "" ||
+		intent.Offset < 0 || intent.Limit < 1 || intent.Limit > 100 ||
+		key != fmt.Sprintf("recording-search:%d:%d:%s", intent.Offset, intent.Limit, intent.Query) {
+		return intent, ErrLibraryRecordingSearchCacheUnavailable
+	}
+	return intent, nil
+}
+
 // captureLibraryRecordingSearchResult is called inside the discovery delivery
 // transaction, after that transaction has verified the current configuration.
 func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, delivery providerDeliveryObservation, ticket ProviderRefreshTicket, payload json.RawMessage) error {
@@ -57,15 +74,8 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, deliver
 	if dependency {
 		return nil
 	}
-	var intent struct {
-		SchemaVersion int    `json:"schema_version"`
-		Query         string `json:"query"`
-		Offset        int    `json:"offset"`
-		Limit         int    `json:"limit"`
-	}
-	if json.Unmarshal([]byte(delivery.input), &intent) != nil || intent.SchemaVersion != 1 || strings.TrimSpace(intent.Query) == "" ||
-		intent.Offset < 0 || intent.Limit < 1 || intent.Limit > 100 ||
-		ticket.CacheKey != fmt.Sprintf("recording-search:%d:%d:%s", intent.Offset, intent.Limit, intent.Query) {
+	intent, err := parseLibraryRecordingSearchIntent([]byte(delivery.input), ticket.CacheKey)
+	if err != nil {
 		return errors.New("capture library recording search: invalid operation intent")
 	}
 	var result libraryRecordingSearchPayload
@@ -83,15 +93,24 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, deliver
 	if err != nil {
 		return fmt.Errorf("capture library recording search: encode result: %w", err)
 	}
-	_, err = tx.NewRaw(`INSERT INTO library_recording_search_result
-		(operation_id,provider_id,provider_source_id,configuration_identity,cache_key,payload)
-		VALUES (?,?,?,?,?,?::jsonb) ON CONFLICT (operation_id) DO NOTHING`,
-		fence.OperationID, ticket.ProviderID, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey, string(minimal)).Exec(ctx)
+	request, err := json.Marshal(intent)
+	if err != nil {
+		return err
+	}
+	_, err = tx.NewRaw(`WITH accepted AS (
+		INSERT INTO library_recording_search
+			(operation_id,provider_id,provider_source_id,configuration_identity,cache_key,intent)
+		VALUES (?,?,?,?,?,?::jsonb) ON CONFLICT (operation_id) DO NOTHING
+		RETURNING request_id
+	)
+	INSERT INTO library_recording_search_result (request_id,payload)
+	SELECT request_id,?::jsonb FROM accepted`,
+		fence.OperationID, ticket.ProviderID, ticket.ProviderSourceID, ticket.ConfigurationIdentity, ticket.CacheKey, string(request), string(minimal)).Exec(ctx)
 	return err
 }
 
 // HasCapturedLibraryRecordingSearchResult reports whether this running delivery
-// already owns a result, without consulting any shared discovery response.
+// already captured the requested page.
 func (repository *ProviderCacheRepository) HasCapturedLibraryRecordingSearchResult(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
 	if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
 		return false, errors.New("read captured library recording search: delivery fence is required")
@@ -110,11 +129,12 @@ func (repository *ProviderCacheRepository) HasCapturedLibraryRecordingSearchResu
 			!jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
 			return errors.New("delivery is stale or not a library recording search")
 		}
-		return tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search_result result
-			JOIN operation ON operation.id=result.operation_id
-			WHERE operation.id=? AND result.provider_source_id=operation.provider_source_id
-			AND result.configuration_identity=operation.provider_configuration_identity
-			AND result.cache_key=operation.provider_cache_key
+		return tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search search
+			JOIN library_recording_search_result USING(request_id)
+			JOIN operation ON operation.id=search.operation_id
+			WHERE operation.id=? AND search.provider_source_id=operation.provider_source_id
+			AND search.configuration_identity=operation.provider_configuration_identity
+			AND search.cache_key=operation.provider_cache_key
 			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=operation.id))`, fence.OperationID).Scan(ctx, &captured)
 	})
 	if err != nil {
@@ -149,10 +169,11 @@ func validateLibraryRecordingSearchReplay(ctx context.Context, tx bun.Tx, operat
 		return ErrLibraryRecordingSearchConfigurationChanged
 	}
 	var owned bool
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search_result result
-		WHERE result.operation_id=? AND result.provider_id=? AND result.provider_source_id=?
-		AND result.configuration_identity=? AND result.cache_key=?
-		AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=result.operation_id))`,
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search search
+		JOIN library_recording_search_result USING(request_id)
+		WHERE search.operation_id=? AND search.provider_id=? AND search.provider_source_id=?
+		AND search.configuration_identity=? AND search.cache_key=?
+		AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=search.operation_id))`,
 		operation.ID, sourceProviderID, *operation.ProviderSourceID, currentIdentity, *operation.ProviderCacheKey).Scan(ctx, &owned); err != nil {
 		return err
 	}
@@ -162,13 +183,53 @@ func validateLibraryRecordingSearchReplay(ctx context.Context, tx bun.Tx, operat
 	return nil
 }
 
-// ReadLibraryRecordingSearchResult reads the operation's captured hits and their local
-// identities in one configuration-fenced transaction. A search hit does not
-// require, replace, or read the shared recording metadata.
-func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx context.Context, operationID, sourceID uuid.UUID, configurationIdentity, cacheKey string, expectedOffset, expectedLimit int) (*LibraryRecordingSearchCacheResult, error) {
-	if operationID == uuid.Nil || sourceID == uuid.Nil || configurationIdentity == "" || cacheKey == "" || expectedOffset < 0 || expectedLimit < 1 || expectedLimit > 100 {
-		return nil, fmt.Errorf("read library recording search cache: captured provider authority is incomplete")
+type LibraryRecordingSearchRequest struct {
+	RequestID             uuid.UUID
+	ProviderSourceID      uuid.UUID
+	ConfigurationIdentity string
+	CacheKey              string
+	Offset                int
+	Limit                 int
+}
+
+// Resolve the public operation handle once. An unfinished search still
+// exists, but cannot authorize a page read.
+func (repository *SetupManagerRepository) ReadLibraryRecordingSearchRequest(ctx context.Context, id uuid.UUID) (*LibraryRecordingSearchRequest, error) {
+	var request LibraryRecordingSearchRequest
+	var raw []byte
+	err := repository.db.NewRaw(`SELECT search.request_id,search.provider_source_id,
+		search.configuration_identity,search.cache_key,search.intent
+		FROM library_recording_search search
+		LEFT JOIN operation live ON live.id=search.operation_id
+		LEFT JOIN operation_completion_receipt receipt ON receipt.operation_id=search.operation_id
+		WHERE search.operation_id=? AND ((live.id IS NULL AND receipt.kind='provider_recording_search')
+			OR (live.kind='provider_recording_search' AND live.state='succeeded'))`, id).
+		Scan(ctx, &request.RequestID, &request.ProviderSourceID, &request.ConfigurationIdentity, &request.CacheKey, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		var pending bool
+		if err := repository.db.NewRaw(`SELECT EXISTS (SELECT FROM operation
+			WHERE id=? AND kind='provider_recording_search')`, id).Scan(ctx, &pending); err != nil {
+			return nil, err
+		}
+		if pending {
+			return nil, ErrLibraryRecordingSearchCacheUnavailable
+		}
 	}
+	if err != nil {
+		return nil, fmt.Errorf("read library recording search request: %w", err)
+	}
+	intent, err := parseLibraryRecordingSearchIntent(raw, request.CacheKey)
+	if err != nil {
+		return nil, err
+	}
+	request.Offset, request.Limit = intent.Offset, intent.Limit
+	return &request, nil
+}
+
+// Recheck success under the configuration gate, including when history
+// cleanup commits after resolving the request.
+func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx context.Context, request LibraryRecordingSearchRequest) (*LibraryRecordingSearchCacheResult, error) {
+	sourceID, configurationIdentity := request.ProviderSourceID, request.ConfigurationIdentity
 	var result *LibraryRecordingSearchCacheResult
 	// PostgreSQL does not permit row-level FOR SHARE locks in a read-only
 	// transaction. This remains a read-only operation at the application level;
@@ -206,14 +267,17 @@ func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx contex
 		}
 		var payload []byte
 		var cacheProviderID uuid.UUID
-		if err := tx.NewRaw(`SELECT result.provider_id,result.payload FROM library_recording_search_result result
-			JOIN operation ON operation.id=result.operation_id
-			WHERE result.operation_id=? AND result.provider_source_id=? AND result.configuration_identity=? AND result.cache_key=?
-			AND operation.kind='provider_recording_search' AND operation.state='succeeded'
-			AND operation.provider_source_id=result.provider_source_id
-			AND operation.provider_configuration_identity=result.configuration_identity AND operation.provider_cache_key=result.cache_key
-			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=operation.id)`,
-			operationID, sourceID, configurationIdentity, cacheKey).Scan(ctx, &cacheProviderID, &payload); err != nil {
+		if err := tx.NewRaw(`SELECT search.provider_id,result.payload FROM library_recording_search search
+			JOIN library_recording_search_result result USING(request_id)
+			LEFT JOIN operation ON operation.id=search.operation_id
+			LEFT JOIN operation_completion_receipt receipt ON receipt.operation_id=search.operation_id
+			WHERE search.request_id=? AND search.provider_source_id=? AND search.configuration_identity=? AND search.cache_key=?
+			AND ((operation.id IS NULL AND receipt.kind='provider_recording_search')
+			OR (operation.kind='provider_recording_search' AND operation.state='succeeded'
+			AND operation.provider_source_id=search.provider_source_id
+			AND operation.provider_configuration_identity=search.configuration_identity AND operation.provider_cache_key=search.cache_key))
+			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=search.operation_id)`,
+			request.RequestID, sourceID, configurationIdentity, request.CacheKey).Scan(ctx, &cacheProviderID, &payload); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrLibraryRecordingSearchCacheUnavailable
 			}
@@ -223,7 +287,7 @@ func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx contex
 			return ErrLibraryRecordingSearchCacheUnavailable
 		}
 		var cached libraryRecordingSearchPayload
-		if err := json.Unmarshal(payload, &cached); err != nil || cached.Count < 0 || cached.Offset != expectedOffset || len(cached.Recordings) > expectedLimit || cached.Recordings == nil {
+		if err := json.Unmarshal(payload, &cached); err != nil || cached.Count < 0 || cached.Offset != request.Offset || len(cached.Recordings) > request.Limit || cached.Recordings == nil {
 			return ErrLibraryRecordingSearchCacheUnavailable
 		}
 		read := &LibraryRecordingSearchCacheResult{ProviderID: sourceProviderID, Total: cached.Count, Offset: cached.Offset, Items: make([]LibraryRecordingSearchItem, 0, len(cached.Recordings))}

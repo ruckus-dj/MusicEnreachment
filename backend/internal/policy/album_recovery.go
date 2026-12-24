@@ -5,6 +5,7 @@ import (
 	"unicode"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 // RecoveryAlbumQuery builds the exact release query before any album search
@@ -68,7 +69,7 @@ func recoveryAlbumVariants(inputs []string) []string {
 		}, input)
 		title := strings.Join(strings.Fields(spaced), " ")
 		k := key(title)
-		if !fallbackHasText(title) || seen[k] {
+		if !textnorm.HasNonWhitespaceRune(title) || seen[k] {
 			continue
 		}
 		seen[k] = true

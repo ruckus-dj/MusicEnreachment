@@ -87,7 +87,7 @@ func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
 
 func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPermit bool) {
 	t.Helper()
-	testPublicationSourceExecution(t, "Track.flac", true, publicationDeliveryScenario{
+	testPublicationSourceExecution(t, publicationDeliveryScenario{
 		skipStagedPreparation: true,
 		run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, jobID int64, source, output, target string, original []byte) {
 			client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})

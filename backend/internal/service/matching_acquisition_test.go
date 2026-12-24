@@ -145,19 +145,14 @@ func TestAcceptedArtistResponseRequiresOwnedReceipt(t *testing.T) {
 	key := "artist-search:0:100:artist"
 	repository := &matchingAcquisitionRepositoryFixture{}
 	service := NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
-	legacy := persistence.MatchingAcquisitionIntent{SchemaVersion: 1}
-	if _, err := service.acceptedArtistResponse(context.Background(), legacy, runID, requestID, "provider_artist_search", key); err == nil {
-		t.Fatal("legacy acquisition used an unowned cache response")
-	}
-	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2}
 	payload := []byte(`{"artists":[]}`)
 	repository.acceptArtistResponse(uuid.New(), "provider_artist_search", key, payload)
-	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err == nil {
+	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err == nil {
 		t.Fatal("another request's receipt satisfied the requested response")
 	}
 	repository.acceptArtistResponse(requestID, "provider_artist_search", key, payload)
 	service = NewMatchingAcquisitionService(repository, &matchingAcquisitionProviderFixture{}, matchingAcquisitionRiverFixture{})
-	if _, err := service.acceptedArtistResponse(context.Background(), intent, runID, requestID, "provider_artist_search", key); err != nil {
+	if _, err := service.acceptedArtistResponse(context.Background(), runID, requestID, "provider_artist_search", key); err != nil {
 		t.Fatalf("owned receipt unavailable after restart: %v", err)
 	}
 }

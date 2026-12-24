@@ -13,24 +13,20 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// AcoustIDLookupRequestIdentity is the exact request identity persisted by
-// durable lookup admission. Keep its JSON field names/order stable.
+// AcoustIDLookupRequestIdentity contains only stable inputs. The provider
+// source scopes the cache separately. Work and result IDs fence execution.
 type AcoustIDLookupRequestIdentity struct {
-	WorkID                  uuid.UUID `json:"work_id"`
-	FingerprintRowID        uuid.UUID `json:"fingerprint_row_id"`
-	WinningResultID         uuid.UUID `json:"winning_result_id"`
-	WinnerFingerprint       string    `json:"winner_fingerprint"`
-	AlgorithmNamespace      string    `json:"algorithm_namespace"`
-	AlgorithmID             int       `json:"algorithm_id"`
-	FPCalcVersion           string    `json:"fpcalc_version"`
-	ParserContractVersion   int       `json:"parser_contract_version"`
-	SavedReportedDuration   float64   `json:"saved_reported_duration"`
-	SHA256                  string    `json:"sha256,omitempty"`
-	ImmutableMemberIdentity string    `json:"immutable_member_identity,omitempty"`
+	WinnerFingerprint     string  `json:"winner_fingerprint"`
+	AlgorithmNamespace    string  `json:"algorithm_namespace"`
+	AlgorithmID           int     `json:"algorithm_id"`
+	FPCalcVersion         string  `json:"fpcalc_version"`
+	ParserContractVersion int     `json:"parser_contract_version"`
+	SavedReportedDuration float64 `json:"saved_reported_duration"`
+	SHA256                string  `json:"sha256,omitempty"`
 }
 
 func AcoustIDRequestCacheKey(identity AcoustIDLookupRequestIdentity) (string, error) {
-	if identity.WorkID == uuid.Nil || identity.FingerprintRowID == uuid.Nil || identity.WinningResultID == uuid.Nil || identity.WinnerFingerprint == "" || identity.AlgorithmNamespace == "" || identity.AlgorithmID < 0 || identity.FPCalcVersion == "" || identity.ParserContractVersion < 1 || identity.SavedReportedDuration <= 0 {
+	if identity.WinnerFingerprint == "" || identity.AlgorithmNamespace == "" || identity.AlgorithmID < 0 || identity.FPCalcVersion == "" || identity.ParserContractVersion < 1 || identity.SavedReportedDuration <= 0 {
 		return "", fmt.Errorf("AcoustID request identity is incomplete")
 	}
 	encoded, err := json.Marshal(identity)
@@ -38,13 +34,13 @@ func AcoustIDRequestCacheKey(identity AcoustIDLookupRequestIdentity) (string, er
 		return "", fmt.Errorf("encode AcoustID request identity: %w", err)
 	}
 	digest := sha256.Sum256(encoded)
-	return "acoustid-lookup-v1:" + hex.EncodeToString(digest[:]), nil
+	return "acoustid-lookup:" + hex.EncodeToString(digest[:]), nil
 }
 
 func readAcoustIDLookupIdentity(ctx context.Context, tx bun.Tx, workID uuid.UUID) (AcoustIDLookupRequestIdentity, error) {
-	identity := AcoustIDLookupRequestIdentity{WorkID: workID, ImmutableMemberIdentity: workID.String()}
+	var identity AcoustIDLookupRequestIdentity
 	var digest []byte
-	err := tx.NewRaw(`SELECT f.id, f.winning_result_id, f.fingerprint, f.algorithm_namespace, f.algorithm_id,
+	err := tx.NewRaw(`SELECT f.fingerprint, f.algorithm_namespace, f.algorithm_id,
 			f.fpcalc_version, f.parser_contract_version, f.reported_duration, COALESCE(NULLIF(f.source_sha256, ''::bytea), v.source_sha256)
 			FROM source_analysis_work w
 			JOIN source_root r ON r.id=w.source_root_id AND r.inventory_path=r.configured_path
@@ -55,8 +51,7 @@ func readAcoustIDLookupIdentity(ctx context.Context, tx bun.Tx, workID uuid.UUID
 			LEFT JOIN media_variant v ON v.id=sha.success_sha_variant_id
 			WHERE w.id=? AND w.invalidated_at IS NULL AND w.configured_path=r.configured_path AND w.inventory_path=r.inventory_path
 			AND w.relative_path=l.relative_path AND w.size_bytes=l.size_bytes AND w.mtime=l.mtime`,
-		workID).Scan(ctx, &identity.FingerprintRowID, &identity.WinningResultID,
-		&identity.WinnerFingerprint, &identity.AlgorithmNamespace, &identity.AlgorithmID, &identity.FPCalcVersion,
+		workID).Scan(ctx, &identity.WinnerFingerprint, &identity.AlgorithmNamespace, &identity.AlgorithmID, &identity.FPCalcVersion,
 		&identity.ParserContractVersion, &identity.SavedReportedDuration, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AcoustIDLookupRequestIdentity{}, ErrSourceAnalysisStale
@@ -118,11 +113,10 @@ func AcoustIDRequestIdentityForCapture(capture IncomingGroupingCapture) (AcoustI
 		return AcoustIDLookupRequestIdentity{}, fmt.Errorf("captured AcoustID fingerprint provenance is incomplete")
 	}
 	identity := AcoustIDLookupRequestIdentity{
-		WorkID: capture.WorkID, FingerprintRowID: *capture.FingerprintResultID,
-		WinningResultID: *capture.FingerprintWinner, WinnerFingerprint: *capture.Fingerprint,
+		WinnerFingerprint:  *capture.Fingerprint,
 		AlgorithmNamespace: *capture.FingerprintAlgorithmNamespace, AlgorithmID: int(*capture.FingerprintAlgorithmID),
 		FPCalcVersion: *capture.FingerprintVersion, ParserContractVersion: *capture.FingerprintParserVersion,
-		SavedReportedDuration: *capture.FingerprintDuration, ImmutableMemberIdentity: capture.WorkID.String(),
+		SavedReportedDuration: *capture.FingerprintDuration,
 	}
 	if len(capture.SourceSHA256) != 0 {
 		identity.SHA256 = hex.EncodeToString(capture.SourceSHA256)
@@ -130,7 +124,7 @@ func AcoustIDRequestIdentityForCapture(capture IncomingGroupingCapture) (AcoustI
 	return identity, nil
 }
 
-func acoustIDRequestCacheKey(capture IncomingGroupingCapture) (string, error) {
+func AcoustIDRequestCacheKeyForCapture(capture IncomingGroupingCapture) (string, error) {
 	identity, err := AcoustIDRequestIdentityForCapture(capture)
 	if err != nil {
 		return "", err
@@ -138,22 +132,11 @@ func acoustIDRequestCacheKey(capture IncomingGroupingCapture) (string, error) {
 	return AcoustIDRequestCacheKey(identity)
 }
 
-func AcoustIDRequestCacheKeyForCapture(capture IncomingGroupingCapture) (string, error) {
-	return acoustIDRequestCacheKey(capture)
-}
-
-func sameAcoustIDFingerprintIdentity(left, right IncomingGroupingCapture) bool {
-	return left.FingerprintResultID != nil && right.FingerprintResultID != nil && *left.FingerprintResultID == *right.FingerprintResultID &&
-		left.FingerprintWinner != nil && right.FingerprintWinner != nil && *left.FingerprintWinner == *right.FingerprintWinner &&
-		left.Fingerprint != nil && right.Fingerprint != nil && *left.Fingerprint == *right.Fingerprint &&
-		left.FingerprintDuration != nil && right.FingerprintDuration != nil && *left.FingerprintDuration == *right.FingerprintDuration &&
-		left.FingerprintVersion != nil && right.FingerprintVersion != nil && *left.FingerprintVersion == *right.FingerprintVersion &&
-		left.FingerprintAlgorithmNamespace != nil && right.FingerprintAlgorithmNamespace != nil && *left.FingerprintAlgorithmNamespace == *right.FingerprintAlgorithmNamespace &&
-		left.FingerprintAlgorithmID != nil && right.FingerprintAlgorithmID != nil && *left.FingerprintAlgorithmID == *right.FingerprintAlgorithmID &&
-		left.FingerprintParserVersion != nil && right.FingerprintParserVersion != nil && *left.FingerprintParserVersion == *right.FingerprintParserVersion &&
-		string(left.SourceSHA256) == string(right.SourceSHA256)
-}
-
 func SameAcoustIDFingerprintIdentity(left, right IncomingGroupingCapture) bool {
-	return sameAcoustIDFingerprintIdentity(left, right)
+	a, err := AcoustIDRequestIdentityForCapture(left)
+	if err != nil {
+		return false
+	}
+	b, err := AcoustIDRequestIdentityForCapture(right)
+	return err == nil && a == b
 }

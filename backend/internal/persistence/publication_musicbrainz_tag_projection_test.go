@@ -6,12 +6,13 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMusicBrainzRefreshTagProjectionExplicitReleaseClears(t *testing.T) {
 	ctx := publicationTagProjectionFixture()
 	ctx.Release.Fields = json.RawMessage(`{"title":null,"date":" ","barcode":"","country":null,"status":"","label-info":[],"release-group":{"id":null,"first-release-date":"","primary-type":null,"secondary-types":[]}}`)
-	ctx.Release.FieldEvidence = map[string]ProviderFieldEvidence{
+	ctx.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{
 		"title": {}, "date": {}, "barcode": {}, "country": {}, "status": {}, "label-info": {}, "release-group": {},
 	}
 	projection, err := BuildMusicBrainzRefreshTagProjection(ctx)
@@ -37,11 +38,11 @@ func TestMusicBrainzRefreshTagProjectionNoInferredClears(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		fields   string
-		evidence map[string]ProviderFieldEvidence
+		evidence map[string]catalogdb.FieldEvidence
 	}{
 		{name: "unread", fields: `{"title":"","date":null,"label-info":[],"release-group":null}`},
-		{name: "omitted", fields: `{}`, evidence: map[string]ProviderFieldEvidence{"title": {}, "date": {}, "label-info": {}, "release-group": {}}},
-		{name: "invalid date and incomplete objects", fields: `{"date":"not a date","label-info":[{}],"release-group":{}}`, evidence: map[string]ProviderFieldEvidence{"date": {}, "label-info": {}, "release-group": {}}},
+		{name: "omitted", fields: `{}`, evidence: map[string]catalogdb.FieldEvidence{"title": {}, "date": {}, "label-info": {}, "release-group": {}}},
+		{name: "invalid date and incomplete objects", fields: `{"date":"not a date","label-info":[{}],"release-group":{}}`, evidence: map[string]catalogdb.FieldEvidence{"date": {}, "label-info": {}, "release-group": {}}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := publicationTagProjectionFixture()
@@ -61,9 +62,9 @@ func TestMusicBrainzRefreshTagProjectionNoInferredClears(t *testing.T) {
 func TestMusicBrainzRefreshTagProjectionMediaRequiresExactEvidence(t *testing.T) {
 	ctx := publicationTagProjectionFixture()
 	ctx.Position.ID = uuid.New()
-	ctx.Release.Tracks = []MatchingReleaseTrack{ctx.Position}
+	ctx.Release.Tracks = []catalogdb.MatchingReleaseTrack{ctx.Position}
 	ctx.Release.Fields = json.RawMessage(`{"media":[{"format":null,"title":""}]}`)
-	ctx.Release.FieldEvidence = map[string]ProviderFieldEvidence{"media": {}}
+	ctx.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"media": {}}
 	projection, err := BuildMusicBrainzRefreshTagProjection(ctx)
 	if err != nil {
 		t.Fatal(err)

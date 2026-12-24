@@ -174,6 +174,29 @@ func openTemplate(t *testing.T, withRiver bool) *bun.DB {
 	return database
 }
 
+// Reopen replaces the connection pool without resetting the fixture database.
+// Stop workers and listeners before closing their pool.
+func Reopen(t *testing.T, db *bun.DB) *bun.DB {
+	t.Helper()
+	url := URL(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close fixture pool: %v", err)
+	}
+	reopened, err := openPool(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Errorf("close reopened fixture pool: %v", err)
+		}
+	})
+	if err := reopened.PingContext(t.Context()); err != nil {
+		t.Fatalf("reconnect to fixture database: %v", err)
+	}
+	return reopened
+}
+
 // URL returns a PostgreSQL URL for River and other clients connected to db.
 func URL(t *testing.T, db *bun.DB) string {
 	t.Helper()

@@ -13,6 +13,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -29,15 +31,15 @@ var ErrMatchingLocalCatalogLocked = errors.New("matching local catalog evidence 
 // release. It contains no recording hydration: PositionCount is the number of
 // present release positions, not a tracklist.
 type MatchingLocalSelectionHeader struct {
-	ProviderID     uuid.UUID               `json:"provider_id"`
-	ReleaseID      uuid.UUID               `json:"release_id"`
-	ProviderKey    string                  `json:"provider_key"`
-	Title          string                  `json:"title"`
-	Credits        []MatchingReleaseCredit `json:"credits"`
-	ReleaseDate    string                  `json:"release_date,omitempty"`
-	Disambiguation string                  `json:"disambiguation,omitempty"`
-	CatalogNumbers []string                `json:"catalog_numbers"`
-	PositionCount  int                     `json:"position_count"`
+	ProviderID     uuid.UUID                         `json:"provider_id"`
+	ReleaseID      uuid.UUID                         `json:"release_id"`
+	ProviderKey    string                            `json:"provider_key"`
+	Title          string                            `json:"title"`
+	Credits        []catalogdb.MatchingReleaseCredit `json:"credits"`
+	ReleaseDate    string                            `json:"release_date,omitempty"`
+	Disambiguation string                            `json:"disambiguation,omitempty"`
+	CatalogNumbers []string                          `json:"catalog_numbers"`
+	PositionCount  int                               `json:"position_count"`
 }
 
 // MatchingLocalSelectionCatalog is a consistent header-only read of the Local
@@ -50,10 +52,10 @@ type MatchingLocalSelectionCatalog struct {
 
 // MatchingLocalSelectionSnapshot is the normalized two-stage matching view of
 // explicitly selected Local releases. Releases use zero-based medium/position
-// ordinals, matching MatchingRelease.
+// ordinals, matching catalogdb.MatchingRelease.
 type MatchingLocalSelectionSnapshot struct {
-	Releases []MatchingRelease `json:"releases"`
-	Digest   string            `json:"digest"`
+	Releases []catalogdb.MatchingRelease `json:"releases"`
+	Digest   string                      `json:"digest"`
 }
 
 // MatchingLocalSelection is the evidence from one catalog snapshot.
@@ -86,11 +88,6 @@ type matchingLocalSelectionCreditRow struct {
 	ArtistKey      string    `bun:"artist_key"`
 	Name           string    `bun:"name"`
 	NameJoinPhrase string    `bun:"name_join_phrase"`
-}
-
-type matchingLocalSelectionKeyRow struct {
-	ID          uuid.UUID `bun:"id"`
-	ProviderKey string    `bun:"provider_key"`
 }
 
 // ReadMatchingLocalSelection reads the headers and hydrates only the shortlist
@@ -151,9 +148,9 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 			return MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection credits: %w", err)
 		}
 	}
-	creditsByRelease := make(map[uuid.UUID][]MatchingReleaseCredit, len(rows))
+	creditsByRelease := make(map[uuid.UUID][]catalogdb.MatchingReleaseCredit, len(rows))
 	for _, row := range credits {
-		creditsByRelease[row.ReleaseID] = append(creditsByRelease[row.ReleaseID], MatchingReleaseCredit{
+		creditsByRelease[row.ReleaseID] = append(creditsByRelease[row.ReleaseID], catalogdb.MatchingReleaseCredit{
 			Position:          row.Position,
 			ArtistProviderKey: row.ArtistKey,
 			Name:              row.Name,
@@ -171,7 +168,7 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 		}
 		headerCredits := creditsByRelease[row.ID]
 		if headerCredits == nil {
-			headerCredits = []MatchingReleaseCredit{}
+			headerCredits = []catalogdb.MatchingReleaseCredit{}
 		}
 		headers = append(headers, MatchingLocalSelectionHeader{
 			ProviderID:     row.ProviderID,
@@ -196,50 +193,32 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 }
 
 func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []uuid.UUID) (MatchingLocalSelectionSnapshot, error) {
-	keys := make([]matchingLocalSelectionKeyRow, 0, len(ids))
-	if err := tx.NewRaw(`SELECT id, provider_key FROM provider_release WHERE provider_id=? AND id IN (?)`,
-		localProviderID, bun.List(ids)).Scan(ctx, &keys); err != nil {
-		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: read release keys: %w", err)
-	}
-	releaseKeys := make(map[uuid.UUID]string, len(keys))
-	for _, row := range keys {
-		releaseKeys[row.ID] = row.ProviderKey
+	graph, err := loadMatchingProviderReleases(ctx, tx, ids, false)
+	if err != nil {
+		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
 	}
 	localReleases := make([]MatchingLocalRelease, 0, len(ids))
+	releases := make([]catalogdb.MatchingRelease, 0, len(ids))
 	for _, id := range ids {
-		local, err := loadMatchingProviderRelease(ctx, tx, id, false)
-		if err != nil {
-			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
-		}
+		local := graph.releases[id]
 		if local == nil {
 			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s is unavailable", id)
 		}
-		if releaseKeys[id] == "" {
+		if graph.releaseKeys[id] == "" {
 			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s has no provider key", id)
 		}
+		for _, credit := range local.Artists {
+			if credit.ProviderArtistID == uuid.Nil {
+				return MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
+			}
+		}
+		for _, track := range local.Tracks {
+			if track.RecordingID == uuid.Nil {
+				return MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
+			}
+		}
 		localReleases = append(localReleases, *local)
-	}
-	artistIDs := make([]uuid.UUID, 0)
-	recordingIDs := make([]uuid.UUID, 0)
-	for _, release := range localReleases {
-		for _, credit := range release.Artists {
-			artistIDs = append(artistIDs, credit.ProviderArtistID)
-		}
-		for _, track := range release.Tracks {
-			recordingIDs = append(recordingIDs, track.RecordingID)
-		}
-	}
-	artistKeys, err := matchingLocalSelectionKeys(ctx, tx, "artist", `SELECT id, provider_key FROM provider_artist WHERE id IN (?)`, artistIDs)
-	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
-	}
-	recordingKeys, err := matchingLocalSelectionKeys(ctx, tx, "recording", `SELECT id, provider_key FROM provider_recording WHERE id IN (?)`, recordingIDs)
-	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
-	}
-	releases := make([]MatchingRelease, 0, len(localReleases))
-	for _, local := range localReleases {
-		release, err := matchingLocalSelectionLayout(local, releaseKeys[local.ID], artistKeys, recordingKeys)
+		release, err := matchingLocalSelectionLayout(*local, graph.releaseKeys[id], graph.artistKeys, graph.recordingKeys)
 		if err != nil {
 			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
 		}
@@ -252,7 +231,7 @@ func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []
 	// Bind the underlying identities as well: changing to a different artist
 	// with the same name changes materialization even if the score is identical.
 	digest, err := matchingLocalSelectionDigest(struct {
-		Layouts []MatchingRelease
+		Layouts []catalogdb.MatchingRelease
 		Graph   []MatchingLocalRelease
 	}{releases, localReleases})
 	if err != nil {
@@ -379,14 +358,15 @@ func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uu
 	const shortlistedRecordingProviders = `SELECT r.provider_id FROM provider_recording r
 		JOIN provider_release_track t ON t.recording_id=r.id
 		WHERE t.provider_id=? AND t.release_id IN (?) AND t.present`
-	var recordingProviders []uuid.UUID
-	if err := tx.NewRaw(shortlistedRecordingProviders+` GROUP BY r.provider_id ORDER BY r.provider_id`,
-		localProviderID, bun.List(ids)).Scan(ctx, &recordingProviders); err != nil {
-		return fmt.Errorf("read shortlisted recording providers: %w", err)
+	var membershipLocks []bool
+	if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock_shared(hashtext(?),hashtext(providers.provider_id::text))
+		FROM (`+shortlistedRecordingProviders+` GROUP BY r.provider_id) providers ORDER BY providers.provider_id`,
+		"provider-projection-membership", localProviderID, bun.List(ids)).Scan(ctx, &membershipLocks); err != nil {
+		return fmt.Errorf("lock matching local provider projection membership: %w", err)
 	}
-	for _, providerID := range recordingProviders {
-		if err := tryLockProviderProjectionMembership(ctx, tx, providerID); err != nil {
-			return err
+	for _, locked := range membershipLocks {
+		if !locked {
+			return ErrMatchingLocalCatalogLocked
 		}
 	}
 	if err := lock("shortlisted recording sources", `SELECT id FROM provider_source
@@ -413,7 +393,7 @@ func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uu
 		if err := tryLockProviderProjectionMembership(ctx, tx, creditProviders[0]); err != nil {
 			return err
 		}
-		source, found, err := catalogMusicBrainzSource(ctx, tx)
+		source, found, err := CatalogMusicBrainzSource(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -425,14 +405,14 @@ func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uu
 		}
 	}
 
-	// Fallback credits in Local recording metadata may name a cross-provider
+	// Credits in Local recording metadata may name a cross-provider
 	// artist. Accepted recording projections' artist writes use the source locks
 	// above; unlike projected credits, these metadata credits need row locks.
 	return lock("shortlisted recording credit artists", `SELECT a.id FROM provider_artist a WHERE a.id IN (
 		SELECT (c.credit->>'artist_id')::uuid FROM provider_release_track t JOIN provider_recording r ON r.id=t.recording_id
 		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(r.metadata->'credits')='array'
 			THEN r.metadata->'credits' ELSE '[]'::jsonb END) AS c(credit)
-		WHERE t.provider_id=? AND t.release_id IN (?) AND t.present AND c.credit->>'artist_id' IS NOT NULL
+		WHERE t.provider_id=? AND r.provider_id=t.provider_id AND t.release_id IN (?) AND t.present AND c.credit->>'artist_id' IS NOT NULL
 	) ORDER BY a.id FOR SHARE NOWAIT`, localProviderID, bun.List(ids))
 }
 
@@ -487,96 +467,75 @@ func matchingLocalSelectionIDs(values []uuid.UUID) ([]uuid.UUID, error) {
 	return ids, nil
 }
 
-func matchingLocalSelectionKeys(ctx context.Context, tx bun.Tx, kind, query string, values []uuid.UUID) (map[uuid.UUID]string, error) {
-	unique := make([]uuid.UUID, 0, len(values))
-	seen := make(map[uuid.UUID]struct{}, len(values))
-	for _, value := range values {
-		if value == uuid.Nil {
-			return nil, errors.New("matching local selection related identity is invalid")
-		}
-		if _, duplicate := seen[value]; duplicate {
-			continue
-		}
-		seen[value] = struct{}{}
-		unique = append(unique, value)
-	}
-	keys := make(map[uuid.UUID]string, len(unique))
-	if len(unique) == 0 {
-		return keys, nil
-	}
-	sort.Slice(unique, func(i, j int) bool { return unique[i].String() < unique[j].String() })
-	rows := make([]matchingLocalSelectionKeyRow, 0, len(unique))
-	if err := tx.NewRaw(query, bun.List(unique)).Scan(ctx, &rows); err != nil {
-		return nil, fmt.Errorf("read %s provider keys: %w", kind, err)
-	}
-	for _, row := range rows {
-		keys[row.ID] = row.ProviderKey
-	}
-	return keys, nil
-}
-
 // matchingLocalSelectionLayout normalizes the existing Local release graph for
 // two-stage matching. The provider-track identity is preserved, positions are
-// converted to the zero-based ordinals used by MatchingRelease, and a track
+// converted to the zero-based ordinals used by catalogdb.MatchingRelease, and a track
 // title/duration override falls back to the recording value.
-func matchingLocalSelectionLayout(local MatchingLocalRelease, providerKey string, artistKeys, recordingKeys map[uuid.UUID]string) (MatchingRelease, error) {
+func matchingLocalSelectionLayout(local MatchingLocalRelease, providerKey string, artistKeys, recordingKeys map[uuid.UUID]string) (catalogdb.MatchingRelease, error) {
 	if local.ID == uuid.Nil || providerKey == "" {
-		return MatchingRelease{}, errors.New("matching local selection release identity is invalid")
+		return catalogdb.MatchingRelease{}, errors.New("matching local selection release identity is invalid")
 	}
-	release := MatchingRelease{
-		ID:            local.ID,
+	release := catalogdb.MatchingRelease{
+		ID: local.ID, CatalogID: localProviderID,
 		ProviderKey:   providerKey,
 		Name:          local.Title,
 		Fields:        json.RawMessage(`{}`),
-		FieldEvidence: map[string]ProviderFieldEvidence{},
+		FieldEvidence: map[string]catalogdb.FieldEvidence{},
 		RawSource:     json.RawMessage(`{}`),
 		Complete:      true,
-		Credits:       make([]MatchingReleaseCredit, 0, len(local.Artists)),
-		Tracks:        make([]MatchingReleaseTrack, 0, len(local.Tracks)),
+		Credits:       make([]catalogdb.MatchingReleaseCredit, 0, len(local.Artists)),
+		Tracks:        make([]catalogdb.MatchingReleaseTrack, 0, len(local.Tracks)),
 	}
 	for _, credit := range local.Artists {
 		artistKey := artistKeys[credit.ProviderArtistID]
 		if artistKey == "" {
-			return MatchingRelease{}, fmt.Errorf("release credit artist %s is unavailable", credit.ProviderArtistID)
+			return catalogdb.MatchingRelease{}, fmt.Errorf("release credit artist %s is unavailable", credit.ProviderArtistID)
 		}
 		name := credit.Name
 		if name == "" {
 			name = credit.ArtistName
 		}
-		release.Credits = append(release.Credits, MatchingReleaseCredit{
+		release.Credits = append(release.Credits, catalogdb.MatchingReleaseCredit{
 			Position:          credit.Position,
 			ArtistProviderKey: artistKey,
+			Artist:            &catalogdb.ArtistRow{RowID: credit.ProviderArtistID, ArtistName: credit.ArtistName, Catalog: domain.CatalogKey{ProviderID: credit.ProviderID, Key: artistKey}},
 			Name:              name,
 			NameJoinPhrase:    credit.JoinPhrase,
 		})
 	}
 	for _, track := range local.Tracks {
 		if track.ProviderTrackID == uuid.Nil || track.Medium < 1 || track.Position < 1 {
-			return MatchingRelease{}, errors.New("matching local selection release layout is invalid")
+			return catalogdb.MatchingRelease{}, errors.New("matching local selection release layout is invalid")
 		}
 		recordingKey := recordingKeys[track.RecordingID]
 		if recordingKey == "" {
-			return MatchingRelease{}, fmt.Errorf("release recording %s is unavailable", track.RecordingID)
+			return catalogdb.MatchingRelease{}, fmt.Errorf("release recording %s is unavailable", track.RecordingID)
 		}
 		duration := track.DurationOverrideMS
 		if duration == nil {
 			duration = track.RecordingDurationMS
 		}
-		// RecordingArtists intentionally includes every recording credit,
-		// including artists owned by another provider. MatchingRelease carries
-		// only their display names at this boundary.
-		artists := make([]string, 0, len(track.RecordingCredits))
-		for _, credit := range track.RecordingCredits {
-			name := credit.Name
-			if name == "" {
-				name = credit.ArtistName
+		// Keep the signed projection display-only, but preserve full credits
+		// for the in-memory recording even across catalog boundaries.
+		credits := make([]domain.ArtistCredit, 0, len(track.creditParts))
+		artists := make([]string, 0, len(track.creditParts))
+		for _, credit := range track.creditParts {
+			part := domain.ArtistCredit{Name: credit.Name, JoinPhrase: credit.JoinPhrase, EmbeddedName: credit.ArtistName}
+			if credit.ProviderArtistID != uuid.Nil {
+				part.Artist = catalogdb.ArtistRow{RowID: credit.ProviderArtistID, ArtistName: credit.ArtistName, Catalog: domain.CatalogKey{ProviderID: credit.ProviderID, Key: credit.ArtistKey}}
 			}
-			if name != "" {
+			credits = append(credits, part)
+			if name := part.DisplayName(); name != "" {
 				artists = append(artists, name)
 			}
 		}
-		release.Tracks = append(release.Tracks, MatchingReleaseTrack{
-			ID:                   track.ProviderTrackID,
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
+			ID: track.ProviderTrackID,
+			Local: &catalogdb.LocalTrackFacts{
+				ID: track.RecordingID, ProviderID: track.RecordingProviderID, Credits: credits,
+				Title: track.RecordingTitle, DurationMS: track.RecordingDurationMS,
+				TitleOverride: track.TitleOverride, DurationOverrideMS: track.DurationOverrideMS,
+			},
 			Medium:               track.Medium - 1,
 			Position:             track.Position - 1,
 			DisplayedNumber:      track.DisplayedNumber,

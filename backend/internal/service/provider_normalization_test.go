@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 const (
@@ -421,7 +422,7 @@ func recordingSourceEntity(graph persistence.ProviderGraph, providerKey string) 
 	return persistence.ProviderSourceEntity{}, false
 }
 
-func normalizedReleaseTracks(t *testing.T, graph persistence.ProviderGraph, releaseKey string) ([]persistence.ProviderNormalizedTrack, persistence.ProviderFieldEvidence) {
+func normalizedReleaseTracks(t *testing.T, graph persistence.ProviderGraph, releaseKey string) ([]persistence.ProviderNormalizedTrack, catalogdb.FieldEvidence) {
 	t.Helper()
 	for _, entity := range graph.Entities {
 		if entity.Kind != "release" || entity.ProviderKey != releaseKey {
@@ -436,7 +437,7 @@ func normalizedReleaseTracks(t *testing.T, graph persistence.ProviderGraph, rele
 		return fields.Tracks, entity.FieldEvidence["normalized_tracks"]
 	}
 	t.Fatalf("missing release source entity %s", releaseKey)
-	return nil, persistence.ProviderFieldEvidence{}
+	return nil, catalogdb.FieldEvidence{}
 }
 
 func TestNormalizeMusicBrainzSearchAndRecordingLookupRemainPartial(t *testing.T) {

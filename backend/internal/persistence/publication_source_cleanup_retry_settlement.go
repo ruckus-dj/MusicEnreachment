@@ -276,7 +276,7 @@ func terminalizeRetryAndDeleteEvidence(ctx context.Context, tx bun.Tx, guard, ol
 		original.ID, oldGuard.ApplicationAttempt, oldGuard.RiverJobID, string(original.InputSnapshot), original.SafeError, original.FinishedAt); err != nil {
 		return err
 	}
-	return write("delete settled retry operation", operationWriteSQL(`DELETE FROM operation
+	return write("delete settled retry operation", operationHistoryDeleteSQL(`DELETE FROM operation
 		WHERE id=? AND kind='retry_publication_sources_v1' AND state='succeeded' AND stage='finished' AND attempt=? AND river_job_id=?
 		AND input_snapshot=?::jsonb`), guard.OperationID, guard.ApplicationAttempt, guard.RiverJobID, string(retry.InputSnapshot))
 }

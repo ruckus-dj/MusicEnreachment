@@ -323,13 +323,13 @@ func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid
 		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?
 		AND work.relative_path=loc.relative_path AND work.size_bytes=loc.size_bytes AND work.mtime=loc.mtime
 		AND probe.id=? AND probe.size_bytes=loc.size_bytes AND probe.analysis_policy_version=? AND probe.ffprobe_version=?
-		AND probe.ffprobe_json=?::jsonb AND probe.inspected_at=? AND probe.applied_operation_id=? AND probe.audio_stream_count=?
+		AND probe.ffprobe_json=?::jsonb AND probe.inspected_at=? AND probe.audio_stream_count=?
 		AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner WHERE owner.work_id=work.id OR owner.source_location_id=loc.id)`
 	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track,
 		SourceRootStatusAvailable, frozen.ConfiguredRootPath, frozen.InventoryRootPath,
 		frozen.RelativePath, frozen.SizeBytes, fileversion.NormalizeMTime(frozen.MTime),
 		frozen.ProbeResultID, frozen.AnalysisPolicyVersion, frozen.FFProbeVersion,
-		string(probe.FFProbeJSON), probe.InspectedAt, probe.AppliedOperationID, probe.AudioStreamCount}
+		string(probe.FFProbeJSON), probe.InspectedAt, probe.AudioStreamCount}
 	if hold.ReceiptTrackSourceID == nil {
 		match += ` AND association.selected IS TRUE`
 	} else {
@@ -374,7 +374,7 @@ type publicationFFProbeStream struct {
 var errPublicationUnusableProbeAudio = errors.New("successful probe has unusable audio facts")
 
 func publicationAudioFactsFromProbe(probe SourceMediaVariant, selectedIndex int) (PersistedAudioFacts, error) {
-	if probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion <= 0 || probe.FFProbeVersion == nil || strings.TrimSpace(*probe.FFProbeVersion) == "" || len(probe.FFProbeJSON) == 0 || probe.InspectedAt == nil || probe.InspectedAt.IsZero() || probe.AppliedOperationID == nil || *probe.AppliedOperationID == uuid.Nil || probe.AudioStreamCount == nil {
+	if probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion <= 0 || probe.FFProbeVersion == nil || strings.TrimSpace(*probe.FFProbeVersion) == "" || len(probe.FFProbeJSON) == 0 || probe.InspectedAt == nil || probe.InspectedAt.IsZero() || probe.AudioStreamCount == nil {
 		return PersistedAudioFacts{}, fmt.Errorf("probe provenance is incomplete")
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(probe.FFProbeJSON)))

@@ -267,7 +267,8 @@ func Run(ctx context.Context, config Config) error {
 	incomingMatchingReconcileWorker := jobs.NewIncomingMatchingReconcileWorker(sourceInventory, incomingMatchingReconciliation)
 	providerFetchWorker := jobs.NewProviderFetchWorker(providerFetch, operationService)
 	genreCatalogWorker := jobs.NewGenreCatalogWorker(genreCatalog)
-	matchingEvaluation := service.NewMatchingEvaluationService(incomingGroups, persistence.NewIncomingGroupingRepository(db), persistence.NewProviderCacheRepository(db), persistence.NewIncomingMatchCandidateRepository(db), registry)
+	matchingEvaluation := service.NewMatchingEvaluationService(incomingGroups, persistence.NewIncomingGroupingRepository(db), persistence.NewProviderCacheRepository(db), persistence.NewIncomingMatchCandidateRepository(db), registry).
+		WithReleaseReader(mbprovider.ReleaseRepository{})
 	matchingReview := service.NewMatchingReviewService(persistence.NewIncomingMatchCandidateRepository(db))
 	matchingWrites := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(riverSlot)
 	matchingManual := service.NewMatchingManualService(matchingWrites)
@@ -275,7 +276,7 @@ func Run(ctx context.Context, config Config) error {
 	libraryRepository := persistence.NewLibraryRepository(db).WithArtistPhotoJobs(riverSlot).WithAutomaticFirstCoverWakes(riverSlot)
 	coverDerivatives := service.NewPublicationCoverDerivatives(libraryRepository)
 	catalogStore := persistence.NewLocalProviderRepository(db,
-		local.NewRecordingRepository(db),
+		local.NewRepository(db),
 		mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource),
 	)
 	localProviderCatalog := service.NewLocalProviderCatalog(catalogStore, persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)

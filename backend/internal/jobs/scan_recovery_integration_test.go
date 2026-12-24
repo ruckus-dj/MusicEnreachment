@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -95,7 +94,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	writeScanDispatchFile(t, filepath.Join(source, "album", "retry.flac"), "audio bytes")
 	queued := createScanDispatchOperation(t, ctx, setupManager, inventory, first.InputSnapshot, root.ID, root.ConfiguredPath)
 	attachScanRecoveryJob(t, ctx, database, riverClient, queued, false)
-	appendScanRecoveryCandidates(t, ctx, inventory, queued.ID, scanRecoveryCandidates(t, source, "album/retry.flac")...)
+	seedInterruptedScanCandidates(t, ctx, database, queued.ID, scanRecoveryCandidates(t, source, "album/retry.flac")...)
 	requireScanDispatchCandidates(t, ctx, database, queued.ID, 1)
 	probesBeforeRecovery := scanDispatchProbeCount(t, probes)
 	reconcileScanRecovery(t, ctx, setupManager, operations, registry)
@@ -144,7 +143,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	if err := operations.Running(ctx, traversing.ID, service.SourceScanStageTraversing); err != nil {
 		t.Fatalf("record the traversing scan as running: %v", err)
 	}
-	appendScanRecoveryCandidates(t, ctx, inventory, traversing.ID, scanRecoveryCandidates(t, source, "album/second.flac")...)
+	seedInterruptedScanCandidates(t, ctx, database, traversing.ID, scanRecoveryCandidates(t, source, "album/second.flac")...)
 
 	// When the startup recovery resolves it...
 	reconcileScanRecovery(t, ctx, setupManager, operations, registry)
@@ -158,14 +157,14 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	requireScanDispatchLocations(t, readScanDispatchLocations(t, ctx, database, root.ID), installed)
 
 	// Given a scan whose apply committed and whose process died before it could
-	// report the success: the root records that operation as the applied one.
+	// report the success: the receipt records the applied generation.
 	tree := []string{"album/track.flac", "album/silent.mka", "album/broken.wav", "album/retry.flac", "album/second.flac"}
 	applied := createScanDispatchOperation(t, ctx, setupManager, inventory, first.InputSnapshot, root.ID, root.ConfiguredPath)
 	attachScanRecoveryJob(t, ctx, database, riverClient, applied, false)
 	if err := operations.Running(ctx, applied.ID, service.SourceScanStageApplying); err != nil {
 		t.Fatalf("record the applied scan as running: %v", err)
 	}
-	appendScanRecoveryCandidates(t, ctx, inventory, applied.ID, scanRecoveryCandidates(t, source, tree...)...)
+	seedInterruptedScanCandidates(t, ctx, database, applied.ID, scanRecoveryCandidates(t, source, tree...)...)
 	applyScanGeneration(t, ctx, setupManager, operations, inventory, applied.ID, root.ConfiguredPath)
 	requireScanDispatchGeneration(t, ctx, inventory, root.ID, 3)
 	appliedLocations := readScanDispatchLocations(t, ctx, database, root.ID)
@@ -185,11 +184,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	partiallyApplied := createScanDispatchOperation(t, ctx, setupManager, inventory, first.InputSnapshot, root.ID, root.ConfiguredPath)
 	attachScanRecoveryJob(t, ctx, database, riverClient, partiallyApplied, false)
 	partialCandidates := scanRecoveryCandidates(t, source, "album/partial.flac", "album/retry.flac", "album/second.flac")
-	for index := range partialCandidates {
-		partialCandidates[index].ProbeStatus = persistence.SourceProbeStatusNotAnalyzed
-		partialCandidates[index].SafeError = nil
-	}
-	appendScanRecoveryCandidates(t, ctx, inventory, partiallyApplied.ID, partialCandidates...)
+	seedInterruptedScanCandidates(t, ctx, database, partiallyApplied.ID, partialCandidates...)
 	operationBeforePartialApply := readScanDispatchOperation(t, ctx, setupManager, partiallyApplied.ID)
 	if err := operations.Running(ctx, partiallyApplied.ID, service.SourceScanStageApplying); err != nil {
 		t.Fatalf("mark partial scan running before apply: %v", err)
@@ -223,7 +218,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	writeScanDispatchFile(t, filepath.Join(source, "album", "delivery.flac"), "audio bytes")
 	redelivered := createScanDispatchOperation(t, ctx, setupManager, inventory, first.InputSnapshot, root.ID, root.ConfiguredPath)
 	attachScanRecoveryJob(t, ctx, database, riverClient, redelivered, false)
-	appendScanRecoveryCandidates(t, ctx, inventory, redelivered.ID, scanRecoveryCandidates(t, source, append(tree, "album/partial.flac", "album/delivery.flac")...)...)
+	seedInterruptedScanCandidates(t, ctx, database, redelivered.ID, scanRecoveryCandidates(t, source, append(tree, "album/partial.flac", "album/delivery.flac")...)...)
 	applyScanGeneration(t, ctx, setupManager, operations, inventory, redelivered.ID, root.ConfiguredPath)
 	requireScanDispatchGeneration(t, ctx, inventory, root.ID, 4)
 	redeliveredLocations := readScanDispatchLocations(t, ctx, database, root.ID)
@@ -317,9 +312,6 @@ func requireScanRecoverySHASetting(t *testing.T, ctx context.Context, database *
 // rearms its job through the slot once River has started.
 type scanRecoveryRiverSlot struct{ *river.Client[*sql.Tx] }
 
-// scanRecoveryCandidates describes approved files of a source tree the way a
-// traversal would have stored them: the on-disk size and mtime plus the status
-// the fake managed ffprobe answers for the file name.
 func scanRecoveryCandidates(t *testing.T, sourceDirectory string, relativePaths ...string) []persistence.SourceScanCandidateInput {
 	t.Helper()
 	candidates := make([]persistence.SourceScanCandidateInput, 0, len(relativePaths))
@@ -330,25 +322,24 @@ func scanRecoveryCandidates(t *testing.T, sourceDirectory string, relativePaths 
 		}
 		candidate := persistence.SourceScanCandidateInput{
 			RelativePath: relativePath, SizeBytes: info.Size(),
-			Mtime: info.ModTime().Truncate(time.Microsecond), ProbeStatus: persistence.SourceProbeStatusAudio,
-		}
-		switch {
-		case strings.Contains(relativePath, "silent"):
-			candidate.ProbeStatus = persistence.SourceProbeStatusNoAudio
-		case strings.Contains(relativePath, "broken"):
-			reason := "ffprobe could not confirm an audio stream in this file. The next scan will check it again."
-			candidate.ProbeStatus = persistence.SourceProbeStatusProbeError
-			candidate.SafeError = &reason
+			Mtime: info.ModTime().Truncate(time.Microsecond),
 		}
 		candidates = append(candidates, candidate)
 	}
 	return candidates
 }
 
-func appendScanRecoveryCandidates(t *testing.T, ctx context.Context, inventory *persistence.SourceInventoryRepository, operationID uuid.UUID, candidates ...persistence.SourceScanCandidateInput) {
+// Recovery can encounter orphaned candidates even before a delivery starts.
+// Seed that persisted state without weakening the running-delivery write fence.
+func seedInterruptedScanCandidates(t *testing.T, ctx context.Context, db *bun.DB, operationID uuid.UUID, candidates ...persistence.SourceScanCandidateInput) {
 	t.Helper()
-	if err := inventory.AppendSourceScanCandidates(ctx, operationID, candidates); err != nil {
-		t.Fatalf("store the scan candidates of %s: %v", operationID, err)
+	for _, candidate := range candidates {
+		if _, err := db.NewInsert().Model(&persistence.SourceScanCandidate{
+			ID: uuid.New(), OperationID: operationID, RelativePath: candidate.RelativePath,
+			SizeBytes: candidate.SizeBytes, Mtime: candidate.Mtime,
+		}).Exec(ctx); err != nil {
+			t.Fatalf("seed interrupted scan %s: %v", operationID, err)
+		}
 	}
 }
 
@@ -366,9 +357,9 @@ func applyScanGeneration(t *testing.T, ctx context.Context, setup *persistence.S
 			t.Fatalf("mark persisted scan operation %s running before apply: %v", operationID, err)
 		}
 	}
-	if err := inventory.ApplySourceScan(ctx, persistence.SourceScanApply{
+	if err := inventory.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operationID, ExpectedConfiguredPath: configuredPath,
-		ExpectedAttempt: operation.Attempt, ExpectedJobID: *operation.RiverJobID,
+		ExpectedAttempt: operation.Attempt, ExpectedJobID: *operation.RiverJobID, SHA256Enabled: true,
 	}); err != nil {
 		t.Fatalf("apply the scan generation of %s: %v", operationID, err)
 	}

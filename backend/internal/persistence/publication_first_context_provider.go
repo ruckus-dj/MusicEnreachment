@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -119,7 +120,7 @@ type firstPublicationMusicBrainzEdge struct {
 func readFirstPublicationMusicBrainzEdge(
 	ctx context.Context,
 	tx bun.IDB,
-	source catalogProviderSource,
+	source catalogdb.Source,
 	releaseID, positionID uuid.UUID,
 ) (*firstPublicationMusicBrainzEdge, error) {
 	var rows []firstPublicationMusicBrainzEdge
@@ -242,7 +243,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 	if err != nil {
 		return nil, err
 	}
-	providerPosition := MatchingReleaseTrack{
+	providerPosition := catalogdb.MatchingReleaseTrack{
 		ID: edge.TrackID, Medium: edge.Medium, Position: edge.Position, RecordingProviderKey: edge.RecordingKey,
 		Authority: edge.Authority, FetchOrder: edge.FetchOrder,
 	}
@@ -311,8 +312,8 @@ func readFirstPublicationMusicBrainzProviderFacts(
 	return facts, nil
 }
 
-func firstPublicationProviderEvidence(raw map[string]json.RawMessage, keys ...string) (map[string]ProviderFieldEvidence, error) {
-	result := make(map[string]ProviderFieldEvidence, len(keys))
+func firstPublicationProviderEvidence(raw map[string]json.RawMessage, keys ...string) (map[string]catalogdb.FieldEvidence, error) {
+	result := make(map[string]catalogdb.FieldEvidence, len(keys))
 	for _, key := range keys {
 		value, present := raw[key]
 		if !present {
@@ -327,10 +328,10 @@ func firstPublicationProviderEvidence(raw map[string]json.RawMessage, keys ...st
 	return result, nil
 }
 
-func decodeFrozenEvidence(raw json.RawMessage) (map[string]ProviderFieldEvidence, error) {
-	var evidence map[string]ProviderFieldEvidence
+func decodeFrozenEvidence(raw json.RawMessage) (map[string]catalogdb.FieldEvidence, error) {
+	var evidence map[string]catalogdb.FieldEvidence
 	if len(raw) == 0 || string(raw) == "null" {
-		return map[string]ProviderFieldEvidence{}, nil
+		return map[string]catalogdb.FieldEvidence{}, nil
 	}
 	if err := json.Unmarshal(raw, &evidence); err != nil || evidence == nil {
 		return nil, errors.New("expected an evidence object")

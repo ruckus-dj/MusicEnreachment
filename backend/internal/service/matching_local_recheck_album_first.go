@@ -13,6 +13,7 @@ import (
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
@@ -313,7 +314,7 @@ func recheckLocalGlobal(
 	// Compare against the actual incumbent coordinates, not a re-solved Local
 	// assignment and not the selector's display score.
 	localEdges, err := BuildLayoutMatchingInputs(
-		input.Captures, persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{input.CurrentLocal}},
+		input.Captures, persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{input.CurrentLocal}},
 		nil, input.CurrentLocalAcoustIDScores,
 	)
 	if err != nil {

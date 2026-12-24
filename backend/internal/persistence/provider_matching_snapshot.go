@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -23,7 +24,7 @@ import (
 // a non-nil row with a nil payload is a reserved, not-yet-loaded response.
 type ProviderMatchingSnapshot struct {
 	Source                     ProviderSource
-	Releases                   []MatchingRelease
+	Releases                   []catalogdb.MatchingRelease
 	Responses                  map[string]*ProviderCachedResponse
 	SearchScores               map[string]map[string]MatchingSearchScore
 	AcceptedProjectionRevision string
@@ -72,7 +73,10 @@ func readCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, en
 }
 
 func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig, releaseOnly bool) (ProviderMatchingSnapshot, error) {
-	snapshot, err := readMusicBrainzMatchingSnapshot(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig)
+	// The snapshot already selects every release, recording and referenced artist.
+	// Retain the versions from those same rows without changing the saved projection.
+	observed := make(map[MatchingCanonicalKey]versionedProjection)
+	snapshot, err := readMatchingProjectionRows(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig, observed)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return ProviderMatchingSnapshot{}, matchingCanonicalGraphUnavailableError{err}
@@ -93,16 +97,10 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 		if ref, ok := refs[key]; ok {
 			return entities[key], !ref.Absent, nil
 		}
-		var row MatchingProjectionEntity
-		var revision sql.NullInt64
-		err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete, content_revision
-			FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND entity_kind=? AND provider_key=?`,
-			snapshot.Source.ID, snapshot.Source.ProviderID, key.Kind, key.MBID).Scan(ctx, &row.Kind, &row.ProviderKey, &row.Name, &row.Fields, &row.FieldEvidence, &row.RawSource, &row.Authority, &row.FetchOrder, &row.Complete, &revision)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return row, false, fmt.Errorf("read canonical matching entity: %w", err)
-		}
+		projection := observed[key]
+		row, revision := projection.MatchingProjectionEntity, projection.ContentRevision
 		ref := MatchingCanonicalEntityRef{Kind: key.Kind, MBID: key.MBID}
-		if errors.Is(err, sql.ErrNoRows) || !revision.Valid {
+		if !revision.Valid {
 			ref.Absent = true
 		} else if revision.Int64 <= 0 {
 			return row, false, fmt.Errorf("invalid canonical revision for %s %s", key.Kind, key.MBID)
@@ -113,7 +111,7 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 		refs[key] = ref
 		return row, !ref.Absent, nil
 	}
-	releases := make(map[string]*MatchingRelease, len(snapshot.Releases))
+	releases := make(map[string]*catalogdb.MatchingRelease, len(snapshot.Releases))
 	for i := range snapshot.Releases {
 		releases[snapshot.Releases[i].ProviderKey] = &snapshot.Releases[i]
 	}
@@ -128,8 +126,6 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 		}
 	}
 	// Rebuild the input entity list from versioned independent observations only.
-	// The legacy reader has already projected values, so clear its derived values
-	// before applying the canonical projections.
 	snapshot.ProjectionEntities = nil
 	for _, release := range snapshot.Releases {
 		snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, entities[MatchingCanonicalKey{Kind: "release", MBID: release.ProviderKey}])
@@ -171,10 +167,6 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 	for i := range snapshot.Releases {
 		release := &snapshot.Releases[i]
 		canonicalMatchingReleaseCredits(release)
-		for j := range release.Tracks {
-			track := &release.Tracks[j]
-			track.TrackTitle, track.TrackArtists, track.TrackLengthMS = "", nil, nil
-		}
 	}
 	if releaseOnly {
 		snapshot.ReleaseProjectionVersion = 1
@@ -199,7 +191,7 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 	return snapshot, nil
 }
 
-func canonicalMatchingReleaseComplete(release MatchingRelease) bool {
+func canonicalMatchingReleaseComplete(release catalogdb.MatchingRelease) bool {
 	fields, ok := matchingRawObject(release.Fields)
 	if !ok || release.Name == "" {
 		return false
@@ -257,7 +249,7 @@ func canonicalMatchingRecordingArtistKeys(fields json.RawMessage) []string {
 		}
 		return keys
 	}
-	return matchingRecordingArtistKeys(fields)
+	return nil
 }
 
 func canonicalEmbeddedCreditNames(raw json.RawMessage) ([]string, bool) {
@@ -273,7 +265,7 @@ func canonicalEmbeddedCreditNames(raw json.RawMessage) ([]string, bool) {
 	}), true
 }
 
-func canonicalMatchingReleaseCredits(release *MatchingRelease) {
+func canonicalMatchingReleaseCredits(release *catalogdb.MatchingRelease) {
 	fields, _ := matchingRawObject(release.Fields)
 	var credits []json.RawMessage
 	_ = json.Unmarshal(fields["artist-credit"], &credits)
@@ -293,7 +285,7 @@ func canonicalMatchingReleaseCredits(release *MatchingRelease) {
 	}
 }
 
-func applyCanonicalMatchingTrackProjections(releases []MatchingRelease, entities []MatchingProjectionEntity) {
+func applyCanonicalMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
 	applyMatchingTrackProjections(releases, entities)
 	recordings := make(map[string]MatchingProjectionEntity)
 	for _, entity := range entities {
@@ -347,58 +339,6 @@ type MatchingSearchScore struct {
 	Present bool
 }
 
-// MatchingRelease and its children contain only persistence-owned values; no
-// MusicBrainz SDK types cross the repository boundary.
-type MatchingRelease struct {
-	ID            uuid.UUID
-	ProviderKey   string
-	Name          string
-	Fields        json.RawMessage
-	FieldEvidence map[string]ProviderFieldEvidence
-	RawSource     json.RawMessage
-	Authority     int
-	FetchOrder    int64
-	Complete      bool
-	Credits       []MatchingReleaseCredit
-	Tracks        []MatchingReleaseTrack
-}
-
-type MatchingReleaseCredit struct {
-	Position          int
-	ArtistProviderKey string
-	Name              string
-	NameJoinPhrase    string
-	Authority         int
-	FetchOrder        int64
-}
-
-type MatchingReleaseTrack struct {
-	ID                   uuid.UUID
-	Medium               int // Persisted zero-based medium ordinal.
-	Position             int // Persisted zero-based track ordinal.
-	DisplayedNumber      string
-	RecordingProviderKey string
-	// RecordingTitle, RecordingArtists, and RecordingLengthMS are recording-scope
-	// evidence: a direct recording observation, or (for legacy snapshots) an
-	// already-persisted release-embedded recording projection. A release-nested
-	// recording raw value is only a position-scoped fallback and is never used
-	// for shared recording writes.
-	RecordingTitle    string
-	RecordingArtists  []string
-	RecordingLengthMS *int64
-	// ReleaseLengthMS is the position-owned track length from the release.
-	ReleaseLengthMS *int64
-	// TrackTitle, TrackArtists, and TrackLengthMS are the values used to match
-	// one source file against this release position. They prefer release
-	// normalized_tracks values, then direct recording evidence, then the
-	// position-scoped embedded recording.
-	TrackTitle    string    `json:"track_title,omitempty"`
-	TrackArtists  *[]string `json:"track_artists,omitempty"`
-	TrackLengthMS *int64    `json:"track_length_ms,omitempty"`
-	Authority     int
-	FetchOrder    int64
-}
-
 // GetMusicBrainzMatchingSnapshot reads a consistent cache-only projection for
 // one configured source. releaseKeys and cacheKeys are exact provider keys and
 // cache keys, respectively; successful-response revisions are deliberately not
@@ -429,6 +369,21 @@ func (repository *ProviderCacheRepository) GetMusicBrainzMatchingSnapshot(
 // readMusicBrainzMatchingSnapshot is shared by standalone reads and publication
 // validation. The latter passes a transaction that already owns the config lock.
 func readMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig bool) (ProviderMatchingSnapshot, error) {
+	snapshot, err := readMatchingProjectionRows(ctx, tx, endpoint, expectedIdentity, releaseKeys, cacheKeys, lockConfig, nil)
+	if err != nil {
+		return snapshot, err
+	}
+	applyMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	snapshot.AcceptedProjectionRevision = acceptedProjectionRevision(snapshot.Releases, snapshot.ProjectionEntities, snapshot.Responses)
+	return snapshot, nil
+}
+
+type versionedProjection struct {
+	MatchingProjectionEntity
+	ContentRevision sql.NullInt64
+}
+
+func readMatchingProjectionRows(ctx context.Context, tx bun.Tx, endpoint, expectedIdentity string, releaseKeys, cacheKeys []string, lockConfig bool, observed map[MatchingCanonicalKey]versionedProjection) (ProviderMatchingSnapshot, error) {
 	snapshot := ProviderMatchingSnapshot{Responses: make(map[string]*ProviderCachedResponse, len(cacheKeys)), SearchScores: make(map[string]map[string]MatchingSearchScore, len(cacheKeys))}
 	for _, key := range cacheKeys {
 		snapshot.Responses[key] = nil
@@ -462,12 +417,22 @@ func readMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, e
 			}
 		}
 		artists, recordings := mapKeys(artistKeys), mapKeys(recordingKeys)
-		if err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete
+		appendRows := func(rows []versionedProjection) {
+			for _, row := range rows {
+				snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, row.MatchingProjectionEntity)
+				if observed != nil {
+					observed[MatchingCanonicalKey{Kind: row.Kind, MBID: row.ProviderKey}] = row
+				}
+			}
+		}
+		var related []versionedProjection
+		if err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete, content_revision
 			FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND
 			((entity_kind='release' AND provider_key IN (?)) OR (entity_kind='artist' AND provider_key IN (?)) OR (entity_kind='recording' AND provider_key IN (?)))
-			ORDER BY entity_kind, provider_key`, snapshot.Source.ID, snapshot.Source.ProviderID, bun.List(releaseKeys), bun.List(artists), bun.List(recordings)).Scan(ctx, &snapshot.ProjectionEntities); err != nil {
+			ORDER BY entity_kind, provider_key`, snapshot.Source.ID, snapshot.Source.ProviderID, bun.List(releaseKeys), bun.List(artists), bun.List(recordings)).Scan(ctx, &related); err != nil {
 			return snapshot, fmt.Errorf("read related source entity fences: %w", err)
 		}
+		appendRows(related)
 		recordingArtistKeys := make(map[string]bool)
 		for _, entity := range snapshot.ProjectionEntities {
 			if entity.Kind == "recording" {
@@ -479,19 +444,13 @@ func readMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, e
 			}
 		}
 		if keys := mapKeys(recordingArtistKeys); len(keys) != 0 {
-			rows := make([]matchingEntityRow, 0, len(keys))
-			if err := tx.NewRaw(`SELECT provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete
+			rows := make([]versionedProjection, 0, len(keys))
+			if err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, raw_source, authority, fetch_order, complete, content_revision
 				FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND entity_kind='artist' AND provider_key IN (?)
 				ORDER BY provider_key`, snapshot.Source.ID, snapshot.Source.ProviderID, bun.List(keys)).Scan(ctx, &rows); err != nil {
 				return snapshot, fmt.Errorf("read recording artist projections: %w", err)
 			}
-			for _, row := range rows {
-				snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, MatchingProjectionEntity{
-					Kind: "artist", ProviderKey: row.ProviderKey, Name: row.Name, Fields: row.Fields,
-					FieldEvidence: row.FieldEvidence, RawSource: row.RawSource, Authority: row.Authority,
-					FetchOrder: row.FetchOrder, Complete: row.Complete,
-				})
-			}
+			appendRows(rows)
 		}
 	}
 	if len(cacheKeys) != 0 {
@@ -509,8 +468,6 @@ func readMusicBrainzMatchingSnapshot(ctx context.Context, tx bun.Tx, endpoint, e
 			snapshot.SearchScores[response.CacheKey] = scores
 		}
 	}
-	applyMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
-	snapshot.AcceptedProjectionRevision = acceptedProjectionRevision(snapshot.Releases, snapshot.ProjectionEntities, snapshot.Responses)
 	return snapshot, nil
 }
 
@@ -577,13 +534,9 @@ func matchingRawObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	return value, true
 }
 
-// applyMatchingTrackProjections resolves matching values on each accepted
-// track. A release track that carries its own embedded recording is a modern
-// position: only an explicitly marked direct recording may supply Recording*
-// shared values, and Track* prefers position-owned values before the direct
-// recording and then the position-scoped embedded recording. Genuinely legacy
-// positions without that marker keep their previous recording-scope behavior.
-func applyMatchingTrackProjections(releases []MatchingRelease, entities []MatchingProjectionEntity) {
+// Only direct lookups can supply shared recording values. Embedded values
+// are position-specific and may supply missing evidence on that track.
+func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
 	recordingProjections := make(map[string]MatchingProjectionEntity)
 	sourceArtistNames := make(map[string]string)
 	for _, entity := range entities {
@@ -603,9 +556,9 @@ func applyMatchingTrackProjections(releases []MatchingRelease, entities []Matchi
 			if hasNormalized && !strings.EqualFold(normalized.RecordingProviderKey, track.RecordingProviderKey) {
 				hasNormalized = false
 			}
-			modern := hasNormalized && matchingHasEmbeddedRecording(normalized.Recording)
+			embedded := hasNormalized && matchingHasEmbeddedRecording(normalized.Recording)
 			projection, hasProjection := recordingProjections[track.RecordingProviderKey]
-			if hasProjection && modern && !matchingDirectRecordingMarker(projection.FieldEvidence) {
+			if hasProjection && !matchingDirectRecordingMarker(projection.FieldEvidence) {
 				hasProjection = false
 			}
 			track.RecordingTitle, track.RecordingArtists, track.RecordingLengthMS = "", nil, nil
@@ -618,7 +571,7 @@ func applyMatchingTrackProjections(releases []MatchingRelease, entities []Matchi
 				track.RecordingArtists, directArtistsPresent = matchingRecordingArtistNames(projection.Fields, sourceArtistNames)
 				track.RecordingLengthMS = matchingRecordingLength(projection.Fields)
 			}
-			if !modern {
+			if !embedded {
 				continue
 			}
 			var embeddedTitle string
@@ -721,10 +674,7 @@ func snapshotCreditNames(values []map[string]json.RawMessage, artistName func(ma
 	return matching.ArtistNames(credits)
 }
 
-// matchingRecordingArtistNames reports whether an artist-credit array (or a
-// normalized_artists list) was supplied, distinct from a supplied empty list.
-// Callers use presence to keep an explicit empty credit from inheriting a
-// lower-priority fallback.
+// Distinguish missing credit evidence from an explicitly empty credit.
 func matchingRecordingArtistNames(fields json.RawMessage, sourceArtistNames map[string]string) ([]string, bool) {
 	var projection map[string]json.RawMessage
 	if json.Unmarshal(fields, &projection) != nil {
@@ -732,19 +682,6 @@ func matchingRecordingArtistNames(fields json.RawMessage, sourceArtistNames map[
 	}
 	if credits, present := projection["artist-credit"]; present {
 		return matchingArtistCreditNames(credits, sourceArtistNames)
-	}
-	if rawKeys, present := projection["normalized_artists"]; present {
-		var artistKeys []string
-		if json.Unmarshal(rawKeys, &artistKeys) != nil {
-			return []string{}, true
-		}
-		names := make([]string, 0, len(artistKeys))
-		for _, key := range artistKeys {
-			if name := sourceArtistNames[strings.ToLower(key)]; name != "" {
-				names = append(names, name)
-			}
-		}
-		return names, true
 	}
 	return nil, false
 }
@@ -764,13 +701,6 @@ func matchingRecordingArtistKeys(fields json.RawMessage) []string {
 					keys = append(keys, strings.ToLower(key))
 				}
 			}
-		}
-		return keys
-	}
-	var keys []string
-	if json.Unmarshal(projection["normalized_artists"], &keys) == nil {
-		for index := range keys {
-			keys[index] = strings.ToLower(keys[index])
 		}
 		return keys
 	}
@@ -799,7 +729,7 @@ func matchingJSONString(value json.RawMessage) string {
 	return result
 }
 
-func acceptedProjectionRevision(releases []MatchingRelease, entities []MatchingProjectionEntity, responses map[string]*ProviderCachedResponse) string {
+func acceptedProjectionRevision(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity, responses map[string]*ProviderCachedResponse) string {
 	type responseRevision struct {
 		Key           string  `json:"key"`
 		Revision      *string `json:"revision"`
@@ -822,9 +752,9 @@ func acceptedProjectionRevision(releases []MatchingRelease, entities []MatchingP
 		revisions = append(revisions, responseRevision{key, revision, payloadDigest})
 	}
 	encoded, _ := json.Marshal(struct {
-		Releases  []MatchingRelease          `json:"releases"`
-		Entities  []MatchingProjectionEntity `json:"entities"`
-		Responses []responseRevision         `json:"responses"`
+		Releases  []catalogdb.MatchingRelease `json:"releases"`
+		Entities  []MatchingProjectionEntity  `json:"entities"`
+		Responses []responseRevision          `json:"responses"`
 	}{releases, entities, revisions})
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
@@ -916,7 +846,18 @@ type matchingTrackRow struct {
 	FetchOrder      int64     `bun:"fetch_order"`
 }
 
-func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID, keys []string, releases *[]MatchingRelease) error {
+func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID, keys []string, releases *[]catalogdb.MatchingRelease) error {
+	return readMatchingReleasesWithProfile(ctx, tx, sourceID, providerID, keys, releases, domain.ReleaseMatching())
+}
+
+func readMatchingReleasesWithProfile(
+	ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID,
+	keys []string, releases *[]catalogdb.MatchingRelease, profile domain.ReleaseProfile,
+) error {
+	if err := profile.ValidateGraph(); err != nil {
+		return err
+	}
+	// Group is embedded in the accepted release fields.
 	entities := make([]matchingEntityRow, 0, len(keys))
 	if err := tx.NewRaw(`SELECT r.id, e.provider_key, e.name, e.fields, e.field_evidence, e.raw_source, e.authority, e.fetch_order, e.complete
 		FROM provider_source_entity e
@@ -927,14 +868,14 @@ func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID 
 	}
 	byKey := make(map[string]int, len(entities))
 	for _, row := range entities {
-		release := MatchingRelease{ID: row.ID, ProviderKey: row.ProviderKey, Name: row.Name, Fields: append(json.RawMessage(nil), row.Fields...), RawSource: append(json.RawMessage(nil), row.RawSource...), Authority: row.Authority, FetchOrder: row.FetchOrder, Complete: row.Complete, FieldEvidence: make(map[string]ProviderFieldEvidence)}
+		release := catalogdb.MatchingRelease{ID: row.ID, ProviderKey: row.ProviderKey, Name: row.Name, Fields: append(json.RawMessage(nil), row.Fields...), RawSource: append(json.RawMessage(nil), row.RawSource...), Authority: row.Authority, FetchOrder: row.FetchOrder, Complete: row.Complete, FieldEvidence: make(map[string]catalogdb.FieldEvidence)}
 		if err := json.Unmarshal(row.FieldEvidence, &release.FieldEvidence); err != nil {
 			return err
 		}
 		*releases = append(*releases, release)
 		byKey[row.ProviderKey] = len(*releases) - 1
 	}
-	if len(byKey) == 0 {
+	if len(byKey) == 0 || (profile.Credits == domain.Raise && profile.Tracks == domain.Raise) {
 		return nil
 	}
 	requested := make([]string, 0, len(byKey))
@@ -942,8 +883,9 @@ func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID 
 		requested = append(requested, key)
 	}
 	sort.Strings(requested)
-	credits := make([]matchingCreditRow, 0)
-	if err := tx.NewRaw(`SELECT r.provider_key AS release_key, c.position, a.provider_key AS artist_key,
+	if profile.Credits == domain.SelectIn {
+		credits := make([]matchingCreditRow, 0)
+		if err := tx.NewRaw(`SELECT r.provider_key AS release_key, c.position, a.provider_key AS artist_key,
 		COALESCE(NULLIF(c.name, ''), NULLIF(ae.name, ''), ae.fields->>'name', '') AS name,
 		c.name_join_phrase, c.authority, c.fetch_order
 		FROM provider_source_release_artist_credit c
@@ -954,33 +896,50 @@ func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID 
 		WHERE c.provider_source_id=? AND c.provider_id=? AND c.present=true AND r.provider_key IN (?) AND COALESCE((e.field_evidence->'__credits'->>'authority')::integer, -1)=c.authority
 		AND COALESCE((e.field_evidence->'__credits'->>'fetch_order')::bigint, -1)=c.fetch_order
 		ORDER BY r.provider_key, c.position`, sourceID, providerID, bun.List(requested)).Scan(ctx, &credits); err != nil {
-		return err
+			return err
+		}
+		for _, row := range credits {
+			index := byKey[row.ReleaseKey]
+			(*releases)[index].Credits = append((*releases)[index].Credits, catalogdb.MatchingReleaseCredit{Position: row.Position, ArtistProviderKey: row.ArtistKey, Name: row.Name, NameJoinPhrase: row.JoinPhrase, Authority: row.Authority, FetchOrder: row.FetchOrder})
+		}
 	}
-	for _, row := range credits {
-		index := byKey[row.ReleaseKey]
-		(*releases)[index].Credits = append((*releases)[index].Credits, MatchingReleaseCredit{Position: row.Position, ArtistProviderKey: row.ArtistKey, Name: row.Name, NameJoinPhrase: row.JoinPhrase, Authority: row.Authority, FetchOrder: row.FetchOrder})
+	if profile.Tracks == domain.Raise {
+		return nil
+	}
+	recordingColumns, recordingJoins := "", ""
+	if profile.Recording == domain.Joined {
+		recordingColumns = `COALESCE(NULLIF(re.name, ''), re.fields->>'title', '') AS recording_title,`
+		recordingJoins = `LEFT JOIN provider_source_entity re ON re.provider_source_id=t.provider_source_id
+		  AND re.provider_id=t.provider_id AND re.entity_kind='recording' AND re.provider_key=rec.provider_key`
 	}
 	tracks := make([]matchingTrackRow, 0)
-	if err := tx.NewRaw(`SELECT r.provider_key AS release_key, t.track_id AS id, t.medium, t.position, t.displayed_number, rec.provider_key AS recording_key,
-		COALESCE(NULLIF(re.source_name, ''), re.fields->>'title', '') AS recording_title, t.authority, t.fetch_order
+	if err := tx.NewRaw(`SELECT r.provider_key AS release_key, t.track_id AS id, t.medium, t.position, t.displayed_number,
+		rec.provider_key AS recording_key, `+recordingColumns+` t.authority, t.fetch_order
 		FROM provider_source_release_track t
 		JOIN provider_release r ON r.id=t.release_id AND r.provider_id=t.provider_id
 		JOIN provider_recording rec ON rec.id=t.recording_id AND rec.provider_id=t.provider_id
-		LEFT JOIN LATERAL (SELECT e.name AS source_name, e.fields FROM provider_source_entity e
-			WHERE e.provider_source_id=t.provider_source_id AND e.provider_id=t.provider_id AND e.entity_kind='recording' AND e.provider_key=rec.provider_key) re ON true
+		`+recordingJoins+`
 		JOIN provider_source_entity e ON e.provider_source_id=? AND e.provider_id=t.provider_id AND e.entity_kind='release' AND e.provider_key=r.provider_key
 		WHERE t.provider_source_id=? AND t.provider_id=? AND t.present=true AND r.provider_key IN (?) AND COALESCE((e.field_evidence->'__tracks'->>'authority')::integer, -1)=t.authority
 		AND COALESCE((e.field_evidence->'__tracks'->>'fetch_order')::bigint, -1)=t.fetch_order
 		ORDER BY r.provider_key, t.medium, t.position, t.track_id`, sourceID, sourceID, providerID, bun.List(requested)).Scan(ctx, &tracks); err != nil {
 		return err
 	}
+	// Rows are ordered by release. Decode each layout once for the entire track batch.
+	var lengths map[matchingLengthKey]*int64
+	previous := -1
 	for _, row := range tracks {
 		index := byKey[row.ReleaseKey]
 		release := &(*releases)[index]
-		release.Tracks = append(release.Tracks, MatchingReleaseTrack{
+		if index != previous {
+			lengths = matchingTrackLengths(release.Fields)
+			previous = index
+		}
+		length := lengths[matchingLengthKey{row.Medium, row.Position, strings.ToLower(row.RecordingKey)}]
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: row.ID, Medium: row.Medium, Position: row.Position, DisplayedNumber: row.DisplayedNumber,
 			RecordingProviderKey: row.RecordingKey, RecordingTitle: row.RecordingTitle,
-			ReleaseLengthMS: matchingReleaseTrackLength(release.Fields, row.Medium, row.Position, row.RecordingKey),
+			ReleaseLengthMS: length,
 			Authority:       row.Authority, FetchOrder: row.FetchOrder,
 		})
 	}
@@ -988,6 +947,15 @@ func readMatchingReleases(ctx context.Context, tx bun.IDB, sourceID, providerID 
 }
 
 func matchingReleaseTrackLength(fields json.RawMessage, medium, position int, recordingKey string) *int64 {
+	return matchingTrackLengths(fields)[matchingLengthKey{medium, position, strings.ToLower(recordingKey)}]
+}
+
+type matchingLengthKey struct {
+	medium, position int
+	recordingKey     string
+}
+
+func matchingTrackLengths(fields json.RawMessage) map[matchingLengthKey]*int64 {
 	var release struct {
 		Tracks []struct {
 			Medium               int             `json:"medium"`
@@ -999,15 +967,17 @@ func matchingReleaseTrackLength(fields json.RawMessage, medium, position int, re
 	if json.Unmarshal(fields, &release) != nil {
 		return nil
 	}
+	lengths := make(map[matchingLengthKey]*int64, len(release.Tracks))
 	for _, track := range release.Tracks {
-		if track.Medium != medium || track.Position != position || !strings.EqualFold(track.RecordingProviderKey, recordingKey) {
+		slot := matchingLengthKey{track.Medium, track.Position, strings.ToLower(track.RecordingProviderKey)}
+		if _, exists := lengths[slot]; exists {
 			continue
 		}
 		var length *int64
 		if len(track.Length) == 0 || json.Unmarshal(track.Length, &length) != nil || length == nil || *length < 0 {
-			return nil
+			length = nil
 		}
-		return length
+		lengths[slot] = length
 	}
-	return nil
+	return lengths
 }

@@ -254,33 +254,27 @@ func finishEmptyRecovery(t *testing.T, recovery *automaticArtistReviewDelivery, 
 	}
 }
 
-func TestArtistMatchingRejectsHistoricalUnmarkedAdmission(t *testing.T) {
+func TestArtistMatchingRejectsMissingCanonicalModeBeforePublication(t *testing.T) {
 	t.Parallel()
 	accepted := json.RawMessage(`{"count":1,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Completely Different Performer"}]}`)
 	run := prepareAutomaticArtistReviewDelivery(t, accepted)
-	// Reproduce a retained admission from before the canonical artist marker:
-	// new admissions must instead fetch the selected artist card before fit.
+	// Corrupt the current admission after the request-owned response arrived.
 	result, err := run.db.NewRaw(`UPDATE matching_acquisition_phase SET output=output - 'canonical_mode'
 		WHERE run_id=? AND revision=0 AND output->>'canonical_mode'='canonical_artist_v1'`, run.admission.OriginalRunID).Exec(run.ctx)
 	if err != nil {
-		t.Fatalf("prepare historical artist admission: %v", err)
+		t.Fatalf("remove canonical mode: %v", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		t.Fatalf("mark historical artist phase: rows=%d err=%v", n, err)
-	}
-	snapshot, found, err := run.repository.GetMatchingAcquisition(run.ctx, run.admission.OriginalRunID)
-	if err != nil || !found || len(snapshot.Intent.InitialProviderInputs) != 1 {
-		t.Fatalf("read historical artist request: found=%t err=%v", found, err)
-	}
-	request := snapshot.Intent.InitialProviderInputs[0]
-	var cached int
-	if err := run.db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
-		run.source.source, request.CacheKey).Scan(run.ctx, &cached); err != nil || cached != 0 {
-		t.Fatalf("historical search has shared cache response: count=%d err=%v", cached, err)
+		t.Fatalf("remove canonical mode: rows=%d err=%v", n, err)
 	}
 	changed, acquired, err := run.acquisition.AdvanceDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim, 0)
-	if err == nil || changed || !acquired {
-		t.Fatalf("historical artist admission accepted: changed=%t acquired=%t err=%v", changed, acquired, err)
+	if !errors.Is(err, persistence.ErrMatchingDiscoveryProvenanceMissing) || changed || acquired {
+		t.Fatalf("missing canonical mode: changed=%t acquired=%t err=%v", changed, acquired, err)
+	}
+	var published bool
+	if err := run.db.NewRaw(`SELECT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id=?)`,
+		run.admission.OriginalRunID).Scan(run.ctx, &published); err != nil || published {
+		t.Fatalf("review after missing admission evidence: published=%t err=%v", published, err)
 	}
 }
 

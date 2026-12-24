@@ -37,11 +37,6 @@ func operationWriteModelReturningSQL(write string) string {
 	return operationWriteReturningSQL(write, "operation.id, operation AS row_data", "(row_data).*")
 }
 
-func execOperationModelWrite(ctx context.Context, db bun.IDB, write bun.Query) (sql.Result, error) {
-	return db.NewSelect().With("operation_write", write).
-		ColumnExpr(operationChangeNotifySQL).Table("operation_write").Exec(ctx)
-}
-
 func execOperationUpdate(ctx context.Context, db bun.IDB, write *bun.UpdateQuery) (sql.Result, error) {
 	return execOperationUpdateWithArtistSearchRevision(ctx, db, write, artistSearchRevisionUpdate)
 }
@@ -56,10 +51,6 @@ func execOperationUpdateWithArtistSearchRevision(ctx context.Context, db bun.IDB
 		With("artist_search_affected", db.NewRaw(artistSearchOperationAffected)).
 		With("artist_search_bump", db.NewRaw(bump)).
 		ColumnExpr(operationChangeNotifySQL).Table("operation_write").Exec(ctx)
-}
-
-func execOperationDelete(ctx context.Context, db bun.IDB, write *bun.DeleteQuery) (sql.Result, error) {
-	return execOperationModelWrite(ctx, db, write.Returning("operation.id"))
 }
 
 func scanOperationUpdate(ctx context.Context, tx bun.Tx, write *bun.UpdateQuery, dest *Operation) error {

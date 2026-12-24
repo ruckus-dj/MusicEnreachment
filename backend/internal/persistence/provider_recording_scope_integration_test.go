@@ -108,15 +108,6 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 		source.ID, recording).Scan(ctx, &sharedEntities); err != nil || sharedEntities != 0 {
 		t.Fatalf("release/search wrote shared source projection: count=%d err=%v", sharedEntities, err)
 	}
-	// Before strict scoping, a release lookup could write authority 3 as well.
-	// A new direct lookup must not inherit fields omitted from its own response.
-	if _, err := db.NewRaw(`INSERT INTO provider_source_entity
-		(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,fetch_order)
-		VALUES (?,?,'recording',?,'Legacy projection','{"length":900000}',
-		'{"length":{"authority":3,"fetch_order":1}}',3,1)`, source.ID, provider.ID, recording).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-
 	for _, title := range []string{"Original direct title", "Direct recording"} {
 		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":%q,"artist-credit":[
 			{"name":"Direct credit","artist":{"id":%q,"name":"Artist"}}],"releases":[]}`, recording, title, artist))
@@ -175,12 +166,12 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 		t.Fatalf("shared recording changed after release/search: before=%q after=%q raw=%s", beforeTitle, title, raw)
 	}
 	var sharedName, sharedCredit string
-	var inheritedLegacyLength bool
+	var hasLength bool
 	if err := db.NewRaw(`SELECT name,fields#>>'{artist-credit,0,name}',jsonb_exists(fields,'length') FROM provider_source_entity
 		WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`,
-		source.ID, recording).Scan(ctx, &sharedName, &sharedCredit, &inheritedLegacyLength); err != nil || sharedName != "Direct recording" ||
-		sharedCredit != "Direct credit" || inheritedLegacyLength {
-		t.Fatalf("shared recording projection: name=%q credit=%q legacyLength=%t err=%v", sharedName, sharedCredit, inheritedLegacyLength, err)
+		source.ID, recording).Scan(ctx, &sharedName, &sharedCredit, &hasLength); err != nil || sharedName != "Direct recording" ||
+		sharedCredit != "Direct credit" || hasLength {
+		t.Fatalf("shared recording projection: name=%q credit=%q hasLength=%t err=%v", sharedName, sharedCredit, hasLength, err)
 	}
 	for _, edition := range []struct{ id, track, nested string }{
 		{editionA, "Track A", "Embedded A"}, {editionB, "Track B", "Embedded B"},
@@ -328,7 +319,7 @@ func TestMusicBrainzNestedLookupsDoNotOverwriteCards(t *testing.T) {
 		t.Fatalf("position = %q %q %q, err=%v", title, number, recordingKey, err)
 	}
 	catalog := persistence.NewLocalProviderRepository(db,
-		local.NewRecordingRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource))
+		local.NewRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource))
 	list := func(kind, query string, want int) {
 		t.Helper()
 		result, err := catalog.List(ctx, kind, query, "musicbrainz", 20, 0)

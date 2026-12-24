@@ -6,11 +6,13 @@ import (
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingProjectionDiagnosticsSeparateObservationOrderFromSemanticDrift(t *testing.T) {
-	before := ProviderMatchingSnapshot{Releases: []MatchingRelease{{Name: "do not log this title", FetchOrder: 101}}}
-	after := ProviderMatchingSnapshot{Releases: []MatchingRelease{{Name: before.Releases[0].Name, FetchOrder: 102}}}
+	before := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{Name: "do not log this title", FetchOrder: 101}}}
+	after := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{Name: before.Releases[0].Name, FetchOrder: 102}}}
 	if acceptedProjectionRevision(before.Releases, nil, nil) == acceptedProjectionRevision(after.Releases, nil, nil) {
 		t.Fatal("fixture did not change the raw revision")
 	}

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -30,7 +31,7 @@ func validatePublicationProjection(ctx context.Context, tx bun.Tx, evidence *mus
 	return nil
 }
 
-func publicationProjectionArtistKeys(release MatchingRelease, track MatchingReleaseTrack, recordings []MatchingProjectionEntity) []string {
+func publicationProjectionArtistKeys(release catalogdb.MatchingRelease, track catalogdb.MatchingReleaseTrack, recordings []MatchingProjectionEntity) []string {
 	keys := make(map[string]bool)
 	add := func(artist string) {
 		if artist != "" {
@@ -105,7 +106,7 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 		return snapshot, validatePublicationProjection(ctx, tx, &evidence)
 	}
 	release := &snapshot.Releases[0]
-	var selected *MatchingReleaseTrack
+	var selected *catalogdb.MatchingReleaseTrack
 	for i := range release.Tracks {
 		track := &release.Tracks[i]
 		// readMatchingReleases supplies a live recording title for matching
@@ -116,7 +117,7 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 		}
 	}
 	var recordings []MatchingProjectionEntity
-	var position MatchingReleaseTrack
+	var position catalogdb.MatchingReleaseTrack
 	if selected != nil {
 		position = *selected
 	}
@@ -135,7 +136,7 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 		}
 		// Relational release credits can fall back to artist projection names.
 		// Refresh those names after observing the artist dependencies.
-		var confirmed []MatchingRelease
+		var confirmed []catalogdb.MatchingRelease
 		if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, []string{releaseKey}, &confirmed); err != nil {
 			return ProviderMatchingSnapshot{}, fmt.Errorf("confirm publication release credits: %w", err)
 		}
@@ -152,8 +153,8 @@ func readPublicationProviderProjection(ctx context.Context, tx bun.Tx, source Pr
 	}
 	if selected != nil {
 		selectedRelease := *release
-		selectedRelease.Tracks = []MatchingReleaseTrack{position}
-		applyMatchingTrackProjections([]MatchingRelease{selectedRelease}, snapshot.ProjectionEntities)
+		selectedRelease.Tracks = []catalogdb.MatchingReleaseTrack{position}
+		applyMatchingTrackProjections([]catalogdb.MatchingRelease{selectedRelease}, snapshot.ProjectionEntities)
 		*selected = selectedRelease.Tracks[0]
 	}
 	return snapshot, validatePublicationProjection(ctx, tx, &evidence)

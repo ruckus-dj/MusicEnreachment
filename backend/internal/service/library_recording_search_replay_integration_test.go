@@ -4,11 +4,14 @@ package service_test
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
@@ -45,16 +48,21 @@ func TestLibraryRecordingReplayRejectsRotatedConfiguration(t *testing.T) {
 	t.Cleanup(pool.Close)
 	fetch.WithDurableOperations(repo, client)
 	operations := service.NewOperationsWithRiver(repo, client)
-	op, err := fetch.PrepareOperation(ctx, "recording_search", "first", 0, 1, false)
-	if err != nil {
-		t.Fatal(err)
+	enqueue := func() *persistence.Operation {
+		t.Helper()
+		op, err := fetch.PrepareOperation(ctx, "recording_search", "first", 0, 1, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.CreateOperationAndEnqueue(ctx, op, client, service.ProviderFetchOperationArgs{OperationID: op.ID}, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *op.RiverJobID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return op
 	}
-	if err := repo.CreateOperationAndEnqueue(ctx, op, client, service.ProviderFetchOperationArgs{OperationID: op.ID}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, *op.RiverJobID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
+	op := enqueue()
 	deliver := func() {
 		t.Helper()
 		if err := fetch.ExecuteDurableOperation(ctx, operations, op.ID, *op.RiverJobID); err != nil {
@@ -78,16 +86,35 @@ func TestLibraryRecordingReplayRejectsRotatedConfiguration(t *testing.T) {
 	if err != nil || current.State != "succeeded" || current.Stage != "provider_result_reused" {
 		t.Fatalf("current replay: operation=%+v err=%v", current, err)
 	}
+	archived := op.ID
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.GetOperation(ctx, archived); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("recording search history still present: %v", err)
+	}
+	search := service.NewLibraryRecordingSearch(fetch, persistence.NewSetupManagerRepository(db), persistence.NewLibraryRepository(db))
+	page, err := search.Result(ctx, archived)
+	if err != nil || page.OperationID != archived || page.Limit != 1 || len(page.Items) != 1 || page.Items[0].Title != "First" || requests.Load() != 1 {
+		t.Fatalf("reopened search: %+v requests=%d err=%v", page, requests.Load(), err)
+	}
+
+	// A new discovery owns a fresh snapshot. Only replay reuses it.
+	op = enqueue()
+	deliver()
 	reset()
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/changed"); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := search.Result(ctx, archived); !errors.Is(err, service.ErrLibraryRecordingSearchConfigurationChanged) {
+		t.Fatalf("archived search after rotation: %v", err)
 	}
 	deliver()
 	stale, err := repo.GetOperation(ctx, op.ID)
 	if err != nil || stale.State != "failed" {
 		t.Fatalf("stale replay: operation=%+v err=%v", stale, err)
 	}
-	if requests.Load() != 1 {
+	if requests.Load() != 2 {
 		t.Fatalf("requests=%d; replay must not fetch again", requests.Load())
 	}
 }

@@ -10,8 +10,8 @@ import (
 func TestAutomaticAudioUpgradeAssociationUsesEligibleSnapshotWinner(t *testing.T) {
 	input := publicationAudioUpgradeFixture(t)
 	input.Audio.AudioFacts.ChannelLayout = "stereo"
-	input.Audio.AudioFacts.BitDepth = intPointer(24)
-	input.Audio.AudioFacts.SampleRate = intPointer(44100)
+	input.Audio.AudioFacts.BitDepth = new(24)
+	input.Audio.AudioFacts.SampleRate = new(44100)
 	input.AudioUpgrade.Current.AudioFacts.ChannelLayout = "stereo"
 	input.AudioUpgrade.Current.AudioFacts.SampleRate = input.Audio.AudioFacts.SampleRate
 	selection := PublicationSourceSelection{
@@ -28,7 +28,7 @@ func TestAutomaticAudioUpgradeAssociationUsesEligibleSnapshotWinner(t *testing.T
 	other.AssociationID = uuid.New()
 	other.Selection.MediaVariantID = uuid.New()
 	other.Input.MediaVariantID = other.Selection.MediaVariantID
-	other.Quality.BitDepth = intPointer(32)
+	other.Quality.BitDepth = new(32)
 	multiStream := selected
 	multiStream.AudioStreamCount = 2
 	mismatchedInventory := selected

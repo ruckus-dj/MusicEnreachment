@@ -71,7 +71,7 @@ var (
 		UNION SELECT generation.current_run_id
 		FROM source_analysis_work work
 		JOIN artist_search_keys ON key=work.current_location_id
-		JOIN incoming_group_member_location member ON member.work_id=work.id
+		JOIN incoming_group_location_execution member ON member.work_id=work.id
 		JOIN incoming_matching_generation generation ON generation.group_id=member.group_id`,
 	}
 	artistSearchWorkMutation = artistSearchMutation{
@@ -79,7 +79,7 @@ var (
 		 old.current_location_id AS old_location, new.current_location_id AS new_location`,
 		`SELECT generation.current_run_id
 		 FROM incoming_matching_generation generation
-		 JOIN incoming_group_member_location member ON member.group_id=generation.group_id
+		 JOIN incoming_group_location_execution member ON member.group_id=generation.group_id
 		 WHERE member.work_id IN (SELECT key FROM artist_search_keys)
 		    OR member.location_id IN (
 			SELECT old_location FROM artist_search_change
@@ -92,9 +92,9 @@ var (
 	}
 	artistSearchTrackSourceMutation = artistSearchMutation{
 		`old.media_variant_id AS old_key, new.media_variant_id AS new_key`,
-		artistSearchRunsForWorksPrefix +
-			`SELECT work_id FROM source_work_variant_identity JOIN artist_search_keys ON key=media_variant_id` +
-			artistSearchRunsForWorksSuffix,
+		`SELECT generation.current_run_id FROM incoming_group_member_media member
+		 JOIN artist_search_keys ON key=member.media_variant_id
+		 JOIN incoming_matching_generation generation ON generation.group_id=member.group_id`,
 	}
 	artistSearchVariantMutation = artistSearchMutation{
 		`old.id AS old_key, NULL::uuid AS new_key`,
@@ -135,7 +135,7 @@ const artistSearchRunsForWorksPrefix = `WITH affected_works(work_id) AS (`
 const artistSearchRunsForWorksSuffix = `)
 	SELECT generation.current_run_id
 	FROM incoming_matching_generation generation
-	JOIN incoming_group_member_location member ON member.group_id=generation.group_id
+	JOIN incoming_group_location_execution member ON member.group_id=generation.group_id
 	WHERE member.work_id IN (SELECT work_id FROM affected_works)
 	   OR member.location_id IN (
 		SELECT current_location_id FROM source_analysis_work JOIN affected_works ON work_id=id

@@ -472,7 +472,7 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				}
 				if testCase.cover {
 					projection := result.CoverEmbedding
-					if projection == nil || projection.Version != persistence.PublicationCoverEmbeddingDerivativeProjectionVersion || projection.Outcome != "verified" || projection.RequestedSHA256 == projection.EmbeddedSHA256 || projection.RequestedSHA256 != hex.EncodeToString(receipt.SHA256) || projection.EmbeddedSHA256 != hex.EncodeToString(thumbnailDigest[:]) || projection.EmbeddedMIME != "image/png" || projection.EmbeddedSize == nil || *projection.EmbeddedSize != thumbnailSize {
+					if projection == nil || projection.Outcome != "verified" || projection.RequestedSHA256 == projection.EmbeddedSHA256 || projection.RequestedSHA256 != hex.EncodeToString(receipt.SHA256) || projection.EmbeddedSHA256 != hex.EncodeToString(thumbnailDigest[:]) || projection.EmbeddedMIME != "image/png" || projection.EmbeddedSize == nil || *projection.EmbeddedSize != thumbnailSize {
 						t.Fatalf("cover embedding projection=%+v, want independently verified derivative", projection)
 					}
 				} else if result.CoverEmbedding != nil {

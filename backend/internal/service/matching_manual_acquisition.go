@@ -131,11 +131,11 @@ func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
 		}
 		envelope["manual_authority"] = authority
 		lookupEvidence, err := json.Marshal(struct {
-			RequestID         uuid.UUID `json:"request_id"`
-			GroupID           uuid.UUID `json:"group_id"`
-			LookupOperationID uuid.UUID `json:"lookup_operation_id"`
-			PayloadSHA256     string    `json:"payload_sha256"`
-		}{snapshot.RequestID, snapshot.GroupID, snapshot.LookupOperationID, snapshot.AcceptedPayloadSHA256})
+			RequestID        uuid.UUID `json:"request_id"`
+			GroupID          uuid.UUID `json:"group_id"`
+			ProjectionSHA256 string    `json:"projection_sha256"`
+			PayloadSHA256    string    `json:"payload_sha256"`
+		}{snapshot.RequestID, snapshot.GroupID, snapshot.AcceptedProjectionSHA256, snapshot.AcceptedPayloadSHA256})
 		if err != nil {
 			return PreparedMatchingEvaluation{}, err
 		}

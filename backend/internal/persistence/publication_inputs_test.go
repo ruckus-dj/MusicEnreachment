@@ -363,7 +363,7 @@ func TestPublicationProbeFactsAreDerivedFromSelectedJSON(t *testing.T) {
 	policy, version := 3, "ffprobe 7.1"
 	inspected, applied := time.Now().UTC(), uuid.New()
 	probe := SourceMediaVariant{SizeBytes: 42, AnalysisPolicyVersion: &policy, FFProbeVersion: &version, InspectedAt: &inspected, AppliedOperationID: &applied,
-		AudioStreamCount: intPointer(1), FFProbeJSON: json.RawMessage(`{"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264"},{"index":"2","codec_type":"audio","codec_name":"alac","channels":"2","bit_rate":"900000","bits_per_raw_sample":"24"}]}`)}
+		AudioStreamCount: new(1), FFProbeJSON: json.RawMessage(`{"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2"},"streams":[{"index":0,"codec_type":"video","codec_name":"h264"},{"index":"2","codec_type":"audio","codec_name":"alac","channels":"2","bit_rate":"900000","bits_per_raw_sample":"24"}]}`)}
 	facts, err := publicationAudioFactsFromProbe(probe, 2)
 	if err != nil {
 		t.Fatal(err)

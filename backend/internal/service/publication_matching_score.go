@@ -4,7 +4,9 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func ScorePublicationMatchingCapture(capture persistence.IncomingGroupingCapture, provider persistence.PublicationProviderTagContext) (*float64, error) {
@@ -64,8 +66,8 @@ type PublicationMatchingEvidence struct {
 // zero-based coordinates without conversion.
 func PublicationMatchingPairForSource(
 	workID, mediaVariantID uuid.UUID,
-	release persistence.MatchingRelease,
-	position persistence.MatchingReleaseTrack,
+	release catalogdb.MatchingRelease,
+	position catalogdb.MatchingReleaseTrack,
 ) PublicationMatchingPair {
 	return PublicationMatchingPair{
 		WorkID: workID, MediaVariantID: mediaVariantID,
@@ -99,7 +101,7 @@ func PublicationMatchingProviderSnapshot(provider persistence.PublicationProvide
 	}
 	return persistence.ProviderMatchingSnapshot{
 		Source:   provider.Source,
-		Releases: []persistence.MatchingRelease{provider.Release},
+		Releases: []catalogdb.MatchingRelease{provider.Release},
 	}, true
 }
 
@@ -112,13 +114,13 @@ func ScorePublicationMatchingProviderContext(
 	provider persistence.PublicationProviderTagContext,
 	workID, mediaVariantID uuid.UUID,
 	evidence PublicationMatchingEvidence,
-) (MatchingScore, bool, error) {
+) (matching.MatchingScore, bool, error) {
 	if workID == uuid.Nil || mediaVariantID == uuid.Nil {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 	snapshot, ok := PublicationMatchingProviderSnapshot(provider)
 	if !ok {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 	pair := PublicationMatchingPairForSource(workID, mediaVariantID, provider.Release, provider.Position)
 	return ScorePublicationMatching(captures, snapshot, pair, evidence)
@@ -126,7 +128,7 @@ func ScorePublicationMatchingProviderContext(
 
 // ScorePublicationMatching returns the exact assignment confidence for one
 // saved source file and accepted provider release-position. It reuses the same
-// BuildMatchingInputs projection and ScoreMatching calculation as automatic and
+// buildMatchingInputs projection and matching.ScoreMatching calculation as automatic and
 // manual assignment. ok is false when any part of the exact pair is absent, and
 // no other source, release, recording, or position is substituted.
 func ScorePublicationMatching(
@@ -134,10 +136,10 @@ func ScorePublicationMatching(
 	snapshot persistence.ProviderMatchingSnapshot,
 	pair PublicationMatchingPair,
 	evidence PublicationMatchingEvidence,
-) (MatchingScore, bool, error) {
+) (matching.MatchingScore, bool, error) {
 	if pair.WorkID == uuid.Nil || pair.MediaVariantID == uuid.Nil ||
 		pair.ReleaseID == "" || pair.RecordingID == "" || pair.Medium < 0 || pair.Track < 0 {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 
 	selectedCaptures := make([]persistence.IncomingGroupingCapture, 0, 1)
@@ -149,21 +151,21 @@ func ScorePublicationMatching(
 		selectedCaptures = append(selectedCaptures, capture)
 	}
 	if len(selectedCaptures) == 0 {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 
-	selectedReleases := make([]persistence.MatchingRelease, 0, 1)
+	selectedReleases := make([]catalogdb.MatchingRelease, 0, 1)
 	for _, release := range snapshot.Releases {
 		if release.ProviderKey != pair.ReleaseID {
 			continue
 		}
 		if len(selectedReleases) != 0 {
-			return MatchingScore{}, false, fmt.Errorf("publication matching release identity is ambiguous")
+			return matching.MatchingScore{}, false, fmt.Errorf("publication matching release identity is ambiguous")
 		}
 		selectedReleases = append(selectedReleases, release)
 	}
 	if len(selectedReleases) == 0 {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 
 	inputs, err := buildMatchingInputs(
@@ -176,7 +178,7 @@ func ScorePublicationMatching(
 		matchingScoringOptions{searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, layoutPolicy: true},
 	)
 	if err != nil {
-		return MatchingScore{}, false, err
+		return matching.MatchingScore{}, false, err
 	}
 
 	var selected *MatchingInput
@@ -187,17 +189,17 @@ func ScorePublicationMatching(
 			continue
 		}
 		if selected != nil {
-			return MatchingScore{}, false, fmt.Errorf("publication matching pair is ambiguous")
+			return matching.MatchingScore{}, false, fmt.Errorf("publication matching pair is ambiguous")
 		}
 		selected = input
 	}
 	if selected == nil {
-		return MatchingScore{}, false, nil
+		return matching.MatchingScore{}, false, nil
 	}
 
-	score, err := ScoreMatching(selected.AssignmentInput)
+	score, err := matching.ScoreMatching(selected.AssignmentInput)
 	if err != nil {
-		return MatchingScore{}, false, fmt.Errorf("score publication matching pair: %w", err)
+		return matching.MatchingScore{}, false, fmt.Errorf("score publication matching pair: %w", err)
 	}
 	return score, true, nil
 }

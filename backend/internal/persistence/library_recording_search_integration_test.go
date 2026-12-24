@@ -10,15 +10,16 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
-func TestLibraryRecordingSearchResultsBelongToOperations(t *testing.T) {
+func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 	ctx := t.Context()
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.OpenMigratedWithRiver(t)
 	cache := NewProviderCacheRepository(db)
 	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
 	if err := cache.CreateProvider(ctx, &provider); err != nil {
@@ -94,29 +95,68 @@ func TestLibraryRecordingSearchResultsBelongToOperations(t *testing.T) {
 	if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity='test' WHERE id=?`, source.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	repository := NewSetupManagerRepository(db)
+	var requests [2]LibraryRecordingSearchRequest
 	for i, title := range []string{"First", "Second"} {
 		fence := ProviderDeliveryFence{OperationID: ids[i], Attempt: 1, RiverJobID: int64(i + 1), ExecutionEpoch: 1}
 		if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); err != nil || !ok {
 			t.Fatalf("capture missing: %v %v", ok, err)
 		}
+		if _, err := repository.ReadLibraryRecordingSearchRequest(ctx, ids[i]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+			t.Fatalf("unfinished search authorized: %v", err)
+		}
 		if _, err := db.NewRaw(`UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`, ids[i]).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
-		result, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, ids[i], source.ID, "test", key, 0, 10)
+		request, err := repository.ReadLibraryRecordingSearchRequest(ctx, ids[i])
+		if err != nil || request.RequestID == uuid.Nil || request.RequestID == ids[i] || request.CacheKey != key {
+			t.Fatalf("resolve search %d: %+v err=%v", i, request, err)
+		}
+		requests[i] = *request
+		result, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, *request)
 		if err != nil || len(result.Items) != 1 || result.Items[0].Title != title ||
 			result.Items[0].DurationMS == nil || *result.Items[0].DurationMS != 120000 ||
 			len(result.Items[0].Artists) != 1 || result.Items[0].Artists[0].Name != "Search credit" {
 			t.Fatalf("operation %d: result=%+v err=%v", i, result, err)
 		}
 		var payload string
-		if err := db.NewRaw(`SELECT payload::text FROM library_recording_search_result WHERE operation_id=?`, ids[i]).Scan(ctx, &payload); err != nil || strings.Contains(payload, "not retained") {
+		if err := db.NewRaw(`SELECT payload::text FROM library_recording_search_result WHERE request_id=?`, request.RequestID).Scan(ctx, &payload); err != nil || strings.Contains(payload, "not retained") {
 			t.Fatalf("unnecessary payload retained: %s (%v)", payload, err)
 		}
 	}
 	if _, err := db.NewRaw(`UPDATE operation SET state='succeeded',finished_at=now() WHERE id=?`, ids[2]).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, ids[2], source.ID, "test", key, 0, 10); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+	if _, err := repository.ReadLibraryRecordingSearchRequest(ctx, ids[2]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
 		t.Fatalf("missing result fell back to another operation: %v", err)
+	}
+
+	if err := repository.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i, title := range []string{"First", "Second"} {
+		if _, err := repository.GetOperation(ctx, ids[i]); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("search history still present: %v", err)
+		}
+		request, err := repository.ReadLibraryRecordingSearchRequest(ctx, ids[i])
+		if err != nil || *request != requests[i] {
+			t.Fatalf("retained request: %+v err=%v", request, err)
+		}
+		page, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, *request)
+		if err != nil || len(page.Items) != 1 || page.Items[0].Title != title {
+			t.Fatalf("retained page %d: %+v err=%v", i, page, err)
+		}
+	}
+	if _, err := db.NewRaw(`UPDATE operation_completion_receipt SET kind='provider_artist_search' WHERE operation_id=?`, ids[0]).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, requests[0]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+		t.Fatalf("wrong receipt authorized page: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value='rotated' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, requests[1]); !errors.Is(err, ErrLibraryRecordingSearchConfigurationChanged) {
+		t.Fatalf("rotated page: %v", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -109,7 +110,7 @@ func (service *IncomingMatchingReconciliation) admitFallback(ctx context.Context
 	parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: stage}
 	_, err = admissions.AdmitAutomaticFallbackMatchingRun(ctx, service.river, persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID}, Provider: provider, Source: source,
-		GroupID: target.GroupID, ExpectedGroupRevision: target.GroupRevision, PolicyVersion: MatchingPolicyVersion, Plan: plan,
+		GroupID: target.GroupID, ExpectedGroupRevision: target.GroupRevision, PolicyVersion: matching.MatchingPolicyVersion, Plan: plan,
 		EventID: delivery.EventID, EventRiverJobID: delivery.RiverJobID, EventRiverAttempt: delivery.RiverAttempt,
 		EventDeliveryEpoch: delivery.Epoch, RequestGeneration: generation,
 	})

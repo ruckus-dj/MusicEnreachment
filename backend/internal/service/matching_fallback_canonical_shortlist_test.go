@@ -7,13 +7,14 @@ import (
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingFallbackCanonicalShortlist(t *testing.T) {
 	const count = MatchingReleaseShortlistLimit + 1
 	want := make([]string, 0, count)
 	releases := make([]map[string]string, 0, count)
-	hydrated := make([]persistence.MatchingRelease, 0, count)
+	hydrated := make([]catalogdb.MatchingRelease, 0, count)
 	for i := 1; i <= count; i++ {
 		id := fmt.Sprintf("00000000-0000-4000-8000-%012d", i)
 		want = append(want, id)

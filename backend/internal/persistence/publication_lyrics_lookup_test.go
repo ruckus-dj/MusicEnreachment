@@ -46,6 +46,10 @@ func TestPublicationLyricsLookupStartAndRowValidation(t *testing.T) {
 	row.State = PublicationLyricsLookupReady
 	row.Source, row.Lyrics = "lrclib", "[00:01.00]line"
 	row.SHA256 = publicationTestLyricsSHA(row.Lyrics)
+	if validatePublicationLyricsLookupRow(row) == nil {
+		t.Fatal("ready row retained execution ownership")
+	}
+	row.OperationID = uuid.Nil
 	if err := validatePublicationLyricsLookupRow(row); err != nil {
 		t.Fatalf("ready row = %v", err)
 	}
@@ -54,6 +58,7 @@ func TestPublicationLyricsLookupStartAndRowValidation(t *testing.T) {
 		t.Fatal("ready row with a failure warning was accepted")
 	}
 	row.WarningCode, row.Source, row.Lyrics, row.SHA256 = "", "", "", ""
+	row.OperationID = start.OperationID
 	row.State, row.SafeError = PublicationLyricsLookupFailed, "lyrics_lookup_failed"
 	if err := validatePublicationLyricsLookupRow(row); err != nil {
 		t.Fatalf("failed row = %v", err)

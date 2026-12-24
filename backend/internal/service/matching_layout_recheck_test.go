@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestMatchingLayoutRecheckPolicy(t *testing.T) {
@@ -29,7 +31,7 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 		AuthorityMode:        "automatic",
 		Captures:             captures,
 		MusicBrainzShortlist: []string{"musicbrainz-edition"},
-		MusicBrainzSnapshot: persistence.ProviderMatchingSnapshot{Releases: []persistence.MatchingRelease{
+		MusicBrainzSnapshot: persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{
 			matchingLayoutRecheckRelease("musicbrainz-edition", firstMusicBrainz, secondMusicBrainz, "One", "Two"),
 		}},
 		CurrentLocal:            matchingLayoutRecheckRelease("local-edition", firstLocal, secondLocal, "One", "Two"),
@@ -106,7 +108,7 @@ func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
 	const releaseKey = "musicbrainz"
 	root := uuid.New()
 	nearOne := math.Nextafter(1, 0)
-	input := MatchingGroupEvaluationInput{ReleaseLayouts: []persistence.MatchingRelease{{ProviderKey: releaseKey, Complete: true}}}
+	input := MatchingGroupEvaluationInput{ReleaseLayouts: []catalogdb.MatchingRelease{{ProviderKey: releaseKey, Complete: true}}}
 	var localEdges []MatchingInput
 	for pos, confidence := range []float64{1, nearOne, 0.75} {
 		file := uuid.New()
@@ -116,9 +118,9 @@ func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
 			Locations: []IncomingLocation{{RootID: root, RelativePath: fmt.Sprintf("album/%d.flac", pos)}},
 		})
 		release := &input.ReleaseLayouts[0]
-		release.Tracks = append(release.Tracks, persistence.MatchingReleaseTrack{Position: pos})
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{Position: pos})
 		edge := experimentLayoutEdge(file, releaseKey, 0, pos, 1, confidence)
-		edge.AssignmentScore.Factors = []MatchingFactor{{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1}}
+		edge.AssignmentScore.Factors = []matching.MatchingFactor{{Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 1}}
 		input.Inputs = append(input.Inputs, edge)
 		if pos == 0 {
 			edge.AssignmentScore.Confidence = nearOne
@@ -166,11 +168,11 @@ func matchingLayoutRecheckCapture(
 
 func matchingLayoutRecheckRelease(
 	key string, firstTrack, secondTrack uuid.UUID, firstTitle, secondTitle string,
-) persistence.MatchingRelease {
-	return persistence.MatchingRelease{
+) catalogdb.MatchingRelease {
+	return catalogdb.MatchingRelease{
 		ID: uuid.New(), ProviderKey: key, Name: "Album", Complete: true,
-		Credits: []persistence.MatchingReleaseCredit{{Position: 0, Name: "Artist"}},
-		Tracks: []persistence.MatchingReleaseTrack{
+		Credits: []catalogdb.MatchingReleaseCredit{{Position: 0, Name: "Artist"}},
+		Tracks: []catalogdb.MatchingReleaseTrack{
 			{
 				ID: firstTrack, Medium: 0, Position: 0, DisplayedNumber: "1",
 				RecordingProviderKey: key + "-recording-1", RecordingTitle: firstTitle,
@@ -190,9 +192,9 @@ func matchingLayoutRecheckRelease(
 func matchingLayoutRecheckDuration(value int64) *int64 { return &value }
 
 func matchingLayoutRecheckCoordinates(
-	release persistence.MatchingRelease, assignments []MatchingLayoutAssignment,
+	release catalogdb.MatchingRelease, assignments []MatchingLayoutAssignment,
 ) map[string][2]int {
-	tracks := make(map[uuid.UUID]persistence.MatchingReleaseTrack, len(release.Tracks))
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))
 	for _, track := range release.Tracks {
 		tracks[track.ID] = track
 	}

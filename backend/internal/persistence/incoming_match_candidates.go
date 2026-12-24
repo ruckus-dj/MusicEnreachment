@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -602,7 +603,7 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 			if input.RequestCacheKey == fence.CacheKey {
 				matchedKey = true
 			}
-			key, err := acoustIDRequestCacheKey(capture)
+			key, err := AcoustIDRequestCacheKeyForCapture(capture)
 			if err != nil || key != input.RequestCacheKey {
 				return fmt.Errorf("replace incoming matches: AcoustID request key differs from copied source input")
 			}
@@ -628,7 +629,7 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 			if input.RequestCacheKey == fence.CacheKey {
 				matchedKey = true
 			}
-			key, err := acoustIDRequestCacheKey(capture)
+			key, err := AcoustIDRequestCacheKeyForCapture(capture)
 			if err != nil || key != input.RequestCacheKey {
 				return fmt.Errorf("replace incoming matches: AcoustID request key differs from copied source input")
 			}
@@ -888,7 +889,7 @@ func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []In
 		var saved []IncomingGroupingMemberLocation
 		if err := tx.NewRaw(`SELECT variant_id, source_root_id AS root_id, work_id, location_id,
 				configured_path, inventory_path, relative_path, size_bytes, mtime
-			FROM incoming_group_member_location WHERE group_id=? AND variant_id IN (?)`,
+			FROM incoming_group_location_execution WHERE group_id=? AND variant_id IN (?)`,
 			group.GroupID, bun.List(members)).Scan(ctx, &saved); err != nil {
 			return nil, fmt.Errorf("read saved matching member locations: %w", err)
 		}
@@ -927,12 +928,6 @@ func equalOptionalBytes(left, right []byte) bool {
 	return string(left) == string(right)
 }
 
-// lockAndValidateSealedMatchingProvider validates the live provider scope.
-// The manual publisher separately validates its immutable lookup receipt.
-func lockAndValidateSealedMatchingProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
-	return lockAndValidateMatchProvider(ctx, tx, evaluation)
-}
-
 func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
 	fence := evaluation.Provider
 	versioned, err := canonicalProviderFenceVersion(evaluation)
@@ -955,7 +950,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 	if err := tx.NewRaw(`SELECT configuration_identity, namespace, endpoint FROM provider_source WHERE id=? AND provider_id=? FOR SHARE`, fence.ProviderSourceID, fence.ProviderID).Scan(ctx, &source); err != nil || source.ConfigurationIdentity != fence.ConfigurationIdentity || source.Namespace != fence.Namespace || source.Endpoint != fence.Endpoint {
 		return ErrIncomingMatchConflict
 	}
-	queryRevisions := effectiveMatchCacheRevisions(fence)
+	queryRevisions := fence.CacheRevisions
 	if revision, ok := queryRevisions[fence.CacheKey]; !ok || !equalOptionalString(revision, fence.CacheRevision) {
 		return ErrIncomingMatchConflict
 	}
@@ -1033,7 +1028,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 					!reflect.DeepEqual(observed, frozen) {
 					return ErrIncomingMatchConflict
 				}
-				requestKey, keyErr := acoustIDRequestCacheKey(capture)
+				requestKey, keyErr := AcoustIDRequestCacheKeyForCapture(capture)
 				if keyErr != nil || requestKey != copied[index].RequestCacheKey {
 					return ErrIncomingMatchConflict
 				}
@@ -1098,7 +1093,7 @@ func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation Inc
 	}
 	type currentTrack struct {
 		releaseKey string
-		track      MatchingReleaseTrack
+		track      catalogdb.MatchingReleaseTrack
 	}
 	tracks := make(map[uuid.UUID]currentTrack)
 	for _, release := range snapshot.Releases {
@@ -1240,11 +1235,10 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			return fmt.Errorf("get incoming match review authority: %w", err)
 		}
 		result.CurrentLinkedManualMediaSourceIDs = make([]uuid.UUID, 0)
-		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id
-			FROM incoming_group_member_location member
-			JOIN source_work_variant_identity identity ON identity.work_id=member.work_id
-			JOIN track_source source ON source.media_variant_id=identity.media_variant_id AND source.decision_method='manual'
-			WHERE member.group_id=? ORDER BY identity.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
+		if err := tx.NewRaw(`SELECT DISTINCT member.media_variant_id
+			FROM incoming_group_member_media member
+			JOIN track_source source ON source.media_variant_id=member.media_variant_id AND source.decision_method='manual'
+			WHERE member.group_id=? ORDER BY member.media_variant_id`, groupID).Scan(ctx, &result.CurrentLinkedManualMediaSourceIDs); err != nil {
 			return fmt.Errorf("get incoming match review manual links: %w", err)
 		}
 		history, err := readIncomingMatchAutomaticHistory(ctx, tx, groupID)

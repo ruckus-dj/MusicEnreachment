@@ -23,9 +23,6 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 		JOIN publication_automatic_album_lyrics_demand demand USING (apply_operation_id,album_delivery)
 		LEFT JOIN river_job job ON job.id=demand.job_id
 		WHERE demand.job_id IS NOT NULL AND NOT demand.exhausted
-			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_legacy_position p
-				WHERE p.apply_operation_id=album.apply_operation_id AND p.album_delivery=album.album_delivery
-					AND p.position_id=demand.position_id)
 			AND NOT EXISTS (SELECT 1 FROM publication_automatic_album_position p
 				WHERE p.apply_operation_id=album.apply_operation_id AND p.position_id=demand.position_id
 					AND (p.done OR p.album_delivery=album.album_delivery))

@@ -572,7 +572,6 @@ func (preparation PublicationSimplePreparation) Prepare(
 		// The receipt binds one terminal derivative. Execution reads those bytes
 		// and never runs the native cover transform again; an unusable result
 		// keeps the existing optional-cover warning path.
-		coverProjectionVersion := persistence.PublicationCoverEmbeddingDerivativeProjectionVersion
 		var writeResult metadata.OptionalAssetsWriteResult
 		if cover == nil {
 			writeResult.CoverStatus = metadata.OptionalCoverWriteFailed
@@ -637,21 +636,24 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if input.ManualCover != nil {
 			requestedGeneration = input.ManualCover.SelectedGeneration
 		}
-		projection := &persistence.PublicationCoverEmbeddingProjection{Version: coverProjectionVersion, ReceiptOperationID: receipt.OperationID, ReceiptReleaseID: receipt.ReleaseID, ReceiptRevision: receipt.Revision, ReceiptMode: receipt.Mode, RequestedGeneration: requestedGeneration, RequestedSHA256: hex.EncodeToString(receipt.SHA256), Outcome: outcome, WarningCode: warning}
-		if outcome == "verified" && cover != nil && coverProjectionVersion == persistence.PublicationCoverEmbeddingDerivativeProjectionVersion {
-			derivativeDigest := sha256.Sum256(cover.Data)
-			projection.EmbeddedSHA256 = hex.EncodeToString(derivativeDigest[:])
-			projection.EmbeddedMIME = cover.MIME
-			size := int64(len(cover.Data))
-			projection.EmbeddedSize = &size
+		projection := &persistence.PublicationCoverEmbeddingProjection{
+			ReceiptReleaseID: receipt.ReleaseID, ReceiptRevision: receipt.Revision, ReceiptMode: receipt.Mode,
+			RequestedGeneration: requestedGeneration, RequestedSHA256: hex.EncodeToString(receipt.SHA256),
+			Outcome: outcome, WarningCode: warning,
 		}
-		prepared.CoverEmbedding = projection
 		preparedCoverOutcome := baselineAssets.Cover
 		if outcome == "verified" {
-			size := int64(len(cover.Data))
 			digest := sha256.Sum256(cover.Data)
-			preparedCoverOutcome = persistence.PublicationCoverOutcome{State: persistence.PublicationAssetEmbedded, SHA256: hex.EncodeToString(digest[:]), MIME: cover.MIME, SizeBytes: &size}
+			size := int64(len(cover.Data))
+			projection.EmbeddedSHA256 = hex.EncodeToString(digest[:])
+			projection.EmbeddedMIME = cover.MIME
+			projection.EmbeddedSize = &size
+			preparedCoverOutcome = persistence.PublicationCoverOutcome{
+				State: persistence.PublicationAssetEmbedded, SHA256: projection.EmbeddedSHA256,
+				MIME: projection.EmbeddedMIME, SizeBytes: &size,
+			}
 		}
+		prepared.CoverEmbedding = projection
 		if input.Audio != nil {
 			firstAudioCoverExpected = &preparedCoverOutcome
 		}

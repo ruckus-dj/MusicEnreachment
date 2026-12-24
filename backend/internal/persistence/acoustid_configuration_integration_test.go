@@ -32,7 +32,7 @@ func TestAcoustIDCredentialFenceWithPostgreSQL(t *testing.T) {
 		t.Fatalf("first credential snapshot = (%q, %t, %q), err=%v", key, present, firstRevision, err)
 	}
 	sourceID, providerID := assertAcoustIDRegistration(t, ctx, database)
-	cacheKey := "acoustid-lookup-v1:fixture"
+	cacheKey := "acoustid-lookup:fixture"
 	if _, err := database.NewRaw(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,revision,generation,fetch_order)
 		VALUES(?,?,?,?,now(),'accepted-response-revision',1,7)`, sourceID, providerID, cacheKey, `{"available":true,"results":[]}`).Exec(ctx); err != nil {
 		t.Fatalf("seed accepted AcoustID response: %v", err)
@@ -94,7 +94,7 @@ func TestAcoustIDSameKeySaveRepairsOnlyExplicitly(t *testing.T) {
 		t.Fatalf("seed credential before introducing inconsistent state: %v", err)
 	}
 	sourceID, providerID := assertAcoustIDRegistration(t, ctx, database)
-	cacheKey := "acoustid-lookup-v1:inconsistent-revision-fixture"
+	cacheKey := "acoustid-lookup:inconsistent-revision-fixture"
 	if _, err := database.NewRaw(`INSERT INTO provider_response_cache(provider_source_id,provider_id,cache_key,payload,fetched_at,revision,generation,fetch_order)
 		VALUES(?,?,?,?,now(),'accepted-before-repair',2,13)`, sourceID, providerID, cacheKey, `{"accepted":true}`).Exec(ctx); err != nil {
 		t.Fatalf("seed accepted response: %v", err)

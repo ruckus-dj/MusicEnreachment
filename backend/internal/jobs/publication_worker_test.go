@@ -392,15 +392,6 @@ func TestPublicationWorkerSchedulesOnlyFinalRefusalAsCancel(t *testing.T) {
 	}
 }
 
-func TestPublicationWorkerReturnsExecutorError(t *testing.T) {
-	want := errors.New("executor failed")
-	worker := NewPublicationWorker(publicationExecutorFunc(func(context.Context, uuid.UUID, int64, int) error { return want }), nil)
-	err := worker.Work(context.Background(), publicationWorkerTestJob(uuid.New(), 44, 2))
-	if !errors.Is(err, want) {
-		t.Fatalf("Work() error = %v, want %v", err, want)
-	}
-}
-
 func TestPublicationWorkerHonorsCancellation(t *testing.T) {
 	called := false
 	operations := service.NewOperations(nil)

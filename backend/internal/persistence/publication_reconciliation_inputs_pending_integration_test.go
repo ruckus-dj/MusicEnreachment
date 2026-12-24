@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"testing"
 	"time"
@@ -44,8 +45,8 @@ func pendingGraphAuthorityGraph(t *testing.T) ProviderGraph {
 	if err != nil {
 		t.Fatal(err)
 	}
-	graph.Entities[0].FieldEvidence["media"] = ProviderFieldEvidence{Authority: 3}
-	graph.Entities[0].FieldEvidence["normalized_artist_credits"] = ProviderFieldEvidence{Authority: 3}
+	graph.Entities[0].FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3}
+	graph.Entities[0].FieldEvidence["normalized_artist_credits"] = catalogdb.FieldEvidence{Authority: 3}
 	return graph
 }
 
@@ -452,7 +453,7 @@ func observeFirstPublicationProjection(ctx context.Context, tx bun.Tx, releaseID
 	if releaseKey == "" {
 		return nil
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, tx)
+	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return err
 	}

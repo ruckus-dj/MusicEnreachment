@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -54,13 +55,13 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			}
 
 			sourceKind, sourceKey, field := "release", providerKey, "artist-credit"
-			var evidence ProviderFieldEvidence
+			var evidence catalogdb.FieldEvidence
 			if nameSource != nil {
 				sourceKind, sourceKey, field = nameSource.EntityKind, nameSource.ProviderKey, nameSource.Field
-				evidence = ProviderFieldEvidence{Authority: nameSource.Authority, FetchOrder: nameSource.FetchOrder}
+				evidence = catalogdb.FieldEvidence{Authority: nameSource.Authority, FetchOrder: nameSource.FetchOrder}
 			} else if credit.Source != nil {
 				sourceKind, sourceKey, field = credit.Source.EntityKind, credit.Source.ProviderKey, credit.Source.Field
-				evidence = ProviderFieldEvidence{Authority: credit.Source.Authority, FetchOrder: credit.Source.FetchOrder}
+				evidence = catalogdb.FieldEvidence{Authority: credit.Source.Authority, FetchOrder: credit.Source.FetchOrder}
 			}
 			if sourceKind == "" {
 				sourceKind = "release"
@@ -74,7 +75,7 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			metadata, err := encodeMatchedArtistMetadata(map[string]any{"manual_matching": map[string]any{
 				"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID,
 				"projection_revision": projectionRevision, "policy_version": nil,
-				"source_entity_id": sourceKey, "field_evidence": map[string]ProviderFieldEvidence{field: evidence},
+				"source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{field: evidence},
 				"name_source": field, "provider_fields_reference": map[string]any{
 					"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field},
 				},

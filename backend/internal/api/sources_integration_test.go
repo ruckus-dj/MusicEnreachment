@@ -95,7 +95,7 @@ func TestSourceRootsHTTPAgainstPostgreSQL(t *testing.T) {
 	}
 	if _, err := database.NewInsert().Model(&persistence.SourceScanCandidate{
 		ID: uuid.New(), OperationID: failed.ID, RelativePath: "unfinished.flac",
-		SizeBytes: 12, Mtime: time.Now().UTC(), ProbeStatus: persistence.SourceProbeStatusAudio,
+		SizeBytes: 12, Mtime: time.Now().UTC(),
 	}).Exec(ctx); err != nil {
 		t.Fatalf("store a scan candidate: %v", err)
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/coordination"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -107,65 +108,6 @@ func (repository *ProviderCacheRepository) BeginAcoustIDRefresh(ctx context.Cont
 	return ticket, err
 }
 
-// GetAcoustIDMatchingSnapshot reads accepted official-source payloads without
-// binding their eligibility to the current application-key revision. A missing
-// response (or a reservation with no payload) is represented as nil.
-func (repository *ProviderCacheRepository) GetAcoustIDMatchingSnapshot(ctx context.Context, cacheKeys []string) (AcoustIDCachedResponseSnapshot, error) {
-	snapshot := AcoustIDCachedResponseSnapshot{Responses: make(map[string]*ProviderCachedResponse, len(cacheKeys))}
-	for _, key := range cacheKeys {
-		if key == "" {
-			return AcoustIDCachedResponseSnapshot{}, fmt.Errorf("get AcoustID matching snapshot: cache keys must be non-empty")
-		}
-		if _, duplicate := snapshot.Responses[key]; duplicate {
-			return AcoustIDCachedResponseSnapshot{}, fmt.Errorf("get AcoustID matching snapshot: duplicate cache key")
-		}
-		snapshot.Responses[key] = nil
-	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockAcoustIDCacheKeys(ctx, tx, officialAcoustIDSourceID(), cacheKeys, true); err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: %w", err)
-		}
-		namespaceHash := sha256.Sum256([]byte(acoustIDOfficialEndpoint))
-		namespace := "acoustid:" + hex.EncodeToString(namespaceHash[:])
-		var source ProviderSource
-		err := tx.NewRaw(`SELECT source.id, source.provider_id, source.namespace, source.endpoint, source.configuration_identity
-			FROM provider_source source JOIN provider ON provider.id=source.provider_id
-			WHERE provider.code=? AND source.namespace=?`, acoustIDProviderCode, namespace).Scan(ctx, &source)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: resolve official source: %w", err)
-		}
-		if source.ConfigurationIdentity != acoustIDSourceIdentity || source.Endpoint != acoustIDOfficialEndpoint {
-			return fmt.Errorf("get AcoustID matching snapshot: official source identity changed")
-		}
-		snapshot.Source = source
-		if len(cacheKeys) == 0 {
-			return nil
-		}
-		var rows []ProviderCachedResponse
-		if err := tx.NewSelect().TableExpr("provider_response_cache").Column("provider_source_id", "provider_id", "cache_key", "payload", "fetched_at", "revision", "generation", "fetch_order").Where("provider_source_id = ?", source.ID).Where("cache_key IN (?)", bun.List(cacheKeys)).Scan(ctx, &rows); err != nil {
-			return fmt.Errorf("get AcoustID matching snapshot: read accepted responses: %w", err)
-		}
-		for i := range rows {
-			row := rows[i]
-			if len(row.Payload) == 0 {
-				continue
-			}
-			digest := sha256.Sum256(row.Payload)
-			revision := hex.EncodeToString(digest[:])
-			row.Revision = &revision
-			snapshot.Responses[row.CacheKey] = &row
-		}
-		return nil
-	})
-	if err != nil {
-		return AcoustIDCachedResponseSnapshot{}, err
-	}
-	return snapshot, nil
-}
-
 // ApplyAcoustIDResponse stores a successful raw response only for the captured
 // credential revision, source, generation, and active provider delivery.
 func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Context, ticket ProviderRefreshTicket, expectedRevision string, fetchedAt time.Time, payload []byte, fence ProviderDeliveryFence) error {
@@ -220,38 +162,6 @@ func (repository *ProviderCacheRepository) ApplyAcoustIDResponse(ctx context.Con
 
 func NewProviderCacheRepository(db *bun.DB) *ProviderCacheRepository {
 	return &ProviderCacheRepository{db: db, projections: coordination.NewCoordinator()}
-}
-
-func (repository *ProviderCacheRepository) CreateProvider(ctx context.Context, provider *Provider) error {
-	if provider.ID == uuid.Nil {
-		provider.ID = uuid.New()
-	}
-	if strings.TrimSpace(provider.Code) == "" {
-		return fmt.Errorf("create provider: code is required")
-	}
-	if _, err := repository.db.NewInsert().Model(provider).Exec(ctx); err != nil {
-		return fmt.Errorf("create provider: %w", err)
-	}
-	return nil
-}
-
-func (repository *ProviderCacheRepository) CreateProviderSource(ctx context.Context, source *ProviderSource) error {
-	if source.ID == uuid.Nil {
-		source.ID = uuid.New()
-	}
-	if source.ProviderID == uuid.Nil || strings.TrimSpace(source.Namespace) == "" || source.Endpoint == "" || source.ConfigurationIdentity == "" {
-		return fmt.Errorf("create provider source: provider, namespace, endpoint, and configuration identity are required")
-	}
-	if err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockProviderProjectionMembership(ctx, tx, source.ProviderID); err != nil {
-			return err
-		}
-		_, err := tx.NewInsert().Model(source).Exec(ctx)
-		return err
-	}); err != nil {
-		return fmt.Errorf("create provider source: %w", err)
-	}
-	return nil
 }
 
 // ResolveMusicBrainzSource returns the source synchronized with the current
@@ -1258,14 +1168,14 @@ func (repository *ProviderCacheRepository) HasCapturedManualPickerSearchResult(c
 		}
 		if err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM manual_picker_search search
-			JOIN manual_picker_search_result result USING(operation_id)
+			JOIN manual_picker_search_result result USING(request_id)
 			WHERE search.operation_id=? AND search.provider_source_id=?
 			AND search.configuration_identity=? AND search.cache_key=?
 			AND result.group_id=search.group_id AND result.search_kind=search.search_kind
 			AND result.provider_source_id=search.provider_source_id
 			AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
-			AND search.configuration_identity=? AND search.cache_key=?)`,
-			fence.OperationID, sourceID, operationIdentity, operationCacheKey, operationIdentity, operationCacheKey).Scan(ctx, &captured); err != nil {
+			AND 'provider_' || search.search_kind=?)`,
+			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &captured); err != nil {
 			return err
 		}
 		return nil
@@ -1347,7 +1257,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			continue
 		}
 		storedFields := map[string]json.RawMessage{}
-		storedEvidence := map[string]ProviderFieldEvidence{}
+		storedEvidence := map[string]catalogdb.FieldEvidence{}
 		if err := json.Unmarshal([]byte(currentFields), &storedFields); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
@@ -1356,11 +1266,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		}
 		direct, marked := entity.FieldEvidence[DirectRecordingLookupEvidence]
 		if marked {
-			if _, wasDirect := storedEvidence[DirectRecordingLookupEvidence]; !wasDirect {
-				clear(storedFields)
-				clear(storedEvidence)
-			}
-			storedEvidence[DirectRecordingLookupEvidence] = ProviderFieldEvidence{Authority: direct.Authority, FetchOrder: ticket.FetchOrder}
+			storedEvidence[DirectRecordingLookupEvidence] = catalogdb.FieldEvidence{Authority: direct.Authority, FetchOrder: ticket.FetchOrder}
 		}
 		incomingFields := map[string]json.RawMessage{}
 		if err := json.Unmarshal(json.RawMessage(fields), &incomingFields); err != nil {
@@ -1397,7 +1303,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 				if wins {
 					storedFields[field] = incomingFields[field]
 					storedFields[collectionInput[field]] = incomingFields[collectionInput[field]]
-					evidence := ProviderFieldEvidence{Authority: authority, FetchOrder: ticket.FetchOrder}
+					evidence := catalogdb.FieldEvidence{Authority: authority, FetchOrder: ticket.FetchOrder}
 					storedEvidence[field], storedEvidence[marker], storedEvidence[collectionInput[field]] = evidence, evidence, evidence
 					acceptedCollections[marker] = true
 					changed, acceptedFieldChanged = true, true
@@ -1422,7 +1328,7 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			if !exists || incomingAuthority > previous.Authority ||
 				(incomingAuthority == previous.Authority && ticket.FetchOrder > previous.FetchOrder) {
 				storedFields[key] = value
-				storedEvidence[key] = ProviderFieldEvidence{Authority: incomingAuthority, FetchOrder: ticket.FetchOrder}
+				storedEvidence[key] = catalogdb.FieldEvidence{Authority: incomingAuthority, FetchOrder: ticket.FetchOrder}
 				changed = true
 				acceptedFieldChanged = true
 			}
@@ -1788,7 +1694,7 @@ func applyProviderGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTi
 			if err := tx.NewRaw(`SELECT field_evidence FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, ticket.ProviderSourceID, entity.ProviderKey).Scan(ctx, &raw); err != nil {
 				return err
 			}
-			var evidence map[string]ProviderFieldEvidence
+			var evidence map[string]catalogdb.FieldEvidence
 			if err := json.Unmarshal([]byte(raw), &evidence); err != nil {
 				return err
 			}

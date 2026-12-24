@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestAcceptedProjectionRevisionIgnoresMutableResponseCacheMetadata(t *testing.T) {
@@ -39,10 +41,10 @@ func TestAcceptedProjectionRevisionIgnoresMutableResponseCacheMetadata(t *testin
 func TestMatchingLocalRecheckProviderRevisionBindsValuesNotObservationOrder(t *testing.T) {
 	snapshot := func(order int64, title string, payload json.RawMessage) ProviderMatchingSnapshot {
 		return ProviderMatchingSnapshot{
-			Releases: []MatchingRelease{{
+			Releases: []catalogdb.MatchingRelease{{
 				FetchOrder:    order,
-				FieldEvidence: map[string]ProviderFieldEvidence{"title": {Authority: 2, FetchOrder: order}},
-				Tracks:        []MatchingReleaseTrack{{RecordingTitle: title, FetchOrder: order}},
+				FieldEvidence: map[string]catalogdb.FieldEvidence{"title": {Authority: 2, FetchOrder: order}},
+				Tracks:        []catalogdb.MatchingReleaseTrack{{RecordingTitle: title, FetchOrder: order}},
 			}},
 			Responses: map[string]*ProviderCachedResponse{"release-lookup:00000000-0000-4000-8000-000000000001": {Payload: payload}},
 		}
@@ -81,6 +83,13 @@ func TestMatchingReleaseTrackLengthUsesAcceptedNormalizedTrackIdentity(t *testin
 	if length == nil || *length != 9000 {
 		t.Fatalf("normalized release track length = %v, want 9000ms", length)
 	}
+	conflicting := json.RawMessage(`{"normalized_tracks":[
+		{"medium":0,"position":0,"recording_provider_key":"stale","length":1},
+		{"medium":0,"position":0,"recording_provider_key":"RECORDING","length":9000},
+		{"medium":0,"position":0,"recording_provider_key":"recording","length":2}]}`)
+	if got := matchingReleaseTrackLength(conflicting, 0, 0, "recording"); got == nil || *got != 9000 {
+		t.Fatalf("expected first length matching slot and recording, got %v", got)
+	}
 	for _, test := range []struct {
 		name      string
 		medium    int
@@ -97,11 +106,19 @@ func TestMatchingReleaseTrackLengthUsesAcceptedNormalizedTrackIdentity(t *testin
 			}
 		})
 	}
-	for _, value := range []string{"-1", `"9000"`, `1.5`} {
+	for _, value := range []string{"null", "-1", `"9000"`, `1.5`} {
 		invalid := json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording","length":` + value + `}]}`)
 		if got := matchingReleaseTrackLength(invalid, 0, 0, "recording"); got != nil {
 			t.Fatalf("invalid track length %s accepted as %d", value, *got)
 		}
+	}
+	omitted := json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording"}]}`)
+	if got := matchingReleaseTrackLength(omitted, 0, 0, "recording"); got != nil {
+		t.Fatalf("omitted release track length = %d, want nil", *got)
+	}
+	zero := json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording","length":0}]}`)
+	if got := matchingReleaseTrackLength(zero, 0, 0, "recording"); got == nil || *got != 0 {
+		t.Fatalf("explicit zero release track length = %v, want 0", got)
 	}
 }
 
@@ -122,27 +139,5 @@ func TestMatchingRecordingLengthRejectsNullAndPreservesExplicitZero(t *testing.T
 	positive := matchingRecordingLength(json.RawMessage(`{"length":9000}`))
 	if positive == nil || *positive != 9000 {
 		t.Fatalf("positive recording length = %v, want 9000", positive)
-	}
-}
-
-func TestMatchingReleaseTrackLengthRejectsNullAndPreservesExplicitZero(t *testing.T) {
-	projection := func(value string) json.RawMessage {
-		return json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording","length":` + value + `}]}`)
-	}
-	omitted := json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording"}]}`)
-	if got := matchingReleaseTrackLength(omitted, 0, 0, "recording"); got != nil {
-		t.Fatalf("omitted release track length = %d, want nil", *got)
-	}
-	if got := matchingReleaseTrackLength(projection("null"), 0, 0, "recording"); got != nil {
-		t.Fatalf("null release track length = %d, want nil", *got)
-	}
-	if got := matchingReleaseTrackLength(projection("-1"), 0, 0, "recording"); got != nil {
-		t.Fatalf("negative release track length = %d, want nil", *got)
-	}
-	if got := matchingReleaseTrackLength(projection("0"), 0, 0, "recording"); got == nil || *got != 0 {
-		t.Fatalf("explicit zero release track length = %v, want 0", got)
-	}
-	if got := matchingReleaseTrackLength(projection("9000"), 0, 0, "recording"); got == nil || *got != 9000 {
-		t.Fatalf("positive release track length = %v, want 9000", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
@@ -20,7 +21,7 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesAcceptedFieldsAndTrackOver
 	context := publicationTagProjectionFixture()
 	context.Release.Name = "stale source-name fallback"
 	context.Release.Fields = json.RawMessage(`{"title":"Accepted album","disambiguation":"edition","normalized_tracks":[{"medium":1,"position":2,"recording_provider_key":"recording-key","title":"Track override"}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"title": {}, "disambiguation": {}, "normalized_tracks": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"title": {}, "disambiguation": {}, "normalized_tracks": {}}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Name: "stale source recording title", Fields: json.RawMessage(`{"title":"Recording title"}`), FieldEvidence: json.RawMessage(`{"title":{},"__direct_recording_lookup":{}}`)}
@@ -39,7 +40,7 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesRecordingFieldsNotNameFall
 	context := publicationTagProjectionFixture()
 	context.Release.Name = "unproven release name"
 	context.Release.Fields = json.RawMessage(`{}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{}
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Name: "unproven recording name", Fields: json.RawMessage(`{"title":"Proven recording title"}`), FieldEvidence: json.RawMessage(`{"title":{},"__direct_recording_lookup":{}}`)}
 
@@ -57,7 +58,7 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesPositionEmbeddedRecordingB
 	const artistKey = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recordingKey + `","recording":{"title":"Position embedded title","artist-credit":[{"name":"Position credit","artist":{"id":"` + artistKey + `"}}]}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"normalized_tracks": {}}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 0, 0, recordingKey
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{
@@ -86,7 +87,7 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesDirectRecordingMarkerBefor
 	const artistKey = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recordingKey + `","recording":{"title":"Position embedded title","artist-credit":[{"name":"Position credit","artist":{"id":"` + artistKey + `"}}]}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"normalized_tracks": {}}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 0, 0, recordingKey
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{
@@ -112,7 +113,7 @@ func TestCurrentRepublishProjectionKeepsNestedArtistNamesAndCreditsSeparate(t *t
 	const artistKey = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"artist-credit":[{"name":"Album alias","joinphrase":" & ","artist":{"id":"` + artistKey + `","name":"Nested Artist"}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"artist-credit": {}}
 	context.Position.RecordingProviderKey = recordingKey
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{
@@ -138,7 +139,7 @@ func TestCurrentRepublishFallsBackToArtistNameForMissingCreditLabel(t *testing.T
 	const artist = "44444444-4444-4444-8444-444444444444"
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"artist-credit":[{"artist":{"id":"` + artist + `","name":"Nested Artist"}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"artist-credit": {}}
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil || !reflect.DeepEqual(patch["ALBUMARTIST"], []string{"Nested Artist"}) {
 		t.Fatalf("album credit patch = %v, err=%v", patch, err)
@@ -165,9 +166,9 @@ func TestCurrentRepublishCreditReplacementRequiresCompleteResolvableList(t *test
 		t.Run(test.name, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(test.value)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{}
 			if test.evidence {
-				context.Release.FieldEvidence["artist-credit"] = ProviderFieldEvidence{}
+				context.Release.FieldEvidence["artist-credit"] = catalogdb.FieldEvidence{}
 			}
 			context.Position.RecordingProviderKey = recording
 			context.RecordingBound = true
@@ -210,7 +211,7 @@ func TestCurrentRepublishPositionCreditDoesNotReplaceWithPartialEvidence(t *test
 		t.Run(test.name, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `",` + test.position + `}]}`)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"normalized_tracks": {}}
 			context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 0, 0, recording
 			context.RecordingBound = true
 			if test.direct {
@@ -259,7 +260,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsAcceptedReleaseAndReco
 	context := publicationTagProjectionFixture()
 	context.Release.ProviderKey = "11111111-1111-4111-8111-111111111111"
 	context.Release.Fields = json.RawMessage(`{"date":"1999-02-03","release-group":{"id":"22222222-2222-4222-8222-222222222222","first-release-date":"1998","primary-type":"Album","secondary-types":["Compilation","Live"]}}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"date": {}, "release-group": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"date": {}, "release-group": {}}
 	context.Position.RecordingProviderKey = "33333333-3333-4333-8333-333333333333"
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{
@@ -290,7 +291,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsAcceptedReleaseAndReco
 func TestBuildPublicationProviderCanonicalTagPatchProjectsOrderedAcceptedLabelCatalogAndGenres(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"label-info":[{"label":{"name":"Label B"},"catalog-number":"CAT-2"},{"catalog-number":"CAT-1"},{"label":{"name":"Label B"},"catalog-number":"CAT-2"}],"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"Genre B","count":1},{"id":"00000000-0000-4000-8000-000000000002","name":"Genre A","count":99},{"id":"00000000-0000-4000-8000-000000000001","name":"Genre B","count":2}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"label-info": {}, "genres": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"label-info": {}, "genres": {}}
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +316,7 @@ func TestAcceptedPublicationGenresUsesBoundRecordingThenReleaseThenRecordingArti
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":` + recordingGenre + `,"artist-credit":[]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
 	context.Release.Fields = json.RawMessage(`{"genres":` + releaseGenre + `}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"genres": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 	genres, _, err := acceptedPublicationGenresWithScope(context, map[string]json.RawMessage{"genres": json.RawMessage(releaseGenre)})
 	if err != nil {
 		t.Fatal(err)
@@ -335,7 +336,7 @@ func TestAcceptedPublicationGenresUsesBoundRecordingThenReleaseThenRecordingArti
 	context.Recording.Fields = json.RawMessage(`{"artist-credit":[{"name":"A","artist":{"id":"` + artistA + `"}},{"name":"B","artist":{"id":"` + artistB + `"}}]}`)
 	context.Recording.FieldEvidence = json.RawMessage(`{"artist-credit":{}}`)
 	context.Release.Fields = json.RawMessage(`{}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{}
 	artistEnvelope := func(mbid string) FirstPublicationGenreArtist {
 		return FirstPublicationGenreArtist{
 			MBID:     &mbid,
@@ -369,7 +370,7 @@ func TestPublicationTagGenreRecordingScopePrecedesReleaseManualGenre(t *testing.
 		t.Run(releaseGenre, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000002","name":"provider release"}]}`)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"genres": {}}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 			context.Position.RecordingProviderKey = "recording-key"
 			context.RecordingBound = true
 			context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
@@ -389,7 +390,7 @@ func TestPublicationTagGenreRecordingScopePrecedesReleaseManualGenre(t *testing.
 func TestPublicationTagRecordingManualAbsentUsesRecordingProviderBeforeRelease(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000002","name":"provider release"}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"genres": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 	context.Position.RecordingProviderKey = "recording-key"
 	context.RecordingBound = true
 	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
@@ -424,7 +425,7 @@ func TestPublicationTagReachedRecordingExplicitEmptyClearsGenre(t *testing.T) {
 func TestPublicationTagReachedReleaseManualGenreOverridesReleaseProvider(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"provider release"}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"genres": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 	context.ReleaseOwner.Metadata = json.RawMessage(`{"local_metadata":{"version":1,"scope":"release","desired":{"genre":{"state":"value","value":[{"id":"00000000-0000-4000-8000-000000000002","source_name":"manual release","name":"Manual Release"}],"authority":"manual","provenance":{"kind":"manual"}}}}}`)
 
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
@@ -461,7 +462,7 @@ func TestBuildPublicationProviderCanonicalTagPatchRequiresTopLevelEvidenceForLab
 		t.Fatalf("patch without top-level field evidence = %#v, want empty", patch)
 	}
 
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"label-info": {}, "genres": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"label-info": {}, "genres": {}}
 	context.Release.Fields = json.RawMessage(`{"label-info":null,"genres":null}`)
 	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
@@ -484,7 +485,7 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedLabelAndGenreS
 		t.Run(fields, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(fields)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"label-info": {}, "genres": {}}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"label-info": {}, "genres": {}}
 			if _, err := BuildPublicationProviderCanonicalTagPatch(context); err == nil {
 				t.Fatal("expected malformed accepted field shape to be rejected")
 			}
@@ -495,7 +496,7 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedLabelAndGenreS
 func TestBuildPublicationProviderCanonicalTagPatchProjectsOnlyAcceptedReleaseBarcodeCountryAndStatus(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"barcode":"  0123456789  ","country":"XW","status":"non-official"}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"barcode": {}, "country": {}, "status": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"barcode": {}, "country": {}, "status": {}}
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -505,7 +506,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsOnlyAcceptedReleaseBar
 		t.Fatalf("patch = %#v, want %#v", patch, want)
 	}
 
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{}
 	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -520,7 +521,7 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedAcceptedReleas
 		t.Run(field, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(`{"` + field + `":42}`)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{field: {}}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{field: {}}
 			if _, err := BuildPublicationProviderCanonicalTagPatch(context); err == nil {
 				t.Fatal("expected accepted non-string scalar to be rejected")
 			}
@@ -531,7 +532,7 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedAcceptedReleas
 func TestBuildPublicationProviderCanonicalTagPatchNeverDeletesReleaseScalars(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"barcode":"","country":null}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"barcode": {}, "country": {}, "status": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"barcode": {}, "country": {}, "status": {}}
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -598,11 +599,11 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedAcceptedFieldS
 	tests := []struct {
 		name      string
 		fields    json.RawMessage
-		evidence  map[string]ProviderFieldEvidence
+		evidence  map[string]catalogdb.FieldEvidence
 		recording *MatchingProjectionEntity
 	}{
-		{name: "release date", fields: json.RawMessage(`{"date":42}`), evidence: map[string]ProviderFieldEvidence{"date": {}}},
-		{name: "release group", fields: json.RawMessage(`{"release-group":[]}`), evidence: map[string]ProviderFieldEvidence{"release-group": {}}},
+		{name: "release date", fields: json.RawMessage(`{"date":42}`), evidence: map[string]catalogdb.FieldEvidence{"date": {}}},
+		{name: "release group", fields: json.RawMessage(`{"release-group":[]}`), evidence: map[string]catalogdb.FieldEvidence{"release-group": {}}},
 		{name: "isrcs", fields: json.RawMessage(`{}`), recording: &MatchingProjectionEntity{Kind: "recording", ProviderKey: "33333333-3333-4333-8333-333333333333", Fields: json.RawMessage(`{"isrcs":{"bad":true}}`), FieldEvidence: json.RawMessage(`{"isrcs":{},"__direct_recording_lookup":{}}`)}},
 	}
 	for _, test := range tests {
@@ -636,7 +637,7 @@ func TestBuildPublicationProviderCanonicalTagPatchDoesNotUseUnboundRecording(t *
 func TestBuildPublicationProviderCanonicalTagPatchFansOutAcceptedCredits(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"title":"Album","artist-credit":[{"name":"Credited Artist","joinphrase":" & ","artist":{"id":"11111111-1111-4111-8111-111111111111"}}],"normalized_tracks":[{"medium":1,"position":2,"recording_provider_key":"recording-key","artist-credit":[{"name":"Track Credit","joinphrase":" feat. ","artist":{"id":"22222222-2222-4222-8222-222222222222"}}]}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"title": {}, "artist-credit": {}, "normalized_tracks": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"title": {}, "artist-credit": {}, "normalized_tracks": {}}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
 	context.RecordingBound = true
 	context.ArtistEntities = []MatchingProjectionEntity{
@@ -736,7 +737,7 @@ func TestBuildPublicationProviderCanonicalTagPatchOmitsUnsupportedEmptyAndNullVa
 	context := publicationTagProjectionFixture()
 	context.Release.Name = "fallback must not be used"
 	context.Release.Fields = json.RawMessage(`{"title":"  ","artist-credit":null,"normalized_tracks":[{"medium":1,"position":2,"recording_provider_key":"recording-key","title":""}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"title": {}, "artist-credit": {}, "normalized_tracks": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"title": {}, "artist-credit": {}, "normalized_tracks": {}}
 	context.Position.Medium, context.Position.Position, context.Position.RecordingProviderKey = 1, 2, "recording-key"
 	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Name: "must not fill accepted empty track title", Fields: json.RawMessage(`{"title":"recording fallback"}`), FieldEvidence: json.RawMessage(`{"title":{},"__direct_recording_lookup":{}}`)}
 	before, err := json.Marshal(context)
@@ -808,9 +809,9 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 	context := publicationTagProjectionFixture()
 	context.Release.ProviderKey = releaseKey
 	context.Release.Fields = json.RawMessage(`{"media":[{"format":"CD","title":"Disc One","tracks":[{"id":"` + trackMBID + `","position":1,"recording":{"id":"` + recordingKey + `"}}]},{"format":"DVD","title":"Disc Two","tracks":[{"id":"` + secondTrackMBID + `","recording":{"id":"` + secondRecordingKey + `"}}]}],"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"musicbrainz_position":1,"recording_provider_key":"` + recordingKey + `"},{"id":"` + secondTrackID.String() + `","medium":1,"position":0,"musicbrainz_position":1,"recording_provider_key":"` + secondRecordingKey + `"}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"media": {}, "normalized_tracks": {}, "__tracks": {}}
-	context.Position = MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "2", RecordingProviderKey: recordingKey}
-	context.Release.Tracks = []MatchingReleaseTrack{
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"media": {}, "normalized_tracks": {}, "__tracks": {}}
+	context.Position = catalogdb.MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "2", RecordingProviderKey: recordingKey}
+	context.Release.Tracks = []catalogdb.MatchingReleaseTrack{
 		context.Position,
 		{ID: secondTrackID, Medium: 1, Position: 0, DisplayedNumber: "1", RecordingProviderKey: secondRecordingKey},
 	}
@@ -856,7 +857,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 			if tc.stale {
 				context.Position.FetchOrder++
 			}
-			context.Release.Tracks = []MatchingReleaseTrack{context.Position}
+			context.Release.Tracks = []catalogdb.MatchingReleaseTrack{context.Position}
 			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 			if err != nil {
 				t.Fatal(err)
@@ -888,7 +889,7 @@ func TestBuildPublicationProviderCanonicalTagPatchProjectsExactMediaTotalsAndNat
 func TestBuildPublicationProviderCanonicalTagPatchClearsExplicitEmptyCredits(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"artist-credit":[]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"artist-credit": {}}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"artist-credit": {}}
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -902,8 +903,8 @@ func TestBuildPublicationProviderCanonicalTagPatchClearsExplicitEmptyCredits(t *
 
 	context = publicationTagProjectionFixture()
 	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"recording-key","artist-credit":[]}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
-	context.Position = MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording-key"}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"normalized_tracks": {}}
+	context.Position = catalogdb.MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording-key"}
 	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
 		t.Fatal(err)
@@ -928,9 +929,9 @@ func TestProviderPatchDoesNotClearUnknownReleaseCredits(t *testing.T) {
 		t.Run(input.name, func(t *testing.T) {
 			context := publicationTagProjectionFixture()
 			context.Release.Fields = json.RawMessage(input.fields)
-			context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"__credits": {}}
+			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"__credits": {}}
 			if input.name != "omitted" {
-				context.Release.FieldEvidence["artist-credit"] = ProviderFieldEvidence{}
+				context.Release.FieldEvidence["artist-credit"] = catalogdb.FieldEvidence{}
 			}
 			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
 			if err != nil {
@@ -975,8 +976,8 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesDirectRecordingRelationsAn
 	context = publicationTagProjectionFixture()
 	trackID := uuid.New()
 	context.Release.Fields = json.RawMessage(`{"normalized_tracks":[{"id":"` + trackID.String() + `","medium":0,"position":0,"recording_provider_key":"` + recordingKey + `","recording":{"isrcs":["USAAA0000002"]}}]}`)
-	context.Release.FieldEvidence = map[string]ProviderFieldEvidence{"normalized_tracks": {}}
-	context.Position = MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: recordingKey}
+	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"normalized_tracks": {}}
+	context.Position = catalogdb.MatchingReleaseTrack{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: recordingKey}
 	context.RecordingBound = false
 	patch, err = BuildPublicationProviderCanonicalTagPatch(context)
 	if err != nil {
@@ -992,7 +993,7 @@ func TestBuildPublicationProviderCanonicalTagPatchUsesDirectRecordingRelationsAn
 
 func publicationTagProjectionFixture() PublicationProviderTagContext {
 	return PublicationProviderTagContext{
-		Release:  MatchingRelease{Fields: json.RawMessage(`{}`), FieldEvidence: map[string]ProviderFieldEvidence{}},
-		Position: MatchingReleaseTrack{},
+		Release:  catalogdb.MatchingRelease{Fields: json.RawMessage(`{}`), FieldEvidence: map[string]catalogdb.FieldEvidence{}},
+		Position: catalogdb.MatchingReleaseTrack{},
 	}
 }

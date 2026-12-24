@@ -1,12 +1,11 @@
-package service
+package matching
 
 import (
 	"math"
-	"strings"
 	"testing"
-	"unicode/utf8"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/textsimilarity"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 func TestScoreMatchingFactorsAvailableOnlyAndMissingDuration(t *testing.T) {
@@ -108,7 +107,7 @@ func TestMatchingIDsAreEvidenceOnlyAndDurationMayGoNegative(t *testing.T) {
 	}
 }
 
-func TestScoreMatchingFactorsRejectsInvalidProviderValues(t *testing.T) {
+func TestScoreMatchingFactorsRejectsInvalidValues(t *testing.T) {
 	for _, value := range []float64{math.NaN(), math.Inf(1), 1.01, -0.01} {
 		_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{{
 			Component: MatchingAcoustID, State: MatchingFactorAvailable, Value: value,
@@ -117,35 +116,19 @@ func TestScoreMatchingFactorsRejectsInvalidProviderValues(t *testing.T) {
 			t.Errorf("accepted invalid provider value %v", value)
 		}
 	}
-}
 
-func TestCombinedLegacyProfileHasBothEvidenceSets(t *testing.T) {
-	result, err := ScoreMatchingFactors(RecordingReleaseMatchingProfile, []MatchingFactor{
-		{Component: MatchingReleaseArtist, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingRecordingArtist, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingReleaseTitle, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingReleaseDuration, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingReleaseMusicBrainz, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingRecordingMusicBrainz, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingAcoustID, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingTrackNumber, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingDiscNumber, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingTrackTotal, State: MatchingFactorAvailable, Value: 1},
-		{Component: MatchingDiscTotal, State: MatchingFactorAvailable, Value: 1},
+	_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{
+		{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 2},
+		{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0},
 	}, MatchingEvidence{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if result.Confidence != 1 || result.TotalWeight != 33 {
-		t.Fatalf("combined profile = (%v, weight %d), want (1, weight 33)", result.Confidence, result.TotalWeight)
+	if err == nil {
+		t.Fatal("duration above one must not be hidden by a valid aggregate")
 	}
 }
 
 func TestStableUniqueMatchingValuesKeepsFirstOccurrence(t *testing.T) {
 	values := []string{"artist-b", "artist-a", "artist-b", "artist-c", "artist-a"}
-	got := stableUniqueMatchingValues(values)
+	got := textnorm.StableUniqueValues(values)
 	want := []string{"artist-b", "artist-a", "artist-c"}
 	if len(got) != len(want) {
 		t.Fatalf("values = %#v, want %#v", got, want)
@@ -157,24 +140,14 @@ func TestStableUniqueMatchingValuesKeepsFirstOccurrence(t *testing.T) {
 	}
 }
 
-func TestMatchingRejectsDurationAboveOneEvenWhenAverageIsValid(t *testing.T) {
-	_, err := ScoreMatchingFactors(RecordingMatchingProfile, []MatchingFactor{
-		{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 2},
-		{Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0},
-	}, MatchingEvidence{})
-	if err == nil {
-		t.Fatal("duration above one must not be hidden by a valid aggregate")
-	}
-}
-
 func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
-	if got, want := canonicalMatchingText("A_B—İ Straße"), "a b i strasse"; got != want {
+	if got, want := textnorm.CanonicalText("A_B—İ Straße"), "a b i strasse"; got != want {
 		t.Fatalf("canonical text = %q, want %q", got, want)
 	}
-	if got, want := canonicalMatchingText("Cafe\u0301"), "café"; got != want {
+	if got, want := textnorm.CanonicalText("Cafe\u0301"), "café"; got != want {
 		t.Fatalf("decomposed NFC form = %q, want %q", got, want)
 	}
-	if got, want := canonicalMatchingText("Café"), "café"; got != want {
+	if got, want := textnorm.CanonicalText("Café"), "café"; got != want {
 		t.Fatalf("composed NFC form = %q, want %q", got, want)
 	}
 	for _, test := range []struct {
@@ -186,7 +159,7 @@ func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
 		{"!!!", "???", 0},
 		{"a b", "a", 0.7666666666666667},
 	} {
-		factor, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{Source: []string{test.left}, Candidate: []string{test.right}})
+		factor, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{Source: []string{test.left}, Candidate: []string{test.right}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,7 +170,7 @@ func TestGoTextCanonicalizationGoldenCases(t *testing.T) {
 }
 
 func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
-	blank, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	blank, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{"\t\n\v\f\r"}, Candidate: []string{"Track"},
 	})
 	if err != nil {
@@ -206,7 +179,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 	if blank.State != MatchingFactorMissing {
 		t.Fatalf("whitespace-only source state = %q, want missing", blank.State)
 	}
-	punctuation, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	punctuation, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{"!!!"}, Candidate: []string{"???"},
 	})
 	if err != nil {
@@ -215,7 +188,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 	if punctuation.State != MatchingFactorAvailable || punctuation.Value != 0 {
 		t.Fatalf("punctuation factor = (%q, %v), want available zero", punctuation.State, punctuation.Value)
 	}
-	mixed, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	mixed, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{" \t ", "Title", "Title"}, Candidate: []string{"Title"},
 	})
 	if err != nil {
@@ -225,7 +198,7 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 		mixed.SourceRaw[1] != "Title" || mixed.SourceRaw[2] != "Title" {
 		t.Fatalf("mixed blank/nonblank values = %+v, want exact match preserving raw values", mixed)
 	}
-	invalid, err := matchingTextFactor(MatchingRecordingTitle, MatchingTextPair{
+	invalid, err := TextFactor(MatchingRecordingTitle, MatchingTextPair{
 		Source: []string{string([]byte{0xff})}, Candidate: []string{"Track"},
 	})
 	if err == nil || invalid.State != "" {
@@ -233,34 +206,20 @@ func TestMatchingTextAvailabilityAndUTF8Validation(t *testing.T) {
 	}
 }
 
-func TestRapidFuzzTokenSetSimilarityRetainsCoveragePenalty(t *testing.T) {
-	reordered, err := softTokenSimilarity("fuzzy was a bear", "bear a was fuzzy")
-	if err != nil || reordered != 1 {
-		t.Fatalf("reordered token similarity = (%v, %v), want (1, nil)", reordered, err)
-	}
-	duplicates, err := softTokenSimilarity("alpha alpha beta", "alpha beta")
-	if err != nil || math.Abs(duplicates-0.8583333333333333) > 1e-12 {
-		t.Fatalf("duplicate-token similarity = (%0.16f, %v), want (0.8583333333333333, nil)", duplicates, err)
-	}
-}
-
-func TestRapidFuzzCoveragePenaltyAndUnicodeWhitespace(t *testing.T) {
-	left, right := "a b", "a"
-	base, err := textsimilarity.TokenSetSimilarity([]rune(left), []rune(right))
-	if err != nil || base != 1 {
-		t.Fatalf("RapidFuzz subset ratio = (%v, %v), want (1, nil)", base, err)
-	}
-	leftTokens, rightTokens := strings.Fields(left), strings.Fields(right)
-	leftCharacters, rightCharacters := utf8.RuneCountInString(strings.Join(leftTokens, " ")), utf8.RuneCountInString(strings.Join(rightTokens, " "))
-	tokenCoverage := float64(min(len(leftTokens), len(rightTokens))) / float64(max(len(leftTokens), len(rightTokens)))
-	characterCoverage := float64(min(leftCharacters, rightCharacters)) / float64(max(leftCharacters, rightCharacters))
-	want := base * (0.6 + 0.4*((tokenCoverage+characterCoverage)/2))
-	got, err := softTokenSimilarity(left, right)
-	if err != nil || math.Abs(got-want) > 1e-12 || got >= 1 {
-		t.Fatalf("subset service score = (%0.16f, %v), want coverage-penalized %0.16f below 1", got, err, want)
-	}
-	if got, err := softTokenSimilarity("alpha\u2003beta", "beta alpha"); err != nil || got != 1 {
-		t.Fatalf("Unicode whitespace tokenization = (%v, %v), want (1, nil)", got, err)
+func TestRapidFuzzCoveragePenalty(t *testing.T) {
+	for _, tc := range []struct {
+		left, right string
+		want        float64
+	}{
+		{"fuzzy was a bear", "bear a was fuzzy", 1},
+		{"alpha alpha beta", "alpha beta", 0.8583333333333333},
+		{"a b", "a", 0.7666666666666667},
+		{"alpha\u2003beta", "beta alpha", 1},
+	} {
+		got, err := softTokenSimilarity(tc.left, tc.right)
+		if err != nil || math.Abs(got-tc.want) > 1e-12 {
+			t.Errorf("similarity(%q, %q) = %v, %v, want %v", tc.left, tc.right, got, err, tc.want)
+		}
 	}
 }
 
@@ -399,4 +358,96 @@ func TestLegacyDurationRoundingMatchesPythonTiesToEven(t *testing.T) {
 			t.Errorf("LegacyDurationSeconds(%v) = (%v, %v), want (%v, true)", test.input, got, ok, test.want)
 		}
 	}
+}
+
+type scoringArtist struct {
+	domain.Artist
+	name string
+}
+
+func (a scoringArtist) Name() string { return a.name }
+
+func scoringCredits() []domain.ArtistCredit {
+	return []domain.ArtistCredit{
+		{Name: "Slim", JoinPhrase: " feat. ", Artist: scoringArtist{name: "Eminem"}},
+		{Name: "Rihanna", Artist: scoringArtist{name: "Rihanna"}},
+	}
+}
+
+func checkExperimentScore(t *testing.T, got experimentScore, err error, weight int, value float64) {
+	t.Helper()
+	if err != nil || got.Weight != weight || math.IsNaN(got.Value) || math.Abs(got.Value-value) > 1e-10 {
+		t.Errorf("got %+v, %v; want weight %d, value %g", got, err, weight, value)
+	}
+}
+
+func TestExperimentTrack(t *testing.T) {
+	file := experimentFile{Filename: "03 Song.flac", Duration: new(100.5), Tags: map[string][]string{
+		"TITLE": {""}, "MUSICBRAINZ_TRACKID": {"11111111-1111-4111-8111-111111111111"},
+	}}
+	check := func(track experimentTrack, weight int, value float64) {
+		t.Helper()
+		got, err := scoreTrack(file, track)
+		checkExperimentScore(t, got, err, weight, value)
+	}
+	check(experimentTrack{Number: new(3)}, 0, 0)
+	check(experimentTrack{Title: "03 Song"}, 4, 1)
+	if title := file.Tags["TITLE"]; len(title) != 1 || title[0] != "" {
+		t.Fatal("filename fallback changed TITLE")
+	}
+	delete(file.Tags, "TITLE")
+	check(experimentTrack{Title: "03 Song", RecordingDuration: new(199.5)}, 6, 2.0/6)
+	check(experimentTrack{AcoustID: new(0.0), Duration: new(0.0)}, 4, 0)
+
+	file.Tags["TITLE"] = []string{"SONG!"}
+	file.Tags["ARTIST"] = []string{"Slim feat. Rihanna"}
+	file.Tags["TRACKNUMBER"] = []string{"3/12"}
+	file.Tags["DISCNUMBER"] = []string{"1/2"}
+	track := experimentTrack{
+		Title: "Song", Credits: scoringCredits(), AcoustID: new(0.25),
+		Duration: new(99.5), RecordingDuration: new(200.0), Number: new(3), Disc: new(2),
+	}
+	check(track, 17, (4+4+1+2+2+0)/17.0)
+	file.Tags["ARTIST"] = []string{"Eminem; Rihanna"}
+	check(experimentTrack{Credits: track.Credits}, 4, 1)
+	track.Credits[0].Artist = nil
+	track.Credits[0].EmbeddedName = "Eminem"
+	check(experimentTrack{Credits: track.Credits}, 4, 1)
+}
+
+func TestExperimentAlbum(t *testing.T) {
+	t.Run("catalog", checkTrialCatalog)
+	first := map[string][]string{
+		"ARTIST": {"Slim feat. Rihanna"}, "MUSICBRAINZ_ALBUMID": {"22222222-2222-4222-8222-222222222222"},
+	}
+	files := []albumFile{{File: experimentFile{Tags: first}, Position: new(0), TrackTotal: new(12)}}
+	check := func(album experimentAlbum, weight int, value float64) {
+		t.Helper()
+		got, err := scoreAlbum(files, album)
+		checkExperimentScore(t, got, err, weight, value)
+	}
+	album := experimentAlbum{Title: "Home", Credits: scoringCredits(), Year: new(2020), DiscTotal: new(2)}
+	check(album, 0, 0)
+	first["TRACKNUMBER"], first["DISCNUMBER"] = []string{"3/12"}, []string{"1/2"}
+	check(album, 2, 1)
+	first["TRACKTOTAL"], first["DISCTOTAL"] = []string{"11"}, []string{"3"}
+	check(album, 2, 0)
+
+	first["ALBUMARTIST"] = []string{"Slim feat. Rihanna"}
+	check(album, 6, 4.0/6)
+	first["ALBUM"], first["DATE"] = []string{"Home"}, []string{"2020-05-01"}
+	first["ALBUMARTIST"] = []string{"Eminem; Rihanna"}
+	files = append(files,
+		albumFile{Position: new(0), File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2020"}, "TRACKTOTAL": {"12"}}}},
+		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+		albumFile{File: experimentFile{Tags: map[string][]string{"DATE": {"2019"}}}},
+	)
+	album.Mean, album.Coverage = new(0.75), new(0.5)
+	check(album, 23, (6+4+4+2+(0.5+1+0+0)/4)/23)
+	files[0].TrackTotal = nil // medium unknown for this release
+	va := experimentAlbum{Credits: []domain.ArtistCredit{{Name: "Various Artists"}}}
+	check(va, 0, 0)
+	files[1].File.Tags["ALBUMARTIST"] = []string{"Various Artists"}
+	check(va, 4, 1)
 }

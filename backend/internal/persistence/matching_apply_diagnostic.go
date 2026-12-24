@@ -40,7 +40,7 @@ func ReadMatchingApplyDiagnostics(ctx context.Context, db *bun.DB, visit func(Ma
 				WHERE phase.run_id=q.parent_run_id AND phase.phase='artist_recovery'
 				ORDER BY phase.revision DESC LIMIT 1),0) AS recovery_version
 			FROM matching_apply_request q JOIN matching_apply_receipt r USING(apply_operation_id,group_id)
-			WHERE q.schema_version=? AND r.outcome='review_required' ORDER BY q.group_id`, CurrentArtistApplySchemaVersion).
+			WHERE q.parent_run_id IS NOT NULL AND q.schema_version=? AND r.outcome='review_required' ORDER BY q.group_id`, CurrentArtistApplySchemaVersion).
 			Scan(ctx, &requests); err != nil {
 			return err
 		}

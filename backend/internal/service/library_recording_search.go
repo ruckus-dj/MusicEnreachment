@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -24,17 +23,17 @@ type libraryRecordingSearchStarter interface {
 	StartProviderOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error)
 }
 
-type libraryRecordingSearchOperationReader interface {
-	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
+type libraryRecordingSearchRequestReader interface {
+	ReadLibraryRecordingSearchRequest(context.Context, uuid.UUID) (*persistence.LibraryRecordingSearchRequest, error)
 }
 
 type libraryRecordingSearchRepository interface {
-	ReadLibraryRecordingSearchResult(context.Context, uuid.UUID, uuid.UUID, string, string, int, int) (*persistence.LibraryRecordingSearchCacheResult, error)
+	ReadLibraryRecordingSearchResult(context.Context, persistence.LibraryRecordingSearchRequest) (*persistence.LibraryRecordingSearchCacheResult, error)
 }
 
 type LibraryRecordingSearch struct {
 	provider   libraryRecordingSearchStarter
-	operations libraryRecordingSearchOperationReader
+	requests   libraryRecordingSearchRequestReader
 	repository libraryRecordingSearchRepository
 }
 
@@ -65,8 +64,8 @@ type LibraryRecordingSearchResult struct {
 	Items                 []LibraryRecordingSearchItem `json:"items" nullable:"false"`
 }
 
-func NewLibraryRecordingSearch(provider libraryRecordingSearchStarter, operations libraryRecordingSearchOperationReader, repository libraryRecordingSearchRepository) *LibraryRecordingSearch {
-	return &LibraryRecordingSearch{provider: provider, operations: operations, repository: repository}
+func NewLibraryRecordingSearch(provider libraryRecordingSearchStarter, requests libraryRecordingSearchRequestReader, repository libraryRecordingSearchRepository) *LibraryRecordingSearch {
+	return &LibraryRecordingSearch{provider: provider, requests: requests, repository: repository}
 }
 
 func (search *LibraryRecordingSearch) Start(ctx context.Context, query string, offset, limit int) (*persistence.Operation, error) {
@@ -90,39 +89,20 @@ func (search *LibraryRecordingSearch) Result(ctx context.Context, operationID uu
 	if operationID == uuid.Nil {
 		return nil, ErrLibraryRecordingSearchNotFound
 	}
-	if search == nil || search.operations == nil || search.repository == nil {
+	if search == nil || search.requests == nil || search.repository == nil {
 		return nil, ErrLibraryRecordingSearchUnavailable
 	}
-	operation, err := search.operations.GetOperation(ctx, operationID)
+	request, err := search.requests.ReadLibraryRecordingSearchRequest(ctx, operationID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrLibraryRecordingSearchNotFound
 	}
+	if errors.Is(err, persistence.ErrLibraryRecordingSearchCacheUnavailable) {
+		return nil, ErrLibraryRecordingSearchConflict
+	}
 	if err != nil {
-		return nil, fmt.Errorf("read library recording search operation: %w", err)
+		return nil, fmt.Errorf("read library recording search request: %w", err)
 	}
-	if operation == nil || operation.Kind != "provider_recording_search" {
-		return nil, ErrLibraryRecordingSearchNotFound
-	}
-	if operation.State != "succeeded" {
-		return nil, ErrLibraryRecordingSearchConflict
-	}
-	if operation.ProviderSourceID == nil || operation.ProviderConfigurationIdentity == nil || operation.ProviderCacheKey == nil {
-		return nil, ErrLibraryRecordingSearchConflict
-	}
-	var intent struct {
-		SchemaVersion int    `json:"schema_version"`
-		Query         string `json:"query"`
-		Offset        int    `json:"offset"`
-		Limit         int    `json:"limit"`
-	}
-	if json.Unmarshal(operation.InputSnapshot, &intent) != nil || intent.SchemaVersion != 1 || strings.TrimSpace(intent.Query) == "" || intent.Offset < 0 || intent.Limit < 1 || intent.Limit > 100 {
-		return nil, ErrLibraryRecordingSearchConflict
-	}
-	expectedKey := fmt.Sprintf("recording-search:%d:%d:%s", intent.Offset, intent.Limit, intent.Query)
-	if *operation.ProviderCacheKey != expectedKey {
-		return nil, ErrLibraryRecordingSearchConflict
-	}
-	cacheResult, err := search.repository.ReadLibraryRecordingSearchResult(ctx, operationID, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, expectedKey, intent.Offset, intent.Limit)
+	cacheResult, err := search.repository.ReadLibraryRecordingSearchResult(ctx, *request)
 	if errors.Is(err, persistence.ErrLibraryRecordingSearchConfigurationChanged) {
 		return nil, ErrLibraryRecordingSearchConfigurationChanged
 	}
@@ -133,9 +113,9 @@ func (search *LibraryRecordingSearch) Result(ctx context.Context, operationID uu
 		return nil, fmt.Errorf("read library recording search cache: %w", err)
 	}
 	result := &LibraryRecordingSearchResult{
-		OperationID: operationID, ProviderSourceID: *operation.ProviderSourceID,
-		ConfigurationIdentity: *operation.ProviderConfigurationIdentity,
-		Total:                 cacheResult.Total, Offset: cacheResult.Offset, Limit: intent.Limit,
+		OperationID: operationID, ProviderSourceID: request.ProviderSourceID,
+		ConfigurationIdentity: request.ConfigurationIdentity,
+		Total:                 cacheResult.Total, Offset: cacheResult.Offset, Limit: request.Limit,
 		Items: make([]LibraryRecordingSearchItem, 0, len(cacheResult.Items)),
 	}
 	for _, item := range cacheResult.Items {
@@ -144,7 +124,7 @@ func (search *LibraryRecordingSearch) Result(ctx context.Context, operationID uu
 			artists = append(artists, LibraryRecordingSearchArtist{Name: artist.Name, JoinPhrase: artist.JoinPhrase, ProviderArtistID: artist.ProviderArtistID})
 		}
 		result.Items = append(result.Items, LibraryRecordingSearchItem{
-			ProviderID: cacheResult.ProviderID, ProviderSourceID: *operation.ProviderSourceID,
+			ProviderID: cacheResult.ProviderID, ProviderSourceID: request.ProviderSourceID,
 			ProviderRecordingID: item.ProviderRecordingID, ProviderKey: item.ProviderKey,
 			Title: item.Title, Artists: artists, DurationMS: item.DurationMS, LocalRecordingID: item.LocalRecordingID,
 		})

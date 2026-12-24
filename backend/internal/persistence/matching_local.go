@@ -19,6 +19,7 @@ import (
 var ErrMatchingLocalConflict = ErrIncomingMatchConflict
 
 type MatchingLocalArtist struct {
+	ArtistKey        string    `bun:"-" json:"-"`
 	Position         int       `bun:"position" json:"position,omitempty"`
 	ProviderID       uuid.UUID `bun:"provider_id" json:"provider_id"`
 	ProviderArtistID uuid.UUID `bun:"provider_artist_id" json:"provider_artist_id"`
@@ -29,6 +30,9 @@ type MatchingLocalArtist struct {
 }
 
 type MatchingLocalTrack struct {
+	// Keep name-only credit parts for scoring. Only identified artists can be bound.
+	creditParts         []MatchingLocalArtist
+	RecordingTitle      string                `bun:"recording_title" json:"-"`
 	LocalTrackID        *uuid.UUID            `json:"local_track_id,omitempty"`
 	ProviderTrackID     uuid.UUID             `bun:"provider_track_id" json:"provider_track_id,omitempty"`
 	RecordingID         uuid.UUID             `bun:"recording_id" json:"recording_id,omitempty"`
@@ -366,7 +370,7 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 				source.SourceMetadataResults[*capture.MediaVariantID] = nil
 			}
 		}
-		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id FROM incoming_group_member_location member_location
+		if err := tx.NewRaw(`SELECT DISTINCT identity.media_variant_id FROM incoming_group_location_execution member_location
 			JOIN source_work_variant_identity identity ON identity.work_id=member_location.work_id
 				WHERE member_location.group_id=? AND member_location.variant_id=? AND identity.media_variant_id IS NOT NULL ORDER BY identity.media_variant_id`, groupID, id).Scan(ctx, &source.MediaIDs); err != nil {
 			return result, err

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // FrozenMaterialization is a provider-data-only projection. A later publisher
@@ -85,7 +86,7 @@ type FrozenTrackAssignment struct {
 var errInvalidFrozenMaterialization = errors.New("invalid frozen matching materialization")
 
 func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, selectedReleaseKey string, assignments []FrozenTrackAssignment) (FrozenMaterialization, error) {
-	var selected *MatchingRelease
+	var selected *catalogdb.MatchingRelease
 	for index := range snapshot.Releases {
 		if strings.EqualFold(snapshot.Releases[index].ProviderKey, selectedReleaseKey) {
 			if selected != nil {
@@ -132,7 +133,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		}
 	} else {
 		for _, credit := range selected.Credits {
-			source := frozenFieldSource("release", selected.ProviderKey, "artist-credit", ProviderFieldEvidence{Authority: credit.Authority, FetchOrder: credit.FetchOrder})
+			source := frozenFieldSource("release", selected.ProviderKey, "artist-credit", catalogdb.FieldEvidence{Authority: credit.Authority, FetchOrder: credit.FetchOrder})
 			result.Release.Credits = append(result.Release.Credits, FrozenArtistCredit{Position: credit.Position, ArtistProviderKey: strings.ToLower(credit.ArtistProviderKey), Name: credit.Name, JoinPhrase: credit.NameJoinPhrase, Source: &source})
 		}
 		if len(selected.Credits) > 0 {
@@ -143,7 +144,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		applyFrozenArtistName(snapshot.ProjectionEntities, &result.Release.Credits[index])
 	}
 
-	trackByCoordinate := make(map[string]MatchingReleaseTrack, len(selected.Tracks))
+	trackByCoordinate := make(map[string]catalogdb.MatchingReleaseTrack, len(selected.Tracks))
 	for _, track := range selected.Tracks {
 		key := frozenMaterializationCoordinate(track.Medium, track.Position)
 		if _, exists := trackByCoordinate[key]; exists {
@@ -305,7 +306,7 @@ func jsonString(raw json.RawMessage) string {
 	return value
 }
 func cloneRawJSON(raw json.RawMessage) json.RawMessage { return append(json.RawMessage(nil), raw...) }
-func frozenFieldSource(kind, key, field string, evidence ProviderFieldEvidence) FrozenFieldSource {
+func frozenFieldSource(kind, key, field string, evidence catalogdb.FieldEvidence) FrozenFieldSource {
 	return FrozenFieldSource{EntityKind: kind, ProviderKey: key, Field: field, Authority: evidence.Authority, FetchOrder: evidence.FetchOrder}
 }
 
@@ -355,8 +356,8 @@ func findProjectionFields(entities []MatchingProjectionEntity, kind, key string)
 	}
 	return entity.Fields
 }
-func decodeEvidence(raw json.RawMessage) map[string]ProviderFieldEvidence {
-	var evidence map[string]ProviderFieldEvidence
+func decodeEvidence(raw json.RawMessage) map[string]catalogdb.FieldEvidence {
+	var evidence map[string]catalogdb.FieldEvidence
 	_ = json.Unmarshal(raw, &evidence)
 	return evidence
 }
@@ -428,7 +429,7 @@ func decodeFrozenRecordingObject(raw json.RawMessage) (map[string]json.RawMessag
 // normalized track. The result is position-scoped, not shared recording data.
 func acceptedNormalizedRecording(
 	raw json.RawMessage,
-	fieldEvidence map[string]ProviderFieldEvidence,
+	fieldEvidence map[string]catalogdb.FieldEvidence,
 	recordingKey string,
 	authority int,
 	fetchOrder int64,
@@ -443,7 +444,7 @@ func acceptedNormalizedRecording(
 	return recording, true
 }
 
-func frozenNormalizedTrackSource(release *MatchingRelease) *FrozenFieldSource {
+func frozenNormalizedTrackSource(release *catalogdb.MatchingRelease) *FrozenFieldSource {
 	if evidence, ok := release.FieldEvidence["normalized_tracks"]; ok {
 		source := frozenFieldSource("release", release.ProviderKey, "normalized_tracks", evidence)
 		return &source

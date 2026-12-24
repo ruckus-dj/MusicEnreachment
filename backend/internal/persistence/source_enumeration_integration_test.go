@@ -38,7 +38,7 @@ func TestSourceVersionRoundTripPostgreSQL(t *testing.T) {
 	} {
 		t.Run(step.name, func(t *testing.T) {
 			scan := newSourceScanOperation(t, ctx, database, root, "running")
-			if err := inventory.ReplaceSourceScanCandidates(ctx, scan.ID, []persistence.SourceScanCandidateInput{
+			if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{
 				enumerationCandidate(path, step.size, step.stamp),
 			}); err != nil {
 				t.Fatal(err)
@@ -91,7 +91,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 	for _, path := range paths {
 		candidates = append(candidates, enumerationCandidate(path, 5, mtime))
 	}
-	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, candidates); err != nil {
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, candidates); err != nil {
 		t.Fatal(err)
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(first, root, nil)); err != nil {
@@ -125,7 +125,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 
 	foreignRoot := createInventoryRoot(t, ctx, inventory, "/srv/enumeration-association-cleanup-foreign")
 	foreignSeed := newSourceScanOperation(t, ctx, database, foreignRoot, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, foreignSeed.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, foreignSeed.ID, foreignSeed.Attempt, *foreignSeed.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate(paths[0], 5, mtime),
 	}); err != nil {
 		t.Fatal(err)
@@ -136,7 +136,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 	setOperationState(t, ctx, database, foreignSeed.ID, "succeeded")
 	foreignLocation := readLocation(t, ctx, database, foreignRoot.ID, paths[0])
 	foreignLive := newSourceScanOperation(t, ctx, database, foreignRoot, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, foreignLive.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, foreignLive.ID, foreignLive.Attempt, *foreignLive.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate(paths[0], 5, mtime),
 	}); err != nil {
 		t.Fatal(err)
@@ -144,7 +144,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 	survivor := readLocation(t, ctx, database, root.ID, paths[3])
 
 	second := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, second.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, second.ID, second.Attempt, *second.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate(paths[3], 5, mtime),
 	}); err != nil {
 		t.Fatal(err)
@@ -178,7 +178,7 @@ func TestApplySourceEnumerationChangedFileDoesNotInheritVariantOrCleanItsAssocia
 	root := createInventoryRoot(t, ctx, inventory, "/srv/enumeration-changed-association")
 	mtime := probeMtime()
 	first := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, []persistence.SourceScanCandidateInput{enumerationCandidate("changed.flac", 5, mtime)}); err != nil {
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, []persistence.SourceScanCandidateInput{enumerationCandidate("changed.flac", 5, mtime)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(first, root, nil)); err != nil {
@@ -201,7 +201,7 @@ func TestApplySourceEnumerationChangedFileDoesNotInheritVariantOrCleanItsAssocia
 	setOperationState(t, ctx, database, first.ID, "succeeded")
 
 	second := newSourceScanOperation(t, ctx, database, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, second.ID, []persistence.SourceScanCandidateInput{enumerationCandidate("changed.flac", 6, mtime.Add(time.Second))}); err != nil {
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, second.ID, second.Attempt, *second.RiverJobID, []persistence.SourceScanCandidateInput{enumerationCandidate("changed.flac", 6, mtime.Add(time.Second))}); err != nil {
 		t.Fatal(err)
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(second, root, nil)); err != nil {
@@ -215,7 +215,7 @@ func TestApplySourceEnumerationChangedFileDoesNotInheritVariantOrCleanItsAssocia
 }
 
 func enumerationCandidate(path string, size int64, mtime time.Time) persistence.SourceScanCandidateInput {
-	return persistence.SourceScanCandidateInput{RelativePath: path, SizeBytes: size, Mtime: mtime, ProbeStatus: persistence.SourceProbeStatusNotAnalyzed}
+	return persistence.SourceScanCandidateInput{RelativePath: path, SizeBytes: size, Mtime: mtime}
 }
 
 func enumerationApply(operation *persistence.Operation, root *persistence.SourceRoot, scopes []persistence.SourceEnumerationScope) persistence.SourceEnumerationApply {

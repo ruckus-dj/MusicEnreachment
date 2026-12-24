@@ -324,7 +324,6 @@ CREATE TABLE public.incoming_group_member_location (
     group_id uuid NOT NULL,
     variant_id uuid NOT NULL,
     source_root_id uuid NOT NULL,
-    work_id uuid NOT NULL,
     location_id uuid NOT NULL,
     configured_path text NOT NULL,
     inventory_path text NOT NULL,
@@ -619,15 +618,26 @@ CREATE TABLE public.library_artwork_delivery (
 
 
 --
+-- Name: library_recording_search; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.library_recording_search (
+    request_id uuid DEFAULT gen_random_uuid() PRIMARY KEY,
+    operation_id uuid NOT NULL UNIQUE,
+    intent jsonb NOT NULL,
+    provider_id uuid NOT NULL,
+    provider_source_id uuid NOT NULL,
+    configuration_identity text NOT NULL,
+    cache_key text NOT NULL
+);
+
+
+--
 -- Name: library_recording_search_result; Type: TABLE; Schema: public; Owner: -
 --
 
 CREATE TABLE public.library_recording_search_result (
-    operation_id uuid NOT NULL,
-    provider_id uuid NOT NULL,
-    provider_source_id uuid NOT NULL,
-    configuration_identity text NOT NULL,
-    cache_key text NOT NULL,
+    request_id uuid NOT NULL REFERENCES public.library_recording_search(request_id),
     payload jsonb NOT NULL,
     CONSTRAINT library_recording_search_result_payload_check CHECK ((jsonb_typeof(payload) = 'object'::text))
 );
@@ -822,7 +832,7 @@ CREATE TABLE public.manual_picker_search (
 --
 
 CREATE TABLE public.manual_picker_search_result (
-    operation_id uuid NOT NULL,
+    request_id uuid NOT NULL,
     group_id uuid NOT NULL,
     search_kind text NOT NULL,
     provider_source_id uuid NOT NULL,
@@ -906,7 +916,7 @@ CREATE TABLE public.matching_apply_receipt (
 
 CREATE TABLE public.matching_apply_request (
     group_id uuid NOT NULL,
-    parent_run_id uuid NOT NULL,
+    parent_run_id uuid,
     evaluation_revision text NOT NULL,
     apply_operation_id uuid NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -974,7 +984,7 @@ CREATE TABLE public.matching_fallback_request_registration (
     CONSTRAINT matching_fallback_request_registration_cache_key_check CHECK ((length(btrim(cache_key)) > 0)),
     CONSTRAINT matching_fallback_request_registration_canonical_input_check CHECK ((jsonb_typeof(canonical_input) = 'object'::text)),
     CONSTRAINT matching_fallback_request_registration_input_sha256_check CHECK ((octet_length(input_sha256) = 32)),
-    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text]))),
+    CONSTRAINT matching_fallback_request_registration_kind_check CHECK ((kind = ANY (ARRAY['provider_release_search'::text, 'provider_recording_search'::text, 'provider_release_lookup'::text]))),
     CONSTRAINT matching_fallback_request_registration_role_check CHECK ((role = 'search'::text)),
     CONSTRAINT matching_fallback_request_registration_stage_index_check CHECK ((stage_index >= 0))
 );
@@ -1233,7 +1243,7 @@ CREATE TABLE public.media_fingerprint_result (
     fingerprint text NOT NULL,
     reported_duration double precision NOT NULL,
     calculated_at timestamp with time zone NOT NULL,
-    applied_operation_id uuid NOT NULL,
+    applied_operation_id uuid,
     parser_contract_version integer NOT NULL,
     source_sha256 bytea,
     winning_result_id uuid NOT NULL,
@@ -1259,7 +1269,7 @@ CREATE TABLE public.media_metadata_result (
     provenance jsonb NOT NULL,
     observed_at timestamp with time zone NOT NULL,
     winning_result_id uuid NOT NULL,
-    applied_operation_id uuid NOT NULL,
+    applied_operation_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     cover_observed boolean DEFAULT false NOT NULL,
     cover_data bytea,
@@ -1317,10 +1327,10 @@ CREATE TABLE public.media_variant (
     CONSTRAINT media_variant_analysis_policy_version_positive CHECK ((analysis_policy_version >= 1)),
     CONSTRAINT media_variant_audio_stream_count_nonnegative CHECK (((audio_stream_count IS NULL) OR (audio_stream_count >= 0))),
     CONSTRAINT media_variant_ffprobe_version_not_empty CHECK ((ffprobe_version <> ''::text)),
-    CONSTRAINT media_variant_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL) AND (applied_operation_id IS NOT NULL)))),
+    CONSTRAINT media_variant_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL)))),
     CONSTRAINT media_variant_probe_values_valid CHECK (((ffprobe_version IS NULL) OR ((ffprobe_version <> ''::text) AND (analysis_policy_version >= 1) AND (jsonb_typeof(observed_tags) = 'object'::text)))),
     CONSTRAINT media_variant_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
-    CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text) AND (sha256_applied_operation_id IS NOT NULL)))),
+    CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text)))),
     CONSTRAINT media_variant_size_not_negative CHECK ((size_bytes >= 0))
 );
 
@@ -2201,19 +2211,6 @@ CREATE TABLE public.publication_automatic_album_cover_demand (
 );
 
 
---
--- Name: publication_automatic_album_legacy_position; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.publication_automatic_album_legacy_position (
-    apply_operation_id uuid CONSTRAINT publication_automatic_album_legacy__apply_operation_id_not_null NOT NULL,
-    album_delivery uuid CONSTRAINT publication_automatic_album_legacy_posi_album_delivery_not_null NOT NULL,
-    position_id uuid CONSTRAINT publication_automatic_album_legacy_positio_position_id_not_null NOT NULL,
-    position_job_id bigint,
-    done boolean DEFAULT false NOT NULL,
-    failed boolean DEFAULT false NOT NULL
-);
-
 
 --
 -- Name: publication_automatic_album_lyrics_demand; Type: TABLE; Schema: public; Owner: -
@@ -2337,7 +2334,7 @@ CREATE TABLE public.publication_lyrics_lookup (
     lookup jsonb NOT NULL,
     source_tags jsonb NOT NULL,
     state text NOT NULL,
-    operation_id uuid NOT NULL,
+    operation_id uuid,
     source text DEFAULT ''::text NOT NULL,
     lyrics text DEFAULT ''::text NOT NULL,
     sha256 text DEFAULT ''::text NOT NULL,
@@ -2345,6 +2342,7 @@ CREATE TABLE public.publication_lyrics_lookup (
     safe_error text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT publication_lyrics_lookup_owner CHECK ((state='ready') = (operation_id IS NULL)),
     CONSTRAINT publication_lyrics_lookup_lookup_check CHECK ((jsonb_typeof(lookup) = 'object'::text)),
     CONSTRAINT publication_lyrics_lookup_source_tags_check CHECK ((jsonb_typeof(source_tags) = 'object'::text)),
     CONSTRAINT publication_lyrics_lookup_state_check CHECK ((state = ANY (ARRAY['queued'::text, 'running'::text, 'ready'::text, 'failed'::text])))
@@ -3363,7 +3361,6 @@ CREATE TABLE public.source_root (
     scan_generation bigint DEFAULT 0 NOT NULL,
     inventory_path text,
     last_successful_scan_at timestamp with time zone,
-    last_applied_operation_id uuid,
     status text DEFAULT 'unknown'::text NOT NULL,
     safe_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
@@ -3388,27 +3385,8 @@ CREATE TABLE public.source_scan_candidate (
     relative_path text NOT NULL,
     size_bytes bigint NOT NULL,
     mtime timestamp with time zone NOT NULL,
-    probe_status text NOT NULL,
-    safe_error text,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    source_sha256 bytea,
-    sha256_calculated_at timestamp with time zone,
-    sha256_applied_operation_id uuid,
-    audio_stream_count integer,
-    ffprobe_version text,
-    ffprobe_json jsonb,
-    analysis_policy_version integer,
-    observed_tags jsonb,
-    inspected_at timestamp with time zone,
-    probe_applied_operation_id uuid,
-    prepared_analysis jsonb,
-    CONSTRAINT source_scan_candidate_probe_error_has_error CHECK (((probe_status <> 'probe_error'::text) OR (safe_error IS NOT NULL))),
-    CONSTRAINT source_scan_candidate_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (probe_applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (analysis_policy_version >= 1) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL) AND (probe_applied_operation_id IS NOT NULL)))),
-    CONSTRAINT source_scan_candidate_probe_status_allowed CHECK ((probe_status = ANY (ARRAY['not_analyzed'::text, 'audio'::text, 'no_audio'::text, 'probe_error'::text]))),
-    CONSTRAINT source_scan_candidate_probe_status_has_no_error CHECK (((probe_status = 'probe_error'::text) OR (safe_error IS NULL))),
     CONSTRAINT source_scan_candidate_relative_path_not_empty CHECK ((relative_path <> ''::text)),
-    CONSTRAINT source_scan_candidate_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
-    CONSTRAINT source_scan_candidate_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_applied_operation_id IS NOT NULL)))),
     CONSTRAINT source_scan_candidate_size_not_negative CHECK ((size_bytes >= 0))
 );
 
@@ -3521,7 +3499,47 @@ CREATE TABLE public.track_publication (
     CONSTRAINT track_publication_actual_assets_object_check CHECK ((jsonb_typeof(actual_assets) = 'object'::text)),
     CONSTRAINT track_publication_actual_audio_object_check CHECK ((jsonb_typeof(actual_audio) = 'object'::text)),
     CONSTRAINT track_publication_actual_metadata_object_check CHECK ((jsonb_typeof(actual_metadata) = 'object'::text)),
-    CONSTRAINT track_publication_cover_embedding_projection_check CHECK (((cover_embedding IS NULL) OR (((jsonb_typeof(cover_embedding) = 'object'::text) IS TRUE) AND ((cover_embedding ?& ARRAY['version'::text, 'generation'::text, 'receipt_operation_id'::text, 'receipt_release_id'::text, 'receipt_revision'::text, 'receipt_mode'::text, 'requested_generation'::text, 'requested_sha256'::text, 'outcome'::text, 'warning_code'::text]) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'version'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'version'::text) = ANY (ARRAY['1'::text, '2'::text])) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'generation'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'generation'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_operation_id'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_operation_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_release_id'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_release_id'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_revision'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_revision'::text) ~ '^[1-9][0-9]*$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'receipt_mode'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'receipt_mode'::text) = ANY (ARRAY['automatic'::text, 'manual'::text])) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'requested_generation'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'requested_generation'::text) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'requested_sha256'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'requested_sha256'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'outcome'::text)) = 'string'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'warning_code'::text)) = 'string'::text) IS TRUE) AND (((((cover_embedding ->> 'version'::text) = '1'::text) AND (NOT (cover_embedding ?| ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text])) AND ((cover_embedding ->> 'outcome'::text) = ANY (ARRAY['verified'::text, 'write_failed'::text, 'read_failed'::text, 'mismatch'::text]))) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((((cover_embedding ->> 'outcome'::text) = 'verified'::text) AND ((cover_embedding ?& ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text]) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_sha256'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_sha256'::text) ~ '^[0-9a-f]{64}$'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_mime'::text)) = 'string'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_mime'::text) = 'image/png'::text) IS TRUE) AND ((jsonb_typeof((cover_embedding -> 'embedded_size'::text)) = 'number'::text) IS TRUE) AND (((cover_embedding ->> 'embedded_size'::text) ~ '^[1-9][0-9]*$'::text) IS TRUE)) OR (((cover_embedding ->> 'outcome'::text) <> 'verified'::text) AND (NOT (cover_embedding ?| ARRAY['embedded_sha256'::text, 'embedded_mime'::text, 'embedded_size'::text])) AND ((cover_embedding ->> 'outcome'::text) = ANY (ARRAY['write_failed'::text, 'read_failed'::text, 'mismatch'::text, 'preparation_failed'::text, 'absent_after_interruption'::text])))))) IS TRUE) AND (((((cover_embedding ->> 'outcome'::text) = 'verified'::text) AND ((cover_embedding ->> 'warning_code'::text) = ''::text)) OR (((cover_embedding ->> 'outcome'::text) = 'write_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_write_failed'::text)) OR (((cover_embedding ->> 'outcome'::text) = 'read_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_read_failed'::text)) OR (((cover_embedding ->> 'outcome'::text) = 'mismatch'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_mismatch'::text)) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((cover_embedding ->> 'outcome'::text) = 'preparation_failed'::text) AND ((cover_embedding ->> 'warning_code'::text) = ANY (ARRAY['unsupported_source'::text, 'decode_failed'::text, 'derivative_failed'::text, 'source_unavailable'::text]))) OR (((cover_embedding ->> 'version'::text) = '2'::text) AND ((cover_embedding ->> 'outcome'::text) = 'absent_after_interruption'::text) AND ((cover_embedding ->> 'warning_code'::text) = 'cover_absent_after_interruption'::text))) IS TRUE)))),
+    CONSTRAINT track_publication_cover_embedding_projection_check CHECK (
+        cover_embedding IS NULL OR (
+            jsonb_typeof(cover_embedding) = 'object'
+            AND cover_embedding - ARRAY[
+                'generation', 'receipt_release_id', 'receipt_revision', 'receipt_mode',
+                'requested_generation', 'requested_sha256', 'outcome', 'warning_code',
+                'embedded_sha256', 'embedded_mime', 'embedded_size'
+            ] = '{}'::jsonb
+            AND cover_embedding->'generation' = to_jsonb(generation)
+            AND generation <> '00000000-0000-0000-0000-000000000000'::uuid
+            AND cover_embedding->>'receipt_release_id' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND cover_embedding->>'receipt_release_id' <> '00000000-0000-0000-0000-000000000000'
+            AND jsonb_typeof(cover_embedding->'receipt_revision') = 'number'
+            AND cover_embedding->>'receipt_revision' ~ '^[1-9][0-9]*$'
+            AND cover_embedding->>'receipt_mode' IN ('automatic', 'manual')
+            AND cover_embedding->>'requested_generation' ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+            AND cover_embedding->>'requested_generation' <> '00000000-0000-0000-0000-000000000000'
+            AND jsonb_typeof(cover_embedding->'requested_sha256') = 'string'
+            AND cover_embedding->>'requested_sha256' ~ '^[0-9a-f]{64}$'
+            AND CASE cover_embedding->>'outcome'
+                WHEN 'verified' THEN
+                    cover_embedding->>'warning_code' = ''
+                    AND jsonb_typeof(cover_embedding->'embedded_sha256') = 'string'
+                    AND cover_embedding->>'embedded_sha256' ~ '^[0-9a-f]{64}$'
+                    AND cover_embedding->>'embedded_mime' = 'image/png'
+                    AND jsonb_typeof(cover_embedding->'embedded_size') = 'number'
+                    AND cover_embedding->>'embedded_size' ~ '^[1-9][0-9]*$'
+                ELSE
+                    NOT (cover_embedding ?| ARRAY['embedded_sha256', 'embedded_mime', 'embedded_size'])
+                    AND CASE cover_embedding->>'outcome'
+                        WHEN 'write_failed' THEN cover_embedding->>'warning_code' = 'cover_write_failed'
+                        WHEN 'read_failed' THEN cover_embedding->>'warning_code' = 'cover_read_failed'
+                        WHEN 'mismatch' THEN cover_embedding->>'warning_code' = 'cover_mismatch'
+                        WHEN 'absent_after_interruption' THEN cover_embedding->>'warning_code' = 'cover_absent_after_interruption'
+                        WHEN 'preparation_failed' THEN cover_embedding->>'warning_code' IN
+                            ('unsupported_source', 'decode_failed', 'derivative_failed', 'source_unavailable')
+                        ELSE false
+                    END
+            END
+        ) IS TRUE
+    ),
     CONSTRAINT track_publication_initial_lyrics_object CHECK (((initial_lyrics IS NULL) OR (jsonb_typeof(initial_lyrics) = 'object'::text))),
     CONSTRAINT track_publication_matching_confidence_check CHECK (((matching_confidence IS NULL) OR ((matching_confidence >= (0)::double precision) AND (matching_confidence <= (1)::double precision)))),
     CONSTRAINT track_publication_ownership_object_check CHECK ((jsonb_typeof(ownership) = 'object'::text)),
@@ -3851,7 +3869,7 @@ ALTER TABLE ONLY public.library_artwork_delivery
 --
 
 ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_pkey PRIMARY KEY (operation_id);
+    ADD CONSTRAINT library_recording_search_result_pkey PRIMARY KEY (request_id);
 
 
 --
@@ -3971,7 +3989,7 @@ ALTER TABLE ONLY public.manual_picker_search
 --
 
 ALTER TABLE ONLY public.manual_picker_search_result
-    ADD CONSTRAINT manual_picker_search_result_pkey PRIMARY KEY (operation_id);
+    ADD CONSTRAINT manual_picker_search_result_pkey PRIMARY KEY (request_id);
 
 
 --
@@ -4773,13 +4791,6 @@ ALTER TABLE ONLY public.publication_automatic_album_cover_demand
 ALTER TABLE ONLY public.publication_automatic_album
     ADD CONSTRAINT publication_automatic_album_delivery_key UNIQUE (apply_operation_id, album_delivery);
 
-
---
--- Name: publication_automatic_album_legacy_position publication_automatic_album_legacy_position_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_automatic_album_legacy_position
-    ADD CONSTRAINT publication_automatic_album_legacy_position_pkey PRIMARY KEY (apply_operation_id, album_delivery, position_id);
 
 
 --
@@ -5682,12 +5693,6 @@ CREATE INDEX incoming_group_member_location_location_idx ON public.incoming_grou
 CREATE INDEX incoming_group_member_location_variant_idx ON public.incoming_group_member_location USING btree (variant_id);
 
 
---
--- Name: incoming_group_member_location_work_idx; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX incoming_group_member_location_work_idx ON public.incoming_group_member_location USING btree (work_id);
-
 
 --
 -- Name: incoming_group_return_automatic_receipt_group_idx; Type: INDEX; Schema: public; Owner: -
@@ -6544,28 +6549,21 @@ ALTER TABLE ONLY public.incoming_matching_generation
     ADD CONSTRAINT incoming_matching_generation_current_run_fk FOREIGN KEY (current_run_id) REFERENCES public.matching_run(id) ON DELETE SET NULL;
 
 
---
--- Name: library_recording_search_result library_recording_search_result_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
-
 
 --
--- Name: library_recording_search_result library_recording_search_result_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: library_recording_search library_recording_search_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id);
+ALTER TABLE ONLY public.library_recording_search
+    ADD CONSTRAINT library_recording_search_provider_id_fkey FOREIGN KEY (provider_id) REFERENCES public.provider(id);
 
 
 --
--- Name: library_recording_search_result library_recording_search_result_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: library_recording_search library_recording_search_provider_source_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
-ALTER TABLE ONLY public.library_recording_search_result
-    ADD CONSTRAINT library_recording_search_result_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id);
+ALTER TABLE ONLY public.library_recording_search
+    ADD CONSTRAINT library_recording_search_provider_source_id_fkey FOREIGN KEY (provider_source_id) REFERENCES public.provider_source(id);
 
 
 --
@@ -6576,13 +6574,6 @@ ALTER TABLE ONLY public.local_release
     ADD CONSTRAINT local_release_primary_artist_id_fkey FOREIGN KEY (primary_artist_id) REFERENCES public.local_artist(id) ON DELETE RESTRICT;
 
 
---
--- Name: manual_matching_admission manual_matching_admission_lookup_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_admission
-    ADD CONSTRAINT manual_matching_admission_lookup_operation_id_fkey FOREIGN KEY (lookup_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: manual_matching_admission manual_matching_admission_run_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6591,13 +6582,6 @@ ALTER TABLE ONLY public.manual_matching_admission
 ALTER TABLE ONLY public.manual_matching_admission
     ADD CONSTRAINT manual_matching_admission_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
-
---
--- Name: manual_matching_lookup_seal manual_matching_lookup_seal_lookup_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_lookup_seal
-    ADD CONSTRAINT manual_matching_lookup_seal_lookup_operation_id_fkey FOREIGN KEY (lookup_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -6624,20 +6608,6 @@ ALTER TABLE ONLY public.manual_matching_receipt
     ADD CONSTRAINT manual_matching_receipt_local_release_id_fkey FOREIGN KEY (local_release_id) REFERENCES public.local_release(id) ON DELETE RESTRICT;
 
 
---
--- Name: manual_matching_receipt manual_matching_receipt_retired_operation_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_matching_receipt
-    ADD CONSTRAINT manual_matching_receipt_retired_operation_fkey FOREIGN KEY (retired_by_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
-
---
--- Name: manual_picker_search manual_picker_search_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.manual_picker_search
-    ADD CONSTRAINT manual_picker_search_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
 
 
 --
@@ -6649,11 +6619,11 @@ ALTER TABLE ONLY public.manual_picker_search
 
 
 --
--- Name: manual_picker_search_result manual_picker_search_result_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: manual_picker_search_result manual_picker_search_result_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.manual_picker_search_result
-    ADD CONSTRAINT manual_picker_search_result_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.manual_picker_search(operation_id) ON DELETE CASCADE;
+    ADD CONSTRAINT manual_picker_search_result_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.manual_picker_search(request_id);
 
 
 --
@@ -6695,13 +6665,6 @@ ALTER TABLE ONLY public.matching_acquisition
 ALTER TABLE ONLY public.matching_apply_receipt
     ADD CONSTRAINT matching_apply_receipt_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.matching_apply_request(apply_operation_id) ON DELETE RESTRICT;
 
-
---
--- Name: matching_apply_request matching_apply_request_apply_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_apply_request
-    ADD CONSTRAINT matching_apply_request_apply_operation_id_fkey FOREIGN KEY (apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
 
 
 --
@@ -6800,13 +6763,6 @@ ALTER TABLE ONLY public.matching_local_recheck_handoff
     ADD CONSTRAINT matching_local_recheck_handoff_recheck_id_fkey FOREIGN KEY (recheck_id) REFERENCES public.matching_local_recheck(id) ON DELETE CASCADE;
 
 
---
--- Name: matching_local_recheck matching_local_recheck_local_apply_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_local_recheck
-    ADD CONSTRAINT matching_local_recheck_local_apply_operation_fk FOREIGN KEY (local_apply_operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: matching_local_recheck_publication matching_local_recheck_publication_operation_fk; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -6856,20 +6812,6 @@ ALTER TABLE ONLY public.matching_provider_dependency
     ADD CONSTRAINT matching_provider_dependency_parent_run_id_fkey FOREIGN KEY (parent_run_id) REFERENCES public.matching_run(id) ON DELETE CASCADE;
 
 
---
--- Name: matching_provider_dependency matching_provider_dependency_request_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_provider_dependency
-    ADD CONSTRAINT matching_provider_dependency_request_id_fkey FOREIGN KEY (request_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
-
---
--- Name: matching_run matching_run_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.matching_run
-    ADD CONSTRAINT matching_run_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE CASCADE;
 
 
 --
@@ -7456,13 +7398,6 @@ ALTER TABLE ONLY public.publication_attempt_cover_input
     ADD CONSTRAINT publication_attempt_cover_input_release_position_fkey FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE RESTRICT;
 
 
---
--- Name: publication_automatic_album_legacy_position publication_automatic_album__apply_operation_id_album_del_fkey1; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.publication_automatic_album_legacy_position
-    ADD CONSTRAINT publication_automatic_album__apply_operation_id_album_del_fkey1 FOREIGN KEY (apply_operation_id, album_delivery) REFERENCES public.publication_automatic_album(apply_operation_id, album_delivery) ON UPDATE CASCADE ON DELETE CASCADE;
-
 
 --
 -- Name: publication_automatic_album_cover_demand publication_automatic_album_c_apply_operation_id_album_del_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -7912,13 +7847,6 @@ ALTER TABLE ONLY public.source_analysis_work
     ADD CONSTRAINT source_analysis_work_current_location_fk FOREIGN KEY (current_location_id, source_root_id) REFERENCES public.source_location(id, source_root_id) ON DELETE SET NULL (current_location_id);
 
 
---
--- Name: source_analysis_work_execution source_analysis_work_execution_operation_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.source_analysis_work_execution
-    ADD CONSTRAINT source_analysis_work_execution_operation_id_fkey FOREIGN KEY (operation_id) REFERENCES public.operation(id) ON DELETE RESTRICT;
-
 
 --
 -- Name: source_analysis_work_execution source_analysis_work_execution_work_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -8241,3 +8169,35 @@ INSERT INTO public.genre_catalog (singleton) VALUES (true);
 INSERT INTO public.incoming_grouping_state (singleton, revision, needs_refresh) VALUES (true, 0, true);
 INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES (true, gen_random_uuid());
 INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');
+
+-- One replay marker per inventory. It survives operation history cleanup.
+CREATE TABLE public.source_scan_apply_receipt (
+    source_root_id uuid PRIMARY KEY REFERENCES public.source_root(id) ON DELETE CASCADE,
+    scan_generation bigint NOT NULL,
+    operation_id uuid NOT NULL
+);
+
+-- Resolve the execution fence only for the exact saved file version.
+CREATE VIEW public.incoming_group_location_execution AS
+SELECT member.*, COALESCE((
+    SELECT w.id FROM public.source_analysis_work w
+    WHERE w.current_location_id=member.location_id AND w.source_root_id=member.source_root_id
+      AND w.configured_path=member.configured_path AND w.inventory_path=member.inventory_path
+      AND w.relative_path=member.relative_path AND w.size_bytes=member.size_bytes AND w.mtime=member.mtime
+      AND w.invalidated_at IS NULL
+), member.location_id) AS work_id
+FROM public.incoming_group_member_location member;
+
+-- A location retains its media association across replacement of analysis work.
+-- Never project it onto a saved member from a different inventory or file version.
+CREATE VIEW public.incoming_group_member_media AS
+SELECT m.group_id, m.variant_id, m.location_id, l.media_variant_id
+FROM public.incoming_group_member_location m
+JOIN public.source_location l ON l.id=m.location_id AND l.source_root_id=m.source_root_id
+    AND l.relative_path=m.relative_path AND l.size_bytes=m.size_bytes AND l.mtime=m.mtime
+JOIN public.source_root r ON r.id=m.source_root_id
+    AND r.configured_path=m.configured_path AND r.inventory_path=m.inventory_path
+WHERE l.media_variant_id IS NOT NULL;
+
+CREATE INDEX matching_provider_dependency_request_idx ON public.matching_provider_dependency(request_id);
+CREATE INDEX matching_apply_request_parent_idx ON public.matching_apply_request(parent_run_id);

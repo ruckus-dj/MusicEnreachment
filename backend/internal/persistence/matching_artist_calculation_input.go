@@ -260,7 +260,7 @@ func readCurrentArtistSource(ctx context.Context, tx bun.Tx, lock bool) (Provide
 			return ProviderSource{}, fmt.Errorf("lock current artist provider configuration: %w", err)
 		}
 	}
-	current, ok, err := catalogMusicBrainzSource(ctx, tx)
+	current, ok, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return ProviderSource{}, err
 	}

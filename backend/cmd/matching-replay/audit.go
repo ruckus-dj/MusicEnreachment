@@ -10,7 +10,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -22,7 +24,7 @@ type editionAudit struct {
 	counts     map[string]int
 }
 
-func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
+func auditEdition(input persistence.RecoveryDiagnosticInput, release catalogdb.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
 	a := editionAudit{make(map[uuid.UUID]string), make(map[string]int)}
 	header, err := service.RecoveryLocalHeader(release.ProviderKey, release.Fields)
 	if err != nil {
@@ -32,11 +34,11 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 	for i, member := range input.Intent.CapturedMembers {
 		tags[member.MemberID] = input.Tags[i]
 	}
-	tracks := make(map[uuid.UUID]persistence.MatchingReleaseTrack)
+	tracks := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
 	for _, track := range release.Tracks {
 		tracks[track.ID] = track
 	}
-	selected := make(map[uuid.UUID]persistence.MatchingReleaseTrack)
+	selected := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack)
 	for _, pair := range assignments {
 		if track, ok := tracks[pair.ProviderTrackID]; ok {
 			selected[pair.FileMemberID] = track
@@ -51,10 +53,10 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 		a.recordings[edge.FileID] = edge.RecordingID
 		in := edge.AssignmentInput
 		for _, factor := range edge.AssignmentScore.Factors {
-			if factor.Component != service.MatchingRecordingTitle && factor.Component != service.MatchingReleaseTitle {
+			if factor.Component != matching.MatchingRecordingTitle && factor.Component != matching.MatchingReleaseTitle {
 				continue
 			}
-			if factor.State != service.MatchingFactorAvailable {
+			if factor.State != matching.MatchingFactorAvailable {
 				continue
 			}
 			key := string(factor.Component)
@@ -74,7 +76,7 @@ func auditEdition(input persistence.RecoveryDiagnosticInput, release persistence
 		}
 		dates, catalog := policy.ReleaseRankHints(tags[edge.FileID])
 		a.counts["date_"+dateDifference(dates, header.Date)]++
-		a.counts["catalog_"+textDifference(service.MatchingTextPair{Source: catalog, Candidate: header.CatalogNumbers})]++
+		a.counts["catalog_"+textDifference(matching.MatchingTextPair{Source: catalog, Candidate: header.CatalogNumbers})]++
 		a.counts["album_"+textDifference(in.ReleaseTitle)]++
 		a.counts["title_"+textDifference(in.RecordingTitle)]++
 		a.counts["artist_"+textDifference(in.RecordingArtist)]++
@@ -193,7 +195,7 @@ func idDifference(ids []string, selected string) string {
 }
 
 // These labels describe differences, not extra equivalences for matching.
-func textDifference(pair service.MatchingTextPair) string {
+func textDifference(pair matching.MatchingTextPair) string {
 	left := compilation.Normalize(strings.Join(pair.Source, " "))
 	right := compilation.Normalize(strings.Join(pair.Candidate, " "))
 	if left == "" || right == "" {

@@ -64,7 +64,9 @@ jobs:
         with:
           node-version-file: ".node-version"
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: |
+            frontend/package-lock.json
+            docs/app-design-react/package-lock.json
       - uses: go-task/setup-task@v2
         with:
           version: 3.54.0
@@ -85,6 +87,8 @@ jobs:
         with:
           version: v2.14.0
           args: --help
+      - name: Use the setup-go build cache for integration tests
+        run: echo "GOCACHE=$(go env GOCACHE)" >> "$GITHUB_ENV"
       - run: task verify
 
   platforms:
@@ -98,7 +102,7 @@ jobs:
           - name: macOS x64
             runner: macos-15-intel
           - name: macOS arm64
-            runner: macos-15
+            runner: macos-26
           - name: Windows x64
             runner: windows-2025
     runs-on: ${{ matrix.runner }}
@@ -240,9 +244,8 @@ jobs:
           CC: gcc
           CXX: g++
           EP_SUPERVISOR: ${{ steps.windows-postgres-diagnostics.outputs.supervisor }}
-        # On Windows, avoid competing PostgreSQL clusters and distribute the
-        # persistence fixtures across two sequential, isolated test processes.
-        run: ${{ runner.os == 'Windows' && 'task --dir .. ci:windows-tests' || 'go test -tags=integration -count=1 -p 8 -parallel 8 -timeout=10m ./...' }}
+        # Isolate the two persistence shards on slower x64 runners.
+        run: ${{ runner.arch == 'X64' && 'task --dir .. ci:sharded-tests' || 'go test -tags=integration -count=1 -p 8 -parallel 8 -timeout=10m ./...' }}
       - name: Upload Windows PostgreSQL diagnostics
         if: always() && runner.os == 'Windows' && github.event_name == 'workflow_dispatch' && inputs.windows_postgres_diagnostics
         uses: actions/upload-artifact@v7

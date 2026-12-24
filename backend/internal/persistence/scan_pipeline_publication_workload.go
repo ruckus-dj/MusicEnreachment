@@ -157,9 +157,8 @@ const scanPipelinePublicationWorkloadCTEs = `
 	pub_album_scope AS (
 		SELECT album.*,position.id AS position_id,
 			child.position_job_id AS child_job_id,
-			legacy.position_id IS NOT NULL AS legacy_position,
-			COALESCE(child.done,legacy.done,false) AS done,
-			COALESCE(child.failed,legacy.failed,false) AS failed
+			COALESCE(child.done,false) AS done,
+			COALESCE(child.failed,false) AS failed
 		FROM pub_album_grants album
 		JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=album.output_epoch
 		CROSS JOIN LATERAL jsonb_array_elements(album.scope) slot
@@ -167,20 +166,15 @@ const scanPipelinePublicationWorkloadCTEs = `
 			WHEN pg_input_is_valid(slot->>'position_id','uuid') THEN (slot->>'position_id')::uuid END
 		LEFT JOIN publication_automatic_album_position child ON child.apply_operation_id=album.apply_operation_id
 			AND child.position_id=position.id AND (child.done OR child.album_delivery=album.album_delivery)
-		LEFT JOIN publication_automatic_album_legacy_position legacy ON legacy.apply_operation_id=album.apply_operation_id
-			AND legacy.album_delivery=album.album_delivery AND legacy.position_id=position.id
 		WHERE NOT EXISTS (SELECT 1 FROM track_publication current
 				WHERE current.epoch=album.output_epoch AND current.position_id=position.id)
 	),
 	pub_album_live_scope AS (
 		SELECT pos.* FROM pub_album_scope pos
 		WHERE pos.completed_at IS NULL AND NOT pos.done
-			AND (pos.child_job_id IS NOT NULL OR pos.legacy_position OR NOT EXISTS (
+			AND (pos.child_job_id IS NOT NULL OR NOT EXISTS (
 				SELECT 1 FROM publication_automatic_album_position sibling WHERE sibling.apply_operation_id=pos.apply_operation_id
-					AND sibling.album_delivery=pos.album_delivery AND NOT sibling.done
-				UNION ALL
-				SELECT 1 FROM publication_automatic_album_legacy_position sibling WHERE sibling.apply_operation_id=pos.apply_operation_id
-					AND sibling.album_delivery=pos.album_delivery))
+					AND sibling.album_delivery=pos.album_delivery AND NOT sibling.done))
 	),
 	pub_album_delivery_facts AS (
 		SELECT pos.scan_operation_id,pos.scan_attempt,pos.output_epoch,pos.position_id,
@@ -212,18 +206,17 @@ const scanPipelinePublicationWorkloadCTEs = `
 			WHERE job.apply_operation_id=pos.apply_operation_id AND job.album_delivery=pos.album_delivery
 				AND (job.wake_position IS NULL OR job.wake_position=pos.position_id::text)
 			ORDER BY (job.state='running') DESC,job.scheduled_at,job.id LIMIT 1
-		) planner ON pos.child_job_id IS NULL AND NOT pos.legacy_position
+		) planner ON pos.child_job_id IS NULL
 		CROSS JOIN LATERAL (
 			SELECT candidates.role,candidates.state,candidates.scheduled_at,candidates.job_id
 			FROM (VALUES
-				(1, pos.legacy_position, 'legacy', NULL, NULL, NULL),
-				(2, pos.child_job_id IS NOT NULL, 'position', child.state, child.scheduled_at, child.id),
-				(3, lyrics.job_id IS NOT NULL AND lyrics.demanded AND NOT lyrics.exhausted AND result.position_id IS NULL,
+				(1, pos.child_job_id IS NOT NULL, 'position', child.state, child.scheduled_at, child.id),
+				(2, lyrics.job_id IS NOT NULL AND lyrics.demanded AND NOT lyrics.exhausted AND result.position_id IS NULL,
 					'lyrics', lyrics_job.state, lyrics_job.scheduled_at, lyrics_job.id),
-				(4, cover.job_id IS NOT NULL AND NOT cover.exhausted,
+				(3, cover.job_id IS NOT NULL AND NOT cover.exhausted,
 					CASE WHEN cover.position_id=pos.position_id THEN 'cover' ELSE 'cover_dependency' END,
 					cover_job.state,cover_job.scheduled_at,cover_job.id),
-				(5, true, 'planner', planner.state, planner.scheduled_at, planner.id)
+				(4, true, 'planner', planner.state, planner.scheduled_at, planner.id)
 			) AS candidates(priority,owned,role,state,scheduled_at,job_id)
 			WHERE candidates.owned ORDER BY candidates.priority LIMIT 1
 		) owner

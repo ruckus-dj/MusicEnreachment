@@ -31,19 +31,26 @@ func catalogOwnerScopes(owner string) []string {
 }
 
 func provisionCatalogOwner(ctx context.Context, tx bun.Tx, owner string, id uuid.UUID) error {
-	_, err := tx.ExecContext(ctx, `WITH initial AS (
-		SELECT scope, nextval('public.catalog_edge_revision_seq') AS revision
-		FROM unnest(ARRAY[?]::text[]) AS s(scope)
-	)
-	INSERT INTO catalog_edge_revision(scope,owner_id,revision,base_revision)
-	SELECT scope,?,revision,revision FROM initial`, bun.List(catalogOwnerScopes(owner)), id)
-	if err != nil {
-		return fmt.Errorf("provision %s catalog revisions: %w", owner, err)
+	if err := provisionCatalogRevisions(ctx, tx, owner, []uuid.UUID{id}); err != nil {
+		return err
 	}
 	if owner == "local_track" {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO track_edition_revision(track_id,revision) VALUES (?,1)`, id); err != nil {
 			return fmt.Errorf("provision track edition revision: %w", err)
 		}
+	}
+	return nil
+}
+
+func provisionCatalogRevisions(ctx context.Context, tx bun.Tx, owner string, ids []uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `WITH initial AS (
+		SELECT scope, owner_id, nextval('public.catalog_edge_revision_seq') AS revision
+		FROM unnest(ARRAY[?]::text[]) AS s(scope) CROSS JOIN unnest(ARRAY[?]::uuid[]) AS o(owner_id)
+	)
+	INSERT INTO catalog_edge_revision(scope,owner_id,revision,base_revision)
+	SELECT scope,owner_id,revision,revision FROM initial`, bun.List(catalogOwnerScopes(owner)), bun.List(ids))
+	if err != nil {
+		return fmt.Errorf("provision %s catalog revisions: %w", owner, err)
 	}
 	return nil
 }
@@ -200,7 +207,7 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 	if err != nil {
 		return nil, err
 	}
-	var ids []uuid.UUID
+	var ids, inserted []uuid.UUID
 	var scopes []string
 	var edgeIDs, trackIDs []uuid.UUID
 	var revisions, trackRevisions, deltas []int64
@@ -211,9 +218,7 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 		case "":
 			ids = append(ids, change.OwnerID)
 			if change.Provision {
-				if err := provisionCatalogOwner(ctx, tx, "provider_release_track", change.OwnerID); err != nil {
-					return nil, err
-				}
+				inserted = append(inserted, change.OwnerID)
 			}
 		case "track_edition":
 			trackIDs, trackRevisions, deltas = append(trackIDs, change.OwnerID), append(trackRevisions, change.Revision), append(deltas, change.Delta)
@@ -221,6 +226,11 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 			libraryKinds, libraryIDs = append(libraryKinds, change.Scope), append(libraryIDs, change.OwnerID)
 		default:
 			scopes, edgeIDs, revisions = append(scopes, change.Scope), append(edgeIDs, change.OwnerID), append(revisions, change.Revision)
+		}
+	}
+	if len(inserted) > 0 {
+		if err := provisionCatalogRevisions(ctx, tx, "provider_release_track", inserted); err != nil {
+			return nil, err
 		}
 	}
 	// Catalog tokens are opaque, so one new token per key invalidates every

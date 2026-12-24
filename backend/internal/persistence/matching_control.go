@@ -103,7 +103,10 @@ var controlQueries = []struct{ kind, query string }{
 	{"group", `SELECT id,manual,revision FROM incoming_group`},
 	{"authority", `SELECT * FROM incoming_group_matching_authority`},
 	{"member", `SELECT * FROM incoming_group_member`},
-	{"location", `SELECT * FROM incoming_group_member_location`},
+	// Group membership is a file-version fact. Work and assignments have
+	// separate observations, so replacing a worker cannot move a member.
+	{"location", `SELECT group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,
+		relative_path,size_bytes,mtime FROM incoming_group_member_location`},
 	{"generation", `SELECT group_id,high_water,current_run_id,requested_generation,reconciled_generation,committed_current_artist_order FROM incoming_matching_generation`},
 	{"target", `SELECT * FROM matching_run_target`},
 	{"run", `SELECT id,operation_id,plan_digest,provider_source_id,provider_configuration_identity,policy_version,state FROM matching_run`},
@@ -149,7 +152,9 @@ var controlQueries = []struct{ kind, query string }{
 	{"local_position", `SELECT * FROM release_track`},
 
 	// Keep receipts even if the request or the current evaluation has gone.
-	{"apply_request", `SELECT q.*,o.state FROM matching_apply_request q LEFT JOIN operation o ON o.id=q.apply_operation_id`},
+	{"apply_request", `SELECT q.*,CASE WHEN o.id IS NULL AND c.operation_id IS NOT NULL THEN 'succeeded' ELSE o.state END AS state
+		FROM matching_apply_request q LEFT JOIN operation o ON o.id=q.apply_operation_id
+		LEFT JOIN operation_completion_receipt c ON c.operation_id=q.apply_operation_id AND c.kind='matching_apply_v1'`},
 	{"apply_receipt", `SELECT * FROM matching_apply_receipt`},
 	{"applied", `SELECT apply_operation_id,group_id FROM matching_apply_receipt WHERE outcome='applied'`},
 	{"write_rejected", `SELECT apply_operation_id,group_id FROM matching_apply_receipt WHERE outcome IN ('review_required','stale')

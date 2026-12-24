@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 // RecoveryReceipt identifies an observed page, not a mutable cache entry.
@@ -171,7 +172,7 @@ func PlanRecoverySearch(outcome RecoveryOutcome, tags []map[string][]string) []R
 		key := fmt.Sprintf("recovery:v%d:%s:%x", RecoveryPlanVersion, kind, digest)
 		stages = append(stages, RecoveryStage{Kind: kind, Limit: recoverySearchLimit, Key: key, Inputs: inputs})
 	}
-	add("isrc", fallbackUnique(codes))
+	add("isrc", textnorm.StableUniqueValues(codes))
 	add("participants", recoveryParticipants(tags))
 	add("album", recoveryTextValues(albums))
 	return stages
@@ -222,7 +223,7 @@ func boundedRecoveryParticipants(values []string, seen map[string]bool) []string
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		key := compilation.Normalize(value)
-		if !fallbackHasText(value) || seen[key] {
+		if !textnorm.HasNonWhitespaceRune(value) || seen[key] {
 			continue
 		}
 		seen[key] = true
@@ -240,7 +241,7 @@ func recoveryTextValues(values []string) []string {
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		key := compilation.Normalize(value)
-		if fallbackHasText(value) && !seen[key] {
+		if textnorm.HasNonWhitespaceRune(value) && !seen[key] {
 			seen[key] = true
 			inputs = append(inputs, value)
 		}

@@ -37,6 +37,10 @@ type IncomingGroupingGroup struct {
 	Locations      []IncomingGroupingMemberLocation
 }
 
+// IncomingGroupingMemberLocation carries a read-time witness in WorkID.
+// Before analysis exists this matches the provisional location key used by
+// loadIncomingGroupingCapturesForLocations. It does not prove a work row
+// exists or authorize a write. Only file-version fields are persisted.
 type IncomingGroupingMemberLocation struct {
 	VariantID      uuid.UUID
 	RootID         uuid.UUID
@@ -91,8 +95,8 @@ type IncomingGroupingCapture struct {
 	FingerprintCalculatedAt       *time.Time
 	FingerprintParserVersion      *int
 	Ready                         bool
-	// Linked reports that this capture's canonical media identity (the work's
-	// source_work_variant_identity anchor) has a live track_source association.
+	// Linked reports a live track_source at the current inventory location,
+	// including while a replacement work has no analysis identity yet.
 	// It is informational: generic capture readers never filter on it. Incoming
 	// grouping uses it to hide dormant membership from the active projection
 	// while retaining the raw persisted group and its exact location fences.
@@ -170,7 +174,7 @@ func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, loca
 	if shared.probe != nil || shared.fingerprint != nil || shared.metadata != nil {
 		sharedGroups += ` UNION
 			SELECT location.group_id
-			FROM incoming_group_member_location location
+			FROM incoming_group_location_execution location
 			JOIN source_analysis_step step ON step.work_id=location.work_id
 			WHERE step.state='succeeded' AND (
 				step.success_probe_variant_id=?::uuid OR
@@ -219,9 +223,8 @@ func (repository *IncomingGroupingRepository) ReadVisibleCount(ctx context.Conte
 	err = repository.db.NewRaw(`SELECT CASE WHEN needs_refresh THEN 0 ELSE (
 		SELECT count(DISTINCT member.group_id) FROM incoming_group_member member
 		WHERE member.ready IS TRUE AND NOT EXISTS (
-			SELECT 1 FROM incoming_group_member_location location
-			JOIN source_work_variant_identity identity ON identity.work_id=location.work_id
-			JOIN track_source link ON link.media_variant_id=identity.media_variant_id
+			SELECT 1 FROM incoming_group_member_media location
+			JOIN track_source link ON link.media_variant_id=location.media_variant_id
 			WHERE location.group_id=member.group_id AND location.variant_id=member.variant_id
 		)
 	) END, NOT needs_refresh FROM incoming_grouping_state WHERE singleton=true`).Scan(ctx, &count, &current)
@@ -350,8 +353,8 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 	captures := make([]IncomingGroupingCapture, 0)
 	query := `
 		SELECT COALESCE(sha.success_sha_variant_id, work.id, location.id) AS variant_id,
-			work_identity.media_variant_id AS media_variant_id,
-			EXISTS (SELECT 1 FROM track_source link WHERE link.media_variant_id=work_identity.media_variant_id) AS linked,
+			COALESCE(association.media_variant_id, work_identity.media_variant_id) AS media_variant_id,
+			association.media_variant_id IS NOT NULL AS linked,
 			COALESCE(work.id, location.id) AS work_id, metadata.success_metadata_result_id AS capture_analysis_id,
 			root.id AS root_id, root.status AS root_status,
 			(root.inventory_path IS NOT NULL AND root.inventory_path<>root.configured_path) AS root_stale,
@@ -409,6 +412,10 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 		LEFT JOIN source_analysis_step probe ON probe.work_id=work.id AND probe.step='probe' AND probe.state='succeeded'
 		LEFT JOIN source_analysis_step fingerprint ON fingerprint.work_id=work.id AND fingerprint.step='fingerprint' AND fingerprint.state='succeeded'
 		LEFT JOIN source_work_variant_identity work_identity ON work_identity.work_id=work.id
+		LEFT JOIN LATERAL (
+			SELECT link.media_variant_id FROM track_source link
+			WHERE link.media_variant_id=location.media_variant_id LIMIT 1
+		) association ON true
 		LEFT JOIN media_variant probe_variant ON probe_variant.id=probe.success_probe_variant_id
 		LEFT JOIN media_variant sha_variant ON sha_variant.id=sha.success_sha_variant_id
 		LEFT JOIN media_fingerprint_result fingerprint_result ON fingerprint_result.id=fingerprint.success_fingerprint_result_id
@@ -745,10 +752,10 @@ func incomingUUIDSetEqual(left, right []uuid.UUID) bool {
 	return true
 }
 
+// Compare only persisted location fields. WorkID is resolved at read time.
 type incomingGroupingLocationKey struct {
 	VariantID      uuid.UUID
 	RootID         uuid.UUID
-	WorkID         uuid.UUID
 	LocationID     uuid.UUID
 	ConfiguredPath string
 	InventoryPath  string
@@ -759,7 +766,7 @@ type incomingGroupingLocationKey struct {
 
 func incomingGroupingLocationKeyOf(location IncomingGroupingMemberLocation) incomingGroupingLocationKey {
 	return incomingGroupingLocationKey{
-		VariantID: location.VariantID, RootID: location.RootID, WorkID: location.WorkID, LocationID: location.LocationID,
+		VariantID: location.VariantID, RootID: location.RootID, LocationID: location.LocationID,
 		ConfiguredPath: location.ConfiguredPath, InventoryPath: location.InventoryPath, RelativePath: location.RelativePath,
 		SizeBytes: location.SizeBytes, MtimeMicro: fileversion.NormalizeMTime(location.Mtime).UnixMicro(),
 	}
@@ -834,7 +841,7 @@ func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]Incomi
 		l.size_bytes AS location_size_bytes, l.mtime AS location_mtime
 		FROM incoming_group g
 		LEFT JOIN incoming_group_member m ON m.group_id=g.id
-		LEFT JOIN incoming_group_member_location l ON l.group_id=m.group_id AND l.variant_id=m.variant_id
+		LEFT JOIN incoming_group_location_execution l ON l.group_id=m.group_id AND l.variant_id=m.variant_id
 		ORDER BY g.id, m.variant_id, l.source_root_id, l.relative_path`).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("load incoming groups: %w", err)
 	}

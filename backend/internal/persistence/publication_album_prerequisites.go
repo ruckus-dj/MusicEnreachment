@@ -37,9 +37,8 @@ type AutomaticAlbumReadyPosition struct {
 }
 
 type automaticAlbumPrerequisites struct {
-	CurrentData bool
-	Done        bool
-	Failed      bool
+	Done   bool
+	Failed bool
 }
 type automaticAlbumScopePosition struct {
 	PublicationAutoAlbumPosition
@@ -48,7 +47,7 @@ type automaticAlbumScopePosition struct {
 }
 
 func (position automaticAlbumScopePosition) consumedCurrent() bool {
-	return position.Prerequisites != nil && position.Prerequisites.CurrentData && position.Prerequisites.Done
+	return position.Prerequisites != nil && position.Prerequisites.Done
 }
 
 type automaticAlbumPrerequisiteRow struct {
@@ -226,7 +225,7 @@ func classifyCurrentAutomaticAlbumPositions(scope []automaticAlbumScopePosition)
 	for _, position := range scope {
 		p := position.Prerequisites
 		switch {
-		case p == nil || !p.CurrentData:
+		case p == nil:
 			allDone = false
 		case !p.Done:
 			allDone = false

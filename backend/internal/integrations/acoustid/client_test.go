@@ -179,28 +179,12 @@ func TestLookupScrubsNestedCredentialEchoes(t *testing.T) {
 	}
 }
 
-func TestLookupDurationAndMaxScoreProjection(t *testing.T) {
+func TestLookupDuration(t *testing.T) {
 	if duration, ok := LookupDuration(13.9); !ok || duration != 13 {
 		t.Errorf("LookupDuration(13.9) = %d, %v", duration, ok)
 	}
 	if duration, ok := LookupDuration(0.9); ok || duration != 0 {
 		t.Errorf("LookupDuration(0.9) = %d, %v", duration, ok)
-	}
-	zero, high, unmatched := 0.0, 0.9, 1.0
-	result := LookupResult{Matches: []Match{
-		{Score: &zero, RecordingIDs: []string{recordingID}},
-		{Score: &high, RecordingIDs: []string{strings.ToUpper(recordingID)}},
-		{Score: &unmatched, RecordingIDs: []string{releaseID}},
-		{RecordingIDs: []string{recordingID}},
-	}}
-	if score := MaxScoreForRecording(result, recordingID); score == nil || *score != high {
-		t.Errorf("maximum score = %v, want %v", score, high)
-	}
-	if score := MaxScoreForRecording(LookupResult{Matches: []Match{{RecordingIDs: []string{recordingID}}}}, recordingID); score != nil {
-		t.Errorf("missing score = %v, want nil", score)
-	}
-	if score := MaxScoreForRecording(LookupResult{Matches: []Match{{Score: &zero, RecordingIDs: []string{recordingID}}}}, recordingID); score == nil || *score != 0 {
-		t.Errorf("zero score = %v, want present zero", score)
 	}
 }
 

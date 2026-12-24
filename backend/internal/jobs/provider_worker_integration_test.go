@@ -4,7 +4,9 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -19,11 +21,13 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 // This exercises the durable path end to end: HTTP API intent admission via
@@ -257,12 +261,57 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	}
 }
 
+type lookupSession struct {
+	repo   *persistence.SetupManagerRepository
+	fetch  *service.ProviderFetchService
+	client *river.Client[*sql.Tx]
+	events <-chan *river.Event
+	stop   func()
+}
+
+func startLookupSession(t *testing.T, ctx context.Context, db *bun.DB, server *httptest.Server) lookupSession {
+	t.Helper()
+	repo := persistence.NewSetupManagerRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	factory := service.NewProviderFactory(registry, nil, nil, server.Client(), acoustid.NewClientWithEndpoint(server.Client(), nil, server.URL))
+	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db))
+	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, NewProviderFetchWorker(fetch, service.NewOperations(repo)))
+		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetch.WithDurableOperations(repo, client)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
+	stop := sync.OnceFunc(func() {
+		unsubscribe()
+		stopRiverClient(t, client)
+		listener.Close()
+	})
+	if err := client.Start(ctx); err != nil {
+		unsubscribe()
+		listener.Close()
+		t.Fatal(err)
+	}
+	return lookupSession{repo, fetch, client, events, stop}
+}
+
+func deleteLookupHistory(t *testing.T, ctx context.Context, repo *persistence.SetupManagerRepository, id uuid.UUID) {
+	t.Helper()
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.GetOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected physical deletion of lookup %s: %v", id, err)
+	}
+}
+
 func TestProviderFetchWorkerArtistLookupPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	repo := persistence.NewSetupManagerRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	const artistID = "33333333-3333-4333-8333-333333333333"
 	var requests atomic.Int32
@@ -278,37 +327,38 @@ func TestProviderFetchWorkerArtistLookupPostgreSQL(t *testing.T) {
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
 	}
-	cache := persistence.NewProviderCacheRepository(db)
-	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Timeout: 3 * time.Second}, nil)
-	fetch := service.NewProviderFetchService(registry, factory, cache).WithDurableOperations(repo, nil)
-	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
-	client, pool, err := StartWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
-		river.AddWorker(workers, worker)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	defer stopRiverClient(t, client)
-	fetch = service.NewProviderFetchService(registry, factory, cache).WithDurableOperations(repo, client)
-	worker.fetch = fetch
-	events, stop := client.Subscribe(river.EventKindJobCompleted)
-	defer stop()
+	session := startLookupSession(t, ctx, db, server)
+	defer func() { session.stop() }()
 	for i := 0; i < 3; i++ {
-		op, err := fetch.StartProviderOperation(ctx, "artist_lookup", artistID, 0, 0, false)
+		op, err := session.fetch.StartProviderOperation(ctx, "artist_lookup", artistID, 0, 0, false)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if op.Kind != "provider_artist_lookup" || *op.ProviderCacheKey != "artist-lookup:"+artistID {
 			t.Fatalf("unexpected operation: %+v", op)
 		}
-		awaitRiverCompletion(t, ctx, events, *op.RiverJobID)
-		finished := readScanDispatchOperation(t, ctx, repo, op.ID)
+		awaitRiverCompletion(t, ctx, session.events, *op.RiverJobID)
+		finished := readScanDispatchOperation(t, ctx, session.repo, op.ID)
 		if finished.State != "succeeded" {
 			if finished.SafeError != nil {
 				t.Fatalf("lookup did not succeed: %+v error=%s", finished, *finished.SafeError)
 			}
 			t.Fatalf("lookup did not succeed: %+v", finished)
+		}
+		if i == 1 {
+			if requests.Load() != 2 {
+				t.Fatalf("legacy projection was reused before cleanup: requests=%d", requests.Load())
+			}
+			session.stop()
+			deleteLookupHistory(t, ctx, session.repo, op.ID)
+			db = testpostgres.Reopen(t, db)
+			var name string
+			if err := db.NewRaw(`SELECT name FROM provider_source_entity
+				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=? AND content_revision IS NOT NULL`,
+				*op.ProviderSourceID, artistID).Scan(ctx, &name); err != nil || name != "Fixture Artist" {
+				t.Fatalf("reopened artist = %q, err=%v", name, err)
+			}
+			session = startLookupSession(t, ctx, db, server)
 		}
 		if i == 0 {
 			// A legacy unversioned projection must not make its cached payload reusable.
@@ -453,7 +503,7 @@ func TestCurrentFallbackLookupsPreserveAcceptedReleaseProjectionPostgreSQL(t *te
 		ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parentID},
 		Provider:   persistence.MatchingProviderRequest{Operation: search, Args: service.ProviderFetchOperationArgs{OperationID: search.ID}},
 		Source:     persistence.AutomaticFallbackProviderSource{ID: *search.ProviderSourceID, ProviderID: *search.ProviderID, Endpoint: search.ProviderEndpoint, ConfigurationIdentity: *search.ProviderConfigurationIdentity},
-		GroupID:    groups[0].ID, ExpectedGroupRevision: groups[0].Revision, PolicyVersion: service.MatchingPolicyVersion,
+		GroupID:    groups[0].ID, ExpectedGroupRevision: groups[0].Revision, PolicyVersion: matching.MatchingPolicyVersion,
 		Plan:    policy.TypedFallbackQueryPlan{SchemaVersion: plan.SchemaVersion, Stages: plan.Stages},
 		EventID: event.ID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	})
@@ -602,39 +652,49 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	repo := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-key"); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	writeScanDispatchFile(t, filepath.Join(dir, "track.flac"), "audio bytes")
 	root, err := service.NewSourceRoots(inventory, registry).Create(ctx, "Source", dir, service.SourceProcessingModeInPlace)
 	if err != nil {
 		t.Fatal(err)
 	}
-	location := registerAnalysisDispatchLocation(t, ctx, db, root, "track.flac", 1)
-	work := persistence.SourceAnalysisWork{
-		ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
-		ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
-		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		OriginScanOperationID: uuid.New(),
-	}
-	if err := inventory.StoreSourceAnalysisWork(ctx, &work, nil); err != nil {
-		t.Fatal(err)
-	}
-	fingerprintID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
+	insertFingerprint := func(duration int) uuid.UUID {
+		t.Helper()
+		fingerprintID := uuid.New()
+		if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
 		(id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version,winning_result_id)
-		VALUES (?,'1.5.1','fpcalc version 1.5.1','chromaprint',1,'AQAA',180,now(),?,1,?)`, fingerprintID, uuid.New(), fingerprintID); err != nil {
-		t.Fatal(err)
+		VALUES (?,'1.5.1','fpcalc version 1.5.1','chromaprint',1,'AQAA',?,now(),?,1,?)`, fingerprintID, duration, uuid.New(), fingerprintID); err != nil {
+			t.Fatal(err)
+		}
+		return fingerprintID
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step
+	seedWork := func(name string, duration int) uuid.UUID {
+		t.Helper()
+		writeScanDispatchFile(t, filepath.Join(dir, name), "audio bytes")
+		location := registerAnalysisDispatchLocation(t, ctx, db, root, name, 1)
+		work := persistence.SourceAnalysisWork{
+			ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
+			ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
+			RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
+			OriginScanOperationID: uuid.New(),
+		}
+		if err := persistence.NewSourceInventoryRepository(db).StoreSourceAnalysisWork(ctx, &work, nil); err != nil {
+			t.Fatal(err)
+		}
+		fingerprintID := insertFingerprint(duration)
+		if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step
 		(work_id,step,state,success_fingerprint_result_id,success_reuse_origin)
 		VALUES (?,'fingerprint','succeeded',?,'executed')`, work.ID, fingerprintID); err != nil {
-		t.Fatal(err)
+			t.Fatal(err)
+		}
+		return work.ID
 	}
+	workID := seedWork("track.flac", 180)
+	const recordingID = "11111111-1111-4111-8111-111111111111"
 	var requests atomic.Int32
 	durations := make(chan string, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -648,49 +708,32 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","results":[]}`))
+		_, _ = w.Write([]byte(`{"status":"ok","results":[{"score":0.9,"recordings":[{"id":"` + recordingID + `"}]}]}`))
 	}))
 	defer server.Close()
-	factory := service.NewProviderFactory(registry, nil, nil, nil, acoustid.NewClientWithEndpoint(server.Client(), nil, server.URL))
-	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db))
-	worker := NewProviderFetchWorker(fetch, service.NewOperations(repo))
-	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
-		river.AddWorker(workers, worker)
-		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	fetch.WithDurableOperations(repo, client)
-	if err := client.Start(ctx); err != nil {
-		t.Fatal(err)
-	}
-	defer stopRiverClient(t, client)
-	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
-	defer unsubscribe()
-
+	session := startLookupSession(t, ctx, db, server)
+	defer func() { session.stop() }()
 	assertAcoustIDDelivery := func(operation *persistence.Operation, wantState string) {
 		t.Helper()
 		if operation.RiverJobID == nil {
 			t.Fatal("AcoustID operation has no delivery")
 		}
-		job, err := client.JobGet(ctx, *operation.RiverJobID)
+		job, err := session.client.JobGet(ctx, *operation.RiverJobID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if job.Queue != service.AcoustIDFetchQueue {
 			t.Fatalf("AcoustID delivery queue = %q; want %q", job.Queue, service.AcoustIDFetchQueue)
 		}
-		awaitRiverCompletion(t, ctx, events, job.ID)
-		assertOperationState(t, ctx, repo, operation.ID, wantState)
+		awaitRiverCompletion(t, ctx, session.events, job.ID)
+		assertOperationState(t, ctx, session.repo, operation.ID, wantState)
 	}
-	first, err := fetch.StartAcoustIDLookup(ctx, work.ID, true)
+	first, err := session.fetch.StartAcoustIDLookup(ctx, workID, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertAcoustIDDelivery(first, "failed")
-	failed, err := repo.GetOperation(ctx, first.ID)
+	failed, err := session.repo.GetOperation(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -700,7 +743,7 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		strings.Contains(*failed.SafeError, server.URL) {
 		t.Fatalf("unsafe or imprecise AcoustID error: %v", failed.SafeError)
 	}
-	failedDelivery, err := client.JobGet(ctx, *failed.RiverJobID)
+	failedDelivery, err := session.client.JobGet(ctx, *failed.RiverJobID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -711,20 +754,15 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		strings.Contains(string(failedDelivery.Metadata), server.URL) {
 		t.Fatalf("AcoustID settlement lost or leaked its diagnostic: %+v", diagnostic)
 	}
-	newFingerprintID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_fingerprint_result
-		(id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version,winning_result_id)
-		VALUES (?,'1.5.1','fpcalc version 1.5.1','chromaprint',1,'AQAA',181,now(),?,1,?)`, newFingerprintID, uuid.New(), newFingerprintID); err != nil {
-		t.Fatal(err)
-	}
+	newFingerprintID := insertFingerprint(181)
 	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_fingerprint_result_id=?
-		WHERE work_id=? AND step='fingerprint'`, newFingerprintID, work.ID); err != nil {
+		WHERE work_id=? AND step='fingerprint'`, newFingerprintID, workID); err != nil {
 		t.Fatal(err)
 	}
 	if err := registry.SetAcoustIDApplicationKey(ctx, "queue-test-new-key"); err != nil {
 		t.Fatal(err)
 	}
-	retry, err := service.NewOperationsWithRiver(repo, client).Retry(ctx, first.ID)
+	retry, err := service.NewOperationsWithRiver(session.repo, session.client).Retry(ctx, first.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -734,6 +772,80 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 	}
 	if got := []string{<-durations, <-durations}; got[0] != "180" || got[1] != "181" {
 		t.Fatalf("AcoustID request durations = %v; want old input then current input on retry", got)
+	}
+
+	session.stop()
+	// Leave an interrupted delivery in River while the previous lookup is retired.
+	active, err := session.fetch.StartAcoustIDLookup(ctx, workID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	active = readScanDispatchOperation(t, ctx, session.repo, active.ID)
+	jobID := *active.RiverJobID
+	epoch, claimed, err := session.repo.ClaimProviderOperationDelivery(ctx, active.ID, active.Attempt, jobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim interrupted lookup: %v", err)
+	}
+	if err := service.NewOperations(session.repo).RunningForProviderDelivery(ctx, active, epoch, "fetching_acoustid"); err != nil {
+		t.Fatal(err)
+	}
+	revision := *active.ProviderConfigurationIdentity
+	ticket, err := persistence.NewProviderCacheRepository(db).BeginAcoustIDRefresh(ctx, *active.ProviderSourceID, *active.ProviderCacheKey, revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the running row locked in a separate transaction throughout cleanup.
+	const expireClaim = `UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=? AND state='running'`
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, expireClaim, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	deleteLookupHistory(t, ctx, session.repo, retry.ID)
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	db = testpostgres.Reopen(t, db)
+	repo := persistence.NewSetupManagerRepository(db)
+	next, claimed, err := repo.ClaimProviderOperationDelivery(ctx, active.ID, active.Attempt, jobID)
+	if err != nil || !claimed || next <= epoch {
+		t.Fatalf("reclaim interrupted lookup: epoch=%d claimed=%t err=%v", next, claimed, err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	fence := persistence.ProviderDeliveryFence{OperationID: active.ID, Attempt: active.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch}
+	if err := cache.ApplyAcoustIDResponse(ctx, ticket, revision, time.Now(), []byte(`{"available":false}`), fence); err == nil || !strings.Contains(err.Error(), "operation delivery is stale") {
+		t.Fatalf("stale response write: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, expireClaim, active.ID); err != nil {
+		t.Fatal(err)
+	}
+	session = startLookupSession(t, ctx, db, server)
+	assertAcoustIDDelivery(active, "succeeded")
+
+	// Recompute the same fingerprint under unrelated work and result IDs.
+	otherWorkID := seedWork("other.flac", 181)
+	reused, err := session.fetch.StartAcoustIDLookup(ctx, otherWorkID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertAcoustIDDelivery(reused, "succeeded")
+	response, err := cache.GetCachedResponse(ctx, *reused.ProviderSourceID, *reused.ProviderCacheKey)
+	if err != nil || response == nil {
+		t.Fatalf("read reused AcoustID response: %v", err)
+	}
+	var result acoustid.LookupResult
+	if err := json.Unmarshal(response.Payload, &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Available || len(result.Matches) != 1 || requests.Load() != 2 {
+		t.Fatalf("reopened AcoustID evidence: available=%t matches=%d requests=%d", result.Available, len(result.Matches), requests.Load())
+	}
+	match := result.Matches[0]
+	if len(match.RecordingIDs) != 1 || match.RecordingIDs[0] != recordingID || match.Score == nil || *match.Score != 0.9 {
+		t.Fatalf("cached AcoustID match: recording IDs=%v score=%v", match.RecordingIDs, match.Score)
 	}
 }
 

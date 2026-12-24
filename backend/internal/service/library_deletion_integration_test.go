@@ -18,7 +18,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	riverdatabasesql "github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	rivermigrate "github.com/riverqueue/river/rivermigrate"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -41,13 +40,6 @@ func (opener *countingLibraryDeletionOpener) OpenRoot(ctx context.Context, path 
 func TestLibraryDeletionServiceNativePartialSettlementAndExplicitRetryPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	migrator, err := rivermigrate.New(riverdatabasesql.New(db.DB), nil)
-	if err != nil {
-		t.Fatalf("create River migrator: %v", err)
-	}
-	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatalf("apply River migrations: %v", err)
-	}
 	riverClient, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 	if err != nil {
 		t.Fatalf("create actual River client: %v", err)

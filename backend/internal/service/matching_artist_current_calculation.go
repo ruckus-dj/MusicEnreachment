@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -70,7 +71,7 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		core.Outcome = MatchingDecisionOutcomeTie
 	}
 	decision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: input.GroupID, PolicyVersion: MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: input.GroupID, PolicyVersion: matching.MatchingPolicyVersion,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
 	}
 	if layout.ProviderReleaseID != nil {

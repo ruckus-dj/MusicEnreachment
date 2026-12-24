@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -39,8 +40,8 @@ func TestSelectMatchingLayout(t *testing.T) {
 	}
 	selectLayout := func(input MatchingGroupEvaluationInput, threshold float64) (MatchingLayoutSelection, error) {
 		for i := range input.Inputs {
-			input.Inputs[i].AssignmentScore.Factors = []MatchingFactor{{
-				Component: MatchingRecordingTitle, State: MatchingFactorAvailable, Value: 0.9,
+			input.Inputs[i].AssignmentScore.Factors = []matching.MatchingFactor{{
+				Component: matching.MatchingRecordingTitle, State: matching.MatchingFactorAvailable, Value: 0.9,
 			}}
 		}
 		return SelectMatchingLayout(t.Context(), input, threshold)
@@ -140,9 +141,9 @@ func TestSelectMatchingLayout(t *testing.T) {
 		input := base("a")
 		input.Inputs = thresholdEdges("a", 1, 1, 1)
 		for i := range input.Inputs {
-			input.Inputs[i].AssignmentScore.Factors = []MatchingFactor{
-				{Component: MatchingTrackNumber, State: MatchingFactorAvailable, Value: 1},
-				{Component: MatchingRecordingDuration, State: MatchingFactorAvailable, Value: 1},
+			input.Inputs[i].AssignmentScore.Factors = []matching.MatchingFactor{
+				{Component: matching.MatchingTrackNumber, State: matching.MatchingFactorAvailable, Value: 1},
+				{Component: matching.MatchingRecordingDuration, State: matching.MatchingFactorAvailable, Value: 1},
 			}
 		}
 		result, err := SelectMatchingLayout(context.Background(), input, 0.70)

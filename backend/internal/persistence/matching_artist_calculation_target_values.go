@@ -86,9 +86,6 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 			capture.CaptureAnalysisID, capture.MetadataWinner = prior.CaptureAnalysisID, prior.MetadataWinner
 			capture.MetadataObservedAt, capture.MetadataProvenance = prior.MetadataObservedAt, prior.MetadataProvenance
 			capture.ProbeResult, capture.ProbeWinner = prior.ProbeResult, prior.ProbeWinner
-			if currentArtistFingerprintValuesEqual(prior, capture) {
-				capture.FingerprintResultID, capture.FingerprintWinner = prior.FingerprintResultID, prior.FingerprintWinner
-			}
 			bothAbsent := currentArtistFingerprintAbsent(prior) && currentArtistFingerprintAbsent(capture)
 			if !bothAbsent && !SameAcoustIDFingerprintIdentity(prior, capture) {
 				values.ConflictingFingerprint[capture.VariantID] = true
@@ -101,19 +98,6 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 	}
 	digest, err := digestCurrentArtistValues("melo:matching:artist-current:target:v1", values)
 	return digest, scoring, err
-}
-
-func currentArtistFingerprintValuesEqual(a, b IncomingGroupingCapture) bool {
-	return equalCurrentArtistOptional(a.Fingerprint, b.Fingerprint) &&
-		equalCurrentArtistOptional(a.FingerprintDuration, b.FingerprintDuration) &&
-		equalCurrentArtistOptional(a.FingerprintVersion, b.FingerprintVersion) &&
-		equalCurrentArtistOptional(a.FingerprintAlgorithmNamespace, b.FingerprintAlgorithmNamespace) &&
-		equalCurrentArtistOptional(a.FingerprintAlgorithmID, b.FingerprintAlgorithmID) &&
-		equalCurrentArtistOptional(a.FingerprintParserVersion, b.FingerprintParserVersion)
-}
-
-func equalCurrentArtistOptional[T comparable](a, b *T) bool {
-	return a == nil && b == nil || a != nil && b != nil && *a == *b
 }
 
 func currentArtistFingerprintAbsent(capture IncomingGroupingCapture) bool {

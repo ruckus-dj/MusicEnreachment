@@ -121,10 +121,5 @@ func deleteUnreferencedSourceMetadataResult(ctx context.Context, tx bun.IDB, res
 	if resultID == uuid.Nil {
 		return nil
 	}
-	if _, err := artistSearchWrite(tx, artistSearchMetadataMutation, `DELETE FROM media_metadata_result result WHERE result.id=? AND result.source_sha256 IS NULL
-		AND NOT EXISTS (SELECT 1 FROM source_analysis_step step WHERE step.success_metadata_result_id=result.id)
-		AND NOT EXISTS (SELECT 1 FROM track_source source WHERE source.source_metadata_result_id=result.id)`, resultID).Exec(ctx); err != nil {
-		return fmt.Errorf("delete unreferenced source metadata result: %w", err)
-	}
-	return nil
+	return (sourceResultPruning{metadata: []uuid.UUID{resultID}}).deleteOrphans(ctx, tx)
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -87,6 +88,15 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		t.Fatalf("promoted selection = %s, %v; want %s", selectedID, err, result.ID)
 	}
 
+	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, fixture.operation.ID, "succeeded", "metadata", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := persistence.NewSetupManagerRepository(db).DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET applied_operation_id=NULL WHERE id=?`, result.ID); err != nil {
+		t.Fatal(err)
+	}
 	grouping := persistence.NewIncomingGroupingRepository(db)
 	groups := service.NewIncomingGroups(grouping)
 	if err := groups.RefreshIfNeeded(ctx); err != nil {
@@ -161,10 +171,10 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
 		}
 		pairs, err := service.BuildLayoutMatchingInputs(captures, persistence.ProviderMatchingSnapshot{
-			Releases: []persistence.MatchingRelease{{
+			Releases: []catalogdb.MatchingRelease{{
 				ProviderKey: "edition", Name: readableAlbum,
-				Credits: []persistence.MatchingReleaseCredit{{Name: readableArtist}},
-				Tracks:  []persistence.MatchingReleaseTrack{{RecordingTitle: "Track"}},
+				Credits: []catalogdb.MatchingReleaseCredit{{Name: readableArtist}},
+				Tracks:  []catalogdb.MatchingReleaseTrack{{RecordingTitle: "Track"}},
 			}},
 		}, nil, nil)
 		if err != nil || len(pairs) != 1 {

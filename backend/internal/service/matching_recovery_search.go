@@ -10,6 +10,7 @@ import (
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 // CheckRecoveryEdition measures a single candidate against the original
@@ -47,7 +48,7 @@ func SelectRecoveryLayout(
 	if len(ids) != len(snapshots) {
 		return MatchingLayoutStage{}, nil, fmt.Errorf("recovery shortlist has %d IDs but %d snapshots", len(ids), len(snapshots))
 	}
-	releases := make([]persistence.MatchingRelease, 0, len(snapshots))
+	releases := make([]catalogdb.MatchingRelease, 0, len(snapshots))
 	for i, snapshot := range snapshots {
 		if len(snapshot.Releases) != 1 || snapshot.Releases[0].ProviderKey != ids[i] {
 			return MatchingLayoutStage{}, nil, fmt.Errorf("expected a single recovery release %q in snapshot %d", ids[i], i)

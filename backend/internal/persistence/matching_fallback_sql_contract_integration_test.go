@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -358,8 +359,8 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, workID).Exec(ctx); err != nil {
 		t.Fatalf("seed current group member: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-		VALUES (?,?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, workID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+		VALUES (?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
 		t.Fatalf("seed current group location fence: %v", err)
 	}
 	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}
@@ -440,7 +441,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
 		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
-		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: service.MatchingPolicyVersion, Plan: plan,
+		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: matching.MatchingPolicyVersion, Plan: plan,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	}
 	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)

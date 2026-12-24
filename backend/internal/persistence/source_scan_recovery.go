@@ -125,7 +125,12 @@ func (repository *SetupManagerRepository) finishRecoveredSourceScan(
 		if terminalOnly && !terminal {
 			return nil
 		}
-		applied := rootErr == nil && root.LastAppliedOperationID != nil && *root.LastAppliedOperationID == operationID && operation.SafeError == nil
+		if rootErr == nil {
+			if err := readSourceScanApply(ctx, tx, root, operationID); err != nil {
+				return err
+			}
+		}
+		applied := root.ScanAlreadyApplied && operation.SafeError == nil
 		if !applied && missing && rootErr == nil && operation.State == "queued" && operation.StartedAt == nil &&
 			operation.TargetSourceRootID != nil && repository.riverInserter != nil {
 			if err := deleteSourceScanCandidates(ctx, tx, operationID); err != nil {

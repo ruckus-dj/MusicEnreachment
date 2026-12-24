@@ -1,24 +1,18 @@
 package persistence
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/google/uuid"
 )
 
-const PublicationCoverEmbeddingProjectionVersion = 1
-const PublicationCoverEmbeddingDerivativeProjectionVersion = 2
-
-// PublicationCoverEmbeddingProjection is the bounded current result of applying
-// a frozen first-audio cover receipt. It contains no cover bytes or paths.
+// PublicationCoverEmbeddingProjection records the selected cover and the
+// observed derivative for one publication generation. The attempt owns the
+// execution witness until settlement.
 type PublicationCoverEmbeddingProjection struct {
-	Version             int       `json:"version"`
 	Generation          uuid.UUID `json:"generation"`
-	ReceiptOperationID  uuid.UUID `json:"receipt_operation_id"`
 	ReceiptReleaseID    uuid.UUID `json:"receipt_release_id"`
 	ReceiptRevision     int64     `json:"receipt_revision"`
 	ReceiptMode         string    `json:"receipt_mode"`
@@ -32,8 +26,8 @@ type PublicationCoverEmbeddingProjection struct {
 }
 
 func (projection PublicationCoverEmbeddingProjection) Validate() error {
-	if (projection.Version != PublicationCoverEmbeddingProjectionVersion && projection.Version != PublicationCoverEmbeddingDerivativeProjectionVersion) || projection.Generation == uuid.Nil ||
-		projection.ReceiptOperationID == uuid.Nil || projection.ReceiptReleaseID == uuid.Nil || projection.ReceiptRevision < 1 ||
+	if projection.Generation == uuid.Nil ||
+		projection.ReceiptReleaseID == uuid.Nil || projection.ReceiptRevision < 1 ||
 		(projection.ReceiptMode != "automatic" && projection.ReceiptMode != "manual") ||
 		projection.RequestedGeneration == uuid.Nil || !publicationSHA256(projection.RequestedSHA256) {
 		return errors.New("publication cover embedding projection identity is invalid")
@@ -60,14 +54,7 @@ func (projection PublicationCoverEmbeddingProjection) Validate() error {
 	if projection.WarningCode != wantWarning {
 		return errors.New("publication cover embedding warning does not match outcome")
 	}
-	if projection.Version == PublicationCoverEmbeddingProjectionVersion {
-		if projection.Outcome == "preparation_failed" || projection.Outcome == "absent_after_interruption" {
-			return errors.New("cover outcome requires derivative projection version")
-		}
-		if projection.EmbeddedSHA256 != "" || projection.EmbeddedMIME != "" || projection.EmbeddedSize != nil {
-			return errors.New("legacy publication cover embedding projection contains derivative facts")
-		}
-	} else if projection.Outcome == "verified" {
+	if projection.Outcome == "verified" {
 		if !publicationSHA256(projection.EmbeddedSHA256) || projection.EmbeddedMIME != "image/png" || projection.EmbeddedSize == nil || *projection.EmbeddedSize <= 0 {
 			return errors.New("publication cover derivative facts are invalid")
 		}
@@ -78,17 +65,8 @@ func (projection PublicationCoverEmbeddingProjection) Validate() error {
 }
 
 func decodePublicationCoverEmbeddingProjection(raw json.RawMessage) (PublicationCoverEmbeddingProjection, error) {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
 	var projection PublicationCoverEmbeddingProjection
-	if err := decoder.Decode(&projection); err != nil {
-		return PublicationCoverEmbeddingProjection{}, fmt.Errorf("decode publication cover embedding projection: %w", err)
-	}
-	var extra any
-	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return PublicationCoverEmbeddingProjection{}, errors.New("decode publication cover embedding projection: trailing JSON document")
-		}
+	if err := decodeStrictJSON(raw, &projection); err != nil {
 		return PublicationCoverEmbeddingProjection{}, fmt.Errorf("decode publication cover embedding projection: %w", err)
 	}
 	if err := projection.Validate(); err != nil {
@@ -97,33 +75,28 @@ func decodePublicationCoverEmbeddingProjection(raw json.RawMessage) (Publication
 	return projection, nil
 }
 
-func validPublicationCoverEmbeddingForReceipt(projection PublicationCoverEmbeddingProjection, receipt PublicationAttemptCoverInput, candidateGeneration uuid.UUID, assets PublicationAssetOutcomes) bool {
-	if projection.Validate() != nil || receipt.State != "value" || projection.Generation != candidateGeneration ||
-		projection.ReceiptOperationID != receipt.OperationID || projection.ReceiptReleaseID != receipt.ReleaseID ||
-		projection.ReceiptRevision != receipt.Revision || projection.ReceiptMode != receipt.Mode ||
-		receipt.Generation == nil || projection.RequestedGeneration != *receipt.Generation ||
+func validPublicationCoverEmbeddingForReceipt(projection PublicationCoverEmbeddingProjection, receipt PublicationAttemptCoverInput, attempt *TrackPublicationAttempt, assets PublicationAssetOutcomes) bool {
+	if receipt.OperationID == uuid.Nil || receipt.OperationID != attempt.OperationID ||
+		receipt.PositionID == uuid.Nil || receipt.PositionID != attempt.PositionID ||
+		receipt.State != "value" || receipt.TransformVersion < 1 ||
+		projection.Validate() != nil || projection.Generation != attempt.CandidateGeneration ||
+		projection.ReceiptReleaseID != receipt.ReleaseID || projection.ReceiptRevision != receipt.Revision ||
+		projection.ReceiptMode != receipt.Mode || receipt.Generation == nil ||
+		projection.RequestedGeneration != *receipt.Generation ||
 		projection.RequestedSHA256 != fmt.Sprintf("%x", receipt.SHA256) {
 		return false
 	}
-	if receipt.TransformVersion > 0 && projection.Version != PublicationCoverEmbeddingDerivativeProjectionVersion {
-		return false
-	}
-	if projection.Outcome == "verified" {
-		if assets.Cover.State != PublicationAssetEmbedded {
-			return false
-		}
-		if projection.Version == PublicationCoverEmbeddingProjectionVersion {
-			return assets.Cover.SHA256 == projection.RequestedSHA256
-		}
-		if receipt.TransformVersion > 0 &&
-			(receipt.Derivative.State != PublicationCoverDerivativeReady || projection.EmbeddedSHA256 != fmt.Sprintf("%x", receipt.Derivative.SHA256) ||
-				*projection.EmbeddedSize != receipt.Derivative.Size) {
-			return false
-		}
-		return assets.Cover.SHA256 == projection.EmbeddedSHA256 && assets.Cover.MIME == projection.EmbeddedMIME && assets.Cover.SizeBytes != nil && *assets.Cover.SizeBytes == *projection.EmbeddedSize
-	}
-	if projection.Outcome == "absent_after_interruption" {
+	switch projection.Outcome {
+	case "verified":
+		return receipt.Derivative.State == PublicationCoverDerivativeReady &&
+			projection.EmbeddedSHA256 == fmt.Sprintf("%x", receipt.Derivative.SHA256) &&
+			*projection.EmbeddedSize == receipt.Derivative.Size &&
+			assets.Cover.State == PublicationAssetEmbedded && assets.Cover.SHA256 == projection.EmbeddedSHA256 &&
+			assets.Cover.MIME == projection.EmbeddedMIME && assets.Cover.SizeBytes != nil &&
+			*assets.Cover.SizeBytes == *projection.EmbeddedSize
+	case "absent_after_interruption":
 		return assets.Cover.State == PublicationAssetAbsent
+	default:
+		return true
 	}
-	return true
 }

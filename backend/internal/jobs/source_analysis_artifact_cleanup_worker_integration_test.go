@@ -15,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
-	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -276,13 +275,6 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, versionFail
 func openCleanupWorkerRiver(t *testing.T, database *sql.DB) *river.Client[*sql.Tx] {
 	t.Helper()
 	driver := riverdatabasesql.New(database)
-	migrator, err := rivermigrate.New(driver, nil)
-	if err != nil {
-		t.Fatalf("create River migrator: %v", err)
-	}
-	if _, err := migrator.Migrate(context.Background(), rivermigrate.DirectionUp, nil); err != nil {
-		t.Fatalf("apply River migrations: %v", err)
-	}
 	client, err := river.NewClient(driver, &river.Config{})
 	if err != nil {
 		t.Fatalf("create insert-only River client: %v", err)

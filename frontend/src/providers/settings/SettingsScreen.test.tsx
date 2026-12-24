@@ -142,7 +142,6 @@ class TestEventSource extends EventTarget {
   }
 }
 it("checks an inline tools move and confirms only the latest frozen preflight", async () => {
-  common();
   let finishOldCheck = () => {};
   const oldCheck = new Promise<void>((resolve) => {
     finishOldCheck = resolve;
@@ -309,41 +308,33 @@ it("abandons a cancelled install receipt and admits only the next confirmed pref
   await waitFor(() => expect(second).not.toBeInTheDocument());
 });
 
-function common({
-  installed = [activeFF, inactiveFF, activeFP],
-  operations = [] as unknown[],
-  healthy = true,
-} = {}) {
+function operationsHandler(operations: (typeof operation)[]) {
+  return http.get("/api/operations", ({ request }) => {
+    const url = new URL(request.url);
+    if (url.searchParams.get("tool_discovery") !== "install_and_move")
+      return json({ operations });
+    const tools = operations.filter(
+      (item) =>
+        (item.kind === "install" || item.kind === "move_tools_root") &&
+        (item.state === "queued" ||
+          item.state === "running" ||
+          item.state === "failed"),
+    );
+    return json({ operations: tools });
+  });
+}
+
+function common() {
+  const installed = [activeFF, inactiveFF, activeFP];
   server.use(
-    http.get("/api/settings", () =>
-      json({
-        ...settings,
-        configuration_health: {
-          healthy,
-          problems: healthy ? [] : ["FFmpeg недоступен"],
-        },
-      }),
-    ),
-    http.get("/api/settings/background-load", () => json(backgroundLoad)),
+    http.get("/api/settings", () => json(settings)),
     http.get("/api/tools/installations", ({ request }) => {
       const kind = new URL(request.url).searchParams.get("package_kind");
       return json({
         installations: installed.filter((item) => item.package_kind === kind),
       });
     }),
-    http.get("/api/operations", ({ request }) => {
-      const url = new URL(request.url);
-      if (url.searchParams.get("tool_discovery") !== "install_and_move")
-        return json({ operations });
-      const tools = (operations as { kind?: string; state?: string }[]).filter(
-        (item) =>
-          (item.kind === "install" || item.kind === "move_tools_root") &&
-          (item.state === "queued" ||
-            item.state === "running" ||
-            item.state === "failed"),
-      );
-      return json({ operations: tools });
-    }),
+    operationsHandler([]),
     http.get("/api/genres/catalog", () =>
       json({
         count: 0,
@@ -386,7 +377,6 @@ beforeEach(() => {
     },
   });
   vi.stubGlobal("localStorage", createMemoryStorage());
-  localStorage.clear();
   localStorage.setItem("melotrove-language", "ru");
   vi.stubGlobal("sessionStorage", createMemoryStorage());
   writeSettingsDraft(sessionStorage, null);
@@ -437,12 +427,12 @@ describe("SettingsScreen", () => {
   });
 
   it("does not duplicate tool or source operations in Settings", async () => {
-    common({
-      operations: [
+    server.use(
+      operationsHandler([
         { ...operation, id: "tool", kind: "install", state: "failed" },
         { ...operation, id: "source", kind: "scan_source", state: "running" },
-      ],
-    });
+      ]),
+    );
     renderSettings();
     await screen.findByRole("heading", { name: "Состояние конфигурации" });
 

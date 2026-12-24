@@ -25,7 +25,7 @@ import (
 // TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves proves that
 // confirmation never authorizes lyrics content the preview did not show.
 func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testing.T) {
-	testPublicationSourceExecution(t, "Track.flac", true, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(
+	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(
 		ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor,
 		firstOperationID uuid.UUID, firstRiverJobID int64, _ string, _ string, _ string, _ []byte,
 	) {
@@ -277,6 +277,23 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err != nil || settledOperation == nil || settledOperation.State != "succeeded" || settledOperation.Stage != "lyrics_ready" {
 			t.Fatalf("settled lyrics operation = %+v, %v", settledOperation, err)
 		}
+		if err := manager.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		manager = persistence.NewSetupManagerRepository(db)
+		if _, err := manager.GetOperation(ctx, lookup.OperationID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("lyrics operation after cleanup: %v", err)
+		}
+		cached, err := manager.ReadPublicationLyricsLookup(ctx, lookup.Key)
+		if err != nil || cached == nil || cached.OperationID != uuid.Nil || cached.Lyrics != resolved {
+			t.Fatalf("cached lyrics after cleanup: %v", err)
+		}
+		publications = NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
+			WithLyricsResolver(NewPublicationLyricsResolver(registry, remote)).
+			WithPublicationCommands(audioDeliveryTestCommands{})
+		if id, err := publications.ensurePublicationLyricsPreparation(ctx, prepared); id != uuid.Nil || !errors.Is(err, ErrPublicationLyricsNotPending) {
+			t.Fatalf("repeated lyrics intent started delivery %v: %v", id, err)
+		}
 		resolvedPreview, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
 		if err != nil {
 			t.Fatalf("prepare resolved lyrics republish: %v", err)
@@ -296,6 +313,9 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		admitted, err := publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
 		if err != nil || admitted == uuid.Nil {
 			t.Fatalf("admit resolved lyrics republish = %s, %v", admitted, err)
+		}
+		if len(remote.metadata) != 1 {
+			t.Fatalf("lyrics provider requests after reuse = %d, want 1", len(remote.metadata))
 		}
 		attempt, err := manager.ReadPublicationAttempt(ctx, admitted)
 		if err != nil || attempt == nil {

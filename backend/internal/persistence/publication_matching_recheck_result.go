@@ -431,15 +431,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 	if protected {
 		return ErrPublicationAdmissionConflict
 	}
-	for batch := range sourcePruningBatches(pruning.metadata) {
-		if _, err := artistSearchWrite(tx, artistSearchMetadataMutation, `DELETE FROM media_metadata_result result
-			WHERE id IN (?) AND source_sha256 IS NULL
-			AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_metadata_result_id=result.id)
-			AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.source_metadata_result_id=result.id)`, bun.List(batch)).Exec(ctx); err != nil {
-			return fmt.Errorf("prune retired matching association metadata: %w", err)
-		}
-	}
-	return nil
+	return pruning.deleteOrphans(ctx, tx)
 }
 
 // settlePublicationMatchingRecheckResultTx marks the exact receipt committed and

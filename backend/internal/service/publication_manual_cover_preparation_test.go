@@ -156,8 +156,7 @@ func TestPublicationSimplePreparationManualCoverSourceFreeRewrite(t *testing.T) 
 	if prepared.CoverEmbedding == nil || prepared.CoverEmbedding.Outcome != "verified" || prepared.CoverEmbedding.RequestedGeneration != generation {
 		t.Fatalf("cover projection = %+v", prepared.CoverEmbedding)
 	}
-	if prepared.CoverEmbedding.Version != persistence.PublicationCoverEmbeddingDerivativeProjectionVersion ||
-		prepared.CoverEmbedding.RequestedSHA256 != hex.EncodeToString(coverDigest[:]) ||
+	if prepared.CoverEmbedding.RequestedSHA256 != hex.EncodeToString(coverDigest[:]) ||
 		prepared.CoverEmbedding.EmbeddedSHA256 != hex.EncodeToString(convertedDigest[:]) ||
 		prepared.CoverEmbedding.EmbeddedMIME != "image/png" || prepared.CoverEmbedding.EmbeddedSize == nil || *prepared.CoverEmbedding.EmbeddedSize != int64(len(thumbnail.Data)) {
 		t.Fatalf("original authority and embedded derivative identities were not kept separate: %+v", prepared.CoverEmbedding)

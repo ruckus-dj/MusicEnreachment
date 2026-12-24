@@ -27,7 +27,7 @@ func lockMatchingDeliverySourceEvidence(ctx context.Context, tx bun.Tx, runID uu
 			var locations []matchingDeliverySourceLocation
 			err := tx.NewRaw(`SELECT location.group_id,location.source_root_id,location.location_id,location.work_id
 			FROM matching_run_target target
-			JOIN incoming_group_member_location location ON location.group_id=target.group_id
+			JOIN incoming_group_location_execution location ON location.group_id=target.group_id
 			WHERE target.run_id=? ORDER BY location.group_id,location.source_root_id,location.location_id,location.work_id`,
 				runID).Scan(ctx, &locations)
 			return locations, err
@@ -68,7 +68,7 @@ func lockMatchingGroupSources(ctx context.Context, tx bun.Tx, groupIDs []uuid.UU
 	err := lockMatchingSourceEvidence(ctx, tx, func() ([]matchingDeliverySourceLocation, error) {
 		var locations []matchingDeliverySourceLocation
 		err := tx.NewRaw(`SELECT group_id,source_root_id,location_id,work_id
-			FROM incoming_group_member_location WHERE group_id IN (?) ORDER BY group_id,source_root_id,location_id,work_id`,
+			FROM incoming_group_location_execution WHERE group_id IN (?) ORDER BY group_id,source_root_id,location_id,work_id`,
 			bun.List(groupIDs)).Scan(ctx, &locations)
 		return locations, err
 	}, writeLinks, false, writeGrouping)

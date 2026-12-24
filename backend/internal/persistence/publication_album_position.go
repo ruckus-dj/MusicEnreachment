@@ -12,22 +12,17 @@ import (
 )
 
 type automaticAlbumPosition struct {
-	PositionID  uuid.UUID `bun:"position_id"`
-	CurrentData bool      `bun:"current_data"`
-	Done        bool      `bun:"done"`
-	Failed      bool      `bun:"failed"`
+	PositionID uuid.UUID `bun:"position_id"`
+	Done       bool      `bun:"done"`
+	Failed     bool      `bun:"failed"`
 }
 
 // Done positions survive delivery rotation; only unfinished jobs are tied to
 // the current dispatcher delivery.
 func readAutomaticAlbumPositions(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition) error {
 	var positions []automaticAlbumPosition
-	if err := tx.NewRaw(`SELECT position_id,true AS current_data,done,failed
-		FROM publication_automatic_album_position WHERE apply_operation_id=? AND (done OR album_delivery=?)
-		UNION ALL
-		SELECT position_id,false AS current_data,done,failed
-		FROM publication_automatic_album_legacy_position WHERE apply_operation_id=? AND album_delivery=?
-		ORDER BY current_data`, row.ApplyOperationID, row.Delivery, row.ApplyOperationID, row.Delivery).Scan(ctx, &positions); err != nil {
+	if err := tx.NewRaw(`SELECT position_id,done,failed
+		FROM publication_automatic_album_position WHERE apply_operation_id=? AND (done OR album_delivery=?)`, row.ApplyOperationID, row.Delivery).Scan(ctx, &positions); err != nil {
 		return fmt.Errorf("read automatic album positions: %w", err)
 	}
 	if len(positions) == 0 {
@@ -40,7 +35,7 @@ func readAutomaticAlbumPositions(ctx context.Context, tx bun.Tx, row *automaticA
 	for i := range scope {
 		if position, ok := byID[scope[i].PositionID]; ok {
 			scope[i].Prerequisites = &automaticAlbumPrerequisites{
-				CurrentData: position.CurrentData, Done: position.Done, Failed: position.Failed,
+				Done: position.Done, Failed: position.Failed,
 			}
 		}
 	}

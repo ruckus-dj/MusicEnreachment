@@ -5,6 +5,8 @@ import (
 	"math"
 	"math/big"
 	"sort"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 )
 
 const minimumReleaseCandidateConfidence = 0.70
@@ -16,7 +18,7 @@ type ReleaseSelectionFile struct {
 
 type ReleaseSelectionCandidate struct {
 	ReleaseID string
-	Score     MatchingScore
+	Score     matching.MatchingScore
 }
 
 type ReleaseSelectionReason string
@@ -66,7 +68,7 @@ func SelectReleaseGroup(files []ReleaseSelectionFile) (ReleaseSelectionResult, e
 				return ReleaseSelectionResult{}, fmt.Errorf("release selection ID is empty for file %q", file.ID)
 			}
 			confidence := candidate.Score.Confidence
-			if candidate.Score.Profile != ReleaseMatchingProfile {
+			if candidate.Score.Profile != matching.ReleaseMatchingProfile {
 				return ReleaseSelectionResult{}, fmt.Errorf("release candidate %q for file %q does not use release profile", candidate.ReleaseID, file.ID)
 			}
 			if math.IsNaN(confidence) || math.IsInf(confidence, 0) || confidence < 0 || confidence > 1 {

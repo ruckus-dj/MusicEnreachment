@@ -31,11 +31,15 @@ func TestSourceScanPrunesOnlyAffectedVariantsWithPostgreSQL(t *testing.T) {
 	}
 	scan := newSourceScanOperation(t, ctx, db, root, "running")
 
-	if err := inventory.ApplySourceScan(ctx, persistence.SourceScanApply{
-		OperationID: scan.ID, ExpectedConfiguredPath: root.ConfiguredPath,
-		ExpectedAttempt: scan.Attempt, ExpectedJobID: *scan.RiverJobID,
-	}); err != nil {
-		t.Fatal(err)
+	apply := enumerationApply(scan, root, nil)
+	for range 2 {
+		if err := inventory.ApplySourceEnumeration(ctx, apply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var generation int64
+	if err := db.NewRaw(`SELECT scan_generation FROM source_root WHERE id=?`, root.ID).Scan(ctx, &generation); err != nil || generation != 2 {
+		t.Fatalf("replayed scan generation = %d, %v", generation, err)
 	}
 	if mediaVariantExists(t, ctx, db, missing) {
 		t.Fatal("the scan left an unreferenced digestless variant from its own root")
@@ -53,7 +57,7 @@ func TestSourceEnumerationPrunesLinkedLocationWhileOtherRootIsLockedPostgreSQL(t
 	root := createInventoryRoot(t, ctx, inventory, "/srv/pruning-root")
 	foreign := createInventoryRoot(t, ctx, inventory, "/srv/pruning-other-root")
 	first := newSourceScanOperation(t, ctx, db, root, "running")
-	if err := inventory.ReplaceSourceScanCandidates(ctx, first.ID, []persistence.SourceScanCandidateInput{
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, []persistence.SourceScanCandidateInput{
 		enumerationCandidate("missing.flac", 5, probeMtime()),
 	}); err != nil {
 		t.Fatal(err)

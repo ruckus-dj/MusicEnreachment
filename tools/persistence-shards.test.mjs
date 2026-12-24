@@ -6,7 +6,7 @@ import {
 	partitionTests,
 	run,
 	testRunPattern,
-} from "./windows-persistence-shards.mjs";
+} from "./persistence-shards.mjs";
 
 test("persistence tests are split into stable, balanced, disjoint shards", () => {
 	const input = [
@@ -29,37 +29,39 @@ test("persistence tests are split into stable, balanced, disjoint shards", () =>
 	assert.equal(new Set(shards.flat()).size, input.length);
 
 	const pkg = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
-	const flags = [
-		"test",
-		"-tags=integration",
-		"-count=1",
-		"-p",
-		"1",
-		"-parallel",
-		"4",
-		"-timeout=30m",
-	];
-	const expected = [
-		["list", "-tags=integration", "./..."],
-		[...flags, "other", "integrationOnly"],
-		[...flags, "-list=.", pkg],
-		...shards.map((names) => [...flags, "-run", testRunPattern(names), pkg]),
-	];
-	for (const failedCall of [-1, 1, 3, 4]) {
-		const calls = [];
-		const status = main((command, args, options) => {
-			assert.equal(command, "go");
-			assert.equal(options.env ?? process.env, process.env);
-			const index = calls.push(args) - 1;
-			const stdout = [
-				`other\r\n${pkg}\r\nintegrationOnly\r\n`,
-				null,
-				input.join("\r\n"),
-			][index];
-			return { status: index === failedCall ? 7 : 0, stdout };
-		});
-		assert.deepEqual(calls, expected);
-		assert.equal(status, failedCall === -1 ? 0 : 7);
+	for (const platform of ["win32", "darwin"]) {
+		const flags = [
+			"test",
+			"-tags=integration",
+			"-count=1",
+			"-p",
+			platform === "win32" ? "1" : "8",
+			"-parallel",
+			platform === "win32" ? "4" : "8",
+			platform === "win32" ? "-timeout=30m" : "-timeout=10m",
+		];
+		const expected = [
+			["list", "-tags=integration", "./..."],
+			[...flags, "other", "integrationOnly"],
+			[...flags, "-list=.", pkg],
+			...shards.map((names) => [...flags, "-run", testRunPattern(names), pkg]),
+		];
+		for (const failedCall of [-1, 1, 3, 4]) {
+			const calls = [];
+			const status = main((command, args, options) => {
+				assert.equal(command, "go");
+				assert.equal(options.env ?? process.env, process.env);
+				const index = calls.push(args) - 1;
+				const stdout = [
+					`other\r\n${pkg}\r\nintegrationOnly\r\n`,
+					null,
+					input.join("\r\n"),
+				][index];
+				return { status: index === failedCall ? 7 : 0, stdout };
+			}, platform);
+			assert.deepEqual(calls, expected);
+			assert.equal(status, failedCall === -1 ? 0 : 7);
+		}
 	}
 });
 

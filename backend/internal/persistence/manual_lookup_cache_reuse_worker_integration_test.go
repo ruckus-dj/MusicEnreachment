@@ -22,6 +22,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -171,7 +172,7 @@ func testManualLookupCacheReuseWorker(t *testing.T, scenario manualLookupWorkerS
 		Args: service.ProviderFetchOperationArgs{OperationID: childID},
 	}
 	plan := persistence.ManualMatchingRunPlan{
-		GroupingEpoch: state.Revision, PolicyVersion: service.MatchingPolicyVersion,
+		GroupingEpoch: state.Revision, PolicyVersion: matching.MatchingPolicyVersion,
 		Plan:          json.RawMessage(`{"schema_version":1,"mode":"manual_review"}`),
 		GroupContext:  manualGroupContext(t, group),
 		SourceContext: json.RawMessage(`{"provider_id":"` + source.ProviderID.String() + `","provider_source_id":"` + source.ID.String() + `","endpoint":"` + source.Endpoint + `","configuration_identity":"` + identity + `"}`),
@@ -536,6 +537,23 @@ func testManualLookupCacheReuseWorker(t *testing.T, scenario manualLookupWorkerS
 		if err != nil || header == nil || header.CanonicalDependencies == nil {
 			state, _ := repository.GetOperation(ctx, parent.ID)
 			t.Fatalf("manual proposal was not published with canonical dependencies: header=%+v operation=%+v err=%v", header, state, err)
+		}
+		if err := repository.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		db = testpostgres.Reopen(t, db)
+		repository = persistence.NewSetupManagerRepository(db)
+		if _, err := repository.GetOperation(ctx, childID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("completed lookup still present: %v", err)
+		}
+		snapshot, exists, err := repository.GetManualReleaseMatchingRun(ctx, requestID)
+		if err != nil || !exists || snapshot.Pending || snapshot.CanonicalDependencies == nil ||
+			snapshot.AcceptedPayloadSHA256 != fmt.Sprintf("%x", seal.Payload) {
+			t.Fatalf("lost sealed manual response after cleanup: exists=%t err=%v", exists, err)
+		}
+		reopened, _, err := persistence.NewIncomingMatchCandidateRepository(db).Get(ctx, group.ID)
+		if err != nil || reopened == nil || reopened.EvaluationRevision != header.EvaluationRevision || requests.Load() != wantRequests {
+			t.Fatalf("manual result changed after cleanup: requests=%d err=%v", requests.Load(), err)
 		}
 	}
 }

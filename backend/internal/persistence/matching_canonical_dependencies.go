@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -87,7 +88,7 @@ func canonicalKeyLess(a, b MatchingCanonicalKey) bool {
 // direct lookup. Empty arrays remain present; absent fields remain unknown.
 func canonicalMatchingDirectFields(kind, name string, fieldsJSON, evidenceJSON []byte, complete bool) (json.RawMessage, bool, error) {
 	var fields map[string]json.RawMessage
-	var evidence map[string]ProviderFieldEvidence
+	var evidence map[string]catalogdb.FieldEvidence
 	if err := json.Unmarshal(fieldsJSON, &fields); err != nil {
 		return nil, false, fmt.Errorf("decode canonical fields: %w", err)
 	}

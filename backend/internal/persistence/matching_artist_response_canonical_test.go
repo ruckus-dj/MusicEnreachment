@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestAppendCanonicalArtistProjection(t *testing.T) {
@@ -21,7 +22,7 @@ func TestAppendCanonicalArtistProjection(t *testing.T) {
 		Kind: "provider_release_lookup", CacheKey: key, Payload: payload,
 		Projection: &ProviderMatchingSnapshot{
 			Source: ProviderSource{ID: sourceID, ProviderID: providerID, ConfigurationIdentity: "config"},
-			Releases: []MatchingRelease{{
+			Releases: []catalogdb.MatchingRelease{{
 				ID: uuid.New(), ProviderKey: releaseID.String(), Complete: true, Name: "Release",
 				Fields: json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[],"normalized_tracks":[]}`),
 			}},
@@ -43,6 +44,11 @@ func TestAppendCanonicalArtistProjection(t *testing.T) {
 	if err := appendCanonicalArtistProjection(&result, nil, &sets, receipt, uuid.New(), providerID, "config", releaseID.String()); err == nil {
 		t.Fatal("cross-source receipt was accepted")
 	}
+	receipt.Projection.ReleaseProjectionVersion = 0
+	if _, err := receipt.Projection.SelectedReleaseDependencies(releaseID.String()); err == nil {
+		t.Fatal("unversioned projection accepted")
+	}
+	receipt.Projection.ReleaseProjectionVersion = 1
 	receipt.Role = "canonical_header"
 	if err := appendCanonicalArtistProjection(&result, nil, &sets, receipt, sourceID, providerID, "config", releaseID.String()); err == nil {
 		t.Fatal("compact header was accepted as a full lookup")

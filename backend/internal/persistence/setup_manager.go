@@ -235,6 +235,7 @@ func (repository *SetupManagerRepository) CreateOperationAndEnqueue(ctx context.
 // AcoustIDLookupCapture validates the selected provenance at admission. Workers
 // read the selected provenance again when they execute the work command.
 type AcoustIDLookupCapture struct {
+	WorkID uuid.UUID
 	AcoustIDLookupRequestIdentity
 	ProviderSourceID      uuid.UUID
 	ConfigurationIdentity string
@@ -288,7 +289,7 @@ func (repository *SetupManagerRepository) CreateAcoustIDLookupOperationAndEnqueu
 			return fmt.Errorf("admit AcoustID lookup: resolve official provider source: %w", err)
 		}
 		capture := AcoustIDLookupCapture{
-			AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
+			WorkID: workID, AcoustIDLookupRequestIdentity: identity, ProviderSourceID: source.ID, ConfigurationIdentity: revision,
 		}
 		operation, err := build(capture)
 		if err != nil {
@@ -2195,29 +2196,11 @@ func verifyToolsOperationRootForRetry(ctx context.Context, tx bun.Tx, operation 
 }
 
 func (repository *SetupManagerRepository) DismissOperation(ctx context.Context, id uuid.UUID) error {
-	result, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
-		Where("id = ?", id).
-		Where("kind <> 'delete_library_v1'").
-		Where("state = 'failed'").
-		Where("NOT EXISTS (SELECT 1 FROM tools_execution_claim WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
-		// Dismissal must not cascade through append-only matching evidence.
-		// Only the matching retirement paths may remove those graphs.
-		Where(`NOT EXISTS (SELECT 1 FROM matching_run run WHERE run.operation_id=operation.id AND (
-			EXISTS (SELECT 1 FROM matching_acquisition_phase phase WHERE phase.run_id=run.id)
-			OR EXISTS (SELECT 1 FROM matching_fallback_search_receipt receipt WHERE receipt.run_id=run.id)
-			OR EXISTS (SELECT 1 FROM matching_fallback_request_registration registration WHERE registration.run_id=run.id)
-		))`).
-		Where("NOT EXISTS (SELECT 1 FROM manual_matching_receipt WHERE retired_by_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
-		Where("kind <> 'delete_library_v1' OR (state = 'succeeded' AND jsonb_array_length(input_snapshot->'residual_publication_ids') = 0)"))
+	count, err := repository.deleteOperationHistory(ctx, "id=? AND state='failed'", id)
 	if err != nil {
 		return fmt.Errorf("dismiss operation: %w", err)
 	}
-	if count, _ := result.RowsAffected(); count != 1 {
+	if count != 1 {
 		return fmt.Errorf("only failed operations can be dismissed")
 	}
 	return nil
@@ -2231,27 +2214,7 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 	if err := repository.DeleteObsoleteQuiescedMatchingRuns(ctx, before); err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup obsolete quiesced matching proofs: %w", err))
 	}
-	// The first-wave allowlist is deleted only together with its completion
-	// receipt. A failed receipt transaction leaves the operation in place; the
-	// legacy guarded cleanup below must never remove an allowlisted kind without
-	// that receipt.
-	if _, err := repository.DeleteSucceededWithCompletionReceiptsBefore(ctx, before); err != nil {
-		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations with completion receipts: %w", err))
-	}
-	_, err := execOperationDelete(ctx, repository.db, repository.db.NewDelete().Model((*Operation)(nil)).
-		Where("state = 'succeeded'").
-		Where("finished_at < ?", before).
-		Where("kind NOT IN (?)", bun.List(completionReceiptOperationKinds)).
-		Where("NOT EXISTS (SELECT 1 FROM tools_execution_claim WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_work_execution WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM source_analysis_artifact_cleanup_item WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_hold WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_source_cleanup_request WHERE originating_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_run WHERE operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_apply_request WHERE apply_operation_id = operation.id OR parent_run_id IN (SELECT id FROM matching_run WHERE operation_id = operation.id))").
-		Where("NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id = operation.id)").
-		Where("NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id = operation.id)"))
+	_, err := repository.deleteOperationHistory(ctx, "state='succeeded' AND finished_at < ?", before)
 	if err != nil {
 		cleanupErrors = append(cleanupErrors, fmt.Errorf("cleanup succeeded operations: %w", err))
 	}
@@ -2259,14 +2222,14 @@ func (repository *SetupManagerRepository) DeleteSucceededBefore(ctx context.Cont
 }
 
 // retireEligibleObsoleteQuiescedMatchingRuns is deliberately separate from
-// succeeded-operation cleanup: old automatic V2/V3 runs retain their operation
+// succeeded-operation cleanup: artist and fallback runs retain their operation
 // state until their durable execution and all references have drained.
 func (repository *SetupManagerRepository) DeleteObsoleteQuiescedMatchingRuns(ctx context.Context, before time.Time) error {
 	var runIDs []uuid.UUID
 	if err := repository.db.NewRaw(`SELECT run.id FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		WHERE acquisition.intent_version IN (2,3) AND parent.kind='matching_evaluation_v1'
+		WHERE `+matchingAutomaticIntentsSQL+` AND parent.kind='matching_evaluation_v1'
 		  AND parent.state IN ('queued','running','failed')
 		  AND run.quiesced_at IS NOT NULL
 		  AND run.quiesced_at < LEAST(?, transaction_timestamp() - interval '24 hours')
@@ -2311,7 +2274,7 @@ func obsoleteQuiescedMatchingRunRetirementEligible(ctx context.Context, tx bun.T
 		SELECT 1 FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
 		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
-		WHERE run.id=? AND acquisition.intent_version IN (2,3)
+		WHERE run.id=? AND `+matchingAutomaticIntentsSQL+`
 		  AND parent.kind='matching_evaluation_v1' AND parent.state IN ('queued','running','failed')
 		  AND run.quiesced_at IS NOT NULL
 		  AND run.active_river_job_id IS NULL AND run.active_river_attempt IS NULL AND run.active_execution_epoch IS NULL
@@ -2355,7 +2318,7 @@ func (repository *SetupManagerRepository) retireEligibleAutomaticFallbackProofs(
 	var runIDs []uuid.UUID
 	if err := repository.db.NewRaw(`SELECT run.id FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
+		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND `+matchingFallbackIntentSQL+`
 		WHERE parent.kind='matching_evaluation_v1' AND parent.state='succeeded'
 		  AND parent.finished_at < LEAST(?, transaction_timestamp() - interval '24 hours') AND run.state='succeeded'
 		ORDER BY run.id`, before).Scan(ctx, &runIDs); err != nil {
@@ -2419,13 +2382,11 @@ func lockMatchingProofRetirement(ctx context.Context, tx bun.Tx, runID uuid.UUID
 }
 
 // Only call after proving retirement eligibility and settling scan references
-// in this transaction. Delete the apply receipts before their request links;
-// all other proof and operation writes also roll back together. The final
-// operation delete cascades through the run and its artist-search revision;
-// an authority confirmation against that run can no longer succeed.
+// in this transaction. Keep applied decisions keyed by group and revision,
+// without retaining the retired run as a replay authority.
 func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID, parentStates []string) error {
 	statements := []struct{ name, sql string }{
-		{"apply receipts", `DELETE FROM matching_apply_receipt receipt USING matching_apply_request request WHERE request.parent_run_id=? AND request.apply_operation_id=receipt.apply_operation_id`},
+		{"settled apply links", `UPDATE matching_apply_request request SET parent_run_id=NULL WHERE parent_run_id=? AND EXISTS (SELECT FROM matching_apply_receipt receipt WHERE receipt.apply_operation_id=request.apply_operation_id)`},
 		{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
 		{"fallback search receipts", `DELETE FROM matching_fallback_search_receipt WHERE run_id=?`},
 		{"acquisition phases", `DELETE FROM matching_acquisition_phase WHERE run_id=?`},
@@ -2439,12 +2400,16 @@ func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID,
 			return fmt.Errorf("delete %s for retired matching run %s: %w", statement.name, runID, err)
 		}
 	}
-	result, err := tx.NewRaw(operationWriteSQL(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)
+	result, err := tx.NewRaw(operationHistoryDeleteSQL(`DELETE FROM operation WHERE id=(SELECT operation_id FROM matching_run WHERE id=?)
 		AND kind='matching_evaluation_v1' AND state IN (?)`), runID, bun.List(parentStates)).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("delete retired matching operation for run %s: %w", runID, err)
 	}
-	return requireRowsAffected(result, 1, "delete retired matching operation")
+	if err := requireRowsAffected(result, 1, "delete retired matching operation"); err != nil {
+		return err
+	}
+	_, err = tx.NewRaw(`DELETE FROM matching_run WHERE id=?`, runID).Exec(ctx)
+	return err
 }
 
 func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UUID, before time.Time) (bool, error) {
@@ -2452,7 +2417,7 @@ func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UU
 	err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM matching_run run
 		JOIN operation parent ON parent.id=run.operation_id
-		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND acquisition.intent_version=3
+		JOIN matching_acquisition acquisition ON acquisition.run_id=run.id AND `+matchingFallbackIntentSQL+`
 		WHERE run.id=? AND parent.kind='matching_evaluation_v1' AND parent.state='succeeded'
 		  AND parent.finished_at < LEAST(?::timestamptz, transaction_timestamp() - interval '24 hours')
 		  AND run.state='succeeded'

@@ -139,8 +139,8 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id) VALUES(?,?)`, otherGroupID, otherWorkID); err != nil {
 					t.Fatalf("save other group member: %v", err)
 				}
-				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,work_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-					SELECT ?,id,source_root_id,id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`,
+				if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+					SELECT ?,id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`,
 					otherGroupID, otherWorkID); err != nil {
 					t.Fatalf("save other group location: %v", err)
 				}

@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 var errRootWakeInsert = errors.New("injected root wake failure")
@@ -34,7 +36,7 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := publishTestRoot(t, ctx, db, "/wake")
+	root := publishTestRoot(t, ctx, db)
 	older := publishTestScan(t, ctx, db, root.ID)
 	finishPublishTestScan(t, ctx, db, older)
 	empty := publishTestScan(t, ctx, db, root.ID)
@@ -60,6 +62,30 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 	if _, err := db.NewInsert().Model(&step).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Before SHA, a manual member identifies the current file version.
+	// Removing its originating scan must preserve that version and decision.
+	groupID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group(id,manual,revision) VALUES (?,true,'manual')`, groupID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,false)`, groupID, work.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+ SELECT ?,id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime FROM source_analysis_work WHERE id=?`, groupID, work.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewSetupManagerRepository(db).DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FROM operation WHERE id=?`, older.ID).Scan(ctx, &count); err != nil || count != 0 {
+		t.Fatalf("origin scan retained: %d, %v", count, err)
+	}
+	groups, err := NewIncomingGroupingRepository(db).List(ctx)
+	if err != nil || len(groups) != 1 || groups[0].ID != groupID || !groups[0].Manual || groups[0].Revision != "manual" || len(groups[0].Locations) != 1 || groups[0].Locations[0].WorkID != work.ID || groups[0].Locations[0].VariantID != work.ID {
+		t.Fatalf("provisional manual group after cleanup: %+v, %v", groups, err)
+	}
+
 	scan := publishTestScan(t, ctx, db, root.ID)
 	inventory.SetRiverInserter(failingRootWakeInserter{client})
 	err = inventory.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "failed", "failed", "scan failed")
@@ -81,7 +107,7 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 	for _, mode := range []string{"success", "recovery"} {
 		t.Run(mode, func(t *testing.T) {
 			scan := publishTestScan(t, ctx, db, root.ID)
-			if _, err := db.NewUpdate().Model((*SourceRoot)(nil)).Set("last_applied_operation_id=?", scan.ID).Where("id=?", root.ID).Exec(ctx); err != nil {
+			if err := recordSourceScanApply(ctx, db, root.ID, root.ScanGeneration, scan.ID); err != nil {
 				t.Fatal(err)
 			}
 			inventory.SetRiverInserter(failingRootWakeInserter{client})
@@ -111,5 +137,48 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 				t.Fatalf("wake count = %d, want %d: %v", got, count, err)
 			}
 		})
+	}
+}
+
+func publishTestRoot(t *testing.T, ctx context.Context, db *bun.DB) *SourceRoot {
+	t.Helper()
+	path := t.TempDir()
+	repository := NewSourceInventoryRepository(db)
+	root := &SourceRoot{ID: uuid.New(), ConfiguredPath: path, DisplayName: "publish test", ProcessingMode: "in_place", Status: SourceRootStatusAvailable}
+	if err := repository.CreateSourceRoot(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.NewUpdate().Model((*SourceRoot)(nil)).Set("inventory_path=?", path).Set("scan_generation=?", 1).Where("id=?", root.ID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	root.InventoryPath = &root.ConfiguredPath
+	root.ScanGeneration = 1
+	return root
+}
+
+func publishTestScan(t *testing.T, ctx context.Context, db *bun.DB, rootID uuid.UUID) *Operation {
+	t.Helper()
+	root, err := NewSourceInventoryRepository(db).GetSourceRoot(ctx, rootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := json.Marshal(sourceScanSnapshot{
+		SchemaVersion: SourceScanSnapshotVersion, SourceRootID: root.ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID := time.Now().UnixNano()
+	op := &Operation{ID: uuid.New(), Kind: "scan_source", State: "running", Stage: "scan", InputSnapshot: snapshot, TargetSourceRootID: &rootID, Attempt: 1, RiverJobID: &jobID}
+	if _, err := db.NewInsert().Model(op).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	return op
+}
+
+func finishPublishTestScan(t *testing.T, ctx context.Context, db *bun.DB, scan *Operation) {
+	t.Helper()
+	if err := NewSourceInventoryRepository(db).FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "completed", ""); err != nil {
+		t.Fatalf("finish fixture source scan: %v", err)
 	}
 }

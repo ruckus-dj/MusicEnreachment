@@ -1,9 +1,10 @@
-package service
+package matching
 
 import (
 	"fmt"
 	"math"
 	"strconv"
+	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 )
@@ -75,7 +76,7 @@ type MatchingTextPair struct {
 }
 
 // MatchingScoreInput contains the evidence needed for any explicit scoring
-// profile. Provider-specific result translation and I/O stay outside service.
+// profile. Provider-specific result translation and I/O stay outside matching.
 type MatchingScoreInput struct {
 	Profile MatchingProfile
 
@@ -189,7 +190,7 @@ func ScoreMatching(input MatchingScoreInput) (MatchingScore, error) {
 	}
 	factors := make([]MatchingFactor, 0, 13)
 	appendText := func(component MatchingComponent, pair MatchingTextPair) error {
-		factor, err := matchingTextFactor(component, pair)
+		factor, err := TextFactor(component, pair)
 		if err != nil {
 			return err
 		}
@@ -393,17 +394,36 @@ func isDurationComponent(component MatchingComponent) bool {
 	return component == MatchingReleaseDuration || component == MatchingRecordingDuration
 }
 
-// stableUniqueMatchingValues removes exact duplicate values while retaining
-// source order. It does not normalize or rewrite the caller's observed values.
-func stableUniqueMatchingValues(values []string) []string {
-	seen := make(map[string]struct{}, len(values))
-	unique := make([]string, 0, len(values))
+// PositionAndTotal reads track or disc tags. A dedicated total takes precedence over the optional denominator in N/T.
+// Only use a compound tag when both parts form a valid position.
+func PositionAndTotal(values, totals []string) (*int, *int) {
+	total := parseMatchingPosition(totals)
 	for _, value := range values {
-		if _, exists := seen[value]; exists {
+		head, tail, compound := strings.Cut(value, "/")
+		number, err := strconv.Atoi(strings.TrimSpace(head))
+		if err != nil || number < 1 {
 			continue
 		}
-		seen[value] = struct{}{}
-		unique = append(unique, value)
+		if compound {
+			count, err := strconv.Atoi(strings.TrimSpace(tail))
+			if err != nil || count < number {
+				continue
+			}
+			if total == nil {
+				total = &count
+			}
+		}
+		return &number, total
 	}
-	return unique
+	return nil, total
+}
+
+func parseMatchingPosition(values []string) *int {
+	for _, value := range values {
+		number, err := strconv.Atoi(strings.TrimSpace(value))
+		if err == nil && number > 0 {
+			return &number
+		}
+	}
+	return nil
 }

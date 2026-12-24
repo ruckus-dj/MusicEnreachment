@@ -21,7 +21,7 @@ func TestToolsMoveFinishingWakesPendingRootsAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := publishTestRoot(t, ctx, db, "/wake")
+	root := publishTestRoot(t, ctx, db)
 	scan := publishTestScan(t, ctx, db, root.ID)
 	finishPublishTestScan(t, ctx, db, scan)
 	stamp := time.Now().UTC().Truncate(time.Microsecond)

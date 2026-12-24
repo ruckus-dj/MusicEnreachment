@@ -160,7 +160,7 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 			return ErrIncomingMatchConflict
 		}
 		var memberWorkIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT work_id FROM incoming_group_member_location WHERE group_id=? ORDER BY work_id,location_id FOR UPDATE`, groupID).Scan(ctx, &memberWorkIDs); err != nil {
+		if err := tx.NewRaw(`SELECT work_id FROM incoming_group_location_execution WHERE group_id=? ORDER BY work_id,location_id FOR UPDATE`, groupID).Scan(ctx, &memberWorkIDs); err != nil {
 			return fmt.Errorf("unlink matching: read current group members: %w", err)
 		}
 		// Group member identities may be work IDs or SHA-coalesced media IDs.

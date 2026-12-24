@@ -153,6 +153,12 @@ it.each([
     fireEvent.keyDown(dismissItem, { key: "Enter", code: "Enter" });
     fireEvent.keyUp(dismissItem, { key: "Enter", code: "Enter" });
   } else {
+    // React Aria moves virtual focus asynchronously. The item can be
+    // mounted while the grid still owns focus and has a row update queued.
+    const menu = screen.getByRole("menu");
+    await waitFor(() =>
+      expect(menu.contains(document.activeElement)).toBe(true),
+    );
     fireEvent.click(dismissItem);
   }
   await waitFor(() => expect(dismiss).toHaveBeenCalledWith());

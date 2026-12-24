@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -14,15 +15,53 @@ import (
 )
 
 func TestMatchingCurrentCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T) {
-	for _, manual := range []bool{false, true} {
-		name := "apply"
-		if manual {
-			name = "manual preview"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, scenario := range []struct {
+		name            string
+		manual, replace bool
+	}{
+		{name: "apply"},
+		{name: "manual preview", manual: true},
+		{name: "manual preview with replacement work", manual: true, replace: true},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			manual := scenario.manual
 			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx := context.Background()
 			fixture := newIncomingMatchFixture(t, ctx, db)
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Keep the saved member and file version, but give each analysis
+			// its own work ID. The old work must not supply the association.
+			replaceWork := func(previous uuid.UUID) uuid.UUID {
+				t.Helper()
+				next := uuid.New()
+				exec(`UPDATE source_analysis_work SET current_location_id=NULL,invalidated_at=now() WHERE id=?`, previous)
+				exec(`INSERT INTO source_analysis_work(id,location_id,current_location_id,source_root_id,configured_path,
+					inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
+					SELECT ?,location_id,location_id,source_root_id,configured_path,inventory_path,relative_path,
+						size_bytes,mtime,true,origin_scan_operation_id FROM source_analysis_work WHERE id=?`, next, previous)
+				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)
+					VALUES (?,'sha256','succeeded',?,'executed')`, next, fixture.memberA)
+				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin)
+					SELECT ?,'metadata','succeeded',success_metadata_result_id,'sha256'
+					FROM source_analysis_step WHERE work_id=? AND step='metadata'`, next, previous)
+				exec(`DELETE FROM source_work_variant_identity WHERE work_id=?`, previous)
+				exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, next, fixture.memberA)
+				return next
+			}
+			if scenario.replace {
+				digest := sha256.Sum256([]byte("manual fixture A"))
+				fixture.sourceSHA256A = digest[:]
+				exec(`INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+					SELECT ?,size_bytes,?,now(),'SHA-256' FROM source_analysis_work WHERE id=?`, fixture.memberA, digest[:], fixture.workA)
+				exec(`UPDATE source_location SET media_variant_id=? WHERE id=(SELECT location_id FROM source_analysis_work WHERE id=?)`,
+					fixture.memberA, fixture.workA)
+				fixture.workA = replaceWork(fixture.workA)
+			}
 			repo := persistence.NewIncomingMatchCandidateRepository(db)
 			evaluation := fixture.evaluation([]persistence.IncomingMatchCandidate{
 				fixture.candidate(fixture.memberA, .95), fixture.candidate(fixture.memberB, .95),
@@ -121,9 +160,21 @@ func TestMatchingCurrentCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T
 					t.Fatal(err)
 				}
 				requestID := uuid.New()
+				if scenario.replace {
+					replaceWork(fixture.workA)
+					changed := sha256.Sum256([]byte("different audio"))
+					exec(`UPDATE media_variant SET source_sha256=? WHERE id=?`, changed[:], fixture.memberA)
+					if _, err := repo.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+						t.Fatalf("changed SHA accepted after work replacement: %v", err)
+					}
+					exec(`UPDATE media_variant SET source_sha256=? WHERE id=?`, fixture.sourceSHA256A, fixture.memberA)
+				}
 				saved, err := repo.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID)
 				if err != nil {
 					t.Fatalf("confirm canonical preview: %v", err)
+				}
+				if scenario.replace && (len(saved.ConfirmedSources) != 1 || saved.ConfirmedSources[0].MediaVariantID != fixture.memberA) {
+					t.Fatalf("wrong source after work replacement: %+v", saved.ConfirmedSources)
 				}
 				if _, err := db.NewRaw(`UPDATE incoming_match_evaluation SET canonical_dependencies=NULL WHERE group_id=?`, fixture.group.ID).Exec(ctx); err != nil {
 					t.Fatal(err)

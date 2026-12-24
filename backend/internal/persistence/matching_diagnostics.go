@@ -13,6 +13,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type matchingDiagnosticConflict struct {
@@ -140,7 +142,7 @@ func matchingProjectionDiagnostics(expected *ProviderMatchingSnapshot, observed 
 		return []slog.Attr{slog.Bool("same_normalized_projection", false), matchingJSONDiff(oldValues, newValues)}
 	}
 	type rawProjection struct {
-		Releases              []MatchingRelease
+		Releases              []catalogdb.MatchingRelease
 		Entities              []MatchingProjectionEntity
 		ResponseRevisions     map[string]*string
 		ResponsePayloadHashes map[string]string

@@ -133,6 +133,14 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 				return err
 			}
 			result, err = repository.GetOperationForUpdate(ctx, tx, prior.RunID)
+			if errors.Is(err, sql.ErrNoRows) {
+				// Return the original acknowledgement only after the same
+				// digest and current membership checks as a live replay.
+				result = new(Operation)
+				err = tx.NewRaw(`SELECT operation_id AS id, kind, 'succeeded' AS state, stage,
+					created_at, updated_at, finished_at FROM operation_completion_receipt
+					WHERE operation_id=? AND kind='matching_evaluation_v1'`, prior.RunID).Scan(ctx, result)
+			}
 			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -371,13 +379,13 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 	if err := tx.NewRaw(`SELECT variant_id,ready FROM incoming_group_member WHERE group_id=? ORDER BY variant_id FOR SHARE`, groupID).Scan(ctx, &members); err != nil || len(members) == 0 {
 		return nil, ErrIncomingMatchConflict
 	}
-	captures, err := loadIncomingGroupingCaptures(ctx, tx)
+	scope := IncomingMatchGroupEvaluation{GroupID: groupID}
+	for _, id := range activeMembers {
+		scope.Members = append(scope.Members, IncomingMatchMemberFence{FileMemberID: id})
+	}
+	byMember, err := loadCurrentMatchWitnessCaptures(ctx, tx, []IncomingMatchGroupEvaluation{scope})
 	if err != nil {
 		return nil, err
-	}
-	byMember := make(map[uuid.UUID][]IncomingGroupingCapture, len(members))
-	for _, capture := range captures {
-		byMember[capture.VariantID] = append(byMember[capture.VariantID], capture)
 	}
 	result := make([]IncomingMatchMemberFence, 0, len(active))
 	for _, member := range members {
@@ -395,8 +403,12 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 				len(capture.SourceSHA256) != 0 && len(capture.SourceSHA256) != sha256.Size {
 				continue
 			}
-			current = capture
-			break
+			if len(capture.SourceSHA256) == sha256.Size && (capture.MediaVariantID == nil || *capture.MediaVariantID != member.FileMemberID) {
+				return nil, ErrIncomingMatchConflict
+			}
+			if current == nil || capture.LocationID.String() < current.LocationID.String() {
+				current = capture
+			}
 		}
 		if current == nil {
 			return nil, ErrIncomingMatchConflict
@@ -415,7 +427,11 @@ func sameManualMemberFences(left, right []IncomingMatchMemberFence) bool {
 		return false
 	}
 	for index := range left {
-		if left[index].FileMemberID != right[index].FileMemberID || left[index].WorkID != right[index].WorkID || string(left[index].SourceSHA256) != string(right[index].SourceSHA256) {
+		// A replacement work is equivalent only for an identified variant.
+		// The live work is still checked against the exact saved locations.
+		a, b := left[index], right[index]
+		if a.FileMemberID != b.FileMemberID || !equalOptionalBytes(a.SourceSHA256, b.SourceSHA256) ||
+			a.WorkID == uuid.Nil || b.WorkID == uuid.Nil || (a.WorkID != b.WorkID && len(a.SourceSHA256) != sha256.Size) {
 			return false
 		}
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -791,7 +792,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	return genres, artists, nil
 }
 
-func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]ProviderFieldEvidence, bool, error) {
+func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerID uuid.UUID, providerKey, kind string) (map[string]json.RawMessage, map[string]catalogdb.FieldEvidence, bool, error) {
 	if providerKey == "" {
 		return nil, nil, false, nil
 	}
@@ -799,7 +800,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if !ok {
 		return nil, nil, false, errors.New("linked MusicBrainz genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil || !found {
 		return nil, nil, false, err
 	}
@@ -815,7 +816,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s fields: %w", kind, err)
 	}
-	var evidence map[string]ProviderFieldEvidence
+	var evidence map[string]catalogdb.FieldEvidence
 	if err := json.Unmarshal([]byte(evidenceRaw), &evidence); err != nil {
 		return nil, nil, false, fmt.Errorf("decode accepted MusicBrainz linked %s evidence: %w", kind, err)
 	}
@@ -1068,7 +1069,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 	if !ok {
 		return nil, errors.New("publication genre context requires a transaction")
 	}
-	source, found, err := catalogMusicBrainzSource(ctx, txValue)
+	source, found, err := CatalogMusicBrainzSource(ctx, txValue)
 	if err != nil {
 		return nil, fmt.Errorf("read configured MusicBrainz source for publication genres: %w", err)
 	}
@@ -1447,7 +1448,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		WHERE ts.track_id=? AND ts.compatible AND r.status='available' AND r.inventory_path=w.inventory_path
 		AND r.configured_path=w.configured_path AND l.probe_status='audio' AND v.size_bytes=w.size_bytes
 		AND v.analysis_policy_version IS NOT NULL AND v.ffprobe_version IS NOT NULL AND v.inspected_at IS NOT NULL
-		AND v.applied_operation_id IS NOT NULL AND v.audio_stream_count IS NOT NULL
+		AND v.audio_stream_count IS NOT NULL
 		AND l.media_variant_id=i.media_variant_id AND l.size_bytes=w.size_bytes AND l.mtime=w.mtime
 		AND w.relative_path=l.relative_path AND w.invalidated_at IS NULL
 		ORDER BY ts.created_at, ts.id`, trackID).Scan(ctx, &rows)
@@ -1494,7 +1495,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		if row.Variant.FFProbeVersion != nil {
 			input.FFProbeVersion = *row.Variant.FFProbeVersion
 		}
-		if row.Variant.AnalysisPolicyVersion == nil || row.Variant.FFProbeVersion == nil || row.Variant.InspectedAt == nil || row.Variant.AppliedOperationID == nil || row.Variant.SizeBytes != row.Size {
+		if row.Variant.AnalysisPolicyVersion == nil || row.Variant.FFProbeVersion == nil || row.Variant.InspectedAt == nil || row.Variant.SizeBytes != row.Size {
 			blocker(fmt.Sprintf("selected source %s has stale or incomplete probe provenance", row.LocationID))
 			continue
 		}

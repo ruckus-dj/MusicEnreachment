@@ -14,6 +14,7 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -263,9 +264,10 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingManual(ctx co
 }
 
 type manualMatchingTxState struct {
+	currentMembers  map[uuid.UUID]IncomingMatchMemberFence
 	header          IncomingMatchEvaluationHeader
 	fence           IncomingMatchProviderFence
-	release         MatchingRelease
+	release         catalogdb.MatchingRelease
 	localReleaseID  *uuid.UUID
 	currentArtist   *manualCurrentArtistPlan
 	touchedTrackIDs *[]uuid.UUID
@@ -294,8 +296,6 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	if state.header.ResultKind == MatchingArtistCurrentResultKind || state.header.ResultKind == MatchingFallbackCurrentResultKind {
 		return previewManualCurrentArtistTx(ctx, tx, state, releaseID, assignments)
 	}
-	// ResultKind is not part of legacy preview digests.
-	state.header.ResultKind = ""
 	if err := json.Unmarshal(state.header.ProviderFences, &state.fence); err != nil {
 		return result, state, fmt.Errorf("manual matching: decode provider fences: %w", err)
 	}
@@ -308,6 +308,25 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	}
 	if len(group.Members) == 0 {
 		return result, state, ErrIncomingMatchConflict
+	}
+	// Resolve execution again under the source locks on both preview and
+	// confirmation. Keep the saved evaluation immutable. The usual prelude
+	// validates the resolved work, active membership and provider fences.
+	ids := make([]uuid.UUID, len(group.Members))
+	for i, member := range group.Members {
+		ids[i] = member.FileMemberID
+	}
+	currentMembers, err := currentManualMatchingMembers(ctx, tx, groupID, ids)
+	if err != nil {
+		return result, state, err
+	}
+	if !sameManualMemberFences(group.Members, currentMembers) {
+		return result, state, ErrIncomingMatchConflict
+	}
+	group.Members = currentMembers
+	state.currentMembers = make(map[uuid.UUID]IncomingMatchMemberFence, len(currentMembers))
+	for _, member := range currentMembers {
+		state.currentMembers[member.FileMemberID] = member
 	}
 	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, PolicyVersion: state.header.PolicyVersion, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
 	if state.header.FenceVersion == 2 {
@@ -394,8 +413,8 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 			return result, state, errors.New("manual matching assignment is outside selected release layout")
 		}
 	}
-	var release MatchingRelease
-	releases := []MatchingRelease{}
+	var release catalogdb.MatchingRelease
+	releases := []catalogdb.MatchingRelease{}
 	if err := readMatchingReleases(ctx, tx, state.fence.ProviderSourceID, state.fence.ProviderID, []string{selectedProposal.ReleaseID}, &releases); err != nil {
 		return result, state, fmt.Errorf("manual matching: read selected release: %w", err)
 	}
@@ -466,7 +485,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	}
 	digestInput, err := json.Marshal(struct {
 		Header    IncomingMatchEvaluationHeader  `json:"header"`
-		Release   MatchingRelease                `json:"release"`
+		Release   catalogdb.MatchingRelease      `json:"release"`
 		Members   []MatchingManualMember         `json:"members"`
 		Current   manualCurrentState             `json:"current"`
 		Authority IncomingGroupMatchingAuthority `json:"authority"`
@@ -760,7 +779,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		} else if err := reactivateProviderArtistCredits(ctx, tx, state.fence.ProviderID, recordingCredits); err != nil {
 			return fmt.Errorf("apply manual matching: reactivate retained recording artists: %w", err)
 		}
-		trackCreditEvidence, err := json.Marshal(map[string]ProviderFieldEvidence{"normalized_tracks": state.release.FieldEvidence["normalized_tracks"]})
+		trackCreditEvidence, err := json.Marshal(map[string]catalogdb.FieldEvidence{"normalized_tracks": state.release.FieldEvidence["normalized_tracks"]})
 		if err != nil {
 			return err
 		}
@@ -796,31 +815,30 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 			}
 			appliedOverrides[assignment.ProviderTrackID] = true
 		}
-		var workID uuid.UUID
-		if err := tx.NewRaw(`SELECT work_id FROM incoming_match_evaluation_member WHERE group_id=? AND file_member_id=?`, preview.GroupID, assignment.FileMemberID).Scan(ctx, &workID); err != nil {
-			return err
-		}
-		var variants []uuid.UUID
-		if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_work_variant_identity WHERE work_id=? ORDER BY media_variant_id`, workID).Scan(ctx, &variants); err != nil {
-			return err
-		}
-		if len(variants) == 0 {
+		member, ok := state.currentMembers[assignment.FileMemberID]
+		if !ok {
 			return ErrIncomingMatchConflict
 		}
-		metadataResultID, err := sourceWorkMetadataResultID(ctx, tx, workID)
+		var variantID uuid.UUID
+		err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, member.WorkID).Scan(ctx, &variantID)
+		if errors.Is(err, sql.ErrNoRows) || err == nil && len(member.SourceSHA256) != 0 && variantID != member.FileMemberID {
+			return ErrIncomingMatchConflict
+		}
 		if err != nil {
 			return err
 		}
-		for _, variantID := range variants {
-			if err := attachTrackSource(ctx, tx, localTrackID, variantID, materializationAuthority{method: "manual"}, metadataResultID); err != nil {
-				return err
-			}
-			if confirmed != nil {
-				*confirmed = append(*confirmed, manualConfirmedLink{
-					FileMemberID: assignment.FileMemberID, LocalTrackID: localTrackID,
-					MediaVariantID: variantID,
-				})
-			}
+		metadataResultID, err := sourceWorkMetadataResultID(ctx, tx, member.WorkID)
+		if err != nil {
+			return err
+		}
+		if err := attachTrackSource(ctx, tx, localTrackID, variantID, materializationAuthority{method: "manual"}, metadataResultID); err != nil {
+			return err
+		}
+		if confirmed != nil {
+			*confirmed = append(*confirmed, manualConfirmedLink{
+				FileMemberID: assignment.FileMemberID, LocalTrackID: localTrackID,
+				MediaVariantID: variantID,
+			})
 		}
 	}
 	return nil
@@ -842,6 +860,6 @@ func manualMatchingPublicationPositions(ctx context.Context, tx bun.Tx, releaseI
 }
 
 func jsonEvidence(field string, source FrozenFieldSource) json.RawMessage {
-	encoded, _ := json.Marshal(map[string]ProviderFieldEvidence{field: {Authority: source.Authority, FetchOrder: source.FetchOrder}})
+	encoded, _ := json.Marshal(map[string]catalogdb.FieldEvidence{field: {Authority: source.Authority, FetchOrder: source.FetchOrder}})
 	return encoded
 }

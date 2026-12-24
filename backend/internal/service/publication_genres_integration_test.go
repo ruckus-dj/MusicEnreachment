@@ -163,7 +163,7 @@ func TestFirstPublicationPersistsAndPublishesOrderedGenresPostgreSQL(t *testing.
 			}
 		},
 	}
-	testPublicationSourceExecution(t, "Track.flac", true, scenario)
+	testPublicationSourceExecution(t, scenario)
 }
 
 func decodeGenreReferences(t *testing.T, value any) []librarymetadata.GenreReference {

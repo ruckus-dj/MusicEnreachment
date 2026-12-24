@@ -49,6 +49,33 @@ func TestRegisterPublicationWorkspacePostgreSQL(t *testing.T) {
 	}
 	assertPublicationWorkspaceCount(t, f, 0)
 
+	// An operation change committed while the River write waits must
+	// invalidate the registration and roll back its delivery marker.
+	blocker, pid := beginPublicationNamespaceBlocker(t, ctx, f.db)
+	if _, err := blocker.ExecContext(ctx, `UPDATE river_job SET metadata=metadata || '{"external":true}'::jsonb WHERE id=?`, f.guard.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := blocker.ExecContext(ctx, `UPDATE operation SET updated_at=updated_at+interval '1 second' WHERE id=?`, f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := repository.RegisterPublicationWorkspace(ctx, f.guard, PublicationWorkspaceOrdinary, root)
+		done <- err
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, f.db, pid, done)
+	if err := blocker.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("register after concurrent operation change = %v; want conflict", err)
+	}
+	assertPublicationWorkspaceCount(t, f, 0)
+	var milestone string
+	if err := f.db.NewRaw(`SELECT metadata #>> '{melotrove_publication_delivery,milestone}' FROM river_job WHERE id=?`, f.guard.RiverJobID).Scan(ctx, &milestone); err != nil || milestone != "claimed" {
+		t.Fatalf("delivery milestone after conflict = %q, %v", milestone, err)
+	}
+
 	input := publicationInputsFixture(t, "audio")
 	input.SourceAuthorityMode = "manual"
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`,
