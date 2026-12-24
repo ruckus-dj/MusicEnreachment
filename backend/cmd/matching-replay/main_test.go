@@ -24,9 +24,12 @@ func TestReplay(t *testing.T) {
 
 	const input = `{"Sources":[{"ID":"a","Folders":["x"],"File":{"Tags":{"TITLE":[%q]}}}],%s}`
 	const single = `{"ID":"s","Positions":[{"Medium":1,"Ordinal":1,"Track":{"Title":"Song"}}]}`
-	const double = `{"ID":"d","Positions":[
-		{"Medium":2,"Ordinal":1,"Track":{"Title":"Song"}},
-		{"Medium":2,"Ordinal":2,"Track":{"Title":"Jazz"}}]}`
+	const first = `{"Medium":2,"Ordinal":1,"Track":{"Title":"Song"}}`
+	const second = `{"Medium":2,"Ordinal":2,"Track":{"Title":"Jazz"}}`
+	const double = `{"ID":"d","Positions":[` + first + `,` + second + `]}`
+	const reversed = `{"ID":"d","Positions":[` + second + `,` + first + `]}`
+	const repeated = `"Fallback":[[` + double + `],[` + reversed + `]]`
+	acoustic := strings.Replace(`"Artist":[`+single+`]`, `"Track"`, `"AcousticByFile":{"a":%s},"Track"`, 1)
 	const artist = `"Artist":[` + single + `,` + double + `]`
 	const fallback = `"Fallback":[[` + single + `],[` + double + `]]`
 
@@ -38,6 +41,9 @@ func TestReplay(t *testing.T) {
 		want               *experimentOutput
 	}{
 		{"artist single", "Song", artist, song},
+		{"null acoustic", "Song", fmt.Sprintf(acoustic, "null"), song},
+		{"zero acoustic", "Song", fmt.Sprintf(acoustic, "0"), nil},
+		{"fallback reordered", "Jazz", repeated, jazz},
 		{"artist double", "Jazz", artist, jazz},
 		{"fallback earlier best", "Song", fallback, song},
 		{"fallback later match", "Jazz", fallback, jazz},
@@ -60,9 +66,11 @@ func TestReplay(t *testing.T) {
 	}
 
 	conflict := strings.Replace(fallback, `"ID":"d"`, `"ID":"s"`, 1)
-	for _, invalid := range []string{fmt.Sprintf(input, "Song", artist) + " {}", fmt.Sprintf(input, "Song", conflict)} {
+	for _, invalid := range []string{fmt.Sprintf(input, "Song", artist) + " {}", fmt.Sprintf(input, "Song", conflict),
+		fmt.Sprintf(input, "Jazz", strings.Replace(repeated, "Jazz", "Blues", 1)),
+	} {
 		var out bytes.Buffer
-		if runExperiment(strings.NewReader(invalid), &out) == 0 || out.Len() != 0 {
+		if runExperiment(strings.NewReader(invalid), &out) != 1 || out.Len() != 0 {
 			t.Fatalf("unexpected result for invalid input: %s", &out)
 		}
 	}
