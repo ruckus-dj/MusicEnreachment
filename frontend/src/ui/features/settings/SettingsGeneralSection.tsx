@@ -39,10 +39,6 @@ const english = {
   matchingThresholdInvalid: "Enter a number from 0 to 1.",
   matchingThresholdDirty: "Matching threshold has an unsaved change.",
   saveMatchingThreshold: "Save matching threshold",
-  calculateSha: "Calculate SHA-256",
-  shaHint: "This setting applies to future analyses.",
-  shaDetails:
-    "Changing it does not delete saved results or start a bulk recalculation.",
   logLevel: "Log level",
   detailsLabel: "Details",
   sourceDeletionTitle: "Source deletion",
@@ -63,8 +59,6 @@ const english = {
   unsavedChanges: "There are unsaved changes.",
   publicationFormatLabel: "publication format",
   logLevelLabel: "log level",
-  enabled: "enabled",
-  disabled: "disabled",
   saveFailed: "Could not save {label}: {value}.",
   saveUnconfirmed:
     "The server accepted {label} ({value}), but reading it for confirmation failed.",
@@ -96,10 +90,6 @@ const russian: SettingsGeneralCopy = {
   matchingThresholdInvalid: "Введите число от 0 до 1.",
   matchingThresholdDirty: "Есть несохранённое изменение порога сопоставления.",
   saveMatchingThreshold: "Сохранить порог сопоставления",
-  calculateSha: "Вычислять SHA-256",
-  shaHint: "Настройка применяется к последующим анализам.",
-  shaDetails:
-    "Её изменение не удаляет сохранённые результаты и не запускает массовый пересчёт.",
   logLevel: "Уровень журнала",
   detailsLabel: "Подробнее",
   sourceDeletionTitle: "Удаление исходников",
@@ -118,8 +108,6 @@ const russian: SettingsGeneralCopy = {
   unsavedChanges: "Есть несохранённые изменения.",
   publicationFormatLabel: "формат публикации",
   logLevelLabel: "уровень журнала",
-  enabled: "включено",
-  disabled: "выключено",
   saveFailed: "Не удалось сохранить {label}: {value}.",
   saveUnconfirmed:
     "Значение {label} ({value}) принято сервером, но чтение для подтверждения не удалось.",
@@ -154,17 +142,14 @@ function failureValueText(
 ): string {
   if (attempt.setting === "publicationFormat")
     return copy[formatLabelKeys[attempt.value]];
-  if (attempt.setting === "sha256")
-    return attempt.value ? copy.enabled : copy.disabled;
   return attempt.value;
 }
 
 function failureLabelText(
   copy: SettingsGeneralCopy,
-  setting: SettingsGeneralFailureSetting,
+  setting: SettingsGeneralAttemptedValue["setting"],
 ): string {
   if (setting === "publicationFormat") return copy.publicationFormatLabel;
-  if (setting === "sha256") return "SHA-256";
   return copy.logLevelLabel;
 }
 
@@ -201,16 +186,10 @@ export type SettingsGeneralLocale = "en" | "ru";
 
 type SettingsGeneralFormat = "source" | "mka" | "m4a";
 
-type SettingsGeneralFailureSetting =
-  | "publicationFormat"
-  | "sha256"
-  | "logLevel";
-
 export type SettingsGeneralFailurePhase = "write" | "confirm";
 
 export type SettingsGeneralAttemptedValue =
   | { setting: "publicationFormat"; value: SettingsGeneralFormat }
-  | { setting: "sha256"; value: boolean }
   | { setting: "logLevel"; value: string };
 
 export interface SettingsGeneralFailureModel {
@@ -245,11 +224,6 @@ export interface SettingsGeneralThresholdModel {
   onSave: () => void;
 }
 
-export interface SettingsGeneralSha256Model {
-  enabled: boolean;
-  onChange: (enabled: boolean) => void;
-}
-
 export interface SettingsGeneralLogLevelModel {
   value: string;
   onChange: (value: string) => void;
@@ -272,7 +246,6 @@ export interface SettingsGeneralModel {
   format: SettingsGeneralFormatModel;
   concurrency: SettingsGeneralConcurrencyModel;
   matchingThreshold: SettingsGeneralThresholdModel;
-  sha256: SettingsGeneralSha256Model;
   logLevel: SettingsGeneralLogLevelModel;
   cleanup: SettingsGeneralCleanupModel;
   albumCompletion: SettingsGeneralAlbumCompletionModel;
@@ -400,7 +373,7 @@ export function SettingsGeneralSection({
               <p className="m-0">{copy.concurrencyDirty}</p>
             )}
             <AppButton
-              className="justify-self-start"
+              className="justify-self-start whitespace-normal"
               isDisabled={model.concurrency.saveDisabled}
               onPress={model.concurrency.onSave}
             >
@@ -451,23 +424,12 @@ export function SettingsGeneralSection({
               <p className="m-0">{copy.matchingThresholdDirty}</p>
             )}
             <AppButton
-              className="justify-self-start"
+              className="justify-self-start whitespace-normal"
               isDisabled={model.matchingThreshold.saveDisabled}
               onPress={model.matchingThreshold.onSave}
             >
               {copy.saveMatchingThreshold}
             </AppButton>
-          </div>
-          <div className={sectionStyles.column}>
-            <AppSwitch
-              label={copy.calculateSha}
-              description={copy.shaHint}
-              isSelected={model.sha256.enabled}
-              onChange={model.sha256.onChange}
-            />
-            <SettingsHelpDetails label={copy.detailsLabel}>
-              <p>{copy.shaDetails}</p>
-            </SettingsHelpDetails>
           </div>
           <Select
             selectedKey={model.logLevel.value}

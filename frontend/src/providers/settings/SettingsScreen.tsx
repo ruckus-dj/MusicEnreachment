@@ -16,7 +16,6 @@ import {
   updateLrclibSetting,
   updateMusicbrainzSettings,
   updateSettings,
-  updateSha256Setting,
 } from "../../api/generated/client";
 import type {
   BackgroundLoadSettings,
@@ -124,7 +123,7 @@ type MovePlan = {
   requestRevision: number;
   plan: MovePreflightBody;
 };
-type GeneralSettingKey = "publicationFormat" | "sha256" | "logLevel";
+type GeneralSettingKey = "publicationFormat" | "logLevel";
 type ConflictGroup =
   | "concurrency"
   | "matchingThreshold"
@@ -148,10 +147,7 @@ type GeneralFailurePhase = "write" | "confirm";
 type GeneralSettingFailure = {
   revision: number;
   phase: GeneralFailurePhase;
-  value:
-    | UpdateSettingsBodyPublicationFormat
-    | boolean
-    | UpdateLogLevelBodyLevel;
+  value: UpdateSettingsBodyPublicationFormat | UpdateLogLevelBodyLevel;
 };
 type MusicBrainzSavedSnapshot = {
   mode: UpdateMusicBrainzBodyMode;
@@ -762,7 +758,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     })(),
   );
   const lrclib = useSectionDraft<boolean>();
-  const sha256 = useSectionDraft<boolean>();
   const logLevel = useSectionDraft<UpdateLogLevelBodyLevel>();
   const settingsQueue = useRef<Promise<void>>(Promise.resolve());
   const [selectedRelease, setSelectedRelease] = useState<
@@ -924,7 +919,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
         metadataInterval: String(settings.musicbrainz_metadata_ttl_hours),
       });
       lrclib.sync(settings.lrclib_enabled);
-      sha256.sync(settings.sha256_enabled);
       logLevel.sync(settings.log_level as UpdateLogLevelBodyLevel);
       const moveDirectoryDirty =
         moveDirectoryBaseline.current !== undefined &&
@@ -957,7 +951,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
       matchingThreshold.sync,
       musicBrainz.sync,
       lrclib.sync,
-      sha256.sync,
       logLevel.sync,
       invalidateMovePlan,
     ],
@@ -1878,33 +1871,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     return (await attempt) ?? { status: "failed", group: "workDirectory" };
   }
 
-  function saveSha256(enabled: boolean) {
-    sha256.update(enabled);
-    clearGeneralFailure("sha256");
-    void mutateGeneral(
-      (savedDraft) =>
-        updateSha256Setting({
-          enabled: savedDraft.value ?? state?.settings.sha256_enabled ?? true,
-        }),
-      204,
-      settingsNotice("shaSaved"),
-      sha256.capture,
-      (fresh, revision) =>
-        sha256.acknowledge(fresh.settings.sha256_enabled, revision),
-      sha256.beginSave,
-      sha256.endSave,
-      (savedDraft, phase) =>
-        recordGeneralFailure(
-          "sha256",
-          savedDraft.revision,
-          savedDraft.value ?? enabled,
-          phase,
-          sha256.capture().revision,
-        ),
-      (savedDraft) => sha256.capture().revision === savedDraft.revision,
-    );
-  }
-
   function savePublicationRemoveSources(enabled: boolean) {
     publicationRemoveSources.update(enabled);
     const savedDraft = publicationRemoveSources.capture();
@@ -2038,29 +2004,25 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
   }
 
   function generalFailurePresentations(): SettingsGeneralFailureModel[] {
-    return (["publicationFormat", "sha256", "logLevel"] as const).flatMap(
-      (setting) => {
-        const failure = generalFailures[setting];
-        if (!failure) return [];
-        const attempt: SettingsGeneralFailureModel["attempt"] =
-          setting === "publicationFormat"
-            ? {
-                setting,
-                value: failure.value as UpdateSettingsBodyPublicationFormat,
-              }
-            : setting === "sha256"
-              ? { setting, value: failure.value as boolean }
-              : { setting, value: String(failure.value) };
-        return [
-          {
-            phase: failure.phase,
-            attempt,
-            disabled: effectiveBusy,
-            onAction: () => retryGeneralFailure(setting),
-          },
-        ];
-      },
-    );
+    return (["publicationFormat", "logLevel"] as const).flatMap((setting) => {
+      const failure = generalFailures[setting];
+      if (!failure) return [];
+      const attempt: SettingsGeneralFailureModel["attempt"] =
+        setting === "publicationFormat"
+          ? {
+              setting,
+              value: failure.value as UpdateSettingsBodyPublicationFormat,
+            }
+          : { setting, value: failure.value };
+      return [
+        {
+          phase: failure.phase,
+          attempt,
+          disabled: effectiveBusy,
+          onAction: () => retryGeneralFailure(setting),
+        },
+      ];
+    });
   }
 
   function retryGeneralFailure(setting: GeneralSettingKey) {
@@ -2070,8 +2032,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
       switch (setting) {
         case "publicationFormat":
           return publicationFormat.capture().revision;
-        case "sha256":
-          return sha256.capture().revision;
         case "logLevel":
           return logLevel.capture().revision;
       }
@@ -2086,9 +2046,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
           savePublicationFormat(
             failure.value as UpdateSettingsBodyPublicationFormat,
           );
-          return;
-        case "sha256":
-          saveSha256(failure.value as boolean);
           return;
         case "logLevel":
           saveLogLevel(failure.value as UpdateLogLevelBodyLevel);
@@ -2131,9 +2088,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
             publicationFormat.acknowledge(confirmed, failure.revision);
             break;
           }
-          case "sha256":
-            sha256.acknowledge(fresh.settings.sha256_enabled, failure.revision);
-            break;
           case "logLevel":
             logLevel.acknowledge(
               fresh.settings.log_level as UpdateLogLevelBodyLevel,
@@ -3658,10 +3612,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                     !matchingThreshold.value,
                   onChange: matchingThreshold.update,
                   onSave: saveMatchingThreshold,
-                },
-                sha256: {
-                  enabled: sha256.value ?? state.settings.sha256_enabled,
-                  onChange: saveSha256,
                 },
                 logLevel: {
                   value: logLevel.value ?? "info",

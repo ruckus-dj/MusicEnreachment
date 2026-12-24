@@ -391,6 +391,14 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+async function applyDebugLogLevel() {
+  fireEvent.click(screen.getByRole("button", { name: /Уровень журнала/ }));
+  fireEvent.click(await screen.findByRole("option", { name: "debug" }));
+  expect(
+    await screen.findByText("Уровень журнала применён."),
+  ).toBeInTheDocument();
+}
+
 describe("SettingsScreen", () => {
   it("keeps a rejected AcoustID draft but clears it after an accepted write even if refresh fails", async () => {
     let acceptKey = false;
@@ -1301,49 +1309,6 @@ describe("SettingsScreen", () => {
     ).toHaveValue("/srv/music");
   });
 
-  it("saves an explicit false SHA-256 value, waits for the save, then refreshes server state", async () => {
-    let enabled = true;
-    let releaseSave!: () => void;
-    const saveReady = new Promise<void>((resolve) => {
-      releaseSave = resolve;
-    });
-    const saved = vi.fn(async ({ request }: { request: Request }) => {
-      await saveReady;
-      const body = await request.json();
-      expect(body).toEqual({ enabled: false });
-      enabled = false;
-      return new HttpResponse(null, { status: 204 });
-    });
-    const reads = vi.fn(() =>
-      json({
-        ...settings,
-        settings: { ...settings.settings, sha256_enabled: enabled },
-      }),
-    );
-    server.use(
-      http.put("/api/settings/sha256", saved),
-      http.get("/api/settings", reads),
-    );
-    renderSettings();
-    await selectSettingsTab("Общие");
-    const toggle = await screen.findByLabelText("Вычислять SHA-256");
-    const response = nextResponseFor("/api/settings/sha256", "PUT");
-    fireEvent.click(toggle);
-    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
-    expect(screen.getByText("Выполняется запрос…")).toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Сохранить SHA-256" }),
-    ).not.toBeInTheDocument();
-    releaseSave();
-    await response;
-    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(reads).toHaveBeenCalledTimes(2));
-    await waitFor(() => expect(toggle).not.toBeChecked());
-    expect(
-      screen.getByText("Настройка SHA-256 сохранена."),
-    ).toBeInTheDocument();
-  });
-
   it("autosaves publication format and log level without saving an unrelated concurrency draft", async () => {
     let publicationFormat = "mka";
     let publicationRemoveSources = false;
@@ -1450,6 +1415,7 @@ describe("SettingsScreen", () => {
             publication_remove_sources: publicationRemoveSources,
             publication_auto_complete_albums: publicationAutoCompleteAlbums,
             lrclib_enabled: lrclibEnabled,
+            sha256_enabled: false,
             log_level: logLevel,
             musicbrainz_mode: musicBrainz.mode,
             musicbrainz_base_url: musicBrainz.baseURL,
@@ -1493,13 +1459,12 @@ describe("SettingsScreen", () => {
       await screen.findByText("Формат публикации сохранён."),
     ).toBeInTheDocument();
     expect(concurrency).toHaveValue("8 invalid");
-    const shaCheckbox = screen.getByLabelText("Вычислять SHA-256");
-    expect(shaCheckbox).toHaveAccessibleDescription(
-      /Настройка применяется к последующим анализам/,
-    );
+    expect(screen.queryByLabelText(/SHA-256/i)).not.toBeInTheDocument();
     expect(
-      screen.getByText(/Настройка применяется к последующим анализам/),
-    ).toBeInTheDocument();
+      screen.queryByText(
+        /SHA-256|Настройка применяется к последующим анализам/i,
+      ),
+    ).not.toBeInTheDocument();
     const concurrencyDescriptionIds =
       concurrency.getAttribute("aria-describedby")?.split(/\s+/) ?? [];
     expect(concurrencyDescriptionIds).toEqual(
@@ -1586,49 +1551,6 @@ describe("SettingsScreen", () => {
       "invalid delay",
     );
   }, 15_000);
-
-  it("retries an explicit false SHA-256 value without requiring a different toggle selection", async () => {
-    let fail = true;
-    let enabled = true;
-    const bodies: unknown[] = [];
-    const writes = vi.fn(async ({ request }: { request: Request }) => {
-      const body = (await request.json()) as { enabled: boolean };
-      bodies.push(body);
-      if (fail)
-        return HttpResponse.json(
-          { message: "temporarily unavailable" },
-          { status: 500 },
-        );
-      enabled = body.enabled;
-      return new HttpResponse(null, { status: 204 });
-    });
-    server.use(
-      http.put("/api/settings/sha256", writes),
-      http.get("/api/settings", () =>
-        json({
-          ...settings,
-          settings: { ...settings.settings, sha256_enabled: enabled },
-        }),
-      ),
-    );
-    renderSettings();
-    await selectSettingsTab("Общие");
-    const toggle = await screen.findByLabelText("Вычислять SHA-256");
-    fireEvent.click(toggle);
-    await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
-    expect(toggle).not.toBeChecked();
-    expect(screen.getByRole("alert")).toBeInTheDocument();
-
-    fail = false;
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Повторить сохранение: SHA-256 (выключено)",
-      }),
-    );
-    await waitFor(() => expect(writes).toHaveBeenCalledTimes(2));
-    expect(bodies).toEqual([{ enabled: false }, { enabled: false }]);
-    expect(toggle).not.toBeChecked();
-  });
 
   it("offers a retry for a failed publication-format write using the captured value", async () => {
     let fail = true;
@@ -1794,7 +1716,7 @@ describe("SettingsScreen", () => {
 
   it("keeps numeric saves gated until concurrent general autosaves and their reads finish", async () => {
     let sourceConcurrency = 4;
-    let shaEnabled = true;
+    let logLevel = "info";
     let releaseFirstSave!: () => void;
     const firstSaveReady = new Promise<void>((resolve) => {
       releaseFirstSave = resolve;
@@ -1810,21 +1732,20 @@ describe("SettingsScreen", () => {
         sourceConcurrency = body.source_file_concurrency;
       return new HttpResponse(null, { status: 204 });
     });
-    const shaWrites = vi.fn(async ({ request }: { request: Request }) => {
-      expect(await request.json()).toEqual({ enabled: false });
-      shaEnabled = false;
+    const logWrites = () => {
+      logLevel = "debug";
       return new HttpResponse(null, { status: 204 });
-    });
+    };
     server.use(
       http.put("/api/settings/runtime", runtimeWrites),
-      http.put("/api/settings/sha256", shaWrites),
+      http.put("/api/settings/log-level", logWrites),
       http.get("/api/settings", () =>
         json({
           ...settings,
           settings: {
             ...settings.settings,
             source_file_concurrency: sourceConcurrency,
-            sha256_enabled: shaEnabled,
+            log_level: logLevel,
           },
         }),
       ),
@@ -1839,13 +1760,7 @@ describe("SettingsScreen", () => {
     fireEvent.click(saveConcurrency);
     await waitFor(() => expect(runtimeWrites).toHaveBeenCalledTimes(1));
 
-    fireEvent.click(screen.getByLabelText("Вычислять SHA-256"));
-    await waitFor(() => expect(shaWrites).toHaveBeenCalledTimes(1));
-    await waitFor(() =>
-      expect(
-        screen.getByText("Настройка SHA-256 сохранена."),
-      ).toBeInTheDocument(),
-    );
+    await applyDebugLogLevel();
     expect(saveConcurrency).toBeDisabled();
     fireEvent.click(saveConcurrency);
     expect(runtimeWrites).toHaveBeenCalledTimes(1);
@@ -2125,14 +2040,24 @@ describe("SettingsScreen", () => {
 
   it("isolates a background load read failure and retries the section", async () => {
     let backgroundUnavailable = true;
-    const shaWrites = vi.fn(() => new HttpResponse(null, { status: 204 }));
+    let logLevel = "info";
+    const logWrites = () => {
+      logLevel = "debug";
+      return new HttpResponse(null, { status: 204 });
+    };
     server.use(
       http.get("/api/settings/background-load", () =>
         backgroundUnavailable
           ? HttpResponse.json({ detail: "unavailable" }, { status: 503 })
           : json(backgroundLoad),
       ),
-      http.put("/api/settings/sha256", shaWrites),
+      http.put("/api/settings/log-level", logWrites),
+      http.get("/api/settings", () =>
+        json({
+          ...settings,
+          settings: { ...settings.settings, log_level: logLevel },
+        }),
+      ),
     );
     renderSettings();
     await selectSettingsTab("Общие");
@@ -2144,11 +2069,7 @@ describe("SettingsScreen", () => {
       screen.queryByText(/Не удалось загрузить настройки и состояние сервера:/),
     ).toBeNull();
 
-    fireEvent.click(screen.getByLabelText("Вычислять SHA-256"));
-    await waitFor(() => expect(shaWrites).toHaveBeenCalledTimes(1));
-    expect(
-      await screen.findByText("Настройка SHA-256 сохранена."),
-    ).toBeInTheDocument();
+    await applyDebugLogLevel();
 
     backgroundUnavailable = false;
     fireEvent.click(screen.getByRole("button", { name: "Повторить загрузку" }));

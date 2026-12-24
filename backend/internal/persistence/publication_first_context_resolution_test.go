@@ -289,6 +289,17 @@ func TestFirstPublicationLinkedProviderArtistGenresUseLocalMetadataBinding(t *te
 	if err != nil || explicitEmpty || !reflect.DeepEqual(got, []librarymetadata.GenreReference{localGenre}) {
 		t.Fatalf("local artist metadata genres = %#v, explicit empty %v, error %v; want local genre", got, explicitEmpty, err)
 	}
+	// An unbound credit still contributes in order, even when the bound artist is cleared.
+	providerArtists = append([]firstPublicationLinkedProviderArtist{{ID: uuid.New(), Genres: []librarymetadata.GenreReference{providerGenre}}}, providerArtists...)
+	got, explicitEmpty, err = firstPublicationLinkedProviderArtistGenreUnion(artists, providerArtists)
+	if err != nil || explicitEmpty || !reflect.DeepEqual(got, []librarymetadata.GenreReference{providerGenre, localGenre}) {
+		t.Fatalf("credit order: genres=%v empty=%v err=%v", got, explicitEmpty, err)
+	}
+	artists[0].Metadata.Desired["genre"] = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+	got, explicitEmpty, err = firstPublicationLinkedProviderArtistGenreUnion(artists, providerArtists)
+	if err != nil || explicitEmpty || !reflect.DeepEqual(got, []librarymetadata.GenreReference{providerGenre}) {
+		t.Fatalf("shared genre after clear: genres=%v empty=%v err=%v", got, explicitEmpty, err)
+	}
 }
 
 func resolutionGenreReferences(genres ...librarymetadata.GenreReference) librarymetadata.FieldValue {
