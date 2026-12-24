@@ -229,7 +229,7 @@ const scanPipelineScanMatchingWorkloadSQL = `
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_request_buckets
 		UNION ALL SELECT 'matching',bucket FROM matching_workload_recheck_buckets
 		UNION ALL SELECT 'matching','unknown' FROM matching_runs run
-			WHERE NOT EXISTS (SELECT 1 FROM operation op WHERE op.id=run.run_id)
+			WHERE NOT EXISTS (SELECT 1 FROM lineage_operations op WHERE op.id=run.run_id)
 	)`
 
 const scanPipelineScanWorkloadJoins = `

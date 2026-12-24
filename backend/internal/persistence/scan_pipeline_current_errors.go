@@ -201,7 +201,7 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	CROSS JOIN LATERAL (
 		SELECT count(*) AS total,
 			EXISTS (SELECT 1 FROM matching_runs run WHERE run.scan_operation_id=scan.scan_operation_id AND run.scan_attempt=scan.scan_attempt
-				AND NOT EXISTS (SELECT 1 FROM operation op WHERE op.id=run.run_id))
+				AND NOT EXISTS (SELECT 1 FROM lineage_operations op WHERE op.id=run.run_id))
 			OR (COALESCE((scan.result->'Matching'->>'ManualRequired')::int,0)>0 AND NOT EXISTS (
 				SELECT 1 FROM matching_manual_origins origin
 				WHERE origin.scan_operation_id=scan.scan_operation_id AND origin.scan_attempt=scan.scan_attempt)) AS unmeasured
