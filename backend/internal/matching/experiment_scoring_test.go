@@ -33,29 +33,6 @@ type experimentScore struct {
 	Weight int // zero means no comparable data
 }
 
-type weightedMean struct {
-	sum    float64
-	weight int
-}
-
-func (m *weightedMean) add(value float64, weight int) {
-	m.sum += value * float64(weight)
-	m.weight += weight
-}
-
-func (m *weightedMean) factor(f MatchingFactor, weight int) {
-	if f.State == MatchingFactorAvailable {
-		m.add(f.Value, weight)
-	}
-}
-
-func (m weightedMean) score() experimentScore {
-	if m.weight == 0 {
-		return experimentScore{}
-	}
-	return experimentScore{Value: max(0, m.sum/float64(m.weight)), Weight: m.weight}
-}
-
 func artistFactor(component MatchingComponent, source []string, credits []domain.ArtistCredit) (MatchingFactor, error) {
 	var signature strings.Builder
 	var names []string
@@ -123,14 +100,16 @@ func scoreTrack(file experimentFile, track experimentTrack) (experimentScore, er
 	}
 	number, _ := PositionAndTotal(tags["TRACKNUMBER"], nil)
 	disc, _ := PositionAndTotal(tags["DISCNUMBER"], nil)
-	var mean weightedMean
+	var mean albumMean
 	mean.factor(title, 4)
 	mean.factor(artist, 4)
 	mean.factor(acoustic, 4)
 	mean.factor(matchingDurationFactor(MatchingRecordingDuration, file.Duration, duration), 2)
 	mean.factor(matchingPositionFactor(MatchingTrackNumber, number, track.Number, "track"), 2)
 	mean.factor(matchingPositionFactor(MatchingDiscNumber, disc, track.Disc, "disc"), 1)
-	return mean.score(), nil
+	score := mean.score()
+	score.Value = max(0, score.Value)
+	return score, nil
 }
 
 type albumFile struct {
@@ -156,7 +135,7 @@ func releaseYear(dates []string) *int {
 	return nil
 }
 
-// Accumulate album factors exactly so repeated equal inputs cannot drift
+// Accumulate track and album factors exactly so repeated equal inputs cannot drift
 // below the inclusive threshold. Round once per resulting mean.
 type albumMean struct {
 	sum    big.Rat
