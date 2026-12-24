@@ -45,9 +45,7 @@ type experimentOutput struct {
 
 func runExperiment(input io.Reader, output io.Writer) int {
 	var in experimentInput
-	decoder := json.NewDecoder(input)
-	decoder.DisallowUnknownFields()
-	if decoder.Decode(&in) != nil || decoder.Decode(new(any)) != io.EOF {
+	if !decodeInput(input, &in) {
 		return 1
 	}
 	threshold := matching.TrialThreshold
@@ -92,7 +90,7 @@ func (in experimentInput) catalog() (*service.IdentificationTrial, bool) {
 		stages = [][]experimentRelease{in.Artist}
 	}
 	trial := &service.IdentificationTrial{Sources: in.Sources}
-	for i, stage := range append(stages, in.Additional) {
+	for i, stage := range append(slices.Clip(stages), in.Additional) {
 		if stage == nil && i < len(stages) {
 			return nil, false
 		}

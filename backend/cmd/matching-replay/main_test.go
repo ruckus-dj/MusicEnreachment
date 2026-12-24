@@ -96,4 +96,206 @@ func TestReplay(t *testing.T) {
 			t.Fatalf("unexpected result for invalid input: %s", &out)
 		}
 	}
+
+	const otherEdition = "33333333-3333-4333-8333-333333333333"
+	const otherRec = "44444444-4444-4444-8444-444444444444"
+	const otherCard = `{"ID":"` + otherEdition + `","Positions":[
+		{"Medium":2,"Ordinal":1,"RecordingMBID":"55555555-5555-4555-8555-555555555555","Track":{"Title":"Blues"}},
+		{"Medium":2,"Ordinal":2,"RecordingMBID":"` + otherRec + `","Track":{"Title":"Song"}}]}`
+	full := modeTotals{Automatic: 1, Full: 1}
+	for _, route := range []string{"artist", "fallback split"} {
+		t.Run(route, func(t *testing.T) {
+			v := sourceVersion{SHA256: strings.Repeat("a", 64), Version: "v1", AcceptedProbe: "probe"}
+			pos := assignment{Edition: edition, Recording: rec, Medium: 1, Ordinal: 1}
+			row := comparison{
+				Control: control{
+					Origin: "synthetic", Group: "group", Revision: "2ebb4929", Parameters: "default", Complete: true, Execution: &cost{},
+					PositionCounts: map[string]int{edition: 1}, Versions: map[string]sourceVersion{"a": v},
+					A: map[string]observation{"a": {
+						Selected: &pos, Stage: 1, Apply: "done", Publish: "done",
+						Current: &publication{
+							Position: pos, SourceSHA256: v.SHA256, AcceptedProbe: v.AcceptedProbe,
+							CatalogPolicy: "policy", MetadataEdition: edition, Generation: "g1", OutputSHA256: strings.Repeat("f", 64),
+						},
+					}},
+				},
+				Complete: true, Lookup: &cost{}, Expansion: &cost{}, Additional: []experimentRelease{}, AdditionalCounts: map[string]int{},
+			}
+			decode := func(data string, dst any) {
+				t.Helper()
+				if err := json.Unmarshal([]byte(data), dst); err != nil {
+					t.Fatal(err)
+				}
+			}
+			in := &row.Control.Input
+			decode(fmt.Sprintf(input, "Song", `"Artist":[`+card+`],"Threshold":0.7`), in)
+			var other experimentRelease
+			decode(otherCard, &other)
+			if route == "artist" {
+				// Zero removes the single in C. Only D can then select the double.
+				// Without scoring, the single still wins on coverage.
+				row.AdditionalCounts[otherEdition] = 2
+				row.Additional = append(row.Additional, other)
+				decode(`[{"FileID":"a","State":"ready","Candidates":[{`+recording+`,"Score":0},
+					{"ReleaseIDs":[{"Namespace":"musicbrainz","ID":"`+otherEdition+`"}]}]}]`, &row.Identification)
+				changed := changes{Recording: 1, Edition: 1, Position: 1}
+				checkComparison(t, row, map[string]modeTotals{
+					"A": full, "B": full, "C": {Manual: 1}, "D": full, "DWithoutScore": full,
+				}, map[string]changes{
+					"B>C": {Lost: 1}, "A>C": {Lost: 1}, "C>D": {Gained: 1}, "A>D": changed, "DWithoutScore>D": changed,
+				})
+				return
+			}
+
+			// A fills both positions before matching the remaining file on a second pass.
+			firstCard := &in.Artist[0]
+			firstCard.Positions = append(firstCard.Positions, other.Positions[0])
+			row.Control.PositionCounts[edition] = 2
+			row.Control.PositionCounts[otherEdition] = 2
+			row.Control.Mixed = true
+			other.Positions[1].Track.Title = "Jazz"
+			in.Fallback = [][]experimentRelease{in.Artist, {other}}
+			in.Artist = nil
+			in.Sources = append(in.Sources, in.Sources[0], in.Sources[0])
+			in.Sources[1].ID = "b"
+			in.Sources[1].File.Tags = map[string][]string{"TITLE": {"Jazz"}}
+			row.Control.Versions["b"] = sourceVersion{SHA256: strings.Repeat("b", 64), Version: "v2", AcceptedProbe: "probe2"}
+			row.Control.A["b"] = observation{
+				Selected: &assignment{Edition: otherEdition, Recording: otherRec, Medium: 2, Ordinal: 2},
+				Stage:    2, Pass: 1, Apply: "none", Publish: "none",
+			}
+			in.Sources[2].ID = "c"
+			in.Sources[2].File.Tags = map[string][]string{"TITLE": {"Blues"}}
+			row.Control.Versions["c"] = sourceVersion{SHA256: strings.Repeat("c", 64), Version: "v3", AcceptedProbe: "probe3"}
+			row.Control.A["c"] = observation{Selected: &assignment{Edition: edition, Recording: other.Positions[0].RecordingMBID, Medium: 2, Ordinal: 1}, Stage: 1, Apply: "done", Publish: "none"}
+			row.Identification = []identification{{FileID: "a", State: "ready"}, {FileID: "b", State: "ready"}, {FileID: "c", State: "ready"}}
+			partial := modeTotals{Automatic: 2, Partial: 1, Manual: 1}
+			loss := changes{Lost: 1, LostFromLaterPasses: 1}
+			checkComparison(t, row, map[string]modeTotals{
+				"A": {Automatic: 3, Full: 1}, "B": partial, "C": partial, "D": partial, "DWithoutScore": partial,
+			}, map[string]changes{"A>B": loss, "A>C": loss, "A>D": loss, "A>DWithoutScore": loss})
+		})
+	}
+}
+
+func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTotals, wantChanges map[string]changes) {
+	t.Helper()
+	marshal := func(v any) *bytes.Reader {
+		t.Helper()
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return bytes.NewReader(data)
+	}
+	var out bytes.Buffer
+	if code := runSeal(marshal(row.Control), &out); code != 0 {
+		t.Fatalf("seal exit %d: %s", code, &out)
+	}
+	if err := json.Unmarshal(out.Bytes(), &row.Seal); err != nil || len(row.Seal) != 64 {
+		t.Fatalf("invalid seal %q: %v", out.String(), err)
+	}
+	for i := range row.Identification {
+		row.Identification[i].Source = row.Control.Versions[row.Identification[i].FileID]
+	}
+	out.Reset()
+	if runFreeze(marshal(row), &out) != 0 || json.Unmarshal(out.Bytes(), &row.PreparedSeal) != nil {
+		t.Fatal("freeze")
+	}
+	compare := func() comparisonReport {
+		t.Helper()
+		out.Reset()
+		if code := runComparison(marshal([]comparison{row}), &out); code != 0 {
+			t.Fatalf("comparison exit %d: %s", code, &out)
+		}
+		var got comparisonReport
+		if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	got := compare()
+	if got.ReplayErrors != 0 || got.Compared != 1 || got.NotComparable != 0 || got.Published != 1 {
+		t.Fatalf("unexpected comparison counts: %s", &out)
+	}
+	for mode, want := range wantModes {
+		m := got.Modes[mode]
+		if m == nil || m.Automatic != want.Automatic || m.Full != want.Full || m.Partial != want.Partial || m.Manual != want.Manual {
+			t.Fatalf("mode %s: got %+v, want %+v", mode, m, want)
+		}
+	}
+	for _, pair := range []string{"A>B", "B>C", "C>D", "B>DWithoutScore", "DWithoutScore>D", "A>C", "A>D", "A>DWithoutScore"} {
+		if diff := got.Changes[pair]; diff == nil || *diff != wantChanges[pair] {
+			t.Fatalf("%s: got %+v, want %+v", pair, diff, wantChanges[pair])
+		}
+	}
+
+	if row.Control.Mixed {
+		if got.Applied != 2 || got.Fallback != 1 || got.Mixed != 1 || got.SplitAssignments != 1 || got.Changes["A>AFirstPass"].Lost != 1 || *got.Changes["AFirstPass>B"] != (changes{}) {
+			t.Fatalf("unexpected split counts: %s", &out)
+		}
+		// Disjoint folders allow copies on one position only without a remainder.
+		row.Control.Input.Sources[2].Folders = []string{"y"}
+		second := row.Control.A["c"]
+		copyA := row.Control.A["a"]
+		copyA.Publish = "none"
+		copyA.Current = nil
+		row.Control.A["c"] = copyA
+		if row.Control.valid() {
+			t.Fatal("incomplete split accepted")
+		}
+		row.Control.A["b"] = second
+		if !row.Control.valid() {
+			t.Fatal("disjoint copies rejected")
+		}
+		return
+	}
+	if got.Applied != 1 || got.Artist != 1 {
+		t.Fatalf("unexpected artist counts: %s", &out)
+	}
+	excluded := func(reason string) {
+		t.Helper()
+		r := compare()
+		if r.NotComparable != 1 || r.Excluded[reason] != 1 || r.Compared != 0 || r.ReplayErrors != 0 {
+			t.Fatalf("expected exclusion %s: %s", reason, &out)
+		}
+		for pair, diff := range r.Changes {
+			if *diff != (changes{}) {
+				t.Fatalf("excluded input affected %s: %+v", pair, diff)
+			}
+		}
+	}
+	row.AdditionalCounts[row.Additional[0].ID] = 3
+	excluded("additional_cards")
+	row.AdditionalCounts[row.Additional[0].ID] = 2
+	row.Lookup.Errors = 1
+	row.Identification[0].State = "private-input"
+	excluded("identification_invalid")
+	if strings.Contains(out.String(), "private-input") {
+		t.Fatal("untrusted state in aggregate")
+	}
+	if r := compare(); r.ExcludedCosts.Lookup.Errors != 1 || r.Lookup.Errors != 0 {
+		t.Fatal("excluded expenses")
+	}
+	row.Lookup.Errors = 0
+	row.Identification[0].State = "ready"
+	row.Additional[0].Positions[0].Track.Title = "changed"
+	excluded("changed_experiment")
+	row.Complete = false
+	excluded("incomplete_search")
+	row.Complete = true
+	current := row.Control.A["a"].Current
+	original := *current
+	current.CatalogPolicy = "changed"
+	excluded("changed_control")
+	*current = original
+	current.MetadataEdition = "33333333-3333-4333-8333-333333333333"
+	excluded("changed_control")
+	*current = original
+	// Keep the publication consistent with the accepted source observation.
+	v := row.Control.Versions["a"]
+	v.AcceptedProbe = "replacement"
+	row.Control.Versions["a"] = v
+	current.AcceptedProbe = v.AcceptedProbe
+	excluded("changed_control")
 }
