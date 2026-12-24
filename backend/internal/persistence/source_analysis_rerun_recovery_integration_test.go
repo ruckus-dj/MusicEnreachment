@@ -27,7 +27,8 @@ func runRecoveredFingerprintRerunAdmissionUsesOriginalIntentWithPostgreSQL(t *te
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, priorResultID, "1.5.1", "fpcalc version 1.5.1", "chromaprint", 1, "AQAA", 180.0, time.Now().UTC(), uuid.New(), 1, priorResultID); err != nil {
 		t.Fatalf("insert prior successful fingerprint result: %v", err)
 	}
-	work := normalizedWork(t, ctx, repository, root, location, false)
+	work := normalizedWork(t, ctx, repository, root, location)
+	seedSuccessfulSHA(t, database, work)
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state,success_fingerprint_result_id,success_reuse_origin) VALUES (?,'fingerprint','succeeded',?,'executed')`, work.ID, priorResultID); err != nil {
 		t.Fatalf("insert prior successful fingerprint step: %v", err)
 	}

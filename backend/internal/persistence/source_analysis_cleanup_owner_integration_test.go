@@ -65,9 +65,6 @@ func TestSourceCleanupOwnerBlocksAnalysisBeforeWritesAndReleaseAllowsAdmissionPo
 	if err := f.db.QueryRowContext(ctx, `SELECT w.id,w.source_root_id,w.location_id FROM source_work_variant_identity i JOIN source_analysis_work w ON w.id=i.work_id WHERE i.media_variant_id=?`, variantID).Scan(&workID, &rootID, &locationID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE source_analysis_work SET sha256_enabled=true WHERE id=?`, workID); err != nil {
-		t.Fatal(err)
-	}
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,step_attempt) VALUES (?,'sha256','pending',0)`, workID); err != nil {
 		t.Fatal(err)
 	}
@@ -164,9 +161,6 @@ func TestPublicationCleanupAdmissionBlocksRetainedOperationSourceWorkHoldPostgre
 	}
 	var sourceRootID, locationID uuid.UUID
 	if err := f.db.QueryRowContext(ctx, `SELECT source_root_id,location_id FROM source_analysis_work WHERE id=?`, workID).Scan(&sourceRootID, &locationID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE source_analysis_work SET sha256_enabled=true WHERE id=?`, workID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,step_attempt) VALUES (?,'sha256','pending',0)`, workID); err != nil {

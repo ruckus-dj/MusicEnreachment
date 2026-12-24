@@ -107,7 +107,6 @@ type SourceAnalysisWork struct {
 	RelativePath          string     `bun:"relative_path"`
 	SizeBytes             int64      `bun:"size_bytes"`
 	Mtime                 time.Time  `bun:"mtime"`
-	SHA256Enabled         bool       `bun:"sha256_enabled"`
 	OriginScanOperationID uuid.UUID  `bun:"origin_scan_operation_id,type:uuid"`
 	CreatedAt             time.Time  `bun:"created_at,nullzero"`
 }

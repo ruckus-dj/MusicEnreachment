@@ -41,7 +41,7 @@ func TestSourceToolsReaderExclusionWithPostgreSQL(t *testing.T) {
 	if _, err := database.ExecContext(ctx, `
 		INSERT INTO operation (id, kind, state, stage, input_snapshot, target_source_root_id, tools_read_required)
 		VALUES (?, 'scan_source', 'running', 'scanning', ?::jsonb, ?, false)`,
-		scanID, `{"schema_version":3,"source_root_id":"`+rootID.String()+`","configured_path":"`+rootPath+`","scan_generation":1,"sha256_enabled":false,"tools":[]}`, rootID); err != nil {
+		scanID, `{"schema_version":3,"source_root_id":"`+rootID.String()+`","configured_path":"`+rootPath+`","scan_generation":1,"tools":[]}`, rootID); err != nil {
 		t.Fatalf("insert active tools-free scan: %v", err)
 	}
 	// Reader exclusion uses durable operation selectors rather than snapshot tool

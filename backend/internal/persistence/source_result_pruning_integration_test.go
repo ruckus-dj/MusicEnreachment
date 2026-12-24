@@ -72,7 +72,7 @@ func TestSourcePathLossDuringConcurrentAttachmentPostgreSQL(t *testing.T) {
 			var scan *persistence.Operation
 			if action == "scan" {
 				establishInventory(t, ctx, db, root)
-				normalizedWork(t, ctx, inventory, root, location, false,
+				normalizedWork(t, ctx, inventory, root, location,
 					persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"})
 				scan = newSourceScanOperation(t, ctx, db, root, "running")
 			}
@@ -132,11 +132,11 @@ func TestSourceRootRetainsUnassignedAnalysisWithPostgreSQL(t *testing.T) {
 	otherLocation := insertAnalysisLocation(t, ctx, db, foreign.ID, "retained.flac", 123, probeMtime())
 	establishInventory(t, ctx, db, root)
 	establishInventory(t, ctx, db, foreign)
-	oldWork := normalizedWork(t, ctx, inventory, root, oldLocation, false,
+	oldWork := normalizedWork(t, ctx, inventory, root, oldLocation,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
-	otherWork := normalizedWork(t, ctx, inventory, foreign, otherLocation, false,
+	otherWork := normalizedWork(t, ctx, inventory, foreign, otherLocation,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"})

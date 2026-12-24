@@ -3090,7 +3090,6 @@ CREATE TABLE public.source_analysis_work (
     relative_path text NOT NULL,
     size_bytes bigint NOT NULL,
     mtime timestamp with time zone NOT NULL,
-    sha256_enabled boolean NOT NULL,
     origin_scan_operation_id uuid NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     current_location_id uuid,

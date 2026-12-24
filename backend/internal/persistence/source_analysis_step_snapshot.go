@@ -59,8 +59,7 @@ func DecodeRetainedSourceAnalysisStepInput(step SourceAnalysisStep, work SourceA
 	if snapshot.Mode != SourceAnalysisModeSingleStep || len(snapshot.WorkIDs) != 1 || snapshot.WorkIDs[0] != work.ID || snapshot.TargetWorkID == nil || *snapshot.TargetWorkID != work.ID || snapshot.TargetStep == nil || *snapshot.TargetStep != step.Step || input.IntentVersion != sourceAnalysisStepSnapshotVersion {
 		return SourceAnalysisOperationSnapshot{}, fmt.Errorf("decode retained source analysis step input: identity or immutable policy does not match")
 	}
-	shaEnabled, cacheOnly := work.SHA256Enabled, false
-	snapshot.SHA256Enabled = &shaEnabled
+	cacheOnly := false
 	snapshot.CacheOnlyReuse = &cacheOnly
 	return snapshot, nil
 }

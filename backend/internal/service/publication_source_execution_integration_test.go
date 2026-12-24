@@ -108,8 +108,8 @@ func seedCompetingFirstPublicationSource(t *testing.T, ctx context.Context, db *
 			{`INSERT INTO source_location (id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
 				SELECT ?,w.source_root_id,?,w.size_bytes,w.mtime,l.last_seen_scan_generation,'audio',?
 				FROM source_analysis_work w JOIN source_location l ON l.id=w.current_location_id WHERE w.id=?`, []any{location, relative, variant, sourceWorkID}},
-			{`INSERT INTO source_analysis_work (id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-				SELECT ?,?,source_root_id,configured_path,inventory_path,?,size_bytes,mtime,false,origin_scan_operation_id,? FROM source_analysis_work WHERE id=?`,
+			{`INSERT INTO source_analysis_work (id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+				SELECT ?,?,source_root_id,configured_path,inventory_path,?,size_bytes,mtime,origin_scan_operation_id,? FROM source_analysis_work WHERE id=?`,
 				[]any{work, location, relative, location, sourceWorkID}},
 			{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{work, variant}},
 			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{work, variant}},
@@ -239,7 +239,7 @@ func testPublicationSourceExecution(t *testing.T, confirmation ...any) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?, 'track.flac',?,?,1,'audio',?)`, locationID, rootID, info.Size(), oldMTime, variantID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?, ?,?,?,'track.flac',?,?,false,?,?)`, workID, locationID, rootID, sourceRoot, sourceRoot, info.Size(), oldMTime, scanOperationID, locationID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id) VALUES (?,?, ?,?,?,'track.flac',?,?,?,?)`, workID, locationID, rootID, sourceRoot, sourceRoot, info.Size(), oldMTime, scanOperationID, locationID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID); err != nil {

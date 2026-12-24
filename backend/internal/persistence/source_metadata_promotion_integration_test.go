@@ -22,7 +22,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
+func TestCanonicalMetadataAfterSHAWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -33,13 +33,20 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 	root := createInventoryRoot(t, ctx, repository, "/srv/metadata-promotion")
 	location := insertAnalysisLocation(t, ctx, db, root.ID, "track.flac", 4096, probeMtime())
 	establishInventory(t, ctx, db, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
 	)
 	fixture := newAnalysisStepFixture(t, ctx, db, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, nil)
-	metadataAttempt := fixture.claim(persistence.SourceStepMetadata)
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	shaAttempt := fixture.claim(persistence.SourceStepSHA256)
+	if _, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: work.ID, OperationID: fixture.operation.ID, OperationAttempt: fixture.operation.Attempt,
+		JobID: *fixture.operation.RiverJobID, StepAttempt: shaAttempt, SHA256: digest, CalculatedAt: stamp, Algorithm: "SHA-256",
+	}); err != nil {
+		t.Fatalf("apply SHA-256: %v", err)
+	}
+	metadataAttempt := fixture.claim(persistence.SourceStepMetadata)
 	const (
 		rawArtist      = "ÝîòLinX"
 		readableArtist = "ЭотLinX"
@@ -58,31 +65,24 @@ func TestDigestlessMetadataPromotesAfterSHAWithPostgreSQL(t *testing.T) {
 		Provenance:   json.RawMessage(`{"reader":"promotion"}`), ObservedAt: stamp,
 	})
 	if err != nil {
-		t.Fatalf("apply digestless metadata: %v", err)
+		t.Fatalf("apply canonical metadata: %v", err)
 	}
-	if len(result.SourceSHA256) != 0 {
-		t.Fatalf("digestless metadata has digest %x", result.SourceSHA256)
+	if !slices.Equal(result.SourceSHA256, digest) {
+		t.Fatalf("canonical metadata has digest %x", result.SourceSHA256)
 	}
 	if len(result.TagEncoding) == 0 {
-		t.Fatal("digestless metadata lost the detected encoding overlay")
+		t.Fatal("canonical metadata lost the detected encoding overlay")
 	}
 	var selectedID uuid.UUID
 	if err := db.NewRaw(`SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata'`, work.ID).Scan(ctx, &selectedID); err != nil || selectedID != result.ID {
-		t.Fatalf("digestless selected ID = %s, %v; want %s", selectedID, err, result.ID)
-	}
-	shaAttempt := fixture.claim(persistence.SourceStepSHA256)
-	if _, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
-		WorkID: work.ID, OperationID: fixture.operation.ID, OperationAttempt: fixture.operation.Attempt,
-		JobID: *fixture.operation.RiverJobID, StepAttempt: shaAttempt, SHA256: digest, CalculatedAt: stamp, Algorithm: "SHA-256",
-	}); err != nil {
-		t.Fatalf("apply SHA-256 and promote metadata: %v", err)
+		t.Fatalf("canonical selected ID = %s, %v; want %s", selectedID, err, result.ID)
 	}
 	var promoted persistence.SourceMetadataResult
 	if err := db.NewRaw(`SELECT * FROM media_metadata_result WHERE source_sha256=?`, digest).Scan(ctx, &promoted); err != nil {
 		t.Fatalf("read promoted metadata: %v", err)
 	}
 	if promoted.ID != result.ID || !sameJSON(promoted.ObservedTags, result.ObservedTags) || promoted.WinningResultID != result.ID || !sameJSON(promoted.TagEncoding, result.TagEncoding) || len(promoted.TagEncoding) == 0 {
-		t.Fatalf("promoted metadata = %+v; want digestless identity and payload %+v", promoted, result)
+		t.Fatalf("promoted metadata = %+v; want canonical identity and payload %+v", promoted, result)
 	}
 	if err := db.NewRaw(`SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata'`, work.ID).Scan(ctx, &selectedID); err != nil || selectedID != result.ID {
 		t.Fatalf("promoted selection = %s, %v; want %s", selectedID, err, result.ID)
@@ -283,21 +283,26 @@ func assertLosingDigestlessMetadataCarriesUserRevision(t *testing.T, db *bun.DB)
 	root := createInventoryRoot(t, ctx, repository, t.TempDir())
 	location := insertAnalysisLocation(t, ctx, db, root.ID, "track.flac", 4096, probeMtime())
 	establishInventory(t, ctx, db, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
 	)
 	fixture := newAnalysisStepFixture(t, ctx, db, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, nil)
-	metadataAttempt := fixture.claim(persistence.SourceStepMetadata)
+	// Seed a previously selected observation directly. New results require SHA.
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
 	observed := json.RawMessage(`{"ARTIST":["Same Artist"]}`)
-	result, err := repository.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
-		WorkID: work.ID, OperationID: fixture.operation.ID, OperationAttempt: fixture.operation.Attempt,
-		JobID: *fixture.operation.RiverJobID, StepAttempt: metadataAttempt,
-		ObservedTags: observed, Provenance: json.RawMessage(`{"reader":"digestless"}`), ObservedAt: stamp,
-	})
-	if err != nil {
-		t.Fatalf("apply digestless metadata: %v", err)
+	result := &persistence.SourceMetadataResult{
+		ID: uuid.New(), AppliedOperationID: fixture.operation.ID, ObservedTags: observed,
+		Provenance: json.RawMessage(`{"reader":"digestless"}`), Properties: json.RawMessage(`{}`), ObservedAt: stamp,
+	}
+	result.WinningResultID = result.ID
+	if _, err := db.NewInsert().Model(result).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_metadata_result_id=?,success_reuse_origin='executed',
+		execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?
+		WHERE work_id=? AND step='metadata'`, result.ID, fixture.operation.ID, work.ID); err != nil {
+		t.Fatal(err)
 	}
 	revision, err := json.Marshal(tagencoding.Report{
 		Version:      tagencoding.ReportVersion,

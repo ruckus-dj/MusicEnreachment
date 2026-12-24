@@ -33,11 +33,11 @@ func TestSameSourceAnalysisStepInputRequiresExactRetainedSelection(t *testing.T)
 
 func TestProjectSourceAnalysisStepSnapshotPinsOnlyRelevantInputs(t *testing.T) {
 	workID := uuid.New()
-	shaEnabled, rerun, cacheOnly := true, false, false
+	rerun, cacheOnly := false, false
 	tool := SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: uuid.New(), RelativePath: "fpcalc/r1", Executable: "fpcalc", Version: "1.5", VersionBanner: "fpcalc version 1.5"}
 	snapshot := SourceAnalysisOperationSnapshot{
 		SchemaVersion: SourceAnalysisOperationSnapshotVersion, Mode: SourceAnalysisModeBatch,
-		WorkIDs: []uuid.UUID{workID}, SHA256Enabled: &shaEnabled, RerunTarget: &rerun,
+		WorkIDs: []uuid.UUID{workID}, RerunTarget: &rerun,
 		CacheOnlyReuse: &cacheOnly, ToolsReadRequired: true, Tools: []SourceAnalysisToolSelection{tool},
 		CacheOnlyFFProbeVersion: "7.0", CacheOnlyFPCalcVersion: "1.5",
 		SelectedSteps: []SourceAnalysisStepSelection{{WorkID: workID, Step: SourceStepFingerprint}},
@@ -82,20 +82,20 @@ func TestProjectSourceAnalysisStepSnapshotPinsOnlyRelevantInputs(t *testing.T) {
 
 func TestDecodeRetainedSourceAnalysisStepInputStrictlyValidatesIntent(t *testing.T) {
 	workID := uuid.New()
-	shaEnabled, rerun, cacheOnly := true, true, false
+	rerun, cacheOnly := true, false
 	stepName := string(SourceStepFingerprint)
 	tool := SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: uuid.New(), RelativePath: "fpcalc/r1", Executable: "fpcalc", Version: "1.5", VersionBanner: "fpcalc version 1.5"}
 	source := SourceAnalysisOperationSnapshot{
 		SchemaVersion: SourceAnalysisOperationSnapshotVersion, Mode: SourceAnalysisModeSingleStep,
 		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
-		SHA256Enabled: &shaEnabled, RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: true, Tools: []SourceAnalysisToolSelection{tool},
 	}
 	raw, err := ProjectSourceAnalysisStepSnapshot(source, workID, SourceStepFingerprint)
 	if err != nil {
 		t.Fatal(err)
 	}
-	work := SourceAnalysisWork{ID: workID, SHA256Enabled: true}
+	work := SourceAnalysisWork{ID: workID}
 	step := SourceAnalysisStep{WorkID: workID, Step: stepName, InputSnapshot: raw}
 	decoded, err := DecodeRetainedSourceAnalysisStepInput(step, work)
 	if err != nil {

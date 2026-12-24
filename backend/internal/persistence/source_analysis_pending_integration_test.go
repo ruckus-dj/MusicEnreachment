@@ -43,7 +43,7 @@ func TestPendingSourceAnalysisBatchesIndependentJobsWithPostgreSQL(t *testing.T)
 		if name == "b.flac" {
 			steps = append(steps, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"})
 		}
-		normalizedWork(t, ctx, store.SourceInventoryRepository, root, location, true, steps...)
+		normalizedWork(t, ctx, store.SourceInventoryRepository, root, location, steps...)
 	}
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	if err := registry.CompleteSetup(ctx); err != nil {
@@ -103,7 +103,7 @@ func TestPendingSourceAnalysisBatchesIndependentJobsWithPostgreSQL(t *testing.T)
 	busy := *first
 	busy.ID, busy.RiverJobID = uuid.New(), nil
 	location := insertAnalysisLocation(t, ctx, db, root.ID, "c.flac", 20, probeMtime())
-	work := normalizedWork(t, ctx, store.SourceInventoryRepository, root, location, true,
+	work := normalizedWork(t, ctx, store.SourceInventoryRepository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	independent := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
 	admitted, err := store.CreateNormalizedSourceAnalysisOperationsAndEnqueue(ctx, []*persistence.Operation{&busy, independent}, client)

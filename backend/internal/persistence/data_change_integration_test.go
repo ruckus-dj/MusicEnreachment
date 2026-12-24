@@ -399,8 +399,8 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 			VALUES (?,?,?,?,?,1,'audio',?)`, locationID, rootID, "track.flac", 1, mtime, variantID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID).Exec(ctx); err != nil {
@@ -656,8 +656,8 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 			VALUES (?,?,?,?,?,1,'not_analyzed')`, locationID, rootID, "track.flac", 1, mtime).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
@@ -719,8 +719,8 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 			VALUES (?,?,?,?,?,1,'audio',?)`, locationID, rootID, "track.flac", 1, mtime, variantID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID).Exec(ctx); err != nil {
@@ -791,8 +791,8 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	for _, stage := range []string{"detached", "replacement"} {
 		if stage == "replacement" {
 			if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work
-				(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-				VALUES (?,?,?,?,?,?,?,?,false,?,?)`, uuid.New(), locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID); err != nil {
+				(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+				VALUES (?,?,?,?,?,?,?,?,?,?)`, uuid.New(), locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -849,8 +849,8 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 			VALUES (?,?,?,?,?,1,'audio',?)`, locationID, rootID, "track.flac", 1, mtime, variantID).Exec(ctx); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, workID, locationID, rootID, "/music", "/music", "track.flac", 1, mtime, uuid.New(), locationID).Exec(ctx); err != nil {
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID).Exec(ctx); err != nil {

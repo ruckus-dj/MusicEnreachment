@@ -65,7 +65,7 @@ func newSourceAnalysisStartIntegration(t *testing.T, completeSetup bool) sourceA
 		ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
 		ConfiguredPath: root.ConfiguredPath, InventoryPath: *root.InventoryPath,
 		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		SHA256Enabled: true, OriginScanOperationID: uuid.New(),
+		OriginScanOperationID: uuid.New(),
 	}
 	if err := inventory.StoreSourceAnalysisWork(ctx, work, []persistence.SourceAnalysisStepInput{{
 		Step: persistence.SourceStepSHA256, State: "failed", SafeError: &failed,

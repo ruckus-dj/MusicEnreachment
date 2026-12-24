@@ -36,9 +36,6 @@ func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
 	if err := registry.CompleteSetup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetSHA256Enabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	platform := settings.PlatformState{Platform: settings.CurrentPlatform()}
 	setup := persistence.NewSetupManagerRepository(db)
 	setup.SetRiverInserter(client)

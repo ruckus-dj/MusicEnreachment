@@ -1295,7 +1295,7 @@ func insertRealSourceFacts(ctx context.Context, db *bun.DB, rootID uuid.UUID, co
 		locationID, relative, size, mtime, variantID, rootID); err != nil {
 		return err
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,?,?, ?,false,?,?)`,
+	if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,?,?, ?,?,?)`,
 		workID, locationID, rootID, configured, inventory, relative, size, mtime, scanOperationID, locationID); err != nil {
 		return err
 	}

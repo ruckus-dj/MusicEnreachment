@@ -23,7 +23,7 @@ func runRetainedSourceAnalysisReadmissionAfterDismissal(t *testing.T, database *
 	root := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
@@ -101,6 +101,25 @@ func runRetainedSourceAnalysisReadmissionAfterDismissal(t *testing.T, database *
 		t.Fatalf("dismiss old operation history: %v", err)
 	}
 
+	pending, err := repository.ListPendingSourceAnalysisWork(ctx, root.ID)
+	if err != nil || len(pending) != 1 || len(pending[0].Steps) != 1 || pending[0].Steps[0].Step != sha {
+		t.Fatalf("expected only retained SHA before recovery: %+v, %v", pending, err)
+	}
+	early := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeSingleStep, &work.ID, &probe, false, false, []persistence.SourceAnalysisToolSelection{tool})
+	if err := enqueueNormalizedAnalysis(t, ctx, repository, client, early); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("probe before recovered SHA: %v", err)
+	}
+	hash := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work, persistence.SourceAnalysisModeSingleStep, &work.ID, &sha, false, nil)
+	if _, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: work.ID, OperationID: hash.operation.ID, OperationAttempt: hash.operation.Attempt, JobID: *hash.operation.RiverJobID,
+		StepAttempt: hash.claim(persistence.SourceStepSHA256), SHA256: make([]byte, 32), CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, hash.operation.ID, "succeeded", "hashing", ""); err != nil {
+		t.Fatal(err)
+	}
+
 	// A different pinned tool version must refuse without job or holds.
 	changedTool := tool
 	changedTool.Version = "7.1.1"
@@ -142,7 +161,7 @@ func runRetainedSourceAnalysisReadmissionAfterDismissal(t *testing.T, database *
 	if err := database.NewRaw(`SELECT state FROM source_analysis_step WHERE work_id=? AND step='fingerprint'`, work.ID).Scan(ctx, &fingerprintState); err != nil {
 		t.Fatal(err)
 	}
-	if probeState != "queued" || shaState != "pending" || fingerprintState != "pending" {
+	if probeState != "queued" || shaState != "succeeded" || fingerprintState != "pending" {
 		t.Fatalf("step states after readmission probe=%s sha=%s fingerprint=%s", probeState, shaState, fingerprintState)
 	}
 	var cacheOnly bool

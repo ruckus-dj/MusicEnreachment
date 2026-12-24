@@ -87,7 +87,7 @@ func (repository *SourceInventoryRepository) ReadSourceLocationDetail(ctx contex
 			if step, ok := stepByName[string(SourceStepProbe)]; ok && step.SuccessProbeVariantID != nil {
 				selectedVariantID = step.SuccessProbeVariantID
 			}
-			if step, ok := stepByName[string(SourceStepSHA256)]; ok && step.SuccessSHAVariantID != nil {
+			if step, ok := stepByName[string(SourceStepSHA256)]; ok && step.State == "succeeded" && step.SuccessSHAVariantID != nil {
 				shaVariant = new(SourceMediaVariant)
 				if err := tx.NewSelect().Model(shaVariant).Where("id = ?", *step.SuccessSHAVariantID).Scan(ctx); err != nil {
 					return fmt.Errorf("read source location detail selected SHA variant: %w", err)

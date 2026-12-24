@@ -37,7 +37,6 @@ type SetupState struct {
 	ConfigurationHealth settings.ConfigurationHealth
 	Platform            settings.PlatformState
 	Runtime             settings.RuntimeSettings
-	SHA256Enabled       bool
 	GenreCatalog        GenreCatalogSetupState
 }
 
@@ -328,10 +327,6 @@ func (s *SetupService) state(ctx context.Context, completing bool) (SetupState, 
 	if err != nil {
 		return SetupState{}, fmt.Errorf("read setup runtime settings: %w", err)
 	}
-	sha256Enabled, err := s.registry.GetSHA256Enabled(ctx)
-	if err != nil {
-		return SetupState{}, fmt.Errorf("read setup SHA-256 setting: %w", err)
-	}
 	// Validate the same values that Complete later compares under database locks.
 	health := settings.ConfigurationHealth{Healthy: true}
 	if s.platform.Diagnostic {
@@ -446,7 +441,7 @@ func (s *SetupService) state(ctx context.Context, completing bool) (SetupState, 
 	}
 	return SetupState{
 		Completed: completed, ConfigurationHealth: health, Platform: s.platform,
-		Runtime: runtimeSettings, SHA256Enabled: sha256Enabled, GenreCatalog: catalog,
+		Runtime: runtimeSettings, GenreCatalog: catalog,
 	}, nil
 }
 

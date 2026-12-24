@@ -358,6 +358,39 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			worker.retireStagedArtifact(ctx, fence, *input.ArtifactID, input.ArtifactVersion)
 		}
 	}()
+	digest := executions[0].ExistingSHA256
+	if sha, selected := byStep[persistence.SourceStepSHA256]; selected {
+		preparer := worker.preparer
+		if preparer == nil {
+			preparer = service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{})
+		}
+		attempt := claims[persistence.SourceStepSHA256]
+		started := time.Now()
+		prepared := preparer.Prepare(ctx, service.SourceAnalysisPrepareRequest{File: input.File, Targets: service.SourceAnalysisTargetSHA256})
+		logSourceAnalysisComputation(ctx, fence, persistence.SourceStepSHA256, attempt, started, prepared.SHA256.State)
+		if err := input.Validate(ctx); err != nil {
+			if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
+				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+			}
+			return worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
+				safeAnalysisReadFailure(err, "The source file could not be checked before saving the digest."), analysisInputDiagnostic(err, deliverydiagnostic.StageAnalyzingSource))
+		}
+		digest, err = worker.applyPreparedStep(ctx, operation, snapshot, jobID, sha, attempt, &sha.Work, persistence.SourceStepSHA256, prepared)
+		if err != nil {
+			var failure *sourceAnalysisStepFailure
+			if !errors.As(err, &failure) {
+				return err
+			}
+			// SHA already has a durable failure. Keep its diagnostic first.
+			delete(claims, persistence.SourceStepSHA256)
+			return errors.Join(err, worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
+				"Analysis requires a source digest.", failure.facts))
+		}
+	}
+	if digest == nil {
+		return worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
+			"Analysis requires a source digest.", invalidAnalysisDiagnostic())
+	}
 	steps := make([]persistence.SourceStepName, 0, len(ordered))
 	for _, step := range ordered {
 		if step != persistence.SourceStepSHA256 {
@@ -388,28 +421,6 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 				"The selected managed analysis tool is unavailable.", facts))
 		}
 		steps = withoutAnalysisSteps(steps, toolSteps)
-	}
-	var digest *[32]byte
-	if _, hasSHA := byStep[persistence.SourceStepSHA256]; hasSHA {
-		started := time.Now()
-		prepared := preparer.Prepare(ctx, service.SourceAnalysisPrepareRequest{File: input.File, Targets: service.SourceAnalysisTargetSHA256})
-		logSourceAnalysisComputation(ctx, fence, persistence.SourceStepSHA256, claims[persistence.SourceStepSHA256], started, prepared.SHA256.State)
-		if err := input.Validate(ctx); err != nil {
-			if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
-				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
-			}
-			failures = append(failures, worker.failStep(ctx, operation, byStep[persistence.SourceStepSHA256], persistence.SourceStepSHA256, claims[persistence.SourceStepSHA256], jobID,
-				safeAnalysisReadFailure(err, "The source file could not be checked before saving the digest."), analysisInputDiagnostic(err, deliverydiagnostic.StageAnalyzingSource)))
-		} else {
-			computed, applyErr := worker.applyPreparedStep(ctx, operation, snapshot, jobID, byStep[persistence.SourceStepSHA256], claims[persistence.SourceStepSHA256], &executions[0].Work, persistence.SourceStepSHA256, prepared)
-			if applyErr != nil {
-				failures = append(failures, applyErr)
-			} else {
-				digest = computed
-			}
-		}
-	} else {
-		digest = executions[0].ExistingSHA256
 	}
 	type stepOutcome struct {
 		step     persistence.SourceStepName

@@ -172,7 +172,7 @@ func analysisRetryOperation(mode string) *persistence.Operation {
 	snapshot := persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          mode, WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &step,
-		RerunTarget: &no, SHA256Enabled: &no, CacheOnlyReuse: &no,
+		RerunTarget: &no, CacheOnlyReuse: &no,
 		ToolsReadRequired: false, Tools: []persistence.SourceAnalysisToolSelection{},
 	}
 	var operationWorkID *uuid.UUID

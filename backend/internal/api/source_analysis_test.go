@@ -36,7 +36,6 @@ func TestRetrySourceAnalysisStepUsesExplicitFailedStep(t *testing.T) {
 		ID: uuid.New(), LocationID: location.ID, CurrentLocationID: &currentLocationID, SourceRootID: root.ID,
 		ConfiguredPath: root.ConfiguredPath, InventoryPath: *root.InventoryPath,
 		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		SHA256Enabled: true,
 	}
 	fixture.repository.works[location.ID] = work
 	fixture.repository.steps[location.ID] = []persistence.SourceAnalysisStep{{WorkID: work.ID, Step: "sha256", State: "failed"}}
@@ -56,7 +55,7 @@ func TestRetrySourceAnalysisStepUsesExplicitFailedStep(t *testing.T) {
 	}
 	var snapshot persistence.SourceAnalysisOperationSnapshot
 	stored := fixture.operations.operations[operation.ID]
-	if err := json.Unmarshal(stored.InputSnapshot, &snapshot); err != nil || snapshot.Mode != persistence.SourceAnalysisModeSingleStep || snapshot.TargetStep == nil || *snapshot.TargetStep != "sha256" || snapshot.TargetWorkID == nil || *snapshot.TargetWorkID != work.ID || snapshot.SHA256Enabled != nil || len(snapshot.Tools) != 0 {
+	if err := json.Unmarshal(stored.InputSnapshot, &snapshot); err != nil || snapshot.Mode != persistence.SourceAnalysisModeSingleStep || snapshot.TargetStep == nil || *snapshot.TargetStep != "sha256" || snapshot.TargetWorkID == nil || *snapshot.TargetWorkID != work.ID || len(snapshot.Tools) != 0 {
 		t.Fatalf("snapshot = %+v, decode error = %v", snapshot, err)
 	}
 }

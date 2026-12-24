@@ -220,10 +220,24 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 					}
 				}
 			}
+			selectsSHA := false
 			for _, row := range rows {
-				if row.Step == string(SourceStepSHA256) && !work.SHA256Enabled {
-					return fmt.Errorf("admit source analysis: sha256 is disabled for the selected work")
+				if row.Step == string(SourceStepSHA256) {
+					selectsSHA = true
+					break
 				}
+			}
+			if !selectsSHA {
+				var ready bool
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_analysis_step
+					WHERE work_id=? AND step='sha256' AND state='succeeded' AND success_sha_variant_id IS NOT NULL)`, item.ID).Scan(ctx, &ready); err != nil {
+					return fmt.Errorf("admit source analysis: check SHA-256: %w", err)
+				}
+				if !ready {
+					return fmt.Errorf("admit source analysis: SHA-256 required: %w", ErrSourceAnalysisStale)
+				}
+			}
+			for _, row := range rows {
 				hasRetainedInput := len(row.InputSnapshot) != 0 && string(row.InputSnapshot) != "null"
 				if ordinaryBatch && hasRetainedInput {
 					return fmt.Errorf("admit source analysis: selected step now requires retained recovery: %w", ErrSourceAnalysisStale)
@@ -273,7 +287,7 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 						return fmt.Errorf("admit source analysis: cache-only selected tool version is required")
 					}
 					var digest []byte
-					if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.id=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.success_sha_variant_id IS NOT NULL`, item.ID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
+					if err := tx.NewRaw(`SELECT v.source_sha256 FROM source_analysis_step s JOIN media_variant v ON v.id=s.success_sha_variant_id WHERE s.work_id=? AND s.step='sha256' AND s.state='succeeded' AND s.success_sha_variant_id IS NOT NULL`, item.ID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
 						return fmt.Errorf("admit source analysis: cache-only reuse requires the selected current SHA-256 result")
 					}
 					var cached bool

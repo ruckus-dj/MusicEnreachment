@@ -130,8 +130,8 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 		source.SourceRootID, source.SourceLocationID, source.WorkID = sourceRoot, uuid.New(), uuid.New()
 		exec(`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
 			VALUES (?,?,?,10,'2025-01-01 UTC',1,'audio',?)`, source.SourceLocationID, sourceRoot, path, source.MediaVariantID)
-		exec(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,10,'2025-01-01 UTC',false,?,?)`, source.WorkID, source.SourceLocationID, sourceRoot, sourcePath,
+		exec(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,10,'2025-01-01 UTC',?,?)`, source.WorkID, source.SourceLocationID, sourceRoot, sourcePath,
 			sourcePath, path, scan, source.SourceLocationID)
 		exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, source.WorkID, source.MediaVariantID)
 	}

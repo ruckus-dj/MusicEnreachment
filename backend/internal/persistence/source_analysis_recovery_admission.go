@@ -172,10 +172,13 @@ func recheckSourceAnalysisRecovery(ctx context.Context, tx bun.Tx, root SourceRo
 		}
 	}
 	var rows []struct {
-		WorkID uuid.UUID
-		Step   SourceStepName
+		WorkID   uuid.UUID
+		Step     SourceStepName
+		SHAReady bool `bun:"sha_ready"`
 	}
-	if err := tx.NewRaw(`SELECT source_analysis_work.id AS work_id, step.step
+	if err := tx.NewRaw(`SELECT source_analysis_work.id AS work_id, step.step,
+			EXISTS (SELECT 1 FROM source_analysis_step sha WHERE sha.work_id=step.work_id
+				AND sha.step='sha256' AND sha.state='succeeded' AND sha.success_sha_variant_id IS NOT NULL) AS sha_ready
 		FROM source_analysis_work
 		JOIN source_location location ON location.id=source_analysis_work.current_location_id
 		JOIN source_analysis_step step ON step.work_id=source_analysis_work.id
@@ -186,14 +189,15 @@ func recheckSourceAnalysisRecovery(ctx context.Context, tx bun.Tx, root SourceRo
 		  AND location.id=source_analysis_work.location_id
 		  AND location.relative_path=source_analysis_work.relative_path
 		  AND location.size_bytes=source_analysis_work.size_bytes AND location.mtime=source_analysis_work.mtime
-		  AND (step.step<>'sha256' OR source_analysis_work.sha256_enabled)
 		  AND step.state='pending' AND (step.input_snapshot IS NULL OR step.input_snapshot='null'::jsonb)
 		  AND `+unreservedSourceAnalysisWork,
 		bun.List(workIDs), root.ID, root.ConfiguredPath, *root.InventoryPath).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("admit source analysis batch: recheck pending versions: %w", err)
 	}
 	pending := make(map[SourceAnalysisStepSelection]bool, len(rows))
+	shaReady := make(map[uuid.UUID]bool)
 	for _, row := range rows {
+		shaReady[row.WorkID] = row.SHAReady
 		pending[SourceAnalysisStepSelection{WorkID: row.WorkID, Step: row.Step}] = true
 	}
 	installations, err := readRecoveryInstallations(ctx, tx, toolIDs)
@@ -202,6 +206,9 @@ func recheckSourceAnalysisRecovery(ctx context.Context, tx bun.Tx, root SourceRo
 	}
 	ready := make([]sourceAnalysisRecoveryAdmission, 0, len(batch))
 	for _, entry := range batch {
+		if !shaReady[entry.workID] && !slices.ContainsFunc(entry.steps, func(step enumeratedQueuedSourceAnalysisStep) bool { return step.Step == SourceStepSHA256 }) {
+			continue
+		}
 		if slices.ContainsFunc(entry.steps, func(step enumeratedQueuedSourceAnalysisStep) bool {
 			return !pending[SourceAnalysisStepSelection{WorkID: step.WorkID, Step: step.Step}]
 		}) || slices.ContainsFunc(entry.operation.SourceAnalysisTools, func(tool SourceAnalysisToolSelection) bool {

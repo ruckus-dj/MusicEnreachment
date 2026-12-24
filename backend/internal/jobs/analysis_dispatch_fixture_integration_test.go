@@ -67,17 +67,17 @@ func testInstallationRelativePath(goos, packageKind, release string) string {
 }
 
 func newAnalysisDispatchFixtureWithPreparer(t *testing.T, preparer service.SourceAnalysisPreparing) analysisDispatchFixture {
-	return newAnalysisDispatchFixtureConfigured(t, preparer, "in_place", true)
+	return newAnalysisDispatchFixtureConfigured(t, preparer, "in_place", "pending")
 }
 
 // newAnalysisDispatchFixtureWithoutPendingWork leaves admission to the test,
 // avoiding a background pending-work dispatch before it can choose delivery
 // options such as the source root's processing mode.
 func newAnalysisDispatchFixtureWithoutPendingWork(t *testing.T, processingMode string) analysisDispatchFixture {
-	return newAnalysisDispatchFixtureConfigured(t, nil, processingMode, false)
+	return newAnalysisDispatchFixtureConfigured(t, nil, processingMode, "not_requested")
 }
 
-func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceAnalysisPreparing, processingMode string, sha256Enabled bool, sourceBytes ...[]byte) analysisDispatchFixture {
+func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceAnalysisPreparing, processingMode, initialState string, sourceBytes ...[]byte) analysisDispatchFixture {
 	t.Helper()
 	ctx := context.Background()
 	phaseStarted := time.Now()
@@ -130,11 +130,7 @@ func newAnalysisDispatchFixtureConfigured(t *testing.T, preparer service.SourceA
 		ID: uuid.New(), LocationID: track.ID, SourceRootID: root.ID,
 		ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
 		RelativePath: track.RelativePath, SizeBytes: track.SizeBytes, Mtime: track.Mtime,
-		SHA256Enabled: sha256Enabled, OriginScanOperationID: uuid.New(),
-	}
-	initialState := "pending"
-	if !sha256Enabled {
-		initialState = "not_requested"
+		OriginScanOperationID: uuid.New(),
 	}
 	if err := inventory.StoreSourceAnalysisWork(ctx, &work, []persistence.SourceAnalysisStepInput{
 		{Step: persistence.SourceStepSHA256, State: initialState},
@@ -181,7 +177,7 @@ func newAnalysisDispatchFixtureWithMetadataBytes(t *testing.T, sourceBytes []byt
 	if sourceBytes == nil {
 		fixture = newAnalysisDispatchFixture(t)
 	} else {
-		fixture = newAnalysisDispatchFixtureConfigured(t, nil, "in_place", true, sourceBytes)
+		fixture = newAnalysisDispatchFixtureConfigured(t, nil, "in_place", "pending", sourceBytes)
 	}
 	fixture.metadataStep = true
 	fixture.worker.WithPreparer(service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{
@@ -289,10 +285,6 @@ func (fixture *analysisDispatchFixture) startWithMetadata(t *testing.T, ctx cont
 
 func (fixture *analysisDispatchFixture) startAllRequestedSteps(t *testing.T, ctx context.Context) *persistence.Operation {
 	t.Helper()
-	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_work SET sha256_enabled=true WHERE id=?`, fixture.work.ID); err != nil {
-		t.Fatalf("enable SHA-256 for current analysis work: %v", err)
-	}
-	fixture.work.SHA256Enabled = true
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='pending',step_attempt=0,
 		safe_error=NULL,skip_reason=NULL,input_snapshot=NULL,execution_operation_id=NULL,
 		execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=NULL,
@@ -320,7 +312,7 @@ func (fixture *analysisDispatchFixture) startWithScheduleAndReset(t *testing.T, 
 			t.Fatalf("reset current analysis work for a fresh delivery: %v", err)
 		}
 	}
-	shaEnabled, rerun, cacheOnly := true, false, false
+	rerun, cacheOnly := false, false
 	tool := persistence.SourceAnalysisToolSelection{
 		PackageKind: "ffmpeg", InstallationID: fixture.installationID,
 		RelativePath: testInstallationRelativePath(fixture.platform.Platform.GOOS, "ffmpeg", analysisDispatchRelease), Executable: "ffprobe",
@@ -351,7 +343,7 @@ func (fixture *analysisDispatchFixture) startWithScheduleAndReset(t *testing.T, 
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          persistence.SourceAnalysisModeBatch, WorkIDs: []uuid.UUID{fixture.work.ID},
 		SelectedSteps: selectedSteps,
-		SHA256Enabled: &shaEnabled, RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
+		RerunTarget:   &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: true, Tools: selectedTools,
 	})
 	if err != nil {

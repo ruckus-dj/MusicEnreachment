@@ -359,7 +359,7 @@ func TestSourceAnalysisPreparerDefersOnlyToolsRootMoveHoldFailures(t *testing.T)
 	}
 }
 
-func TestSourceAnalysisPreparerHashFailureDoesNotUseSuppliedDigestOrBlockRunners(t *testing.T) {
+func TestSourceAnalysisPreparerHashFailureBlocksCacheAndRunners(t *testing.T) {
 	file := preparerFile{borrowErr: errors.New("private path read failure")}
 	var probeCalls, fingerprintCalls atomic.Int32
 	config := preparerConfig()
@@ -382,10 +382,10 @@ func TestSourceAnalysisPreparerHashFailureDoesNotUseSuppliedDigestOrBlockRunners
 		File: file, ServerPath: "/server/no-audio.flac", ExistingSHA256: &existing,
 		Targets: SourceAnalysisTargetSHA256 | SourceAnalysisTargetProbe | SourceAnalysisTargetFingerprint,
 	})
-	if result.SHA256.State != SourceAnalysisFailed || result.Probe.State != SourceAnalysisSucceeded || result.Fingerprint.State != SourceAnalysisSucceeded {
-		t.Fatalf("hash failure blocked a sibling: %#v", result)
+	if result.SHA256.State != SourceAnalysisFailed || result.Probe.State != SourceAnalysisNotRequested || result.Fingerprint.State != SourceAnalysisNotRequested {
+		t.Fatalf("unexpected result after hash failure: %#v", result)
 	}
-	if probeCalls.Load() != 1 || fingerprintCalls.Load() != 1 || cache.probeCalls.Load() != 0 || cache.fingerprintCalls.Load() != 0 {
+	if probeCalls.Load() != 0 || fingerprintCalls.Load() != 0 || cache.probeCalls.Load() != 0 || cache.fingerprintCalls.Load() != 0 {
 		t.Fatalf("unexpected calls: probe=%d fingerprint=%d cache=%d/%d", probeCalls.Load(), fingerprintCalls.Load(), cache.probeCalls.Load(), cache.fingerprintCalls.Load())
 	}
 }

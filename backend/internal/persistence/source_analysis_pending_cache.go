@@ -120,7 +120,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 		// The SHA step selection is the actual digest for this immutable work. Do
 		// not infer or backfill one from a cache hit.
 		var shaVariantID uuid.UUID
-		if err := tx.NewRaw(`SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256' AND success_sha_variant_id IS NOT NULL`, workID).Scan(ctx, &shaVariantID); err != nil {
+		if err := tx.NewRaw(`SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='succeeded' AND success_sha_variant_id IS NOT NULL`, workID).Scan(ctx, &shaVariantID); err != nil {
 			if err == sql.ErrNoRows {
 				return nil
 			}

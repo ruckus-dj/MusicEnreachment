@@ -24,7 +24,6 @@ type SourceAnalysisOperationSnapshot struct {
 	TargetStep              *string                       `json:"target_step,omitempty"`
 	RerunTarget             *bool                         `json:"rerun_target"`
 	RetryFailedOperationID  *uuid.UUID                    `json:"retry_failed_operation_id,omitempty"`
-	SHA256Enabled           *bool                         `json:"-"`
 	ToolsReadRequired       bool                          `json:"-"`
 	CacheOnlyReuse          *bool                         `json:"-"`
 	CacheOnlyFFProbeVersion string                        `json:"-"`

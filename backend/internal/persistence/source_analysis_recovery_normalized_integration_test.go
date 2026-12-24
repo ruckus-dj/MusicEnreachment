@@ -30,7 +30,7 @@ func runRecoverInterruptedNormalizedSourceAnalysisReturnsOnlyOwnedUnfinishedStep
 		t.Fatalf("insert successful result: %v", err)
 	}
 	priorFailure := "previous fingerprint failure"
-	work := normalizedWork(t, ctx, repository, root, location, true)
+	work := normalizedWork(t, ctx, repository, root, location)
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state) VALUES (?,'sha256','pending')`, work.ID); err != nil {
 		t.Fatalf("insert pending SHA step: %v", err)
 	}
@@ -135,7 +135,7 @@ func runRecoverInterruptedNormalizedSourceAnalysisDoesNotClearLiveNewDeliveryWit
 	root := createInventoryRoot(t, ctx, repository, t.TempDir())
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/fence.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
+	work := normalizedWork(t, ctx, repository, root, location, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
 	if err := repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
 		t.Fatalf("admit normalized operation: %v", err)
@@ -198,7 +198,7 @@ func runRecoverInterruptedNormalizedSourceAnalysisCleansCompletedArtifactAfterCr
 	root := createInventoryRoot(t, ctx, repository, t.TempDir())
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/complete.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 	)
 	operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
@@ -264,7 +264,7 @@ func runRecoverInterruptedNormalizedSourceAnalysisOldFenceCannotRetireNewBorrowe
 	root := createInventoryRoot(t, ctx, repository, t.TempDir())
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/new-borrower.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 	)
 	operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)

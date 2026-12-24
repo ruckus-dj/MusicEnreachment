@@ -31,7 +31,7 @@ func TestPendingStepsContainsOnlyEnumeratedPendingSteps(t *testing.T) {
 func TestRetainedPendingStepKeepsOnlyIntentAndSeparatesNeverAdmittedWork(t *testing.T) {
 	workID := uuid.New()
 	stepName := string(persistence.SourceStepFingerprint)
-	rerun, shaEnabled, cacheOnly := false, true, false
+	rerun, cacheOnly := false, false
 	original := persistence.SourceAnalysisToolSelection{
 		PackageKind: "fpcalc", InstallationID: uuid.New(), RelativePath: "fpcalc/1.5.0",
 		Executable: "fpcalc", Version: "1.5.0", VersionBanner: "fpcalc version 1.5.0",
@@ -40,18 +40,18 @@ func TestRetainedPendingStepKeepsOnlyIntentAndSeparatesNeverAdmittedWork(t *test
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          persistence.SourceAnalysisModeSingleStep,
 		WorkIDs:       []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
-		RerunTarget: &rerun, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{original},
 	}, workID, persistence.SourceStepFingerprint)
 	if err != nil {
 		t.Fatal(err)
 	}
 	retained := persistence.SourceAnalysisPendingWork{
-		Work:  persistence.SourceAnalysisWork{ID: workID, SHA256Enabled: true},
+		Work:  persistence.SourceAnalysisWork{ID: workID},
 		Steps: []persistence.SourceAnalysisStep{{WorkID: workID, Step: stepName, State: "pending", InputSnapshot: raw}},
 	}
 	neverAdmitted := persistence.SourceAnalysisPendingWork{
-		Work:  persistence.SourceAnalysisWork{ID: uuid.New(), SHA256Enabled: true},
+		Work:  persistence.SourceAnalysisWork{ID: uuid.New()},
 		Steps: []persistence.SourceAnalysisStep{{Step: stepName}},
 	}
 	ordinary, intents, malformed := separateRetainedSourceAnalysisSteps([]persistence.SourceAnalysisPendingWork{retained, neverAdmitted})
@@ -67,7 +67,7 @@ func TestRetainedPendingStepKeepsOnlyIntentAndSeparatesNeverAdmittedWork(t *test
 	}
 }
 
-func TestPendingSourceAnalysisCurrentPopulationIncludesBothPolicies(t *testing.T) {
+func TestPendingSourceAnalysisFiltersStaleFiles(t *testing.T) {
 	rootPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -82,20 +82,18 @@ func TestPendingSourceAnalysisCurrentPopulationIncludesBothPolicies(t *testing.T
 	}
 	mtime := info.ModTime().UTC().Truncate(time.Microsecond)
 	rootID := uuid.New()
-	staleEnabled := pendingWork(rootID, rootPath, "stale.flac", info.Size(), mtime, true)
-	currentDisabled := pendingWork(rootID, rootPath, "current.flac", info.Size(), mtime, false)
+	stale := pendingWork(rootID, rootPath, "stale.flac", info.Size(), mtime)
+	available := pendingWork(rootID, rootPath, "current.flac", info.Size(), mtime)
 
-	// Filesystem filtering happens once for the population, then both policies
-	// remain available for this admission pass.
-	current := currentPendingSourceAnalysisCohorts(t.Context(), []persistence.SourceAnalysisPendingWork{staleEnabled, currentDisabled})
-	if len(current) != 1 || current[0].Work.SHA256Enabled {
-		t.Fatalf("got population %#v, want only current SHA-disabled work", current)
+	current := currentPendingSourceAnalysis(t.Context(), []persistence.SourceAnalysisPendingWork{stale, available})
+	if len(current) != 1 || current[0].Work.ID != available.Work.ID {
+		t.Fatalf("got population %#v, want only current work", current)
 	}
 }
 
 func TestSamePendingSourceIdentityRequiresObservedVersion(t *testing.T) {
 	stamp := time.Date(2026, 9, 2, 8, 30, 0, 123456000, time.UTC)
-	before := pendingWork(uuid.New(), "/music", "track.flac", 5, stamp, true)
+	before := pendingWork(uuid.New(), "/music", "track.flac", 5, stamp)
 	after := before
 	after.Work.Mtime = stamp.Add(789 * time.Nanosecond)
 	if !samePendingSourceIdentity(before, after) {
@@ -111,10 +109,10 @@ func TestSamePendingSourceIdentityRequiresObservedVersion(t *testing.T) {
 	}
 }
 
-func pendingWork(rootID uuid.UUID, rootPath, relativePath string, size int64, mtime time.Time, shaEnabled bool) persistence.SourceAnalysisPendingWork {
+func pendingWork(rootID uuid.UUID, rootPath, relativePath string, size int64, mtime time.Time) persistence.SourceAnalysisPendingWork {
 	return persistence.SourceAnalysisPendingWork{
 		Root:     persistence.SourceRoot{ID: rootID, ConfiguredPath: rootPath, InventoryPath: &rootPath},
-		Work:     persistence.SourceAnalysisWork{ID: uuid.New(), SourceRootID: rootID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: relativePath, SizeBytes: size, Mtime: mtime, SHA256Enabled: shaEnabled},
+		Work:     persistence.SourceAnalysisWork{ID: uuid.New(), SourceRootID: rootID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: relativePath, SizeBytes: size, Mtime: mtime},
 		Location: persistence.SourceLocation{SourceRootID: rootID, RelativePath: relativePath, SizeBytes: size, Mtime: mtime},
 	}
 }

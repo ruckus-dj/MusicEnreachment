@@ -38,7 +38,6 @@ const defaultSettings: SetupStateBody = {
     musicbrainz_self_hosted_delay_seconds: 0.5,
     musicbrainz_metadata_ttl_hours: 336,
     lrclib_enabled: true,
-    sha256_enabled: true,
     log_level: "info",
     source_file_concurrency: 4,
     matching_pair_threshold: 0.7,

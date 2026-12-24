@@ -35,7 +35,7 @@ func TestScanPipelineAnalysisWorkloadUsesExactClaims(t *testing.T) {
 	exec(`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
 		VALUES (?,2,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`, run.ID)
 	foreignLocation := insertAnalysisLocation(t, ctx, db, f.root.ID, "other/unrelated.flac", 2048, probeMtime())
-	foreignWork := normalizedWork(t, ctx, f.repository, f.root, foreignLocation, true,
+	foreignWork := normalizedWork(t, ctx, f.repository, f.root, foreignLocation,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step,outcome,settled_at)
 		VALUES (?,2,?,'sha256','failed',CURRENT_TIMESTAMP)`, run.ID, foreignWork.ID)

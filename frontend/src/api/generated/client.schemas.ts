@@ -3454,7 +3454,6 @@ export interface RuntimeSettingsResponse {
   publication_format: string;
   publication_path_template: string;
   publication_remove_sources: boolean;
-  sha256_enabled: boolean;
   source_file_concurrency: number;
   tools_directory: string;
   work_directory: string;
@@ -3916,12 +3915,6 @@ export interface UpdateMusicBrainzBody {
      */
   self_hosted_delay_seconds?: number;
   self_hosted_throttle?: boolean;
-}
-
-export interface UpdateSHA256Body {
-  /** A URL to the JSON Schema for this object. */
-  readonly $schema?: string;
-  enabled: boolean;
 }
 
 export type UpdateSettingsBodyPublicationFormat = typeof UpdateSettingsBodyPublicationFormat[keyof typeof UpdateSettingsBodyPublicationFormat];

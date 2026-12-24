@@ -58,7 +58,7 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 	if _, err := db.NewInsert().Model(&work).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	step := SourceAnalysisStep{WorkID: work.ID, Step: string(SourceStepProbe), State: "pending"}
+	step := SourceAnalysisStep{WorkID: work.ID, Step: string(SourceStepSHA256), State: "pending"}
 	if _, err := db.NewInsert().Model(&step).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

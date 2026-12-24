@@ -55,7 +55,7 @@ func TestPendingSourceAnalysisUsesOneBatchAdmissionForOrdinaryWork(t *testing.T)
 			t.Fatal(err)
 		}
 		workID, locationID := uuid.New(), uuid.New()
-		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond), true)
+		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond))
 		work.Work.ID, work.Work.LocationID = workID, locationID
 		work.Work.CurrentLocationID = &locationID
 		work.Location.ID = locationID

@@ -222,7 +222,7 @@ func TestOperationServicesInjectSourceAnalysisRetryer(t *testing.T) {
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          persistence.SourceAnalysisModeSingleStep,
 		WorkIDs:       []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &step,
-		RerunTarget: &no, SHA256Enabled: &no, CacheOnlyReuse: &no,
+		RerunTarget: &no, CacheOnlyReuse: &no,
 		ToolsReadRequired: false, Tools: []persistence.SourceAnalysisToolSelection{},
 	})
 	if err != nil {

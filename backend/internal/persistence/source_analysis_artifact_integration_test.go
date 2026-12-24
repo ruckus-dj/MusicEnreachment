@@ -4,6 +4,8 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -660,8 +662,8 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 	workDirectory := stagedFixtureWorkDirectory(t, ctx, database)
 	fixture := normalizedWorkOperationWithDatabase(t, database, t.TempDir(), true,
 		[]persistence.SourceAnalysisStepInput{
-			{Step: persistence.SourceStepSHA256, State: "failed", SafeError: sourceAnalysisArtifactString("retry SHA")},
-			{Step: persistence.SourceStepProbe, State: "failed", SafeError: sourceAnalysisArtifactString("retry probe")},
+			{Step: persistence.SourceStepSHA256, State: "pending"},
+			{Step: persistence.SourceStepProbe, State: "pending"},
 			{Step: persistence.SourceStepFingerprint, State: "failed", SafeError: sourceAnalysisArtifactString("retry fingerprint")},
 		})
 	ffmpegInstallationID := insertAnalysisInstallation(t, ctx, fixture.database, "artifact-requested-step-union")
@@ -674,22 +676,29 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 	artifacts := persistence.NewSourceAnalysisArtifactRepository(fixture.database)
 	var artifactID uuid.UUID
 	var creatorOperationID uuid.UUID
-	for index, step := range []persistence.SourceStepName{
+	// Even a retry with a verified tool must wait for the staged input's digest.
+	fingerprint := string(persistence.SourceStepFingerprint)
+	early := normalizedOperation(t, fixture.root, fixture.location, fixture.work, persistence.SourceAnalysisModeSingleStep, &fixture.work.ID, &fingerprint, false, false, []persistence.SourceAnalysisToolSelection{fingerprintTool})
+	if err := fixture.admit(t, ctx, early); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("fingerprint before SHA: %v", err)
+	}
+	for _, step := range []persistence.SourceStepName{
+		persistence.SourceStepSHA256,
 		persistence.SourceStepFingerprint,
 		persistence.SourceStepProbe,
-		persistence.SourceStepSHA256,
 	} {
-		target := fixture.work.ID
-		stepValue := string(step)
-		var selectedTools []persistence.SourceAnalysisToolSelection
-		switch step {
-		case persistence.SourceStepProbe:
-			selectedTools = []persistence.SourceAnalysisToolSelection{probeTool}
-		case persistence.SourceStepFingerprint:
-			selectedTools = []persistence.SourceAnalysisToolSelection{fingerprintTool}
+		// A failed probe keeps the staged copy available after a successful hash.
+		var operation *persistence.Operation
+		if step == persistence.SourceStepSHA256 {
+			operation = fixture.batchOperation(t, probeTool)
+		} else {
+			tool := probeTool
+			if step == persistence.SourceStepFingerprint {
+				tool = fingerprintTool
+			}
+			stepValue := string(step)
+			operation = normalizedOperation(t, fixture.root, fixture.location, fixture.work, persistence.SourceAnalysisModeSingleStep, &fixture.work.ID, &stepValue, false, false, []persistence.SourceAnalysisToolSelection{tool})
 		}
-		operation := normalizedOperation(t, fixture.root, fixture.location, fixture.work,
-			persistence.SourceAnalysisModeSingleStep, &target, &stepValue, true, false, selectedTools)
 		if err := fixture.admit(t, ctx, operation); err != nil {
 			t.Fatalf("admit %s retry: %v", step, err)
 		}
@@ -699,14 +708,15 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 		fence := persistence.SourceAnalysisArtifactFence{WorkID: fixture.work.ID, OperationID: operation.ID,
 			OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID}
 		insertWorkExecution(t, ctx, fixture, fence, "staged")
-		if _, err := fixture.repository.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+		attempt, err := fixture.repository.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
 			WorkID: fence.WorkID, OperationID: fence.OperationID, OperationAttempt: fence.OperationAttempt,
 			JobID: fence.JobID, Step: step,
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("claim %s retry: %v", step, err)
 		}
 
-		if index == 0 {
+		if step == persistence.SourceStepSHA256 {
 			artifactID = uuid.New()
 			creatorOperationID = operation.ID
 			artifact, err := artifacts.Acquire(ctx, artifactID, fence, workDirectory)
@@ -715,6 +725,13 @@ func runSourceAnalysisArtifactRetainedBindingsAccumulateCanonicalRequestedStepsW
 			}
 			if _, err := artifacts.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(artifact.SourceSizeBytes)); err != nil {
 				t.Fatalf("mark artifact ready: %v", err)
+			}
+			digest := sha256.Sum256(fixture.work.ID[:])
+			if _, err := fixture.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+				WorkID: fence.WorkID, OperationID: operation.ID, OperationAttempt: fence.OperationAttempt, JobID: fence.JobID,
+				StepAttempt: attempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256",
+			}); err != nil {
+				t.Fatal(err)
 			}
 		} else {
 			binding, err := artifacts.GetBinding(ctx, fixture.work.ID)

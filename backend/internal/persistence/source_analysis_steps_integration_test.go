@@ -40,7 +40,7 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	root := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "step-apply"))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 4096, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
@@ -72,6 +72,13 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 		FFProbeJSON:  json.RawMessage(`{"format":{"format_name":"flac"}}`),
 		ObservedTags: json.RawMessage(`{"ARTIST":["fixture"]}`), InspectedAt: time.Now().UTC().Truncate(time.Microsecond), AudioStreamCount: 1,
 	}
+	if _, err := repository.ApplySourceProbe(ctx, probe); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("probe before SHA: %v", err)
+	}
+	canonical, err := repository.ApplySourceSHA256(ctx, shaApply)
+	if err != nil {
+		t.Fatalf("apply SHA-256: %v", err)
+	}
 	probeResult, err := repository.ApplySourceProbe(ctx, probe)
 	if err != nil {
 		t.Fatalf("apply probe: %v", err)
@@ -102,18 +109,11 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	if _, err := repository.ApplySourceProbe(ctx, changedProbe); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
 		t.Fatalf("same-fence probe with changed result = %v, want stale refusal", err)
 	}
-	canonical, err := repository.ApplySourceSHA256(ctx, shaApply)
-	if err != nil {
-		t.Fatalf("apply SHA-256: %v", err)
-	}
 	var lookupDigest [sha256.Size]byte
 	copy(lookupDigest[:], digest)
 	cachedProbe, found, err := repository.LookupSourceProbe(ctx, lookupDigest, probe.FFProbeVersion, probe.AnalysisPolicy)
 	if err != nil || !found || cachedProbe.ID != probeResult.ID {
 		t.Fatalf("probe cache after SHA promotion = %+v, %v, %v; want original selected result %s", cachedProbe, found, err, probeResult.ID)
-	}
-	if canonical.FFProbeVersion == nil || *canonical.FFProbeVersion != probe.FFProbeVersion || canonical.AppliedOperationID == nil || *canonical.AppliedOperationID != operation.ID {
-		t.Fatalf("returned canonical digest omitted promoted probe provenance: %+v", canonical)
 	}
 	if duplicate, err := repository.ApplySourceSHA256(ctx, shaApply); err != nil || duplicate.ID != canonical.ID {
 		t.Fatalf("idempotent SHA apply = %v, %v; want canonical %s", duplicate, err, canonical.ID)
@@ -284,7 +284,7 @@ func runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t *testing.T,
 	rootA := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "fingerprint-promotion-race-a"))
 	locationA := insertAnalysisLocation(t, ctx, database, rootA.ID, "track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, rootA)
-	workA := normalizedWork(t, ctx, repository, rootA, locationA, true,
+	workA := normalizedWork(t, ctx, repository, rootA, locationA,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 	)
@@ -294,11 +294,11 @@ func runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t *testing.T,
 	rootB := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "fingerprint-promotion-race-b"))
 	locationB := insertAnalysisLocation(t, ctx, database, rootB.ID, "track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, rootB)
-	workB := normalizedWork(t, ctx, repository, rootB, locationB, true,
-		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
+	workB := normalizedWork(t, ctx, repository, rootB, locationB,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 	)
 
+	seedSuccessfulSHA(t, database, workB)
 	shared := &persistence.SourceFingerprintResult{
 		ID: uuid.New(), WinningResultID: uuid.New(), FPCalcVersion: "1.5.1", VersionBanner: "fpcalc version 1.5.1",
 		AlgorithmNamespace: "chromaprint", AlgorithmID: 1, Fingerprint: "111,222", ReportedDuration: 12,
@@ -414,7 +414,7 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 		if i == 1 {
 			steps = append(steps, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
 		}
-		work := normalizedWork(t, ctx, repository, root, location, true, steps...)
+		work := normalizedWork(t, ctx, repository, root, location, steps...)
 		fixture := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, []persistence.SourceAnalysisToolSelection{probeTool})
 		op := fixture.operation
 		variant, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
@@ -504,9 +504,10 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	root := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "fingerprint-cleanup"))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, false,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 	)
+	seedSuccessfulSHA(t, database, work)
 	priorSelection := &persistence.SourceFingerprintResult{
 		ID: uuid.New(), FPCalcVersion: "1.5.1", VersionBanner: "fpcalc version 1.5.1",
 		AlgorithmNamespace: "chromaprint", AlgorithmID: 1, Fingerprint: "prior-selection",
@@ -541,6 +542,10 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 		return selected.ID
 	}
 	firstID := apply(initial, initial.claim(persistence.SourceStepFingerprint), "111,222")
+	var exists bool
+	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, priorSelection.ID).Scan(ctx, &exists); err != nil || exists {
+		t.Fatalf("successful rerun left the previous selection: exists=%v err=%v", exists, err)
+	}
 	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, initial.operation.ID, "succeeded", "fingerprint", ""); err != nil {
 		t.Fatalf("settle successful explicit rerun: %v", err)
 	}
@@ -553,7 +558,6 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	}); err != nil {
 		t.Fatalf("fail fingerprint rerun: %v", err)
 	}
-	var exists bool
 	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, firstID).Scan(ctx, &exists); err != nil || !exists {
 		t.Fatalf("failed rerun removed prior selection: exists=%v err=%v", exists, err)
 	}
@@ -563,11 +567,8 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	retry := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work,
 		persistence.SourceAnalysisModeSingleStep, &work.ID, &step, false, []persistence.SourceAnalysisToolSelection{fingerprintTool})
 	secondID := apply(retry, retry.claim(persistence.SourceStepFingerprint), "333,444")
-	if secondID == firstID {
-		t.Fatal("successful rerun selected the previous result")
-	}
-	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, firstID).Scan(ctx, &exists); err != nil || exists {
-		t.Fatalf("successful rerun retained unreferenced result: exists=%v err=%v", exists, err)
+	if secondID != firstID {
+		t.Fatal("retry replaced canonical fingerprint identity")
 	}
 	digest := make([]byte, 32)
 	digest[0] = 0x5c
@@ -610,7 +611,7 @@ func runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t *testing.T, databas
 		root := createInventoryRoot(t, ctx, repository, path)
 		location := insertAnalysisLocation(t, ctx, database, root.ID, "track.flac", 512, probeMtime())
 		establishInventory(t, ctx, database, root)
-		work := normalizedWork(t, ctx, repository, root, location, true,
+		work := normalizedWork(t, ctx, repository, root, location,
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		)
 		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
@@ -670,7 +671,7 @@ func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
 	makeApply := func(path string, digest []byte) persistence.SourceSHA256Apply {
 		t.Helper()
 		location := insertAnalysisLocation(t, ctx, database, root.ID, path, 512, probeMtime())
-		work := normalizedWork(t, ctx, repository, root, location, true,
+		work := normalizedWork(t, ctx, repository, root, location,
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		)
 		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
@@ -733,12 +734,13 @@ func runFailedAnalysisStepRetryRetainsPriorSelection(t *testing.T, database *bun
 			location := insertAnalysisLocation(t, ctx, database, root.ID, "track.flac", 1024, probeMtime())
 			establishInventory(t, ctx, database, root)
 			priorFailure := "prior step attempt failed"
-			work := normalizedWork(t, ctx, repository, root, location, true,
+			work := normalizedWork(t, ctx, repository, root, location,
 				persistence.SourceAnalysisStepInput{Step: step, State: "failed", SafeError: &priorFailure},
 			)
 
 			selectedID := uuid.New()
 			if step == persistence.SourceStepProbe {
+				seedSuccessfulSHA(t, database, work)
 				if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
 					VALUES(?,?,1,'7.1.2','{"format":{"format_name":"flac"}}'::jsonb,'{}'::jsonb,now(),?,1)`, selectedID, location.SizeBytes, uuid.New()); err != nil {
 					t.Fatalf("insert prior probe selection: %v", err)
@@ -806,9 +808,10 @@ func runSuccessfulProbeRetryClearsPriorProbeFailure(t *testing.T, database *bun.
 		t.Fatalf("set initial unanalysed probe state: %v", err)
 	}
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, false,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
+	seedSuccessfulSHA(t, database, work)
 	probeTool := insertVerifiedAnalysisTool(t, ctx, database, "ffmpeg", "ffprobe", "7.1.2", "ffprobe version 7.1.2")
 	targetStep := string(persistence.SourceStepProbe)
 	failedFixture := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work,
@@ -875,13 +878,16 @@ func newAnalysisStepFixture(
 	selectedTools []persistence.SourceAnalysisToolSelection,
 ) *analysisStepFixture {
 	t.Helper()
-	var metadataSelected bool
+	var metadataSelected, selectSHA bool
+	if err := database.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='pending')`, work.ID).Scan(ctx, &selectSHA); err != nil {
+		t.Fatal(err)
+	}
 	if mode == persistence.SourceAnalysisModeBatch {
 		if err := database.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_analysis_step WHERE work_id=? AND step='metadata' AND state='pending')`, work.ID).Scan(ctx, &metadataSelected); err != nil {
 			t.Fatalf("read pending metadata selection: %v", err)
 		}
 	}
-	operation := normalizedOperation(t, root, location, work, mode, targetWorkID, targetStep, work.SHA256Enabled, rerun, selectedTools, metadataSelected)
+	operation := normalizedOperation(t, root, location, work, mode, targetWorkID, targetStep, selectSHA, rerun, selectedTools, metadataSelected)
 	admitAndRunNormalizedAnalysis(t, ctx, database, repository, client, operation)
 	return &analysisStepFixture{t: t, repository: repository, ctx: ctx, work: work, operation: operation}
 }

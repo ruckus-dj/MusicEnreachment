@@ -54,7 +54,7 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 		ID: uuid.New(), LocationID: loc.ID, SourceRootID: loc.SourceRootID,
 		ConfiguredPath: fixture.root.ConfiguredPath, InventoryPath: fixture.root.ConfiguredPath,
 		RelativePath: loc.RelativePath, SizeBytes: loc.SizeBytes, Mtime: loc.Mtime,
-		SHA256Enabled: true, OriginScanOperationID: uuid.New(),
+		OriginScanOperationID: uuid.New(),
 	}
 	steps := []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}}
 	if err := fixture.inventory.StoreSourceAnalysisWork(ctx, &work, steps); err != nil {

@@ -164,13 +164,13 @@ func TestDecodeSourceAnalysisOperationSnapshotValidation(t *testing.T) {
 
 func validSingleStepSnapshot() SourceAnalysisOperationSnapshot {
 	workID := uuid.New()
-	sha256Enabled, rerunTarget, cacheOnly := false, false, false
+	rerunTarget, cacheOnly := false, false
 	step := string(SourceStepProbe)
 	return SourceAnalysisOperationSnapshot{
 		SchemaVersion: SourceAnalysisOperationSnapshotVersion,
 		Mode:          SourceAnalysisModeSingleStep,
 		WorkIDs:       []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &step,
-		SHA256Enabled: &sha256Enabled, RerunTarget: &rerunTarget, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerunTarget, CacheOnlyReuse: &cacheOnly,
 	}
 }
 

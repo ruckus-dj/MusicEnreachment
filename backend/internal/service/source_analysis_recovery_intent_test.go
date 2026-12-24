@@ -20,12 +20,12 @@ func TestRetainedSourceAnalysisStepIntentUsesStepSnapshotAfterOperationDeletion(
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending := persistence.SourceAnalysisPendingWork{Work: persistence.SourceAnalysisWork{ID: workID, SHA256Enabled: true}}
+	pending := persistence.SourceAnalysisPendingWork{Work: persistence.SourceAnalysisWork{ID: workID}}
 	stepRow := persistence.SourceAnalysisStep{WorkID: workID, Step: step, State: "pending", InputSnapshot: raw}
 	intent, err := retainedSourceAnalysisStepIntent(pending, stepRow)
 	if err != nil || intent.Pending.Work.ID != workID || intent.Step.WorkID != workID || intent.Step.Step != step || intent.Step.State != "pending" ||
 		intent.Snapshot.TargetWorkID == nil || *intent.Snapshot.TargetWorkID != workID || intent.Snapshot.TargetStep == nil || *intent.Snapshot.TargetStep != step ||
-		intent.Snapshot.RerunTarget == nil || !*intent.Snapshot.RerunTarget || intent.Snapshot.SHA256Enabled == nil || !*intent.Snapshot.SHA256Enabled ||
+		intent.Snapshot.RerunTarget == nil || !*intent.Snapshot.RerunTarget ||
 		len(intent.Snapshot.Tools) != 0 {
 		t.Fatalf("intent=%+v, err=%v", intent, err)
 	}
@@ -36,7 +36,7 @@ func TestRetainedSourceAnalysisStepIntentUsesStepSnapshotAfterOperationDeletion(
 
 func TestRetainedSourceAnalysisStepIntentRejectsMalformedInputWithoutFallback(t *testing.T) {
 	workID := uuid.New()
-	pending := persistence.SourceAnalysisPendingWork{Work: persistence.SourceAnalysisWork{ID: workID, SHA256Enabled: false}}
+	pending := persistence.SourceAnalysisPendingWork{Work: persistence.SourceAnalysisWork{ID: workID}}
 	step := persistence.SourceAnalysisStep{WorkID: workID, Step: string(persistence.SourceStepFingerprint), InputSnapshot: []byte(`{"schema_version":1}`)}
 	if _, err := retainedSourceAnalysisStepIntent(pending, step); err == nil {
 		t.Fatal("malformed retained input was accepted")

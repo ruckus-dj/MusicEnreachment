@@ -123,6 +123,9 @@ func loadEnumeratedSourceAnalysisWork(ctx context.Context, tx bun.Tx, rootID, sc
 		  AND work.configured_path=root.configured_path
 		  AND work.inventory_path=root.configured_path
 		  AND step.state='pending'
+		  AND EXISTS (SELECT 1 FROM source_analysis_step sha WHERE sha.work_id=work.id AND sha.step='sha256'
+		    AND ((sha.state='pending' AND (sha.input_snapshot IS NULL OR sha.input_snapshot='null'::jsonb))
+		      OR (sha.state='succeeded' AND sha.success_sha_variant_id IS NOT NULL)))
 		  AND (step.input_snapshot IS NULL OR step.input_snapshot='null'::jsonb)
 		  AND NOT EXISTS (SELECT 1 FROM operation_source_work_hold hold WHERE hold.work_id=work.id)
 		  AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner

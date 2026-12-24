@@ -40,9 +40,9 @@ func TestMatchingManualCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T)
 				next := uuid.New()
 				exec(`UPDATE source_analysis_work SET current_location_id=NULL,invalidated_at=now() WHERE id=?`, previous)
 				exec(`INSERT INTO source_analysis_work(id,location_id,current_location_id,source_root_id,configured_path,
-					inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
+					inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id)
 					SELECT ?,location_id,location_id,source_root_id,configured_path,inventory_path,relative_path,
-						size_bytes,mtime,true,origin_scan_operation_id FROM source_analysis_work WHERE id=?`, next, previous)
+						size_bytes,mtime,origin_scan_operation_id FROM source_analysis_work WHERE id=?`, next, previous)
 				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)
 					VALUES (?,'sha256','succeeded',?,'executed')`, next, fixture.memberA)
 				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin)
@@ -53,12 +53,6 @@ func TestMatchingManualCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T)
 				return next
 			}
 			if scenario.replace {
-				digest := sha256.Sum256([]byte("manual fixture A"))
-				fixture.sourceSHA256A = digest[:]
-				exec(`INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
-					SELECT ?,size_bytes,?,now(),'SHA-256' FROM source_analysis_work WHERE id=?`, fixture.memberA, digest[:], fixture.workA)
-				exec(`UPDATE source_location SET media_variant_id=? WHERE id=(SELECT location_id FROM source_analysis_work WHERE id=?)`,
-					fixture.memberA, fixture.workA)
 				fixture.workA = replaceWork(fixture.workA)
 			}
 			repo := persistence.NewIncomingMatchCandidateRepository(db)

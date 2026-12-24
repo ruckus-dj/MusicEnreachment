@@ -4,20 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
-// ReadSourceScanInputs returns the root and SHA policy for the exact current
+// ReadSourceScanInputs returns the root for the exact current
 // delivery from one MVCC snapshot. The filesystem traversal starts after it.
-func (repository *SourceInventoryRepository) ReadSourceScanInputs(ctx context.Context, fence SourceScanIdentityFence) (*SourceRoot, bool, error) {
+func (repository *SourceInventoryRepository) ReadSourceScanInputs(ctx context.Context, fence SourceScanIdentityFence) (*SourceRoot, error) {
 	var root SourceRoot
-	var rawSHA256 string
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var current bool
 		if err := tx.NewRaw(`SELECT EXISTS (
@@ -32,23 +29,12 @@ func (repository *SourceInventoryRepository) ReadSourceScanInputs(ctx context.Co
 		if err := tx.NewSelect().Model(&root).Where("source_root.id=?", fence.RootID).Scan(ctx); err != nil {
 			return err
 		}
-		if err := readSourceScanApply(ctx, tx, &root, fence.OperationID); err != nil || root.ScanAlreadyApplied {
-			return err
-		}
-		return tx.NewRaw(`SELECT COALESCE((SELECT setting_value FROM app_setting WHERE setting_name=?), 'true')`,
-			settings.SHA256EnabledKey).Scan(ctx, &rawSHA256)
+		return readSourceScanApply(ctx, tx, &root, fence.OperationID)
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if root.ScanAlreadyApplied {
-		return &root, false, nil
-	}
-	hash, err := strconv.ParseBool(rawSHA256)
-	if err != nil {
-		return nil, false, fmt.Errorf("invalid source scan SHA-256 setting")
-	}
-	return &root, hash, nil
+	return &root, nil
 }
 
 // StartSourceScanDelivery marks a scan running only for the River delivery

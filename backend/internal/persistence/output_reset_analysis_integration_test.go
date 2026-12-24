@@ -51,12 +51,12 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "track.flac", 2048, probeMtime())
 	secondLocation := insertAnalysisLocation(t, ctx, database, root.ID, "track-2.flac", 4096, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
 	)
-	secondWork := normalizedWork(t, ctx, repository, root, secondLocation, true,
+	secondWork := normalizedWork(t, ctx, repository, root, secondLocation,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},

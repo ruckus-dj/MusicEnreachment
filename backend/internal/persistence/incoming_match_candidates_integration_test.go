@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -122,20 +123,21 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	var works []*persistence.SourceAnalysisWork
 	for _, path := range paths {
 		location := insertAnalysisLocation(t, ctx, db, root.ID, path, 4096, probeMtime())
-		work := normalizedWork(t, ctx, inventory, root, location, false,
+		work := normalizedWork(t, ctx, inventory, root, location,
+			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
 		)
-		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, false, nil, true)
+		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)
 		if err := inventory.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, openScanEnqueueRiver(t, db), service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
-			t.Fatalf("admit metadata-only source analysis: %v", err)
+			t.Fatalf("admit source analysis: %v", err)
 		}
 		delivery := persistence.SourceAnalysisOperationDelivery{Attempt: operation.Attempt, JobID: *operation.RiverJobID}
 		started, _, mode, err := inventory.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "darwin", "arm64")
 		if err != nil {
-			t.Fatalf("start metadata-only source analysis: %v", err)
+			t.Fatalf("start source analysis: %v", err)
 		}
 		if started.State != "running" || mode != service.SourceProcessingModeStaged {
-			t.Fatalf("metadata-only source analysis delivery = state %q mode %q", started.State, mode)
+			t.Fatalf("source analysis delivery = state %q mode %q", started.State, mode)
 		}
 		attempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
 			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
@@ -152,6 +154,19 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 		}
 		if _, err := artifactRepository.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(location.SizeBytes)); err != nil {
 			t.Fatalf("mark staged metadata artifact ready: %v", err)
+		}
+		hashAttempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: delivery.JobID, Step: persistence.SourceStepSHA256,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256(work.ID[:])
+		if _, err := inventory.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: delivery.JobID,
+			StepAttempt: hashAttempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256",
+		}); err != nil {
+			t.Fatal(err)
 		}
 		if _, err := inventory.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
 			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
@@ -171,15 +186,13 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	if err != nil {
 		t.Fatalf("read actual incoming captures before grouping: %v", err)
 	}
-	sourceSHA256ByWork := make(map[uuid.UUID][]byte, len(captures))
-	for _, capture := range captures {
-		sourceSHA256ByWork[capture.WorkID] = append([]byte(nil), capture.SourceSHA256...)
-	}
+	byWork := make(map[uuid.UUID]persistence.IncomingGroupingCapture, len(captures))
 	if len(captures) != len(works) {
 		t.Fatalf("current incoming captures = %d, want %d", len(captures), len(works))
 	}
 	for _, capture := range captures {
-		if !capture.Ready {
+		byWork[capture.WorkID] = capture
+		if !capture.Ready || len(capture.SourceSHA256) != sha256.Size || capture.VariantID == capture.WorkID {
 			t.Fatalf("analysis fixture for work %s is not ready: %+v", capture.WorkID, capture)
 		}
 	}
@@ -301,9 +314,9 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 			ID: groupSnapshot.Groups[0].ID, Revision: groupSnapshot.Groups[0].Revision,
 			Members: append([]uuid.UUID(nil), groupSnapshot.Groups[0].Members...),
 		},
-		memberA: works[0].ID, memberB: works[1].ID, workA: works[0].ID, workB: works[1].ID,
+		memberA: byWork[works[0].ID].VariantID, memberB: byWork[works[1].ID].VariantID, workA: works[0].ID, workB: works[1].ID,
 		provider: provider.ID, source: source.ID, releaseID: releaseID, trackID: trackID, releaseKeys: releaseKeys,
-		sourceSHA256A: sourceSHA256ByWork[works[0].ID], sourceSHA256B: sourceSHA256ByWork[works[1].ID],
+		sourceSHA256A: byWork[works[0].ID].SourceSHA256, sourceSHA256B: byWork[works[1].ID].SourceSHA256,
 		groupingEpoch: state.Revision, groupsRevision: groupRevision,
 		acceptedProjectionRev: snapshot.AcceptedProjectionRevision, cacheKey: cacheKey, lookupRevisions: lookupRevisions, graph: graph,
 	}
@@ -655,7 +668,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("recording artist name = %q, err=%v", recordingArtistName, err)
 	}
 	var associated int
-	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE track_id=(SELECT local_track_id FROM provider_local_track WHERE provider_id=(SELECT id FROM provider WHERE code='local') AND provider_track_id=?) AND media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?)`, created.Tracks[0].ID, fixture.memberA).Scan(ctx, &associated); err != nil || associated == 0 {
+	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE track_id=(SELECT local_track_id FROM provider_local_track WHERE provider_id=(SELECT id FROM provider WHERE code='local') AND provider_track_id=?) AND media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?)`, created.Tracks[0].ID, fixture.workA).Scan(ctx, &associated); err != nil || associated == 0 {
 		t.Fatalf("confirmed source association count=%d err=%v", associated, err)
 	}
 	// The confirmation response must name the exact release position and the
@@ -667,7 +680,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		JOIN source_work_variant_identity identity ON identity.work_id=?
 		JOIN track_source source ON source.track_id=link.local_track_id AND source.media_variant_id=identity.media_variant_id
 		WHERE link.provider_id=(SELECT id FROM provider WHERE code='local') AND link.provider_track_id=?`,
-		*confirmed.LocalReleaseID, fixture.memberA, created.Tracks[0].ID).Scan(ctx, &expectedVariantID, &expectedPositionID, &expectedTrackSourceID); err != nil {
+		*confirmed.LocalReleaseID, fixture.workA, created.Tracks[0].ID).Scan(ctx, &expectedVariantID, &expectedPositionID, &expectedTrackSourceID); err != nil {
 		t.Fatalf("read expected confirmed source: %v", err)
 	}
 	if len(confirmed.ConfirmedSources) != 1 {

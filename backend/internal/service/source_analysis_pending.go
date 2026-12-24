@@ -63,7 +63,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 	}
 	// Snapshot source identities once; siblings created after this point are left
 	// for the next wake or periodic dispatch.
-	current := currentPendingSourceAnalysisCohorts(ctx, works)
+	current := currentPendingSourceAnalysis(ctx, works)
 	if len(current) == 0 {
 		return nil, nil
 	}
@@ -195,7 +195,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 		// boundary, same as ordinary work: the retained snapshot may predate a
 		// long cache preflight or a scan that replaced this work version. Stale
 		// work stays out of the queue until inventory/dispatch re-admits it.
-		if fresh.Work.SHA256Enabled != intent.Pending.Work.SHA256Enabled || !samePendingSourceIdentity(intent.Pending, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
+		if !samePendingSourceIdentity(intent.Pending, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
 			continue
 		}
 		operation, enqueueErr := s.enqueueFromSnapshot(ctx, intent.Snapshot, intent.Step.Step, *intent.Snapshot.RerunTarget, fresh.Root.ID, fresh.Location.ID)
@@ -215,12 +215,8 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			firstOperation = operation
 		}
 	}
-	// Run ordinary prerequisites and cache checks once per SHA-policy cohort.
-	for _, cohort := range [][]persistence.SourceAnalysisPendingWork{filterPendingPolicy(ordinary, false), filterPendingPolicy(ordinary, true)} {
-		if len(cohort) == 0 {
-			continue
-		}
-		steps := pendingSteps(cohort)
+	if len(ordinary) > 0 {
+		steps := pendingSteps(ordinary)
 		selections := make(map[persistence.SourceStepName][]persistence.SourceAnalysisToolSelection)
 		var deferredProbes map[uuid.UUID]bool
 		for _, step := range []persistence.SourceStepName{persistence.SourceStepProbe, persistence.SourceStepFingerprint} {
@@ -230,7 +226,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			selection, selectErr := s.selectedTools(ctx, step)
 			if selectErr == nil {
 				selections[step] = selection
-				deferred, cacheErr := s.reusePendingCache(ctx, cohort, step, selection[0].VersionBanner)
+				deferred, cacheErr := s.reusePendingCache(ctx, ordinary, step, selection[0].VersionBanner)
 				if cacheErr != nil {
 					return firstOperation, cacheErr
 				}
@@ -242,7 +238,7 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			if !errors.Is(selectErr, ErrSourceAnalysisToolUnavailable) {
 				return firstOperation, selectErr
 			}
-			for _, pending := range cohort {
+			for _, pending := range ordinary {
 				for _, row := range pending.Steps {
 					if row.Step == string(step) {
 						if _, failErr := repository.FailPendingSourceAnalysisStep(ctx, rootID, pending.Work.ID, step, "The selected analysis tool is unavailable."); failErr != nil {
@@ -255,8 +251,8 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 				}
 			}
 		}
-		workIDs := make([]uuid.UUID, 0, len(cohort))
-		for _, candidate := range cohort {
+		workIDs := make([]uuid.UUID, 0, len(ordinary))
+		for _, candidate := range ordinary {
 			workIDs = append(workIDs, candidate.Work.ID)
 		}
 		freshRows, readErr := repository.ReadPendingSourceAnalysisWorkBatch(ctx, rootID, workIDs)
@@ -266,20 +262,20 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 		freshOrdinary, _, _ := separateRetainedSourceAnalysisSteps(freshRows)
 		freshByID := pendingWorkMap(freshOrdinary)
 		ordinaryOperations := make([]*persistence.Operation, 0, len(freshOrdinary))
-		for _, candidate := range cohort {
+		for _, candidate := range ordinary {
 			fresh, exists := freshByID[candidate.Work.ID]
 			if !exists {
 				continue
 			}
 			// Revalidate the exact current size+mtime at the admission boundary:
 			// the initial population snapshot may predate a long cache preflight.
-			if fresh.Work.SHA256Enabled != candidate.Work.SHA256Enabled || !samePendingSourceIdentity(candidate, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
+			if !samePendingSourceIdentity(candidate, fresh) || !pendingSourceFileCurrent(ctx, fresh) {
 				continue
 			}
 			// The selected operation contains only the fresh ordinary steps of this
 			// original work identity.
 			cacheOnly, rerun := false, false
-			snapshot := persistence.SourceAnalysisOperationSnapshot{SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeBatch, WorkIDs: []uuid.UUID{fresh.Work.ID}, RerunTarget: &rerun, SHA256Enabled: &fresh.Work.SHA256Enabled, CacheOnlyReuse: &cacheOnly}
+			snapshot := persistence.SourceAnalysisOperationSnapshot{SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeBatch, WorkIDs: []uuid.UUID{fresh.Work.ID}, RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly}
 			for _, row := range fresh.Steps {
 				if row.Step == string(persistence.SourceStepProbe) && deferredProbes[fresh.Work.ID] {
 					continue
@@ -399,7 +395,7 @@ func separateRetainedSourceAnalysisSteps(works []persistence.SourceAnalysisPendi
 	return ordinary, retained, malformed
 }
 
-func currentPendingSourceAnalysisCohorts(ctx context.Context, works []persistence.SourceAnalysisPendingWork) []persistence.SourceAnalysisPendingWork {
+func currentPendingSourceAnalysis(ctx context.Context, works []persistence.SourceAnalysisPendingWork) []persistence.SourceAnalysisPendingWork {
 	current := make([]persistence.SourceAnalysisPendingWork, 0, len(works))
 	for _, pending := range works {
 		if pendingSourceFileCurrent(ctx, pending) {
@@ -447,16 +443,6 @@ func samePendingSourceIdentity(expected, actual persistence.SourceAnalysisPendin
 		fileversion.Same(expected.Work.SizeBytes, expected.Work.Mtime, actual.Work.SizeBytes, actual.Work.Mtime) &&
 		expected.Location.ID == actual.Location.ID && expected.Location.RelativePath == actual.Location.RelativePath &&
 		fileversion.Same(expected.Location.SizeBytes, expected.Location.Mtime, actual.Location.SizeBytes, actual.Location.Mtime)
-}
-
-func filterPendingPolicy(works []persistence.SourceAnalysisPendingWork, enabled bool) []persistence.SourceAnalysisPendingWork {
-	filtered := make([]persistence.SourceAnalysisPendingWork, 0, len(works))
-	for _, work := range works {
-		if work.Work.SHA256Enabled == enabled {
-			filtered = append(filtered, work)
-		}
-	}
-	return filtered
 }
 
 // DispatchPending sweeps roots independently: a stale root or transient tools
@@ -509,6 +495,10 @@ func (s *SourceAnalysisOperations) reusePendingCache(
 		}
 		if detail == nil || detail.Work == nil || detail.Work.ID != pending.Work.ID ||
 			detail.SHAVariant == nil || len(detail.SHAVariant.SourceSHA256) != sha256.Size {
+			continue
+		}
+		sha, ok := findAnalysisStep(detail.Steps, persistence.SourceStepSHA256)
+		if !ok || sha.State != "succeeded" {
 			continue
 		}
 		var digest [sha256.Size]byte

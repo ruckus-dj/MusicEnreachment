@@ -90,7 +90,7 @@ func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
 	}
 	scan(root)
 	scan(otherRoot)
-	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='skipped',skip_reason='test'
+	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error='Hash failed'
 		WHERE state='pending'`).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
 			Scan(ctx, &result.LocationID, &result.WorkID); err != nil {
 			t.Fatal(err)
 		}
-		result.VariantID = result.WorkID // SHA was skipped, so grouping uses the current work ID.
+		result.VariantID = result.WorkID // SHA failed, so grouping uses the current work ID.
 		return result
 	}
 	local, foreign := member(root), member(otherRoot)
@@ -249,7 +249,7 @@ func testScanPipelineRetainedInventory(t *testing.T, settledOnly bool) {
 	}
 
 	// Shared work in another folder must not hide this group's pending request.
-	if _, err := db.NewRaw(`UPDATE source_analysis_step step SET state='pending',skip_reason=NULL
+	if _, err := db.NewRaw(`UPDATE source_analysis_step step SET state='pending',safe_error=NULL
 		FROM source_analysis_work work WHERE work.id=step.work_id AND work.source_root_id=? AND work.relative_path=?`,
 		root.ID, otherFolder.RelativePath).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -302,7 +302,14 @@ func TestScanPipelineRetainedInventorySharesDirtyGroupingWithoutForeignGroups(t 
 	scan(root)
 	scan(foreign)
 	// Analysis settles before grouping publishes any saved members.
-	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='skipped',skip_reason='disabled'`).Exec(ctx); err != nil {
+	var works []persistence.SourceAnalysisWork
+	if err := db.NewSelect().Model(&works).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := range works {
+		seedSuccessfulSHA(t, db, &works[i])
+	}
+	if _, err := db.NewRaw(`UPDATE source_analysis_step SET state='skipped',skip_reason='disabled' WHERE step<>'sha256'`).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	before, err := grouping.State(ctx)
@@ -585,14 +592,13 @@ func TestScanPipelineSharesPendingAnalysisAcrossScans(t *testing.T) {
 	candidate := enumerationCandidate("track.flac", 50, probeMtime())
 	grouping := persistence.NewIncomingGroupingRepository(db)
 
-	scan := func(sha256Enabled bool, candidates ...persistence.SourceScanCandidateInput) *persistence.Operation {
+	scan := func(candidates ...persistence.SourceScanCandidateInput) *persistence.Operation {
 		t.Helper()
 		op := newSourceScanOperation(t, ctx, db, root, "running")
 		if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, op.ID, op.Attempt, *op.RiverJobID, candidates); err != nil {
 			t.Fatal(err)
 		}
 		apply := enumerationApply(op, root, nil)
-		apply.SHA256Enabled = sha256Enabled
 		if err := inventory.ApplySourceEnumeration(ctx, apply); err != nil {
 			t.Fatal(err)
 		}
@@ -609,7 +615,7 @@ func TestScanPipelineSharesPendingAnalysisAcrossScans(t *testing.T) {
 		}
 		return got
 	}
-	first, second := scan(true, candidate), scan(true, candidate)
+	first, second := scan(candidate), scan(candidate)
 	for _, op := range []*persistence.Operation{first, second} {
 		got := status(op)
 		if got.StartedAt.IsZero() || got.ScanFinishedAt == nil || got.ScanSafeError != nil || !got.GroupingPending || got.Pending != 4 {
@@ -629,12 +635,12 @@ func TestScanPipelineSharesPendingAnalysisAcrossScans(t *testing.T) {
 			t.Fatalf("terminal step did not settle independently: %+v", got)
 		}
 	}
-	third := scan(true, candidate)
+	third := scan(candidate)
 	if got := status(third); got.Pending != 3 || got.Failed != 0 {
 		t.Fatalf("a new scan should share pending analysis, not inherit a past failure: %+v", got)
 	}
 
-	empty := scan(true)
+	empty := scan()
 	if err := grouping.Refresh(ctx, func([]persistence.IncomingGroupingCapture, []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
 		return nil, nil
 	}); err != nil {
@@ -652,12 +658,34 @@ func TestScanPipelineSharesPendingAnalysisAcrossScans(t *testing.T) {
 	if err != nil || finished.FinishedAt == nil {
 		t.Fatalf("empty run should finish when grouping settles: %+v, %v", finished, err)
 	}
-	withoutSHA := scan(false, candidate)
-	if got := status(withoutSHA); got.Skipped != 1 || got.Pending != 3 {
-		t.Fatalf("disabled SHA should be recorded separately from pending analysis: %+v", got)
+
+	// Recovery re-admits the retained SHA by itself. A terminal failure must
+	// also settle receipts for siblings that still belong to the first batch.
+	run := scan(candidate)
+	pending, err = inventory.ListPendingSourceAnalysisWork(ctx, root.ID)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending after return: %+v, %v", pending, err)
 	}
-	repeated := scan(false, candidate)
-	if got := status(repeated); got.Skipped != 0 || got.Pending != 3 {
-		t.Fatalf("repeated scan recounted a previous skip: %+v", got)
+	item := pending[0]
+	client := openScanEnqueueRiver(t, db)
+	batch := normalizedOperation(t, &item.Root, item.Location, &item.Work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)
+	admitAndRunNormalizedAnalysis(t, ctx, db, inventory, client, batch)
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, *batch.RiverJobID); err != nil {
+		t.Fatal(err)
 	}
+	if err := inventory.RecoverNormalizedSourceAnalysisDelivery(ctx, batch.ID, persistence.SourceAnalysisOperationDelivery{Attempt: batch.Attempt, JobID: *batch.RiverJobID}, "interrupted"); err != nil {
+		t.Fatal(err)
+	}
+	sha := string(persistence.SourceStepSHA256)
+	recovered := newAnalysisStepFixture(t, ctx, db, inventory, client, &item.Root, item.Location, &item.Work, persistence.SourceAnalysisModeSingleStep, &item.Work.ID, &sha, false, nil)
+	if err := inventory.SettleNormalizedSourceAnalysisOperation(ctx, recovered.operation.ID, "failed", "hashing", "hash failed"); err != nil {
+		t.Fatal(err)
+	}
+	if got := status(run); got.Pending != 0 || got.Failed != 4 {
+		t.Fatalf("unsettled scan after recovered SHA failure: %+v", got)
+	}
+	if got := status(scan(candidate)); got.Pending != 0 {
+		t.Fatalf("repeat scan revived blocked siblings: %+v", got)
+	}
+
 }

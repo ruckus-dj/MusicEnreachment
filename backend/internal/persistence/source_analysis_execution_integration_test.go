@@ -30,7 +30,7 @@ func TestListNormalizedSourceAnalysisExecutionUsesOneSnapshotWithPostgreSQL(t *t
 	hook := &analysisExecutionSnapshotHook{
 		table: "source_analysis_step",
 		change: func(ctx context.Context) error {
-			_, err := database.ExecContext(ctx, `UPDATE source_analysis_work SET sha256_enabled=false WHERE id=?`, fixture.work.ID)
+			_, err := database.ExecContext(ctx, `UPDATE source_analysis_work SET origin_scan_operation_id=gen_random_uuid() WHERE id=?`, fixture.work.ID)
 			return err
 		},
 	}
@@ -52,7 +52,7 @@ func TestListNormalizedSourceAnalysisExecutionUsesOneSnapshotWithPostgreSQL(t *t
 	if got.Work.ID != fixture.work.ID || got.Step.Step != string(persistence.SourceStepSHA256) {
 		t.Fatalf("execution = work %s step %q, want %s/%s", got.Work.ID, got.Step.Step, fixture.work.ID, persistence.SourceStepSHA256)
 	}
-	if !got.Work.SHA256Enabled {
+	if got.Work.OriginScanOperationID != fixture.work.OriginScanOperationID {
 		t.Fatal("execution includes a work update committed after the snapshot opened")
 	}
 }

@@ -31,7 +31,7 @@ func newAnalysisRaceFixtureWithDB(t *testing.T, database *bun.DB, path string) a
 	root := createInventoryRoot(t, ctx, inventory, path)
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, inventory, root, location, true,
+	work := normalizedWork(t, ctx, inventory, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	installationID := insertAnalysisInstallation(t, ctx, database, "root-race-"+uuid.NewString())
 	return analysisRaceFixture{

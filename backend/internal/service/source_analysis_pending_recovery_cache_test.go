@@ -212,7 +212,7 @@ func TestPendingSourceAnalysisAdmitsOneBatchPerWorkWithExactSteps(t *testing.T) 
 		if err != nil {
 			t.Fatal(err)
 		}
-		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond), true)
+		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond))
 		workID, locationID := uuid.New(), uuid.New()
 		work.Work.ID, work.Work.LocationID = workID, locationID
 		work.Work.CurrentLocationID = &locationID
@@ -309,14 +309,14 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 		}
 		mtime := info.ModTime().UTC().Truncate(time.Microsecond)
 		workID, locationID := uuid.New(), uuid.New()
-		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), mtime, true)
+		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), mtime)
 		work.Work.ID, work.Work.LocationID = workID, locationID
 		work.Work.CurrentLocationID = &locationID
 		work.Location.ID = locationID
 		work.Steps = nil
 		step := persistence.SourceAnalysisStep{WorkID: workID, Step: entry.step, State: "pending", LastOperationID: &ownerID}
 		stepName := entry.step
-		run, shaEnabled, cacheOnly := rerun && entry.step == string(persistence.SourceStepFingerprint), true, false
+		run, cacheOnly := rerun && entry.step == string(persistence.SourceStepFingerprint), false
 		historicalTool := entry.tool
 		if historicalTool.Executable == "ffprobe" {
 			historicalTool.VersionBanner = "ffprobe version 7"
@@ -324,7 +324,7 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 		raw, err := persistence.ProjectSourceAnalysisStepSnapshot(persistence.SourceAnalysisOperationSnapshot{
 			SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 			WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
-			RerunTarget: &run, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+			RerunTarget: &run, CacheOnlyReuse: &cacheOnly,
 			ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{historicalTool},
 		}, workID, persistence.SourceStepName(entry.step))
 		if err != nil {
@@ -339,6 +339,7 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 		fixture.steps[workID] = []persistence.SourceAnalysisStep{step}
 		fixture.details[workID] = &persistence.SourceLocationDetailSnapshot{
 			Root: &work.Root, Location: &work.Location, Work: &work.Work,
+			Steps:      []persistence.SourceAnalysisStep{{Step: "sha256", State: "succeeded"}},
 			SHAVariant: &persistence.SourceMediaVariant{SourceSHA256: rawSHA[:]},
 		}
 	}
@@ -456,16 +457,16 @@ func TestRetainedAdmissionSkipsWorkChangedAfterInitialSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	workID, locationID := uuid.New(), uuid.New()
-	work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond), true)
+	work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond))
 	work.Work.ID, work.Work.LocationID = workID, locationID
 	work.Work.CurrentLocationID = &locationID
 	work.Location.ID = locationID
-	run, shaEnabled, cacheOnly := false, true, true
+	run, cacheOnly := false, true
 	stepName := string(persistence.SourceStepSHA256)
 	raw, err := persistence.ProjectSourceAnalysisStepSnapshot(persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
-		RerunTarget: &run, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &run, CacheOnlyReuse: &cacheOnly,
 	}, workID, persistence.SourceStepSHA256)
 	if err != nil {
 		t.Fatal(err)
@@ -555,16 +556,16 @@ func TestRetainedRecoverySkipsBusyWorkAndAdmitsIndependentSibling(t *testing.T) 
 			t.Fatal(err)
 		}
 		workID, locationID := uuid.New(), uuid.New()
-		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond), true)
+		work := pendingWork(rootID, rootPath, filepath.Base(filePath), info.Size(), info.ModTime().UTC().Truncate(time.Microsecond))
 		work.Work.ID, work.Work.LocationID = workID, locationID
 		work.Work.CurrentLocationID = &locationID
 		work.Location.ID = locationID
-		run, shaEnabled, cacheOnly := false, true, false
+		run, cacheOnly := false, false
 		stepName := string(persistence.SourceStepProbe)
 		raw, err := persistence.ProjectSourceAnalysisStepSnapshot(persistence.SourceAnalysisOperationSnapshot{
 			SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 			WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &stepName,
-			RerunTarget: &run, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+			RerunTarget: &run, CacheOnlyReuse: &cacheOnly,
 			ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{toolProbe},
 		}, workID, persistence.SourceStepProbe)
 		if err != nil {

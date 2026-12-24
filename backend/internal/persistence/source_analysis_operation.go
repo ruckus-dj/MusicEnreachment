@@ -170,6 +170,11 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 				}
 			}
 		}
+		if state == "failed" {
+			if err := failPendingAfterOperationSHA(ctx, tx, operationID); err != nil {
+				return err
+			}
+		}
 		if err := settleScanPipelineAnalysisOperation(ctx, tx, operationID); err != nil {
 			return err
 		}

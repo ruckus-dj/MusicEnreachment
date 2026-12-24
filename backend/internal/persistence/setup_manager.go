@@ -1600,6 +1600,9 @@ func (repository *SetupManagerRepository) TransitionOperation(ctx context.Contex
 					return fmt.Errorf("transition source operation: fail unfinished steps: %w", err)
 				}
 				if operation.SourceAnalysisMode != "" || hasExecution {
+					if err := failPendingAfterOperationSHA(ctx, tx, operation.ID); err != nil {
+						return err
+					}
 					if err := settleScanPipelineAnalysisOperation(ctx, tx, operation.ID); err != nil {
 						return err
 					}

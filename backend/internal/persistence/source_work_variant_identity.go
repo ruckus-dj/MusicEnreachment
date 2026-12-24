@@ -60,23 +60,10 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 	if err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("ensure source work variant identity: read successful SHA step: %w", err)
 	}
-	var anchorID uuid.UUID
-	if err == nil && shaStep.SuccessSHAVariantID != nil {
-		anchorID = *shaStep.SuccessSHAVariantID
-	} else {
-		var existingID uuid.UUID
-		if err := tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, work.ID).Scan(ctx, &existingID); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("ensure source work variant identity: read existing identity: %w", err)
-		}
-		if existingID != uuid.Nil {
-			anchorID = existingID
-		} else {
-			anchorID = uuid.New()
-			if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES(?,?)`, anchorID, work.SizeBytes).Exec(ctx); err != nil {
-				return fmt.Errorf("ensure source work variant identity: create digest-less anchor: %w", err)
-			}
-		}
+	if err == sql.ErrNoRows || shaStep.SuccessSHAVariantID == nil {
+		return nil
 	}
+	anchorID := *shaStep.SuccessSHAVariantID
 	var mappedID uuid.UUID
 	err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=? FOR UPDATE`, work.ID).Scan(ctx, &mappedID)
 	switch err {

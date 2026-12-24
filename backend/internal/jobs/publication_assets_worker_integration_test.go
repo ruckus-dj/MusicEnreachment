@@ -253,8 +253,8 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, []any{scanID}},
 		{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
 			VALUES (?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{variantID, location.SizeBytes, scanID}},
-		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,?,?,false,?,?)`, []any{workID, location.ID, root.ID, root.ConfiguredPath, root.ConfiguredPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID, location.ID}},
+		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?)`, []any{workID, location.ID, root.ID, root.ConfiguredPath, root.ConfiguredPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID, location.ID}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
 			VALUES (?,'{"TITLE":["Title"],"ARTIST":["Artist"],"ALBUM":["Album"]}','{}',now(),?,?)`, []any{metadataID, metadataID, scanID}},
 		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)

@@ -48,7 +48,7 @@ type scanWorkerRepository interface {
 	service.SourceScanRepository
 	scanDeliveryRepository
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
-	ReadSourceScanInputs(context.Context, persistence.SourceScanIdentityFence) (*persistence.SourceRoot, bool, error)
+	ReadSourceScanInputs(context.Context, persistence.SourceScanIdentityFence) (*persistence.SourceRoot, error)
 	ApplySourceEnumeration(context.Context, persistence.SourceEnumerationApply) error
 	MarkSourceRootUnavailable(context.Context, persistence.SourceScanUnavailable) error
 }
@@ -125,7 +125,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 			Reason: "invalid_input", Stage: deliverydiagnostic.StageReadingState, NextStep: deliverydiagnostic.NextCheckInputs,
 		})
 	}
-	root, sha256Enabled, err := worker.repository.ReadSourceScanInputs(ctx, persistence.SourceScanIdentityFence{
+	root, err := worker.repository.ReadSourceScanInputs(ctx, persistence.SourceScanIdentityFence{
 		OperationID: operation.ID, RootID: snapshot.SourceRootID, ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
 	})
 	stopRead(err)
@@ -217,7 +217,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	stopApply := provideractivity.ObserveExecution(ctx, provideractivity.StageScanningSource)
 	err = worker.repository.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operation.ID, ExpectedConfiguredPath: root.ConfiguredPath,
-		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID, SHA256Enabled: sha256Enabled,
+		ExpectedAttempt: operation.Attempt, ExpectedJobID: job.ID,
 		Scopes: scopes, FailureSafeError: failureSafeError,
 	})
 	stopApply(err)

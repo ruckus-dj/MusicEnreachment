@@ -28,6 +28,29 @@ const analysisSafeProbe = "managed ffprobe is unavailable"
 // deleted installation refuses a later retry.
 func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	t.Parallel()
+	t.Run("digest failure", func(t *testing.T) {
+		ctx := t.Context()
+		fixture := newAnalysisDispatchFixtureWithPreparer(t, workerGroupPreparingFunc(func(_ context.Context, request service.SourceAnalysisPrepareRequest) service.SourceAnalysisPreparation {
+			if request.Targets != service.SourceAnalysisTargetSHA256 {
+				t.Errorf("unexpected analysis targets after digest failure: %v", request.Targets)
+			}
+			return failedWorkerSHA()
+		}))
+		op := fixture.start(t, ctx)
+		awaitRiverCompletion(t, ctx, fixture.events, *op.RiverJobID)
+		assertOperationStage(t, ctx, fixture.setup, op.ID, "failed", service.SourceAnalysisStageApplying)
+		requireAnalysisHolds(t, ctx, fixture, op.ID, nil, nil)
+		requireAnalysisStepSafeError(t, ctx, fixture, op.ID, persistence.SourceStepSHA256, "Digest read failed.")
+		requireAnalysisStepSafeError(t, ctx, fixture, op.ID, persistence.SourceStepProbe, "Analysis requires a source digest.")
+		location, err := fixture.inventory.GetSourceLocation(ctx, fixture.root.ID, fixture.track.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if location.MediaVariantID != nil || fixture.countVariants(t, ctx) != 0 {
+			t.Fatal("digest failure created or linked a variant")
+		}
+	})
+
 	fixture := newAnalysisDispatchFixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()

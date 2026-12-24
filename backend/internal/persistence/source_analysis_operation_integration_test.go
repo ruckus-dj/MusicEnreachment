@@ -59,7 +59,7 @@ func runNormalizedSourceAnalysisAdmissionClaimAndTerminalRelease(t *testing.T, d
 	root := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/sha.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
@@ -228,7 +228,7 @@ func runEnumeratedWorkAdmitsPendingMetadataWithoutTools(t *testing.T, database *
 		t.Fatalf("enumerated metadata state = %q, want pending", metadata.State)
 	}
 
-	operation := normalizedOperation(t, root, location, &work, persistence.SourceAnalysisModeBatch, nil, nil, false, false, nil, true)
+	operation := normalizedOperation(t, root, location, &work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)
 	if err := repository.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, client, service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
 		t.Fatalf("admit pending metadata: %v", err)
 	}
@@ -238,7 +238,7 @@ func runEnumeratedWorkAdmitsPendingMetadataWithoutTools(t *testing.T, database *
 		t.Fatalf("decode admitted operation snapshot: %v", err)
 	}
 	selected = snapshot.SelectedSteps
-	if len(selected) != 1 || selected[0].WorkID != work.ID || selected[0].Step != persistence.SourceStepMetadata {
+	if len(selected) != 2 || selected[0].WorkID != work.ID || selected[0].Step != persistence.SourceStepSHA256 || selected[1].Step != persistence.SourceStepMetadata {
 		t.Fatalf("admitted selected steps = %+v, want metadata for enumerated work", selected)
 	}
 	if operation.ToolsReadRequired || len(operation.SourceAnalysisTools) != 0 {
@@ -260,7 +260,7 @@ func runNormalizedSourceAnalysisAdmissionRejectsWrongStepAndRollsBackFailedOpera
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/exact.flac", 512, probeMtime())
 	establishInventory(t, ctx, database, root)
 	priorFailure := "previous SHA attempt failed"
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "failed", SafeError: &priorFailure},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
@@ -284,7 +284,7 @@ func runNormalizedSourceAnalysisAdmissionRejectsWrongStepAndRollsBackFailedOpera
 	otherRoot := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	otherLocation := insertAnalysisLocation(t, ctx, database, otherRoot.ID, "a/rollback.flac", 256, probeMtime())
 	establishInventory(t, ctx, database, otherRoot)
-	otherWork := normalizedWork(t, ctx, repository, otherRoot, otherLocation, true, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
+	otherWork := normalizedWork(t, ctx, repository, otherRoot, otherLocation, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	duplicateID := uuid.New()
 	if _, err := database.ExecContext(ctx, `INSERT INTO operation (id,kind,state,stage,input_snapshot,safe_error,finished_at)
 		VALUES (?, 'move_tools_root','failed','failed','{"schema_version":1,"old_root":"/srv/tools-old","new_root":"/srv/tools-new"}','fixture failure',now())`, duplicateID); err != nil {
@@ -320,7 +320,7 @@ func runNormalizedSourceAnalysisAdmissionChecksSourceSelectors(t *testing.T, dat
 				safeError := "previous SHA attempt failed"
 				stepInput = persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "failed", SafeError: &safeError}
 			}
-			work := normalizedWork(t, ctx, repository, root, location, true, stepInput)
+			work := normalizedWork(t, ctx, repository, root, location, stepInput)
 			var targetWorkID *uuid.UUID
 			var targetStep *string
 			if mode == persistence.SourceAnalysisModeSingleStep {
@@ -358,9 +358,10 @@ func runNormalizedSourceAnalysisTerminalReleasesToolAndWorkHolds(t *testing.T, d
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/fingerprint.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
 	priorFailure := "previous fingerprint attempt failed"
-	work := normalizedWork(t, ctx, repository, root, location, false,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "failed", SafeError: &priorFailure},
 	)
+	seedSuccessfulSHA(t, database, work)
 	installation := insertAnalysisFPCalcFixture(t, ctx, database, "fpcalc-test-release", "1.5.1")
 	installationID := installation.ID
 	step := string(persistence.SourceStepFingerprint)
@@ -411,7 +412,7 @@ func runNormalizedSourceAnalysisConcurrentAdmissionQueuesWorkOnce(t *testing.T, 
 	root := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/one.flac", 768, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
+	work := normalizedWork(t, ctx, repository, root, location, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	var jobsBefore int
 	if err := database.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, service.SourceAnalysisJobKind).Scan(ctx, &jobsBefore); err != nil {
 		t.Fatal(err)
@@ -500,18 +501,22 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 
 	// Seed a scan delivery directly to exercise the write fence: the normal
 	// scan-start API rejects a root with an active analysis operation.
-	scan := newSourceScanOperation(t, ctx, db, fixture.root, "running")
-	candidate := enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes+1, fixture.location.Mtime.Add(time.Second))
-	if err := fixture.repository.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
-		t.Fatal(err)
-	}
-	apply := enumerationApply(scan, fixture.root, nil)
-	apply.SHA256Enabled = true
-	if err := fixture.repository.ApplySourceEnumeration(ctx, apply); err != nil {
-		t.Fatal(err)
-	}
-	if err := fixture.repository.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
-		t.Fatal(err)
+	// A -> B -> A restores the observable stamp, but not the old work.
+	for _, candidate := range []persistence.SourceScanCandidateInput{
+		enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes, fixture.location.Mtime.Add(time.Second)),
+		enumerationCandidate(fixture.location.RelativePath, fixture.location.SizeBytes, fixture.location.Mtime),
+	} {
+		scan := newSourceScanOperation(t, ctx, db, fixture.root, "running")
+		if err := fixture.repository.AppendSourceScanCandidatesForDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, []persistence.SourceScanCandidateInput{candidate}); err != nil {
+			t.Fatal(err)
+		}
+		apply := enumerationApply(scan, fixture.root, nil)
+		if err := fixture.repository.ApplySourceEnumeration(ctx, apply); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.repository.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
+			t.Fatal(err)
+		}
 	}
 	roots, err := fixture.repository.ListPendingSourceAnalysisRoots(ctx)
 	if err != nil || !slices.ContainsFunc(roots, func(root persistence.SourceRoot) bool { return root.ID == fixture.root.ID }) {
@@ -593,13 +598,32 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 	}
 }
 
-func normalizedWork(t *testing.T, ctx context.Context, repository *persistence.SourceInventoryRepository, root *persistence.SourceRoot, location persistence.SourceLocation, shaEnabled bool, steps ...persistence.SourceAnalysisStepInput) *persistence.SourceAnalysisWork {
+func seedSuccessfulSHA(t *testing.T, db *bun.DB, work *persistence.SourceAnalysisWork) uuid.UUID {
+	t.Helper()
+	digest := sha256.Sum256(work.ID[:])
+	id := uuid.New()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,?,now(),'SHA-256',?)`, id, work.SizeBytes, digest[:], uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)
+        VALUES(?,'sha256','succeeded',?,'executed')
+        ON CONFLICT (work_id,step) DO UPDATE SET state='succeeded',success_sha_variant_id=excluded.success_sha_variant_id,
+        success_reuse_origin='executed' WHERE source_analysis_step.state='pending'`, work.ID, id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `UPDATE source_location SET media_variant_id=? WHERE id=?`, id, work.LocationID); err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func normalizedWork(t *testing.T, ctx context.Context, repository *persistence.SourceInventoryRepository, root *persistence.SourceRoot, location persistence.SourceLocation, steps ...persistence.SourceAnalysisStepInput) *persistence.SourceAnalysisWork {
 	t.Helper()
 	work := &persistence.SourceAnalysisWork{
 		ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
 		ConfiguredPath: root.ConfiguredPath, InventoryPath: *root.InventoryPath,
 		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		SHA256Enabled: shaEnabled, OriginScanOperationID: uuid.New(),
+		OriginScanOperationID: uuid.New(),
 	}
 	if err := repository.StoreSourceAnalysisWork(ctx, work, steps); err != nil {
 		t.Fatalf("store normalized work: %v", err)
@@ -607,7 +631,7 @@ func normalizedWork(t *testing.T, ctx context.Context, repository *persistence.S
 	return work
 }
 
-func normalizedOperation(t *testing.T, root *persistence.SourceRoot, location persistence.SourceLocation, work *persistence.SourceAnalysisWork, mode string, targetWorkID *uuid.UUID, targetStep *string, shaEnabled, rerun bool, tools []persistence.SourceAnalysisToolSelection, metadataSelected ...bool) *persistence.Operation {
+func normalizedOperation(t *testing.T, root *persistence.SourceRoot, location persistence.SourceLocation, work *persistence.SourceAnalysisWork, mode string, targetWorkID *uuid.UUID, targetStep *string, selectSHA, rerun bool, tools []persistence.SourceAnalysisToolSelection, metadataSelected ...bool) *persistence.Operation {
 	t.Helper()
 	if tools == nil {
 		tools = []persistence.SourceAnalysisToolSelection{}
@@ -615,7 +639,7 @@ func normalizedOperation(t *testing.T, root *persistence.SourceRoot, location pe
 	cacheOnly := false
 	var selectedSteps []persistence.SourceAnalysisStepSelection
 	if mode == persistence.SourceAnalysisModeBatch {
-		if shaEnabled {
+		if selectSHA {
 			selectedSteps = append(selectedSteps, persistence.SourceAnalysisStepSelection{WorkID: work.ID, Step: persistence.SourceStepSHA256})
 		}
 		for _, tool := range tools {
@@ -634,7 +658,7 @@ func normalizedOperation(t *testing.T, root *persistence.SourceRoot, location pe
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
 		Mode:          mode, WorkIDs: []uuid.UUID{work.ID}, TargetWorkID: targetWorkID, TargetStep: targetStep,
 		SelectedSteps: selectedSteps,
-		SHA256Enabled: &shaEnabled, RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
+		RerunTarget:   &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: len(tools) > 0, Tools: tools,
 	})
 	if err != nil {
@@ -662,25 +686,29 @@ type normalizedAnalysisFixture struct {
 	root       *persistence.SourceRoot
 	location   persistence.SourceLocation
 	work       *persistence.SourceAnalysisWork
+	selectSHA  bool
 }
 
-func normalizedWorkOperationWithDatabase(t *testing.T, database *bun.DB, path string, shaEnabled bool, steps []persistence.SourceAnalysisStepInput) normalizedAnalysisFixture {
+func normalizedWorkOperationWithDatabase(t *testing.T, database *bun.DB, path string, selectSHA bool, steps []persistence.SourceAnalysisStepInput) normalizedAnalysisFixture {
 	t.Helper()
 	ctx := context.Background()
 	repository := persistence.NewSourceInventoryRepository(database)
 	root := createInventoryRoot(t, ctx, repository, path)
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, shaEnabled, steps...)
+	work := normalizedWork(t, ctx, repository, root, location, steps...)
+	if !selectSHA {
+		seedSuccessfulSHA(t, database, work)
+	}
 	return normalizedAnalysisFixture{
 		database: database, repository: repository, client: openScanEnqueueRiver(t, database),
-		root: root, location: location, work: work,
+		root: root, location: location, work: work, selectSHA: selectSHA,
 	}
 }
 
 func (fixture normalizedAnalysisFixture) batchOperation(t *testing.T, tools ...persistence.SourceAnalysisToolSelection) *persistence.Operation {
 	return normalizedOperation(t, fixture.root, fixture.location, fixture.work,
-		persistence.SourceAnalysisModeBatch, nil, nil, fixture.work.SHA256Enabled, false, tools)
+		persistence.SourceAnalysisModeBatch, nil, nil, fixture.selectSHA, false, tools)
 }
 
 func (fixture normalizedAnalysisFixture) admit(t *testing.T, ctx context.Context, operation *persistence.Operation) error {
@@ -691,13 +719,12 @@ func (fixture normalizedAnalysisFixture) admit(t *testing.T, ctx context.Context
 
 func normalizedQueuedAnalysis(t *testing.T, ctx context.Context, repository *persistence.SourceInventoryRepository, root *persistence.SourceRoot, location persistence.SourceLocation, tools []persistence.SourceAnalysisToolSelection) *persistence.Operation {
 	t.Helper()
-	shaEnabled := true
 	steps := []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}}
 	if len(tools) > 0 {
 		steps = append(steps, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"})
 	}
-	work := normalizedWork(t, ctx, repository, root, location, shaEnabled, steps...)
-	return normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, shaEnabled, false, tools)
+	work := normalizedWork(t, ctx, repository, root, location, steps...)
+	return normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, tools)
 }
 
 func normalizedToolSelection(t *testing.T, ctx context.Context, database *bun.DB, installationID uuid.UUID, executable string) persistence.SourceAnalysisToolSelection {

@@ -191,10 +191,6 @@ var (
 		name: LRCLIBEnabledKey, parse: strconv.ParseBool,
 		serialize: strconv.FormatBool, defaultVal: &defaultTrue,
 	}
-	sha256Setting = settingDefinition[bool]{
-		name: SHA256EnabledKey, parse: strconv.ParseBool,
-		serialize: strconv.FormatBool, defaultVal: &defaultTrue,
-	}
 	musicBrainzSelfHostedThrottleSetting = settingDefinition[bool]{
 		name: MusicBrainzSelfHostedThrottleKey, parse: strconv.ParseBool,
 		serialize: strconv.FormatBool,

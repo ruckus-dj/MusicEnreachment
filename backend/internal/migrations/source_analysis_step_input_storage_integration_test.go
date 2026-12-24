@@ -19,7 +19,7 @@ func TestSourceAnalysisStepInputStorageCurrentSchemaWithPostgreSQL(t *testing.T)
 	ctx := context.Background()
 	step := insertStorageStep(t, ctx, database, "sha256")
 	assertStorageStepInputIsNull(t, ctx, database, step)
-	input := `{"sha256_enabled":true}`
+	input := `{"target_step":"sha256"}`
 	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET input_snapshot=?::jsonb WHERE work_id=? AND step='sha256'`, input, step.WorkID); err != nil {
 		t.Fatalf("store step input: %v", err)
 	}
@@ -48,7 +48,7 @@ func insertStorageWork(t *testing.T, ctx context.Context, database *bun.DB) uuid
 	rootID := newVariantRoot(t, ctx, database, path)
 	locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
 	workID := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id) VALUES(?,?,?,?,?,?,1,?,false,?,?)`,
+	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id) VALUES(?,?,?,?,?,?,1,?,?,?)`,
 		workID, locationID, rootID, path, path, "album/track.flac", time.Now().UTC(), uuid.New(), locationID); err != nil {
 		t.Fatalf("insert analysis work: %v", err)
 	}

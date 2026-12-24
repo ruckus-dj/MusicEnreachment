@@ -24,6 +24,10 @@ const unreservedSourceAnalysisWork = `
 	AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner
 		WHERE owner.work_id=source_analysis_work.id OR owner.source_location_id=source_analysis_work.location_id)`
 
+const pendingOrSuccessfulSHA = `EXISTS (SELECT 1 FROM source_analysis_step sha
+	WHERE sha.work_id=source_analysis_work.id AND sha.step='sha256'
+	AND (sha.state='pending' OR (sha.state='succeeded' AND sha.success_sha_variant_id IS NOT NULL)))`
+
 // ListPendingSourceAnalysisRoots returns current roots with unreserved pending
 // work. An active scan blocks admission, but analysis only holds its own work
 // version. Failed work is deliberately excluded.
@@ -39,7 +43,7 @@ func (repository *SourceInventoryRepository) ListPendingSourceAnalysisRoots(ctx 
 			AND source_analysis_work.inventory_path=source_root.inventory_path
 			AND source_analysis_work.current_location_id=source_analysis_work.location_id
 			AND source_analysis_work.invalidated_at IS NULL AND s.state='pending'
-			AND ` + unreservedSourceAnalysisWork + `)`).
+			AND ` + pendingOrSuccessfulSHA + ` AND ` + unreservedSourceAnalysisWork + `)`).
 		Order("source_root.id").Scan(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("list pending source analysis roots: %w", err)
@@ -76,7 +80,7 @@ func (repository *SourceInventoryRepository) readPendingSourceAnalysisWork(ctx c
 				Where("configured_path=? AND inventory_path=?", root.ConfiguredPath, *root.InventoryPath).
 				Where("invalidated_at IS NULL AND current_location_id=location_id").
 				Where("EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.work_id=source_analysis_work.id AND s.state='pending')").
-				Where(unreservedSourceAnalysisWork).
+				Where(pendingOrSuccessfulSHA).Where(unreservedSourceAnalysisWork).
 				Order("id")
 		}
 		works := make([]SourceAnalysisWork, 0)
@@ -136,6 +140,14 @@ func (repository *SourceInventoryRepository) readPendingSourceAnalysisWork(ctx c
 				continue
 			}
 			workSteps := stepsByWork[work.ID]
+			// Retained steps are readmitted individually. Only the SHA intent
+			// can run until its delivery commits a successful digest.
+			for _, step := range workSteps {
+				if step.Step == string(SourceStepSHA256) && len(step.InputSnapshot) != 0 && string(step.InputSnapshot) != "null" {
+					workSteps = []SourceAnalysisStep{step}
+					break
+				}
+			}
 			if len(workSteps) != 0 {
 				rows = append(rows, SourceAnalysisPendingWork{Work: work, Root: *root, Location: location, Steps: workSteps})
 			}
@@ -226,9 +238,39 @@ func (repository *SourceInventoryRepository) FailPendingSourceAnalysisStep(ctx c
 		if err != nil || !changed {
 			return err
 		}
+		if step == SourceStepSHA256 {
+			if err := failPendingAfterSHA(ctx, tx, tx.NewSelect().ColumnExpr("?::uuid", workID)); err != nil {
+				return err
+			}
+		}
 		return recordScanPipelineAnalysis(ctx, tx, workID, step, false)
 	})
 	return changed, err
+}
+
+// A recovered SHA can run alone while siblings still carry their original
+// pending intents. Close their scan receipts without assigning them to a
+// delivery that never selected them. A later retry is a separate attempt.
+func failPendingAfterSHA(ctx context.Context, tx bun.IDB, workIDs *bun.SelectQuery) error {
+	query := artistSearchMutationCTEs(artistSearchWorkChildMutation, `
+		UPDATE source_analysis_step AS pending
+		SET state='failed',safe_error=sha.safe_error,updated_at=now()
+		FROM source_analysis_step sha
+		WHERE sha.work_id IN (?) AND sha.step='sha256' AND sha.state='failed'
+		  AND pending.work_id=sha.work_id AND pending.state='pending'`,
+		"pending.step, pending.safe_error")
+	if _, err := tx.NewRaw(query+`
+		UPDATE scan_pipeline_analysis link
+		SET outcome='failed',safe_error=failed.safe_error,settled_at=clock_timestamp()
+		FROM artist_search_change failed
+		WHERE link.work_id=failed.new_key AND link.step=failed.step AND link.outcome IS NULL`, workIDs).Exec(ctx); err != nil {
+		return fmt.Errorf("fail pending analysis after SHA-256 failure: %w", err)
+	}
+	return nil
+}
+
+func failPendingAfterOperationSHA(ctx context.Context, tx bun.IDB, operationID uuid.UUID) error {
+	return failPendingAfterSHA(ctx, tx, tx.NewSelect().Table("operation_source_work_hold").Column("work_id").Where("operation_id=?", operationID))
 }
 
 // sourceAnalysisWorkReserved checks ownership under the caller's root and

@@ -31,9 +31,6 @@ type sourceScanSetupFixture struct {
 	calls      int
 	runtime    settings.RuntimeSettings
 	runtimeErr error
-	sha256     bool
-	sha256Err  error
-	shaCalls   int
 }
 
 func (fixture *sourceScanSetupFixture) SetupCompleted(context.Context) (bool, error) {
@@ -43,11 +40,6 @@ func (fixture *sourceScanSetupFixture) SetupCompleted(context.Context) (bool, er
 
 func (fixture *sourceScanSetupFixture) ReadRuntimeSettings(context.Context) (settings.RuntimeSettings, error) {
 	return fixture.runtime, fixture.runtimeErr
-}
-
-func (fixture *sourceScanSetupFixture) GetSHA256Enabled(context.Context) (bool, error) {
-	fixture.shaCalls++
-	return fixture.sha256, fixture.sha256Err
 }
 
 // riverInserterFixture stands in for the River client of a scan start. The
@@ -172,9 +164,6 @@ func TestSourceScanStartRecordsOnlyTheRootSnapshotAndTheOperationID(t *testing.T
 	if !reflect.DeepEqual(snapshot, want) {
 		t.Fatalf("scan snapshot = %+v, want %+v", snapshot, want)
 	}
-	if setup.shaCalls != 0 {
-		t.Fatalf("SHA-256 policy reads = %d, want no historical setting read", setup.shaCalls)
-	}
 	if len(fixture.repository.operations) != 1 || fixture.repository.operations[0] != operation {
 		t.Fatalf("enqueued operations = %+v, want the returned operation stored once", fixture.repository.operations)
 	}
@@ -194,36 +183,23 @@ func TestSourceScanStartRecordsOnlyTheRootSnapshotAndTheOperationID(t *testing.T
 }
 
 func TestSourceScanStartStoresOnlyRootIdentity(t *testing.T) {
-	t.Run("settings are not copied into scan intent", func(t *testing.T) {
-		setup := &sourceScanSetupFixture{completed: true, sha256: true}
-		fixture := newSourceScanStartFixture(t, setup, supportedScanStartPlatform())
-		operation, err := fixture.scans.Start(context.Background(), fixture.root.ID)
-		if err != nil {
-			t.Fatalf("start with SHA-256 enabled: %v", err)
-		}
-		var snapshot service.ScanSourceSnapshot
-		if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
-			t.Fatalf("decode snapshot: %v", err)
-		}
-		if snapshot.SourceRootID != fixture.root.ID || snapshot.SchemaVersion != service.SourceScanSnapshotVersion {
-			t.Fatalf("scan intent = %+v, want current root identity only", snapshot)
-		}
-	})
+	setup := &sourceScanSetupFixture{completed: true}
+	fixture := newSourceScanStartFixture(t, setup, supportedScanStartPlatform())
+	operation, err := fixture.scans.Start(context.Background(), fixture.root.ID)
+	if err != nil {
+		t.Fatalf("start scan: %v", err)
+	}
+	if operation == nil || len(fixture.repository.operations) != 1 || len(fixture.repository.args) != 1 {
+		t.Fatalf("scan did not enqueue: result=%+v operations=%d jobs=%d", operation, len(fixture.repository.operations), len(fixture.repository.args))
+	}
+	var snapshot service.ScanSourceSnapshot
+	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
+		t.Fatalf("decode snapshot: %v", err)
+	}
+	if snapshot.SourceRootID != fixture.root.ID || snapshot.SchemaVersion != service.SourceScanSnapshotVersion {
+		t.Fatalf("scan intent = %+v, want current root identity only", snapshot)
+	}
 
-	t.Run("unavailable historical policy does not block enumeration", func(t *testing.T) {
-		setup := &sourceScanSetupFixture{completed: true, sha256Err: errors.New("settings unavailable")}
-		fixture := newSourceScanStartFixture(t, setup, supportedScanStartPlatform())
-		operation, err := fixture.scans.Start(context.Background(), fixture.root.ID)
-		if err != nil {
-			t.Fatalf("start with an unavailable historical setting: %v", err)
-		}
-		if operation == nil || len(fixture.repository.operations) != 1 || len(fixture.repository.args) != 1 {
-			t.Fatalf("scan did not enqueue: result=%+v operations=%d jobs=%d", operation, len(fixture.repository.operations), len(fixture.repository.args))
-		}
-		if setup.shaCalls != 0 {
-			t.Fatalf("SHA-256 policy reads = %d, want none", setup.shaCalls)
-		}
-	})
 }
 
 // TestSourceScanStartRefusesAnUnusablePlatformAndAnUnfinishedSetup covers the

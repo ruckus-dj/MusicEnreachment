@@ -165,9 +165,9 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 		digest, err := sourcefs.SHA256(ctx, request.File)
 		if err != nil {
 			result.SHA256 = failedSHA256(err)
-		} else {
-			result.SHA256 = SourceAnalysisSHA256Outcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisSucceeded}, Digest: digest}
+			return result
 		}
+		result.SHA256 = SourceAnalysisSHA256Outcome{SourceAnalysisStepOutcome: SourceAnalysisStepOutcome{State: SourceAnalysisSucceeded}, Digest: digest}
 	}
 	digest, hasDigest := preparationDigest(request, result.SHA256)
 
@@ -379,9 +379,6 @@ func (preparer *SourceAnalysisPreparer) acquireHold(ctx context.Context, step So
 func preparationDigest(request SourceAnalysisPrepareRequest, hashed SourceAnalysisSHA256Outcome) ([sha256.Size]byte, bool) {
 	if hashed.State == SourceAnalysisSucceeded {
 		return hashed.Digest, true
-	}
-	if request.Targets&SourceAnalysisTargetSHA256 != 0 {
-		return [sha256.Size]byte{}, false
 	}
 	if request.ExistingSHA256 != nil {
 		return *request.ExistingSHA256, true

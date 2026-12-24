@@ -46,7 +46,6 @@ const (
 	MusicBrainzBasicAuthPasswordKey     = "musicbrainz_basic_auth_password"
 	MusicBrainzVerifiedAtKey            = "musicbrainz_verified_at"
 	LRCLIBEnabledKey                    = "lrclib_enabled"
-	SHA256EnabledKey                    = "sha256_enabled"
 	MatchingPairThresholdKey            = "matching_pair_threshold"
 	LogLevelKey                         = "log_level"
 	ActiveFFmpegInstallationKey         = "active_ffmpeg_installation_id"
@@ -1216,12 +1215,6 @@ func (r *Registry) GetLRCLIBEnabled(ctx context.Context) (bool, error) {
 	return value, err
 }
 
-// GetSHA256Enabled returns whether SHA-256 sampling is enabled.
-func (r *Registry) GetSHA256Enabled(ctx context.Context) (bool, error) {
-	value, _, err := readSetting(ctx, r.store, sha256Setting)
-	return value, err
-}
-
 // GetSourceFileConcurrency returns the maximum number of files processed at once.
 func (r *Registry) GetSourceFileConcurrency(ctx context.Context) (int, error) {
 	value, _, err := readSetting(ctx, r.store, sourceFileConcurrencySetting)
@@ -1514,15 +1507,6 @@ func (r *Registry) SetLRCLIBEnabled(ctx context.Context, enabled bool) error {
 		return err
 	}
 	return r.store.Set(ctx, LRCLIBEnabledKey, value)
-}
-
-// SetSHA256Enabled stores the SHA-256 sampling flag.
-func (r *Registry) SetSHA256Enabled(ctx context.Context, enabled bool) error {
-	value, err := serializeSetting(sha256Setting, enabled)
-	if err != nil {
-		return err
-	}
-	return r.store.Set(ctx, SHA256EnabledKey, value)
 }
 
 func parseLogLevel(value string) (slog.Level, bool) {

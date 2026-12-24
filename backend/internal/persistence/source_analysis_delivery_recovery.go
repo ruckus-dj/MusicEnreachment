@@ -205,6 +205,9 @@ func recoverInterruptedNormalizedSourceAnalysis(
 			stepState, stepSafeError, operationID, operationID, operation.Attempt, *operation.RiverJobID).Exec(ctx); err != nil {
 			return fmt.Errorf("recover source analysis: reset interrupted steps: %w", err)
 		}
+		if err := failPendingAfterOperationSHA(ctx, tx, operationID); err != nil {
+			return err
+		}
 		if err := settleScanPipelineAnalysisOperation(ctx, tx, operationID); err != nil {
 			return err
 		}

@@ -99,9 +99,10 @@ func runSourceAnalysisEnqueueHoldsPreviousVariant(t *testing.T, database *bun.DB
 	establishInventory(t, ctx, database, root)
 	variantID := insertMediaVariantRow(t, ctx, database, location.SizeBytes, uuid.New())
 	linkLocationVariant(t, ctx, database, location.ID, variantID)
-	work := normalizedWork(t, ctx, inventory, root, location, true,
+	work := normalizedWork(t, ctx, inventory, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
+	seedSuccessfulSHA(t, database, work)
 	previousFailure := "previous probe attempt failed"
 	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='failed',safe_error=?,success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, previousFailure, variantID, work.ID); err != nil {
 		t.Fatalf("retain the previous probe result on the failed retry target: %v", err)

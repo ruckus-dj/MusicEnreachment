@@ -38,7 +38,7 @@ func runSourceAnalysisRetryServiceNormalizedAdmission(t *testing.T, database *bu
 	root := createInventoryRoot(t, ctx, repository, mustFixturePath(t, t.TempDir()))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true, persistence.SourceAnalysisStepInput{
+	work := normalizedWork(t, ctx, repository, root, location, persistence.SourceAnalysisStepInput{
 		Step: persistence.SourceStepSHA256, State: "failed", SafeError: sourceAnalysisControlString("digest unavailable"),
 	})
 

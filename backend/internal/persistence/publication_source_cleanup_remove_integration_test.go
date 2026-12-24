@@ -112,8 +112,8 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 			return err
 		}
 		if _, err := tx.NewRaw(`INSERT INTO source_analysis_work
-			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			SELECT ?,l.id,r.id,r.configured_path,r.inventory_path,l.relative_path,l.size_bytes,l.mtime,false,?,l.id
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			SELECT ?,l.id,r.id,r.configured_path,r.inventory_path,l.relative_path,l.size_bytes,l.mtime,?,l.id
 			FROM source_location l JOIN source_root r ON r.id=l.source_root_id WHERE l.id=?`, work, other.guard.OperationID, location).Exec(ctx); err != nil {
 			return err
 		}

@@ -34,8 +34,8 @@ func pubSourceProtectionHoldWithFixture(t *testing.T, f publicationExecutionFixt
 		t.Fatal(err)
 	}
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO source_analysis_work
-		(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-		VALUES (?,?,?,?,?,'track.flac',0,?,false,?,?)`,
+		(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+		VALUES (?,?,?,?,?,'track.flac',0,?,?,?)`,
 		workID, locationID, rootID, configuredPath, inventoryPath, mtime, f.guard.OperationID, locationID); err != nil {
 		t.Fatal(err)
 	}

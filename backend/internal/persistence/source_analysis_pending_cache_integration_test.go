@@ -28,7 +28,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	root := createInventoryRoot(t, ctx, repository, filepath.Join(fixtureRoot, "pending-cache"))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 4096, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepFingerprint, State: "pending"},
@@ -65,7 +65,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if _, err := database.NewRaw(`UPDATE source_location SET media_variant_id=? WHERE id=?`, shaVariantID, location.ID).Exec(ctx); err != nil {
 		t.Fatalf("select canonical digest variant: %v", err)
 	}
-	if _, err := database.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_sha_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='sha256'`, shaVariantID, work.ID).Exec(ctx); err != nil {
+	if _, err := database.NewRaw(`UPDATE source_analysis_step SET state='failed',safe_error='hash failed',success_sha_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='sha256'`, shaVariantID, work.ID).Exec(ctx); err != nil {
 		t.Fatalf("select current SHA step result: %v", err)
 	}
 	if _, err := database.NewRaw(`UPDATE source_location SET probe_status='not_analyzed' WHERE id=?`, location.ID).Exec(ctx); err != nil {
@@ -99,6 +99,12 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	lookedUp, hit, err := repository.LookupSourceProbe(ctx, [sha256.Size]byte(digest), probeVersion, analysisPolicy)
 	if err != nil || !hit || lookedUp == nil || lookedUp.ID != probeVariantID {
 		t.Fatalf("lookup active probe cache = %+v, %t, %v; want %s", lookedUp, hit, err, probeVariantID)
+	}
+	if reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepProbe, lookedUp.ID, probeVersion, platform); err != nil || reused {
+		t.Fatalf("reused stale SHA selection after failure: %t, %v", reused, err)
+	}
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',safe_error=NULL WHERE work_id=? AND step='sha256'`, work.ID); err != nil {
+		t.Fatal(err)
 	}
 	// Commit a new active installation after the cache lookup and while the
 	// reuse transaction is waiting on the same package lock as activation.

@@ -66,7 +66,7 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 	}
 	scan(root, localCandidates)
 	scan(foreignRoot, foreignCandidates)
-	exec(`UPDATE source_analysis_step SET state='skipped',skip_reason='test' WHERE state='pending'`)
+	exec(`UPDATE source_analysis_step SET state='failed',safe_error='Hash failed' WHERE state='pending'`)
 	groups := make([]persistence.IncomingGroupingGroup, 0, len(fixtures))
 	for _, f := range fixtures {
 		member := persistence.IncomingGroupingMemberLocation{

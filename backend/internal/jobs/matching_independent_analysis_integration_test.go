@@ -21,7 +21,7 @@ func prepareIndependentPendingAnalysis(t *testing.T, ctx context.Context, fixtur
 		ID: uuid.New(), LocationID: location.ID, SourceRootID: fixture.root.ID,
 		ConfiguredPath: fixture.root.ConfiguredPath, InventoryPath: fixture.root.ConfiguredPath,
 		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		SHA256Enabled: true, OriginScanOperationID: uuid.New(),
+		OriginScanOperationID: uuid.New(),
 	}
 	if err := fixture.inventory.StoreSourceAnalysisWork(ctx, &work, []persistence.SourceAnalysisStepInput{
 		{Step: persistence.SourceStepSHA256, State: "pending"},

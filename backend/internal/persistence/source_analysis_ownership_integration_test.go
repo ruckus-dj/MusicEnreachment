@@ -28,8 +28,8 @@ func TestSourceAnalysisOwnershipChecksBeforeCommit(t *testing.T) {
 			return err
 		}
 		insertWork := func(id uuid.UUID) error {
-			_, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-				VALUES (?,?,?,'/source','/source','track.flac',1,now(),true,?,?)`, id, locationID, rootID, uuid.New(), locationID).Exec(ctx)
+			_, err := tx.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+				VALUES (?,?,?,'/source','/source','track.flac',1,now(),?,?)`, id, locationID, rootID, uuid.New(), locationID).Exec(ctx)
 			return err
 		}
 		retiredWorkID := uuid.New()

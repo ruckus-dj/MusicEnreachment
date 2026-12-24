@@ -220,12 +220,12 @@ func (s *SourceAnalysisOperations) retryBatchOperation(ctx context.Context, orig
 		}
 		tools = append(tools, pinned...)
 	}
-	rerun, shaEnabled, cacheOnly := false, work.SHA256Enabled, false
+	rerun, cacheOnly := false, false
 	originalID := original.ID
 	retrySnapshot := persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeBatch,
 		WorkIDs: []uuid.UUID{work.ID}, RerunTarget: &rerun, RetryFailedOperationID: &originalID,
-		SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+		CacheOnlyReuse:    &cacheOnly,
 		ToolsReadRequired: len(tools) != 0, Tools: tools, SelectedSteps: failed,
 	}
 	raw, err := json.Marshal(retrySnapshot)
@@ -276,7 +276,6 @@ func (s *SourceAnalysisOperations) enqueueSingleStep(ctx context.Context, detail
 }
 
 func (s *SourceAnalysisOperations) enqueueSingleStepOperation(ctx context.Context, detail *persistence.SourceLocationDetailSnapshot, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, rerun bool, pinnedTools []persistence.SourceAnalysisToolSelection, retryOriginal *persistence.Operation) (*persistence.Operation, error) {
-	shaEnabled := work.SHA256Enabled
 	cacheOnly := false
 	stepValue := string(step)
 	var retryFailedOperationID *uuid.UUID
@@ -288,8 +287,8 @@ func (s *SourceAnalysisOperations) enqueueSingleStepOperation(ctx context.Contex
 		Mode:          persistence.SourceAnalysisModeSingleStep, WorkIDs: []uuid.UUID{work.ID},
 		TargetWorkID: &work.ID, TargetStep: &stepValue, RerunTarget: &rerun,
 		RetryFailedOperationID: retryFailedOperationID,
-		SHA256Enabled:          &shaEnabled, CacheOnlyReuse: &cacheOnly,
-		ToolsReadRequired: len(pinnedTools) != 0, Tools: pinnedTools,
+		CacheOnlyReuse:         &cacheOnly,
+		ToolsReadRequired:      len(pinnedTools) != 0, Tools: pinnedTools,
 	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
@@ -322,8 +321,8 @@ func (s *SourceAnalysisOperations) enqueueFromSnapshot(ctx context.Context, snap
 	if work == nil || work.InvalidatedAt != nil || work.CurrentLocationID == nil {
 		return nil, fmt.Errorf("read current source analysis work for retry: %w", ErrSourceAnalysisStale)
 	}
-	shaEnabled, cacheOnly := work.SHA256Enabled, false
-	snapshot.SHA256Enabled, snapshot.CacheOnlyReuse = &shaEnabled, &cacheOnly
+	cacheOnly := false
+	snapshot.CacheOnlyReuse = &cacheOnly
 	if persistence.SourceStepName(step) == persistence.SourceStepProbe || persistence.SourceStepName(step) == persistence.SourceStepFingerprint {
 		snapshot.Tools, err = s.selectedTools(ctx, persistence.SourceStepName(step))
 		if err != nil {

@@ -110,11 +110,13 @@ type SourceStepFailure struct {
 }
 
 type lockedSourceStep struct {
-	Root      SourceRoot
-	Location  SourceLocation
-	Work      SourceAnalysisWork
-	Operation Operation
-	Step      SourceAnalysisStep
+	SHAVariantID uuid.UUID
+	Digest       []byte
+	Root         SourceRoot
+	Location     SourceLocation
+	Work         SourceAnalysisWork
+	Operation    Operation
+	Step         SourceAnalysisStep
 }
 
 func validSourceStep(step SourceStepName) bool {
@@ -341,7 +343,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source probe: lock source mutation compatibility: %w", err)
 		}
-		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepProbe)
+		locked, err := lockHashedSourceStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepProbe)
 		if err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
@@ -361,45 +363,25 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if locked.Operation.State != "running" || apply.SizeBytes != locked.Work.SizeBytes {
 			return fmt.Errorf("apply source probe: %w", ErrSourceAnalysisStale)
 		}
-		var canonicalID *uuid.UUID
-		var shaStep SourceAnalysisStep
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='sha256'`, locked.Work.ID).Scan(ctx, &shaStep); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("apply source probe: read hash step: %w", err)
-		}
-		if shaStep.SuccessSHAVariantID != nil {
-			canonicalID = shaStep.SuccessSHAVariantID
-		}
 		result = new(SourceMediaVariant)
 		var shared incomingSharedAnalysisResults
-		if canonicalID != nil {
-			canonical := new(SourceMediaVariant)
-			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR NO KEY UPDATE`, *canonicalID).Scan(ctx, canonical); err != nil {
-				return fmt.Errorf("apply source probe: lock canonical identity: %w", err)
-			}
-			if canonical.FFProbeVersion == nil {
-				if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant SET ffprobe_version=?, ffprobe_json=?::jsonb, analysis_policy_version=?, observed_tags=?::jsonb,
+		canonical := new(SourceMediaVariant)
+		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR NO KEY UPDATE`, locked.SHAVariantID).Scan(ctx, canonical); err != nil {
+			return fmt.Errorf("apply source probe: lock canonical identity: %w", err)
+		}
+		if canonical.FFProbeVersion == nil {
+			if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant SET ffprobe_version=?, ffprobe_json=?::jsonb, analysis_policy_version=?, observed_tags=?::jsonb,
 					inspected_at=?, applied_operation_id=?, audio_stream_count=? WHERE id=? AND ffprobe_version IS NULL`, apply.FFProbeVersion, apply.FFProbeJSON, apply.AnalysisPolicy, apply.ObservedTags, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount, canonical.ID).Exec(ctx); err != nil {
-					return fmt.Errorf("apply source probe: fill canonical probe: %w", err)
-				}
-				if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, result); err != nil {
-					return fmt.Errorf("apply source probe: read canonical result: %w", err)
-				}
-				shared.probe = &result.ID
-			} else {
-				result, err = insertSourceProbeVariant(ctx, tx, locked.Work.SizeBytes, apply)
-				if err != nil {
-					return err
-				}
+				return fmt.Errorf("apply source probe: fill canonical probe: %w", err)
 			}
+			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, result); err != nil {
+				return fmt.Errorf("apply source probe: read canonical result: %w", err)
+			}
+			shared.probe = &result.ID
 		} else {
 			result, err = insertSourceProbeVariant(ctx, tx, locked.Work.SizeBytes, apply)
 			if err != nil {
 				return err
-			}
-		}
-		if canonicalID == nil {
-			if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, result.ID, locked.Location.ID); err != nil {
-				return fmt.Errorf("apply source probe: link probe result: %w", err)
 			}
 		}
 		if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, apply.AudioStreamCount); err != nil {
@@ -410,14 +392,8 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 			WHERE work_id=? AND step='probe' AND step_attempt=?`, result.ID, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source probe: persist step: %w", err)
 		}
-		if canonicalID != nil {
-			canonical := new(SourceMediaVariant)
-			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, *canonicalID).Scan(ctx, canonical); err != nil {
-				return fmt.Errorf("apply source probe: read canonical digest: %w", err)
-			}
-			if err := registerSourceProbeCache(ctx, tx, canonical.SourceSHA256, result.ID); err != nil {
-				return fmt.Errorf("apply source probe: register probe cache: %w", err)
-			}
+		if err := registerSourceProbeCache(ctx, tx, locked.Digest, result.ID); err != nil {
+			return fmt.Errorf("apply source probe: register probe cache: %w", err)
 		}
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
@@ -444,7 +420,7 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source fingerprint: lock source mutation compatibility: %w", err)
 		}
-		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepFingerprint)
+		locked, err := lockHashedSourceStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepFingerprint)
 		if err != nil {
 			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
@@ -463,36 +439,12 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("apply source fingerprint: %w", ErrSourceAnalysisStale)
 		}
-		var sha []byte
-		var shaStep SourceAnalysisStep
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='sha256'`, locked.Work.ID).Scan(ctx, &shaStep); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("apply source fingerprint: read hash step: %w", err)
-		}
-		if shaStep.SuccessSHAVariantID != nil {
-			variant := new(SourceMediaVariant)
-			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, *shaStep.SuccessSHAVariantID).Scan(ctx, variant); err != nil {
-				return fmt.Errorf("apply source fingerprint: read digest: %w", err)
-			}
-			sha = variant.SourceSHA256
-		}
-		apply.Result.SourceSHA256 = sha
+		apply.Result.SourceSHA256 = locked.Digest
 		apply.Result.AppliedOperationID = apply.OperationID
-		var previousID *uuid.UUID
-		if len(sha) == 32 {
-			selected, err = upsertCanonicalFingerprintResult(ctx, tx, sha, apply.Result)
-			if err != nil {
-				return fmt.Errorf("apply source fingerprint: %w", err)
-			}
-		} else {
-			if locked.Step.SuccessFingerprintResultID != nil {
-				previousID = new(uuid.UUID)
-				*previousID = *locked.Step.SuccessFingerprintResultID
-			}
-			apply.Result.WinningResultID = apply.Result.ID
-			if _, err := tx.NewInsert().Model(&apply.Result).Exec(ctx); err != nil {
-				return fmt.Errorf("apply source fingerprint: insert result without digest: %w", err)
-			}
-			selected = &apply.Result
+		previousID := locked.Step.SuccessFingerprintResultID
+		selected, err = upsertCanonicalFingerprintResult(ctx, tx, locked.Digest, apply.Result)
+		if err != nil {
+			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
 		origin := "executed"
 		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_fingerprint_result_id=?, success_reuse_origin=?, safe_error=NULL,
@@ -509,7 +461,7 @@ func (repository *SourceInventoryRepository) ApplySourceFingerprint(ctx context.
 			return fmt.Errorf("apply source fingerprint: %w", err)
 		}
 		var shared incomingSharedAnalysisResults
-		if len(sha) == 32 && selected.WinningResultID == apply.Result.ID {
+		if selected.WinningResultID == apply.Result.ID {
 			shared.fingerprint = &selected.ID
 		}
 		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
@@ -545,7 +497,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source metadata: lock source mutation compatibility: %w", err)
 		}
-		locked, err := lockSourceAnalysisStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepMetadata)
+		locked, err := lockHashedSourceStep(ctx, tx, apply.WorkID, apply.OperationID, apply.OperationAttempt, apply.JobID, SourceStepMetadata)
 		if err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
@@ -577,31 +529,11 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("apply source metadata: %w", ErrSourceAnalysisStale)
 		}
-		var digest []byte
-		var shaStep SourceAnalysisStep
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='sha256'`, locked.Work.ID).Scan(ctx, &shaStep); err != nil && err != sql.ErrNoRows {
-			return fmt.Errorf("apply source metadata: read SHA step: %w", err)
-		}
-		if shaStep.SuccessSHAVariantID != nil {
-			if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=?`, *shaStep.SuccessSHAVariantID).Scan(ctx, &digest); err != nil {
-				return fmt.Errorf("apply source metadata: read SHA identity: %w", err)
-			}
-		}
-		result.SourceSHA256 = digest
+		result.SourceSHA256 = locked.Digest
 		previousID := locked.Step.SuccessMetadataResultID
-		if len(digest) == 32 {
-			// Stable conflict arbitration prioritizes captures that inspected cover
-			// data, then observation time and UUID. The selected step always
-			// references the canonical row returned by this upsert.
-			selected, err = upsertCanonicalMetadataResult(ctx, tx, digest, *result)
-			if err != nil {
-				return fmt.Errorf("apply source metadata: upsert canonical result: %w", err)
-			}
-		} else {
-			if _, err := tx.NewInsert().Model(result).Exec(ctx); err != nil {
-				return fmt.Errorf("apply source metadata: insert digest-less result: %w", err)
-			}
-			selected = result
+		selected, err = upsertCanonicalMetadataResult(ctx, tx, locked.Digest, *result)
+		if err != nil {
+			return fmt.Errorf("apply source metadata: upsert canonical result: %w", err)
 		}
 		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded',success_metadata_result_id=?,success_reuse_origin='executed',safe_error=NULL,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
@@ -617,7 +549,7 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 			return fmt.Errorf("apply source metadata: %w", err)
 		}
 		var shared incomingSharedAnalysisResults
-		if len(digest) == 32 && selected.WinningResultID == result.ID {
+		if selected.WinningResultID == result.ID {
 			shared.metadata = &selected.ID
 		}
 		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
@@ -680,16 +612,12 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("reuse source fingerprint: lock source mutation compatibility: %w", err)
 		}
-		locked, err := lockSourceAnalysisStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepFingerprint)
+		locked, err := lockHashedSourceStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepFingerprint)
 		if err != nil {
 			return fmt.Errorf("reuse source fingerprint: %w", err)
 		}
-		var shaStep SourceAnalysisStep
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='sha256'`, claim.WorkID).Scan(ctx, &shaStep); err != nil || shaStep.SuccessSHAVariantID == nil {
-			return fmt.Errorf("reuse source fingerprint: no successful SHA identity is selected")
-		}
 		variant := new(SourceMediaVariant)
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR SHARE`, *shaStep.SuccessSHAVariantID).Scan(ctx, variant); err != nil {
+		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR SHARE`, locked.SHAVariantID).Scan(ctx, variant); err != nil {
 			return fmt.Errorf("reuse source fingerprint: read current digest: %w", err)
 		}
 		selected = new(SourceFingerprintResult)
@@ -743,16 +671,12 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("reuse source probe: lock source mutation compatibility: %w", err)
 		}
-		locked, err := lockSourceAnalysisStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepProbe)
+		locked, err := lockHashedSourceStep(ctx, tx, claim.WorkID, claim.OperationID, claim.OperationAttempt, claim.JobID, SourceStepProbe)
 		if err != nil {
 			return fmt.Errorf("reuse source probe: %w", err)
 		}
-		var sha SourceAnalysisStep
-		if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='sha256'`, claim.WorkID).Scan(ctx, &sha); err != nil || sha.SuccessSHAVariantID == nil {
-			return fmt.Errorf("reuse source probe: no successful current SHA identity is selected")
-		}
 		var digest []byte
-		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, *sha.SuccessSHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
+		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, locked.SHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
 			return fmt.Errorf("reuse source probe: selected SHA identity is unavailable")
 		}
 		selected = new(SourceMediaVariant)
@@ -833,6 +757,11 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 				return fmt.Errorf("fail source analysis step: persist location probe status: %w", err)
 			}
 		}
+		if failure.Step == SourceStepSHA256 {
+			if err := failPendingAfterSHA(ctx, tx, tx.NewSelect().ColumnExpr("?::uuid", failure.WorkID)); err != nil {
+				return err
+			}
+		}
 		return recordScanPipelineAnalysis(ctx, tx, failure.WorkID, failure.Step, false)
 	})
 }
@@ -873,6 +802,25 @@ func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID 
 	}
 	if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step=? FOR UPDATE`, workID, stepName).Scan(ctx, &locked.Step); err != nil {
 		return nil, ErrSourceAnalysisStale
+	}
+	return locked, nil
+}
+
+// Claims and failure recording must remain possible when hashing failed.
+// Only a successful result or cache reuse requires a current digest.
+func lockHashedSourceStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUID, operationAttempt int, jobID int64, stepName SourceStepName) (*lockedSourceStep, error) {
+	locked, err := lockSourceAnalysisStep(ctx, tx, workID, operationID, operationAttempt, jobID, stepName)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.NewRaw(`SELECT v.id, v.source_sha256 FROM source_analysis_step sha
+			JOIN media_variant v ON v.id=sha.success_sha_variant_id
+			WHERE sha.work_id=? AND sha.step='sha256' AND sha.state='succeeded'
+			AND octet_length(v.source_sha256)=32`, workID).Scan(ctx, &locked.SHAVariantID, &locked.Digest); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, ErrSourceAnalysisStale
+		}
+		return nil, fmt.Errorf("read successful SHA-256: %w", err)
 	}
 	return locked, nil
 }

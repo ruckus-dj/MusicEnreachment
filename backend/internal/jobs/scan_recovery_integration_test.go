@@ -44,9 +44,6 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	}
 	setRuntimeRoots(t, ctx, settingsRepository, toolsRoot)
 	registry := settings.New(settingsRepository, nil)
-	if err := registry.SetSHA256Enabled(ctx, false); err != nil {
-		t.Fatalf("disable SHA-256 before the first enumeration: %v", err)
-	}
 	platform := settings.PlatformState{Platform: settings.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}}
 	writeScanDispatchFFmpeg(t, ctx, database, settingsRepository, toolsRoot)
 
@@ -84,7 +81,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	assertOperationStage(t, ctx, setupManager, first.ID, "succeeded", "succeeded")
 	requireScanDispatchGeneration(t, ctx, inventory, root.ID, 1)
 	installed := readScanDispatchLocations(t, ctx, database, root.ID)
-	requireScanRecoverySHASetting(t, ctx, database, root.ID, "album/track.flac", false)
+	requireScanRecoveryPendingSHA(t, ctx, database, root.ID, "album/track.flac")
 	if count := scanDispatchProbeCount(t, probes); count != 0 {
 		t.Fatalf("probes after the first scan = %d, want enumeration to defer per-file analysis", count)
 	}
@@ -112,9 +109,6 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	}
 
 	// Given the failed scan is retried through the production retry...
-	if err := registry.SetSHA256Enabled(ctx, true); err != nil {
-		t.Fatalf("enable SHA-256 before retry enumeration: %v", err)
-	}
 	retried, err := operations.Retry(ctx, queued.ID)
 	if err != nil {
 		t.Fatalf("retry the interrupted scan: %v", err)
@@ -133,7 +127,7 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	requireScanDispatchGeneration(t, ctx, inventory, root.ID, 2)
 	installed = readScanDispatchLocations(t, ctx, database, root.ID)
 	requireScanDispatchStatus(t, installed, "album/retry.flac", persistence.SourceProbeStatusNotAnalyzed)
-	requireScanRecoverySHASetting(t, ctx, database, root.ID, "album/retry.flac", true)
+	requireScanRecoveryPendingSHA(t, ctx, database, root.ID, "album/retry.flac")
 
 	// Given a scan that was interrupted while traversing and had already stored
 	// candidates of a file the applied generation does not contain...
@@ -293,17 +287,14 @@ func TestSourceScanStartupRecoveryPostgreSQL(t *testing.T) {
 	requireScanDispatchLocations(t, readScanDispatchLocations(t, ctx, database, root.ID), redeliveredLocations)
 }
 
-func requireScanRecoverySHASetting(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, relativePath string, want bool) {
+func requireScanRecoveryPendingSHA(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, relativePath string) {
 	t.Helper()
-	var got bool
-	if err := database.NewRaw(`SELECT work.sha256_enabled
-		FROM source_analysis_work AS work
-		JOIN source_location AS location ON location.id=work.location_id
-		WHERE location.source_root_id=? AND location.relative_path=?`, rootID, relativePath).Scan(ctx, &got); err != nil {
-		t.Fatalf("read SHA-256 policy for %q: %v", relativePath, err)
-	}
-	if got != want {
-		t.Fatalf("SHA-256 policy for %q = %t, want %t", relativePath, got, want)
+	count := countScanDispatchRows(t, ctx, database, `SELECT count(*) FROM source_analysis_work AS work
+		JOIN source_analysis_step AS step ON step.work_id=work.id
+		WHERE work.source_root_id=? AND work.relative_path=? AND work.current_location_id IS NOT NULL
+		AND step.step='sha256' AND step.state='pending'`, rootID, relativePath)
+	if count != 1 {
+		t.Fatalf("pending SHA-256 steps for %q = %d, want 1", relativePath, count)
 	}
 }
 
@@ -359,7 +350,7 @@ func applyScanGeneration(t *testing.T, ctx context.Context, setup *persistence.S
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, persistence.SourceEnumerationApply{
 		OperationID: operationID, ExpectedConfiguredPath: configuredPath,
-		ExpectedAttempt: operation.Attempt, ExpectedJobID: *operation.RiverJobID, SHA256Enabled: true,
+		ExpectedAttempt: operation.Attempt, ExpectedJobID: *operation.RiverJobID,
 	}); err != nil {
 		t.Fatalf("apply the scan generation of %s: %v", operationID, err)
 	}

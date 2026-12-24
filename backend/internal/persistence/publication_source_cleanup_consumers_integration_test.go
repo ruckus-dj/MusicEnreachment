@@ -53,8 +53,8 @@ func TestPublicationSourceCleanupDetectsStepHistoryOutsideSnapshotWorkPostgreSQL
 		SELECT ?,source_root_id,relative_path || '-history-only',size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id FROM source_location WHERE id IN (SELECT location_id FROM source_analysis_work WHERE id=?)`, otherLocationID, workID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-		SELECT ?,?,source_root_id,configured_path,inventory_path,relative_path || '-history-only',size_bytes,mtime,sha256_enabled,origin_scan_operation_id,? FROM source_analysis_work WHERE id=?`, otherWorkID, otherLocationID, otherLocationID, workID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+		SELECT ?,?,source_root_id,configured_path,inventory_path,relative_path || '-history-only',size_bytes,mtime,origin_scan_operation_id,? FROM source_analysis_work WHERE id=?`, otherWorkID, otherLocationID, otherLocationID, workID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	operationID, jobID := seedTerminalAnalysisDeliveryForCleanup(t, f, otherWorkID)

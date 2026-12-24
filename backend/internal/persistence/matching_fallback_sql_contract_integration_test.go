@@ -316,10 +316,11 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	location := insertAnalysisLocation(t, ctx, db, root.ID, "album/track-1.flac", 4096, probeMtime())
 	workID, metadataID := uuid.New(), uuid.New()
 	if _, err := db.NewRaw(`INSERT INTO source_analysis_work
-		(id,location_id,current_location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id)
-		VALUES (?,?,?,?,?,?,?,?,?,false,?)`, workID, location.ID, location.ID, root.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID).Exec(ctx); err != nil {
+		(id,location_id,current_location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?)`, workID, location.ID, location.ID, root.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID).Exec(ctx); err != nil {
 		t.Fatalf("seed current source work: %v", err)
 	}
+	digest := sha256.Sum256(workID[:])
 	tags := json.RawMessage(`{}`)
 	var corrections any
 	if withSearch {
@@ -332,21 +333,26 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 		tags = json.RawMessage(fmt.Sprintf(`{"RELEASEMBID":[%q]}`, directRelease[0]))
 		corrections = nil
 	}
-	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,observed_tags,tag_encoding,provenance,observed_at,winning_result_id,applied_operation_id)
-		VALUES (?,?::jsonb,?::jsonb,'{"source":"fixture"}'::jsonb,now(),?,?)`,
-		metadataID, string(tags), corrections, metadataID, analysisID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,source_sha256,observed_tags,tag_encoding,provenance,observed_at,winning_result_id,applied_operation_id)
+		VALUES (?,?,?::jsonb,?::jsonb,'{"source":"fixture"}'::jsonb,now(),?,?)`,
+		metadataID, digest[:], string(tags), corrections, metadataID, analysisID).Exec(ctx); err != nil {
 		t.Fatalf("seed current metadata result: %v", err)
 	}
 	if _, err := db.NewRaw(`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)
 		VALUES (?,'metadata','succeeded','executed',?)`, workID, metadataID).Exec(ctx); err != nil {
 		t.Fatalf("select current metadata result: %v", err)
 	}
-	captures, err := persistence.NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
+	grouping := persistence.NewIncomingGroupingRepository(db)
+	if partial, err := grouping.CurrentCaptures(ctx); err != nil || len(partial) != 1 || partial[0].Ready {
+		t.Fatalf("metadata without a successful SHA step must remain unready: %+v, %v", partial, err)
+	}
+	variantID := seedSuccessfulSHA(t, db, &persistence.SourceAnalysisWork{ID: workID, LocationID: location.ID, SizeBytes: location.SizeBytes})
+	captures, err := grouping.CurrentCaptures(ctx)
 	if err != nil || len(captures) != 1 {
 		t.Fatalf("read CURRENT metadata baseline: captures=%+v err=%v", captures, err)
 	}
 	capture := captures[0]
-	if capture.WorkID != workID || capture.VariantID != workID || capture.LocationID != location.ID || !capture.Ready ||
+	if capture.WorkID != workID || capture.VariantID != variantID || capture.LocationID != location.ID || !capture.Ready ||
 		capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID != metadataID ||
 		capture.MetadataWinner == nil || *capture.MetadataWinner != metadataID {
 		t.Fatalf("fixture did not select CURRENT metadata for work %s: capture=%+v", workID, capture)
@@ -355,11 +361,11 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	if _, err := db.NewRaw(`INSERT INTO incoming_group(id,revision,manual,diagnostics) VALUES (?,'fallback-sql-contract',false,'[]'::jsonb)`, groupID).Exec(ctx); err != nil {
 		t.Fatalf("seed current incoming group: %v", err)
 	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, workID).Exec(ctx); err != nil {
+	if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, variantID).Exec(ctx); err != nil {
 		t.Fatalf("seed current group member: %v", err)
 	}
 	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-		VALUES (?,?,?,?,?,?,?,?,?)`, groupID, workID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+		VALUES (?,?,?,?,?,?,?,?,?)`, groupID, variantID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
 		t.Fatalf("seed current group location fence: %v", err)
 	}
 	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}

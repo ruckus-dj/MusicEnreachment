@@ -179,7 +179,7 @@ func TestOutputResetRejectsWorkDirectoryChangeWithRetainedAnalysisOperation(t *t
 	work := &SourceAnalysisWork{
 		ID: workID, LocationID: location.ID, SourceRootID: root.ID, ConfiguredPath: root.ConfiguredPath,
 		InventoryPath: root.ConfiguredPath, RelativePath: location.RelativePath, SizeBytes: location.SizeBytes,
-		Mtime: location.Mtime, SHA256Enabled: true, OriginScanOperationID: scanOperation.ID,
+		Mtime: location.Mtime, OriginScanOperationID: scanOperation.ID,
 	}
 	if err := NewSourceInventoryRepository(database).StoreSourceAnalysisWork(ctx, work,
 		[]SourceAnalysisStepInput{{Step: SourceStepSHA256, State: "pending"}}); err != nil {

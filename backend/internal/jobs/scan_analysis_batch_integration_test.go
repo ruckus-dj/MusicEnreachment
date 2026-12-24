@@ -32,9 +32,6 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	if err := registry.CompleteSetup(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetSHA256Enabled(ctx, true); err != nil {
-		t.Fatal(err)
-	}
 	platform := settings.PlatformState{Platform: settings.CurrentPlatform()}
 	setup := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
@@ -154,6 +151,10 @@ func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
 	}
 	smallRoot, err := roots.Create(ctx, "Handoff recovery", smallDirectory, "in_place")
 	if err != nil {
+		t.Fatal(err)
+	}
+	// A stored false must not suppress the digest on scan or recovery.
+	if err := store.Set(ctx, "sha256_enabled", "false"); err != nil {
 		t.Fatal(err)
 	}
 	interrupted, err := scans.Start(ctx, smallRoot.ID)

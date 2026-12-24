@@ -194,7 +194,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			inventoryChanged = true
 			work := SourceAnalysisWork{ID: uuid.New(), LocationID: locationID, SourceRootID: root.ID,
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
-				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime), SHA256Enabled: apply.SHA256Enabled,
+				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime),
 				OriginScanOperationID: operation.ID}
 			if err := insertAttachedSourceAnalysisWork(ctx, tx, &work); err != nil {
 				return fmt.Errorf("apply source enumeration: create work for %q: %w", candidate.RelativePath, err)
@@ -204,9 +204,6 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				{WorkID: work.ID, Step: string(SourceStepProbe), State: "pending"},
 				{WorkID: work.ID, Step: string(SourceStepFingerprint), State: "pending"},
 				{WorkID: work.ID, Step: string(SourceStepMetadata), State: "pending"},
-			}
-			if !apply.SHA256Enabled {
-				steps[0].State = "not_requested"
 			}
 			if _, err := tx.NewInsert().Model(&steps).Exec(ctx); err != nil {
 				return fmt.Errorf("apply source enumeration: create analysis steps for %q: %w", candidate.RelativePath, err)

@@ -91,8 +91,9 @@ func queuedToolAnalysis(
 	root.ProcessingMode = "in_place"
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, false,
+	work := normalizedWork(t, ctx, repository, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"})
+	seedSuccessfulSHA(t, database, work)
 	installationID := insertAnalysisInstallation(t, ctx, database, "delivery-admission-"+uuid.NewString())
 	installation := new(persistence.ToolInstallation)
 	if err := database.NewSelect().Model(installation).Where("id=?", installationID).Scan(ctx); err != nil {

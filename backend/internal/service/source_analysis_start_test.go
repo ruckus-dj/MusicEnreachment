@@ -75,12 +75,12 @@ func (sourceAnalysisStartRiverFixture) InsertTx(context.Context, *sql.Tx, river.
 	return nil, nil
 }
 
-func TestRetryStepUsesInheritedSHASelectionAndExactFailedStep(t *testing.T) {
+func TestRetryStepTargetsExactFailedSHA(t *testing.T) {
 	rootID, locationID, workID := uuid.New(), uuid.New(), uuid.New()
 	mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
 	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
-	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, SHA256Enabled: true}
+	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	repository := &sourceAnalysisStartRepositoryFixture{detail: &persistence.SourceLocationDetailSnapshot{
 		Root: root, Location: location, Work: work,
 		Steps: []persistence.SourceAnalysisStep{{WorkID: workID, Step: "sha256", State: "failed"}},
@@ -96,7 +96,7 @@ func TestRetryStepUsesInheritedSHASelectionAndExactFailedStep(t *testing.T) {
 		t.Fatalf("operation=%+v, admitted=%d", operation, len(repository.created))
 	}
 	var snapshot persistence.SourceAnalysisOperationSnapshot
-	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.SHA256Enabled != nil {
+	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil || snapshot.TargetStep == nil || *snapshot.TargetStep != "sha256" {
 		t.Fatalf("snapshot=%+v, decode error=%v", snapshot, err)
 	}
 }
@@ -139,7 +139,7 @@ func TestToolStepsUseOnlyTheirSelectedManagedExecutableTransiently(t *testing.T)
 			stepName := persistence.SourceStepName(test.step)
 			root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
 			location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
-			work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, SHA256Enabled: true}
+			work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 			evidence := map[string]string{test.executable: test.banner}
 			if test.packageKind == "ffmpeg" {
 				evidence["ffmpeg"] = "ffmpeg version 8.0 Copyright"
@@ -235,13 +235,13 @@ func TestRetryOperationUsesCurrentToolsWithoutPersistingToolPins(t *testing.T) {
 	rootID, locationID, workID, oldToolID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	currentToolID := uuid.New()
 	step := string(persistence.SourceStepFingerprint)
-	rerun, shaEnabled, cacheOnly := false, true, false
+	rerun, cacheOnly := false, false
 	tool := persistence.SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: oldToolID, RelativePath: "fpcalc/old", Executable: "fpcalc", Version: "1.5.1", VersionBanner: "fpcalc version 1.5.1"}
 	probeTool := persistence.SourceAnalysisToolSelection{PackageKind: "ffmpeg", InstallationID: uuid.New(), RelativePath: "ffmpeg/old", Executable: "ffprobe", Version: "ffmpeg 7.1 + ffprobe 7.1", VersionBanner: "ffprobe version 7.1"}
 	raw, err := json.Marshal(persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &step,
-		RerunTarget: &rerun, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{probeTool, tool},
 	})
 	if err != nil {
@@ -255,7 +255,7 @@ func TestRetryOperationUsesCurrentToolsWithoutPersistingToolPins(t *testing.T) {
 	mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
 	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
-	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, SHA256Enabled: true}
+	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	currentTool := persistence.SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: currentToolID, RelativePath: "fpcalc/current", Executable: "fpcalc", Version: "1.6.1", VersionBanner: "fpcalc version 1.6.1"}
 	repository := &sourceAnalysisStartRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{original.ID: original},
 		normalizedWork: work, normalizedLocation: location,
@@ -273,7 +273,7 @@ func TestRetryOperationUsesCurrentToolsWithoutPersistingToolPins(t *testing.T) {
 	if err := json.Unmarshal(operation.InputSnapshot, &snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if snapshot.SHA256Enabled != nil || snapshot.TargetStep == nil || *snapshot.TargetStep != step ||
+	if snapshot.TargetStep == nil || *snapshot.TargetStep != step ||
 		snapshot.RetryFailedOperationID == nil || *snapshot.RetryFailedOperationID != original.ID ||
 		snapshot.RerunTarget == nil || *snapshot.RerunTarget || len(snapshot.Tools) != 0 ||
 		snapshot.CacheOnlyReuse != nil || snapshot.CacheOnlyFPCalcVersion != "" ||
@@ -309,7 +309,7 @@ func TestRetryOperationBatchRetriesOnlyStepsFailedByTheOriginalOperation(t *test
 	}
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
 	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
-	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, SHA256Enabled: true}
+	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	otherOperationID := uuid.New()
 	repository := &sourceAnalysisStartRepositoryFixture{
 		operations:     map[uuid.UUID]*persistence.Operation{original.ID: original},
@@ -354,11 +354,11 @@ func TestRetryOperationBatchRetriesOnlyStepsFailedByTheOriginalOperation(t *test
 func TestRetryOperationTreatsDeletedNormalizedWorkAsStale(t *testing.T) {
 	workID := uuid.New()
 	step := string(persistence.SourceStepFingerprint)
-	rerun, shaEnabled, cacheOnly := false, true, true
+	rerun, cacheOnly := false, true
 	raw, err := json.Marshal(persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion, Mode: persistence.SourceAnalysisModeSingleStep,
 		WorkIDs: []uuid.UUID{workID}, TargetWorkID: &workID, TargetStep: &step,
-		RerunTarget: &rerun, SHA256Enabled: &shaEnabled, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
 		CacheOnlyFPCalcVersion: "1.6.1",
 	})
 	if err != nil {

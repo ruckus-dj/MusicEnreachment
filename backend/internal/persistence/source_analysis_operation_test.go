@@ -10,7 +10,7 @@ import (
 func TestValidateSourceAnalysisOperationContractPinsSelectors(t *testing.T) {
 	workID := uuid.New()
 	step := string(SourceStepProbe)
-	sha256Enabled, rerunTarget, cacheOnly := false, false, false
+	rerunTarget, cacheOnly := false, false
 	toolID := uuid.New()
 	snapshot := SourceAnalysisOperationSnapshot{
 		SchemaVersion:     SourceAnalysisOperationSnapshotVersion,
@@ -18,7 +18,6 @@ func TestValidateSourceAnalysisOperationContractPinsSelectors(t *testing.T) {
 		WorkIDs:           []uuid.UUID{workID},
 		TargetWorkID:      &workID,
 		TargetStep:        &step,
-		SHA256Enabled:     &sha256Enabled,
 		RerunTarget:       &rerunTarget,
 		CacheOnlyReuse:    &cacheOnly,
 		ToolsReadRequired: true,

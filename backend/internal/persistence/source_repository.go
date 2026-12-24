@@ -67,7 +67,6 @@ type SourceEnumerationApply struct {
 	ExpectedConfiguredPath string
 	ExpectedAttempt        int
 	ExpectedJobID          int64
-	SHA256Enabled          bool
 	Scopes                 []SourceEnumerationScope
 	FailureSafeError       string
 }

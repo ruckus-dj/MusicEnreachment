@@ -109,7 +109,7 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		})
 		requireViolation(t, missingMode, "operation_normalized_analysis_shape")
 
-		batchSnapshot := json.RawMessage(`{"schema_version":1,"mode":"batch","work_ids":["` + uuid.NewString() + `"],"tools":[],"sha256_enabled":true,"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false}`)
+		batchSnapshot := json.RawMessage(`{"schema_version":1,"mode":"batch","work_ids":["` + uuid.NewString() + `"],"tools":[],"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false}`)
 		missingRoot := tryOperation(t, ctx, database, &persistence.Operation{
 			Kind: "analyze_source", State: "queued", Stage: "queued",
 			InputSnapshot: batchSnapshot, SourceAnalysisMode: "batch",
@@ -118,7 +118,7 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 
 		locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
 		missingWork := uuid.New()
-		singleSnapshot := json.RawMessage(`{"schema_version":1,"mode":"single_step","work_ids":["` + missingWork.String() + `"],"target_work_id":"` + missingWork.String() + `","target_step":"sha256","tools":[],"sha256_enabled":true,"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false}`)
+		singleSnapshot := json.RawMessage(`{"schema_version":1,"mode":"single_step","work_ids":["` + missingWork.String() + `"],"target_work_id":"` + missingWork.String() + `","target_step":"sha256","tools":[],"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false}`)
 		noSingleTarget := tryOperation(t, ctx, database, &persistence.Operation{
 			Kind: "analyze_source", State: "queued", Stage: "queued",
 			InputSnapshot: singleSnapshot, SourceAnalysisMode: "single_step",
@@ -155,7 +155,7 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 
 	t.Run("scan_exclusivity_is_preserved_and_analyses_are_per_work", func(t *testing.T) {
 		rootID := newVariantRoot(t, ctx, database, "/srv/variant-exclusive")
-		scanSnapshot := json.RawMessage(`{"schema_version":3,"source_root_id":"` + rootID.String() + `","configured_path":"/srv/variant-exclusive","scan_generation":1,"sha256_enabled":false,"tools":[]}`)
+		scanSnapshot := json.RawMessage(`{"schema_version":3,"source_root_id":"` + rootID.String() + `","configured_path":"/srv/variant-exclusive","scan_generation":1,"tools":[]}`)
 		scanID := insertOperation(t, ctx, database, &persistence.Operation{
 			Kind: "scan_source", State: "queued", Stage: "queued",
 			InputSnapshot: scanSnapshot, TargetSourceRootID: &rootID,
@@ -211,8 +211,8 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		locationID := newVariantLocation(t, ctx, database, rootID, "album/track.flac")
 		workID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_work
-			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,'/srv/variant-selected-result','/srv/variant-selected-result','album/track.flac',1024,now(),true,?,?)`,
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,'/srv/variant-selected-result','/srv/variant-selected-result','album/track.flac',1024,now(),?,?)`,
 			workID, locationID, rootID, uuid.New(), locationID); err != nil {
 			t.Fatalf("insert normalized analysis work: %v", err)
 		}
@@ -371,7 +371,7 @@ func requireSourceSnapshot(t *testing.T, raw json.RawMessage, rootID uuid.UUID) 
 }
 
 func terminalAnalysisSnapshot(rootID uuid.UUID) json.RawMessage {
-	return json.RawMessage(`{"schema_version":1,"mode":"batch","work_ids":[],"tools":[],"sha256_enabled":true,"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false,"source_root_id":"` + rootID.String() + `"}`)
+	return json.RawMessage(`{"schema_version":1,"mode":"batch","work_ids":[],"tools":[],"cache_only_reuse":false,"rerun_target":false,"tools_read_required":false,"source_root_id":"` + rootID.String() + `"}`)
 }
 
 func newVariantRoot(t *testing.T, ctx context.Context, database *bun.DB, path string) uuid.UUID {
@@ -523,8 +523,8 @@ func storeHeldBatchAnalysis(ctx context.Context, database *bun.DB, rootID, locat
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO source_analysis_work
-			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,sha256_enabled,origin_scan_operation_id,current_location_id)
-			VALUES (?,?,?,?,?,?,1,now(),true,?,?)`,
+			(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			VALUES (?,?,?,?,?,?,1,now(),?,?)`,
 			workID, locationID, rootID, configuredPath, configuredPath, relativePath, uuid.New(), locationID); err != nil {
 			return err
 		}

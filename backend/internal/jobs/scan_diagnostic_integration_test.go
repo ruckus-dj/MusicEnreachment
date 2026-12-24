@@ -27,9 +27,9 @@ type scanDiagnosticRepository struct {
 	applyErr error
 }
 
-func (repo scanDiagnosticRepository) ReadSourceScanInputs(ctx context.Context, fence persistence.SourceScanIdentityFence) (*persistence.SourceRoot, bool, error) {
+func (repo scanDiagnosticRepository) ReadSourceScanInputs(ctx context.Context, fence persistence.SourceScanIdentityFence) (*persistence.SourceRoot, error) {
 	if repo.readErr != nil {
-		return nil, false, repo.readErr
+		return nil, repo.readErr
 	}
 	return repo.SourceInventoryRepository.ReadSourceScanInputs(ctx, fence)
 }

@@ -42,7 +42,7 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 	observedAt := time.Now().UTC()
 	settle := func(location persistence.SourceLocation, digestMarker byte, tagsObservedAt time.Time) uuid.UUID {
 		t.Helper()
-		work := normalizedWork(t, ctx, inventory, root, location, true,
+		work := normalizedWork(t, ctx, inventory, root, location,
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
 		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)

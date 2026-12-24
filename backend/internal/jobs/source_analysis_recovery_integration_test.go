@@ -186,7 +186,7 @@ func (fixture *analysisDispatchFixture) createOrphanAnalysis(t *testing.T, ctx c
 		"previous fingerprint failure", work.ID); err != nil {
 		t.Fatalf("prepare historical fingerprint failure: %v", err)
 	}
-	shaEnabled, rerun, cacheOnly := true, false, false
+	rerun, cacheOnly := false, false
 	probe := persistence.SourceAnalysisToolSelection{
 		PackageKind: "ffmpeg", InstallationID: fixture.installationID,
 		RelativePath: testInstallationRelativePath(fixture.platform.Platform.GOOS, "ffmpeg", analysisDispatchRelease), Executable: "ffprobe",
@@ -199,7 +199,7 @@ func (fixture *analysisDispatchFixture) createOrphanAnalysis(t *testing.T, ctx c
 			{WorkID: work.ID, Step: persistence.SourceStepSHA256},
 			{WorkID: work.ID, Step: persistence.SourceStepProbe},
 		},
-		SHA256Enabled: &shaEnabled, RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
+		RerunTarget: &rerun, CacheOnlyReuse: &cacheOnly,
 		ToolsReadRequired: true, Tools: []persistence.SourceAnalysisToolSelection{probe},
 	})
 	if err != nil {

@@ -108,7 +108,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 		ID: uuid.New(), LocationID: location.ID, SourceRootID: root.ID,
 		ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
 		RelativePath: location.RelativePath, SizeBytes: location.SizeBytes, Mtime: location.Mtime,
-		SHA256Enabled: true, OriginScanOperationID: uuid.New(),
+		OriginScanOperationID: uuid.New(),
 	}
 	failed := "previous digest failure"
 	if err := inventory.StoreSourceAnalysisWork(ctx, work, []persistence.SourceAnalysisStepInput{{
@@ -242,8 +242,33 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	if err := store.Set(ctx, settings.ActiveFPCalcInstallationKey, activeFP.String()); err != nil {
 		t.Fatalf("activate fpcalc installation: %v", err)
 	}
-	rerunResponse := sourceRequest(t, handler, http.MethodPost, detailPath+"/fingerprint/rerun",
-		fmt.Sprintf(`{"expected_size_bytes":%d,"expected_mtime":%q}`, location.SizeBytes, location.Mtime.Format(time.RFC3339Nano)))
+	fingerprintBody := fmt.Sprintf(`{"expected_size_bytes":%d,"expected_mtime":%q}`, location.SizeBytes, location.Mtime.Format(time.RFC3339Nano))
+	if blocked := sourceRequest(t, handler, http.MethodPost, detailPath+"/fingerprint/rerun", fingerprintBody); blocked.Code != http.StatusConflict {
+		t.Fatalf("fingerprint after failed hash status=%d, want conflict", blocked.Code)
+	}
+	retry := sourceRequest(t, handler, http.MethodPost, detailPath+"/retry", fmt.Sprintf(`{"step":"sha256","expected_size_bytes":%d,"expected_mtime":%q}`, location.SizeBytes, location.Mtime.Format(time.RFC3339Nano)))
+	if retry.Code != http.StatusAccepted {
+		t.Fatalf("hash retry status=%d", retry.Code)
+	}
+	hashRow, err := setupManager.GetOperation(ctx, decodeOperation(t, retry.Body.Bytes()).ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := operations.Running(ctx, hashRow.ID, "hashing"); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err := analysis.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{WorkID: work.ID, OperationID: hashRow.ID, OperationAttempt: hashRow.Attempt, JobID: *hashRow.RiverJobID, Step: persistence.SourceStepSHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.Sum256([]byte("current source"))
+	if _, err := analysis.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{WorkID: work.ID, OperationID: hashRow.ID, OperationAttempt: hashRow.Attempt, JobID: *hashRow.RiverJobID, StepAttempt: attempt, SHA256: hash[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := analysis.SettleNormalizedSourceAnalysisOperation(ctx, hashRow.ID, "succeeded", "sha256", ""); err != nil {
+		t.Fatal(err)
+	}
+	rerunResponse := sourceRequest(t, handler, http.MethodPost, detailPath+"/fingerprint/rerun", fingerprintBody)
 	if rerunResponse.Code != http.StatusAccepted {
 		t.Fatalf("rerun fingerprint status=%d: %s", rerunResponse.Code, rerunResponse.Body.String())
 	}
@@ -361,7 +386,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 					t.Fatalf("completed fingerprint readback = %+v", step)
 				}
 			}
-			if step.Name == "sha256" && (step.State != "failed" || step.SafeError == nil || *step.SafeError != "synthetic hash execution failure") {
+			if step.Name == "sha256" && (step.State != "succeeded" || step.SHA256 == nil || step.SHA256.Value != hex.EncodeToString(hash[:])) {
 				t.Fatalf("fingerprint execution changed SHA sibling: %+v", step)
 			}
 		}
@@ -496,35 +521,11 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 		if step.Name == "fingerprint" && (step.Fingerprint == nil || step.Fingerprint.Value != "synthetic-successful-rerun") {
 			t.Fatalf("probe retry changed fingerprint sibling: %+v", step)
 		}
-		if step.Name == "sha256" && (step.State != "failed" || step.SafeError == nil || *step.SafeError != "synthetic hash execution failure") {
+		if step.Name == "sha256" && (step.State != "succeeded" || step.SHA256 == nil || step.SHA256.Value != hex.EncodeToString(hash[:])) {
 			t.Fatalf("probe retry changed SHA sibling: %+v", step)
 		}
 	}
 	assertSettled(probeRow.ID)
-
-	// The settings endpoint is backed by the same PostgreSQL registry used by
-	// source analysis. Verify both values survive a real HTTP write/read cycle.
-	for _, enabled := range []bool{false, true} {
-		body := fmt.Sprintf(`{"enabled":%t}`, enabled)
-		if response := sourceRequest(t, handler, http.MethodPut, "/settings/sha256", body); response.Code != http.StatusNoContent {
-			t.Fatalf("set SHA-256 enabled=%t status=%d: %s", enabled, response.Code, response.Body.String())
-		}
-		response := sourceRequest(t, handler, http.MethodGet, "/settings", "")
-		if response.Code != http.StatusOK {
-			t.Fatalf("read settings status=%d: %s", response.Code, response.Body.String())
-		}
-		var settingsResponse api.SetupStateBody
-		if err := json.Unmarshal(response.Body.Bytes(), &settingsResponse); err != nil {
-			t.Fatalf("decode settings: %v", err)
-		}
-		if settingsResponse.Settings.SHA256Enabled != enabled {
-			t.Fatalf("settings SHA-256 enabled=%t, want %t", settingsResponse.Settings.SHA256Enabled, enabled)
-		}
-		stored, exists, err := store.Get(ctx, settings.SHA256EnabledKey)
-		if err != nil || !exists || stored != fmt.Sprint(enabled) {
-			t.Fatalf("persisted SHA-256 setting = %q, %t, %v; want %t", stored, exists, err, enabled)
-		}
-	}
 
 	// Two locations that share one canonical digest expose that same successful
 	// SHA result through the inspector, rather than an invented location-local hash.
@@ -554,7 +555,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 			ID: uuid.New(), LocationID: sharedLocation.ID, SourceRootID: root.ID,
 			ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath,
 			RelativePath: relativePath, SizeBytes: sharedLocation.SizeBytes, Mtime: sharedLocation.Mtime,
-			SHA256Enabled: true, OriginScanOperationID: uuid.New(),
+			OriginScanOperationID: uuid.New(),
 		}
 		if err := inventory.StoreSourceAnalysisWork(ctx, sharedWork, []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}}); err != nil {
 			t.Fatalf("store shared analysis work for %s: %v", relativePath, err)

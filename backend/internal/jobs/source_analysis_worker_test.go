@@ -110,6 +110,7 @@ type workerGroupRepository struct {
 	mode          string
 	claims        int
 	shaApplies    int
+	shaErr        error
 	probeApplies  int
 	fpApplies     int
 	failures      []persistence.SourceStepFailure
@@ -133,6 +134,9 @@ func (repository *workerGroupRepository) GetSourceAnalysisWorkExecution(_ contex
 
 func (repository *workerGroupRepository) ApplySourceSHA256(_ context.Context, apply persistence.SourceSHA256Apply) (*persistence.SourceMediaVariant, error) {
 	repository.shaApplies++
+	if repository.shaErr != nil {
+		return nil, repository.shaErr
+	}
 	return &persistence.SourceMediaVariant{SourceSHA256: append([]byte(nil), apply.SHA256...)}, nil
 }
 
@@ -386,7 +390,7 @@ func TestSourceAnalysisWorkerWithInputPreparerSharesOneInputAndAppliesFastProbe(
 	}
 }
 
-func TestSourceAnalysisWorkerWithInputPreparerOmitsSHAWhenNotSelected(t *testing.T) {
+func TestSourceAnalysisWorkerWithInputPreparerReusesExistingSHAWhenNotSelected(t *testing.T) {
 	repo := &workerInputRepository{}
 	var requests []service.SourceAnalysisPrepareRequest
 	var requestMu sync.Mutex
@@ -398,10 +402,12 @@ func TestSourceAnalysisWorkerWithInputPreparerOmitsSHAWhenNotSelected(t *testing
 	})
 	worker, snapshot, operation, executions, input := newWorkerGroup(t, repo, runner)
 	executions = executions[1:2]
+	digest := preparedSHA().SHA256.Digest
+	executions[0].ExistingSHA256 = &digest
 	if err := worker.runWorkGroup(context.Background(), operation, snapshot, 9, executions); err != nil {
 		t.Fatalf("run work group: %v (input preparation: %v)", err, input.lastErr)
 	}
-	if repo.shaApplies != 0 || len(requests) != 1 || requests[0].Targets != service.SourceAnalysisTargetProbe || requests[0].ExistingSHA256 != nil {
+	if repo.shaApplies != 0 || len(requests) != 1 || requests[0].Targets != service.SourceAnalysisTargetProbe || requests[0].ExistingSHA256 == nil || *requests[0].ExistingSHA256 != digest {
 		t.Fatalf("SHA unexpectedly requested/applied: sha=%d requests=%+v", repo.shaApplies, requests)
 	}
 	if len(input.modes) != 1 || input.modes[0] != "in_place" {
@@ -487,7 +493,6 @@ func TestSourceAnalysisWorkerInvalidatesChangedInputWithoutFailingStep(t *testin
 		return preparedSHA()
 	})
 	worker, snapshot, operation, executions, _ := newWorkerGroup(t, repo, runner)
-	executions = executions[:1]
 	sourcePath = filepath.Join(*repo.root.InventoryPath, repo.work.RelativePath)
 
 	err := worker.runWorkGroup(context.Background(), operation, snapshot, 9, executions)
@@ -503,6 +508,48 @@ func TestSourceAnalysisWorkerInvalidatesChangedInputWithoutFailingStep(t *testin
 	}
 	if len(repo.failures) != 0 || repo.shaApplies != 0 {
 		t.Fatalf("invalidated input was ordinarily failed/applied: failures=%+v SHA applies=%d", repo.failures, repo.shaApplies)
+	}
+}
+
+func TestSourceAnalysisWorkerStopsWithoutDigest(t *testing.T) {
+	for _, scenario := range []string{"compute", "validate", "apply", "missing"} {
+		t.Run(scenario, func(t *testing.T) {
+			repo := &workerInputRepository{}
+			var downstream atomic.Int32
+			runner := workerGroupPreparingFunc(func(_ context.Context, request service.SourceAnalysisPrepareRequest) service.SourceAnalysisPreparation {
+				if request.Targets != service.SourceAnalysisTargetSHA256 {
+					downstream.Add(1)
+					return service.SourceAnalysisPreparation{}
+				}
+				if scenario == "compute" {
+					return failedWorkerSHA()
+				}
+				return preparedSHA()
+			})
+			worker, snapshot, operation, executions, recording := newWorkerGroup(t, repo, runner)
+			executions = append(executions, persistence.SourceAnalysisExecution{Work: *repo.work, Step: persistence.SourceAnalysisStep{Step: string(persistence.SourceStepMetadata)}})
+			previous := preparedSHA().SHA256.Digest
+			executions[0].ExistingSHA256 = &previous
+			switch scenario {
+			case "validate":
+				path := filepath.Join(*repo.root.InventoryPath, repo.work.RelativePath)
+				worker.inputPreparer = &metadataGateInputPreparer{preparer: recording.preparer, sourcePath: path, movedPath: path + ".moved"}
+			case "apply":
+				repo.shaErr = errors.New("cannot store digest")
+			case "missing":
+				executions = executions[1:]
+			}
+			err := worker.runWorkGroup(t.Context(), operation, snapshot, 9, executions)
+			var failure *sourceAnalysisStepFailure
+			if !errors.As(err, &failure) || downstream.Load() != 0 || len(repo.failures) != len(executions) {
+				t.Fatalf("error=%v downstream calls=%d failed steps=%d, want %d", err, downstream.Load(), len(repo.failures), len(executions))
+			}
+			for i, execution := range executions {
+				if got := repo.failures[i]; string(got.Step) != execution.Step.Step || got.StepAttempt != i+1 {
+					t.Fatalf("failure %d = %+v", i, got)
+				}
+			}
+		})
 	}
 }
 
@@ -677,7 +724,9 @@ func TestSourceAnalysisWorkerMetadataPreValidationFailureSkipsReaderAndKeepsSibl
 	movedPath := sourcePath + ".moved"
 	worker.inputPreparer = &metadataGateInputPreparer{preparer: recording.preparer, sourcePath: sourcePath, movedPath: movedPath}
 	metadataExecution := persistence.SourceAnalysisExecution{Work: *repo.work, Step: persistence.SourceAnalysisStep{Step: string(persistence.SourceStepMetadata)}}
-	executions = append(executions[1:], metadataExecution) // probe, fingerprint, metadata
+	executions = append(executions[1:], metadataExecution)
+	digest := preparedSHA().SHA256.Digest
+	executions[0].ExistingSHA256 = &digest
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() {
@@ -728,6 +777,12 @@ type workerGroupPreparingFunc func(context.Context, service.SourceAnalysisPrepar
 
 func (prepare workerGroupPreparingFunc) Prepare(ctx context.Context, request service.SourceAnalysisPrepareRequest) service.SourceAnalysisPreparation {
 	return prepare(ctx, request)
+}
+
+func failedWorkerSHA() service.SourceAnalysisPreparation {
+	return service.SourceAnalysisPreparation{SHA256: service.SourceAnalysisSHA256Outcome{
+		SourceAnalysisStepOutcome: service.SourceAnalysisStepOutcome{State: service.SourceAnalysisFailed, SafeError: "Digest read failed."},
+	}}
 }
 
 func preparedSHA() service.SourceAnalysisPreparation {

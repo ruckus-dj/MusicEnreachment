@@ -230,7 +230,18 @@ func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnP
 	if err != nil {
 		t.Fatal(err)
 	}
-	op := normalizedOperation(t, root, returned, &work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
+	if failed, err := inventory.FailPendingSourceAnalysisStep(ctx, root.ID, work.ID, persistence.SourceStepSHA256, "Digest read failed."); err != nil || !failed {
+		t.Fatalf("fail returned file hash: %v, %v", failed, err)
+	}
+	if got := readLocation(t, ctx, database, root.ID, paths[0]); got.MediaVariantID != nil {
+		t.Fatal("failed hash restored the old variant")
+	}
+	if err := database.NewRaw(`SELECT epoch=? AND generation=? AND relative_path='published.flac' AND actual_audio='{}'::jsonb
+ FROM track_publication WHERE position_id=?`, epoch, published, position).Scan(ctx, &current); err != nil || !current {
+		t.Fatalf("CURRENT changed after hash failure: %v, %v", current, err)
+	}
+	step := string(persistence.SourceStepSHA256)
+	op := normalizedOperation(t, root, returned, &work, persistence.SourceAnalysisModeSingleStep, &work.ID, &step, false, false, nil)
 	admitAndRunNormalizedAnalysis(t, ctx, database, inventory, openScanEnqueueRiver(t, database), op)
 	attempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
 		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID, Step: persistence.SourceStepSHA256,
@@ -304,7 +315,7 @@ func enumerationCandidate(path string, size int64, mtime time.Time) persistence.
 func enumerationApply(operation *persistence.Operation, root *persistence.SourceRoot, scopes []persistence.SourceEnumerationScope) persistence.SourceEnumerationApply {
 	return persistence.SourceEnumerationApply{
 		OperationID: operation.ID, ExpectedConfiguredPath: root.ConfiguredPath, ExpectedAttempt: operation.Attempt,
-		ExpectedJobID: *operation.RiverJobID, SHA256Enabled: true, Scopes: scopes,
+		ExpectedJobID: *operation.RiverJobID, Scopes: scopes,
 		FailureSafeError: "The source directory could not be read completely. The previous inventory is unchanged.",
 	}
 }
