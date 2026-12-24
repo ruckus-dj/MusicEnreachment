@@ -8,6 +8,7 @@ import (
 
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -78,5 +79,26 @@ func TestQueueWorkerLimitsChangeObserverReceivesSignal(t *testing.T) {
 	limits.SetSourceAnalysis(4)
 	if got := count.Load(); got != 2 {
 		t.Fatalf("observer after clearing = %d, want 2", got)
+	}
+}
+
+func TestQueueCapacityExecutorSkipsStorageAtCapacity(t *testing.T) {
+	t.Parallel()
+	limits := NewQueueWorkerLimits(WorkerCapacity{SourceAnalysis: 3})
+	// A full queue must return before using the underlying executor.
+	executor := &queueCapacityExecutor{limits: limits}
+	for _, limit := range []int{3, 2} {
+		limits.SetSourceAnalysis(limit)
+		flag := limits.backlogged[service.SourceAnalysisQueue]
+		flag.Store(false)
+		result, err := executor.JobGetAvailable(t.Context(), &riverdriver.JobGetAvailableParams{
+			Queue: service.SourceAnalysisQueue, MaxToLock: settings.MaxBackgroundWorkers - 3,
+		})
+		if err != nil || result == nil || len(result.Jobs) != 0 || len(result.DecodeErrors) != 0 {
+			t.Fatalf("limit %d with 3 active: expected no claim, got %+v, %v", limit, result, err)
+		}
+		if !flag.Load() {
+			t.Fatalf("limit %d: missing backlog signal for completion wakeup", limit)
+		}
 	}
 }

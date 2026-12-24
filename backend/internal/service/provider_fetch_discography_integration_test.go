@@ -3,11 +3,10 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,77 +18,89 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
+const discographyArtist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+
+func writeDiscographyPage(w http.ResponseWriter, offset, total int) {
+	var items []string
+	for i := offset; i < min(offset+100, total); i++ {
+		items = append(items, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Release"}`, i+1))
+	}
+	_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s]}`, total, offset, strings.Join(items, ","))
+}
+
+func discographyOperation(t *testing.T, db *bun.DB, source persistence.ProviderSource, config settings.MusicBrainzConfig, id uuid.UUID, jobID int64) *persistence.ArtistDiscographyOwner {
+	t.Helper()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO operation
+		(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
+		VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,?,1,?,?,?)`,
+		id, jobID, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(discographyArtist)); err != nil {
+		t.Fatal(err)
+	}
+
+	return &persistence.ArtistDiscographyOwner{Operation: &persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: jobID, ExecutionEpoch: 1}}
+}
+
 func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
-	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	for _, tc := range []struct {
-		name       string
-		total      int
-		failSecond bool
-		short      bool
-		wantError  bool
-	}{
-		{name: "empty", total: 0},
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	type scenario struct {
+		name              string
+		total             int
+		failSecond, short bool
+	}
+	var current atomic.Pointer[scenario]
+	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
+		tc := current.Load()
+		switch {
+		case tc.short:
+			_, _ = fmt.Fprint(w, `{"release-count":2,"release-offset":0,"releases":[{"id":"00000001-0000-4000-8000-000000000000","title":"Release"}]}`)
+		case tc.failSecond && offset > 0:
+			return context.DeadlineExceeded
+		default:
+			writeDiscographyPage(w, offset, tc.total)
+		}
+		return nil
+	})
+	for _, tc := range []scenario{
+		{name: "empty"},
 		{name: "multiple pages", total: 101},
-		{name: "failed page", total: 101, failSecond: true, wantError: true},
-		{name: "short page", total: 101, short: true, wantError: true},
+		{name: "failed page", total: 101, failSecond: true},
+		{name: "short page", short: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
-			ctx := t.Context()
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-				if tc.failSecond && offset > 0 {
-					w.WriteHeader(http.StatusInternalServerError)
-					return
+			current.Store(&tc)
+			key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: uuid.NewString()}
+			snapshot, err := fetch.ensureCatalogDiscography(ctx, key, false)
+			if tc.failSecond || tc.short {
+				want := musicbrainz.ErrTemporarilyUnavailable
+				if tc.short {
+					want = ErrInvalidArtistDiscographyEvidence
 				}
-				count := min(100, tc.total-offset)
-				if tc.short && count > 0 {
-					count--
+				if !errors.Is(err, want) {
+					t.Fatalf("traversal error = %v, want %v", err, want)
 				}
-				items := make([]string, 0, count)
-				for i := 0; i < count; i++ {
-					items = append(items, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Release"}`, offset+i+1))
+				if saved, err := fetch.cache.ReadArtistDiscography(ctx, key); err != nil || saved != nil {
+					t.Fatalf("failed traversal snapshot=%v err=%v", saved, err)
 				}
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s]}`, tc.total, offset, strings.Join(items, ","))
-			}))
-			defer server.Close()
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-				t.Fatal(err)
-			}
-			cache := persistence.NewProviderCacheRepository(db)
-			fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-			source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}
-			_, err = fetch.ensureCatalogDiscography(ctx, key, false)
-			if (err != nil) != tc.wantError {
-				t.Fatalf("ensureCatalogDiscography error = %v, want error %v", err, tc.wantError)
-			}
-			var count int
-			if err := db.NewRaw(`SELECT count(*) FROM provider_artist_discography`).Scan(ctx, &count); err != nil {
-				t.Fatal(err)
-			}
-			if (count == 0) != tc.wantError {
-				t.Fatalf("completion markers = %d, want error %v", count, tc.wantError)
-			}
-			if err := db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE cache_key LIKE 'artist-release-browse:%'`).Scan(ctx, &count); err != nil {
-				t.Fatal(err)
-			}
-			if count != 0 {
-				t.Fatalf("shared browse pages = %d, want none", count)
+			} else if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != tc.total {
+				t.Fatalf("snapshot=%v err=%v", snapshot, err)
 			}
 		})
+	}
+	var count int
+	if err := db.NewRaw(`SELECT count(*) FROM provider_response_cache WHERE cache_key LIKE 'artist-release-browse:%'`).Scan(ctx, &count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatalf("shared browse pages = %d, want none", count)
 	}
 }
 
 func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
-	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	const artist = discographyArtist
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	var firstPage, secondPage atomic.Int32
@@ -97,15 +108,13 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	var replaceEpoch atomic.Bool
 	id := uuid.New()
 	fail.Store(true)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
 		if offset == 0 {
 			firstPage.Add(1)
 		} else {
 			secondPage.Add(1)
 			if fail.Load() {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
+				return context.DeadlineExceeded
 			}
 			if replaceEpoch.Swap(false) {
 				if _, err := db.ExecContext(ctx, `UPDATE operation SET provider_execution_epoch=3 WHERE id=?`, id); err != nil {
@@ -113,38 +122,13 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 				}
 			}
 		}
-		items := make([]string, 0)
-		for i := offset; i < min(offset+100, 101); i++ {
-			items = append(items, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Release"}`, i+1))
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"release-count":101,"release-offset":%d,"releases":[%s]}`, offset, strings.Join(items, ","))
-	}))
-	defer server.Close()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO operation
-		(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
-		VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,12,1,?,?,?)`,
-		id, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
-		t.Fatal(err)
-	}
-	fence := persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: 12, ExecutionEpoch: 1}
-	owner := &persistence.ArtistDiscographyOwner{Operation: &fence}
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-	if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); err == nil {
-		t.Fatal("expected second page failure")
+		writeDiscographyPage(w, offset, 101)
+		return nil
+	})
+	cache := fetch.cache
+	owner := discographyOperation(t, db, source, config, id, 12)
+	if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("expected temporary second page failure, got %v", err)
 	}
 	var checkpoints, releases int
 	if err := db.NewRaw(`SELECT count(*),coalesce(max(next_offset),0) FROM artist_discography_checkpoint`).Scan(ctx, &checkpoints, &releases); err != nil {
@@ -153,17 +137,8 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	if checkpoints != 1 || releases != 100 {
 		t.Fatalf("checkpoint count=%d offset=%d", checkpoints, releases)
 	}
-	otherID := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO operation
-		(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
-		VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,13,1,?,?,?)`,
-		otherID, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
-		t.Fatal(err)
-	}
-	other := persistence.ArtistDiscographyOwner{Operation: &persistence.ProviderDeliveryFence{
-		OperationID: otherID, Attempt: 1, RiverJobID: 13, ExecutionEpoch: 1,
-	}}
-	progress, err := cache.LoadArtistDiscographyProgress(ctx, other, source.ID, config.Identity, artist)
+	other := discographyOperation(t, db, source, config, uuid.New(), 13)
+	progress, err := cache.LoadArtistDiscographyProgress(ctx, *other, source.ID, config.Identity, artist)
 	if err != nil || progress != nil {
 		t.Fatalf("another owner's progress = %+v, %v", progress, err)
 	}
@@ -257,7 +232,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	if firstPage.Load() != firstBefore || secondPage.Load() != secondBefore {
 		t.Fatal("stale delivery performed a request")
 	}
-	fence.ExecutionEpoch = 2
+	owner.Operation.ExecutionEpoch = 2
 	replaceEpoch.Store(true)
 	if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); err == nil {
 		t.Fatal("delivery replaced during browse was accepted")
@@ -270,7 +245,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	if projected != 101 || markers != 0 {
 		t.Fatalf("stale delivery wrote projection or completion: releases=%d markers=%d", projected, markers)
 	}
-	fence.ExecutionEpoch = 3
+	owner.Operation.ExecutionEpoch = 3
 	if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); err != nil {
 		t.Fatal(err)
 	}
@@ -283,90 +258,53 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 }
 
 func TestArtistDiscographyResumedCursorDriftRestartsPostgreSQL(t *testing.T) {
-	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	for _, drift := range []string{"changed total", "duplicate", "repeated invalid"} {
-		t.Run(drift, func(t *testing.T) {
-			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
-			var phase atomic.Int32
-			var offsets []int
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-				offsets = append(offsets, offset)
-				w.Header().Set("Content-Type", "application/json")
-				if phase.Load() == 0 && offset == 100 {
-					w.WriteHeader(http.StatusInternalServerError)
-					return
-				}
-				if phase.Load() == 1 {
-					if offset == 100 {
-						total := 101
-						if drift != "duplicate" {
-							total = 102
-						}
-						_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":100,"releases":[{"id":"00000001-0000-4000-8000-000000000000","title":"Release"}]}`, total)
-						return
-					}
-					if drift != "repeated invalid" {
-						_, _ = fmt.Fprint(w, `{"release-count":1,"release-offset":0,"releases":[{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","title":"New"}]}`)
-						return
-					}
-				}
-				items := make([]string, 0, 100)
-				for i := 1; i <= 100; i++ {
-					items = append(items, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Release"}`, i))
-				}
-				_, _ = fmt.Fprintf(w, `{"release-count":101,"release-offset":0,"releases":[%s]}`, strings.Join(items, ","))
-			}))
-			defer server.Close()
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-				t.Fatal(err)
+	ctx := t.Context()
+	db := testpostgres.OpenMigrated(t)
+	var resumed atomic.Bool
+	var requests atomic.Int32
+	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
+		if !resumed.Load() {
+			if offset == 0 {
+				writeDiscographyPage(w, offset, 101)
+				return nil
 			}
-			config, err := registry.GetMusicBrainzConfig(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cache := persistence.NewProviderCacheRepository(db)
-			source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-			if err != nil {
-				t.Fatal(err)
-			}
-			id := uuid.New()
-			if _, err := db.ExecContext(ctx, `INSERT INTO operation
-				(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
-				VALUES (?,'provider_artist_release_browse','running','fetching_provider','{}',1,12,1,?,?,?)`,
-				id, source.ID, config.Identity, mbcatalog.ArtistDiscographyKey(artist)); err != nil {
-				t.Fatal(err)
-			}
-			owner := &persistence.ArtistDiscographyOwner{Operation: &persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: 12, ExecutionEpoch: 1}}
-			fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-			if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); err == nil || errors.Is(err, ErrInvalidArtistDiscographyEvidence) {
-				t.Fatal("expected transient page failure")
-			}
-			progress, err := cache.LoadArtistDiscographyProgress(ctx, *owner, source.ID, config.Identity, artist)
-			if err != nil || progress == nil || len(progress.ReleaseKeys) != 100 {
-				t.Fatalf("transient failure lost checkpoint: %+v, %v", progress, err)
-			}
-			offsets = nil
-			phase.Store(1)
-			err = fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner)
-			if drift == "repeated invalid" {
-				if !errors.Is(err, ErrInvalidArtistDiscographyEvidence) || fmt.Sprint(offsets) != "[100 0 100]" {
-					t.Fatalf("repeated drift: offsets=%v error=%v", offsets, err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if fmt.Sprint(offsets) != "[100 0]" {
-				t.Fatalf("offsets = %v", offsets)
-			}
-			snapshot, err := cache.ReadArtistDiscography(ctx, persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist})
-			if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != "ffffffff-ffff-4fff-8fff-ffffffffffff" {
-				t.Fatalf("snapshot = %+v, %v", snapshot, err)
-			}
-		})
+			return context.DeadlineExceeded
+		}
+		// Each resume must start at 100 and restart at zero.
+		i := requests.Add(1)
+		expected := [...]int{100, 0, 100, 100, 0}
+		if i > 5 || offset != expected[i-1] {
+			t.Errorf("unexpected request %d at offset %d", i, offset)
+			return errors.New("unexpected browse offset")
+		}
+		switch i {
+		case 1, 3:
+			writeDiscographyPage(w, offset, 102)
+		case 2:
+			writeDiscographyPage(w, offset, 101)
+		case 4:
+			_, _ = fmt.Fprint(w, `{"release-count":101,"release-offset":100,"releases":[{"id":"00000001-0000-4000-8000-000000000000","title":"Release"}]}`)
+		case 5:
+			_, _ = fmt.Fprint(w, `{"release-count":1,"release-offset":0,"releases":[{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","title":"New"}]}`)
+		}
+		return nil
+	})
+	owner := discographyOperation(t, db, source, config, uuid.New(), 12)
+	run := func() error {
+		return fetch.ensureArtistDiscographyForConfig(ctx, config, source, discographyArtist, owner)
+	}
+	if err := run(); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+		t.Fatalf("expected page failure, got %v", err)
+	}
+	resumed.Store(true)
+	if err := run(); !errors.Is(err, ErrInvalidArtistDiscographyEvidence) || requests.Load() != 3 {
+		t.Fatalf("repeated drift: requests=%d error=%v", requests.Load(), err)
+	}
+	if err := run(); err != nil || requests.Load() != 5 {
+		t.Fatalf("overlap: requests=%d error=%v", requests.Load(), err)
+	}
+	snapshot, err := fetch.cache.ReadArtistDiscography(ctx, persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: discographyArtist})
+	if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != "ffffffff-ffff-4fff-8fff-ffffffffffff" {
+		t.Fatalf("snapshot = %+v, %v", snapshot, err)
 	}
 }

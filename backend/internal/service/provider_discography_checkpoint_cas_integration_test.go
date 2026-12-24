@@ -44,6 +44,29 @@ func (h *checkpointCASHook) BeforeQuery(ctx context.Context, event *bun.QueryEve
 func (*checkpointCASHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
+	open := func(t *testing.T) (*bun.DB, persistence.ProviderSource) {
+		t.Helper()
+		db := testpostgres.OpenMigrated(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		registry := settings.New(persistence.NewSettingsRepository(db), nil)
+		if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://localhost:9000"); err != nil {
+			t.Fatal(err)
+		}
+		config, err := registry.GetMusicBrainzConfig(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plain := persistence.NewProviderCacheRepository(db)
+		source, err := plain.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return db, source
+	}
+	// Sequential cases use distinct owners, artists and releases. Snapshot counts
+	// are compared within each case, so previously committed rows are a baseline.
+	sharedDB, sharedSource := open(t)
 	for _, action := range []string{"page", "completion"} {
 		for _, replacement := range []string{"checkpoint", "lease", "insert", "retry", "hints"} {
 			if action == "completion" && (replacement == "insert" || replacement == "retry") || action == "page" && replacement == "hints" {
@@ -52,25 +75,17 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 			for _, commit := range []bool{true, false} {
 				name := fmt.Sprintf("%s/%s/commit=%t", action, replacement, commit)
 				t.Run(name, func(t *testing.T) {
-					db := testpostgres.OpenMigrated(t)
+					db, source := sharedDB, sharedSource
+					// Retry changes the schema (trigger and sequence) and needs its own database.
+					if replacement == "retry" {
+						db, source = open(t)
+					}
 					ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 					defer cancel()
-					registry := settings.New(persistence.NewSettingsRepository(db), nil)
-					if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://localhost:9000"); err != nil {
-						t.Fatal(err)
-					}
-					config, err := registry.GetMusicBrainzConfig(ctx)
-					if err != nil {
-						t.Fatal(err)
-					}
 					plain := persistence.NewProviderCacheRepository(db)
-					source, err := plain.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-					if err != nil {
-						t.Fatal(err)
-					}
 					artist, release := uuid.NewString(), uuid.NewString()
 					owner := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
-					key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
+					key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}
 					claim, _, err := plain.ClaimArtistDiscography(ctx, key, owner, time.Time{})
 					if err != nil || claim == nil {
 						t.Fatalf("claim=%v err=%v", claim, err)
@@ -81,7 +96,7 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 						t.Fatal(err)
 					}
 					response := persistence.ProviderSuccessfulResponse{
-						Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
+						Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: source.ConfigurationIdentity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)},
 						FetchedAt: time.Now(), Payload: []byte(fmt.Sprintf(`{"release-count":1,"release-offset":0,"releases":[%s]}`, raw)), Graph: graph,
 					}
 					progress := persistence.ArtistDiscographyProgress{Total: 1, ReleaseKeys: []string{release}}
@@ -92,7 +107,7 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 					} else if replacement != "insert" {
 						if _, err := db.ExecContext(ctx, `INSERT INTO artist_discography_checkpoint
 						(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
-						VALUES ('inline',?,?,?,?,1,0,'[]','[]')`, owner.Inline, source.ID, config.Identity, artist); err != nil {
+						VALUES ('inline',?,?,?,?,1,0,'[]','[]')`, owner.Inline, source.ID, source.ConfigurationIdentity, artist); err != nil {
 							t.Fatal(err)
 						}
 					}
@@ -162,7 +177,7 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 						case "insert":
 							_, err = tx.ExecContext(changeCtx, `INSERT INTO artist_discography_checkpoint
 								(owner_kind,owner_id,provider_source_id,configuration_identity,artist_mbid,release_total,next_offset,release_keys,release_hints)
-								VALUES ('inline',?,?,?,?,2,0,'[]','[]')`, owner.Inline, source.ID, config.Identity, artist)
+								VALUES ('inline',?,?,?,?,2,0,'[]','[]')`, owner.Inline, source.ID, source.ConfigurationIdentity, artist)
 						case "checkpoint":
 							_, err = tx.ExecContext(changeCtx, `UPDATE artist_discography_checkpoint SET release_total=2 WHERE owner_kind='inline' AND owner_id=?`, owner.Inline)
 						default:
@@ -186,7 +201,7 @@ func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
 						err = repo.ApplySuccessfulDiscographyPage(ctx, response, owner, artist, progress, 0, claim)
 					} else {
 						err = repo.CompleteArtistDiscography(ctx, persistence.ArtistDiscographyCompletion{
-							ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity,
+							ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: source.ConfigurationIdentity,
 							ArtistMBID: artist, ReleaseCount: 1, ReleaseKeys: []string{release}, Owner: &owner, Claim: claim,
 						})
 					}

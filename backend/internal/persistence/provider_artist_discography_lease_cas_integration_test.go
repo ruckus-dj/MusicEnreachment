@@ -43,6 +43,20 @@ func (h *discographyCASRaceHook) BeforeQuery(ctx context.Context, event *bun.Que
 func (*discographyCASRaceHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestArtistDiscographyClaimCASPostgreSQL(t *testing.T) {
+	// Only the provider configuration is shared. Each race has its own artist,
+	// operation and River job, with a separate transaction for the competing write.
+	db := testpostgres.OpenMigratedWithRiver(t)
+
+	provider, source := uuid.New(), uuid.New()
+	exec := func(t *testing.T, ctx context.Context, query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(t, t.Context(), `INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','current')`)
+	exec(t, t.Context(), `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
+	exec(t, t.Context(), `INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'musicbrainz','https://musicbrainz.test','current')`, source, provider)
 	for _, action := range []string{"claim", "renew", "takeover"} {
 		for _, replacement := range []string{"owner", "lease"} {
 			if action == "claim" && replacement == "lease" {
@@ -54,25 +68,15 @@ func TestArtistDiscographyClaimCASPostgreSQL(t *testing.T) {
 					name = action + "/" + replacement + "/commit"
 				}
 				t.Run(name, func(t *testing.T) {
-					db := testpostgres.OpenMigratedWithRiver(t)
 					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
-					provider, source, artist, op := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-					exec := func(query string, args ...any) {
-						t.Helper()
-						if _, err := db.ExecContext(ctx, query, args...); err != nil {
-							t.Fatal(err)
-						}
-					}
-					exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','current')`)
-					exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
-					exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'musicbrainz','https://musicbrainz.test','current')`, source, provider)
+					artist, op := uuid.New(), uuid.New()
 					var job int64
 					if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at)
 						VALUES ('provider_fetch_v1',?,'{}','running',1,now()) RETURNING id`, MusicBrainzFetchQueue).Scan(ctx, &job); err != nil {
 						t.Fatal(err)
 					}
-					exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
+					exec(t, ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_execution_epoch,provider_source_id,provider_configuration_identity,provider_cache_key)
 						VALUES (?,'provider_artist_release_browse','running','running','{}',1,?,7,?,'current',?)`,
 						op, job, source, "artist-discography:"+artist.String())
 					key := ArtistDiscographyKey{ProviderSourceID: source, ConfigurationIdentity: "current", ArtistMBID: artist.String()}
@@ -86,7 +90,7 @@ func TestArtistDiscographyClaimCASPostgreSQL(t *testing.T) {
 							t.Fatalf("initial claim: %v, %v", claim, err)
 						}
 						if action == "takeover" {
-							exec(`UPDATE provider_artist_discography_lease SET expires_at=now()-interval '1 second' WHERE token=?`, claim.Token)
+							exec(t, ctx, `UPDATE provider_artist_discography_lease SET expires_at=now()-interval '1 second' WHERE token=?`, claim.Token)
 						}
 					}
 					newToken := uuid.New()

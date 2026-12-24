@@ -256,7 +256,8 @@ func TestNonDurableRetryBackoff(t *testing.T) {
 		wantCalls   int
 		wantElapsed time.Duration
 	}{
-		{name: "default wait and retry limit", status: 502, wantCalls: 6, wantElapsed: 5 * time.Second},
+		{name: "browse retry limit", status: 500, wantCalls: 6, wantElapsed: 5 * time.Second},
+		{name: "lookup retry limit", status: 502, wantCalls: 6, wantElapsed: 5 * time.Second},
 		{name: "retry after", status: 429, retryAfter: "2", wantCalls: 6, wantElapsed: 10 * time.Second},
 		{name: "deadline interrupts wait", status: 503, retryAfter: "30", deadline: 3 * time.Second, wantCalls: 1, wantElapsed: 3 * time.Second},
 		{name: "retry after cap", status: 503, retryAfter: "120", deadline: 61 * time.Second, wantCalls: 2, wantElapsed: 61 * time.Second},
@@ -265,9 +266,15 @@ func TestNonDurableRetryBackoff(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := 0
+				var start time.Time
 				provider, err := NewProvider(ProviderOptions{
 					BaseURL: "https://provider.invalid",
 					HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+						if tt.status == 500 || tt.status == 502 {
+							if elapsed := time.Since(start); elapsed != time.Duration(calls)*time.Second {
+								t.Errorf("attempt %d at %s, want %ds", calls+1, elapsed, calls)
+							}
+						}
 						calls++
 						return &http.Response{StatusCode: tt.status, Header: http.Header{"Retry-After": {tt.retryAfter}},
 							Body: io.NopCloser(strings.NewReader("untrusted upstream response"))}, nil
@@ -282,8 +289,16 @@ func TestNonDurableRetryBackoff(t *testing.T) {
 					ctx, cancel = context.WithTimeout(ctx, tt.deadline)
 					defer cancel()
 				}
-				start := time.Now()
-				_, err = provider.SearchReleases(ctx, "test query", 0, 25)
+				start = time.Now()
+				const mbid = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
+				switch tt.status {
+				case http.StatusInternalServerError:
+					_, err = provider.BrowseReleasesByArtist(ctx, mbid, 100, 100)
+				case http.StatusBadGateway:
+					_, err = provider.LookupRecording(ctx, mbid)
+				default:
+					_, err = provider.SearchReleases(ctx, "test query", 0, 25)
+				}
 				if tt.deadline != 0 {
 					if !errors.Is(err, context.DeadlineExceeded) {
 						t.Fatalf("error = %v; want caller deadline", err)

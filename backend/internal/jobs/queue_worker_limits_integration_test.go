@@ -13,12 +13,68 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+// Wake the real producer and wait for its next capacity decision while workers
+// are blocked. Only the producer can set the backlog flag again.
+func waitForBlockedFetch(t *testing.T, ctx context.Context, client *river.Client[*sql.Tx], limits *QueueWorkerLimits, queue string, starts <-chan pipelineDelivery) {
+	t.Helper()
+	flag := limits.backlogged[queue]
+	flag.Store(false)
+	if err := client.Driver().GetExecutor().NotifyMany(ctx, &riverdriver.NotifyManyParams{
+		Schema: client.Schema(), Topic: "river_insert", Payload: []string{`{"queue":"` + queue + `"}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for !flag.Load() {
+		select {
+		case job := <-starts:
+			t.Fatalf("%s claimed job %d at capacity", queue, job.id)
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s fetch: %v", queue, ctx.Err())
+		case <-tick.C:
+		}
+	}
+}
+
+func waitForQueueStarts(t *testing.T, ctx context.Context, starts <-chan pipelineDelivery, queue string, count int) {
+	t.Helper()
+	for range count {
+		select {
+		case delivery := <-starts:
+			if delivery.queue != queue {
+				t.Fatalf("started in %q, want %q", delivery.queue, queue)
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s workers: %v", queue, ctx.Err())
+		}
+	}
+}
+
+func completeQueueJob(t *testing.T, ctx context.Context, release chan<- struct{}, events <-chan *river.Event, queue string) {
+	t.Helper()
+	select {
+	case release <- struct{}{}:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	select {
+	case event := <-events:
+		if event.Job.Queue != queue {
+			t.Fatalf("completed %q, want %q", event.Job.Queue, queue)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
 
 func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 	// This test measures process-wide goroutine growth while workers are
@@ -41,6 +97,12 @@ func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	initial := settings.DefaultBackgroundLoadSettings()
+	initial.QueueWorkers[persistence.MatchingLocalQueue] = 1
+	if err := registry.UpdateBackgroundLoadSettings(ctx, initial, load); err != nil {
+		t.Fatal(err)
+	}
+	load = initial
 	limits := NewQueueWorkerLimits(WorkerCapacity{
 		SourceAnalysis: analysisLimit, MusicBrainzSelfHosted: load.MusicBrainzSelfHostedConcurrency, QueueWorkers: load.QueueWorkers,
 	})
@@ -94,63 +156,24 @@ func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
 	defer unsubscribe()
 
-	waitForStarts := func(starts <-chan pipelineDelivery, queue string, count int) {
+	assertQueue := func(queue string, wantRunning, wantReady int) {
 		t.Helper()
-		for range count {
-			select {
-			case delivery := <-starts:
-				if delivery.queue != queue {
-					t.Fatalf("started in %q, want %q", delivery.queue, queue)
-				}
-			case <-ctx.Done():
-				t.Fatalf("waiting for %s workers: %v", queue, ctx.Err())
-			}
-		}
-	}
-	noAnalysisStart := func() {
-		t.Helper()
-		timer := time.NewTimer(2 * river.FetchPollIntervalDefault)
-		defer timer.Stop()
-		select {
-		case delivery := <-analysisStarted:
-			t.Fatalf("analysis job %d claimed while at capacity", delivery.id)
-		case <-timer.C:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	}
-	completeAnalysis := func() {
-		t.Helper()
-		select {
-		case releaseAnalysis <- struct{}{}:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		select {
-		case event := <-events:
-			if event.Job.Queue != service.SourceAnalysisQueue {
-				t.Fatalf("completed %q, want analysis", event.Job.Queue)
-			}
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	}
-	assertAnalysis := func(wantRunning, wantReady int) {
-		t.Helper()
+
 		var count struct {
 			Running int
 			Ready   int
 		}
 		err := db.NewRaw(`SELECT count(*) FILTER (WHERE state = 'running' AND attempt = 1) AS running,
 			count(*) FILTER (WHERE state = 'available' AND attempt = 0) AS ready
-			FROM river_job WHERE queue = ?`, service.SourceAnalysisQueue).Scan(ctx, &count)
+			FROM river_job WHERE queue = ?`, queue).Scan(ctx, &count)
 		if err != nil || count.Running != wantRunning || count.Ready != wantReady {
 			t.Fatalf("River counts = %+v (%v), want running=%d ready=%d", count, err, wantRunning, wantReady)
 		}
 	}
 
-	waitForStarts(analysisStarted, service.SourceAnalysisQueue, 3)
-	waitForStarts(matchingStarted, persistence.MatchingLocalQueue, 1)
+	waitForQueueStarts(t, ctx, analysisStarted, service.SourceAnalysisQueue, 3)
+	waitForQueueStarts(t, ctx, matchingStarted, persistence.MatchingLocalQueue, 1)
+	assertQueue(persistence.MatchingLocalQueue, 1, 1)
 	baseline := runtime.NumGoroutine()
 	const (
 		backlog = 1201
@@ -160,8 +183,8 @@ func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 		maxBackgroundGrowth = 64
 	)
 	insertAnalysis(backlog)
-	noAnalysisStart()
-	assertAnalysis(3, backlog)
+	waitForBlockedFetch(t, ctx, client, limits, service.SourceAnalysisQueue, analysisStarted)
+	assertQueue(service.SourceAnalysisQueue, 3, backlog)
 	if growth := runtime.NumGoroutine() - baseline; growth > maxBackgroundGrowth {
 		t.Fatalf("with %d ready deliveries, goroutine count grew by %d (limit %d)", backlog, growth, maxBackgroundGrowth)
 	}
@@ -169,27 +192,28 @@ func TestRiverWorkerLimitsResizeWithoutClaimingBacklog(t *testing.T) {
 	if err := registry.SetSourceFileConcurrency(ctx, 2); err != nil {
 		t.Fatal(err)
 	}
-	assertAnalysis(3, backlog) // Existing work is left alone.
-	completeAnalysis()
-	noAnalysisStart()
-	assertAnalysis(2, backlog) // Exactly at the new limit: do not claim.
-	completeAnalysis()
-	waitForStarts(analysisStarted, service.SourceAnalysisQueue, 1)
-	assertAnalysis(2, backlog-1)
+	assertQueue(service.SourceAnalysisQueue, 3, backlog) // Existing work is left alone.
+	completeQueueJob(t, ctx, releaseAnalysis, events, service.SourceAnalysisQueue)
+	waitForBlockedFetch(t, ctx, client, limits, service.SourceAnalysisQueue, analysisStarted)
+	assertQueue(service.SourceAnalysisQueue, 2, backlog) // Exactly at the new limit: do not claim.
+	completeQueueJob(t, ctx, releaseAnalysis, events, service.SourceAnalysisQueue)
+	waitForQueueStarts(t, ctx, analysisStarted, service.SourceAnalysisQueue, 1)
+	assertQueue(service.SourceAnalysisQueue, 2, backlog-1)
 
 	// No inserts or completions wake either pool on these increases.
 	if err := registry.SetSourceFileConcurrency(ctx, 4); err != nil {
 		t.Fatal(err)
 	}
-	waitForStarts(analysisStarted, service.SourceAnalysisQueue, 2)
-	assertAnalysis(4, backlog-3)
+	waitForQueueStarts(t, ctx, analysisStarted, service.SourceAnalysisQueue, 2)
+	assertQueue(service.SourceAnalysisQueue, 4, backlog-3)
+	assertQueue(persistence.MatchingLocalQueue, 1, 1)
 	next := settings.DefaultBackgroundLoadSettings()
 	next.QueueWorkers[persistence.MatchingLocalQueue] = 2
 	if err := registry.UpdateBackgroundLoadSettings(ctx, next, load); err != nil {
 		t.Fatal(err)
 	}
-	waitForStarts(matchingStarted, persistence.MatchingLocalQueue, 1)
-	assertAnalysis(4, backlog-3)
+	waitForQueueStarts(t, ctx, matchingStarted, persistence.MatchingLocalQueue, 1)
+	assertQueue(service.SourceAnalysisQueue, 4, backlog-3)
 }
 
 func TestRiverWorkerLimitsRefillBeforePolling(t *testing.T) {
@@ -281,13 +305,7 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	defer stopRiverClient(t, client)
 	defer close(release)
 
-	for range 2 {
-		select {
-		case <-catalogStarted:
-		case <-ctx.Done():
-			t.Fatal("catalog did not fill its available slots")
-		}
-	}
+	waitForQueueStarts(t, ctx, catalogStarted, persistence.MusicBrainzFetchQueue, 2)
 	required, err := client.Insert(ctx, service.ProviderFetchOperationArgs{OperationID: uuid.New()}, nil)
 	if err != nil {
 		t.Fatal(err)

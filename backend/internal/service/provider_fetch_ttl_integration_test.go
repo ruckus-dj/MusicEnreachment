@@ -1,18 +1,59 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
+
+// Fail dispatched requests with a transport timeout. TestNonDurableRetryBackoff
+// covers HTTP retry delays with virtual time.
+type discographyTransport func(http.ResponseWriter, int) error
+
+func (serve discographyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	offset, err := strconv.Atoi(req.URL.Query().Get("offset"))
+	if err != nil {
+		return nil, err
+	}
+	w := httptest.NewRecorder()
+	w.Header().Set("Content-Type", "application/json")
+	if err := serve(w, offset); err != nil {
+		return nil, err
+	}
+	return w.Result(), nil
+}
+
+func newDiscographyFetch(t *testing.T, db *bun.DB, transport discographyTransport) (*ProviderFetchService, settings.MusicBrainzConfig, persistence.ProviderSource) {
+	t.Helper()
+	ctx := t.Context()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://provider.invalid"); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), cache), config, source
+}
 
 func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -20,30 +61,15 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	var requests atomic.Int32
 	var fail atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, _ int) error {
 		requests.Add(1)
 		if fail.Load() {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
+			return context.DeadlineExceeded
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"release-count":0,"release-offset":0,"releases":[]}`)
-	}))
-	defer server.Close()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+		return nil
+	})
+	registry := fetch.registry
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
 	if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err != nil {
 		t.Fatal(err)
@@ -88,8 +114,8 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 	old := now.Add(-ttl - time.Hour)
 	setChecked(old)
 	fail.Store(true)
-	if err := fetch.ensureArtistDiscographyForConfigTTL(ctx, config, source, artist, nil, true); err == nil {
-		t.Fatal("expected provider failure")
+	if err := fetch.ensureArtistDiscographyForConfigTTL(ctx, config, source, artist, nil, true); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || requests.Load() != 3 {
+		t.Fatalf("expected one failed refresh, requests=%d error=%v", requests.Load(), err)
 	}
 	var checked time.Time
 	if err := db.NewRaw(`SELECT last_verified_at FROM provider_artist_discography WHERE provider_source_id=? AND artist_mbid=?`, source.ID, artist).Scan(ctx, &checked); err != nil {
@@ -99,7 +125,7 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 		t.Fatalf("failed refresh changed accepted timestamp: %v", checked)
 	}
 	before := requests.Load()
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/changed"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://changed.invalid"); err != nil {
 		t.Fatal(err)
 	}
 	if err := fetch.ensureArtistDiscographyForConfigTTL(ctx, config, source, artist, nil, true); err == nil {

@@ -27,7 +27,6 @@ func TestMusicBrainzRestoredLimitAndLiveTransitions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("build default self-hosted concurrency=%d", initial.MusicBrainzSelfHostedConcurrency)
 	saved := initial
 	saved.MusicBrainzSelfHostedConcurrency = 4
 	if err := writer.UpdateBackgroundLoadSettings(ctx, saved, initial); err != nil {
@@ -75,88 +74,56 @@ func TestMusicBrainzRestoredLimitAndLiveTransitions(t *testing.T) {
 	defer stopRiverClient(t, client)
 	defer close(release)
 	defer StartQueueWorkerWakeups(ctx, client, limits, slog.Default(), nil)()
-	waitStarts := func(n int) {
-		t.Helper()
-		for range n {
-			select {
-			case <-started:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-		}
-	}
-	noStart := func() {
-		t.Helper()
-		select {
-		case job := <-started:
-			t.Fatalf("unexpected start: %d", job.id)
-		case <-time.After(2 * river.FetchPollIntervalDefault):
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-	}
+	const queue = persistence.MusicBrainzFetchQueue
 	complete := func() {
 		t.Helper()
-		select {
-		case release <- struct{}{}:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
-		select {
-		case <-events:
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		}
+		completeQueueJob(t, ctx, release, events, queue)
 	}
 	check := func(label string, held, ready int) {
 		t.Helper()
-		queueSnapshot, err := persistence.NewSetupManagerRepository(db).ReadPipelineQueueSnapshot(ctx, []string{persistence.MusicBrainzFetchQueue})
+		waitForBlockedFetch(t, ctx, client, limits, queue, started)
+		queueSnapshot, err := persistence.NewSetupManagerRepository(db).ReadPipelineQueueSnapshot(ctx, []string{queue})
 		if err != nil {
 			t.Fatal(err)
 		}
 		states := queueSnapshot.Queues
 		var fetched int
-		err = db.NewRaw(`SELECT count(*) FROM river_job WHERE queue = ? AND state = 'running' AND id <> ?`, persistence.MusicBrainzFetchQueue, stale.Job.ID).Scan(ctx, &fetched)
+		err = db.NewRaw(`SELECT count(*) FROM river_job WHERE queue = ? AND state = 'running' AND id <> ?`, queue, stale.Job.ID).Scan(ctx, &fetched)
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Logf("%s: fetched_running=%d held=%d snapshot_busy=%d ready=%d stale=1", label, fetched, held, states[0].Busy, states[0].Ready)
-		if fetched != held || states[0].Busy != held+1 || states[0].Ready != ready {
-			t.Fatalf("%s: unexpected counts", label)
+		if len(states) != 1 || fetched != held || states[0].Busy != held+1 || states[0].Ready != ready {
+			t.Fatalf("%s: fetched=%d snapshot=%+v, want %d workers, 1 stale and %d ready", label, fetched, states, held, ready)
 		}
 	}
-	waitStarts(4)
-	noStart()
+	waitForQueueStarts(t, ctx, started, queue, 4)
 	check("startup", 4, 6)
 	next := load
 	next.MusicBrainzSelfHostedConcurrency = 2
 	if err := registry.UpdateBackgroundLoadSettings(ctx, next, load); err != nil {
 		t.Fatal(err)
 	}
-	noStart()
 	check("lowered", 4, 6)
 	complete()
 	complete()
-	noStart()
 	check("at lowered limit", 2, 6)
 	complete()
-	waitStarts(1)
+	waitForQueueStarts(t, ctx, started, queue, 1)
 	check("refilled", 2, 5)
 	up := next
 	up.MusicBrainzSelfHostedConcurrency = 4
 	if err := registry.UpdateBackgroundLoadSettings(ctx, up, next); err != nil {
 		t.Fatal(err)
 	}
-	waitStarts(2)
+	waitForQueueStarts(t, ctx, started, queue, 2)
 	check("raised", 4, 3)
 	limits.SetMusicBrainzSelfHosted(false)
-	noStart()
-	complete()
-	complete()
-	complete()
-	noStart()
+	check("public lowered", 4, 3)
+	for range 3 {
+		complete()
+	}
 	check("public at limit", 1, 3)
 	complete()
-	waitStarts(1)
+	waitForQueueStarts(t, ctx, started, queue, 1)
 	check("public refill", 1, 2)
 }

@@ -1246,22 +1246,12 @@ func (service *ProviderFetchService) loadDiscography(ctx context.Context, config
 			resumed = offset > 0
 		}
 	}
-	restart := func() error {
-		if err := service.cache.ResetArtistDiscographyProgress(ctx, claim, *owner); err != nil {
-			return fmt.Errorf("reset artist discography checkpoint: %w", err)
-		}
-		total, offset, resumed = -1, 0, false
-		releaseKeys = make([]string, 0)
-		seen = make(map[string]struct{})
-		return nil
-	}
 	if ttlRefresh {
 		ctx = musicbrainz.WithPreWireCheck(ctx, func(ctx context.Context) error {
 			provideractivity.MarkStage(ctx, provideractivity.StageReadingCache)
 			return service.checkMusicBrainzTTLBeforeWire(ctx, config, source, "artist_discography", artistID)
 		})
 	}
-traversal:
 	for !resumedComplete {
 		provideractivity.MarkStage(ctx, provideractivity.StageReadingCache)
 		var result musicbrainz.SearchResult
@@ -1286,50 +1276,20 @@ traversal:
 			}
 			return fmt.Errorf("browse MusicBrainz artist releases at offset %d: %w", offset, err)
 		}
-		if result.Offset != offset {
-			return fmt.Errorf("%w: provider returned offset %d, want %d", ErrInvalidArtistDiscographyEvidence, result.Offset, offset)
+		restart, err := validateDiscographyPage(result, offset, total, seen, resumed)
+		if err != nil {
+			return err
 		}
-		if total < 0 {
-			total = result.Count
-		} else if result.Count != total {
-			if resumed {
-				if err := restart(); err != nil {
-					return err
-				}
-				continue
+		if restart {
+			if err := service.cache.ResetArtistDiscographyProgress(ctx, claim, *owner); err != nil {
+				return fmt.Errorf("reset artist discography checkpoint: %w", err)
 			}
-			return fmt.Errorf("%w: provider total changed from %d to %d", ErrInvalidArtistDiscographyEvidence, total, result.Count)
+			total, offset, resumed = -1, 0, false
+			releaseKeys = make([]string, 0)
+			seen = make(map[string]struct{})
+			continue
 		}
-		if len(result.Items) > mbcatalog.ArtistDiscographyPageSize || total < offset+len(result.Items) {
-			return fmt.Errorf("%w: accepted page exceeds the provider total", ErrInvalidArtistDiscographyEvidence)
-		}
-		if len(result.Items) == 0 && offset < total {
-			return fmt.Errorf("%w: accepted page is empty before the provider total", ErrInvalidArtistDiscographyEvidence)
-		}
-		if offset+len(result.Items) < total && len(result.Items) != mbcatalog.ArtistDiscographyPageSize {
-			return fmt.Errorf("%w: accepted page is short before the provider total", ErrInvalidArtistDiscographyEvidence)
-		}
-		pageSeen := make(map[string]struct{}, len(result.Items))
-		for _, entity := range result.Items {
-			parsed, err := uuid.Parse(entity.ID)
-			if err != nil || !strings.EqualFold(entity.ID, parsed.String()) {
-				return fmt.Errorf("%w: accepted release id is invalid", ErrInvalidArtistDiscographyEvidence)
-			}
-			key := parsed.String()
-			if _, duplicate := pageSeen[key]; duplicate {
-				return fmt.Errorf("%w: accepted releases contain a duplicate", ErrInvalidArtistDiscographyEvidence)
-			}
-			if _, duplicate := seen[key]; duplicate {
-				if resumed {
-					if err := restart(); err != nil {
-						return err
-					}
-					continue traversal
-				}
-				return fmt.Errorf("%w: accepted releases contain a duplicate", ErrInvalidArtistDiscographyEvidence)
-			}
-			pageSeen[key] = struct{}{}
-		}
+		total = result.Count
 		for _, entity := range result.Items {
 			key := strings.ToLower(entity.ID)
 			seen[key] = struct{}{}

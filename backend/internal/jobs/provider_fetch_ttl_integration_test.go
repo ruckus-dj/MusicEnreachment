@@ -24,7 +24,7 @@ import (
 )
 
 // Exercise the persisted River job identity and production worker against a
-// real database and HTTP server, without running a scheduler or an app stand.
+// real database and an in-memory provider transport.
 func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
 	for _, kind := range []string{"artist", "release", "recording"} {
 		t.Run(kind, func(t *testing.T) {
@@ -34,15 +34,17 @@ func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
 			const id = "11111111-1111-4111-8111-111111111111"
 			var requests atomic.Int32
 			var fail atomic.Bool
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			transport := lookupRetryTransport(func(r *http.Request) (*http.Response, error) {
 				requests.Add(1)
 				if r.Method != http.MethodGet || r.URL.Path != "/ws/2/"+kind+"/"+id || r.URL.Query().Has("query") {
 					t.Errorf("unexpected provider request: %s %s", r.Method, r.URL.String())
 				}
 				if fail.Load() {
-					w.WriteHeader(http.StatusBadGateway)
-					return
+					// Fail a dispatched refresh without repeating the HTTP backoff
+					// already covered by TestNonDurableRetryBackoff.
+					return nil, context.DeadlineExceeded
 				}
+				w := httptest.NewRecorder()
 				w.Header().Set("Content-Type", "application/json")
 				switch kind {
 				case "artist":
@@ -52,15 +54,15 @@ func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
 				case "recording":
 					fmt.Fprintf(w, `{"id":%q,"title":"Fixture","releases":[]}`, id)
 				}
-			}))
-			defer server.Close()
+				return w.Result(), nil
+			})
 			repo := persistence.NewSetupManagerRepository(db)
 			cache := persistence.NewProviderCacheRepository(db)
 			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://provider.invalid"); err != nil {
 				t.Fatal(err)
 			}
-			fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+			fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), cache)
 			client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 				river.AddWorker(workers, NewProviderFetchWorker(fetch, nil))
 			})
@@ -199,7 +201,7 @@ func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
 			before = readEntity()
 			failed := admit()
 			fail.Store(true)
-			if got := deliver(failed); got.State != "failed" || requests.Load() < 3 {
+			if got := deliver(failed); got.State != "failed" || requests.Load() != 3 {
 				t.Fatalf("failed delivery=%+v requests=%d", got, requests.Load())
 			}
 			after = readEntity()
