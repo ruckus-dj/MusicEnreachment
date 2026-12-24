@@ -154,6 +154,12 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := database.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=?`, removedLocation.ID).Scan(ctx, &removedID); err != nil {
 		t.Fatalf("read artifact-free work: %v", err)
 	}
+	probeID := insertMediaVariantRow(t, ctx, database, removedLocation.SizeBytes, first.ID)
+	linkLocationVariant(t, ctx, database, removedLocation.ID, probeID)
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
+		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeID, removedID); err != nil {
+		t.Fatal(err)
+	}
 	unreadableLocation := readLocation(t, ctx, database, root.ID, "unreadable.flac")
 	if err := database.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=?`, unreadableLocation.ID).Scan(ctx, &unreadableID); err != nil {
 		t.Fatalf("read unreadable work: %v", err)
@@ -196,12 +202,8 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(second, root, nil)); err != nil {
 		t.Fatalf("apply complete missing-file enumeration: %v", err)
 	}
-	var removedCount int
-	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=?`, removedID).Scan(ctx, &removedCount); err != nil {
-		t.Fatalf("read artifact-free work result: %v", err)
-	}
-	if removedCount != 1 {
-		t.Fatalf("invalidated missing-file tombstone rows = %d, want 1", removedCount)
+	if !mediaVariantExists(t, ctx, database, probeID) {
+		t.Fatal("scan lost the unassigned probe result")
 	}
 	var invalidatedCount int
 	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=? AND invalidated_at IS NOT NULL AND current_location_id IS NULL`, removedID).Scan(ctx, &invalidatedCount); err != nil {
@@ -272,6 +274,10 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	var failedJobState string
 	if err := database.NewRaw(`SELECT state FROM river_job WHERE id=?`, *failedOperation.RiverJobID).Scan(ctx, &failedJobState); err != nil || failedJobState != "cancelled" {
 		t.Fatalf("failed analysis delivery after root deletion: state=%q err=%v", failedJobState, err)
+	}
+	probe, err := inventory.GetSourceMediaVariant(ctx, probeID)
+	if err != nil || probe.FFProbeVersion == nil || *probe.FFProbeVersion != "7.1" || probe.SizeBytes != removedLocation.SizeBytes {
+		t.Fatalf("unassigned probe after root deletion = %+v, %v", probe, err)
 	}
 	var retainedCount, artifactCount, unreadableCount, unreadableArtifactCount int
 	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=?`, retainedID).Scan(ctx, &retainedCount); err != nil {

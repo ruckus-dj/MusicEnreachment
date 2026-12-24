@@ -524,8 +524,8 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	if err := repository.DeleteSourceRoot(ctx, root.ID, root.ConfiguredPath, 1); err != nil {
 		t.Fatalf("delete root: %v", err)
 	}
-	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, secondID).Scan(ctx, &exists); err != nil || exists {
-		t.Fatalf("root deletion retained unreferenced fingerprint: exists=%v err=%v", exists, err)
+	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, secondID).Scan(ctx, &exists); err != nil || !exists {
+		t.Fatalf("root deletion lost last successful fingerprint: exists=%v err=%v", exists, err)
 	}
 	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, cached.ID).Scan(ctx, &exists); err != nil || !exists {
 		t.Fatalf("root deletion removed cache-backed fingerprint: exists=%v err=%v", exists, err)

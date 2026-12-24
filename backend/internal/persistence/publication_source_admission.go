@@ -79,12 +79,15 @@ func validatePublicationSourceIdentity(ctx context.Context, tx bun.IDB, source P
 	if cleanupOwned {
 		return fmt.Errorf("admit publication: source is owned by cleanup: %w", ErrPublicationAdmissionConflict)
 	}
-	var canonical uuid.UUID
-	if err := tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, source.WorkID).Scan(ctx, &canonical); err != nil {
+	var canonical bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM source_work_variant_identity i
+		JOIN media_variant v ON v.id=i.media_variant_id
+		WHERE i.work_id=? AND v.id=? AND v.size_bytes=? AND COALESCE(encode(v.source_sha256,'hex'),'')=?)`,
+		source.WorkID, frozen.MediaVariantID, frozen.SizeBytes, frozen.SourceSHA256).Scan(ctx, &canonical); err != nil {
 		return fmt.Errorf("admit publication: read canonical source variant: %w", err)
 	}
-	if canonical != frozen.MediaVariantID {
-		return fmt.Errorf("admit publication: canonical source variant changed")
+	if !canonical {
+		return fmt.Errorf("admit publication: canonical source variant changed: %w", ErrPublicationAdmissionConflict)
 	}
 	_, err := readSelectedPublicationProbe(ctx, tx, frozen)
 	return err
@@ -312,12 +315,14 @@ func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid
 		JOIN source_location loc ON loc.source_root_id=root.id
 		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
 		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
+		JOIN media_variant variant ON variant.id=identity.media_variant_id AND variant.size_bytes=loc.size_bytes
 		JOIN source_analysis_step step ON step.work_id=work.id AND step.step='probe' AND step.state='succeeded'
 		JOIN media_variant probe ON probe.id=step.success_probe_variant_id
 		JOIN track_source association ON association.media_variant_id=identity.media_variant_id
 		JOIN release_track position ON position.track_id=association.track_id
 		LEFT JOIN media_metadata_result metadata ON metadata.id=association.source_metadata_result_id
 		WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=? AND position.id=? AND position.track_id=?
+		AND COALESCE(encode(variant.source_sha256,'hex'),'')=?
 		AND root.status=? AND root.configured_path=? AND root.inventory_path=?
 		AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
 		AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?
@@ -325,7 +330,7 @@ func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid
 		AND probe.id=? AND probe.size_bytes=loc.size_bytes AND probe.analysis_policy_version=? AND probe.ffprobe_version=?
 		AND probe.ffprobe_json=?::jsonb AND probe.inspected_at=? AND probe.audio_stream_count=?
 		AND NOT EXISTS (SELECT 1 FROM source_cleanup_owner owner WHERE owner.work_id=work.id OR owner.source_location_id=loc.id)`
-	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track,
+	args := []any{frozen.RootID, frozen.LocationID, frozen.WorkID, frozen.MediaVariantID, position, track, frozen.SourceSHA256,
 		SourceRootStatusAvailable, frozen.ConfiguredRootPath, frozen.InventoryRootPath,
 		frozen.RelativePath, frozen.SizeBytes, fileversion.NormalizeMTime(frozen.MTime),
 		frozen.ProbeResultID, frozen.AnalysisPolicyVersion, frozen.FFProbeVersion,

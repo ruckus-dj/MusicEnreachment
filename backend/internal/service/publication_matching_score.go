@@ -10,12 +10,17 @@ import (
 )
 
 func ScorePublicationMatchingCapture(capture persistence.IncomingGroupingCapture, provider persistence.PublicationProviderTagContext) (*float64, error) {
-	if capture.MediaVariantID == nil {
+	if capture.MediaVariantID == nil || *capture.MediaVariantID == uuid.Nil {
 		return nil, nil
 	}
-	score, scored, err := ScorePublicationMatchingProviderContext(
-		[]persistence.IncomingGroupingCapture{capture}, provider, capture.WorkID, *capture.MediaVariantID, PublicationMatchingEvidence{},
-	)
+	snapshot, ok := PublicationMatchingProviderSnapshot(provider)
+	if !ok {
+		return nil, nil
+	}
+	// Admission has already selected one capture. A retained variant has no
+	// live work ID and needs no search through the inventory.
+	pair := PublicationMatchingPairForSource(capture.WorkID, *capture.MediaVariantID, provider.Release, provider.Position)
+	score, scored, err := scoreSelectedPublicationPair([]persistence.IncomingGroupingCapture{capture}, snapshot, pair, PublicationMatchingEvidence{})
 	if err != nil || !scored || score.TotalWeight == 0 {
 		return nil, err
 	}
@@ -168,13 +173,15 @@ func ScorePublicationMatching(
 		return matching.MatchingScore{}, false, nil
 	}
 
+	snapshot.Releases = selectedReleases
+	return scoreSelectedPublicationPair(selectedCaptures, snapshot, pair, evidence)
+}
+
+func scoreSelectedPublicationPair(captures []persistence.IncomingGroupingCapture, snapshot persistence.ProviderMatchingSnapshot,
+	pair PublicationMatchingPair, evidence PublicationMatchingEvidence,
+) (matching.MatchingScore, bool, error) {
 	inputs, err := buildMatchingInputs(
-		selectedCaptures,
-		persistence.ProviderMatchingSnapshot{
-			Source:       snapshot.Source,
-			Releases:     selectedReleases,
-			SearchScores: snapshot.SearchScores,
-		},
+		captures, snapshot,
 		matchingScoringOptions{searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, ignoreCompilationCredit: true},
 	)
 	if err != nil {

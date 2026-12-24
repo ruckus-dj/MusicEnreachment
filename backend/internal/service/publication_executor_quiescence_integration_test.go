@@ -16,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
@@ -171,6 +172,36 @@ func newQuiescenceExecutorFixture(t *testing.T, commands PublicationCommandRunne
 func quiescenceBoolPointer(value bool) *bool { return &value }
 func quiescenceIntPointer(value int) *int    { return &value }
 
+func TestRewriteRejectsCorruptCurrentBeforeTransform(t *testing.T) {
+	runner := &refusingPublicationCommandRunner{err: errors.New("unexpected transform"), quiescent: true}
+	f := newQuiescenceExecutorFixture(t, runner)
+	target := filepath.Join(f.outputPath, "Track.flac")
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt[len(corrupt)-1] ^= 1
+	if err := os.WriteFile(target, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(target, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	writer := &interruptedRewriteMetadataWriter{}
+	f.executor.metadata = writer
+	err = f.executor.ExecutePublicationDelivery(t.Context(), f.operationID, f.riverJobID, 1)
+	if err == nil || !strings.Contains(err.Error(), "frozen witness") || writer.calls != 0 || runner.calls != 0 {
+		t.Fatalf("corrupt CURRENT: err=%v writes=%d commands=%d", err, writer.calls, runner.calls)
+	}
+	if after, err := os.ReadFile(target); err != nil || !bytes.Equal(after, corrupt) {
+		t.Fatalf("refusal changed CURRENT: %v", err)
+	}
+}
+
 func TestPublicationExecutorRequiresQuiescentReturnBeforeTerminalRefusal(t *testing.T) {
 	returnErr := errors.New("publication delivery return not acknowledged")
 	for _, tt := range []struct {
@@ -270,10 +301,11 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 		evidence          string
 	}{
 		{name: "plain tags"},
+		{name: "corrupt CURRENT with original stamp", evidence: "same stamp"},
+		{name: "foreign CURRENT with different mtime", evidence: "different mtime"},
 		{name: "manual cover", cover: true},
 		{name: "manual lyrics value", manualLyricsState: "value"},
 		{name: "manual lyrics explicit empty", manualLyricsState: "explicit_empty"},
-		{name: "current manual lyrics with exact rename evidence", manualLyricsState: "value", evidence: "exact"},
 		{name: "current manual lyrics rejects unrelated file", manualLyricsState: "value", evidence: "unrelated"},
 		{name: "automatic lyrics retry", automaticLyrics: true},
 	}
@@ -387,24 +419,63 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				effectiveTags = cloneTagMap(input.DesiredTags)
 				effectiveTags["LYRICS"] = []string{"[00:02.00]Acquired after interruption\n"}
 			}
-			tagWrite, err := (metadata.Writer{}).Write(ctx, target, effectiveTags, thumbnail)
+			previous, err := os.Stat(target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ordinary := testCase.evidence == "" && input.ManualCover == nil && input.ManualLyrics == nil
+			candidate := filepath.Join(fixture.outputPath, "candidate.flac")
+			var work *simplePublicationStaging
+			if ordinary {
+				root := openSimpleStagingTestRoot(t, fixture.outputPath)
+				_, nodes, err := publicationTarget(attempt.NamespaceManifest)
+				if err != nil {
+					t.Fatal(err)
+				}
+				work, err = fixture.executor.allocateSimplePublicationStaging(ctx, persistence.PublicationDeliveryGuard{OperationID: fixture.operationID},
+					root, fixture.outputPath, input.Rewrite.RelativePath, nodes)
+				if err != nil {
+					t.Fatal(err)
+				}
+				candidate = filepath.Join(work.absolute, filepath.Base(target))
+			}
+			if err := copyCurrentPublication(target, candidate); err != nil {
+				t.Fatal(err)
+			}
+			tagWrite, err := (metadata.Writer{}).Write(ctx, candidate, effectiveTags, thumbnail)
 			if err != nil {
 				t.Fatalf("prepare interrupted target tags: %v", err)
 			}
 			if !equalTags(tagWrite.Tags, effectiveTags) {
 				t.Fatalf("interrupted target tags=%v, want effective frozen tags %v", tagWrite.Tags, effectiveTags)
 			}
-			contents, err := os.ReadFile(target)
+			stamp := previous.ModTime().Add(time.Second)
+			if err := os.Chtimes(candidate, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			contents, err := os.ReadFile(candidate)
 			if err != nil {
 				t.Fatal(err)
 			}
 			digest := sha256.Sum256(contents)
-			info, err := os.Stat(target)
+			info, err := os.Stat(candidate)
 			if err != nil {
 				t.Fatal(err)
 			}
 			size, mtime := info.Size(), info.ModTime().UnixMicro()
-			if testCase.evidence != "" {
+			if testCase.evidence == "same stamp" || testCase.evidence == "different mtime" {
+				input.Rewrite.Ownership.SizeBytes = &size
+				if testCase.evidence == "same stamp" {
+					input.Rewrite.Ownership.MTime = &mtime
+				}
+				if input.Rewrite.Ownership.SHA256 == hex.EncodeToString(digest[:]) {
+					t.Fatal("foreign target must have different bytes")
+				}
+				attempt.FrozenInputs, err = json.Marshal(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if !ordinary {
 				recordedDigest := hex.EncodeToString(digest[:])
 				if testCase.evidence == "unrelated" {
 					recordedDigest = strings.Repeat("a", sha256.Size*2)
@@ -421,7 +492,7 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			capture, err := (metadata.Reader{}).Read(ctx, target, metadata.ReadRequest{CoverInspection: true})
+			capture, err := (metadata.Reader{}).Read(ctx, candidate, metadata.ReadRequest{CoverInspection: true})
 			if err != nil {
 				t.Fatalf("read actual interrupted target metadata: %v", err)
 			}
@@ -481,8 +552,8 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				if testCase.automaticLyrics {
 					projection := result.InitialLyrics
 					actualLyricsDigest := sha256.Sum256([]byte(effectiveTags["LYRICS"][0]))
-					if projection == nil || projection.Generation != attempt.CandidateGeneration || projection.Source != "unknown" ||
-						projection.Outcome != persistence.PublicationInitialLyricsObservedAfterInterruption || projection.SHA256 != hex.EncodeToString(actualLyricsDigest[:]) ||
+					if projection == nil || projection.Generation != attempt.CandidateGeneration || projection.Source != "lrclib" ||
+						projection.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || projection.SHA256 != hex.EncodeToString(actualLyricsDigest[:]) ||
 						projection.ResolutionWarningCode != "" || projection.OutcomeWarningCode != "" ||
 						projection.AuthorityMetadataRevision != frozenAutomaticRetry.AutomaticLyricsRetry.ExpectedMetadataRevision ||
 						projection.AuthorityState != "absent" || projection.Authority != "automatic" || projection.AuthorityProvenance != "source_metadata" {
@@ -499,9 +570,47 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				}
 				return true, nil
 			}
+			if ordinary {
+				// Plain tags and automatic lyrics use the durable install permit,
+				// not a manual rewrite start. Record it before exposing the file.
+				result := persistence.PublicationResult{
+					Observation: persistence.PublicationStageObservation{
+						Version: 1, RelativePath: input.Rewrite.RelativePath,
+						Ownership:     persistence.ArtifactOwnership{ExpectedSize: &size, ExpectedMTime: &mtime},
+						PayloadSHA256: validator.observation.SHA256, ActualAudio: audio,
+						ActualMetadata: actualMetadata, ActualAssets: assets, QualityPolicyVersion: publication.QualityPolicyVersion,
+					},
+					InstalledOwnership: persistence.PublicationCurrentOwnership{Version: persistence.PublicationCurrentOwnershipVersion,
+						Identity: ordinaryFileMeasurement(input.Rewrite.RelativePath, info, validator.observation.SHA256).Identity},
+				}
+				if retry := input.AutomaticLyricsRetry; retry != nil {
+					result.InitialLyrics, err = simpleInitialLyricsProjection(retry.ExpectedMetadataRevision, retry.Desired, "lrclib",
+						observedAssets.Lyrics.SHA256, "", persistence.PublicationOptionalLyricsExactRoundTrip, "")
+					if err != nil {
+						t.Fatal(err)
+					}
+					result.InitialLyrics.Generation = attempt.CandidateGeneration
+				}
+				permit, err := makeOrdinaryInstallReceipt(ctx, work, result, previous, "", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fixture.repository.BeginOrdinaryPublicationInstall(ctx, persistence.PublicationDeliveryGuard{ExpectedPositionID: fixture.positionID}, input, permit); err != nil {
+					t.Fatal(err)
+				}
+				attempt.Phase = "exposing"
+			}
+			if err := os.Rename(candidate, target); err != nil {
+				t.Fatal(err)
+			}
+			if ordinary {
+				if err := work.close(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			err = fixture.executor.ExecutePublicationDelivery(ctx, fixture.operationID, fixture.riverJobID, 1)
-			if testCase.evidence == "unrelated" {
-				if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || validator.calls != 0 || metadataWriter.calls != 0 {
+			if testCase.evidence != "" {
+				if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || validator.calls != 0 || metadataWriter.calls != 0 || fixture.repository.committedResult != nil {
 					t.Fatalf("unrelated target allowed recovery: err=%v validation=%d writes=%d", err, validator.calls, metadataWriter.calls)
 				}
 				return
@@ -509,8 +618,12 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 			if err != nil {
 				t.Fatalf("execute interrupted rewrite recovery: %v", err)
 			}
-			if validator.calls != 1 {
-				t.Fatalf("stage validation calls=%d, want 1", validator.calls)
+			wantValidations := 1
+			if ordinary {
+				wantValidations = 0
+			}
+			if validator.calls != wantValidations {
+				t.Fatalf("stage validation calls=%d, want %d", validator.calls, wantValidations)
 			}
 			if input.ManualLyrics != nil {
 				if validator.input.ManualLyrics != nil || !validator.input.SupportsExecution() || validator.input.Validate() != nil || !equalTags(validator.input.DesiredTags, effectiveTags) {
@@ -528,11 +641,7 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 				}
 			}
 			if testCase.automaticLyrics {
-				if validator.input.AutomaticLyricsRetry != nil || !validator.input.SupportsExecution() || validator.input.Validate() != nil ||
-					!equalTags(validator.input.DesiredTags, effectiveTags) {
-					t.Fatalf("automatic lyrics validator input=%+v, want detached generic input using actual readback tags", validator.input)
-				}
-				if validator.input.Rewrite == input.Rewrite || !equalTags(input.DesiredTags, frozenAutomaticRetry.DesiredTags) ||
+				if !equalTags(input.DesiredTags, frozenAutomaticRetry.DesiredTags) ||
 					input.AutomaticLyricsRetry == nil || input.AutomaticLyricsRetry.ExpectedMetadataRevision != frozenAutomaticRetry.AutomaticLyricsRetry.ExpectedMetadataRevision ||
 					!equalTags(input.DesiredTags, map[string][]string{"TITLE": {"Track"}, "ARTIST": {"Artist"}}) {
 					t.Fatal("automatic lyrics recovery mutated the frozen retry inputs")

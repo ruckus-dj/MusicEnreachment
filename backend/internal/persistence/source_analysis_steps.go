@@ -800,7 +800,9 @@ func deleteUnreferencedSourceFingerprintResult(ctx context.Context, tx bun.IDB, 
 	if resultID == uuid.Nil {
 		return nil
 	}
-	return (sourceResultPruning{fingerprints: []uuid.UUID{resultID}}).deleteOrphans(ctx, tx)
+	return deleteSupersededCapture(ctx, tx, resultID, "media_fingerprint_result", artistSearchFingerprintMutation, `
+		AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_fingerprint_result_id = result.id)
+		AND NOT EXISTS (SELECT 1 FROM media_variant v WHERE v.retained_fingerprint_result_id = result.id)`)
 }
 
 // FailSourceAnalysisStep records one safe error while retaining any successful

@@ -78,18 +78,18 @@ func TestSourceVersionRoundTripPostgreSQL(t *testing.T) {
 	}
 }
 
-func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocationsPostgreSQL(t *testing.T) {
+func TestApplySourceEnumerationPreservesSelectionsAcrossPathLossAndSHA256ReturnPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	inventory := persistence.NewSourceInventoryRepository(database)
-	root := createInventoryRoot(t, ctx, inventory, "/srv/enumeration-association-cleanup")
+	root := createInventoryRoot(t, ctx, inventory, canonicalAnalysisRootPath(t, "enumeration-return"))
 	mtime := probeMtime()
 	first := newSourceScanOperation(t, ctx, database, root, "running")
 	paths := []string{"sha-missing.flac", "digestless-missing.flac", "shared-missing.flac", "shared-survivor.flac"}
 	candidates := make([]persistence.SourceScanCandidateInput, 0, len(paths))
 	for _, path := range paths {
-		candidates = append(candidates, enumerationCandidate(path, 5, mtime))
+		candidates = append(candidates, enumerationCandidate(path, 123, mtime))
 	}
 	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, first.ID, first.Attempt, *first.RiverJobID, candidates); err != nil {
 		t.Fatal(err)
@@ -110,6 +110,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 			t.Fatal(err)
 		}
 	}
+	links := make(map[uuid.UUID]uuid.UUID)
 	for _, variantID := range []uuid.UUID{shaVariant, digestlessVariant, sharedVariant} {
 		trackID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Enumeration association')`, trackID); err != nil {
@@ -117,16 +118,47 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 		}
 		association := &persistence.TrackSource{ID: uuid.New(), TrackID: trackID, MediaVariantID: variantID,
 			Selected: true, Compatible: true, DecisionMethod: "manual", Metadata: json.RawMessage(`{}`)}
+		links[variantID] = association.ID
 		if _, err := database.NewInsert().Model(association).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	setOperationState(t, ctx, database, first.ID, "succeeded")
 
+	position, epoch, published := uuid.New(), uuid.New(), uuid.New()
+	if _, err := database.ExecContext(ctx, `WITH album AS (
+		INSERT INTO local_release(id,title) VALUES (?,'Published') RETURNING id
+	), medium AS (
+		INSERT INTO release_medium(release_id,medium) SELECT id,0 FROM album RETURNING release_id
+	), slot AS (
+		INSERT INTO release_track(id,release_id,track_id,position,medium,displayed_number)
+		SELECT ?,release_id,track_id,0,0,'1' FROM medium CROSS JOIN track_source WHERE track_source.id=? RETURNING id
+	)
+	INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+	SELECT id,?,?,'published.flac','{}','{}','{}','{}',1,now() FROM slot`, uuid.New(), position, links[shaVariant], epoch, published); err != nil {
+		t.Fatal(err)
+	}
+	partial := newSourceScanOperation(t, ctx, database, root, "running")
+	scopes := []persistence.SourceEnumerationScope{{Kind: "file", RelativePath: paths[1]}}
+	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(partial, root, scopes)); err != nil {
+		t.Fatal(err)
+	}
+	var generation int64
+	if err := database.NewRaw(`SELECT scan_generation FROM source_root WHERE id=?`, root.ID).Scan(ctx, &generation); err != nil || generation != 1 {
+		t.Fatalf("incomplete scan generation = %d, %v", generation, err)
+	}
+	for path, id := range variants {
+		got := readLocation(t, ctx, database, root.ID, path)
+		if got.MediaVariantID == nil || *got.MediaVariantID != id {
+			t.Fatalf("incomplete scan changed %s: %+v", path, got)
+		}
+	}
+	setOperationState(t, ctx, database, partial.ID, "failed")
+
 	foreignRoot := createInventoryRoot(t, ctx, inventory, "/srv/enumeration-association-cleanup-foreign")
 	foreignSeed := newSourceScanOperation(t, ctx, database, foreignRoot, "running")
 	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, foreignSeed.ID, foreignSeed.Attempt, *foreignSeed.RiverJobID, []persistence.SourceScanCandidateInput{
-		enumerationCandidate(paths[0], 5, mtime),
+		enumerationCandidate(paths[0], 123, mtime),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +169,7 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 	foreignLocation := readLocation(t, ctx, database, foreignRoot.ID, paths[0])
 	foreignLive := newSourceScanOperation(t, ctx, database, foreignRoot, "running")
 	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, foreignLive.ID, foreignLive.Attempt, *foreignLive.RiverJobID, []persistence.SourceScanCandidateInput{
-		enumerationCandidate(paths[0], 5, mtime),
+		enumerationCandidate(paths[0], 123, mtime),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -145,21 +177,27 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 
 	second := newSourceScanOperation(t, ctx, database, root, "running")
 	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, second.ID, second.Attempt, *second.RiverJobID, []persistence.SourceScanCandidateInput{
-		enumerationCandidate(paths[3], 5, mtime),
+		enumerationCandidate(paths[3], 123, mtime),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(second, root, nil)); err != nil {
 		t.Fatal(err)
 	}
-	assertTrackSourceCount(t, ctx, database, shaVariant, 0)
-	assertTrackSourceCount(t, ctx, database, digestlessVariant, 0)
-	assertTrackSourceCount(t, ctx, database, sharedVariant, 1)
-	if _, err := readLocationResult(ctx, database, root.ID, paths[0]); err == nil {
-		t.Fatal("genuinely missing location was retained")
+	var current bool
+	if err := database.NewRaw(`SELECT epoch=? AND generation=? AND relative_path='published.flac'
+		FROM track_publication WHERE position_id=?`, epoch, published, position).Scan(ctx, &current); err != nil || !current {
+		t.Fatalf("CURRENT changed after path loss: %v, %v", current, err)
 	}
-	if _, err := readLocationResult(ctx, database, root.ID, paths[1]); err == nil {
-		t.Fatal("genuinely missing digestless location was retained")
+	for variant, link := range links {
+		var selected bool
+		if err := database.NewRaw(`SELECT selected AND decision_method='manual' FROM track_source
+			WHERE id=? AND media_variant_id=?`, link, variant).Scan(ctx, &selected); err != nil || !selected {
+			t.Fatalf("manual selection %s after path loss = %v, %v", link, selected, err)
+		}
+	}
+	if count, err := inventory.CountSourceLocations(ctx, root.ID); err != nil || count != 1 {
+		t.Fatalf("complete scan locations = %d, %v, want only survivor", count, err)
 	}
 	if foreignAfter := readLocation(t, ctx, database, foreignRoot.ID, paths[0]); foreignAfter.ID != foreignLocation.ID {
 		t.Fatalf("foreign location %q identity changed: %s -> %s", paths[0], foreignLocation.ID, foreignAfter.ID)
@@ -168,6 +206,51 @@ func TestApplySourceEnumerationCleansAssociationsOnlyForVariantsWithoutLocations
 		t.Fatalf("surviving location %q identity changed: %s -> %s", paths[3], survivor.ID, survivorAfter.ID)
 	}
 	assertCandidateCount(t, ctx, database, foreignLive.ID, 1)
+	setOperationState(t, ctx, database, second.ID, "succeeded")
+
+	back := newSourceScanOperation(t, ctx, database, root, "running")
+	if err := inventory.AppendSourceScanCandidatesForDelivery(ctx, back.ID, back.Attempt, *back.RiverJobID, candidates); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(back, root, nil)); err != nil {
+		t.Fatal(err)
+	}
+	setOperationState(t, ctx, database, back.ID, "succeeded")
+	for _, path := range paths[:3] {
+		if got := readLocation(t, ctx, database, root.ID, path); got.MediaVariantID != nil {
+			t.Fatalf("path alone restored a variant: %+v", got)
+		}
+	}
+	returned := readLocation(t, ctx, database, root.ID, paths[0])
+	var work persistence.SourceAnalysisWork
+	if err := database.NewSelect().Model(&work).Where("current_location_id=?", returned.ID).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	original, err := inventory.GetSourceMediaVariant(ctx, shaVariant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := normalizedOperation(t, root, returned, &work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
+	admitAndRunNormalizedAnalysis(t, ctx, database, inventory, openScanEnqueueRiver(t, database), op)
+	attempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID, Step: persistence.SourceStepSHA256,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := inventory.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+		WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+		StepAttempt: attempt, SHA256: original.SourceSHA256,
+		CalculatedAt: time.Now().UTC(), Algorithm: "SHA-256",
+	})
+	if err != nil || canonical.ID != shaVariant {
+		t.Fatalf("returned SHA-256 resolved to %+v, %v", canonical, err)
+	}
+	var restored uuid.UUID
+	if err := database.NewRaw(`SELECT s.id FROM source_location l JOIN track_source s USING (media_variant_id)
+		WHERE l.id=? AND s.selected AND s.decision_method='manual'`, returned.ID).Scan(ctx, &restored); err != nil || restored != links[shaVariant] {
+		t.Fatalf("returned file selection = %s, %v", restored, err)
+	}
 }
 
 func TestApplySourceEnumerationChangedFileDoesNotInheritVariantOrCleanItsAssociationPostgreSQL(t *testing.T) {

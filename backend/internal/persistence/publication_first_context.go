@@ -1471,6 +1471,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		selection := PublicationSourceSelection{RootID: row.RootID, LocationID: row.LocationID, WorkID: row.WorkID, MediaVariantID: row.VariantID, ConfiguredPath: row.Configured, InventoryPath: row.Inventory, RelativePath: row.Relative, SizeBytes: row.Size, MTime: row.MTime}
 		input := PublicationAudioInput{
 			RootID: row.RootID, LocationID: row.LocationID, WorkID: row.WorkID, MediaVariantID: row.VariantID,
+			SourceSHA256:  hex.EncodeToString(row.CanonicalSourceSHA),
 			ProbeResultID: row.ProbeResultID, ConfiguredRootPath: row.Configured, InventoryRootPath: row.Inventory,
 			RelativePath: row.Relative, SizeBytes: row.Size, MTime: row.MTime,
 		}

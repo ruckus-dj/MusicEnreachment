@@ -25,6 +25,11 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','mka') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
 		t.Fatal(err)
 	}
+	source := strings.Repeat("3b", 32)
+	if _, err := db.ExecContext(ctx, `UPDATE media_variant SET source_sha256=decode(?,'hex'),
+		sha256_calculated_at=now(),sha256_algorithm='SHA-256',sha256_applied_operation_id=? WHERE id=?`, source, uuid.New(), base.variantID); err != nil {
+		t.Fatal(err)
+	}
 	fixture := seedSourceRepublishAdmissionFixture(t, base, "prepared-upgrade")
 	fixture.admission.Prepare = sourceRepublishAdmissionPlanner(t, base.selections[0].InstallationID, new(int), false)
 	client := newSourceRepublishRiverClient(t, ctx, db)
@@ -39,6 +44,14 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	input, err := DecodePublicationInputs(attempt.FrozenInputs)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if input.Audio.SourceSHA256 != source {
+		t.Fatalf("admission froze source SHA-256 %q, want %s", input.Audio.SourceSHA256, source)
+	}
+	wrong := *input.Audio
+	wrong.SourceSHA256 = strings.Repeat("f", 64)
+	if err := validatePublicationSourceIdentity(ctx, db, *fixture.request.Source, wrong); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("unrelated digest accepted for held variant: %v", err)
 	}
 	republish := input.SourceRepublish
 	input.Version = PublicationAudioUpgradeInputsVersion
@@ -478,6 +491,13 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		t.Fatalf("settle exact retained prepared permit despite lost acknowledgment = %v, %v; callbacks=%d", committed, err, calls)
 	}
 	requirePublicationResultReceipt(t, db, guard)
+	var verified bool
+	if err := db.NewRaw(`SELECT source_sha256=decode(?,'hex') AND ownership #>> '{identity,sha256}'=?
+		AND encode(source_sha256,'hex')<>(ownership #>> '{identity,sha256}')
+		FROM track_publication WHERE position_id=? AND generation=?`, source, recovery.InstalledOwnership.Identity.SHA256,
+		fixture.position, guard.CandidateGeneration).Scan(ctx, &verified); err != nil || !verified {
+		t.Fatalf("recovered upgrade lost independent source and installed hashes: %v, %v", verified, err)
+	}
 	if pending, err := base.repo.PendingPreparedPublicationInstall(ctx, guard); err != nil || pending != uuid.Nil {
 		t.Fatalf("settlement did not consume the exact permit = %s, %v", pending, err)
 	}

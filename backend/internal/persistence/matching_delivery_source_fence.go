@@ -208,21 +208,13 @@ func lockMatchingDeliveryAnalysisResults(ctx context.Context, tx bun.Tx, workIDs
 	}
 	sql = `SELECT id FROM media_metadata_result WHERE id IN (
 		SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id IN (?)
-	`
-	args = []any{bun.List(workIDs)}
-	if writeLinks && len(variants) != 0 {
-		// Replacing/unlinking an association can prune its previously
-		// referenced result, even if current source analysis selected another.
-		sql += ` UNION SELECT source_metadata_result_id FROM track_source WHERE media_variant_id IN (?)`
-		args = append(args, bun.List(variants))
-	}
-	sql += `) ORDER BY id`
+	) ORDER BY id`
 	if writeLinks {
 		sql += ` FOR NO KEY UPDATE`
 	} else {
 		sql += ` FOR SHARE`
 	}
-	if err := tx.NewRaw(sql, args...).Scan(ctx, &ids); err != nil {
+	if err := tx.NewRaw(sql, bun.List(workIDs)).Scan(ctx, &ids); err != nil {
 		return fmt.Errorf("lock matching delivery metadata: %w", err)
 	}
 	return nil

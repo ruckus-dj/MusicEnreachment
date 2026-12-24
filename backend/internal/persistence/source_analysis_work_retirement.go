@@ -22,9 +22,7 @@ func insertAttachedSourceAnalysisWork(ctx context.Context, tx bun.Tx, work *Sour
 }
 
 // retireSourceAnalysisWork detaches one immutable work identity from live
-// inventory. Work with retained artifacts remains as a permanent tombstone;
-// artifact-free work is deleted after its steps and unreferenced fingerprint
-// results have been cleaned up.
+// inventory. Work with retained artifacts remains as a permanent tombstone.
 func retireSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID uuid.UUID) error {
 	if workID == uuid.Nil {
 		return fmt.Errorf("retire source analysis work: work identity is required")
@@ -59,16 +57,6 @@ func retireSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID uuid.UUID)
 	if err := deleteSourceWorkVariantIdentities(ctx, tx, []uuid.UUID{workID}); err != nil {
 		return fmt.Errorf("retire source analysis work: delete variant identity: %w", err)
 	}
-	var resultIDs []uuid.UUID
-	if err := tx.NewRaw(`SELECT success_fingerprint_result_id FROM source_analysis_step
-		WHERE work_id=? AND success_fingerprint_result_id IS NOT NULL`, workID).Scan(ctx, &resultIDs); err != nil {
-		return fmt.Errorf("retire source analysis work: read fingerprint references: %w", err)
-	}
-	var metadataResultIDs []uuid.UUID
-	if err := tx.NewRaw(`SELECT success_metadata_result_id FROM source_analysis_step
-		WHERE work_id=? AND success_metadata_result_id IS NOT NULL`, workID).Scan(ctx, &metadataResultIDs); err != nil {
-		return fmt.Errorf("retire source analysis work: read metadata references: %w", err)
-	}
 	if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `DELETE FROM source_analysis_step WHERE work_id=?`, workID).Exec(ctx); err != nil {
 		return fmt.Errorf("retire source analysis work: delete steps: %w", err)
 	}
@@ -88,5 +76,5 @@ func retireSourceAnalysisWork(ctx context.Context, tx bun.IDB, workID uuid.UUID)
 			return fmt.Errorf("retire source analysis work: delete work: %w", err)
 		}
 	}
-	return (sourceResultPruning{fingerprints: resultIDs, metadata: metadataResultIDs}).deleteOrphans(ctx, tx)
+	return nil
 }

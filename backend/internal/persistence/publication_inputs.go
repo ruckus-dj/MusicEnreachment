@@ -93,6 +93,7 @@ type PublicationAudioInput struct {
 	RootID                uuid.UUID                    `json:"root_id"`
 	LocationID            uuid.UUID                    `json:"location_id"`
 	MediaVariantID        uuid.UUID                    `json:"media_variant_id"`
+	SourceSHA256          string                       `json:"source_sha256,omitempty"`
 	ProbeResultID         uuid.UUID                    `json:"probe_result_id"`
 	ConfiguredRootPath    string                       `json:"configured_root_path"`
 	InventoryRootPath     string                       `json:"inventory_root_path"`
@@ -373,6 +374,9 @@ func (input PublicationAudioInput) Validate() error {
 	}
 	if input.WorkID == uuid.Nil || input.RootID == uuid.Nil || input.LocationID == uuid.Nil || input.MediaVariantID == uuid.Nil || input.ProbeResultID == uuid.Nil {
 		return fmt.Errorf("work, root, location, canonical media variant and probe result selectors are required")
+	}
+	if input.SourceSHA256 != "" && !validSHA256(input.SourceSHA256) {
+		return errors.New("publication source SHA-256 must be lowercase hexadecimal")
 	}
 	if !filepath.IsAbs(input.ConfiguredRootPath) || !filepath.IsAbs(input.InventoryRootPath) {
 		return fmt.Errorf("configured and inventory root paths must be absolute paths")

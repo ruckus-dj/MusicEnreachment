@@ -144,20 +144,16 @@ func (executor *PublicationExecutor) executeSimplePublication(
 		if openErr != nil {
 			return ordinaryPublicationOpenFailure("open current publication rewrite input", openErr)
 		}
-		if attempt.ManualRewriteStart != nil {
-			inspectionDir, err := work.createInspection(ctx)
-			if err != nil {
-				return errors.Join(err, currentFile.Close())
-			}
-			inputPath = filepath.Join(inspectionDir, "current"+filepath.Ext(targetName))
-			copyErr := copyFrozenAudioUpgradeInspection(ctx, currentFile, input.Rewrite.Ownership, inputPath)
-			if err := errors.Join(copyErr, currentFile.Close()); err != nil {
-				return fmt.Errorf("snapshot owned CURRENT for manual rewrite: %w", err)
-			}
-			if err := work.rememberScratch(ctx, inputPath); err != nil {
-				return err
-			}
-		} else if err := currentFile.Close(); err != nil {
+		inspectionDir, err := work.createInspection(ctx)
+		if err != nil {
+			return errors.Join(err, currentFile.Close())
+		}
+		inputPath = filepath.Join(inspectionDir, "current"+filepath.Ext(targetName))
+		copyErr := copyFrozenAudioUpgradeInspection(ctx, currentFile, input.Rewrite.Ownership, inputPath)
+		if err := errors.Join(copyErr, currentFile.Close()); err != nil {
+			return fmt.Errorf("snapshot owned CURRENT for rewrite: %w", err)
+		}
+		if err := work.rememberScratch(ctx, inputPath); err != nil {
 			return err
 		}
 	}
@@ -593,9 +589,7 @@ func resolveSimpleAudioSourcePath(ctx context.Context, rootPath, relativePath st
 // and metadata capture sniffs content, so no extension is required.
 const simplePublicationPrivateInputName = "source-input"
 
-// copyHeldPublicationSource copies only bytes whose opened-file size and mtime
-// still match the frozen inventory facts. The copy is made after tool resolution
-// so a source changed since the earlier hold check can never reach a transformer.
+// Verify the bytes written to the private input before any transformation.
 func copyHeldPublicationSource(ctx context.Context, input *persistence.PublicationAudioInput, destination string, record ...func(fs.FileInfo) error) (resultErr error) {
 	root, err := sourcefs.NewOpener().OpenRoot(ctx, input.ConfiguredRootPath)
 	if err != nil {
@@ -626,11 +620,22 @@ func copyHeldPublicationSource(ctx context.Context, input *persistence.Publicati
 	}
 	copyErr := source.Borrow(ctx, func(file *os.File) error {
 		reader := inspectionContextReader{ctx: ctx, reader: file}
-		written, err := io.Copy(output, io.LimitReader(reader, input.SizeBytes))
-		if err == nil && written != input.SizeBytes {
+		var writer io.Writer = output
+		digest := sha256.New()
+		if input.SourceSHA256 != "" {
+			writer = io.MultiWriter(output, digest)
+		}
+		written, err := io.Copy(writer, io.LimitReader(reader, input.SizeBytes))
+		if err != nil {
+			return err
+		}
+		if written != input.SizeBytes {
 			return io.ErrUnexpectedEOF
 		}
-		return err
+		if input.SourceSHA256 != "" && hex.EncodeToString(digest.Sum(nil)) != input.SourceSHA256 {
+			return fmt.Errorf("held publication source SHA-256 changed: %w", persistence.ErrPublicationAdmissionConflict)
+		}
+		return nil
 	})
 	if copyErr == nil {
 		copyErr = validate()

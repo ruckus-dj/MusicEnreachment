@@ -201,15 +201,11 @@ func (repository *IncomingMatchCandidateRepository) UnlinkIncomingGroupMatching(
 			}
 		}
 		var removed []uuid.UUID
-		var pruning sourceResultPruning
 		for _, sourceID := range canonicalIDs {
-			if _, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source WHERE media_variant_id=? AND decision_method='manual'`, sourceID); err != nil {
+			if _, err := deleteTrackSources(ctx, tx, `DELETE FROM track_source WHERE media_variant_id=? AND decision_method='manual'`, sourceID); err != nil {
 				return fmt.Errorf("unlink matching: remove manual source association: %w", err)
 			}
 			removed = append(removed, sourceID)
-		}
-		if err := pruning.deleteOrphans(ctx, tx); err != nil {
-			return fmt.Errorf("unlink matching: %w", err)
 		}
 		result = IncomingGroupUnlinkResult{GroupID: groupID, Mode: "manual", AuthorityRevision: authority.Revision + 1, GroupRevision: fence.ActiveRevision, RemovedSourceIDs: removed}
 		if _, err := artistSearchWrite(tx, artistSearchGroupChildMutation, `UPDATE incoming_group_matching_authority SET revision=?,updated_at=now() WHERE group_id=? AND revision=? AND mode='manual'`, result.AuthorityRevision, groupID, authority.Revision).Exec(ctx); err != nil {

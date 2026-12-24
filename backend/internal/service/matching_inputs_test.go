@@ -58,6 +58,24 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 			"file-recording-query": {"recording": {Value: 60, Present: true}},
 		},
 	}
+	// The same source can be scored after its work and location disappear.
+	release := snapshot.Releases[0]
+	release.Tracks[0].ID = uuid.New()
+	provider := persistence.PublicationProviderTagContext{Release: release, Position: release.Tracks[0]}
+	live := captures[0]
+	live.MediaVariantID = &fileID
+	before, err := ScorePublicationMatchingCapture(live, provider)
+	if err != nil || before == nil || *before <= 0 {
+		t.Fatalf("live publication confidence = %v, %v", before, err)
+	}
+	retained := persistence.IncomingGroupingCapture{
+		VariantID: fileID, MediaVariantID: &fileID, CaptureAnalysisID: &analysisID, Ready: true,
+		Tags: live.Tags, ProbeResult: live.ProbeResult,
+	}
+	after, err := ScorePublicationMatchingCapture(retained, provider)
+	if err != nil || after == nil || *after != *before {
+		t.Fatalf("retained publication confidence = %v, %v, want %v", after, err, *before)
+	}
 	inputs, err := buildMatchingInputs(captures, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, recordingArtists: map[string][]string{"recording": {"Recording Artist"}}})
 	if err != nil {
 		t.Fatal(err)

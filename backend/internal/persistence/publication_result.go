@@ -677,6 +677,10 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			MatchingConfidence:   attempt.MatchingConfidence,
 			QualityPolicyVersion: observation.QualityPolicyVersion,
 		}
+		publication.SourceSHA256, err = publicationResultSource(ctx, tx, input, previous)
+		if err != nil {
+			return err
+		}
 		cover := result.CoverEmbedding
 		if sourceRepublish {
 			cover = sourceCoverProjection
@@ -815,10 +819,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		} else {
 			res, err := tx.NewUpdate().Model(&publication).
-				Column("epoch", "generation", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
+				Column("epoch", "generation", "source_sha256", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
 					"initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").
 				Where("position_id=? AND epoch=? AND generation=?", attempt.PositionID, attempt.Epoch, *attempt.ExpectedGeneration).
 				Where("relative_path=? AND ownership=?::jsonb", previous.RelativePath, string(previous.Ownership)).
+				Where("source_sha256 IS NOT DISTINCT FROM ?", previous.SourceSHA256).
 				Where(publicationCurrentWithoutInstall).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("commit publication result: replace current publication: %w", err)
@@ -988,6 +993,34 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		return nil
 	}()
 	return committed, err
+}
+
+// Recovery uses the same verified input as preparation, even after its
+// location or selection has changed. A rewrite never selects new audio.
+func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationInputs, previous *TrackPublication) ([]byte, error) {
+	if input.Rewrite != nil {
+		if previous == nil || previous.Generation != input.Rewrite.CurrentGeneration {
+			return nil, ErrPublicationAdmissionConflict
+		}
+		return previous.SourceSHA256, nil
+	}
+	audio := input.Audio
+	if audio == nil || audio.SourceSHA256 == "" {
+		return nil, nil
+	}
+	digest, err := hex.DecodeString(audio.SourceSHA256)
+	if err != nil || len(digest) != sha256.Size {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	var matches bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant
+		WHERE id=? AND source_sha256=? AND size_bytes=?)`, audio.MediaVariantID, digest, audio.SizeBytes).Scan(ctx, &matches); err != nil {
+		return nil, fmt.Errorf("commit publication result: verify source variant: %w", err)
+	}
+	if !matches {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	return digest, nil
 }
 
 type publicationResultHolds struct {
