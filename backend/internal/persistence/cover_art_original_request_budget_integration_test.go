@@ -67,6 +67,7 @@ func TestCoverArtOriginalRequestClaimSerializesWorkers(t *testing.T) {
 
 func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	for _, tt := range []struct {
 		name        string
 		disposition persistence.CoverArtOriginalRequestDisposition
@@ -82,7 +83,6 @@ func TestCoverArtOriginalRequestLimitAndLastSuccess(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigrated(t)
 			ctx := t.Context()
 			repo := persistence.NewLibraryRepository(db)
 			release := uuid.New()

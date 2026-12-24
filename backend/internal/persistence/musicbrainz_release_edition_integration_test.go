@@ -8,12 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -21,6 +19,8 @@ import (
 )
 
 func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, tc := range []struct {
 		name, mutation, conflict string
 		commit                   bool
@@ -36,26 +36,15 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 		{"committed_recording_alias_insert_after_conflict", "alias_insert", "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			exec := musicBrainzMergeTestExec(t, ctx, db)
-			base := publicationProviderTagAuthorityGraph()
-			targetKey := base.Releases[0].ProviderKey
-			oldKey := uuid.NewString()
-			oldRelease := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+oldKey))
-			oldTrack := musicbrainz.ReleaseTrackID(oldKey, "dddddddd-dddd-4ddd-8ddd-dddddddddddd")
-			data, err := json.Marshal(base)
-			if err != nil {
-				t.Fatal(err)
-			}
-			oldData := strings.NewReplacer(targetKey, oldKey, base.Releases[0].ID.String(), oldRelease.String(),
-				base.Tracks[0].ID.String(), oldTrack.String()).Replace(string(data))
-			var oldGraph ProviderGraph
-			if err := json.Unmarshal([]byte(oldData), &oldGraph); err != nil {
-				t.Fatal(err)
-			}
+			// Share artist, recording and track MBIDs only within this pair.
+			artistKey, recordingKey, trackKey := uuid.NewString(), uuid.NewString(), uuid.NewString()
+			oldKey, targetKey := uuid.NewString(), uuid.NewString()
+			oldGraph := publicationProviderGraphForKeys(oldKey, artistKey, recordingKey, trackKey)
+			base := publicationProviderGraphForKeys(targetKey, artistKey, recordingKey, trackKey)
+			oldRelease, oldTrack := oldGraph.Releases[0].ID, oldGraph.Tracks[0].ID
 			for _, graph := range []ProviderGraph{oldGraph, base} {
 				var fields, raw map[string]any
 				if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
@@ -66,10 +55,11 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 				}
 				fields["media"] = raw["media"]
 				fields["id"] = graph.Releases[0].ProviderKey
-				graph.Entities[0].Fields, err = json.Marshal(fields)
+				encodedFields, err := json.Marshal(fields)
 				if err != nil {
 					t.Fatal(err)
 				}
+				graph.Entities[0].Fields = encodedFields
 				graph.Entities[0].FieldEvidence["media"] = catalogdb.FieldEvidence{Authority: 3}
 				graph.Entities = graph.Entities[:1]
 				graph.Artists[0] = ProviderArtist{ID: graph.Artists[0].ID, ProviderKey: graph.Artists[0].ProviderKey}

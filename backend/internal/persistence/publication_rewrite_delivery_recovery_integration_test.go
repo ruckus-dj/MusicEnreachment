@@ -15,6 +15,8 @@ import (
 )
 
 func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	tests := []struct {
 		name        string
 		rewrite     string
@@ -33,7 +35,7 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			f, repository, input, _ := prepareManualLyricsCommitFixture(t)
+			f, repository, input, _ := prepareManualLyricsCommitFixtureWithDatabase(t, db, uuid.NewString())
 			client := openPublicationRetryRiver(t, ctx, f.db)
 			exec := func(query string, args ...any) {
 				t.Helper()

@@ -14,15 +14,15 @@ import (
 
 func TestPublicationRetryRequiresExactQuiescentWriter(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, missing := range []bool{false, true} {
 		name := "terminal River row"
 		if missing {
 			name = "missing River row"
 		}
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			f := newPublicationExecutionFixture(t)
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 			repo := NewSetupManagerRepository(f.db)
 			guard := f.guard
 			exec := func(query string, args ...any) {

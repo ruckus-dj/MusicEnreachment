@@ -16,6 +16,8 @@ import (
 )
 
 func TestMusicBrainzRecordingMergeConcurrentProjectionInsertPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, projection := range []string{"registry", "source"} {
 		for _, commit := range []bool{false, true} {
 			name := projection + "_rollback"
@@ -23,10 +25,8 @@ func TestMusicBrainzRecordingMergeConcurrentProjectionInsertPostgreSQL(t *testin
 				name = projection + "_commit"
 			}
 			t.Run(name, func(t *testing.T) {
-				db := testpostgres.OpenMigrated(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 				_, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 				exec := musicBrainzMergeTestExec(t, ctx, db)
 				var old, target, epoch uuid.UUID

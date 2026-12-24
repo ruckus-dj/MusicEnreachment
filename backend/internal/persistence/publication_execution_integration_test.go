@@ -23,10 +23,14 @@ type publicationExecutionFixture struct {
 
 func newPublicationExecutionFixture(t *testing.T) publicationExecutionFixture {
 	t.Helper()
-	ctx := context.Background()
+	return newPublicationExecutionFixtureWithDatabase(t, openPublicationExecutionDB(t), "")
+}
+
+func openPublicationExecutionDB(t *testing.T) *bun.DB {
+	t.Helper()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
-	return newPublicationExecutionFixtureWithDatabase(t, db, "")
+	initializeRiver(t, t.Context(), db)
+	return db
 }
 
 // newPublicationExecutionFixtureWithDatabase reuses a migrated database and

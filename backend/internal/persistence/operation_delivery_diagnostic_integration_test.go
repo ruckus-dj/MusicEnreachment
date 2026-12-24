@@ -25,7 +25,11 @@ type operationDiagnosticFixture struct {
 
 func newOperationDiagnosticFixture(t *testing.T) operationDiagnosticFixture {
 	t.Helper()
-	db := testpostgres.OpenMigratedWithRiver(t)
+	return seedOperationDiagnostic(t, testpostgres.OpenMigratedWithRiver(t))
+}
+
+func seedOperationDiagnostic(t *testing.T, db *bun.DB) operationDiagnosticFixture {
+	t.Helper()
 	f := operationDiagnosticFixture{
 		db: db, store: NewOperationDiagnosticStore(db.DB), id: uuid.New(),
 		stamp: deliverydiagnostic.ExecutionStamp{Attempt: 2, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond)},
@@ -327,6 +331,7 @@ func TestOperationDiagnosticPrunedRetryIsNotTerminalFailureEvidence(t *testing.T
 
 func TestOperationDiagnosticConcurrentExecutionStampChange(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, action := range []string{"save", "clear", "rebind-save", "rebind-clear"} {
 		for _, commit := range []bool{true, false} {
 			name := "rollback"
@@ -334,7 +339,7 @@ func TestOperationDiagnosticConcurrentExecutionStampChange(t *testing.T) {
 				name = "commit"
 			}
 			t.Run(action+"/"+name, func(t *testing.T) {
-				f := newOperationDiagnosticFixture(t)
+				f := seedOperationDiagnostic(t, db)
 				owner := f.find(t, f.stamp, true)
 				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 				defer cancel()

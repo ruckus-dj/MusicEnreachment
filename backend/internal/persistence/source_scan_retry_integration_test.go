@@ -79,6 +79,8 @@ func (r *scanRetryFailingRiver) JobRetryTx(context.Context, *sql.Tx, int64) (*ri
 }
 
 func TestSourceScanRetryRejectsUnsafeDeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, tc := range []struct {
 		name, state, kind string
 		args              func(uuid.UUID) string
@@ -90,7 +92,6 @@ func TestSourceScanRetryRejectsUnsafeDeliveryPostgreSQL(t *testing.T) {
 		{"retry failure", "discarded", "scan_source_v1", func(id uuid.UUID) string { return `{"operation_id":"` + id.String() + `"}` }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx := context.Background()
 			manager := NewSetupManagerRepository(db)
 			inventory := NewSourceInventoryRepository(db)

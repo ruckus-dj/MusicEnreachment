@@ -14,6 +14,7 @@ import (
 
 func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, tc := range []struct {
 		name        string
 		unavailable bool
@@ -27,9 +28,9 @@ func TestSettleMusicBrainzPublicationDeltaPostgreSQL(t *testing.T) {
 		{name: "unavailable payload", unavailable: true, sameDigest: true, wantPresent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, ctx, epoch, position := pendingPublicationFixture(t)
+			repo, ctx, epoch, position := seedPendingPublication(t, db)
 			if err := repo.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				if _, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'A.flac','{}','{}','{}','{}',1,now())`, position, epoch, uuid.New()); err != nil {
+				if _, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,?,'{}','{}','{}','{}',1,now())`, position, epoch, uuid.New(), position.String()+".flac"); err != nil {
 					return err
 				}
 				return requestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{musicbrainzMetadataReconciliationScope, "other"})

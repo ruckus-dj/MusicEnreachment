@@ -89,14 +89,13 @@ func TestCatalogEdgeRevisionDoesNotHideInterveningBindingWrites(t *testing.T) {
 }
 
 func TestCatalogEdgeRevisionRechecksWaitingWrites(t *testing.T) {
+	t.Parallel()
+	db, _, source := openMusicBrainzMergeMatrix(t)
 	for _, scope := range []string{"provider_track", "recording_positions"} {
 		for _, commit := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/commit=%t", scope, commit), func(t *testing.T) {
-				t.Parallel()
-				db := testpostgres.OpenMigrated(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				_, source := seedMusicBrainzMergeSource(t, ctx, db)
 				track, position, owner, _ := seedBoundTrackRecordingMerge(t, ctx, db, source)
 				var query string
 				var args []any

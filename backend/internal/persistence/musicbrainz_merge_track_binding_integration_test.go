@@ -16,6 +16,8 @@ import (
 )
 
 func TestMusicBrainzRecordingMergeConcurrentTrackBindingPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, action := range []string{"delete", "move", "bind"} {
 		for _, commit := range []bool{false, true} {
 			name := action + "_rollback"
@@ -23,10 +25,8 @@ func TestMusicBrainzRecordingMergeConcurrentTrackBindingPostgreSQL(t *testing.T)
 				name = action + "_commit"
 			}
 			t.Run(name, func(t *testing.T) {
-				db := testpostgres.OpenMigrated(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 				track, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 				exec := musicBrainzMergeTestExec(t, ctx, db)
 				var providerTrack, epoch uuid.UUID

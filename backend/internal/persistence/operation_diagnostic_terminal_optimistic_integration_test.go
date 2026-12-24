@@ -9,9 +9,12 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestTerminalOperationDiagnosticConcurrentExecutionChange(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, tc := range []struct {
 		name   string
 		commit bool
@@ -20,7 +23,7 @@ func TestTerminalOperationDiagnosticConcurrentExecutionChange(t *testing.T) {
 		{name: "rolled back newer execution", commit: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newOperationDiagnosticFixture(t)
+			f := seedOperationDiagnostic(t, db)
 			owner := f.find(t, f.stamp, true)
 			f.exec(t, `UPDATE river_job SET metadata='{"output":{"preserved":true},"other":"value"}'::jsonb WHERE id=?`, f.stamp.JobID)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)

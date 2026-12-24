@@ -7,15 +7,17 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
 func pendingPublicationFixture(t *testing.T) (*SetupManagerRepository, context.Context, uuid.UUID, uuid.UUID) {
 	t.Helper()
+	return seedPendingPublication(t, openPublicationExecutionDB(t))
+}
+
+func seedPendingPublication(t *testing.T, db *bun.DB) (*SetupManagerRepository, context.Context, uuid.UUID, uuid.UUID) {
+	t.Helper()
 	ctx := context.Background()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	position, release, track := uuid.New(), uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO local_release(id,title) VALUES (?,'reconciliation')`, release); err != nil {
@@ -41,6 +43,5 @@ func pendingPublicationFixture(t *testing.T) (*SetupManagerRepository, context.C
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { db.Close() })
 	return NewSetupManagerRepository(db), ctx, epoch, position
 }

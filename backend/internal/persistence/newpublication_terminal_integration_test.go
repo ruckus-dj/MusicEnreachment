@@ -80,6 +80,7 @@ func TestRecoverTerminalPublicationJobPostgreSQL(t *testing.T) {
 
 func TestRecoverTerminalPublicationIgnoresMismatchedRiverDeliveryPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, scenario := range []struct {
 		name   string
 		change func(*testing.T, publicationExecutionFixture)
@@ -100,9 +101,8 @@ func TestRecoverTerminalPublicationIgnoresMismatchedRiverDeliveryPostgreSQL(t *t
 		}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			f := newPublicationExecutionFixture(t)
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 			repo := NewSetupManagerRepository(f.db)
 			parent := uuid.New()
 			execTerminalPublicationFixture(t, f, `INSERT INTO publication_reconciliation_request

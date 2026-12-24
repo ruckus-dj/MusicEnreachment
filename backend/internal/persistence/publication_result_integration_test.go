@@ -63,10 +63,11 @@ func preparePublicationResultFixtureFromExecution(t *testing.T, f publicationExe
 }
 
 func TestPublicationSettlementRejectsChangedExecutionPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, target := range []string{"attempt", "River timestamp", "claim"} {
 		t.Run(target, func(t *testing.T) {
-			t.Parallel()
-			f := preparePublicationResultFixture(t)
+			f := preparePublicationResultFixtureWithDatabase(t, db, uuid.NewString())
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			// Pause after CURRENT has been written, but before we consume

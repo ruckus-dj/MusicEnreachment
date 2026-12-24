@@ -52,15 +52,17 @@ func TestMusicBrainzMergeIgnoresReservationAndCardBookkeeping(t *testing.T) {
 }
 
 func TestMusicBrainzRecordingMergeConcurrentEvidencePostgreSQL(t *testing.T) {
+	t.Parallel()
+	// ABA writers restore the shared values but advance revisions across the
+	// source. Run cases serially and seed fresh MBIDs after each writer.
+	db, _, source := openMusicBrainzMergeMatrix(t)
 	for _, evidence := range []string{"generation", "timestamp", "target_issue", "configuration ABA", "source ABA"} {
 		for _, refusal := range []bool{false, true} {
 			for _, commit := range []bool{false, true} {
 				name := fmt.Sprintf("%s/refusal_%t/commit_%t", evidence, refusal, commit)
 				t.Run(name, func(t *testing.T) {
-					db := testpostgres.OpenMigrated(t)
 					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
-					_, source := seedMusicBrainzMergeSource(t, ctx, db)
 					repo := NewProviderCacheRepository(CheckMusicBrainzBindingSQL(t, db))
 					_, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 					var epoch uuid.UUID

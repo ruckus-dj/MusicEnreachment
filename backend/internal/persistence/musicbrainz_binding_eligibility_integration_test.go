@@ -74,9 +74,23 @@ func seedEligibilityCatalog(t *testing.T, db *bun.DB, ctx context.Context) (uuid
 
 func newEligibilityFixture(t *testing.T, kind string) eligibilityFixture {
 	t.Helper()
-	f := eligibilityFixture{db: testpostgres.OpenMigrated(t), ctx: t.Context(), provider: uuid.New(), source: uuid.New(), old: uuid.New(), target: uuid.New(), entity: uuid.New(), local: uuid.New(), kind: kind}
-	f.exec(t, `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, f.provider)
-	f.exec(t, `INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'test','https://example.test','config')`, f.source, f.provider)
+	return openEligibilityMatrix(t).newCase(t, kind)
+}
+
+// Only the provider and source are shared. Each race gets its own eligibility
+// keys and local graph so committed bindings cannot affect later cases.
+func openEligibilityMatrix(t *testing.T) eligibilityFixture {
+	t.Helper()
+	base := eligibilityFixture{db: testpostgres.OpenMigrated(t), ctx: t.Context(), provider: uuid.New(), source: uuid.New()}
+	base.exec(t, `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, base.provider)
+	base.exec(t, `INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity) VALUES (?,?,'test','https://example.test','config')`, base.source, base.provider)
+	return base
+}
+
+func (f eligibilityFixture) newCase(t *testing.T, kind string) eligibilityFixture {
+	t.Helper()
+	f.ctx, f.kind = t.Context(), kind
+	f.old, f.target, f.entity, f.local = uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	f.registry(t, f.old, f.entity)
 	if kind == "artist" {
 		f.exec(t, `INSERT INTO local_artist(id) VALUES (?)`, f.local)
@@ -129,10 +143,12 @@ func (f *eligibilityFixture) trackBinding(t *testing.T) (uuid.UUID, func(bun.IDB
 }
 
 func TestMusicBrainzBindingEligibilityPostgreSQL(t *testing.T) {
+	t.Parallel()
+	matrix := openEligibilityMatrix(t)
 	for _, kind := range []string{"artist", "recording", "release"} {
 		for _, order := range []string{"alias first", "binding first"} {
 			t.Run(kind+"/"+order, func(t *testing.T) {
-				f := newEligibilityFixture(t, kind)
+				f := matrix.newCase(t, kind)
 				if order == "alias first" {
 					if err := f.alias(f.db); err != nil {
 						t.Fatal(err)
@@ -252,6 +268,8 @@ func TestMusicBrainzBindingEligibilityLateReleaseTrackPostgreSQL(t *testing.T) {
 }
 
 func TestMusicBrainzBindingEligibilityConcurrentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	matrix := openEligibilityMatrix(t)
 	for _, kind := range []string{"artist", "recording", "release", "track"} {
 		for _, first := range []string{"alias", "binding"} {
 			for _, finish := range []string{"commit", "rollback"} {
@@ -260,15 +278,15 @@ func TestMusicBrainzBindingEligibilityConcurrentPostgreSQL(t *testing.T) {
 					if kind == "track" {
 						registryKind = "release"
 					}
-					f := newEligibilityFixture(t, registryKind)
+					f := matrix.newCase(t, registryKind)
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					f.ctx = ctx
 					bind := f.bind
 					bindingID := f.entity
 					if kind == "track" {
 						bindingID, bind = f.trackBinding(t)
 					}
-					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-					defer cancel()
-					f.ctx = ctx
 					// Exercise the live FK race itself, not just contention on
 					// the initial insert of a lazily provisioned identity.
 					if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -292,10 +310,6 @@ func TestMusicBrainzBindingEligibilityConcurrentPostgreSQL(t *testing.T) {
 					}
 					if err := tx2.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid2); err != nil {
 						t.Fatal(err)
-					}
-					// Bind after setting the context, because a method value captures f.
-					if kind != "track" {
-						bind = f.bind
 					}
 					initial, competing := f.alias, bind
 					if first == "binding" {

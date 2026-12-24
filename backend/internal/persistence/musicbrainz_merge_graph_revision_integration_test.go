@@ -16,13 +16,12 @@ import (
 )
 
 func TestMusicBrainzArtistMergeConcurrentGraphInsert(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, scenario := range []string{"target_binding", "old_registry", "predecessor", "stale_refusal", "rolled_back_writer"} {
 		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			exec := musicBrainzMergeTestExec(t, ctx, db)
 			old, target, predecessor := uuid.NewString(), uuid.NewString(), uuid.NewString()
 			oldID, targetID, owner := uuid.New(), uuid.New(), uuid.New()

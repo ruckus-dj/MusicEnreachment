@@ -508,6 +508,7 @@ func TestScanPipelineWaitsForAutomaticAlbumCoverSettlement(t *testing.T) {
 
 func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, tc := range []struct {
 		name    string
 		discard bool
@@ -516,9 +517,8 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 		{name: "retained terminal attempt needs manual retry", discard: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			fixture := preparePublicationResultFixture(t)
+			fixture := preparePublicationResultFixtureWithDatabase(t, db, uuid.NewString())
 			repository := NewSetupManagerRepository(fixture.db)
 			inventory := NewSourceInventoryRepository(fixture.db)
 			scan, group, matching := uuid.New(), uuid.New(), uuid.New()

@@ -5,6 +5,7 @@ package persistence
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,19 +20,19 @@ import (
 )
 
 func TestMusicBrainzRecordingMergeAllowsBoundTrackSourceInsertPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, rollback := range []bool{false, true} {
 		name := "commit"
 		if rollback {
 			name = "rollback"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			exec := musicBrainzMergeTestExec(t, ctx, db)
 			track, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
-			variant, association := domain.MediaVariantID{1}, uuid.New()
+			variant, association := domain.MediaVariantID(sha256.Sum256([]byte(t.Name()))), uuid.New()
 			exec(`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES(?,1,now(),'sha256')`, variant)
 			var epoch uuid.UUID
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
@@ -89,16 +90,16 @@ func TestMusicBrainzRecordingMergeAllowsBoundTrackSourceInsertPostgreSQL(t *test
 }
 
 func TestMusicBrainzRecordingMergeDetectsConcurrentEditionAttachmentPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, commitAttachment := range []bool{true, false} {
 		name := "attachment_rollback"
 		if commitAttachment {
 			name = "attachment_commit"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			track, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 			otherRelease, otherTrack, otherPosition, attachment := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			var otherRecording, epoch uuid.UUID
@@ -205,16 +206,16 @@ func TestMusicBrainzRecordingMergeDetectsConcurrentEditionAttachmentPostgreSQL(t
 }
 
 func TestMusicBrainzRecordingMergeDetectsConcurrentRecordingUpdatePostgreSQL(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, commitUpdate := range []bool{true, false} {
 		name := "update_rollback"
 		if commitUpdate {
 			name = "update_commit"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			track, position, owner, merge := seedBoundTrackRecordingMerge(t, ctx, db, source)
 			otherRelease, otherTrack, otherPosition, keeperTrack, keeper := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			var otherRecording, epoch uuid.UUID
@@ -709,6 +710,14 @@ func musicBrainzMergeTestExec(t *testing.T, ctx context.Context, db *bun.DB) fun
 			t.Fatal(err)
 		}
 	}
+}
+
+// Matrix cases share configuration, but seed independent catalog and graph keys.
+func openMusicBrainzMergeMatrix(t *testing.T) (*bun.DB, *ProviderCacheRepository, ProviderSource) {
+	t.Helper()
+	db := testpostgres.OpenMigrated(t)
+	repo, source := seedMusicBrainzMergeSource(t, t.Context(), db)
+	return db, repo, source
 }
 
 func seedMusicBrainzMergeSource(t *testing.T, ctx context.Context, db *bun.DB) (*ProviderCacheRepository, ProviderSource) {

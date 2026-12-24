@@ -9,17 +9,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
 func TestLyricsAdmissionReadsMetadataSnapshotWithoutLockingWriter(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, mode := range []string{"manual", "automatic retry"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			f, _, input, _ := prepareManualLyricsCommitFixture(t)
+			f, _, input, _ := prepareManualLyricsCommitFixtureWithDatabase(t, db, uuid.NewString())
 			req := PublicationAdmission{PositionID: f.guard.ExpectedPositionID, metadataRevision: input.ManualLyrics.ExpectedMetadataRevision}
 			var current TrackPublication
 			if err := f.db.NewSelect().Model(&current).Where("position_id=?", req.PositionID).Scan(ctx); err != nil {

@@ -17,6 +17,10 @@ func publicationProviderTagAuthorityGraph() ProviderGraph {
 	const artistKey = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	const recordingKey = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 	const trackKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	return publicationProviderGraphForKeys(releaseKey, artistKey, recordingKey, trackKey)
+}
+
+func publicationProviderGraphForKeys(releaseKey, artistKey, recordingKey, trackKey string) ProviderGraph {
 	releaseID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:release:"+releaseKey))
 	artistID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+artistKey))
 	recordingID := uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+recordingKey))

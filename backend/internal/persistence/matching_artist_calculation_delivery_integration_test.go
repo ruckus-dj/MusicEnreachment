@@ -71,6 +71,10 @@ func (hook *currentArtistClaimRaceHook) AfterQuery(_ context.Context, event *bun
 }
 
 func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	// All writes target the new run and job. Use the unique job ID as the target generation within the shared group.
+	fixture := newIncomingMatchFixture(t, t.Context(), db)
 	for _, mutation := range []struct {
 		name, query string
 	}{
@@ -85,8 +89,6 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 			}
 			t.Run(name, func(t *testing.T) {
 				ctx := t.Context()
-				db := testpostgres.OpenMigratedWithRiver(t)
-				fixture := newIncomingMatchFixture(t, ctx, db)
 				runID := uuid.New()
 				exec := func(query string, args ...any) {
 					t.Helper()
@@ -110,7 +112,7 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 					runID, runID, runID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.groupingEpoch,
 					fixture.source, evaluation.Provider.ConfigurationIdentity, jobID)
 				exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
-					VALUES (?,?,'not a current input',1)`, runID, fixture.group.ID)
+					VALUES (?,?,'not a current input',?)`, runID, fixture.group.ID, jobID)
 				exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, runID, jobID)
 				exec(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase,revision)
 					VALUES (?,2,'{}',?,'artist_current_calculation',0)`, runID, make([]byte, 32))
@@ -129,8 +131,7 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 				}
 				before := snapshot()
 				hook := &currentArtistClaimRaceHook{db: db.DB, runID: runID, jobID: jobID, query: mutation.query, rollback: rollback}
-				db.AddQueryHook(hook)
-				delivery, err := persistence.NewSetupManagerRepository(db).ClaimCurrentArtistCalculationDelivery(ctx, runID, jobID, 1)
+				delivery, err := persistence.NewSetupManagerRepository(db.WithQueryHook(hook)).ClaimCurrentArtistCalculationDelivery(ctx, runID, jobID, 1)
 				if hook.err != nil || hook.seen != 1 {
 					t.Fatalf("racing writer: phase observations=%d err=%v (route must not lock observed rows)", hook.seen, hook.err)
 				}

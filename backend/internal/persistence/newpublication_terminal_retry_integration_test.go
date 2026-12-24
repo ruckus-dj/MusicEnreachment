@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -79,6 +80,8 @@ func TestRetryFailedPublicationRollsBackRiverRearm(t *testing.T) {
 }
 
 func TestPublicationRetryRiverCASRejectsChangedTerminalExecution(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, change := range []struct {
 		name string
 		set  string
@@ -92,7 +95,7 @@ func TestPublicationRetryRiverCASRejectsChangedTerminalExecution(t *testing.T) {
 	} {
 		t.Run(change.name, func(t *testing.T) {
 			ctx := t.Context()
-			f := newPublicationExecutionFixture(t)
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 			if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',attempted_at=now(),finalized_at=now()
 				WHERE id=?`, f.guard.RiverJobID); err != nil {
 				t.Fatal(err)
@@ -205,6 +208,8 @@ func TestPublicationRetryDoesNotWaitForPositionMetadataWriter(t *testing.T) {
 }
 
 func TestPublicationRetryRegisteredDeliveryShapes(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, tc := range []struct {
 		name, kind, queue, args string
 		lyrics                  bool
@@ -218,7 +223,7 @@ func TestPublicationRetryRegisteredDeliveryShapes(t *testing.T) {
 		{name: "wrong args", kind: "publish_track_v1", queue: publication.PreparationQueue, args: "invalid", lyrics: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newPublicationExecutionFixture(t)
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 			ctx := context.Background()
 			argsID := f.guard.OperationID.String()
 			if tc.args != "valid" {

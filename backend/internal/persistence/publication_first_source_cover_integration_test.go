@@ -18,6 +18,12 @@ import (
 )
 
 func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
+	provider := uuid.New()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider); err != nil {
+		t.Fatal(err)
+	}
 	for _, scenario := range []struct {
 		name        string
 		fallback    bool
@@ -33,9 +39,8 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
 			release := seedReleaseCoverRelease(t, db, ctx)
-			provider, providerRelease, edition, track := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			providerRelease, edition, track := uuid.New(), uuid.New(), uuid.New()
 			data := releaseCoverPNG(t)
 			digest := sha256.Sum256(data)
 			exec := func(query string, args ...any) {
@@ -44,7 +49,6 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
 			exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Edition')`, providerRelease, provider, edition.String())
 			exec(`INSERT INTO release_publication_cover(release_id) VALUES (?)`, release)
 			bind := func(ctx context.Context) error {

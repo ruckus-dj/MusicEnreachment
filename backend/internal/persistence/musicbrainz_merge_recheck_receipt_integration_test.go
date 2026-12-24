@@ -12,13 +12,14 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// Enable only after matching-recheck execution no longer depends on live bindings.
-// The current receipt veto deliberately prevents these merges.
 func TestMusicBrainzRecordingMergePreservesPendingRecheckReceiptPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
+	repo, provider := seedMusicBrainzMergeSource(t, t.Context(), db)
 	for _, endpoint := range []string{"predecessor", "destination"} {
 		t.Run(endpoint, func(t *testing.T) {
 			ctx := t.Context()
-			f := preparePublicationResultFixture(t)
+			f := preparePublicationResultFixtureWithDatabase(t, db, endpoint)
 			root := t.TempDir()
 			old, claim, source, result := seedMatchingRecheckMove(t, f, root, false)
 			recheck := seedMatchingRecheckBatch(t, f.db, source)
@@ -38,7 +39,6 @@ func TestMusicBrainzRecordingMergePreservesPendingRecheckReceiptPostgreSQL(t *te
 			}); err != nil {
 				t.Fatal(err)
 			}
-			repo, provider := seedMusicBrainzMergeSource(t, ctx, f.db)
 			merge := seedMusicBrainzRecordingMerge(t, ctx, f.db, provider, owner)
 			if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 				return NewSetupManagerRepository(f.db).RequestPublicationReconciliationWith(ctx, tx, f.guard.Epoch, []uuid.UUID{position}, []string{publicationBindingChangeScope})

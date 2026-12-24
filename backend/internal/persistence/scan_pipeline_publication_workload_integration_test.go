@@ -13,9 +13,30 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestScanPipelinePublicationWorkloadCountsExactPositions(t *testing.T) {
+func TestScanPipelinePublicationWorkload(t *testing.T) {
 	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+	db := openPublicationExecutionDB(t)
+	for _, scenario := range []struct {
+		name  string
+		check func(*testing.T, publicationWorkloadFixture)
+	}{
+		{"WorkloadCountsExactPositions", checkWorkloadCountsExactPositions},
+		{"WorkloadRequiresAClaimOrAnExactGrant", checkWorkloadRequiresAClaimOrAnExactGrant},
+		{"WorkloadReconciliationUsesScanGeneration", checkWorkloadReconciliationUsesScanGeneration},
+		{"RetryCountsPositionsAndFindsScopedChild", checkRetryCountsPositionsAndFindsScopedChild},
+		{"RetryCountsOnlyAlbumOwners", checkRetryCountsOnlyAlbumOwners},
+		{"RetryUsesSelectedOwnerBeforeFiltering", checkRetryUsesSelectedOwnerBeforeFiltering},
+		{"RetryPreservesScheduleAndRequiresPriorDelivery", checkRetryPreservesScheduleAndRequiresPriorDelivery},
+		{"RetryIgnoresUnscopedAndManualDeliveries", checkRetryIgnoresUnscopedAndManualDeliveries},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			execution := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
+			scenario.check(t, seedPublicationWorkload(t, execution))
+		})
+	}
+}
+
+func checkWorkloadCountsExactPositions(t *testing.T, f publicationWorkloadFixture) {
 	pos := f.positions
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
 	f.claim()
@@ -87,9 +108,7 @@ func TestScanPipelinePublicationWorkloadCountsExactPositions(t *testing.T) {
 	f.check(1, want, false)
 }
 
-func TestScanPipelinePublicationWorkloadRequiresAClaimOrAnExactGrant(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkWorkloadRequiresAClaimOrAnExactGrant(t *testing.T, f publicationWorkloadFixture) {
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
 	f.exec(`UPDATE operation SET state='running' WHERE id=?`, f.guard.OperationID)
 	f.check(1, ScanPipelineWorkload{Blocked: 1}, false)
@@ -122,9 +141,7 @@ func TestScanPipelinePublicationWorkloadRequiresAClaimOrAnExactGrant(t *testing.
 	f.check(1, ScanPipelineWorkload{Blocked: 1}, true)
 }
 
-func TestScanPipelinePublicationWorkloadReconciliationUsesScanGeneration(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkWorkloadReconciliationUsesScanGeneration(t *testing.T, f publicationWorkloadFixture) {
 	for _, position := range f.positions[:2] {
 		f.exec(`INSERT INTO scan_pipeline_publication_request(parent_operation_id,output_epoch,position_id,generation)
 			VALUES (?,?,?,2),(?,?,?,3)`, f.parent, f.guard.Epoch, position, f.parent, f.guard.Epoch, position)
@@ -145,13 +162,11 @@ func TestScanPipelinePublicationWorkloadReconciliationUsesScanGeneration(t *test
 
 	f.exec(`UPDATE publication_reconciliation_dirty_scope SET generation=2 WHERE position_id=?`, f.positions[1])
 	f.check(1, ScanPipelineWorkload{Ready: 1, Blocked: 1}, false)
-	f.exec(`UPDATE scan_pipeline_publication_request SET settled_at=now() WHERE generation=3`)
+	f.exec(`UPDATE scan_pipeline_publication_request SET settled_at=now() WHERE parent_operation_id=? AND generation=3`, f.parent)
 	f.check(1, ScanPipelineWorkload{Ready: 1}, false)
 }
 
-func TestScanPipelinePublicationRetryCountsPositionsAndFindsScopedChild(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkRetryCountsPositionsAndFindsScopedChild(t *testing.T, f publicationWorkloadFixture) {
 	pos := f.positions
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
 	f.claim()
@@ -193,9 +208,7 @@ func TestScanPipelinePublicationRetryCountsPositionsAndFindsScopedChild(t *testi
 	}
 }
 
-func TestScanPipelinePublicationRetryCountsOnlyAlbumOwners(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkRetryCountsOnlyAlbumOwners(t *testing.T, f publicationWorkloadFixture) {
 	pos := f.positions
 	album := f.album(pos[:4]...)
 	cover := f.coverJob(album, pos[0])
@@ -219,9 +232,7 @@ func TestScanPipelinePublicationRetryCountsOnlyAlbumOwners(t *testing.T) {
 	f.checkRetry(2, lyrics, "automatic_album_first_lyrics_v1", nearest, "network_error")
 }
 
-func TestScanPipelinePublicationRetryUsesSelectedOwnerBeforeFiltering(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkRetryUsesSelectedOwnerBeforeFiltering(t *testing.T, f publicationWorkloadFixture) {
 	position := f.positions[0]
 	album := f.album(position)
 	child := f.positionJob(album, position)
@@ -267,9 +278,7 @@ func TestScanPipelinePublicationRetryUsesSelectedOwnerBeforeFiltering(t *testing
 	f.checkRetry(1, planner, "publication_auto_album_v1", f.asOf.Add(time.Minute), "http_status")
 }
 
-func TestScanPipelinePublicationRetryPreservesScheduleAndRequiresPriorDelivery(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkRetryPreservesScheduleAndRequiresPriorDelivery(t *testing.T, f publicationWorkloadFixture) {
 	f.exec(`INSERT INTO scan_pipeline_publication VALUES (?,?)`, f.parent, f.guard.OperationID)
 	f.claim()
 	job := f.guard.RiverJobID
@@ -303,9 +312,7 @@ func TestScanPipelinePublicationRetryPreservesScheduleAndRequiresPriorDelivery(t
 	f.checkRetry(0, 0, "", time.Time{}, "")
 }
 
-func TestScanPipelinePublicationRetryIgnoresUnscopedAndManualDeliveries(t *testing.T) {
-	t.Parallel()
-	f := newPublicationWorkloadFixture(t)
+func checkRetryIgnoresUnscopedAndManualDeliveries(t *testing.T, f publicationWorkloadFixture) {
 	pos := f.positions
 	next := f.asOf.Add(time.Hour)
 
@@ -350,7 +357,11 @@ type publicationWorkloadFixture struct {
 
 func newPublicationWorkloadFixture(t *testing.T) publicationWorkloadFixture {
 	t.Helper()
-	execution := newPublicationExecutionFixture(t)
+	return seedPublicationWorkload(t, newPublicationExecutionFixture(t))
+}
+
+func seedPublicationWorkload(t *testing.T, execution publicationExecutionFixture) publicationWorkloadFixture {
+	t.Helper()
 	f := publicationWorkloadFixture{t: t, db: execution.db, guard: execution.guard, asOf: time.Now().UTC().Truncate(time.Microsecond),
 		scan: uuid.New(), parent: uuid.New(), positions: []uuid.UUID{execution.guard.ExpectedPositionID}}
 	group, otherGroup := uuid.New(), uuid.New()

@@ -10,6 +10,8 @@ import (
 )
 
 func TestPublicationOperationReactivationRequiresMatchingOwner(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	tests := []struct {
 		name        string
 		cleanup     bool
@@ -27,9 +29,8 @@ func TestPublicationOperationReactivationRequiresMatchingOwner(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			f := newPublicationExecutionFixture(t)
+			f := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
 			repository := NewSetupManagerRepository(f.db)
 			id := f.guard.OperationID
 			exec := func(query string, args ...any) {

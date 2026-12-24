@@ -16,7 +16,7 @@ import (
 )
 
 func TestFirstCoverDispatchFinishesOnlyExactExecutionPostgreSQL(t *testing.T) {
-	f, library, album := newCoverFactWakeFixture(t)
+	f, library, album := newCoverFactWakeFixture(t, newPublicationWorkloadFixture(t))
 	ctx := t.Context()
 	args := AutomaticAlbumFirstCoverArgs{
 		ApplyOperationID: album.ApplyOperationID, Delivery: album.Delivery, ReleaseID: f.release,
@@ -62,7 +62,7 @@ func TestFirstCoverDispatchFinishesOnlyExactExecutionPostgreSQL(t *testing.T) {
 }
 
 func TestCoverFactWakeExcludesIneligibleJobsPostgreSQL(t *testing.T) {
-	f, library, args := newCoverFactWakeFixture(t)
+	f, library, args := newCoverFactWakeFixture(t, newPublicationWorkloadFixture(t))
 	ctx := t.Context()
 	encoded := string(mustJSON(args))
 	f.exec(`INSERT INTO river_job(kind,queue,args,state,attempt,attempted_at,scheduled_at)
@@ -120,7 +120,7 @@ func TestCoverFactWakeExcludesIneligibleJobsPostgreSQL(t *testing.T) {
 }
 
 func TestCoverFactWakeConcurrentClaimAndRollbackPostgreSQL(t *testing.T) {
-	f, library, args := newCoverFactWakeFixture(t)
+	f, library, args := newCoverFactWakeFixture(t, newPublicationWorkloadFixture(t))
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	wake := func(tx bun.Tx) error {
@@ -244,6 +244,8 @@ func TestCoverFactWakeConcurrentClaimAndRollbackPostgreSQL(t *testing.T) {
 }
 
 func TestCoverFactWakeFollowsReturnedDeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, scenario := range []struct {
 		name              string
 		started, noDemand bool
@@ -255,14 +257,15 @@ func TestCoverFactWakeFollowsReturnedDeliveryPostgreSQL(t *testing.T) {
 		{name: "no scan still wakes a visible returned demand", started: true, noScan: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			testCoverFactWakeFollowsReturnedDelivery(t, scenario.started, scenario.noDemand, scenario.noScan)
+			execution := newPublicationExecutionFixtureWithDatabase(t, db, uuid.NewString())
+			testCoverFactWakeFollowsReturnedDelivery(t, seedPublicationWorkload(t, execution), scenario.started, scenario.noDemand, scenario.noScan)
 		})
 	}
 }
 
-func testCoverFactWakeFollowsReturnedDelivery(t *testing.T, started, noDemand, noScan bool) {
+func testCoverFactWakeFollowsReturnedDelivery(t *testing.T, workload publicationWorkloadFixture, started, noDemand, noScan bool) {
 	t.Helper()
-	f, library, args := newCoverFactWakeFixture(t)
+	f, library, args := newCoverFactWakeFixture(t, workload)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	key := automaticFirstCoverDemandKey{releaseID: f.release}
@@ -374,9 +377,8 @@ func waitCoverFactWakeBlocked(t *testing.T, ctx context.Context, db *bun.DB, pid
 	}
 }
 
-func newCoverFactWakeFixture(t *testing.T) (publicationWorkloadFixture, *LibraryRepository, PublicationAutoAlbumArgs) {
+func newCoverFactWakeFixture(t *testing.T, f publicationWorkloadFixture) (publicationWorkloadFixture, *LibraryRepository, PublicationAutoAlbumArgs) {
 	t.Helper()
-	f := newPublicationWorkloadFixture(t)
 	album := f.album(f.positions...)
 	f.exec(`INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id)
 		VALUES (?,?,?,?)`, album.parent, album.delivery, f.positions[0], uuid.New())

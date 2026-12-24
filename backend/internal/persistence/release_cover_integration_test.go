@@ -20,9 +20,16 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestFirstPublicationCoverAbsenceDoesNotBlockSelectionPostgreSQL(t *testing.T) {
+func TestReleaseCoverPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
+	t.Run("FirstPublicationCoverAbsenceDoesNotBlockSelection", func(t *testing.T) { checkFirstPublicationCoverAbsenceDoesNotBlockSelection(t, db) })
+	t.Run("ReleaseCoverAuthorityCASAndManualPendingIsolation", func(t *testing.T) { checkReleaseCoverAuthorityCASAndManualPendingIsolation(t, db) })
+	t.Run("ReadSelectedReleaseCoverSkipsPendingAndMissingRelease", func(t *testing.T) { checkReadSelectedReleaseCoverSkipsPendingAndMissingRelease(t, db) })
+	t.Run("ReleaseCoverAuthorityRejectsPartialImageTuples", func(t *testing.T) { checkReleaseCoverAuthorityRejectsPartialImageTuples(t, db) })
+}
+
+func checkFirstPublicationCoverAbsenceDoesNotBlockSelection(t *testing.T, db *bun.DB) {
 	ctx := t.Context()
 	releaseID := seedReleaseCoverRelease(t, db, ctx)
 	otherReleaseID := seedReleaseCoverRelease(t, db, ctx)
@@ -75,8 +82,7 @@ func TestFirstPublicationCoverAbsenceDoesNotBlockSelectionPostgreSQL(t *testing.
 	}
 }
 
-func TestReleaseCoverAuthorityCASAndManualPendingIsolationPostgreSQL(t *testing.T) {
-	db := testpostgres.OpenMigratedWithRiver(t)
+func checkReleaseCoverAuthorityCASAndManualPendingIsolation(t *testing.T, db *bun.DB) {
 	ctx := context.Background()
 	releaseID := seedReleaseCoverRelease(t, db, ctx)
 	repository := NewLibraryRepository(db)
@@ -165,8 +171,7 @@ func TestReleaseCoverAuthorityCASAndManualPendingIsolationPostgreSQL(t *testing.
 	}
 }
 
-func TestReadSelectedReleaseCoverSkipsPendingAndMissingReleasePostgreSQL(t *testing.T) {
-	db := testpostgres.OpenMigratedWithRiver(t)
+func checkReadSelectedReleaseCoverSkipsPendingAndMissingRelease(t *testing.T, db *bun.DB) {
 	ctx := context.Background()
 	repository := NewLibraryRepository(db)
 	releaseID := seedReleaseCoverRelease(t, db, ctx)
@@ -254,8 +259,7 @@ func TestReleaseCoverImageValidationRequiresDecodableMatchingMIME(t *testing.T) 
 	}
 }
 
-func TestReleaseCoverAuthorityRejectsPartialImageTuplesPostgreSQL(t *testing.T) {
-	db := testpostgres.OpenMigratedWithRiver(t)
+func checkReleaseCoverAuthorityRejectsPartialImageTuples(t *testing.T, db *bun.DB) {
 	ctx := context.Background()
 	data := releaseCoverPNG(t)
 	digest := sha256.Sum256(data)
