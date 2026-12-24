@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 
+	mb "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -138,6 +139,7 @@ func (row comparison) prepare() (*service.IdentificationTrial, string) {
 	if !row.Complete || row.Additional == nil || !row.Lookup.valid() || !row.Expansion.valid() {
 		return nil, "incomplete_search"
 	}
+	var ids mb.TrialIDs
 	seen := map[string]bool{}
 	for _, result := range row.Identification {
 		if _, ok := c.A[result.FileID]; !ok || seen[result.FileID] || result.Source != c.Versions[result.FileID] {
@@ -145,6 +147,14 @@ func (row comparison) prepare() (*service.IdentificationTrial, string) {
 		}
 		switch result.State {
 		case domain.IdentificationReady:
+			for _, hit := range result.Candidates {
+				if hit.Score != nil && !(*hit.Score >= 0 && *hit.Score <= 1) {
+					return nil, "identification_invalid"
+				}
+				if err := ids.Add(hit.RecordingIDs, hit.ReleaseIDs); err != nil {
+					return nil, "identification_invalid"
+				}
+			}
 		case domain.IdentificationPending, domain.IdentificationCancelled, domain.IdentificationFailed, domain.IdentificationSkipped:
 			return nil, "identification_" + string(result.State)
 		default:

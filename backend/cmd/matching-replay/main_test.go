@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -234,6 +236,28 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 		if got.Applied != 2 || got.Fallback != 1 || got.Mixed != 1 || got.SplitAssignments != 1 || got.Changes["A>AFirstPass"].Lost != 1 || *got.Changes["AFirstPass>B"] != (changes{}) {
 			t.Fatalf("unexpected split counts: %s", &out)
 		}
+		// A second full edition leaves one file for terminal review.
+		split := row.Control
+		split.A = maps.Clone(split.A)
+		split.Versions = maps.Clone(split.Versions)
+		split.Input.Sources = slices.Clone(split.Input.Sources)
+		for _, id := range []string{"d", "e"} {
+			src := split.Input.Sources[0]
+			src.ID = id
+			split.Input.Sources = append(split.Input.Sources, src)
+			split.Versions[id] = split.Versions["a"]
+		}
+		track := split.Input.Fallback[1][0].Positions[0]
+		other := split.A["b"]
+		other.Selected = &assignment{Edition: other.Selected.Edition, Recording: track.RecordingMBID, Medium: track.Medium, Ordinal: track.Ordinal}
+		split.A["d"] = other
+		for pass, want := range map[int]int{0: 1, 1: 0, 2: 0} {
+			split.A["e"] = observation{Pass: pass, Reason: "review", Apply: "none", Publish: "none"}
+			out.Reset()
+			if code := runSeal(marshal(split), &out); code != want || (code != 0 && out.Len() != 0) {
+				t.Fatalf("review pass %d: seal exit %d", pass, code)
+			}
+		}
 		// Disjoint folders allow copies on one position only without a remainder.
 		row.Control.Input.Sources[2].Folders = []string{"y"}
 		second := row.Control.A["c"]
@@ -265,6 +289,19 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 			}
 		}
 	}
+	invalidID := []domain.ExternalID{{Namespace: "musicbrainz", ID: "bad"}}
+	saved := row.Identification[0].Candidates
+	for _, hit := range []domain.IdentificationCandidate{{Score: new(2.0)}, {RecordingIDs: invalidID}, {ReleaseIDs: invalidID}} {
+		row.Identification[0].Candidates = []domain.IdentificationCandidate{hit}
+		unsealed := row
+		unsealed.PreparedSeal = ""
+		out.Reset()
+		if runFreeze(marshal(unsealed), &out) != 1 || out.Len() != 0 {
+			t.Fatalf("froze invalid hit: %+v", hit)
+		}
+		excluded("identification_invalid")
+	}
+	row.Identification[0].Candidates = saved
 	row.AdditionalCounts[row.Additional[0].ID] = 3
 	excluded("additional_cards")
 	row.AdditionalCounts[row.Additional[0].ID] = 2

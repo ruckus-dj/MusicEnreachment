@@ -174,9 +174,11 @@ func (c control) valid() bool {
 		folder   string
 	}
 	occupied := map[slot]string{}
+	lastPass := 0
 	for _, src := range in.Sources {
 		v := c.Versions[src.ID]
 		a := c.A[src.ID]
+		lastPass = max(lastPass, a.Pass)
 		if !digestValid(v.SHA256) || v.Version == "" || v.AcceptedProbe == "" || !a.valid(v, stages) {
 			return false
 		}
@@ -212,6 +214,10 @@ func (c control) valid() bool {
 		}
 	}
 	for _, a := range c.A {
+		// The whole remainder advances together until the final pass.
+		if a.Selected == nil && a.Pass != lastPass {
+			return false
+		}
 		if a.Reason == "no_candidates" && len(trial.Text) > 0 && a.Pass == 0 {
 			return false
 		}
