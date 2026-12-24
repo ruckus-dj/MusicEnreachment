@@ -47,10 +47,7 @@ export function libraryFilterAxes(
   };
 }
 
-/**
- * Reads `#/library`, including legacy `filter`/`page` links. Explicit axes
- * and offsets take precedence even when malformed. Other routes return undefined.
- */
+/** Reads the library list query. Other routes return undefined. */
 export function parseLibraryListRoute(
   route: string,
 ): LibraryListQuery | undefined {
@@ -65,13 +62,7 @@ export function parseLibraryListRoute(
   const requestedAvailability = params.get(
     "availability",
   ) as LibraryAvailabilityFilter | null;
-  const legacyAxes = libraryFilterAxes(
-    params.has("publication") || params.has("availability")
-      ? null
-      : params.get("filter"),
-  );
   const requestedOffset = Number(params.get("offset") ?? 0);
-  const requestedPage = Number(params.get("page") ?? 0);
   return {
     view:
       requestedView && views.has(requestedView)
@@ -81,17 +72,14 @@ export function parseLibraryListRoute(
     publication:
       requestedPublication && publications.has(requestedPublication)
         ? requestedPublication
-        : legacyAxes.publication,
+        : defaultLibraryListQuery.publication,
     availability:
       requestedAvailability && availabilities.has(requestedAvailability)
         ? requestedAvailability
-        : legacyAxes.availability,
-    offset: params.has("offset")
-      ? Number.isSafeInteger(requestedOffset) && requestedOffset > 0
+        : defaultLibraryListQuery.availability,
+    offset:
+      Number.isSafeInteger(requestedOffset) && requestedOffset > 0
         ? requestedOffset
-        : defaultLibraryListQuery.offset
-      : Number.isSafeInteger(requestedPage) && requestedPage > 0
-        ? (requestedPage - 1) * LIBRARY_PAGE_SIZE
         : defaultLibraryListQuery.offset,
   };
 }

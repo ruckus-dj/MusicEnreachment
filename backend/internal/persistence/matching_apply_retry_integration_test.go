@@ -40,6 +40,9 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	header, _ := mustIncomingMatchResult(t, ctx, candidates, fixture.group.ID)
+	if header.ResultKind != persistence.MatchingProviderFencedResultKind {
+		t.Fatalf("replacement result_kind = %q, want %q", header.ResultKind, persistence.MatchingProviderFencedResultKind)
+	}
 	witness, err := json.Marshal(persistence.CurrentArtistInputV1{
 		ReleaseIDs: fixture.releaseKeys, ActiveGroupRevision: fixture.group.Revision,
 		TargetSHA256: strings.Repeat("a", 64), EffectiveGraphSHA256: strings.Repeat("b", 64),

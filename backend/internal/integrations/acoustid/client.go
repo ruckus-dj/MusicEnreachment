@@ -382,26 +382,6 @@ func LookupDuration(savedReportedDuration float64) (int, bool) {
 	return duration, duration > 0
 }
 
-// MaxScoreForRecording is a projection over one file's ordered lookup results.
-// Missing scores remain nil; an actual zero remains a non-nil zero.
-func MaxScoreForRecording(result LookupResult, recordingID string) *float64 {
-	var maximum *float64
-	for _, match := range result.Matches {
-		contains := false
-		for _, id := range match.RecordingIDs {
-			if strings.EqualFold(id, recordingID) {
-				contains = true
-				break
-			}
-		}
-		if contains && match.Score != nil && (maximum == nil || *match.Score > *maximum) {
-			score := *match.Score
-			maximum = &score
-		}
-	}
-	return maximum
-}
-
 func scrubCredentialEcho(data []byte, secret string) (json.RawMessage, error) {
 	var value any
 	if err := json.Unmarshal(data, &value); err != nil {

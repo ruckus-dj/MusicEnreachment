@@ -62,7 +62,6 @@ export type Assignment = {
   confidence: string | null;
   providerTrackId: string | null;
   included: boolean;
-  fileId?: string | null;
 };
 function automaticPairScore(
   assignment: Assignment | undefined,
@@ -168,12 +167,10 @@ export const normalized = (value: unknown) =>
     .toLocaleLowerCase()
     .replace(/\s+/g, " ")
     .trim();
-export const sourceIds = (assignment?: Partial<Assignment> | null) =>
-  assignment?.sourceIds ?? (assignment?.fileId ? [assignment.fileId] : []);
-export const selectedSourceId = (assignment?: Partial<Assignment> | null) =>
-  assignment && Object.hasOwn(assignment, "selectedSourceId")
-    ? (assignment.selectedSourceId ?? null)
-    : (assignment?.fileId ?? null);
+export const sourceIds = (assignment?: Assignment | null) =>
+  assignment?.sourceIds ?? [];
+export const selectedSourceId = (assignment?: Assignment | null) =>
+  assignment?.selectedSourceId ?? null;
 export const usableFile = (file?: SourceFile) =>
   Boolean(file?.available && file.locations?.length);
 

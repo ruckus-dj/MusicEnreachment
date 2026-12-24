@@ -22,16 +22,16 @@ func TestIsCompoundDiscographyOperation(t *testing.T) {
 	key := artistDiscographyCacheKey(artist)
 	base := persistence.Operation{Kind: artistDiscographyOperationKind, ProviderSourceID: &source,
 		ProviderConfigurationIdentity: &identity, ProviderCacheKey: &key,
-		InputSnapshot: []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true}`)}
+		InputSnapshot: []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":100}`)}
 	for _, tc := range []struct {
 		name   string
 		mutate func(*persistence.Operation)
 		want   bool
 	}{
 		{name: "compound", mutate: func(*persistence.Operation) {}, want: true},
-		{name: "compound page size", mutate: func(op *persistence.Operation) {
-			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":100}`)
-		}, want: true},
+		{name: "missing page size", mutate: func(op *persistence.Operation) {
+			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true}`)
+		}},
 		{name: "invalid limit", mutate: func(op *persistence.Operation) {
 			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":99}`)
 		}},
@@ -49,10 +49,10 @@ func TestIsCompoundDiscographyOperation(t *testing.T) {
 			op.ProviderCacheKey = &wrong
 		}},
 		{name: "compound with page offset", mutate: func(op *persistence.Operation) {
-			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"offset":100}`)
+			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":100,"offset":100}`)
 		}},
 		{name: "unknown intent field", mutate: func(op *persistence.Operation) {
-			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"extra":true}`)
+			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":100,"extra":true}`)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

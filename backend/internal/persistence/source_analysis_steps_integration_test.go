@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -392,42 +393,107 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 	repository := persistence.NewSourceInventoryRepository(database)
 	client := openScanEnqueueRiver(t, database)
 	root := createInventoryRoot(t, ctx, repository, canonicalAnalysisRootPath(t, "probe-cache-sha-first"))
-	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 4096, probeMtime())
+	copies := []struct {
+		path, duration string
+		age            time.Duration
+	}{
+		{"album/track.flac", "210", time.Second},
+		{"copy/track.flac", "180", 0},
+		{"late/track.flac", "210", 2 * time.Second},
+	}
 	establishInventory(t, ctx, database, root)
-	work := normalizedWork(t, ctx, repository, root, location, true,
-		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
-		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
-	)
 	probeTool := insertVerifiedAnalysisTool(t, ctx, database, "ffmpeg", "ffprobe", "7.1.2", "ffprobe version 7.1.2")
-	fixture := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, []persistence.SourceAnalysisToolSelection{probeTool})
-	operation := fixture.operation
-	jobID := *operation.RiverJobID
-
-	digest := make([]byte, 32)
-	digest[0] = 0x91
-	if _, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
-		WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
-		JobID: jobID, StepAttempt: fixture.claim(persistence.SourceStepSHA256), SHA256: digest,
-		CalculatedAt: time.Now().UTC().Truncate(time.Microsecond), Algorithm: "SHA-256",
-	}); err != nil {
-		t.Fatalf("apply SHA-256: %v", err)
+	digest := sha256.Sum256([]byte("probe-cache-sha-first"))
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	var audio persistence.PublicationAudioInput
+	var probes []persistence.SourceProbeApply
+	// All copies miss before any worker publishes its probe. The oldest finishes last.
+	for i, file := range copies {
+		location := insertAnalysisLocation(t, ctx, database, root.ID, file.path, 4096, probeMtime())
+		steps := []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}, {Step: persistence.SourceStepProbe, State: "pending"}}
+		if i == 1 {
+			steps = append(steps, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
+		}
+		work := normalizedWork(t, ctx, repository, root, location, true, steps...)
+		fixture := newAnalysisStepFixture(t, ctx, database, repository, client, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, false, []persistence.SourceAnalysisToolSelection{probeTool})
+		op := fixture.operation
+		variant, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
+			WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+			StepAttempt: fixture.claim(persistence.SourceStepSHA256), SHA256: digest[:], CalculatedAt: now.Add(-time.Minute), Algorithm: "SHA-256",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			metadata, err := repository.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
+				WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+				StepAttempt: fixture.claim(persistence.SourceStepMetadata), ObservedTags: json.RawMessage(`{"TITLE":["Track"],"ARTIST":["Artist"]}`),
+				Provenance: json.RawMessage(`{"source":"test"}`), ObservedAt: now,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			audio = persistence.PublicationAudioInput{RootID: root.ID, ConfiguredRootPath: root.ConfiguredPath, WorkID: work.ID, LocationID: location.ID, MediaVariantID: variant.ID,
+				AnalysedMetadata: &persistence.PublicationAnalysedMetadata{MetadataResultID: metadata.ID}}
+		}
+		probe := persistence.SourceProbeApply{
+			WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID,
+			StepAttempt: fixture.claim(persistence.SourceStepProbe), SizeBytes: location.SizeBytes,
+			AnalysisPolicy: persistence.SourceAnalysisPolicyVersion, FFProbeVersion: "7.1.2",
+			FFProbeJSON:  json.RawMessage(`{"format":{"format_name":"flac","duration":"` + file.duration + `"},"streams":[{"index":1,"codec_type":"audio","codec_name":"flac","channels":2,"bits_per_raw_sample":"16"}]}`),
+			ObservedTags: json.RawMessage(`{}`), InspectedAt: now.Add(-file.age), AudioStreamCount: 1,
+		}
+		if _, hit, err := repository.LookupSourceProbe(ctx, digest, probe.FFProbeVersion, probe.AnalysisPolicy); err != nil || hit {
+			t.Fatalf("initial probe lookup %d = %v, %v", i, hit, err)
+		}
+		probes = append(probes, probe)
 	}
-	probe := persistence.SourceProbeApply{
-		WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
-		JobID: jobID, StepAttempt: fixture.claim(persistence.SourceStepProbe), SizeBytes: location.SizeBytes,
-		AnalysisPolicy: persistence.SourceAnalysisPolicyVersion, FFProbeVersion: "7.1.2",
-		FFProbeJSON:  json.RawMessage(`{"format":{"format_name":"flac"}}`),
-		ObservedTags: json.RawMessage(`{"ARTIST":["fixture"]}`), InspectedAt: time.Now().UTC().Truncate(time.Microsecond), AudioStreamCount: 1,
+	var first uuid.UUID
+	for i, probe := range probes {
+		selected, err := repository.ApplySourceProbe(ctx, probe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			first = selected.ID
+		}
+		if i == 1 {
+			audio.ProbeResultID = selected.ID
+			if first == selected.ID {
+				t.Fatal("second work did not select its own observation")
+			}
+			stale := probe
+			stale.StepAttempt++
+			if _, err := repository.ApplySourceProbe(ctx, stale); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+				t.Fatalf("unexpected attempt accepted: %v", err)
+			}
+		}
+		cached, hit, err := repository.LookupSourceProbe(ctx, digest, probe.FFProbeVersion, probe.AnalysisPolicy)
+		if err != nil || !hit || cached.ID != first {
+			t.Fatalf("cache after apply %d = %+v, %v, %v; want first observation %s", i, cached, hit, err, first)
+		}
+		t.Logf("work %d selected %s, cache %s", i, selected.ID, cached.ID)
+		if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, probe.OperationID, "succeeded", "probe", ""); err != nil {
+			t.Fatal(err)
+		}
 	}
-	selected, err := repository.ApplySourceProbe(ctx, probe)
-	if err != nil {
-		t.Fatalf("apply probe: %v", err)
+	before, after := persistence.PublicationCapturesAcrossRootRemoval(t, database, audio, digest, int64(len(copies)))
+	length := int64(180000)
+	position := catalogdb.MatchingReleaseTrack{ID: uuid.New(), RecordingProviderKey: "track", RecordingTitle: "Track", ReleaseLengthMS: &length}
+	provider := persistence.PublicationProviderTagContext{Position: position, Release: catalogdb.MatchingRelease{
+		ProviderKey: "release", Name: "Album", Tracks: []catalogdb.MatchingReleaseTrack{position},
+	}}
+	score := func(capture persistence.IncomingGroupingCapture) float64 {
+		t.Helper()
+		value, err := service.ScorePublicationMatchingCapture(capture, provider)
+		if err != nil || value == nil {
+			t.Fatalf("score capture: %v, %v", value, err)
+		}
+		t.Logf("probe %v confidence %.10f", capture.ProbeWinner, *value)
+		return *value
 	}
-	var lookupDigest [sha256.Size]byte
-	copy(lookupDigest[:], digest)
-	cached, found, err := repository.LookupSourceProbe(ctx, lookupDigest, probe.FFProbeVersion, probe.AnalysisPolicy)
-	if err != nil || !found || cached.ID != selected.ID {
-		t.Fatalf("probe cache after SHA-first apply = %+v, %v, %v; want selected result %s", cached, found, err, selected.ID)
+	if live, rewrite := score(before), score(after); live != rewrite {
+		t.Errorf("confidence changed after removal: %v -> %v", live, rewrite)
 	}
 }
 
@@ -524,8 +590,8 @@ func runSourceFingerprintSelectionCleanupAfterReruns(t *testing.T, database *bun
 	if err := repository.DeleteSourceRoot(ctx, root.ID, root.ConfiguredPath, 1); err != nil {
 		t.Fatalf("delete root: %v", err)
 	}
-	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, secondID).Scan(ctx, &exists); err != nil || exists {
-		t.Fatalf("root deletion retained unreferenced fingerprint: exists=%v err=%v", exists, err)
+	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, secondID).Scan(ctx, &exists); err != nil || !exists {
+		t.Fatalf("root deletion lost last successful fingerprint: exists=%v err=%v", exists, err)
 	}
 	if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE id=?)`, cached.ID).Scan(ctx, &exists); err != nil || !exists {
 		t.Fatalf("root deletion removed cache-backed fingerprint: exists=%v err=%v", exists, err)

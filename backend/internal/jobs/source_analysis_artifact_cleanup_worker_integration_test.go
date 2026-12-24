@@ -103,7 +103,7 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, versionFail
 		}
 	}
 
-	candidates, err := repository.ListAutomaticSourceAnalysisArtifactCleanupCandidates(ctx, len(allArtifactIDs))
+	candidates, err := repository.ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(ctx, uuid.Nil, len(allArtifactIDs))
 	if err != nil || len(candidates) != len(artifactIDs) {
 		t.Fatalf("list cleanup candidates = %v, %v; want only canonical paths", candidates, err)
 	}
@@ -229,10 +229,11 @@ func testSourceAnalysisArtifactCleanupWorkerPostgreSQL(t *testing.T, versionFail
 	if riverJobCount != 1 {
 		t.Fatalf("admitted cleanup River job count = %d, want persisted args for operation %s", riverJobCount, operation.ID)
 	}
-	items, err := repository.ListSourceAnalysisArtifactCleanupItems(ctx, operation.ID)
+	cleanupDetail, err := repository.ReadOperationWithCleanupItems(ctx, operation.ID)
 	if err != nil {
 		t.Fatalf("read durable cleanup outcomes: %v", err)
 	}
+	items := cleanupDetail.CleanupItems
 	if len(items) != len(artifactIDs) {
 		t.Fatalf("cleanup outcome count = %d, want %d", len(items), len(artifactIDs))
 	}

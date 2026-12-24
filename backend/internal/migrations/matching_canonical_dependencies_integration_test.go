@@ -33,12 +33,12 @@ func TestMatchingCanonicalDependenciesMigrationPostgreSQL(t *testing.T) {
 			VALUES (?,?,'canonical-test','https://example.test','config')`, []any{source, provider}},
 		{`INSERT INTO incoming_match_evaluation
 			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,
-			 provider_source_id,provider_id,provider_configuration_identity,provider_fences)
-			VALUES (?,'rev','group','groups',0,?,?,'config','{}')`, []any{group, source, provider}},
+			 provider_source_id,provider_id,provider_configuration_identity,result_kind,provider_fences)
+			VALUES (?,'rev','group','groups',0,?,?,'config','provider_fenced','{}')`, []any{group, source, provider}},
 		{`INSERT INTO incoming_match_evaluation
 			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,
-			 provider_source_id,provider_id,provider_configuration_identity,provider_fences)
-			VALUES (?,'rev','group','groups',0,?,?,'config','{}')`, []any{otherGroup, source, provider}},
+			 provider_source_id,provider_id,provider_configuration_identity,result_kind,provider_fences)
+			VALUES (?,'rev','group','groups',0,?,?,'config','provider_fenced','{}')`, []any{otherGroup, source, provider}},
 	} {
 		if _, err := db.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Fatal(err)
@@ -107,6 +107,13 @@ func TestMatchingCanonicalDependenciesMigrationPostgreSQL(t *testing.T) {
 		FROM incoming_match_evaluation WHERE group_id=?`, group).Scan(ctx, &defaultState); err != nil || !defaultState {
 		t.Fatalf("evaluation default canonical state = %v, %v", defaultState, err)
 	}
+	var pgErr *pgconn.PgError
+	if _, err := db.ExecContext(ctx, `UPDATE incoming_match_evaluation SET result_kind=DEFAULT WHERE group_id=?`, group); !errors.As(err, &pgErr) || pgErr.Code != "23502" || pgErr.ColumnName != "result_kind" {
+		t.Fatalf("expected an explicit result_kind to be required, got %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE incoming_match_evaluation SET result_kind='legacy' WHERE group_id=?`, group); !errors.As(err, &pgErr) || pgErr.ConstraintName != "incoming_match_evaluation_result_kind_check" {
+		t.Fatalf("expected the obsolete result kind to be rejected, got %v", err)
+	}
 	var count int
 	if err := db.NewRaw(`SELECT count(*) FROM incoming_match_canonical_dependency`).Scan(ctx, &count); err != nil || count != 0 {
 		t.Fatalf("initial reverse dependencies = %d, %v", count, err)
@@ -169,12 +176,12 @@ func TestMatchingCanonicalAuthorityRollbackGuardPostgreSQL(t *testing.T) {
 			VALUES (?,'rev',gen_random_uuid(),'config','artist','11111111-1111-1111-1111-111111111111',1)`},
 		{"canonical evaluation", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
 			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,provider_source_id,
-			 provider_id,provider_configuration_identity,provider_fences,canonical_dependencies)
-			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','{}','{}')`},
+			 provider_id,provider_configuration_identity,result_kind,provider_fences,canonical_dependencies)
+			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}','{}')`},
 		{"stale evaluation", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
 			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,provider_source_id,
-			 provider_id,provider_configuration_identity,provider_fences,canonical_review_stale)
-			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','{}',true)`},
+			 provider_id,provider_configuration_identity,result_kind,provider_fences,canonical_review_stale)
+			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}',true)`},
 		{"provider dependency", "matching_provider_dependency", `INSERT INTO matching_provider_dependency
 			(parent_run_id,request_id,cache_key,accepted_artist_response)
 			VALUES (?,gen_random_uuid(),'key','{"kind":"provider_artist_lookup","cache_key":"key","payload":{}}')`},

@@ -105,40 +105,6 @@ func checkCurrentSourceRepublishStart(ctx context.Context, tx bun.Tx, delivery *
 	return nil
 }
 
-// RecordCurrentSourceRepublishCandidate persists exact evidence before the
-// native rename. Failures before this point grant no inspection authority.
-func (repository *SetupManagerRepository) RecordCurrentSourceRepublishCandidate(ctx context.Context, guard PublicationDeliveryGuard, identity PublicationFileIdentity) error {
-	if !validSourceRepublishCandidateEvidence(&identity) {
-		return errors.New("source republish candidate identity is invalid")
-	}
-	delivery, snapshot, err := repository.readCurrentSourceRepublishStart(ctx, guard, "record source republish candidate",
-		func(s *publicationDeliverySnapshot) bool {
-			start := s.Attempt.SourceRepublishStart
-			return s.Attempt.Phase == "preparing" && start != nil && start.Candidate == nil
-		})
-	if err != nil {
-		return err
-	}
-	if delivery == nil {
-		return ErrPublicationAdmissionConflict
-	}
-	current, err := planCurrentSourceRepublishSnapshot(ctx, snapshot, guard)
-	if err != nil {
-		return err
-	}
-	start := *delivery.Attempt.SourceRepublishStart
-	if !sameCurrentSourceRepublishPlan(&start, current) {
-		return ErrPublicationAdmissionConflict
-	}
-	start.Candidate = &identity
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := savePublicationStartReceipt(ctx, tx, delivery, "source_republish_start", &start); err != nil {
-			return err
-		}
-		return checkCurrentSourceRepublishStart(ctx, tx, delivery, snapshot, &start)
-	})
-}
-
 func loadCurrentSourceRepublishPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentSourceRepublishStart, error) {
 	snapshot, err := readCurrentSourceRepublishSnapshot(ctx, tx, attempt, guard)
 	if err != nil {

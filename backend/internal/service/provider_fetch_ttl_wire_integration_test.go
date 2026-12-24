@@ -46,13 +46,6 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				}
 				cache := persistence.NewProviderCacheRepository(db)
 				fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-				if kind == "release" {
-					if _, err := fetch.LookupRelease(ctx, id); err != nil {
-						t.Fatal(err)
-					}
-				} else if err := fetch.EnsureArtistDiscography(ctx, id); err != nil {
-					t.Fatal(err)
-				}
 				config, err := registry.GetMusicBrainzConfig(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -60,6 +53,16 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
 				if err != nil {
 					t.Fatal(err)
+				}
+				if kind == "release" {
+					if _, err := fetch.LookupRelease(ctx, id); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: id}
+					if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err != nil {
+						t.Fatal(err)
+					}
 				}
 				now := time.Now().UTC()
 				fetch.now = func() time.Time { return now }

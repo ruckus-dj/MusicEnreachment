@@ -73,7 +73,7 @@ func TestArtistMatchingReviewUsesOwnedReceiptWithoutSharedCache(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(saved, receipt) {
 		t.Fatalf("conflicting delivery changed the owned receipt: before=%+v after=%+v err=%v", receipt, saved, err)
 	}
-	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	changed, acquired, err := run.acquisition.AdvanceDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park owned empty search without cache: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -92,7 +92,7 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 		t.Fatal(err)
 	}
 	ctx := deliverydiagnostic.WithExecutionStamp(run.ctx, stamp)
-	changed, acquired, err := run.acquisition.Advance(ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	changed, acquired, err := run.acquisition.AdvanceDelivery(ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -126,7 +126,7 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 	}
 
 	recovered := prepareAutomaticArtistReviewDelivery(t, json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`))
-	changed, acquired, err = recovered.acquisition.Advance(recovered.ctx, recovered.admission.OriginalRunID, 1, recovered.jobID, recovered.claim)
+	changed, acquired, err = recovered.acquisition.AdvanceDelivery(recovered.ctx, recovered.admission.OriginalRunID, 1, recovered.jobID, recovered.claim, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park second empty search: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -271,7 +271,7 @@ func TestArtistMatchingRejectsMissingCanonicalModeBeforePublication(t *testing.T
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		t.Fatalf("remove canonical mode: rows=%d err=%v", n, err)
 	}
-	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	changed, acquired, err := run.acquisition.AdvanceDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim, 0)
 	if !errors.Is(err, persistence.ErrMatchingDiscoveryProvenanceMissing) || changed || acquired {
 		t.Fatalf("missing canonical mode: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -294,7 +294,7 @@ func TestArtistMatchingReviewRejectsChangedRequestAuthority(t *testing.T) {
 		`{"schema_version":1,"query":"Other Artist","offset":0,"limit":10}`, request.OperationID).Exec(run.ctx); err != nil {
 		t.Fatalf("change request authority: %v", err)
 	}
-	changed, acquired, err := run.acquisition.Advance(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim)
+	changed, acquired, err := run.acquisition.AdvanceDelivery(run.ctx, run.admission.OriginalRunID, 1, run.jobID, run.claim, 0)
 	if err == nil || changed || !acquired {
 		t.Fatalf("changed request authority accepted: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -409,18 +409,9 @@ func TestAutomaticArtistTerminalOutageWakesOnlyAdmittedGeneration(t *testing.T) 
 	}
 }
 
-// This provider exposes only a previously accepted cache response. In
-// particular, acquisition never makes a provider request while advancing.
-type artistReviewCachedProvider struct {
-	cache    *persistence.ProviderCacheRepository
-	sourceID uuid.UUID
-}
+type artistReviewProvider struct{}
 
-func (provider artistReviewCachedProvider) CachedResponse(ctx context.Context, key string) (*persistence.ProviderCachedResponse, error) {
-	return nil, fmt.Errorf("unexpected mutable cache read for %s", key)
-}
-
-func (artistReviewCachedProvider) PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error) {
+func (artistReviewProvider) PrepareOperation(context.Context, string, string, int, int, bool) (*persistence.Operation, error) {
 	return nil, fmt.Errorf("unexpected provider browse preparation")
 }
 
@@ -452,7 +443,7 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	run := prepareAutomaticArtistReviewDelivery(t, accepted)
 	runID := run.admission.OriginalRunID
 
-	changed, acquired, err := run.acquisition.Advance(run.ctx, runID, 1, run.jobID, run.claim)
+	changed, acquired, err := run.acquisition.AdvanceDelivery(run.ctx, runID, 1, run.jobID, run.claim, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("park empty artist search: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -504,7 +495,8 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	// operation completes and carries the accepted empty-search receipt.
 	var evidence []byte
 	if err := run.db.NewRaw(`SELECT evaluation_evidence FROM incoming_match_evaluation
-		WHERE group_id=? AND target_run_id=?`, run.source.group.ID, runID).Scan(run.ctx, &evidence); err != nil {
+		WHERE group_id=? AND target_run_id=? AND result_kind=?`, run.source.group.ID, runID,
+		persistence.MatchingProviderFencedResultKind).Scan(run.ctx, &evidence); err != nil {
 		t.Fatalf("read persisted artist review evidence: %v", err)
 	}
 	var reviewEvidence struct {
@@ -558,7 +550,7 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	if err != nil || !owned {
 		t.Fatalf("parked review ownership=%t err=%v; want the durable review wait to be recognized", owned, err)
 	}
-	rows, _, err := run.repository.ListCurrentOperations(run.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "all"})
+	rows, _, _, err := run.repository.ListCurrentOperationsWithIssueCount(run.ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: "all"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -751,7 +743,7 @@ func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Cont
 		automaticArtistReviewDelivery: &automaticArtistReviewDelivery{
 			ctx: ctx, db: db, source: sourceFixture, repository: repository, cache: cache,
 			admission: admission, jobID: *admission.Operation.RiverJobID,
-			acquisition: service.NewMatchingAcquisitionService(repository, artistReviewCachedProvider{cache: cache, sourceID: sourceFixture.source}, client),
+			acquisition: service.NewMatchingAcquisitionService(repository, artistReviewProvider{}, client),
 		},
 		operation: providerOperation, client: client,
 		fence: persistence.ProviderDeliveryFence{OperationID: providerOperation.ID, Attempt: 1, RiverJobID: providerJobID, ExecutionEpoch: providerEpoch},

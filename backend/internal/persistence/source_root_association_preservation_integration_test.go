@@ -14,9 +14,7 @@ import (
 	"github.com/google/uuid"
 )
 
-// This is an end-to-end persistence contract: source-root deletion removes the
-// inventory's library links, not the library's current publication projection.
-func TestDeleteSourceRootPreservesCurrentPublicationAndDetachesSourcesPostgreSQL(t *testing.T) {
+func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
@@ -71,10 +69,14 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndDetachesSourcesPostgreSQL
 	}
 	// The first alternative is selected; deleting its last location must not
 	// select the unselected alternative or synthesize a replacement association.
+	var selectedID uuid.UUID
 	for i, variantID := range variantIDs {
 		association := &TrackSource{
 			ID: uuid.New(), TrackID: trackID, MediaVariantID: variantID, Selected: i == 0,
 			Compatible: true, DecisionMethod: "manual", Metadata: json.RawMessage(`{}`),
+		}
+		if i == 0 {
+			selectedID = association.ID
 		}
 		if _, err := f.db.NewInsert().Model(association).Exec(ctx); err != nil {
 			t.Fatalf("insert source association: %v", err)
@@ -120,11 +122,12 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndDetachesSourcesPostgreSQL
 		t.Fatalf("current publication changed after source deletion: %+v", current)
 	}
 	var associationCount, selectedCount int
-	if err := f.db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE selected) FROM track_source WHERE track_id=?`, trackID).Scan(ctx, &associationCount, &selectedCount); err != nil {
+	if err := f.db.NewRaw(`SELECT count(*), count(*) FILTER (WHERE selected AND id=? AND media_variant_id=? AND decision_method='manual')
+		FROM track_source WHERE track_id=?`, selectedID, variantIDs[0], trackID).Scan(ctx, &associationCount, &selectedCount); err != nil {
 		t.Fatal(err)
 	}
-	if associationCount != 2 || selectedCount != 0 {
-		t.Fatalf("source associations after deleting selected location = %d (%d selected), want retained unselected alternative and unrelated association", associationCount, selectedCount)
+	if associationCount != 3 || selectedCount != 1 {
+		t.Fatalf("source associations after deleting selected location = %d (%d selected), want original manual selection and both alternatives", associationCount, selectedCount)
 	}
 	var alternateAssociationCount int
 	if err := f.db.NewRaw(`SELECT count(*) FROM track_source WHERE track_id=? AND media_variant_id=? AND selected=false`, trackID, variantIDs[1]).Scan(ctx, &alternateAssociationCount); err != nil || alternateAssociationCount != 1 {
@@ -200,20 +203,16 @@ func TestDeleteSourceRootRollsBackAssociationsWhenGroupingInvalidationFailsPostg
 	triggerSuffix := uuid.NewString()
 	functionName := "test_reject_grouping_invalidation_" + triggerSuffix[:8]
 	triggerName := "test_reject_grouping_invalidation_trigger_" + triggerSuffix[:8]
-	// The association literal is this fixture's server-generated UUID, never
-	// request or operator input. The trigger proves the deletion transaction has
-	// already removed the association before grouping invalidation runs: if the
-	// cleanup were skipped or reordered, the diagnostic below fires instead of the
-	// injected failure and the rollback assertions cannot pass.
-	associationLiteral := association.ID.String()
+	// Fail only after removing inventory while retaining the manual selection.
 	functionStatement := fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-	IF EXISTS (SELECT 1 FROM track_source WHERE id = '%s'::uuid) THEN
-		RAISE EXCEPTION 'test association cleanup missing before grouping invalidation';
+	IF EXISTS (SELECT 1 FROM source_root WHERE id = '%s'::uuid)
+		OR NOT EXISTS (SELECT 1 FROM track_source WHERE id = '%s'::uuid AND selected) THEN
+		RAISE EXCEPTION 'unexpected inventory or selection before grouping invalidation';
 	END IF;
 	RAISE EXCEPTION 'test grouping invalidation failure';
 END
-$$`, functionName, associationLiteral)
+$$`, functionName, rootID, association.ID)
 	if _, err := f.db.ExecContext(ctx, functionStatement); err != nil {
 		t.Fatalf("create test-only failure function: %v", err)
 	}
@@ -328,5 +327,11 @@ func TestDeleteSourceRootKeepsAssociationWithSurvivingRootLocationPostgreSQL(t *
 	}
 	if err := f.db.NewRaw(`SELECT count(*) FROM track_source WHERE id=?`, association.ID).Scan(ctx, &count); err != nil || count != 1 {
 		t.Fatalf("association after deleting only one location owner = %d, %v; want retained", count, err)
+	}
+	if err := NewSourceInventoryRepository(f.db).DeleteSourceRoot(ctx, rootIDs[1], paths[1], 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.NewRaw(`SELECT count(*) FROM track_source WHERE id=? AND media_variant_id=? AND selected`, association.ID, variantID).Scan(ctx, &count); err != nil || count != 1 {
+		t.Fatalf("manual selection after last root deletion = %d, %v", count, err)
 	}
 }

@@ -6,10 +6,6 @@ import {
   parseLibraryPrimaryArtistResolution,
   parseLibraryReleaseAddress,
 } from "../../ui/features/library/libraryDetailRoute";
-import {
-  libraryListRouteHref as libraryRouteHref,
-  parseLibraryListRoute as parseLibraryRoute,
-} from "../../ui/features/library/libraryListRoute";
 import { isUuid, libraryArtistRouteHref } from "./libraryRoute";
 
 const releaseId = "3f1c8e59-2a4b-4c7d-9e0f-1a2b3c4d5e6f";
@@ -100,22 +96,13 @@ it("does not accept malformed UUIDs or extra path segments", () => {
   ).toBeUndefined();
 });
 
-it("keeps the library landing and artist route parsers unchanged", () => {
-  expect(parseLibraryRoute("#/library?view=tracks&q=blue")).toMatchObject({
-    view: "tracks",
-    query: "blue",
-    availability: "all",
-  });
+it("reads the requested artist view", () => {
   expect(
     parseLibraryArtistRoute("#/library/artists/artist-id?view=albums"),
   ).toMatchObject({ artistId: "artist-id", view: "albums" });
 });
 
-it("defaults availability to all, rejects invalid values and round-trips it", () => {
-  expect(parseLibraryRoute("#/library")).toMatchObject({ availability: "all" });
-  expect(parseLibraryRoute("#/library?availability=unknown")).toMatchObject({
-    availability: "all",
-  });
+it("reads artist filters and round-trips the artist address", () => {
   expect(
     parseLibraryArtistRoute(
       "#/library/artists/artist-id?availability=available&publication=published",
@@ -129,7 +116,6 @@ it("defaults availability to all, rejects invalid values and round-trips it", ()
     availability: "missing" as const,
     offset: 50,
   };
-  expect(parseLibraryRoute(libraryRouteHref(route))).toEqual(route);
   expect(
     parseLibraryArtistRoute(libraryArtistRouteHref("artist-id", route)),
   ).toMatchObject({ ...route, artistId: "artist-id" });

@@ -4,13 +4,16 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -108,7 +111,23 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
 	repository := NewSetupManagerRepository(f.db)
-	if _, err := f.db.NewRaw(`UPDATE track_publication_attempt SET matching_confidence=0 WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+	digest := sha256.Sum256([]byte("original source"))
+	// Seed only durable evidence. No location, analysis work or source selection
+	// can supply a capture once publication history is gone.
+	if _, err := f.db.NewRaw(`WITH frozen AS (
+		UPDATE track_publication_attempt SET matching_confidence=0,
+			frozen_inputs=jsonb_set(jsonb_set(frozen_inputs,'{audio,probe_result_id}',frozen_inputs#>'{audio,media_variant_id}'),
+				'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
+	), variant AS (
+		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,
+			ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		SELECT (audio->>'media_variant_id')::uuid,(audio->>'size_bytes')::bigint,?,now(),'sha256',
+			'7.1','{"format":{"duration":"42"}}',1,'{}',now() FROM frozen RETURNING source_sha256
+	)
+	INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+	SELECT ?,?,source_sha256,'{"TITLE":["Original title"]}','{}',now() FROM variant`,
+		digest[:], f.guard.OperationID, digest[:], uuid.New(), uuid.New()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
@@ -186,6 +205,28 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	if err != nil || snapshot.Current == nil || snapshot.Current.Record.Generation != current.Generation || snapshot.ActiveAttempt != nil {
 		t.Fatalf("publication after history cleanup: %v", err)
 	}
+	if string(current.SourceSHA256) != string(digest[:]) {
+		t.Fatalf("committed source SHA-256 = %x, want %x", current.SourceSHA256, digest)
+	}
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		rewrite := PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: current.Generation}}
+		capture, err := publicationMatchingCapture(ctx, tx, current.PositionID, rewrite)
+		if err != nil {
+			return err
+		}
+		if capture == nil || capture.WorkID != uuid.Nil || capture.LocationID != uuid.Nil ||
+			!sameJSONValue(capture.Tags, json.RawMessage(`{"TITLE":["Original title"]}`)) ||
+			!sameJSONValue(capture.ProbeResult, json.RawMessage(`{"format":{"duration":"42"}}`)) {
+			t.Fatalf("original matching evidence after cleanup = %+v", capture)
+		}
+		rewrite.Rewrite.CurrentGeneration = uuid.New()
+		if stale, err := publicationMatchingCapture(ctx, tx, current.PositionID, rewrite); err != nil || stale != nil {
+			t.Fatalf("unrelated generation returned %+v, %v", stale, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if after := requirePublicationResultReceipt(t, f.db, f.guard); !after.Equal(recordedAt) {
 		t.Fatal("cleanup changed generation receipt")
 	}
@@ -195,6 +236,26 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	t.Parallel()
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
+	// The digest exists and has the correct size, but belongs to another variant.
+	digest := sha256.Sum256([]byte("other source"))
+	if _, err := f.db.ExecContext(ctx, `WITH frozen AS (
+		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
+	), probe AS (
+		INSERT INTO media_variant(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		SELECT (audio->>'probe_result_id')::uuid,(audio->>'size_bytes')::bigint,
+			audio->>'ffprobe_version','{}',(audio->>'analysis_policy_version')::integer,'{}',now() FROM frozen
+	)
+	INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+	SELECT ?, (audio->>'size_bytes')::bigint, ?, now(),'SHA-256' FROM frozen`, digest[:], f.guard.OperationID, uuid.New(), digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := NewSetupManagerRepository(f.db).CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("settled with another variant's digest: %v, %v", ok, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=frozen_inputs #- '{audio,source_sha256}' WHERE operation_id=?`, f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
 	var generation uuid.UUID
 	if err := f.db.NewRaw(`SELECT candidate_generation FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID).Scan(ctx, &generation); err != nil {
 		t.Fatal(err)
@@ -235,4 +296,80 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	if err := f.db.NewRaw(`SELECT candidate_generation FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID).Scan(ctx, &generation); err != nil || generation != f.guard.CandidateGeneration {
 		t.Fatalf("attempt changed after rollback: generation=%s err=%v", generation, err)
 	}
+}
+
+func PublicationCapturesAcrossRootRemoval(t *testing.T, db *bun.DB, audio PublicationAudioInput, digest [sha256.Size]byte, locations int64) (IncomingGroupingCapture, IncomingGroupingCapture) {
+	t.Helper()
+	ctx := t.Context()
+	repo := NewSetupManagerRepository(db)
+	f := preparePublicationResultFixtureWithDatabase(t, db, "probe")
+	position := f.guard.ExpectedPositionID
+	check := func(label string, input PublicationInputs) IncomingGroupingCapture {
+		t.Helper()
+		var result IncomingGroupingCapture
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			capture, err := publicationMatchingCapture(ctx, tx, position, input)
+			if err != nil || capture == nil {
+				t.Fatalf("%s capture = %+v, %v", label, capture, err)
+			}
+			duration, err := exactStoredMetadataDuration(capture.ProbeResult)
+			if err != nil || duration == nil {
+				t.Fatalf("%s duration from %s: %v", label, capture.ProbeResult, err)
+			}
+			t.Logf("%s duration = %.0f s", label, *duration)
+			if *duration != 180 || capture.ProbeWinner == nil || *capture.ProbeWinner != audio.ProbeResultID {
+				t.Errorf("%s probe = %v, duration = %v, want %s and 180", label, capture.ProbeWinner, *duration, audio.ProbeResultID)
+			}
+			result = *capture
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	before := check("selected work", PublicationInputs{Audio: &audio})
+	input := publicationInputsFixture(t, "audio")
+	input.Audio.WorkID, input.Audio.MediaVariantID, input.Audio.ProbeResultID = audio.WorkID, audio.MediaVariantID, audio.ProbeResultID
+	input.Audio.RootID, input.Audio.LocationID = audio.RootID, audio.LocationID
+	input.Audio.SourceSHA256, input.Audio.SizeBytes = hex.EncodeToString(digest[:]), before.SizeBytes
+	input.Audio.FFProbeVersion, input.Audio.AnalysisPolicyVersion = *before.ProbeVersion, *before.ProbePolicy
+	if _, err := db.ExecContext(ctx, "UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?", string(mustJSON(input)), f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !ok {
+		t.Fatalf("commit selected probe: %v, %v", ok, err)
+	}
+	if err := NewSourceInventoryRepository(db).DeleteSourceRoot(ctx, audio.RootID, audio.ConfiguredRootPath, locations); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	// Changing the metadata catalog after cleanup must not replace the
+	// analysis accepted for this generation, even for an identical SHA.
+	var releaseID uuid.UUID
+	if err := db.NewRaw("SELECT release_id FROM release_track WHERE id=?", position).Scan(ctx, &releaseID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO provider(id,code) VALUES (?, 'musicbrainz') ON CONFLICT (code) DO NOTHING", uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []string{"musicbrainz", "local"} {
+		edition := uuid.New()
+		var provider uuid.UUID
+		if err := db.NewRaw("INSERT INTO provider_release(id,provider_id,provider_key,title) SELECT ?,id,?,'Probe edition' FROM provider WHERE code=? RETURNING provider_id", edition, edition.String(), code).Scan(ctx, &provider); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("release", 1), provider, edition, releaseID); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, edition); err != nil {
+			t.Fatal(err)
+		}
+		var retained bool
+		if err := db.NewRaw(`SELECT source_sha256=? AND source_probe_result_id=? FROM track_publication WHERE position_id=? AND generation=?`, digest[:], audio.ProbeResultID, position, f.guard.CandidateGeneration).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("%s pin changed CURRENT source or probe: %v", code, err)
+		}
+	}
+	return before, check("CURRENT rewrite after cleanup", PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: f.guard.CandidateGeneration}})
 }

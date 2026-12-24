@@ -436,7 +436,7 @@ CREATE TABLE public.incoming_match_evaluation (
     target_capture_digest bytea,
     canonical_dependencies jsonb,
     canonical_review_stale boolean DEFAULT false NOT NULL,
-    result_kind text DEFAULT 'legacy'::text NOT NULL,
+    result_kind text NOT NULL,
     calc_order bigint,
     current_artist_input jsonb,
     current_fallback_input jsonb,
@@ -447,7 +447,7 @@ CREATE TABLE public.incoming_match_evaluation (
     CONSTRAINT incoming_match_evaluation_matching_authority_revision_check CHECK ((matching_authority_revision >= 0)),
     CONSTRAINT incoming_match_evaluation_provider_fences_check CHECK ((jsonb_typeof(provider_fences) = 'object'::text)),
     CONSTRAINT incoming_match_evaluation_provider_snapshot_revision_check CHECK ((length(btrim(provider_snapshot_revision)) > 0)),
-    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'legacy'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'recovery'::text)) = 'boolean'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
+    CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'provider_fenced'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'recovery'::text)) = 'boolean'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
 CASE (current_fallback_input ->> 'completion'::text)
     WHEN 'exhausted'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'object'::text)
     WHEN 'full_edition'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
@@ -1320,6 +1320,11 @@ CREATE TABLE public.media_variant (
     sha256_algorithm text,
     sha256_applied_operation_id uuid,
     audio_stream_count integer,
+    retained_probe_variant_id uuid,
+    retained_metadata_result_id uuid,
+    retained_fingerprint_result_id uuid,
+    CONSTRAINT media_variant_retained_analysis_digestless CHECK (source_sha256 IS NULL OR
+        (retained_probe_variant_id IS NULL AND retained_metadata_result_id IS NULL AND retained_fingerprint_result_id IS NULL)),
     CONSTRAINT media_variant_analysis_policy_version_positive CHECK ((analysis_policy_version >= 1)),
     CONSTRAINT media_variant_audio_stream_count_nonnegative CHECK (((audio_stream_count IS NULL) OR (audio_stream_count >= 0))),
     CONSTRAINT media_variant_ffprobe_version_not_empty CHECK ((ffprobe_version <> ''::text)),
@@ -3480,6 +3485,9 @@ CREATE TABLE public.track_edition_revision (
 
 CREATE TABLE public.track_publication (
     position_id uuid NOT NULL,
+    source_sha256 bytea,
+    source_probe_result_id uuid,
+    CONSTRAINT track_publication_source_pair CHECK ((source_sha256 IS NULL) = (source_probe_result_id IS NULL)),
     epoch uuid NOT NULL,
     generation uuid NOT NULL,
     relative_path text NOT NULL,
@@ -6849,6 +6857,14 @@ ALTER TABLE ONLY public.media_probe_cache
 ALTER TABLE ONLY public.media_probe_cache
     ADD CONSTRAINT media_probe_cache_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY public.media_variant
+    ADD CONSTRAINT media_variant_retained_probe_fkey FOREIGN KEY (retained_probe_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT media_variant_retained_metadata_fkey FOREIGN KEY (retained_metadata_result_id) REFERENCES public.media_metadata_result(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT media_variant_retained_fingerprint_fkey FOREIGN KEY (retained_fingerprint_result_id) REFERENCES public.media_fingerprint_result(id) ON DELETE RESTRICT;
+
+CREATE INDEX media_variant_retained_metadata_idx ON public.media_variant (retained_metadata_result_id) WHERE retained_metadata_result_id IS NOT NULL;
+CREATE INDEX media_variant_retained_fingerprint_idx ON public.media_variant (retained_fingerprint_result_id) WHERE retained_fingerprint_result_id IS NOT NULL;
+
 
 --
 -- Name: musicbrainz_accepted_alias musicbrainz_accepted_alias_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -8122,6 +8138,10 @@ ALTER TABLE ONLY public.track_publication_attempt
 
 ALTER TABLE ONLY public.track_publication
     ADD CONSTRAINT track_publication_position_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE RESTRICT;
+
+ALTER TABLE ONLY public.track_publication
+    ADD CONSTRAINT track_publication_source_probe_fkey FOREIGN KEY (source_probe_result_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT track_publication_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 
 --

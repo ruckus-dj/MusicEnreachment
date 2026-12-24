@@ -831,9 +831,20 @@ func TestAcoustIDLookupAndRetryUseOwnQueuePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertAcoustIDDelivery(reused, "succeeded")
-	score, available, err := session.fetch.CachedAcoustIDEvidence(ctx, *reused.ProviderSourceID, *reused.ProviderCacheKey, recordingID)
-	if err != nil || !available || score == nil || *score != 0.9 || requests.Load() != 2 {
-		t.Fatalf("reopened AcoustID evidence: score=%v available=%t requests=%d error=%v", score, available, requests.Load(), err)
+	response, err := cache.GetCachedResponse(ctx, *reused.ProviderSourceID, *reused.ProviderCacheKey)
+	if err != nil || response == nil {
+		t.Fatalf("read reused AcoustID response: %v", err)
+	}
+	var result acoustid.LookupResult
+	if err := json.Unmarshal(response.Payload, &result); err != nil {
+		t.Fatal(err)
+	}
+	if !result.Available || len(result.Matches) != 1 || requests.Load() != 2 {
+		t.Fatalf("reopened AcoustID evidence: available=%t matches=%d requests=%d", result.Available, len(result.Matches), requests.Load())
+	}
+	match := result.Matches[0]
+	if len(match.RecordingIDs) != 1 || match.RecordingIDs[0] != recordingID || match.Score == nil || *match.Score != 0.9 {
+		t.Fatalf("cached AcoustID match: recording IDs=%v score=%v", match.RecordingIDs, match.Score)
 	}
 }
 
@@ -950,10 +961,6 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	}
 }
 
-// Manual first publication must hand an incomplete artist discography to the
-// provider queue. This exercises the durable operation, repeated admission
-// reuse, the production worker, and the completion marker without any HTTP work
-// inside the admission request.
 func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -965,7 +972,7 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	releaseID := "44444444-4444-4444-8444-444444444444"
 	var requests atomic.Int32
 	var artistRequests atomic.Int32
-	started := make(chan struct{})
+	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimSuffix(r.URL.Path, "/")
@@ -1023,7 +1030,11 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	for range concurrentStarts {
 		go func() {
 			<-start
-			operation, err := fetch.StartArtistDiscographyOperation(ctx, artistID)
+			operation, err := fetch.PrepareOperation(ctx, "artist_discography", artistID, 0, 100, false)
+			if err == nil {
+				args := service.ProviderFetchOperationArgs{OperationID: operation.ID, Discography: true}
+				operation, err = repo.StartOrReuseActiveProviderOperation(ctx, operation, client, args)
+			}
 			starts <- startedOperation{operation: operation, err: err}
 		}()
 	}
@@ -1066,9 +1077,11 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	if completed.ProviderSourceID == nil || completed.ProviderConfigurationIdentity == nil {
 		t.Fatal("discography operation lost its provider identity")
 	}
-	complete, err := cache.IsArtistDiscographyComplete(ctx, *completed.ProviderSourceID, *completed.ProviderConfigurationIdentity, artistID)
-	if err != nil || !complete {
-		t.Fatalf("artist discography completion = %v, %v; want complete", complete, err)
+	snapshot, err := cache.ReadArtistDiscography(ctx, persistence.ArtistDiscographyKey{
+		ProviderSourceID: *completed.ProviderSourceID, ConfigurationIdentity: *completed.ProviderConfigurationIdentity, ArtistMBID: artistID,
+	})
+	if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != releaseID {
+		t.Fatalf("completed artist discography = %+v, %v; want release %s", snapshot, err, releaseID)
 	}
 	if requests.Load() != 1 {
 		t.Fatalf("discography HTTP requests = %d, want exactly one accepted page", requests.Load())

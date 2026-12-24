@@ -80,25 +80,26 @@ func TestOperationsPipelineReportsDetachedDeliveryDiagnostics(t *testing.T) {
 	}
 }
 
-func (fixture *apiPipelineQueues) ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error) {
-	return fixture.states, nil
+func (*apiPipelineQueues) ListRecentAutomaticPublicationOutcomes(context.Context) ([]persistence.AutomaticPublicationOutcome, error) {
+	return nil, nil
 }
 
 type blockingPipelineQueues struct {
+	apiPipelineQueues
 	calls   atomic.Int32
 	release chan struct{}
 }
 
-func (fixture *blockingPipelineQueues) ReadPipelineQueueStates(ctx context.Context, _ []string) ([]persistence.PipelineQueueState, error) {
+func (fixture *blockingPipelineQueues) ReadPipelineQueueSnapshot(ctx context.Context, _ []string) (persistence.PipelineQueueSnapshot, error) {
 	n := fixture.calls.Add(1)
 	if n == 1 {
 		select {
 		case <-fixture.release:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return persistence.PipelineQueueSnapshot{}, ctx.Err()
 		}
 	}
-	return []persistence.PipelineQueueState{{Name: "queue", Ready: int(n)}}, nil
+	return persistence.PipelineQueueSnapshot{Queues: []persistence.PipelineQueueState{{Name: "queue", Ready: int(n)}}}, nil
 }
 
 func TestPipelineQueuedReadIsFresh(t *testing.T) {
@@ -141,23 +142,14 @@ func TestPipelineQueuedReadIsFresh(t *testing.T) {
 
 type apiPipelineRuns struct {
 	refs     []persistence.PipelineScanRunRef
-	statuses map[uuid.UUID]persistence.ScanPipelineStatus
+	snapshot persistence.ScanPipelineAttemptSnapshot
 }
 
 func (fixture *apiPipelineRuns) ListRecentScanPipelineRuns(context.Context, int) ([]persistence.PipelineScanRunRef, error) {
 	return fixture.refs, nil
 }
 
-func (fixture *apiPipelineRuns) ReadScanPipelineStatusReadOnly(_ context.Context, scanID uuid.UUID, _ int) (persistence.ScanPipelineStatus, error) {
-	return fixture.statuses[scanID], nil
-}
-
-type apiExactPipelineRuns struct {
-	apiPipelineRuns
-	snapshot persistence.ScanPipelineAttemptSnapshot
-}
-
-func (fixture *apiExactPipelineRuns) ReadScanPipelineAttemptSnapshot(
+func (fixture *apiPipelineRuns) ReadScanPipelineAttemptSnapshot(
 	context.Context, uuid.UUID, int,
 ) (persistence.ScanPipelineAttemptSnapshot, error) {
 	return fixture.snapshot, nil
@@ -166,8 +158,8 @@ func (fixture *apiExactPipelineRuns) ReadScanPipelineAttemptSnapshot(
 func TestOperationsPipelineReportsMeasuredStageWorkload(t *testing.T) {
 	t.Parallel()
 	scanID := uuid.New()
-	runs := &apiExactPipelineRuns{
-		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+	runs := &apiPipelineRuns{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}},
 		snapshot: persistence.ScanPipelineAttemptSnapshot{
 			Status: persistence.ScanPipelineStatus{
 				Matching: persistence.ScanPipelineStageStatus{Pending: 9, TerminalErrors: 7},
@@ -228,8 +220,8 @@ func TestOperationsPipelinePreservesOutcomeAcrossRestartAndRefreshesUnresolvedWo
 	completed := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
 	generated := completed.Add(-time.Hour)
 	one, zero := 1, 0
-	runs := &apiExactPipelineRuns{
-		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+	runs := &apiPipelineRuns{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}},
 		snapshot: persistence.ScanPipelineAttemptSnapshot{
 			Status: persistence.ScanPipelineStatus{
 				FinishedAt: &completed, CompletionState: persistence.ScanPipelineCompletionComplete, Frozen: true,
@@ -319,8 +311,8 @@ func TestOperationsPipelineReportsExactStageRetryWithoutChangingDetachedJobID(t 
 	scheduledAt := time.Date(2001, 7, 1, 14, 30, 0, 123456000, time.UTC)
 	scanID, operationID := uuid.New(), uuid.New()
 	positions, riverAttempt, httpStatus := 4, 2, http.StatusServiceUnavailable
-	runs := &apiExactPipelineRuns{
-		apiPipelineRuns: apiPipelineRuns{refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}}},
+	runs := &apiPipelineRuns{
+		refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1}},
 		snapshot: persistence.ScanPipelineAttemptSnapshot{
 			Workload: map[string]persistence.ScanPipelineWorkload{"analysis": {Delayed: 5}},
 			Retries: map[string]persistence.ScanPipelineRetrySummary{
@@ -404,8 +396,8 @@ func newAPIPipeline(scanID uuid.UUID, providerOperationID uuid.UUID, finished *t
 		}}},
 		&apiPipelineRuns{
 			refs: []persistence.PipelineScanRunRef{{ScanID: scanID, Attempt: 1, Target: "/music"}},
-			statuses: map[uuid.UUID]persistence.ScanPipelineStatus{
-				scanID: {
+			snapshot: persistence.ScanPipelineAttemptSnapshot{
+				Status: persistence.ScanPipelineStatus{
 					ScanPipelineAnalysisStatus: persistence.ScanPipelineAnalysisStatus{
 						ScanFinishedAt: finished, Failed: 1,
 					},

@@ -32,29 +32,6 @@ func decodeAcoustIDLookupIntent(raw []byte) (acoustIDLookupIntent, error) {
 	return intent, nil
 }
 
-type acoustIDCachedResponse struct {
-	Available bool             `json:"available"`
-	Results   []acoustid.Match `json:"results"`
-	Raw       json.RawMessage  `json:"raw"`
-}
-
-// CachedAcoustIDEvidence reads only the accepted response for this captured
-// file cache key. It does not query the provider or join entity-global data.
-func (service *ProviderFetchService) CachedAcoustIDEvidence(ctx context.Context, sourceID uuid.UUID, cacheKey, recordingID string) (*float64, bool, error) {
-	response, err := service.cache.GetCachedResponse(ctx, sourceID, cacheKey)
-	if err != nil || response == nil || len(response.Payload) == 0 {
-		return nil, false, err
-	}
-	var cached acoustIDCachedResponse
-	if err := json.Unmarshal(response.Payload, &cached); err != nil {
-		return nil, false, fmt.Errorf("decode cached AcoustID response: %w", err)
-	}
-	if !cached.Available {
-		return nil, false, nil
-	}
-	return acoustid.MaxScoreForRecording(acoustid.LookupResult{Available: true, Matches: cached.Results}, recordingID), true, nil
-}
-
 // StartAcoustIDLookup admits a durable, ID-only provider delivery. Cache
 // identity is a versioned digest of captured input, never the application key.
 func (service *ProviderFetchService) StartAcoustIDLookup(ctx context.Context, workID uuid.UUID, explicitRefresh bool) (*persistence.Operation, error) {
@@ -162,7 +139,7 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 	}
 	provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)
 	started = time.Now()
-	payload, err := json.Marshal(acoustIDCachedResponse{Available: result.Available, Results: result.Matches, Raw: result.Raw})
+	payload, err := json.Marshal(result)
 	if err != nil {
 		return fail("encode_failed", "The AcoustID result could not be encoded.", 0, err)
 	}

@@ -54,6 +54,10 @@ func ReadMatchingDiagnosticSnapshot(ctx context.Context, db *bun.DB, visit func(
 func readMatchingDiagnosticDatabaseRow(ctx context.Context, tx bun.Tx, group uuid.UUID) (MatchingDiagnosticDatabaseRow, error) {
 	var row MatchingDiagnosticDatabaseRow
 	header, err := readIncomingMatchEvaluationHeader(ctx, tx, group)
+	if errors.Is(err, errInvalidMatchingResultKind) {
+		// Count an invalid row without discarding the rest of the snapshot.
+		return row, nil
+	}
 	if err != nil {
 		return row, err
 	}

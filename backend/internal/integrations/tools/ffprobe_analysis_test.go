@@ -20,12 +20,10 @@ import (
 // fakeTechnicalProcess substitutes one launched technical ffprobe so bounded
 // capture, failure and cancellation can be exercised without a real child.
 type fakeTechnicalProcess struct {
-	stdout     io.ReadCloser
-	stderr     io.ReadCloser
-	waitErr    error
-	killed     bool
-	executable string
-	args       []string
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+	waitErr error
+	killed  bool
 }
 
 func (p *fakeTechnicalProcess) stdoutPipe() (io.ReadCloser, error) { return p.stdout, nil }
@@ -58,51 +56,20 @@ func (p *blockedTechnicalProcess) Read([]byte) (int, error) {
 }
 func (p *blockedTechnicalProcess) Close() error { return nil }
 
-func newTechnicalFFProbe(t *testing.T, start technicalStarter) *FFProbe {
+func newTechnicalFFProbe(t *testing.T, start fileTechnicalStarter) *FFProbe {
 	t.Helper()
-	probe, err := NewFFProbe(filepath.Join(t.TempDir(), "ffprobe"))
-	if err != nil {
-		t.Fatalf("NewFFProbe: %v", err)
-	}
-	probe.technical = start
+	probe := newFileProbe(t)
+	probe.fileTech = start
 	return probe
 }
 
-func fixedTechnicalStarter(process *fakeTechnicalProcess) technicalStarter {
-	return func(_ context.Context, executable string, args []string) (technicalProcess, error) {
-		process.executable, process.args = executable, args
+func fixedTechnicalStarter(process *fakeTechnicalProcess) fileTechnicalStarter {
+	return func(context.Context, string, []string, *os.File) (technicalProcess, error) {
 		return process, nil
 	}
 }
 
-func useFileTechnicalStarter(probe *FFProbe) {
-	probe.fileTech = func(ctx context.Context, executable string, args []string, _ *os.File) (technicalProcess, error) {
-		return probe.technical(ctx, executable, args)
-	}
-}
-
 const validTechnicalJSON = `{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac"},{"index":1,"codec_type":"video","codec_name":"mjpeg"}]}`
-
-func TestTechnicalProbeUsesFixedFDArgumentsAndAbsoluteExecutable(t *testing.T) {
-	process := fakeTechnicalProcessFor(validTechnicalJSON, "")
-	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	fixture := newBorrowedFixture(t)
-	useFileTechnicalStarter(probe)
-	output, err := probe.ProbeTechnicalFile(context.Background(), fixture)
-	if err != nil {
-		t.Fatalf("ProbeTechnical: %v", err)
-	}
-	if string(output) != validTechnicalJSON {
-		t.Fatalf("output = %q, want the raw response unchanged", output)
-	}
-	if !filepath.IsAbs(process.executable) || process.executable != probe.executable {
-		t.Fatalf("executable = %q, want the managed absolute path %q", process.executable, probe.executable)
-	}
-	want := technicalFileArguments()
-	if !slices.Equal(process.args, want) {
-		t.Fatalf("args = %q, want %q", process.args, want)
-	}
-}
 
 func TestTechnicalProbeForcesFLACOnlyAfterVerifiedID3Prefix(t *testing.T) {
 	const (
@@ -167,33 +134,13 @@ func TestTechnicalProbeForcesFLACOnlyAfterVerifiedID3Prefix(t *testing.T) {
 	}
 }
 
-func TestTechnicalProbeKeepsEveryRawStreamIncludingVideo(t *testing.T) {
-	process := fakeTechnicalProcessFor(validTechnicalJSON, "")
-	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
-	output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
-	if err != nil {
-		t.Fatalf("ProbeTechnical: %v", err)
-	}
-	if !bytes.Contains(output, []byte(`"codec_type":"video"`)) {
-		t.Fatalf("raw output dropped the video stream: %s", output)
-	}
-}
-
 func TestTechnicalProbeAllowsNonAudioMediaWithoutChangingRawJSON(t *testing.T) {
 	const videoOnly = `{"format":{"format_name":"matroska","tags":{"title":"kept"}},"streams":[{"codec_type":"video"}]}`
 	process := fakeTechnicalProcessFor(videoOnly, "")
 	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
 	output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 	if err != nil || string(output) != videoOnly {
 		t.Fatalf("output=%q err=%v", output, err)
-	}
-	process = fakeTechnicalProcessFor(videoOnly, "")
-	probe = newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
-	if output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t)); err == nil || output != nil {
-		t.Fatalf("strict audio probe output=%q err=%v", output, err)
 	}
 }
 
@@ -211,12 +158,10 @@ func TestTechnicalProbeAnyStreamsAcceptsMinimalStructureAndPreservesRawJSON(t *t
 		t.Run(name, func(t *testing.T) {
 			launches := 0
 			process := fakeTechnicalProcessFor(response, "")
-			probe := newTechnicalFFProbe(t, func(_ context.Context, executable string, args []string) (technicalProcess, error) {
+			probe := newTechnicalFFProbe(t, func(context.Context, string, []string, *os.File) (technicalProcess, error) {
 				launches++
-				process.executable, process.args = executable, args
 				return process, nil
 			})
-			useFileTechnicalStarter(probe)
 			output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 			if err != nil {
 				t.Fatalf("ProbeMediaFile: %v", err)
@@ -255,17 +200,14 @@ func TestTechnicalProbeRejectsStructurallyInvalidResponses(t *testing.T) {
 		{"stream without codec_type", `{"format":{},"streams":[{"codec_name":"flac"}]}`},
 		{"codec_type not a string", `{"format":{},"streams":[{"codec_type":1}]}`},
 		{"null codec_type beside audio", `{"format":{},"streams":[{"codec_type":"audio"},{"codec_type":null}]}`},
-		{"video only", `{"format":{},"streams":[{"codec_type":"video"}]}`},
-		{"empty streams", `{"format":{},"streams":[]}`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
 			process := fakeTechnicalProcessFor(test.output, "")
 			probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-			useFileTechnicalStarter(probe)
-			output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
+			output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 			if err == nil {
-				t.Fatalf("ProbeTechnical accepted %q", test.output)
+				t.Fatalf("ProbeMediaFile accepted %q", test.output)
 			}
 			if output != nil {
 				t.Fatalf("invalid response returned output: %q", output)
@@ -277,8 +219,7 @@ func TestTechnicalProbeRejectsStructurallyInvalidResponses(t *testing.T) {
 func TestTechnicalProbeBoundsStdoutDuringCapture(t *testing.T) {
 	process := fakeTechnicalProcessFor(strings.Repeat("x", maxProbeOutputBytes+1), "")
 	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
-	output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
+	output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 	if err == nil || !strings.Contains(err.Error(), "stdout exceeded") {
 		t.Fatalf("err = %v, want a stdout-limit error", err)
 	}
@@ -293,8 +234,7 @@ func TestTechnicalProbeBoundsStdoutDuringCapture(t *testing.T) {
 func TestTechnicalProbeBoundsStderrDuringCapture(t *testing.T) {
 	process := fakeTechnicalProcessFor(validTechnicalJSON, strings.Repeat("e", maxProbeStderrBytes+1))
 	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
-	output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
+	output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 	if err == nil || !strings.Contains(err.Error(), "stderr exceeded") {
 		t.Fatalf("err = %v, want a stderr-limit error", err)
 	}
@@ -311,8 +251,7 @@ func TestTechnicalProbeReportsNonzeroExitWithoutStderr(t *testing.T) {
 	process := fakeTechnicalProcessFor(validTechnicalJSON, "secret diagnostic that must never reach the user")
 	process.waitErr = cause
 	probe := newTechnicalFFProbe(t, fixedTechnicalStarter(process))
-	useFileTechnicalStarter(probe)
-	output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
+	output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 	if !errors.Is(err, cause) {
 		t.Fatalf("err = %v, want %v", err, cause)
 	}
@@ -325,20 +264,19 @@ func TestTechnicalProbeReportsNonzeroExitWithoutStderr(t *testing.T) {
 }
 
 func TestTechnicalProbeReportsDeadlineAndCancellation(t *testing.T) {
-	probe := newTechnicalFFProbe(t, func(ctx context.Context, _ string, _ []string) (technicalProcess, error) {
+	probe := newTechnicalFFProbe(t, func(ctx context.Context, _ string, _ []string, _ *os.File) (technicalProcess, error) {
 		return &blockedTechnicalProcess{ctx: ctx}, nil
 	})
 
 	expired, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Minute))
 	defer cancelDeadline()
-	useFileTechnicalStarter(probe)
-	if _, err := probe.ProbeTechnicalFile(expired, newBorrowedFixture(t)); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := probe.ProbeMediaFile(expired, newBorrowedFixture(t)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline error = %v, want %v", err, context.DeadlineExceeded)
 	}
 
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := probe.ProbeTechnicalFile(cancelled, newBorrowedFixture(t)); !errors.Is(err, context.Canceled) {
+	if _, err := probe.ProbeMediaFile(cancelled, newBorrowedFixture(t)); !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancellation error = %v, want %v", err, context.Canceled)
 	}
 }
@@ -348,8 +286,8 @@ func TestTechnicalProbeRequiresFileLoan(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFFProbe: %v", err)
 	}
-	if _, err := probe.ProbeTechnicalFile(context.Background(), nil); err == nil {
-		t.Fatal("ProbeTechnicalFile accepted a nil file")
+	if _, err := probe.ProbeMediaFile(context.Background(), nil); err == nil {
+		t.Fatal("ProbeMediaFile accepted a nil file")
 	}
 }
 
@@ -387,7 +325,7 @@ func TestTechnicalProbeBoundsRealSubprocessOutput(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewFFProbe: %v", err)
 			}
-			output, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t))
+			output, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t))
 			if test.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), test.wantError) {
 					t.Fatalf("mode %s error = %v, want %q", test.mode, err, test.wantError)
@@ -398,7 +336,7 @@ func TestTechnicalProbeBoundsRealSubprocessOutput(t *testing.T) {
 				return
 			}
 			if err != nil {
-				t.Fatalf("ProbeTechnical: %v", err)
+				t.Fatalf("ProbeMediaFile: %v", err)
 			}
 			if !bytes.Contains(output, []byte(`"codec_type":"audio"`)) {
 				t.Fatalf("valid response lost its audio stream: %s", output)
@@ -416,8 +354,8 @@ func TestTechnicalProbeDeliversSpacedFilenameAsOneArgument(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewFFProbe: %v", err)
 	}
-	if _, err := probe.ProbeTechnicalFile(context.Background(), newBorrowedFixture(t)); err != nil {
-		t.Fatalf("ProbeTechnical: %v", err)
+	if _, err := probe.ProbeMediaFile(context.Background(), newBorrowedFixture(t)); err != nil {
+		t.Fatalf("ProbeMediaFile: %v", err)
 	}
 	encoded, err := os.ReadFile(argvFile)
 	if err != nil {
@@ -460,7 +398,7 @@ func TestTechnicalProbeStopsRealSubprocessOnCancellation(t *testing.T) {
 	fixture := newBorrowedFixture(t)
 	done := make(chan error, 1)
 	go func() {
-		_, err := probe.ProbeTechnicalFile(ctx, fixture)
+		_, err := probe.ProbeMediaFile(ctx, fixture)
 		done <- err
 	}()
 

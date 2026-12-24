@@ -30,6 +30,8 @@ func (repository *ToolInstallationRepository) SetRiverInserter(client RiverInser
 	repository.riverInserter = client
 }
 
+// ActivateInstallation validates a ready installation for the immutable
+// platform and updates its package's active setting in the same transaction.
 func (repository *ToolInstallationRepository) ActivateInstallation(ctx context.Context, id uuid.UUID, packageKind, goos, goarch, activeSetting string) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockToolsMoveGateShared(ctx, tx); err != nil {
@@ -122,11 +124,6 @@ func (repository *ToolInstallationRepository) ActivateInstallationDuringSetup(ct
 	return activated, err
 }
 
-// FinalizeInstallation atomically records verified readiness, performs the
-// one-time Setup activation when still appropriate, and settles only the
-// current River delivery. Verification and filesystem cleanup happen outside
-// this transaction.
-
 func (repository *ToolInstallationRepository) CreateInstallation(ctx context.Context, installation *ToolInstallation) error {
 	return repository.CreateInstallationWith(ctx, repository.db, installation)
 }
@@ -209,17 +206,6 @@ func (repository *ToolInstallationRepository) GetInstallation(ctx context.Contex
 	return installation, nil
 }
 
-func (repository *ToolInstallationRepository) GetInstallationByIdentity(ctx context.Context, packageKind, sourceName, releaseIdentity, goos, goarch string) (*ToolInstallation, error) {
-	installation := new(ToolInstallation)
-	if err := repository.db.NewSelect().Model(installation).
-		Where("package_kind = ?", packageKind).Where("source_name = ?", sourceName).
-		Where("release_identity = ?", releaseIdentity).Where("platform_goos = ?", goos).
-		Where("platform_goarch = ?", goarch).Scan(ctx); err != nil {
-		return nil, fmt.Errorf("get tool installation by identity: %w", err)
-	}
-	return installation, nil
-}
-
 func (repository *ToolInstallationRepository) GetInstallationForUpdate(ctx context.Context, tx bun.Tx, id uuid.UUID) (*ToolInstallation, error) {
 	installation := new(ToolInstallation)
 	if err := tx.NewSelect().Model(installation).Where("id = ?", id).For("UPDATE").Scan(ctx); err != nil {
@@ -274,9 +260,6 @@ func (repository *ToolInstallationRepository) MarkInstallationFailed(ctx context
 	return nil
 }
 
-// ActivateInstallation validates a ready installation for the immutable
-// platform and updates its package's active setting in the same transaction.
-
 func (repository *ToolInstallationRepository) MarkInstallationReady(ctx context.Context, id uuid.UUID, versions json.RawMessage, verifiedAt time.Time) error {
 	var evidence map[string]string
 	if err := json.Unmarshal(versions, &evidence); err != nil {
@@ -317,18 +300,6 @@ func sameVerificationEvidence(left, right json.RawMessage) bool {
 	leftCanonical, leftErr := json.Marshal(leftEvidence)
 	rightCanonical, rightErr := json.Marshal(rightEvidence)
 	return leftErr == nil && rightErr == nil && bytes.Equal(leftCanonical, rightCanonical)
-}
-
-func (repository *ToolInstallationRepository) UpdateInstallation(ctx context.Context, installation *ToolInstallation) error {
-	if !validInstallationRelativePath(installation) {
-		return fmt.Errorf("update tool installation: relative path must match its package and release identity")
-	}
-	_, err := repository.db.NewUpdate().Model(installation).
-		Column("relative_path", "artifact_identities", "updated_at").WherePK().Exec(ctx)
-	if err != nil {
-		return fmt.Errorf("update tool installation: %w", err)
-	}
-	return nil
 }
 
 func (repository *ToolInstallationRepository) activateInstallationTx(ctx context.Context, tx bun.Tx, id uuid.UUID, packageKind, goos, goarch, activeSetting string) error {

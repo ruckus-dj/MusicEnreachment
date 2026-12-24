@@ -16,8 +16,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
-const matchingCatalogPageSize = 100
-
 var ErrInvalidMatchingAcquisitionResponse = mbcatalog.ErrInvalidResponse
 
 // ErrMatchingAcquisitionProviderFailed fences the parent matching run when a
@@ -127,10 +125,6 @@ func (acquisition *MatchingAcquisitionService) DispatchCurrentArtistHydration(
 	}
 	changed, err = writer.DispatchCurrentArtistCalculationForHydration(ctx, acquisition.river, runID, attempt, jobID, claim, snapshot.Revision)
 	return changed, true, err
-}
-
-func (acquisition *MatchingAcquisitionService) Advance(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
-	return acquisition.AdvanceDelivery(ctx, runID, attempt, riverJobID, claim, 0)
 }
 
 func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Context, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, recoveryVersion int) (bool, bool, error) {
@@ -315,14 +309,14 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 			acquisitionPhase(snapshot.Revision+1, "waiting_policy", snapshot.Input, output, cursor.RequestID, cursor.CacheKey, response.Payload))
 		return changed, true, err
 	}
-	child, err := acquisition.providers.PrepareOperation(ctx, "artist_discography", id, 0, matchingCatalogPageSize, false)
+	child, err := acquisition.providers.PrepareOperation(ctx, "artist_discography", id, 0, artistDiscographyPageSize, false)
 	if err != nil {
 		return false, true, err
 	}
 	if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "artist-discography:"+id {
 		return false, true, fmt.Errorf("prepared artist discography has an invalid cache scope")
 	}
-	input, _ := json.Marshal(map[string]any{"artist_mbid": id, "offset": 0, "limit": matchingCatalogPageSize})
+	input, _ := json.Marshal(map[string]any{"artist_mbid": id, "offset": 0, "limit": artistDiscographyPageSize})
 	output, _ := json.Marshal(map[string]any{"canonical_mode": cursor.CanonicalMode, "artist_mbid": id, "artist_ref": deps.Entities[0], "next_offset": 0, "complete": false, "next_request_id": child.ID, "next_cache_key": *child.ProviderCacheKey})
 	changed, err := acquisition.repository.AdvanceMatchingAcquisitionForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision,
 		acquisitionPhase(snapshot.Revision+1, persistence.MatchingAcquisitionArtistCatalogPage, input, output, cursor.RequestID, cursor.CacheKey, response.Payload),
@@ -361,31 +355,25 @@ func (acquisition *MatchingAcquisitionService) artistRetrievalCapture(ctx contex
 	return MatchingLayoutRetrievalMembers(captures)
 }
 
-func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, map[string]MatchingRetrievalCandidate, error) {
+func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, error) {
 	var catalog persistence.ArtistDiscographySnapshot
 	canonical, err := mbcatalog.CanonicalMBID(artistID)
 	if err != nil || canonical != artistID || json.Unmarshal(payload, &catalog) != nil ||
 		catalog.Key.ArtistMBID != artistID || catalog.Key.ProviderSourceID == uuid.Nil ||
 		catalog.Key.ConfigurationIdentity == "" || catalog.ContentRevision <= 0 || catalog.LastVerifiedAt.IsZero() ||
 		catalog.ReleaseKeys == nil || catalog.ReleaseHints == nil || len(catalog.ReleaseKeys) != len(catalog.ReleaseHints) {
-		return nil, nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+		return nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	headers, err := mbcatalog.DiscographyHeaders(&catalog)
-	if err != nil {
-		return nil, nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	if _, err := mbcatalog.DiscographyHeaders(&catalog); err != nil {
+		return nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	candidates := make(map[string]MatchingRetrievalCandidate, len(headers))
-	for i, header := range headers {
-		id, err := mbcatalog.CanonicalMBID(catalog.ReleaseKeys[i])
-		if err != nil || id != catalog.ReleaseKeys[i] || catalog.ReleaseHints[i].ReleaseID != id {
-			return nil, nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
+	for i, id := range catalog.ReleaseKeys {
+		canonical, err := mbcatalog.CanonicalMBID(id)
+		if err != nil || canonical != id || catalog.ReleaseHints[i].ReleaseID != id {
+			return nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 		}
-		if _, exists := candidates[id]; exists {
-			return nil, nil, fmt.Errorf("accepted artist discography contains duplicate releases: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		candidates[id] = header.MatchingRetrievalCandidate
 	}
-	return &catalog, candidates, nil
+	return &catalog, nil
 }
 
 func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
@@ -402,6 +390,9 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	if err := json.Unmarshal(snapshot.Output, &prior); err != nil || canonicalArtistCursor(prior.ArtistMBID, prior.NextOffset) != nil {
 		return false, true, fmt.Errorf("saved matching catalog cursor is invalid")
 	}
+	if prior.CanonicalMode != "canonical_artist_v1" {
+		return false, true, fmt.Errorf("unsupported canonical artist mode")
+	}
 	responseRequestID := prior.RequestID
 	if responseRequestID == uuid.Nil || prior.CacheKey == "" {
 		return false, true, fmt.Errorf("saved matching catalog child descriptor is invalid")
@@ -417,19 +408,16 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	}
 	if prior.CatalogCount != nil || len(prior.ReleaseIDs) != 0 ||
 		json.Unmarshal(snapshot.Input, &inputCursor) != nil || inputCursor.ArtistMBID != prior.ArtistMBID ||
-		inputCursor.Offset != 0 || inputCursor.Limit != matchingCatalogPageSize {
+		inputCursor.Offset != 0 || inputCursor.Limit != artistDiscographyPageSize {
 		return false, true, fmt.Errorf("saved matching discography cursor is invalid")
 	}
 	response, err := acquisition.acceptedArtistResponse(ctx, runID, responseRequestID, "provider_artist_release_browse", cacheKey)
 	if err != nil {
 		return false, true, err
 	}
-	catalog, _, err := parseMatchingDiscography(response.Payload, prior.ArtistMBID)
+	catalog, err := parseMatchingDiscography(response.Payload, prior.ArtistMBID)
 	if err != nil {
 		return false, true, err
-	}
-	if prior.CanonicalMode != "canonical_artist_v1" {
-		return false, true, fmt.Errorf("unsupported canonical artist mode")
 	}
 	for range 3 {
 		changed, acquired, err := acquisition.startArtistReleaseHeaders(ctx, snapshot, runID, attempt, riverJobID, claim, catalog, prior.ArtistRef, responseRequestID, cacheKey, response.Payload)

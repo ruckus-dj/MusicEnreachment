@@ -574,8 +574,7 @@ func matchingLocalRecheckTransferGroupTx(
 		return result, false, nil
 	}
 
-	var pruning sourceResultPruning
-	affected, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source
+	affected, err := deleteTrackSources(ctx, tx, `DELETE FROM track_source
 		WHERE id=? AND track_id=? AND media_variant_id=? AND decision_method='automatic'
 		AND decision_origin=? AND selected IS FALSE AND compatible IS TRUE`,
 		source.TrackSourceID, source.LocalTrackID, source.MediaVariantID, DecisionOriginLocalFallback)
@@ -584,9 +583,6 @@ func matchingLocalRecheckTransferGroupTx(
 	}
 	if affected != 1 {
 		return result, false, fmt.Errorf("transfer Local recheck sources: owned association changed during transfer: %w", ErrIncomingMatchConflict)
-	}
-	if err := pruning.deleteOrphans(ctx, tx); err != nil {
-		return result, false, fmt.Errorf("transfer Local recheck sources: %w", err)
 	}
 	result.Removed = true
 	return result, false, nil

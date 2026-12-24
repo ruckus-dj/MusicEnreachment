@@ -29,44 +29,15 @@ func (repository *SetupManagerRepository) calculatePublicationMatchingConfidence
 	if repository.publicationScorer == nil {
 		return nil, nil
 	}
-	location, variant, work := uuid.Nil, uuid.Nil, uuid.Nil
-	if input.Audio != nil {
-		location, variant, work = input.Audio.LocationID, input.Audio.MediaVariantID, input.Audio.WorkID
-	} else if input.Rewrite != nil {
-		var current PositionSourceAuthority
-		err := tx.NewSelect().Model(&current).Where("position_id=? AND publication_generation=?", positionID, input.Rewrite.CurrentGeneration).Scan(ctx)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, fmt.Errorf("read current publication source for matching: %w", err)
-		}
-		location, variant = current.SourceLocationID, current.MediaVariantID
-	}
-	if location == uuid.Nil || variant == uuid.Nil {
-		return nil, nil
-	}
-	captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, []uuid.UUID{location})
-	if err != nil {
+	capture, err := publicationMatchingCapture(ctx, tx, positionID, input)
+	if err != nil || capture == nil {
 		return nil, err
 	}
-	if len(captures) != 1 {
-		return nil, nil
-	}
-	capture := captures[0]
-	if !capture.Ready || capture.CaptureAnalysisID == nil || capture.MediaVariantID == nil || *capture.MediaVariantID != variant ||
-		work != uuid.Nil && capture.WorkID != work {
-		return nil, nil
-	}
-	if input.Audio != nil && (input.Audio.AnalysedMetadata == nil || *capture.CaptureAnalysisID != input.Audio.AnalysedMetadata.MetadataResultID) {
-		return nil, nil
-	}
-
 	provider, err := publicationMatchingProvider(ctx, tx, releaseID, positionID)
 	if err != nil || provider == nil {
 		return nil, err
 	}
-	score, err := repository.publicationScorer(capture, *provider)
+	score, err := repository.publicationScorer(*capture, *provider)
 	if err != nil {
 		return nil, err
 	}
@@ -74,6 +45,52 @@ func (repository *SetupManagerRepository) calculatePublicationMatchingConfidence
 		return nil, fmt.Errorf("invalid calculated publication matching confidence")
 	}
 	return score, nil
+}
+
+func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.UUID, input PublicationInputs) (*IncomingGroupingCapture, error) {
+	if audio := input.Audio; audio != nil {
+		if audio.AnalysedMetadata == nil {
+			return nil, nil
+		}
+		captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, []uuid.UUID{audio.LocationID})
+		if err != nil || len(captures) != 1 {
+			return nil, err
+		}
+		capture := &captures[0]
+		if !capture.Ready || capture.CaptureAnalysisID == nil || *capture.CaptureAnalysisID != audio.AnalysedMetadata.MetadataResultID ||
+			capture.MediaVariantID == nil || *capture.MediaVariantID != audio.MediaVariantID || capture.WorkID != audio.WorkID {
+			return nil, nil
+		}
+		return capture, nil
+	}
+	if input.Rewrite == nil {
+		return nil, nil
+	}
+	// A rewrite scores the original recording. Neither the selected path nor
+	// CURRENT's rewritten tags identify the generation's source.
+	var capture IncomingGroupingCapture
+	err := tx.NewRaw(`SELECT v.id AS variant_id, v.id AS media_variant_id, v.source_sha256, v.size_bytes,
+		m.id AS capture_analysis_id, m.observed_tags AS tags, m.tag_encoding,
+		m.winning_result_id AS metadata_winner, m.observed_at AS metadata_observed_at,
+		m.provenance AS metadata_provenance, probe.ffprobe_json AS probe_result,
+		probe.id AS probe_winner, probe.ffprobe_version AS probe_version,
+		probe.analysis_policy_version AS probe_policy, probe.inspected_at AS probe_inspected_at,
+		f.id AS fingerprint_result_id, f.fingerprint, f.reported_duration AS fingerprint_duration,
+		true AS ready
+		FROM track_publication p
+		JOIN media_variant v ON v.source_sha256=p.source_sha256
+		JOIN media_variant probe ON probe.id=p.source_probe_result_id
+		JOIN media_metadata_result m ON m.source_sha256=v.source_sha256
+		LEFT JOIN media_fingerprint_result f ON f.source_sha256=v.source_sha256
+		WHERE p.position_id=? AND p.generation=? AND probe.ffprobe_json IS NOT NULL`,
+		positionID, input.Rewrite.CurrentGeneration).Scan(ctx, &capture)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read original publication analysis for matching: %w", err)
+	}
+	return &capture, nil
 }
 
 func publicationMatchingProvider(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (*PublicationProviderTagContext, error) {

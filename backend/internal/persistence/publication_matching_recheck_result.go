@@ -391,8 +391,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 	for _, row := range observed {
 		witnesses = append(witnesses, row.Witness)
 	}
-	var pruning sourceResultPruning
-	removed, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
+	removed, err := deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
 		WHERE recheck.id=? AND recheck.state='publishing' AND recheck.incumbent_snapshot=?::jsonb
 		AND position.id=? AND position.track_id=source.track_id
 		AND source.decision_method='automatic' AND source.decision_origin=?
@@ -431,7 +430,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 	if protected {
 		return ErrPublicationAdmissionConflict
 	}
-	return pruning.deleteOrphans(ctx, tx)
+	return nil
 }
 
 // settlePublicationMatchingRecheckResultTx marks the exact receipt committed and

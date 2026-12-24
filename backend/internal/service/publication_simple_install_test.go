@@ -364,8 +364,8 @@ func newControlledPublicationCandidate(t *testing.T, ctx context.Context, output
 	return controlledPublicationCandidate{root: root, info: info}
 }
 
-func TestCopyHeldPublicationSourceRejectsChangedSizeAndMtime(t *testing.T) {
-	for _, changed := range []string{"size", "mtime"} {
+func TestCopyHeldPublicationSourceRejectsChangedStampOrDigest(t *testing.T) {
+	for _, changed := range []string{"size", "mtime", "digest"} {
 		t.Run(changed, func(t *testing.T) {
 			root, err := filepath.EvalSymlinks(t.TempDir())
 			if err != nil {
@@ -396,7 +396,7 @@ func TestCopyHeldPublicationSourceRejectsChangedSizeAndMtime(t *testing.T) {
 			if err := os.WriteFile(sourcePath, mutated, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if changed == "size" {
+			if changed != "mtime" {
 				if err := os.Chtimes(sourcePath, originalInfo.ModTime(), originalInfo.ModTime()); err != nil {
 					t.Fatal(err)
 				}
@@ -408,7 +408,17 @@ func TestCopyHeldPublicationSourceRejectsChangedSizeAndMtime(t *testing.T) {
 			}
 
 			destination := filepath.Join(t.TempDir(), "private-source.flac")
-			if err := copyHeldPublicationSource(context.Background(), input, destination); err == nil {
+			if changed == "digest" {
+				input.SourceSHA256 = fmt.Sprintf("%x", sha256.Sum256(original))
+				if _, err := resolveSimpleAudioSourcePath(t.Context(), root, input.RelativePath, input.SizeBytes, input.MTime); err != nil {
+					t.Fatalf("replacement must pass the stamp check: %v", err)
+				}
+			}
+			err = copyHeldPublicationSource(t.Context(), input, destination)
+			if changed == "digest" && !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+				t.Fatalf("same-stamp replacement: %v", err)
+			}
+			if err == nil {
 				t.Fatal("changed source was copied under its frozen identity")
 			}
 			if _, err := os.Lstat(destination); !errors.Is(err, os.ErrNotExist) {
@@ -434,6 +444,7 @@ func TestCopyHeldPublicationSourceCopiesFrozenBytes(t *testing.T) {
 	}
 	destination := filepath.Join(t.TempDir(), "private-source.flac")
 	input := &persistence.PublicationAudioInput{
+		SourceSHA256:       fmt.Sprintf("%x", sha256.Sum256(want)),
 		ConfiguredRootPath: root, RelativePath: "source.flac", SizeBytes: int64(len(want)), MTime: sourceScanMtime(info.ModTime()),
 	}
 	if err := copyHeldPublicationSource(context.Background(), input, destination); err != nil {

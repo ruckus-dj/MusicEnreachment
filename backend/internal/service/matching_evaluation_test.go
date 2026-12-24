@@ -334,7 +334,7 @@ func TestMatchingEvaluationUsesSeparateReleaseAndAssignmentProfiles(t *testing.T
 		{ID: releaseID, ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: trackID, Medium: 0, Position: 0, RecordingProviderKey: "recording"}}},
 		{ID: runnerUpID, ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: runnerUpTrackID, Medium: 0, Position: 1, RecordingProviderKey: "recording"}}},
 	}}
-	result, decision, reason, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{group}}}, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: fileID, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
+	result, decision, reason, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{{VariantID: fileID}}}}, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: fileID, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -566,7 +566,10 @@ func TestMatchingEvaluationDoesNotDropMembersWithoutEdgesOrFallback(t *testing.T
 		{ID: releaseB, ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Medium: 0, Position: 1}}},
 	}}
 	members := []persistence.IncomingMatchMemberFence{{FileMemberID: first, WorkID: uuid.New()}, {FileMemberID: second, WorkID: uuid.New()}}
-	result, decision, _, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider}, "groups-r1", group, members, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
+	snapshot := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{
+		Files: []IncomingFile{{VariantID: first}, {VariantID: second}},
+	}}
+	result, decision, _, err := makeMatchingGroupResult(context.Background(), snapshot, "groups-r1", group, members, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -599,7 +602,10 @@ func TestMatchingEvaluationEqualReleaseSumsAreReview(t *testing.T) {
 		{ID: uuid.New(), ProviderKey: "release-a", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Position: 0}, {ID: uuid.New(), Position: 1}}},
 		{ID: uuid.New(), ProviderKey: "release-b", Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), Position: 2}, {ID: uuid.New(), Position: 3}}},
 	}}
-	_, decision, _, err := makeMatchingGroupResult(context.Background(), MatchingEvaluationSnapshot{Provider: provider}, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: one, WorkID: uuid.New()}, {FileMemberID: two, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
+	snapshot := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{
+		Files: []IncomingFile{{VariantID: one}, {VariantID: two}},
+	}}
+	_, decision, _, err := makeMatchingGroupResult(context.Background(), snapshot, "groups-r1", group, []persistence.IncomingMatchMemberFence{{FileMemberID: one, WorkID: uuid.New()}, {FileMemberID: two, WorkID: uuid.New()}}, inputs, []string{"release-a", "release-b"}, map[string]*string{"release-search": nil, "recording-search": nil})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -747,13 +747,7 @@ func renderMatchingGroupResult(
 	groupFiles := make([]IncomingFile, 0, len(members))
 	for _, member := range members {
 		conflicts[member.FileMemberID] = snapshot.acoustIDDiagnostics[member.FileMemberID] != ""
-		file := findIncomingFile(snapshot.Grouping.Files, member.FileMemberID)
-		if file.VariantID == uuid.Nil {
-			// Preserve the legacy renderer's empty tags/locations when an older
-			// caller supplied an incomplete grouping snapshot.
-			file.VariantID = member.FileMemberID
-		}
-		groupFiles = append(groupFiles, file)
+		groupFiles = append(groupFiles, findIncomingFile(snapshot.Grouping.Files, member.FileMemberID))
 	}
 	var core MatchingGroupEvaluationDecisionResult
 	if layout == nil {

@@ -17,12 +17,14 @@ type PublicationNamespaceState struct {
 }
 
 // TrackPublication records actual, validated output for one release position.
-// It deliberately contains no historical source identifiers or source paths.
+// SourceSHA256 identifies verified input bytes independently of output ownership.
 type TrackPublication struct {
 	bun.BaseModel        `bun:"table:track_publication"`
 	PositionID           uuid.UUID       `bun:"position_id,pk,type:uuid"`
 	Epoch                uuid.UUID       `bun:"epoch,type:uuid"`
 	Generation           uuid.UUID       `bun:"generation,type:uuid"`
+	SourceSHA256         []byte          `bun:"source_sha256,nullzero"`
+	SourceProbeResultID  *uuid.UUID      `bun:"source_probe_result_id,type:uuid,nullzero"`
 	RelativePath         string          `bun:"relative_path"`
 	Ownership            json.RawMessage `bun:"ownership,type:jsonb"`
 	ActualAudio          json.RawMessage `bun:"actual_audio,type:jsonb"`

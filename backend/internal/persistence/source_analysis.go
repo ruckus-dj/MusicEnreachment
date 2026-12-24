@@ -43,18 +43,6 @@ func (repository *SourceInventoryRepository) GetSourceLocation(ctx context.Conte
 	return location, nil
 }
 
-// GetMediaVariant reads the saved technical result of one analysis.
-func (repository *SourceInventoryRepository) GetMediaVariant(ctx context.Context, id uuid.UUID) (*MediaVariant, error) {
-	variant := new(MediaVariant)
-	if err := repository.db.NewSelect().Model(variant).Where("id = ?", id).Where("ffprobe_version IS NOT NULL").Scan(ctx); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("get media variant: %w", ErrMediaVariantNotFound)
-		}
-		return nil, fmt.Errorf("get media variant: %w", err)
-	}
-	return variant, nil
-}
-
 // GetSourceMediaVariant reads the nullable full result shape, preserving the
 // distinction between SHA-only and a successful ffprobe result.
 func (repository *SourceInventoryRepository) GetSourceMediaVariant(ctx context.Context, id uuid.UUID) (*SourceMediaVariant, error) {

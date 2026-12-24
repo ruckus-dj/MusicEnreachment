@@ -34,13 +34,12 @@ func TestArtistDiscographyReadinessRequiresMembershipPostgreSQL(t *testing.T) {
 	cache := NewProviderCacheRepository(db)
 	library := NewLibraryRepository(db)
 	owner := ArtistDiscographyOwner{Inline: uuid.New()}
+	key := ArtistDiscographyKey{ProviderSourceID: source, ConfigurationIdentity: "current", ArtistMBID: artist.String()}
 	check := func(want bool) {
 		t.Helper()
-		if got, err := cache.IsArtistDiscographyComplete(ctx, source, "current", artist.String()); err != nil || got != want {
-			t.Fatalf("completion = %v, %v; want %v", got, err, want)
-		}
-		if got, err := cache.IsArtistDiscographyCompleteForOwner(ctx, owner, source, "current", artist.String()); err != nil || got != want {
-			t.Fatalf("owner completion = %v, %v; want %v", got, err, want)
+		snapshot, err := cache.ReadArtistDiscography(ctx, key)
+		if err != nil || (snapshot != nil) != want {
+			t.Fatalf("discography snapshot = %+v, %v; want present=%t", snapshot, err, want)
 		}
 		got, err := library.ReadLibraryArtist(ctx, localArtist)
 		if err != nil || got == nil || got.DiscographyComplete != want {
@@ -48,7 +47,6 @@ func TestArtistDiscographyReadinessRequiresMembershipPostgreSQL(t *testing.T) {
 		}
 	}
 	check(false)
-	key := ArtistDiscographyKey{ProviderSourceID: source, ConfigurationIdentity: "current", ArtistMBID: artist.String()}
 	claim, snapshot, err := cache.ClaimArtistDiscography(ctx, key, owner, time.Time{})
 	if err != nil || claim == nil || snapshot != nil {
 		t.Fatalf("missing catalog preparation: claim=%#v snapshot=%#v error=%v", claim, snapshot, err)

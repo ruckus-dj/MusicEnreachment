@@ -550,6 +550,19 @@ func (f releaseArtworkContinuationFixture) detachGallerySource(releaseID uuid.UU
 	}
 }
 
+func TestCoverArtArchiveGalleryRequiresBoundSource(t *testing.T) {
+	t.Parallel()
+	f := newReleaseArtworkContinuationFixture(t)
+	withoutSource := uuid.NewString()
+	f.bindGalleryRelease(f.mbid, true)
+	f.bindGalleryRelease(withoutSource, false)
+	for key, want := range map[string]bool{f.mbid: true, withoutSource: false, uuid.NewString(): false} {
+		if got, err := f.repo.CoverArtArchiveGalleryEligible(t.Context(), key); err != nil || got != want {
+			t.Fatalf("gallery eligibility for %s = %t, %v; want %t", key, got, err, want)
+		}
+	}
+}
+
 func (f releaseArtworkContinuationFixture) bindGalleryRelease(key string, withSource bool) (uuid.UUID, uuid.UUID) {
 	f.t.Helper()
 	local, providerRelease := uuid.New(), uuid.New()

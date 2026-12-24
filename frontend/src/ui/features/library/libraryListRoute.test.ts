@@ -4,34 +4,35 @@ import {
   parseLibraryListRoute,
 } from "./libraryListRoute";
 
-it("reads legacy list aliases but writes only canonical query names", () => {
-  const route = parseLibraryListRoute(
-    "#/library?view=tracks&q=blue+note&filter=missing&page=3",
-  );
-  expect(route).toEqual({
-    view: "tracks",
+it("round-trips both filters, encoded search and an arbitrary offset", () => {
+  const route = {
+    view: "tracks" as const,
     query: "blue note",
-    publication: "all",
-    availability: "missing",
-    offset: 100,
-  });
-  if (!route) throw new Error("expected a library list route");
-  expect(libraryListRouteHref(route)).toBe(
-    "#/library?view=tracks&q=blue+note&publication=all&availability=missing&offset=100",
+    publication: "unpublished" as const,
+    availability: "available" as const,
+    offset: 75,
+  };
+  const href = libraryListRouteHref(route);
+  expect(href).toBe(
+    "#/library?view=tracks&q=blue+note&publication=unpublished&availability=available&offset=75",
   );
+  expect(parseLibraryListRoute(href)).toEqual(route);
 });
 
-it.each([
-  [
-    "publication=unpublished&availability=available&offset=75",
-    "unpublished",
-    "available",
-    75,
-  ],
-  ["availability=missing&offset=0", "all", "missing", 0],
-  ["publication=invalid&offset=invalid", "all", "all", 0],
-])("prefers explicit axes and offsets to aliases: %s", (explicit, publication, availability, offset) => {
+it("defaults missing or invalid parameters independently", () => {
+  expect(parseLibraryListRoute("#/library")).toEqual({
+    view: "artists",
+    query: "",
+    publication: "all",
+    availability: "all",
+    offset: 0,
+  });
   expect(
-    parseLibraryListRoute(`#/library?filter=published&page=3&${explicit}`),
-  ).toMatchObject({ publication, availability, offset });
+    parseLibraryListRoute("#/library?availability=missing&offset=0"),
+  ).toMatchObject({ publication: "all", availability: "missing", offset: 0 });
+  expect(
+    parseLibraryListRoute(
+      "#/library?publication=invalid&availability=unknown&offset=invalid",
+    ),
+  ).toMatchObject({ publication: "all", availability: "all", offset: 0 });
 });

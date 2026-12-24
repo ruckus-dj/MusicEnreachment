@@ -1,13 +1,25 @@
 package persistence
 
-import "github.com/uptrace/bun"
+import (
+	"context"
+
+	"github.com/uptrace/bun"
+)
+
+func deleteTrackSources(ctx context.Context, tx bun.Tx, statement string, args ...any) (int, error) {
+	result, err := trackSourceWrite(tx, statement, args...).Exec(ctx)
+	if err != nil {
+		return 0, err
+	}
+	count, err := result.RowsAffected()
+	return int(count), err
+}
 
 // The statement snapshot alone cannot detect two concurrent last-link
 // deletions. Apply each variant's net delta to the latest committed count;
 // only the first write initializes it from the pre-write links.
 func trackSourceWrite(db bun.IDB, statement string, args ...any) *bun.RawQuery {
 	const links = `old.track_id AS before_track, new.track_id AS after_track,
-		old.source_metadata_result_id AS source_metadata_result_id,
 		old.decision_method IS DISTINCT FROM new.decision_method AS method_changed,
 		(to_jsonb(old) - 'updated_at') IS DISTINCT FROM (to_jsonb(new) - 'updated_at') AS changed`
 	return db.NewRaw(artistSearchMutationCTEs(artistSearchTrackSourceMutation, statement, links)+`,
@@ -51,7 +63,7 @@ func trackSourceWrite(db bun.IDB, statement string, args ...any) *bun.RawQuery {
 			UNION SELECT 'incoming-list',NULL::uuid WHERE EXISTS (SELECT FROM groups WHERE toggled)
 			UNION SELECT 'incoming-count',NULL::uuid WHERE EXISTS (SELECT FROM groups WHERE toggled)
 		)
-		SELECT source_metadata_result_id FROM artist_search_change
+		SELECT 1 FROM artist_search_change
 		CROSS JOIN (SELECT count(pg_notify('`+DataChangeChannel+`',
 			jsonb_strip_nulls(jsonb_build_object('scope',scope,'id',id))::text)) FROM events) wakes`, args...)
 }

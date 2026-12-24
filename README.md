@@ -74,6 +74,14 @@ Install these prerequisites:
   See the [embedded PostgreSQL runtime prerequisites](https://github.com/fergusstrange/embedded-postgres/blob/v2.0.0-alpha.3/docs/non-root.md).
 - [pre-commit](https://pre-commit.com/#install) for the repository hook.
 
+On macOS, if `pkg-config --cflags vips` reports a missing `libarchive`, install
+`libarchive` with Homebrew if needed and expose its metadata in the build shell.
+
+```sh
+export PKG_CONFIG_PATH="$(brew --prefix libarchive)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+pkg-config --cflags vips
+```
+
 Install locked frontend dependencies with `task frontend:install`, then run
 `task build`, `task test`, `task generate`, or the complete `task verify` from
 the repository root. Enable the hook with `pre-commit install`. The pre-commit
@@ -85,7 +93,8 @@ Go functions (`deadcode` v0.53.0), Go `unused` findings (`golangci-lint`), and
 unused frontend files, exports, and types (Knip 5.88.1 in production mode).
 Any finding or scan error fails `task check:unused` and therefore `task verify`.
 With the pre-commit hook installed, either an unused-code finding or a failing
-test blocks the commit. Both Go checks scan `./cmd/server ./internal/...` and
+test blocks the commit. Both Go checks scan
+`./cmd/server ./cmd/matching-replay ./internal/...` and
 require the host's normal backend Go/cgo build configuration, including libvips.
 `deadcode` analyzes only the host `GOOS`/`GOARCH` and build tags, so its results
 are valid only for that configuration; neither Go check reports unused exported

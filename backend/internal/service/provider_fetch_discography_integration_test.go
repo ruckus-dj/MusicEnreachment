@@ -61,9 +61,14 @@ func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
 			}
 			cache := persistence.NewProviderCacheRepository(db)
 			fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-			err := fetch.EnsureArtistDiscography(ctx, artist)
+			source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}
+			_, err = fetch.ensureCatalogDiscography(ctx, key, false)
 			if (err != nil) != tc.wantError {
-				t.Fatalf("EnsureArtistDiscography error = %v, want error %v", err, tc.wantError)
+				t.Fatalf("ensureCatalogDiscography error = %v, want error %v", err, tc.wantError)
 			}
 			var count int
 			if err := db.NewRaw(`SELECT count(*) FROM provider_artist_discography`).Scan(ctx, &count); err != nil {

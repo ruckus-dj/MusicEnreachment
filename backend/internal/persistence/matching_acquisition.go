@@ -59,18 +59,15 @@ func (repository *SetupManagerRepository) StartMatchingReleaseHydrationForDelive
 	if string(phase.ResponseProvenance) != "[]" {
 		return false, fmt.Errorf("start matching release hydration: initial provenance must be empty")
 	}
-	var input struct {
-		Mode       string   `json:"canonical_mode"`
-		ReleaseIDs []string `json:"ranked_release_ids"`
-	}
+	var input canonicalArtistHydrationInput
 	if err := json.Unmarshal(phase.Input, &input); err != nil {
 		return false, fmt.Errorf("start matching release hydration: shortlist is invalid")
 	}
 	if input.Mode != "canonical_artist_v1" {
 		return false, fmt.Errorf("start matching release hydration: invalid canonical mode")
 	}
-	sort.Strings(input.ReleaseIDs)
-	if len(input.ReleaseIDs) == 0 || len(input.ReleaseIDs) > 10 || len(children) != len(input.ReleaseIDs) {
+	sort.Strings(input.RankedIDs)
+	if len(input.RankedIDs) == 0 || len(input.RankedIDs) > 10 || len(children) != len(input.RankedIDs) {
 		return false, fmt.Errorf("start matching release hydration: shortlist is invalid")
 	}
 	var output struct {
@@ -145,35 +142,19 @@ func (repository *SetupManagerRepository) StartMatchingReleaseHydrationForDelive
 		if stale {
 			return fmt.Errorf("start matching release hydration: captured targets are stale")
 		}
-		proof, err := validateCanonicalArtistHydrationProof(ctx, tx, runID, expectedRevision, phase.Input, source)
-		if err != nil {
+		if err := validateCanonicalArtistHydrationProof(ctx, tx, runID, expectedRevision, input, source); err != nil {
 			return err
 		}
-		catalogIDs := proof.ReleaseIDs
-		seen := make(map[string]bool, len(input.ReleaseIDs))
 		seenOperations := make(map[uuid.UUID]bool, len(children))
-		seenCacheKeys := make(map[string]bool, len(children))
-		for index, id := range input.ReleaseIDs {
-			parsed, parseErr := uuid.Parse(id)
-			if parseErr != nil || parsed.String() != id || seen[id] {
-				return fmt.Errorf("start matching release hydration: release ids must be canonical and unique")
-			}
-			if index > 0 && input.ReleaseIDs[index-1] >= id {
-				return fmt.Errorf("start matching release hydration: shortlist must be canonically ordered")
-			}
-			if _, ok := catalogIDs[id]; !ok {
-				return fmt.Errorf("start matching release hydration: selected release is outside accepted catalog")
-			}
-			seen[id] = true
+		for index, id := range input.RankedIDs {
 			child := children[index].Operation
 			if child == nil || child.Kind != "provider_release_lookup" || child.ProviderSourceID == nil || *child.ProviderSourceID != source.SourceID || child.ProviderConfigurationIdentity == nil || *child.ProviderConfigurationIdentity != source.Identity || child.ProviderID == nil || *child.ProviderID != source.ProviderID || child.ProviderEndpoint != source.Endpoint || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "release-lookup:"+id || child.ProviderExplicitRefresh {
 				return fmt.Errorf("start matching release hydration: lookup child fence is invalid")
 			}
-			if child.ID == uuid.Nil || seenOperations[child.ID] || seenCacheKeys[*child.ProviderCacheKey] {
+			if child.ID == uuid.Nil || seenOperations[child.ID] {
 				return fmt.Errorf("start matching release hydration: duplicate lookup child")
 			}
 			seenOperations[child.ID] = true
-			seenCacheKeys[*child.ProviderCacheKey] = true
 			if output.Lookups[index].ReleaseID != id || output.Lookups[index].RequestID != child.ID || output.Lookups[index].CacheKey != *child.ProviderCacheKey {
 				return fmt.Errorf("start matching release hydration: lookup descriptor differs from prepared child")
 			}

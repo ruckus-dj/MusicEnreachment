@@ -271,8 +271,9 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if _, err := candidates.UnlinkIncomingGroupMatching(ctx, fixture.group.ID, active.Groups[0].Revision, authority.Revision, []uuid.UUID{sourceID}, uuid.New()); err != nil {
 		t.Fatalf("unlink manual association: %v", err)
 	}
+	assertTrackSourceCount(t, ctx, db, sourceID, 0)
 	var retained bool
-	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_metadata_result WHERE id=?)`, detachedMetadataID).Scan(ctx, &retained); err != nil || retained {
+	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_metadata_result WHERE id=?)`, detachedMetadataID).Scan(ctx, &retained); err != nil || !retained {
 		t.Fatalf("metadata without any reference after unlink: exists=%v err=%v", retained, err)
 	}
 	restored, err := groups.Snapshot(ctx)

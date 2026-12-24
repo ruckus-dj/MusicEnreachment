@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 
@@ -24,27 +23,6 @@ type ScanPipelineCurrentErrors struct {
 	PublicationManual        *int                         // Output positions with an exact unresolved manual disposition.
 	ArtworkFailures          []ScanPipelineArtworkFailure `bun:"artwork_failures,type:jsonb"`
 	ArtworkFailuresTruncated bool                         `bun:"-"`
-}
-
-// ReadScanPipelineCurrentErrors derives a new, read-only view over the bounded
-// dashboard run list. It never uses the terminal ledger as live state.
-func (repository *SourceInventoryRepository) ReadScanPipelineCurrentErrors(
-	ctx context.Context,
-	refs []PipelineScanRunRef,
-) ([]ScanPipelineCurrentErrors, error) {
-	var rows []ScanPipelineCurrentErrors
-	if len(refs) == 0 {
-		return []ScanPipelineCurrentErrors{}, nil
-	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw("SET LOCAL jit = off").Exec(ctx); err != nil {
-			return fmt.Errorf("disable jit for scan pipeline current errors: %w", err)
-		}
-		var err error
-		rows, err = readScanPipelineCurrentErrorsTx(ctx, tx, refs)
-		return err
-	})
-	return rows, err
 }
 
 func readScanPipelineCurrentErrorsTx(ctx context.Context, tx bun.Tx, refs []PipelineScanRunRef) ([]ScanPipelineCurrentErrors, error) {

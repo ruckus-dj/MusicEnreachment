@@ -59,7 +59,7 @@ func validateMatchingApplyCanonicalTx(ctx context.Context, tx bun.Tx, header Inc
 }
 
 // Durable provider-backed moves cannot create new MusicBrainz links from a
-// legacy evaluation. Receipt replay and read-only previews remain unaffected.
+// provider-fenced evaluation without canonical dependencies. Receipt replay and read-only previews remain unaffected.
 func requireMusicBrainzCanonicalWitness(ctx context.Context, tx bun.Tx, providerID uuid.UUID, deps *MatchingCanonicalDependencies) error {
 	if deps != nil {
 		return nil
@@ -1290,12 +1290,6 @@ func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.U
 			if sourceMetadataResultID != nil && !sameOptionalUUID(sourceMetadataResultID, source.Metadata) {
 				if _, err := trackSourceWrite(tx, `UPDATE track_source SET source_metadata_result_id=? WHERE track_id=? AND media_variant_id=?`, sourceMetadataResultID, trackID, variantID).Exec(ctx); err != nil {
 					return fmt.Errorf("apply matching evaluation: associate source metadata result: %w", err)
-				}
-				if source.Metadata != nil {
-					pruning := sourceResultPruning{metadata: []uuid.UUID{*source.Metadata}}
-					if err := pruning.deleteOrphans(ctx, tx); err != nil {
-						return fmt.Errorf("apply matching evaluation: %w", err)
-					}
 				}
 			}
 			return nil

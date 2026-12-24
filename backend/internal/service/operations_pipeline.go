@@ -34,32 +34,17 @@ type PipelineQueueLimitsSource interface {
 	PipelineQueueLimits() []PipelineQueueLimit
 }
 
-// PipelineQueueRepository reads current River pool occupancy without claiming
-// or writing jobs.
+// PipelineQueueRepository reads River activity and recent publication outcomes.
 type PipelineQueueRepository interface {
-	ReadPipelineQueueStates(context.Context, []string) ([]persistence.PipelineQueueState, error)
+	ReadPipelineQueueSnapshot(context.Context, []string) (persistence.PipelineQueueSnapshot, error)
+	ListRecentAutomaticPublicationOutcomes(context.Context) ([]persistence.AutomaticPublicationOutcome, error)
 }
 
-// PipelineRunRepository reads recent scan attempts and their read-only status.
+// PipelineRunRepository reads each attempt's status and live overlays together.
 type PipelineRunRepository interface {
 	ListRecentScanPipelineRuns(context.Context, int) ([]persistence.PipelineScanRunRef, error)
-	ReadScanPipelineStatusReadOnly(context.Context, uuid.UUID, int) (persistence.ScanPipelineStatus, error)
-}
-
-// PipelineCurrentErrorsRepository overlays live errors. A historical-only
-// reader need not implement it.
-type PipelineCurrentErrorsRepository interface {
-	ReadScanPipelineCurrentErrors(context.Context, []persistence.PipelineScanRunRef) ([]persistence.ScanPipelineCurrentErrors, error)
-}
-
-// PipelineRunSnapshotRepository reads the status and live overlays for
-// one exact attempt from one committed snapshot.
-type PipelineRunSnapshotRepository interface {
 	ReadScanPipelineAttemptSnapshot(context.Context, uuid.UUID, int) (persistence.ScanPipelineAttemptSnapshot, error)
 }
-
-// The production reader must not fall back to the separate legacy reads.
-var _ PipelineRunSnapshotRepository = (*persistence.SourceInventoryRepository)(nil)
 
 // PipelineRunning is one job holding a pool slot.
 type PipelineRunning struct {
@@ -126,11 +111,6 @@ type OperationsPipelineSnapshot struct {
 	RecentDeliveryFailures       []persistence.PipelineDetachedDelivery
 }
 
-type pipelineRunKey struct {
-	scanID  uuid.UUID
-	attempt int
-}
-
 // OperationsPipeline builds the Operations dashboard snapshot and fans out
 // coalesced wake-ups. It owns no polling loop: callers notify it on committed
 // queue, operation, worker, and subprocess changes.
@@ -140,7 +120,6 @@ type OperationsPipeline struct {
 	limits           PipelineQueueLimitsSource
 	subprocesses     func() (busy, limit int)
 	coordinatorPools func() []PipelinePool
-	recentRuns       int
 	events           *pipelineEvents
 }
 
@@ -164,7 +143,7 @@ func NewOperationsPipeline(
 	}
 	return &OperationsPipeline{
 		queues: queues, runs: runs, limits: limits, subprocesses: subprocesses,
-		recentRuns: pipelineRecentRuns, events: newPipelineEvents(),
+		events: newPipelineEvents(),
 	}
 }
 
@@ -179,15 +158,7 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	for _, limit := range limits {
 		names = append(names, limit.Name)
 	}
-	var snapshot persistence.PipelineQueueSnapshot
-	var err error
-	if reader, ok := pipeline.queues.(interface {
-		ReadPipelineQueueSnapshot(context.Context, []string) (persistence.PipelineQueueSnapshot, error)
-	}); ok {
-		snapshot, err = reader.ReadPipelineQueueSnapshot(ctx, names)
-	} else {
-		snapshot.Queues, err = pipeline.queues.ReadPipelineQueueStates(ctx, names)
-	}
+	snapshot, err := pipeline.queues.ReadPipelineQueueSnapshot(ctx, names)
 	if err != nil {
 		return OperationsPipelineSnapshot{}, err
 	}
@@ -220,14 +191,9 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 	if err != nil {
 		return OperationsPipelineSnapshot{}, err
 	}
-	var outcomes []persistence.AutomaticPublicationOutcome
-	if reader, ok := pipeline.queues.(interface {
-		ListRecentAutomaticPublicationOutcomes(context.Context) ([]persistence.AutomaticPublicationOutcome, error)
-	}); ok {
-		outcomes, err = reader.ListRecentAutomaticPublicationOutcomes(ctx)
-		if err != nil {
-			return OperationsPipelineSnapshot{}, err
-		}
+	outcomes, err := pipeline.queues.ListRecentAutomaticPublicationOutcomes(ctx)
+	if err != nil {
+		return OperationsPipelineSnapshot{}, err
 	}
 	var retries, failures []persistence.PipelineDetachedDelivery
 	for _, delivery := range snapshot.DetachedDeliveries {
@@ -244,36 +210,15 @@ func (pipeline *OperationsPipeline) Read(ctx context.Context) (OperationsPipelin
 }
 
 func (pipeline *OperationsPipeline) readRuns(ctx context.Context) ([]PipelineRun, error) {
-	refs, err := pipeline.runs.ListRecentScanPipelineRuns(ctx, pipeline.recentRuns)
+	refs, err := pipeline.runs.ListRecentScanPipelineRuns(ctx, pipelineRecentRuns)
 	if err != nil {
 		return nil, err
 	}
-	reader, exact := pipeline.runs.(PipelineRunSnapshotRepository)
-	currentByRun := make(map[pipelineRunKey]persistence.ScanPipelineCurrentErrors, len(refs))
-	// Legacy fixtures can still report optional current errors without a
-	// combined reader. They never supply workload.
-	if currentReader, ok := pipeline.runs.(PipelineCurrentErrorsRepository); !exact && ok && len(refs) != 0 {
-		current, err := currentReader.ReadScanPipelineCurrentErrors(ctx, refs)
-		if err != nil {
-			return nil, err
-		}
-		for _, row := range current {
-			currentByRun[pipelineRunKey{scanID: row.ScanID, attempt: row.Attempt}] = row
-		}
-	}
 	runs := make([]PipelineRun, 0, len(refs))
 	for _, ref := range refs {
-		key := pipelineRunKey{scanID: ref.ScanID, attempt: ref.Attempt}
-		var row persistence.ScanPipelineAttemptSnapshot
-		var err error
-		if exact {
-			// A derived finish is not a frozen outcome. Refresh both the
-			// ledger and live overlays from this committed snapshot.
-			row, err = reader.ReadScanPipelineAttemptSnapshot(ctx, ref.ScanID, ref.Attempt)
-		} else {
-			row.Status, err = pipeline.runs.ReadScanPipelineStatusReadOnly(ctx, ref.ScanID, ref.Attempt)
-			row.CurrentErrors = currentByRun[key]
-		}
+		// A derived finish is not a frozen outcome. Refresh both the
+		// ledger and live overlays from this committed snapshot.
+		row, err := pipeline.runs.ReadScanPipelineAttemptSnapshot(ctx, ref.ScanID, ref.Attempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			// A terminal operation may be deleted between the run list and its
 			// status read. It is no longer a current dashboard row.

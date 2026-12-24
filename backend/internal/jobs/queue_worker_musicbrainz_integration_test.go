@@ -110,10 +110,11 @@ func TestMusicBrainzRestoredLimitAndLiveTransitions(t *testing.T) {
 	}
 	check := func(label string, held, ready int) {
 		t.Helper()
-		states, err := persistence.NewSetupManagerRepository(db).ReadPipelineQueueStates(ctx, []string{persistence.MusicBrainzFetchQueue})
+		queueSnapshot, err := persistence.NewSetupManagerRepository(db).ReadPipelineQueueSnapshot(ctx, []string{persistence.MusicBrainzFetchQueue})
 		if err != nil {
 			t.Fatal(err)
 		}
+		states := queueSnapshot.Queues
 		var fetched int
 		err = db.NewRaw(`SELECT count(*) FROM river_job WHERE queue = ? AND state = 'running' AND id <> ?`, persistence.MusicBrainzFetchQueue, stale.Job.ID).Scan(ctx, &fetched)
 		if err != nil {

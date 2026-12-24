@@ -118,32 +118,17 @@ func (repository *SourceInventoryRepository) ReadScanPipelineAttemptSnapshot(
 
 const pipelineRunningDetailLimit = 512
 
-// ReadPipelineQueueStates reads current running and ready counts plus the
-// identities of jobs holding running slots. It never claims, retries, or writes
-// River rows.
-func (repository *SetupManagerRepository) ReadPipelineQueueStates(ctx context.Context, queues []string) ([]PipelineQueueState, error) {
-	snapshot, err := repository.readPipelineQueueSnapshot(ctx, queues, false)
-	return snapshot.Queues, err
-}
-
+// ReadPipelineQueueSnapshot reads queue occupancy and detached deliveries
+// in the same read-only transaction.
 func (repository *SetupManagerRepository) ReadPipelineQueueSnapshot(ctx context.Context, queues []string) (PipelineQueueSnapshot, error) {
-	return repository.readPipelineQueueSnapshot(ctx, queues, true)
-}
-
-func (repository *SetupManagerRepository) readPipelineQueueSnapshot(ctx context.Context, queues []string, includeDetached bool) (PipelineQueueSnapshot, error) {
 	states := make([]PipelineQueueState, 0, len(queues))
 	var detached []PipelineDetachedDelivery
-	if len(queues) == 0 && !includeDetached {
-		return PipelineQueueSnapshot{Queues: states}, nil
-	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		if includeDetached {
-			rows, err := listPipelineDetachedDeliveries(ctx, tx)
-			if err != nil {
-				return err
-			}
-			detached = rows
+		rows, err := listPipelineDetachedDeliveries(ctx, tx)
+		if err != nil {
+			return err
 		}
+		detached = rows
 		if len(queues) == 0 {
 			return nil
 		}

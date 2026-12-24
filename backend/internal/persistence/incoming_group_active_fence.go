@@ -39,29 +39,36 @@ type incomingActiveGroupFence struct {
 }
 
 func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, fence incomingActiveGroupFence) (bool, error) {
-	if len(fence.ActiveMembers) == 0 {
+	if header.ResultKind == MatchingProviderFencedResultKind {
+		return incomingEvaluationMatchesRevisionAndMembers(ctx, db, header, fence)
+	}
+	// Current display reads use the actual active membership.
+	if header.CurrentArtistInput == nil && header.CurrentFallbackInput == nil {
 		return false, nil
 	}
-	if header.ResultKind == MatchingArtistCurrentResultKind || header.ResultKind == MatchingFallbackCurrentResultKind {
-		// Current display reads use the actual active membership, not the
-		// revision observed by the previous calculation.
-		if header.CurrentArtistInput == nil && header.CurrentFallbackInput == nil {
-			return false, nil
-		}
-	} else {
-		revision := fence.RawRevision
-		if header.MatchingAuthorityMode == "manual_review" {
-			revision = fence.ActiveRevision
-		}
-		if revision != header.GroupRevision {
-			return false, nil
-		}
+	return incomingEvaluationMembersEqual(ctx, db, header.GroupID, fence.ActiveMembers)
+}
+
+func incomingEvaluationMatchesRevisionAndMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, fence incomingActiveGroupFence) (bool, error) {
+	revision := fence.RawRevision
+	if header.MatchingAuthorityMode == "manual_review" {
+		revision = fence.ActiveRevision
+	}
+	if revision != header.GroupRevision {
+		return false, nil
+	}
+	return incomingEvaluationMembersEqual(ctx, db, header.GroupID, fence.ActiveMembers)
+}
+
+func incomingEvaluationMembersEqual(ctx context.Context, db bun.IDB, groupID uuid.UUID, members []uuid.UUID) (bool, error) {
+	if len(members) == 0 {
+		return false, nil
 	}
 	var evaluated []uuid.UUID
-	if err := db.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, header.GroupID).Scan(ctx, &evaluated); err != nil {
+	if err := db.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &evaluated); err != nil {
 		return false, fmt.Errorf("read members of incoming evaluation: %w", err)
 	}
-	return slices.Equal(evaluated, fence.ActiveMembers), nil
+	return slices.Equal(evaluated, members), nil
 }
 
 // The caller holds the exact source evidence before taking the group row lock.

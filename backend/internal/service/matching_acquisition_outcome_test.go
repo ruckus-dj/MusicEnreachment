@@ -18,11 +18,11 @@ func TestMatchingAcquisitionParksAcceptedEmptyArtistSearch(t *testing.T) {
 		Input: json.RawMessage(`{"schema_version":1,"query":"unknown","offset":0,"limit":100}`),
 	}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 0, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[],"count":0,"offset":0}`)}}
-	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, provider.responses[cacheKey])
+	provider := &matchingAcquisitionProviderFixture{}
+	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, []byte(`{"artists":[],"count":0,"offset":0}`))
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 
-	changed, acquired, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+	changed, acquired, err := acquisition.AdvanceDelivery(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("advance: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}
@@ -42,16 +42,16 @@ func TestMatchingAcquisitionClassifiesMalformedAcceptedSearch(t *testing.T) {
 		Input: json.RawMessage(`{"schema_version":1,"query":"malformed","offset":0,"limit":100}`),
 	}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{cacheKey: []byte(`{"artists":[`)}}
+	provider := &matchingAcquisitionProviderFixture{}
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
 	for _, payload := range []string{
-		string(provider.responses[cacheKey]),
+		`{"artists":[`,
 		`{"artists":[]}`,
 		`{"artists":[],"count":1,"offset":0}`,
 		`{"artists":[],"count":0,"offset":100}`,
 	} {
 		repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, []byte(payload))
-		_, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+		_, _, err := acquisition.AdvanceDelivery(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}, 0)
 		if !errors.Is(err, ErrInvalidMatchingAcquisitionResponse) || len(repository.parked) != 0 || len(provider.prepared) != 0 {
 			t.Fatalf("malformed page %q must fail without parking or another search: %v", payload, err)
 		}
@@ -63,10 +63,10 @@ func TestMatchingAcquisitionRejectsUnmarkedArtistAdmission(t *testing.T) {
 	id := uuid.New()
 	intent := persistence.MatchingAcquisitionIntent{SchemaVersion: 2, InitialProviderInputs: []persistence.MatchingAcquisitionProviderRequest{{OperationID: id, Kind: "provider_artist_search", CacheKey: key, Input: json.RawMessage(`{"schema_version":1,"query":"artist","offset":0,"limit":100}`)}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Phase: "admitted"}}
-	provider := &matchingAcquisitionProviderFixture{responses: map[string][]byte{key: []byte(`{"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist"}]}`)}}
-	repository.acceptArtistResponse(id, "provider_artist_search", key, provider.responses[key])
+	provider := &matchingAcquisitionProviderFixture{}
+	repository.acceptArtistResponse(id, "provider_artist_search", key, []byte(`{"artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist"}]}`))
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-	changed, _, err := acquisition.Advance(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1})
+	changed, _, err := acquisition.AdvanceDelivery(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}, 0)
 	if err == nil || changed || len(repository.phases) != 0 || len(repository.parked) != 0 || len(provider.prepared) != 0 {
 		t.Fatalf("unmarked admission advanced: changed=%v err=%v", changed, err)
 	}

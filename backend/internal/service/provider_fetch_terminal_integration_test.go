@@ -52,8 +52,12 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 			t.Cleanup(pool.Close)
 			fetch.WithDurableOperations(repo, client)
 			operations := service.NewOperationsWithRiver(repo, client)
-			operation, err := fetch.StartArtistDiscographyOperation(ctx, artist)
+			operation, err := fetch.PrepareOperation(ctx, "artist_discography", artist, 0, 100, false)
 			if err != nil {
+				t.Fatal(err)
+			}
+			args := service.ProviderFetchOperationArgs{OperationID: operation.ID, Discography: true}
+			if err := repo.CreateOperationAndEnqueue(ctx, operation, client, args, nil); err != nil {
 				t.Fatal(err)
 			}
 			jobID := *operation.RiverJobID

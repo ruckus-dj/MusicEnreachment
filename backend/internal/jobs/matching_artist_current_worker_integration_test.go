@@ -102,6 +102,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	}
 	var requestMu sync.Mutex
 	var artistSearches int
+	const catalogSize = 11
 	var browseOffsets []int
 	var artistSearchEmpty atomic.Bool
 	var providerRequests atomic.Int64
@@ -150,28 +151,22 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			requestMu.Lock()
 			browseOffsets = append(browseOffsets, offset)
 			requestMu.Unlock()
-			if limit != 100 || offset != 0 && offset != 100 {
-				t.Errorf("artist browse requested offset=%d limit=%d; want offset 0 or 100 with limit 100", offset, limit)
+			if limit != 100 || offset != 0 {
+				t.Errorf("artist browse requested offset=%d limit=%d; want offset 0 with limit 100", offset, limit)
 			}
 			if emptyCatalog {
 				_, _ = fmt.Fprintf(w, `{"release-count":0,"release-offset":%d,"releases":[]}`, offset)
 				return
 			}
-			count := 101
-			start, end := offset+1, offset+100
-			count, end = 11, 11
-			if offset == 100 {
-				count, start, end = 101, 101, 101
-			}
 			var releases strings.Builder
-			for index := start; index <= end; index++ {
-				if index > start {
+			for index := 1; index <= catalogSize; index++ {
+				if index > 1 {
 					releases.WriteByte(',')
 				}
 				releaseID := fmt.Sprintf("%08x-4444-4444-8444-%012x", index, index)
 				fmt.Fprintf(&releases, `{"id":%q,"title":"Fixture Release %03d","date":"2001","disambiguation":"sparse catalog entry","unknown_release_field":"preserve-release-%03d"}`, releaseID, index, index)
 			}
-			_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s],"unknown_browse_field":"preserve-artist-release-browse-%d"}`, count, offset, releases.String(), offset)
+			_, _ = fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s],"unknown_browse_field":"preserve-artist-release-browse-%d"}`, catalogSize, offset, releases.String(), offset)
 		case strings.HasPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/ws/2/release/"):
 			releaseID := strings.TrimPrefix(strings.TrimSuffix(r.URL.Path, "/"), "/ws/2/release/")
 			if releaseID != editionMBID {
@@ -641,7 +636,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			RequestID uuid.UUID `json:"request_id"`
 		} `json:"lookups"`
 	}
-	if err := json.Unmarshal(acquisitionSnapshot.Output, &wave); err != nil || len(wave.Lookups) != 11 {
+	if err := json.Unmarshal(acquisitionSnapshot.Output, &wave); err != nil || len(wave.Lookups) != catalogSize {
 		t.Fatalf("header wave=%s err=%v; want 11 missing headers", acquisitionSnapshot.Output, err)
 	}
 	for index, lookup := range wave.Lookups {
@@ -655,6 +650,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		}
 		runMatchingDelivery(nextWake())
 	}
+	expectedHydrationRevision := acquisitionSnapshot.Revision + 1
 	if options.headerRetry != "" {
 		last := wave.Lookups[len(wave.Lookups)-1]
 		failHeader := func(id uuid.UUID, outage bool) {
@@ -777,12 +773,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			}
 			return
 		}
-		var headerRevision int64
-		if err := database.NewRaw(`SELECT revision FROM matching_acquisition_phase
-            WHERE run_id=? AND phase='artist_release_headers' AND output->>'canonical_mode'='canonical_artist_v1'
-            ORDER BY revision DESC LIMIT 1`, parentID).Scan(ctx, &headerRevision); err != nil || headerRevision != retryWave.Revision {
-			t.Fatalf("catalog proof does not use repaired header wave: %d, %v", headerRevision, err)
-		}
+		expectedHydrationRevision = retryWave.Revision + 1
 	}
 	var browseChildren int
 	if err := database.NewRaw(`SELECT count(*) FROM operation WHERE kind='provider_artist_release_browse' AND id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?)`, parentID).Scan(ctx, &browseChildren); err != nil || browseChildren != 1 {
@@ -800,20 +791,19 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		_ = database.NewRaw(`SELECT river_job_id FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL ORDER BY river_job_id DESC LIMIT 1`, parentID).Scan(ctx, &latestWake)
 		t.Fatalf("after ranking acquisition phase=%q exists=%t err=%v operation=%+v safeError=%q operationErr=%v latestWake=%d", acquisitionSnapshot.Phase, exists, err, operation, safeError, operationErr, latestWake)
 	}
+	if acquisitionSnapshot.Revision != expectedHydrationRevision {
+		t.Fatalf("hydration revision=%d, want %d immediately after the active header wave", acquisitionSnapshot.Revision, expectedHydrationRevision)
+	}
 	var rankedHydration struct {
-		ReleaseIDs       []string `json:"release_ids"`
-		RankedReleaseIDs []string `json:"ranked_release_ids"`
+		ReleaseIDs []string `json:"ranked_release_ids"`
 	}
 	if err := json.Unmarshal(acquisitionSnapshot.Input, &rankedHydration); err != nil {
 		t.Fatal(err)
 	}
-	rankedHydration.ReleaseIDs = rankedHydration.RankedReleaseIDs
 	if len(rankedHydration.ReleaseIDs) != 10 {
 		t.Fatalf("ranked hydration input=%s err=%v; want ten selected catalog releases", acquisitionSnapshot.Input, err)
 	}
-	count := 101
-	count = 11
-	releaseKeys := make([]string, count)
+	releaseKeys := make([]string, catalogSize)
 	for index := range releaseKeys {
 		releaseKeys[index] = fmt.Sprintf("%08x-4444-4444-8444-%012x", index+1, index+1)
 	}
@@ -836,7 +826,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	gotArtistSearches := artistSearches
 	gotBrowseOffsets := append([]int(nil), browseOffsets...)
 	requestMu.Unlock()
-	if gotArtistSearches != 1 || (!!slices.Equal(gotBrowseOffsets, []int{0, 100})) || (!slices.Equal(gotBrowseOffsets, []int{0})) {
+	if gotArtistSearches != 1 || !slices.Equal(gotBrowseOffsets, []int{0}) {
 		t.Fatalf("HTTP requests artist searches=%d browse offsets=%v; want one search and page [0]", gotArtistSearches, gotBrowseOffsets)
 	}
 	sharedArtistResponse, err := fetch.CachedResponse(ctx, *artistSearch.ProviderCacheKey)
@@ -873,14 +863,14 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		receipt.ContentRevision != snapshot.ContentRevision || !receipt.LastVerifiedAt.Equal(snapshot.LastVerifiedAt) ||
 		!slices.Equal(receipt.ReleaseKeys, releaseKeys) || !slices.Equal(receipt.ReleaseKeys, snapshot.ReleaseKeys) ||
 		!reflect.DeepEqual(receipt.ReleaseHints, snapshot.ReleaseHints) {
-		t.Fatalf("browse receipt=%+v snapshot=%+v err=%v; want exact 101-release snapshot", receipt, snapshot, err)
+		t.Fatalf("browse receipt=%+v snapshot=%+v err=%v; want exact 11-release snapshot", receipt, snapshot, err)
 	}
 	sharedBrowseResponse, err := fetch.CachedResponse(ctx, *firstBrowse.ProviderCacheKey)
 	if err != nil || sharedBrowseResponse != nil {
 		t.Fatalf("shared browse response=%+v err=%v; want miss", sharedBrowseResponse, err)
 	}
 	graph, err := cache.GetMusicBrainzMatchingSnapshot(ctx, server.URL+"/ws/2", configuration.Identity, releaseKeys, nil)
-	if err != nil || len(graph.Releases) != count {
+	if err != nil || len(graph.Releases) != catalogSize {
 		t.Fatalf("accepted sparse provider graph releases=%d err=%v; want 11 persisted releases", len(graph.Releases), err)
 	}
 

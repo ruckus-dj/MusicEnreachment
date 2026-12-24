@@ -5,7 +5,6 @@ package jobs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -47,33 +46,20 @@ func TestProviderDiscographyBusyDeliveryImmediatelyRetryablePostgreSQL(t *testin
 	cache := persistence.NewProviderCacheRepository(db)
 	repo := persistence.NewSetupManagerRepository(db)
 	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache).WithDurableOperations(repo, nil)
-	source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	contender, err := fetch.PrepareOperation(ctx, "artist_discography", artist, 0, 100, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	id, leaderID := contender.ID, uuid.New()
-	key := "artist-discography:" + artist
-	intent := fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true}`, artist)
+	key := *contender.ProviderCacheKey
 	for _, entry := range []struct {
-		id       uuid.UUID
-		jobID    int64
-		kind     string
-		intent   string
-		sourceID uuid.UUID
-		identity string
-		key      string
-	}{
-		{id, 123, contender.Kind, string(contender.InputSnapshot), *contender.ProviderSourceID, *contender.ProviderConfigurationIdentity, *contender.ProviderCacheKey},
-		{leaderID, 124, "provider_artist_release_browse", intent, source.ID, source.ConfigurationIdentity, key},
-	} {
+		id    uuid.UUID
+		jobID int64
+	}{{id, 123}, {leaderID, 124}} {
 		if _, err := db.ExecContext(ctx, `INSERT INTO operation
 			(id,kind,state,stage,input_snapshot,attempt,river_job_id,provider_source_id,provider_configuration_identity,provider_cache_key)
 			VALUES (?,?,'queued','queued',?::jsonb,1,?,?,?,?)`,
-			entry.id, entry.kind, entry.intent, entry.jobID, entry.sourceID, entry.identity, entry.key); err != nil {
+			entry.id, contender.Kind, string(contender.InputSnapshot), entry.jobID, *contender.ProviderSourceID, *contender.ProviderConfigurationIdentity, key); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -124,7 +110,7 @@ func TestProviderDiscographyBusyDeliveryImmediatelyRetryablePostgreSQL(t *testin
 	old := persistence.ProviderDeliveryFence{OperationID: id, Attempt: 1, RiverJobID: 123, ExecutionEpoch: 1}
 	owner := persistence.ArtistDiscographyOwner{Operation: &old}
 	_, _, err = cache.ClaimArtistDiscography(ctx, persistence.ArtistDiscographyKey{
-		ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist,
+		ProviderSourceID: *contender.ProviderSourceID, ConfigurationIdentity: *contender.ProviderConfigurationIdentity, ArtistMBID: artist,
 	}, owner, time.Time{})
 	if !errors.Is(err, persistence.ErrArtistDiscographyOwnerStale) {
 		t.Fatalf("old epoch claim = %v", err)

@@ -15,7 +15,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func TestDeleteSourceRootCleansAssociationsForUnlocatedVariantsWithPostgreSQL(t *testing.T) {
+func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -49,71 +49,25 @@ func TestDeleteSourceRootCleansAssociationsForUnlocatedVariantsWithPostgreSQL(t 
 			t.Fatalf("insert %s track association: %v", association.method, err)
 		}
 	}
-	assertRootAssociationCounts(t, ctx, database, shaVariant, 1, digestlessVariant, 1)
-
 	if err := deleteInventoryRoot(ctx, inventory, root.ID); err != nil {
 		t.Fatalf("delete source root: %v", err)
 	}
-	assertRootAssociationCounts(t, ctx, database, shaVariant, 0, digestlessVariant, 0)
-	for _, variant := range []struct {
-		id        uuid.UUID
-		wantCount int
-	}{{shaVariant, 1}, {digestlessVariant, 0}} {
-		var count int
-		if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE id=?`, variant.id).Scan(ctx, &count); err != nil {
-			t.Fatalf("count retained media variant %s: %v", variant.id, err)
+	for _, id := range []uuid.UUID{shaVariant, digestlessVariant} {
+		assertTrackSourceCount(t, ctx, database, id, 1)
+		if !mediaVariantExists(t, ctx, database, id) {
+			t.Fatalf("root deletion lost variant %s", id)
 		}
-		if count != variant.wantCount {
-			t.Errorf("media variant %s count = %d, want %d", variant.id, count, variant.wantCount)
-		}
+	}
+	var manual, automatic bool
+	if err := database.NewRaw(`SELECT
+		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND selected AND decision_method='manual'),
+		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND NOT selected AND decision_method='automatic' AND decision_origin=?)`,
+		shaVariant, digestlessVariant, automaticOrigin).Scan(ctx, &manual, &automatic); err != nil || !manual || !automatic {
+		t.Fatalf("retained manual=%v automatic=%v, %v", manual, automatic, err)
 	}
 }
 
-func TestDeleteSourceRootPreservesSharedVariantAssociationsUntilLastLocationWithPostgreSQL(t *testing.T) {
-	t.Parallel()
-	database := testpostgres.OpenMigratedWithRiver(t)
-	ctx := context.Background()
-	inventory := persistence.NewSourceInventoryRepository(database)
-	collections := newCollectionTestRepository(database)
-	firstRoot := createInventoryRoot(t, ctx, inventory, "/srv/shared-association-first")
-	secondRoot := createInventoryRoot(t, ctx, inventory, "/srv/shared-association-second")
-	variant := insertAssociationCleanupVariant(t, ctx, database, true)
-	insertAssociationCleanupLocation(t, ctx, database, firstRoot.ID, "one.flac", variant)
-	insertAssociationCleanupLocation(t, ctx, database, secondRoot.ID, "two.flac", variant)
-	trackID := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Shared root association')`, trackID); err != nil {
-		t.Fatalf("insert track: %v", err)
-	}
-	if err := collections.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: trackID, MediaVariantID: variant, Method: "manual", Selected: true,
-		Compatible: true, Metadata: json.RawMessage(`{}`),
-	}); err != nil {
-		t.Fatalf("insert shared track association: %v", err)
-	}
-
-	if err := deleteInventoryRoot(ctx, inventory, firstRoot.ID); err != nil {
-		t.Fatalf("delete first source root: %v", err)
-	}
-	assertTrackSourceCount(t, ctx, database, variant, 1)
-	var selected bool
-	if err := database.NewRaw(`SELECT selected FROM track_source WHERE track_id=? AND media_variant_id=?`, trackID, variant).Scan(ctx, &selected); err != nil || !selected {
-		t.Fatalf("shared association selected after first deletion = %t, %v; want true", selected, err)
-	}
-
-	if err := deleteInventoryRoot(ctx, inventory, secondRoot.ID); err != nil {
-		t.Fatalf("delete last source root: %v", err)
-	}
-	assertTrackSourceCount(t, ctx, database, variant, 0)
-	var variantCount int
-	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE id=?`, variant).Scan(ctx, &variantCount); err != nil {
-		t.Fatalf("count shared SHA variant: %v", err)
-	}
-	if variantCount != 1 {
-		t.Fatalf("shared SHA variant count after last root deletion = %d, want retained cache row", variantCount)
-	}
-}
-
-func TestDeleteSourceRootWaitsForAssociationWriterBeforeCleanupWithPostgreSQL(t *testing.T) {
+func TestDeleteSourceRootPreservesConcurrentAssociationWithPostgreSQL(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -160,13 +114,9 @@ func TestDeleteSourceRootWaitsForAssociationWriterBeforeCleanupWithPostgreSQL(t 
 	if err := <-deleteResult; err != nil {
 		t.Fatalf("delete root after association writer committed: %v", err)
 	}
-	assertTrackSourceCount(t, ctx, database, variant, 0)
-	var retained int
-	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE id=?`, variant).Scan(ctx, &retained); err != nil {
-		t.Fatalf("count retained SHA cache variant: %v", err)
-	}
-	if retained != 1 {
-		t.Fatalf("SHA cache variant count after contended deletion = %d, want 1", retained)
+	assertTrackSourceCount(t, ctx, database, variant, 1)
+	if !mediaVariantExists(t, ctx, database, variant) {
+		t.Fatal("contended root deletion lost SHA variant")
 	}
 }
 
@@ -192,12 +142,6 @@ func insertAssociationCleanupLocation(t *testing.T, ctx context.Context, databas
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?,?,?,?,1,'audio',?)`, uuid.New(), rootID, path, 123, time.Now(), variantID); err != nil {
 		t.Fatalf("insert source location %s: %v", path, err)
 	}
-}
-
-func assertRootAssociationCounts(t *testing.T, ctx context.Context, database *bun.DB, first uuid.UUID, firstWant int, second uuid.UUID, secondWant int) {
-	t.Helper()
-	assertTrackSourceCount(t, ctx, database, first, firstWant)
-	assertTrackSourceCount(t, ctx, database, second, secondWant)
 }
 
 func assertTrackSourceCount(t *testing.T, ctx context.Context, database *bun.DB, variantID uuid.UUID, want int) {

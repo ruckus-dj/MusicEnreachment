@@ -37,20 +37,23 @@ type MediaVariant struct {
 type SourceMediaVariant struct {
 	bun.BaseModel `bun:"table:media_variant"`
 
-	ID                       uuid.UUID       `bun:"id,pk,type:uuid"`
-	SizeBytes                int64           `bun:"size_bytes"`
-	AnalysisPolicyVersion    *int            `bun:"analysis_policy_version,nullzero"`
-	FFProbeVersion           *string         `bun:"ffprobe_version,nullzero"`
-	FFProbeJSON              json.RawMessage `bun:"ffprobe_json,type:jsonb,nullzero"`
-	ObservedTags             json.RawMessage `bun:"observed_tags,type:jsonb,nullzero"`
-	InspectedAt              *time.Time      `bun:"inspected_at,nullzero"`
-	AppliedOperationID       *uuid.UUID      `bun:"applied_operation_id,type:uuid,nullzero"`
-	SourceSHA256             []byte          `bun:"source_sha256,nullzero"`
-	SHA256CalculatedAt       *time.Time      `bun:"sha256_calculated_at,nullzero"`
-	SHA256Algorithm          *string         `bun:"sha256_algorithm,nullzero"`
-	SHA256AppliedOperationID *uuid.UUID      `bun:"sha256_applied_operation_id,type:uuid,nullzero"`
-	AudioStreamCount         *int            `bun:"audio_stream_count,nullzero"`
-	CreatedAt                time.Time       `bun:"created_at,nullzero"`
+	ID                          uuid.UUID       `bun:"id,pk,type:uuid"`
+	SizeBytes                   int64           `bun:"size_bytes"`
+	AnalysisPolicyVersion       *int            `bun:"analysis_policy_version,nullzero"`
+	FFProbeVersion              *string         `bun:"ffprobe_version,nullzero"`
+	FFProbeJSON                 json.RawMessage `bun:"ffprobe_json,type:jsonb,nullzero"`
+	ObservedTags                json.RawMessage `bun:"observed_tags,type:jsonb,nullzero"`
+	InspectedAt                 *time.Time      `bun:"inspected_at,nullzero"`
+	AppliedOperationID          *uuid.UUID      `bun:"applied_operation_id,type:uuid,nullzero"`
+	SourceSHA256                []byte          `bun:"source_sha256,nullzero"`
+	SHA256CalculatedAt          *time.Time      `bun:"sha256_calculated_at,nullzero"`
+	SHA256Algorithm             *string         `bun:"sha256_algorithm,nullzero"`
+	SHA256AppliedOperationID    *uuid.UUID      `bun:"sha256_applied_operation_id,type:uuid,nullzero"`
+	RetainedProbeVariantID      *uuid.UUID      `bun:"retained_probe_variant_id,type:uuid,nullzero"`
+	RetainedMetadataResultID    *uuid.UUID      `bun:"retained_metadata_result_id,type:uuid,nullzero"`
+	RetainedFingerprintResultID *uuid.UUID      `bun:"retained_fingerprint_result_id,type:uuid,nullzero"`
+	AudioStreamCount            *int            `bun:"audio_stream_count,nullzero"`
+	CreatedAt                   time.Time       `bun:"created_at,nullzero"`
 }
 
 type SourceFingerprintResult struct {

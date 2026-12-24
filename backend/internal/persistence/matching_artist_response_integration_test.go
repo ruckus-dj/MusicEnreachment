@@ -451,7 +451,7 @@ func TestMatchingDiscographyRedeliveryReplaysCapturedReceiptPostgreSQL(t *testin
 	}
 	artist := uuid.NewString()
 	key := "artist-discography:" + artist
-	input := json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true}`, artist))
+	input := json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true,"limit":100}`, artist))
 	operation := &persistence.Operation{
 		ID: uuid.New(), Kind: "provider_artist_release_browse", State: "queued", Stage: "queued",
 		InputSnapshot: input, Attempt: 1, ProviderSourceID: &run.source.source,
@@ -572,7 +572,7 @@ func TestMatchingDiscographyCaptureConcurrentDependencyWinnerPostgreSQL(t *testi
 			key := "artist-discography:" + artist
 			op := &persistence.Operation{
 				ID: uuid.New(), Kind: "provider_artist_release_browse", State: "queued", Stage: "queued",
-				InputSnapshot: json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true}`, artist)),
+				InputSnapshot: json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q,"discography":true,"limit":100}`, artist)),
 				Attempt:       1, ProviderSourceID: &run.source.source, ProviderID: &source.ProviderID,
 				ProviderConfigurationIdentity: &source.Identity, ProviderEndpoint: source.Endpoint, ProviderCacheKey: &key,
 			}
