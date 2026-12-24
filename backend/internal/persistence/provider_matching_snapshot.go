@@ -212,7 +212,9 @@ func canonicalMatchingReleaseComplete(release catalogdb.MatchingRelease) bool {
 		return false
 	}
 	for _, track := range release.Tracks {
-		item, ok := normalized[frozenMaterializationCoordinate(track.Medium, track.Position)]
+		coordinate := frozenMaterializationCoordinate(track.Medium, track.Position)
+		item, ok := normalized[coordinate]
+		delete(normalized, coordinate)
 		if !ok || !strings.EqualFold(item.RecordingProviderKey, track.RecordingProviderKey) || !matchingHasEmbeddedRecording(item.Recording) {
 			return false
 		}
@@ -464,6 +466,28 @@ func readMatchingProjectionRows(ctx context.Context, tx bun.Tx, endpoint, expect
 		}
 	}
 	return snapshot, nil
+}
+
+// HasMatchingCards checks the detached release layouts and their direct recording evidence.
+func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
+	direct := make(map[string]bool)
+	for _, entity := range snapshot.ProjectionEntities {
+		if entity.Kind == "recording" && strings.TrimSpace(entity.ProviderKey) != "" &&
+			strings.TrimSpace(entity.Name) != "" && matchingDirectRecordingMarker(entity.FieldEvidence) {
+			direct[entity.ProviderKey] = true
+		}
+	}
+	for _, release := range snapshot.Releases {
+		if !canonicalMatchingReleaseComplete(release) {
+			return false
+		}
+		for _, track := range release.Tracks {
+			if !direct[track.RecordingProviderKey] || strings.TrimSpace(track.RecordingTitle) == "" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // matchingDirectRecordingMarker reports whether the writer explicitly marked a

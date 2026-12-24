@@ -54,6 +54,8 @@ func recalculateFallbackApply(
 		stage.Index = scored.StageIndex
 		stage.Witness = scored
 		stage.Fact.Result.ReleaseIDs = scored.RankedReleaseIDs
+		stage.Projection.Source = input.Projection.Source
+		stage.Projection.ProjectionEntities = input.Projection.ProjectionEntities
 		stage.Projection.Releases = make([]catalogdb.MatchingRelease, 0, len(scored.RankedReleaseIDs))
 		for _, id := range scored.RankedReleaseIDs {
 			release, ok := releases[id]

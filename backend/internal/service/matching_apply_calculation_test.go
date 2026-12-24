@@ -18,6 +18,7 @@ func TestMatchingApplyRecoveryRejectsTiedCompetitorWithoutRunHistory(t *testing.
 			matchingLayoutIncomingRelease("a", 1, "{}"), matchingLayoutIncomingRelease("b", 1, "{}"),
 		}},
 	}
+	addDirectRecordings(&input.Projection)
 	header := persistence.IncomingMatchEvaluationHeader{ResultKind: persistence.MatchingArtistCurrentResultKind, CurrentArtistInput: &input.Witness}
 	for _, tc := range []struct {
 		recovery bool

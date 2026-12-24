@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -13,6 +14,25 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
+
+func directRecording(track catalogdb.MatchingReleaseTrack) persistence.MatchingProjectionEntity {
+	return persistence.MatchingProjectionEntity{
+		Kind: "recording", ProviderKey: track.RecordingProviderKey, Name: track.RecordingTitle,
+		FieldEvidence: json.RawMessage(`{"` + persistence.DirectRecordingLookupEvidence + `":{"authority":3,"fetch_order":1}}`),
+	}
+}
+
+func addDirectRecordings(snapshot *persistence.ProviderMatchingSnapshot) {
+	for i := range snapshot.Releases {
+		release := &snapshot.Releases[i]
+		var normalized []map[string]any
+		for _, track := range release.Tracks {
+			snapshot.ProjectionEntities = append(snapshot.ProjectionEntities, directRecording(track))
+			normalized = append(normalized, map[string]any{"position": track.Position, "recording_provider_key": track.RecordingProviderKey, "recording": map[string]string{"id": track.RecordingProviderKey}})
+		}
+		release.Fields, _ = json.Marshal(map[string]any{"media": []any{}, "artist-credit": []any{}, "normalized_artist_credits": release.Credits, "normalized_tracks": normalized})
+	}
+}
 
 func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	t.Parallel()
@@ -41,6 +61,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	}
 	input.Fact.Result.ReleaseIDs = []string{release.ProviderKey}
 	input.Projection.Source.ProviderID = uuid.New()
+	addDirectRecordings(&input.Projection)
 	provider := mbcatalog.Catalog{Stages: []persistence.CurrentFallbackStageInput{{Fact: input.Fact, Projection: input.Projection}}}
 	selection, err := provider.Candidates(t.Context(), persistence.MatchingMembersFromCaptures(captures), domain.CacheOnly)
 	if err != nil {
@@ -84,7 +105,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 			Index: index,
 			Fact: persistence.MatchingFallbackStageFact{
 				Stage:  policy.TypedFallbackQueryStage{Kind: kind, Query: kind + ":query", Limit: 10},
-				Result: persistence.MatchingFallbackUniverse{Kind: providerKind},
+				Result: persistence.MatchingFallbackUniverse{Kind: providerKind, Version: persistence.MatchingFallbackUniverseVersion},
 			},
 		}
 		for _, release := range releases {
@@ -92,10 +113,44 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 			stage.Fact.Result.ReleaseIDs = append(stage.Fact.Result.ReleaseIDs, release.ProviderKey)
 			stage.Projection.Releases = append(stage.Projection.Releases, release)
 		}
+		addDirectRecordings(&stage.Projection)
 		stage.Witness.StageIndex = index
 		stage.Witness.RankedReleaseIDs = stage.Shortlist
 		return stage
 	}
+	t.Run("empty cache-only selection requires a receipt", func(t *testing.T) {
+		members := persistence.MatchingMembersFromCaptures(captures)
+		provider := mbcatalog.Catalog{Transport: struct{ mbcatalog.Transport }{}, Artist: &mbcatalog.ArtistSelection{}}
+		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Errorf("unconfirmed artist: %v", err)
+		}
+		provider.Artist.ReleaseIDs = []string{}
+		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Errorf("empty artist list without a witness: %v", err)
+		}
+		provider.Artist = nil
+		provider.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album")}
+		stage := &provider.Stages[0]
+		stage.Witness.RankedReleaseIDs = []string{}
+		stage.Witness.StageFactSHA256 = fmt.Sprintf("%064x", 1)
+		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Errorf("missing result lists: %v", err)
+		}
+		stage.Fact.Result.ReleaseIDs = []string{}
+		stage.Fact.Result.Hits = []persistence.MatchingFallbackUniverseHit{}
+		digest, err := stage.Fact.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage.Witness.StageFactSHA256 = digest
+		if got, err := provider.Candidates(t.Context(), members, domain.CacheOnly); err != nil || len(got.Releases) != 0 {
+			t.Fatalf("accepted empty stage: %v, releases=%d", err, len(got.Releases))
+		}
+		stage.Fact.Stage.Query = "different query"
+		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Errorf("unconfirmed stage: %v", err)
+		}
+	})
 	baseInput := persistence.CurrentFallbackCalculationInput{
 		Target: persistence.CurrentArtistCalculationInput{PairThreshold: .7, ScoringCaptures: captures},
 	}
@@ -157,6 +212,10 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		competitor.Tracks = competitor.Tracks[:1]
 		input.Target.GroupID = uuid.New()
 		input.Target.Projection.Releases = append([]catalogdb.MatchingRelease{competitor, early}, crowded...)
+		addDirectRecordings(&input.Target.Projection)
+		terminal.Witness.ScoredStages = append(terminal.Witness.ScoredStages, persistence.CurrentFallbackScoredStageV1{
+			StageIndex: len(input.Stages), RankedReleaseIDs: []string{}, StageFactSHA256: fmt.Sprintf("%064x", 1),
+		})
 		raw, err := RecalculateMatchingApply(t.Context(), input.Target, persistence.IncomingMatchEvaluationHeader{
 			ResultKind: persistence.MatchingFallbackCurrentResultKind, CurrentFallbackInput: &terminal.Witness,
 		})

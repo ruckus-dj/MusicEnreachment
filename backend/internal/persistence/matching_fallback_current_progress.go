@@ -289,7 +289,7 @@ func validateCurrentFallbackStillMissing(
 	if len(absentReleases) != 0 {
 		return ErrCurrentFallbackCalculationInputsChanged
 	}
-	factSHA256, err := digestCurrentArtistValues("melo:matching:fallback:stage-fact:v1", fact)
+	factSHA256, err := fact.Digest()
 	if err != nil {
 		return err
 	}

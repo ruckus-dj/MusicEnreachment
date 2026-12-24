@@ -167,8 +167,12 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 		t.Fatalf("live pair threshold did not affect just the target: threshold=%v witness=%+v", newer.PairThreshold, newer.Witness)
 	}
 	empty, err := repository.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, nil)
-	if err != nil || empty.Witness.ReleaseIDs == nil || len(empty.Witness.ReleaseIDs) != 0 ||
+	if err != nil || !empty.Witness.ConfirmedEmpty() ||
 		empty.Witness.EffectiveGraphSHA256 == first.Witness.EffectiveGraphSHA256 {
 		t.Fatalf("empty shortlist was not witnessed explicitly: %+v, %v", empty.Witness, err)
+	}
+	empty.Witness.EffectiveGraphSHA256 = first.Witness.EffectiveGraphSHA256
+	if empty.Witness.ConfirmedEmpty() {
+		t.Fatal("non-empty graph accepted as evidence of an empty shortlist")
 	}
 }

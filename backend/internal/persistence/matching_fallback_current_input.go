@@ -269,7 +269,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if !slices.Equal(stage.Witness.RankedReleaseIDs, fact.Result.ReleaseIDs) {
 			return input, errors.New("current fallback calculation must score the entire accepted release universe")
 		}
-		stage.Witness.StageFactSHA256, err = digestCurrentArtistValues("melo:matching:fallback:stage-fact:v1", fact)
+		stage.Witness.StageFactSHA256, err = fact.Digest()
 		if err != nil {
 			return input, err
 		}

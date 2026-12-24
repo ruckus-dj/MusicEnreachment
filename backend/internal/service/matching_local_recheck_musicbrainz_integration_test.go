@@ -35,7 +35,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 			if r.URL.Query().Get("query") != "" || r.URL.Query().Get("limit") != "" || r.URL.Query().Get("offset") != "" {
 				t.Errorf("direct lookup unexpectedly used search parameters: %s", r.URL)
 			}
-			fmt.Fprintf(w, `{"id":"%s","title":"Album","artist-credit":[],"media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"%s","title":"Song","number":"1","position":1,"recording":{"id":"%s","title":"Song"}}]}]}`, known, track, recording)
+			fmt.Fprintf(w, `{"id":"%s","title":"Album","artist-credit":[],"media":[{"position":4,"track-count":1,"track-offset":0,"tracks":[{"id":"%s","title":"Song","number":"1","position":1,"recording":{"id":"%s","title":"Song"}}]}]}`, known, track, recording)
 		case "/ws/2/release/" + missing:
 			lookupMisses.Add(1)
 			http.NotFound(w, r)
@@ -94,6 +94,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 			if err != nil || result.NoResult || len(result.Shortlist) != 1 || result.Shortlist[0] != known {
 				t.Fatalf("direct release retrieval: result=%+v err=%v", result, err)
 			}
+			checkMusicBrainzPositions(t, "live", source.ProviderID, result, new(1))
 			if len(result.AlbumFirst) != 3 || result.AlbumFirst[0].Key != "release-lookup:"+test.id ||
 				len(result.Evidence) != 1 || len(result.Evidence[0].QueryKeys) != 2 {
 				t.Fatalf("direct lookup receipts are missing or out of order: %+v", result.AlbumFirst)

@@ -1,6 +1,8 @@
 package catalogdb
 
 import (
+	"fmt"
+
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
@@ -127,14 +129,24 @@ func (reader SnapshotReader) LoadReleases(providerID uuid.UUID, rows []MatchingR
 			}
 		}
 		if profile.Tracks == domain.SelectIn {
-			r.loadTracks(row, recordings)
+			var numbers musicBrainzNumbers
+			if reader.ProviderCode == "musicbrainz" {
+				if err := numbers.decode(row.Fields); err != nil {
+					return nil, fmt.Errorf("decode MusicBrainz release %s: %w", row.ProviderKey, err)
+				}
+			}
+			r.loadTracks(row, recordings, numbers)
 		}
 		releases = append(releases, r)
 	}
 	return releases, nil
 }
 
-func (r *Release) loadTracks(row MatchingRelease, recordings map[domain.CatalogKey]*snapshotRecording) {
+func (r *Release) loadTracks(
+	row MatchingRelease,
+	recordings map[domain.CatalogKey]*snapshotRecording,
+	numbers musicBrainzNumbers,
+) {
 	r.tracks = make([]domain.Track, 0, len(row.Tracks))
 	for _, t := range row.Tracks {
 		pos := domain.TrackPosition{Medium: t.Medium, Ordinal: t.Position, DisplayedNumber: t.DisplayedNumber}
@@ -150,6 +162,8 @@ func (r *Release) loadTracks(row MatchingRelease, recordings map[domain.CatalogK
 			t.RecordingTitle, t.RecordingLengthMS = local.Title, local.DurationMS
 			track.overrides.Title, track.overrides.DurationMS = local.TitleOverride, local.DurationOverrideMS
 			track.position.DiscNumber, track.position.Number = new(t.Medium+1), new(t.Position+1)
+		} else {
+			numbers.apply(t, &track.position)
 		}
 		if r.profile.Recording == domain.Joined {
 			rec := recordings[key]

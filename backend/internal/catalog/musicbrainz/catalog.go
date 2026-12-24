@@ -41,6 +41,7 @@ type InitialSearch struct {
 // ArtistSelection is an immutable projection, including the accepted
 // shortlist or its subset for the recovery tie check.
 type ArtistSelection struct {
+	Witness    persistence.CurrentArtistInputV1
 	ReleaseIDs []string
 	Projection persistence.ProviderMatchingSnapshot
 }
@@ -78,7 +79,10 @@ func (c Catalog) Candidates(ctx context.Context, members []domain.CatalogMember,
 		}
 
 		if c.Artist != nil {
-			if c.Stages != nil || c.Accepted != nil || len(members) == 0 {
+			if c.Stages != nil || c.Accepted != nil || len(members) == 0 || !c.Artist.Projection.HasMatchingCards() {
+				return catalog.Candidates{}, ErrCacheMiss
+			}
+			if len(c.Artist.ReleaseIDs) == 0 && !c.Artist.Witness.ConfirmedEmpty() {
 				return catalog.Candidates{}, ErrCacheMiss
 			}
 			result.Shortlist = c.Artist.ReleaseIDs

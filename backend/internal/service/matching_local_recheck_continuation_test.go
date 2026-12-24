@@ -15,8 +15,10 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	mbrepo "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 )
 
 func TestMatchingLocalRecheckContinuationPreservesRunOwnedSearchScores(t *testing.T) {
@@ -504,7 +506,17 @@ func (c *coldDiscography) GetCurrentCachedResponse(context.Context, uuid.UUID, s
 }
 
 func (c *coldDiscography) GetMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
-	return persistence.ProviderMatchingSnapshot{Source: c.source, Releases: []catalogdb.MatchingRelease{{ProviderKey: c.release, Complete: true, Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: c.recording}}}}}, nil
+	fields := fmt.Sprintf(`{"artist-credit":[],"normalized_artist_credits":[],"media":[{"position":4}],"normalized_tracks":[
+ {"medium":0,"position":0,"recording":{"id":%[1]q},"recording_provider_key":%[1]q,"musicbrainz_position":0},
+ {"medium":0,"position":1,"recording":{"id":%[1]q},"recording_provider_key":%[1]q},
+ {"medium":0,"position":2,"recording":{"id":%[1]q},"recording_provider_key":%[1]q,"musicbrainz_position":7}]}`, c.recording)
+	release := catalogdb.MatchingRelease{Name: "Album", ProviderKey: c.release, Complete: true, Fields: json.RawMessage(fields)}
+	for i, label := range []string{"0", "2", "B7"} {
+		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
+			Position: i, DisplayedNumber: label, RecordingProviderKey: c.recording, RecordingTitle: "Song",
+		})
+	}
+	return persistence.ProviderMatchingSnapshot{Source: c.source, Releases: []catalogdb.MatchingRelease{release}}, nil
 }
 
 func (c *coldDiscography) Lookup(_ context.Context, _ *mbcatalog.Scope, kind, id string, fresh bool) ([]byte, error) {
@@ -534,6 +546,59 @@ func TestLocalDiscographyColdRecording(t *testing.T) {
 	if err != nil || cache.calls != 1 || len(result.Layouts) != 1 {
 		t.Fatalf("cold recording calls=%d err=%v", cache.calls, err)
 	}
+	checkMusicBrainzPositions(t, "live", cache.source.ProviderID, result, new(0), nil, new(7))
+	edges, err := scoreCatalog(t.Context(), []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(members[0].MemberID, uuid.New(), 3)}, result, nil)
+	if err != nil || len(edges) != 3 {
+		t.Fatalf("score positions: pairs=%d, err=%v", len(edges), err)
+	}
+	for _, input := range []matching.MatchingScoreInput{edges[2].ReleaseScoreInput, edges[2].AssignmentInput} {
+		if input.CandidateTrack == nil || *input.CandidateTrack != 3 || input.CandidateDisc == nil || *input.CandidateDisc != 1 {
+			t.Error("scoring must use storage disc 1, track 3")
+		}
+	}
+	for _, route := range []string{"Artist", "Stages"} {
+		t.Run(route, func(t *testing.T) {
+			projection := persistence.ProviderMatchingSnapshot{Source: cache.source, Releases: slices.Clone(result.Layouts)}
+			projection.Releases[0].Tracks = slices.Clone(result.Layouts[0].Tracks)
+			track := &projection.Releases[0].Tracks[0]
+			projection.ProjectionEntities = []persistence.MatchingProjectionEntity{directRecording(*track)}
+			cached := mbcatalog.Catalog{Transport: struct{ mbcatalog.Transport }{}}
+			if route == "Artist" {
+				cached.Artist = &mbcatalog.ArtistSelection{ReleaseIDs: result.Shortlist, Projection: projection}
+			} else {
+				cached.Stages = []persistence.CurrentFallbackStageInput{{Projection: projection}}
+				cached.Stages[0].Fact.Result.ReleaseIDs = result.Shortlist
+			}
+			got, err := cached.Candidates(t.Context(), members, domain.CacheOnly)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkMusicBrainzPositions(t, route, cache.source.ProviderID, got, new(0), nil, new(7))
+			row := &projection.Releases[0]
+			tracks := row.Tracks
+			row.Tracks = tracks[:2]
+			if _, err := cached.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+				t.Errorf("missing position: %v", err)
+			}
+			row.Tracks = tracks
+			last := tracks[2]
+			tracks[2] = tracks[1]
+			if _, err := cached.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+				t.Errorf("repeated position: %v", err)
+			}
+			tracks[2] = last
+			entity := &projection.ProjectionEntities[0]
+			entity.FieldEvidence = nil
+			if _, err := cached.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+				t.Errorf("missing direct evidence: %v", err)
+			}
+			*entity = directRecording(*track)
+			track.RecordingProviderKey, track.RecordingTitle = "", ""
+			if _, err := cached.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+				t.Errorf("missing recording on complete release: %v", err)
+			}
+		})
+	}
 	accepted := matchingLocalRecheckRetrievalResult(result)
 	accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
 	provider.Accepted = &accepted
@@ -558,6 +623,30 @@ func TestLocalDiscographyColdRecording(t *testing.T) {
 		accepted.Reason = reason
 		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
 			t.Fatalf("accepted unproved artist outcome %q: %v", reason, err)
+		}
+	}
+}
+
+func checkMusicBrainzPositions(t *testing.T, route string, providerID uuid.UUID, result catalog.Candidates, numbers ...*int) {
+	t.Helper()
+	reference, err := (mbrepo.ReleaseRepository{}).LoadReleases(providerID, result.Layouts, domain.ReleaseMatching())
+	if err != nil || len(reference) != 1 || len(result.Releases) != 1 {
+		t.Fatalf("%s: expected one release, got %d: %v", route, len(result.Releases), err)
+	}
+	want, err := reference[0].Tracks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := result.Releases[0].Tracks()
+	if err != nil || len(got) != len(want) || len(got) != len(numbers) {
+		t.Fatalf("%s: tracks=%d, want %d: %v", route, len(got), len(want), err)
+	}
+	for i, track := range got {
+		pos := track.Position()
+		if !reflect.DeepEqual(pos, want[i].Position()) || pos.DiscNumber == nil || *pos.DiscNumber != 4 || !reflect.DeepEqual(pos.Number, numbers[i]) {
+			actual, _ := json.Marshal(track.Position())
+			expected, _ := json.Marshal(want[i].Position())
+			t.Errorf("%s track %d: %s, want %s", route, i, actual, expected)
 		}
 	}
 }

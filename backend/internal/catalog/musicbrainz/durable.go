@@ -22,8 +22,18 @@ func acceptedStages(ctx context.Context, stages []persistence.CurrentFallbackSta
 	releases := make([]catalogdb.MatchingRelease, 0)
 	releaseIndex := make(map[string]int)
 	firstStage := make(map[string]int)
-	for _, stage := range stages {
+	for i := range stages {
+		stage := &stages[i]
 		stageKeys := stage.Fact.Result.ReleaseIDs
+		if len(stageKeys) == 0 && !stage.ConfirmedEmpty() {
+			return shared.Candidates{}, ErrCacheMiss
+		}
+		if ranked := stage.Witness.RankedReleaseIDs; ranked != nil && !slices.Equal(ranked, stageKeys) {
+			return shared.Candidates{}, ErrCacheMiss
+		}
+		if !stage.Projection.HasMatchingCards() {
+			return shared.Candidates{}, ErrCacheMiss
+		}
 		expected := make(map[string]bool, len(stageKeys))
 		for _, key := range stageKeys {
 			if expected[key] {

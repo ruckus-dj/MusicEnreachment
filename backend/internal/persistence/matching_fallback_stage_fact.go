@@ -108,19 +108,62 @@ func readMatchingFallbackStageFact(ctx context.Context, db bun.IDB, runID uuid.U
 	if err := json.Unmarshal([]byte(raw), &fact); err != nil {
 		return nil, fmt.Errorf("decode fallback stage fact: %w", err)
 	}
+	if err := fact.validate(); err != nil {
+		return nil, err
+	}
+	return &fact, nil
+}
+
+// validate checks the stored fact shape, including explicit empty result lists.
+func (fact MatchingFallbackStageFact) validate() error {
 	kind, _, known := policy.ProviderKindForFallbackStage(fact.Stage.Kind)
 	if !known || kind != fact.Result.Kind || fact.Result.Version != MatchingFallbackUniverseVersion || fact.Result.ReleaseIDs == nil || fact.Result.Hits == nil {
-		return nil, errors.New("invalid saved fallback stage fact")
+		return errors.New("invalid saved fallback stage fact")
 	}
 	if kind == "provider_release_lookup" {
 		ids, hits := fact.Result.ReleaseIDs, fact.Result.Hits
 		if !validCanonicalID(fact.Stage.Query) || len(ids) != len(hits) || len(ids) > 1 {
-			return nil, errors.New("invalid saved fallback release lookup fact")
+			return errors.New("invalid saved fallback release lookup fact")
 		}
 		if len(ids) == 1 && (ids[0] != fact.Stage.Query || hits[0].ID != ids[0] ||
 			hits[0].Score != nil || hits[0].ReleaseIDs == nil || len(hits[0].ReleaseIDs) != 0) {
-			return nil, errors.New("invalid saved fallback release lookup hit")
+			return errors.New("invalid saved fallback release lookup hit")
 		}
 	}
-	return &fact, nil
+	return nil
+}
+
+// Digest identifies the accepted logical result in the scored stage witness.
+func (fact MatchingFallbackStageFact) Digest() (string, error) {
+	return digestCurrentArtistValues("melo:matching:fallback:stage-fact:v1", fact)
+}
+
+// ConfirmedEmpty distinguishes an accepted empty stage from a missing result.
+func (stage *CurrentFallbackStageInput) ConfirmedEmpty() bool {
+	witness := stage.Witness
+	if witness.StageIndex != stage.Index || !validSHA256(witness.StageFactSHA256) ||
+		witness.RankedReleaseIDs == nil || len(witness.RankedReleaseIDs) != 0 || len(stage.Shortlist) != 0 {
+		return false
+	}
+
+	// Apply rebuilds only the release IDs from the scored witness.
+	fact := stage.Fact
+	result := fact.Result
+	if result.ReleaseIDs == nil || len(result.ReleaseIDs) != 0 {
+		return false
+	}
+	if fact.Stage == (policy.TypedFallbackQueryStage{}) && result.Version == 0 && result.Kind == "" && result.Hits == nil {
+		return true
+	}
+	if strings.TrimSpace(fact.Stage.Query) == "" || fact.Stage.Offset != 0 || fact.Stage.Limit != 10 || fact.validate() != nil {
+		return false
+	}
+	// Recording searches can return hits without associated releases.
+	for _, hit := range result.Hits {
+		if result.Kind != "provider_recording_search" || len(hit.ReleaseIDs) != 0 {
+			return false
+		}
+	}
+	digest, err := fact.Digest()
+	return err == nil && digest == witness.StageFactSHA256
 }

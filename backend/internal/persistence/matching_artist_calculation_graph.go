@@ -118,6 +118,16 @@ func currentArtistCreditValues(credits []FrozenArtistCredit) []currentArtistCred
 	return result
 }
 
+// ConfirmedEmpty verifies the explicit shortlist and the graph sealed by
+// readCurrentArtistCalculationGraph when there were no releases to hydrate.
+func (w CurrentArtistInputV1) ConfirmedEmpty() bool {
+	if w.ReleaseIDs == nil || len(w.ReleaseIDs) != 0 || w.ActiveGroupRevision == "" || !validSHA256(w.TargetSHA256) {
+		return false
+	}
+	digest, err := currentArtistGraphDigest(CurrentArtistCalculationInput{})
+	return err == nil && w.EffectiveGraphSHA256 == digest
+}
+
 // Keep this projection aligned with BuildLayoutMatchingInputs and the typed
 // materialization facts above. In particular a recording title is materialized
 // even when a position-owned title masks it for scoring. Conversely, a

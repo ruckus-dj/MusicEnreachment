@@ -36,7 +36,7 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 	captures, shortlist, projection := input.ScoringCaptures, input.Witness.ReleaseIDs, input.Projection
 	membersForCatalog := persistence.MatchingMembersFromCaptures(captures)
 	score := func(ids []string, snapshot persistence.ProviderMatchingSnapshot) ([]MatchingInput, error) {
-		accepted := mbcatalog.ArtistSelection{ReleaseIDs: ids, Projection: snapshot}
+		accepted := mbcatalog.ArtistSelection{Witness: input.Witness, ReleaseIDs: ids, Projection: snapshot}
 		candidates, err := (mbcatalog.Catalog{Artist: &accepted}).Candidates(ctx, membersForCatalog, domain.CacheOnly)
 		if err != nil {
 			return nil, err
