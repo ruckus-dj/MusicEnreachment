@@ -373,7 +373,7 @@ export function SettingsGeneralSection({
               <p className="m-0">{copy.concurrencyDirty}</p>
             )}
             <AppButton
-              className="justify-self-start"
+              className="justify-self-start whitespace-normal"
               isDisabled={model.concurrency.saveDisabled}
               onPress={model.concurrency.onSave}
             >
@@ -424,7 +424,7 @@ export function SettingsGeneralSection({
               <p className="m-0">{copy.matchingThresholdDirty}</p>
             )}
             <AppButton
-              className="justify-self-start"
+              className="justify-self-start whitespace-normal"
               isDisabled={model.matchingThreshold.saveDisabled}
               onPress={model.matchingThreshold.onSave}
             >

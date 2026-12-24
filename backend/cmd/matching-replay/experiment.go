@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"io"
 	"reflect"
@@ -13,9 +14,19 @@ import (
 // fallback stages. No saved decision participates in this calculation.
 type experimentInput struct {
 	Sources   []matching.TrialSource
-	Artist    []matching.TrialRelease
-	Fallback  [][]matching.TrialRelease
+	Artist    []experimentRelease
+	Fallback  [][]experimentRelease
 	Threshold *float64
+}
+
+type experimentRelease struct {
+	ID        string
+	Album     matching.ExperimentAlbum
+	Positions []struct {
+		Medium, Ordinal int
+		Track           matching.ExperimentTrack
+		AcousticByFile  map[string]*float64
+	}
 }
 
 type experimentPosition struct {
@@ -76,7 +87,7 @@ func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
 	}
 	stages := in.Fallback
 	if in.Artist != nil {
-		stages = [][]matching.TrialRelease{in.Artist}
+		stages = [][]experimentRelease{in.Artist}
 	}
 	var releases []matching.TrialRelease
 	seen := make(map[string]matching.TrialRelease)
@@ -84,16 +95,17 @@ func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
 		if stage == nil {
 			return nil, false
 		}
-		for _, release := range stage {
+		for _, card := range stage {
+			release, ok := card.trialRelease(files)
+			if !ok {
+				return nil, false
+			}
 			// A hit can recur in later stages. Never choose between conflicting cards.
 			if previous, exists := seen[release.ID]; exists {
 				if !reflect.DeepEqual(previous, release) {
 					return nil, false
 				}
 				continue
-			}
-			if !validExperimentRelease(release, files) {
-				return nil, false
 			}
 			seen[release.ID] = release
 			releases = append(releases, release)
@@ -102,22 +114,35 @@ func (in experimentInput) catalog() ([]matching.TrialRelease, bool) {
 	return releases, true
 }
 
-func validExperimentRelease(release matching.TrialRelease, files map[string]bool) bool {
-	if release.ID == "" || len(release.Positions) == 0 || release.Album.Mean != nil || release.Album.Coverage != nil {
-		return false
+func (card experimentRelease) trialRelease(files map[string]bool) (matching.TrialRelease, bool) {
+	if card.ID == "" || len(card.Positions) == 0 || card.Album.Mean != nil || card.Album.Coverage != nil {
+		return matching.TrialRelease{}, false
 	}
-	seen := make(map[experimentPosition]bool)
-	for _, p := range release.Positions {
-		key := experimentPosition{p.Medium, p.Ordinal}
-		if p.Medium <= 0 || p.Ordinal <= 0 || seen[key] || p.Track.AcoustID != nil {
-			return false
+	release := matching.TrialRelease{ID: card.ID, Album: card.Album, Positions: make([]matching.TrialPosition, len(card.Positions))}
+	for i, p := range card.Positions {
+		if p.Medium <= 0 || p.Ordinal <= 0 || p.Track.AcoustID != nil {
+			return matching.TrialRelease{}, false
 		}
-		seen[key] = true
-		for id := range p.AcousticByFile {
+		scores := make(map[string]float64, len(p.AcousticByFile))
+		for id, score := range p.AcousticByFile {
 			if !files[id] {
-				return false
+				return matching.TrialRelease{}, false
+			}
+			if score != nil {
+				scores[id] = *score
 			}
 		}
+		release.Positions[i] = matching.TrialPosition{
+			Medium: p.Medium, Ordinal: p.Ordinal, Track: p.Track, AcousticByFile: scores,
+		}
 	}
-	return true
+	slices.SortFunc(release.Positions, func(a, b matching.TrialPosition) int {
+		return cmp.Or(cmp.Compare(a.Medium, b.Medium), cmp.Compare(a.Ordinal, b.Ordinal))
+	})
+	for i, p := range release.Positions {
+		if i > 0 && p.Medium == release.Positions[i-1].Medium && p.Ordinal == release.Positions[i-1].Ordinal {
+			return matching.TrialRelease{}, false
+		}
+	}
+	return release, true
 }
