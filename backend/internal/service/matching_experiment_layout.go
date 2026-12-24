@@ -156,10 +156,6 @@ func matchingBuildLayouts(
 		if !validMatchingConfidence(candidate.ReleaseScore.Confidence) || !validMatchingConfidence(candidate.AssignmentScore.Confidence) {
 			return nil, 0, fmt.Errorf("matching experiment layout edge has an invalid confidence")
 		}
-		if candidate.ReleaseScore.PolicyVersion != "" && candidate.ReleaseScore.PolicyVersion != matching.MatchingPolicyVersion ||
-			candidate.AssignmentScore.PolicyVersion != "" && candidate.AssignmentScore.PolicyVersion != matching.MatchingPolicyVersion {
-			return nil, 0, fmt.Errorf("matching experiment layout edge has an invalid scoring policy version")
-		}
 		identity := fmt.Sprintf("%s/%s/%d/%d", candidate.FileID, candidate.ReleaseID, candidate.Medium, candidate.Track)
 		if seenEdges[identity] {
 			return nil, 0, fmt.Errorf("matching experiment layout contains a duplicate file-release-position edge")

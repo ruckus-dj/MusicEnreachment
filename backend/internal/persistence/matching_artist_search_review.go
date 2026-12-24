@@ -172,7 +172,7 @@ func persistAutomaticArtistSearchReview(
 		return fmt.Errorf("encode review proposal: %w", err)
 	}
 	evidenceObject := map[string]any{
-		"evaluation_decision":    map[string]any{"version": 1, "group_id": target.GroupID, "policy_version": intent.PolicyVersion, "outcome": "review", "selected_release": nil, "assignments": []any{}},
+		"evaluation_decision":    map[string]any{"version": 1, "group_id": target.GroupID, "outcome": "review", "selected_release": nil, "assignments": []any{}},
 		"review_proposal":        json.RawMessage(reviewProposal),
 		"accepted_artist_search": map[string]any{"request_id": provenance.RequestID, "cache_key": provenance.CacheKey, "request": requestObject, "payload_sha256": provenance.PayloadSHA, "payload_base64": base64.StdEncoding.EncodeToString(payload)},
 	}
@@ -219,11 +219,11 @@ func persistAutomaticArtistSearchReview(
 	}
 	evaluationRevision := uuid.NewString()
 	if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation
-		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,
+		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,
 		provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,cache_key,cache_revision,
 		provider_snapshot_revision,provider_fences,matching_authority_mode,matching_authority_revision,fence_version,target_run_id,target_capture,target_capture_digest,canonical_dependencies)
-		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,'automatic',?,2,?,?,?,?::jsonb)`, target.GroupID, evaluationRevision, string(evidence), target.Revision,
-		target.Revision, groupingEpoch, intent.PolicyVersion, source.SourceID, source.ProviderID, source.Identity, namespace, source.Endpoint,
+		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,'automatic',?,2,?,?,?,?::jsonb)`, target.GroupID, evaluationRevision, string(evidence), target.Revision,
+		target.Revision, groupingEpoch, source.SourceID, source.ProviderID, source.Identity, namespace, source.Endpoint,
 		provenance.CacheKey, receipt.Revision, provenance.PayloadSHA, string(providerFences), target.AuthorityRevision, runID, string(canonicalTarget), targetDigest, canonicalDependenciesJSON(canonicalDeps)).Exec(ctx); err != nil {
 		return fmt.Errorf("insert evaluated review header: %w", err)
 	}

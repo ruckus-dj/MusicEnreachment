@@ -113,8 +113,8 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,'{}'::jsonb,0,0,?,?,'test','waiting_provider')`,
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}'::jsonb,0,0,?,?,'waiting_provider')`,
 		parent, parent, parent.String(), make([]byte, 32), source.ID, source.ConfigurationIdentity); err != nil {
 		t.Fatal(err)
 	}

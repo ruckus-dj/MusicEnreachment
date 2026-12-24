@@ -275,7 +275,6 @@ type MatchingAcquisitionIntent struct {
 	PlanDigest                 string                               `json:"evaluation_plan_digest"`
 	CaptureDigest              string                               `json:"capture_digest"`
 	CapturedMembers            []MatchingAcquisitionCapturedMember  `json:"captured_members"`
-	PolicyVersion              string                               `json:"policy_version"`
 	TargetCaptureDigest        string                               `json:"target_capture_digest,omitempty"`
 	LayoutTarget               json.RawMessage                      `json:"layout_target,omitempty"`
 	QueryDescriptor            json.RawMessage                      `json:"query_descriptor,omitempty"`
@@ -524,14 +523,13 @@ func validateCanonicalMatchingAcquisitionIntent(intent MatchingAcquisitionIntent
 			Mode                   string          `json:"mode"`
 			TargetCaptureDigest    string          `json:"target_capture_digest"`
 			LayoutTargetSHA256     string          `json:"layout_target_sha256,omitempty"`
-			PolicyVersion          string          `json:"policy_version"`
 			ArtistQueryPlanVersion int             `json:"artist_query_plan_version"`
 			QueryDescriptor        json.RawMessage `json:"query_descriptor"`
 		}
 		if json.Unmarshal(planBytes, &plan) != nil || intent.SchemaVersion != matchingAutomaticAcquisitionIntentVersion || intent.FenceVersion != 2 ||
 			plan.Intent != "automatic_artist_acquisition" || plan.Mode != "automatic" ||
 			intent.TargetCaptureDigest == "" || intent.TargetCaptureDigest != plan.TargetCaptureDigest ||
-			intent.PolicyVersion != plan.PolicyVersion || intent.ArtistQueryPlanVersion != plan.ArtistQueryPlanVersion ||
+			intent.ArtistQueryPlanVersion != plan.ArtistQueryPlanVersion ||
 			len(intent.QueryDescriptor) == 0 || len(plan.QueryDescriptor) == 0 {
 			return fmt.Errorf("saved intent scope differs from immutable matching plan")
 		}
@@ -550,14 +548,13 @@ func validateCanonicalMatchingAcquisitionIntent(intent MatchingAcquisitionIntent
 			TargetCaptureDigest    string                          `json:"target_capture_digest"`
 			MetadataDigest         string                          `json:"metadata_capture_digest"`
 			LayoutTargetSHA256     string                          `json:"layout_target_sha256,omitempty"`
-			PolicyVersion          string                          `json:"policy_version"`
 			FallbackQueryPlan      json.RawMessage                 `json:"fallback_query_plan"`
 			FallbackProviderSource *MatchingFallbackProviderSource `json:"fallback_provider_source,omitempty"`
 		}
 		if json.Unmarshal(planBytes, &plan) != nil || intent.SchemaVersion != matchingAutomaticFallbackAcquisitionIntentVersion || intent.FenceVersion != 2 ||
 			plan.Intent != "automatic_fallback_acquisition" || plan.Mode != "automatic" ||
 			intent.TargetCaptureDigest == "" || intent.TargetCaptureDigest != plan.TargetCaptureDigest ||
-			intent.CaptureDigest != plan.MetadataDigest || intent.PolicyVersion != plan.PolicyVersion || len(intent.FallbackQueryPlan) == 0 || len(plan.FallbackQueryPlan) == 0 {
+			intent.CaptureDigest != plan.MetadataDigest || len(intent.FallbackQueryPlan) == 0 || len(plan.FallbackQueryPlan) == 0 {
 			return fmt.Errorf("saved intent scope differs from immutable matching plan")
 		}
 		if err := validateMatchingAcquisitionLayoutTarget(intent, plan.LayoutTargetSHA256, plan.TargetCaptureDigest); err != nil {

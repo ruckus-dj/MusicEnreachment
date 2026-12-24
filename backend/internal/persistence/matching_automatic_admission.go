@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -27,7 +26,6 @@ type AutomaticArtistMatchingAdmission struct {
 	GroupID                uuid.UUID
 	ExpectedGroupRevision  string
 	GroupingEpoch          int64 // informational only; not semantic identity
-	PolicyVersion          string
 	ArtistQueryPlanVersion int
 	QueryDescriptor        json.RawMessage
 	EventID                uuid.UUID
@@ -91,7 +89,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		admission.RequestGeneration < 0 ||
 		admission.Provider.Operation == nil || admission.Provider.Operation.Kind != "provider_artist_search" ||
 		admission.Provider.Operation.ProviderCacheKey == nil || admission.ArtistQueryPlanVersion < 1 ||
-		!matchingpolicy.Supported(admission.PolicyVersion) || len(admission.QueryDescriptor) == 0 {
+		len(admission.QueryDescriptor) == 0 {
 		return AutomaticArtistMatchingAdmissionResult{}, fmt.Errorf("automatic artist matching admission is incomplete")
 	}
 	if admission.Parent.Kind != "matching_evaluation_v1" {
@@ -247,7 +245,6 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			CaptureDigest     string                        `json:"target_capture_digest"`
 			PairThreshold     string                        `json:"pair_threshold"`
 			Corrections       []matchingLayoutTargetCapture `json:"tag_encoding"`
-			Policy            string                        `json:"policy_version"`
 			QueryVersion      int                           `json:"artist_query_plan_version"`
 			Query             json.RawMessage               `json:"query_descriptor"`
 			SourceID          uuid.UUID                     `json:"provider_source_id"`
@@ -256,7 +253,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Configuration     string                        `json:"provider_configuration_identity"`
 			RequestGeneration int64                         `json:"request_generation,omitempty"`
 		}{3, captureBytes, targetDigest, layoutEvidence.PairThreshold, layoutEvidence.Captures,
-			admission.PolicyVersion, admission.ArtistQueryPlanVersion, descriptor,
+			admission.ArtistQueryPlanVersion, descriptor,
 			*admission.Provider.Operation.ProviderSourceID, *admission.Provider.Operation.ProviderID, admission.Provider.Operation.ProviderEndpoint,
 			*admission.Provider.Operation.ProviderConfigurationIdentity, admission.RequestGeneration}
 		semanticBytes, err := json.Marshal(semantic)
@@ -295,10 +292,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Mode                   string          `json:"mode"`
 			TargetCaptureDigest    string          `json:"target_capture_digest"`
 			LayoutTargetSHA256     string          `json:"layout_target_sha256,omitempty"`
-			PolicyVersion          string          `json:"policy_version"`
 			ArtistQueryPlanVersion int             `json:"artist_query_plan_version"`
 			QueryDescriptor        json.RawMessage `json:"query_descriptor"`
-		}{4, "automatic_artist_acquisition", "automatic", targetDigest, layoutTargetSHA256, admission.PolicyVersion, admission.ArtistQueryPlanVersion, descriptor}
+		}{4, "automatic_artist_acquisition", "automatic", targetDigest, layoutTargetSHA256, admission.ArtistQueryPlanVersion, descriptor}
 		planBytes, err := json.Marshal(plan)
 		if err != nil {
 			return err
@@ -330,7 +326,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET mandatory_artist_search=true WHERE id=?`), provider.ID).Exec(ctx); err != nil {
 			return fmt.Errorf("mark mandatory initial artist search: %w", err)
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,? ,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-artist:"+hex.EncodeToString(fingerprint[:]), planDigest[:], string(planBytes), grouping.Revision, grouping.Revision, *provider.ProviderSourceID, *provider.ProviderConfigurationIdentity, admission.PolicyVersion).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,? ,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-artist:"+hex.EncodeToString(fingerprint[:]), planDigest[:], string(planBytes), grouping.Revision, grouping.Revision, *provider.ProviderSourceID, *provider.ProviderConfigurationIdentity).Exec(ctx); err != nil {
 			return err
 		}
 		if admission.Parent.RiverJobID == nil || *admission.Parent.RiverJobID < 1 {
@@ -358,7 +354,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			SchemaVersion: matchingAutomaticAcquisitionIntentVersion, FenceVersion: 2,
 			GroupingEpoch: grouping.Revision, PlanDigest: hex.EncodeToString(planDigest[:]),
 			CaptureDigest: metadataDigest, CapturedMembers: metadataCapture,
-			PolicyVersion: admission.PolicyVersion, TargetCaptureDigest: targetDigest,
+			TargetCaptureDigest:        targetDigest,
 			LayoutTarget:               canonicalLayoutTarget,
 			EvaluationRevisionCaptured: true, ExpectedEvaluationRevision: expectedEvaluationRevision,
 			QueryDescriptor: descriptor, ArtistQueryPlanVersion: admission.ArtistQueryPlanVersion,

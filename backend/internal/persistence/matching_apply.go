@@ -4,46 +4,21 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
 var ErrMatchingManualProtection = errors.New("matching apply blocked by manual protection")
-
-// ApplyCurrentMatchingEvaluation materializes only the persisted, unique
-// evaluation decision for groupID. Evaluation evidence and all current source
-// and provider fences are re-read and locked in the same transaction as writes.
-func (repository *IncomingMatchCandidateRepository) ApplyCurrentMatchingEvaluation(ctx context.Context, groupID uuid.UUID, expectedEvaluationRevision string) error {
-	if groupID == uuid.Nil || expectedEvaluationRevision == "" {
-		return fmt.Errorf("apply matching evaluation: group and evaluation revision are required")
-	}
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		// Publication reconciliation intents are written by this transaction, so
-		// the output admission gate precedes every domain lock.
-		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
-			return fmt.Errorf("apply matching evaluation: lock output admission gate: %w", err)
-		}
-		if err := lockMatchingApplySources(ctx, tx, groupID, expectedEvaluationRevision); err != nil {
-			return err
-		}
-		return repository.applyCurrentMatchingEvaluationTx(ctx, tx, groupID, expectedEvaluationRevision)
-	})
-	return matchingWriteConflict(err)
-}
 
 // A split mutates the shared grouping projection. Decide its lock strength
 // before taking any grouping lock; upgrading later can deadlock two applies.
@@ -59,154 +34,6 @@ func lockMatchingApplySources(ctx context.Context, tx bun.Tx, groupID uuid.UUID,
 		split = err == nil && decision.SplitLeftovers
 	}
 	return lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, split)
-}
-
-func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluationTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, expectedEvaluationRevision string) error {
-	header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrIncomingMatchConflict
-		}
-		return fmt.Errorf("apply matching evaluation: read evaluation: %w", err)
-	}
-	if header.EvaluationRevision != expectedEvaluationRevision {
-		reviewOnly, _ := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
-		return matchConflict("apply_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
-			slog.String("observed_revision", header.EvaluationRevision), slog.Time("observed_evaluated_at", header.EvaluatedAt),
-			slog.Bool("provider_refresh_review", reviewOnly))
-	}
-	if header.ResultKind == MatchingArtistCurrentResultKind || header.ResultKind == MatchingFallbackCurrentResultKind {
-		return repository.applyArtistCurrentEvaluationTx(ctx, tx, header)
-	}
-	reviewOnly, err := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
-	if err != nil {
-		return fmt.Errorf("apply matching evaluation: %w", err)
-	}
-	if reviewOnly {
-		// The provider-refresh review path keeps automatic authority for display
-		// and audit, but explicitly revokes the authority to materialize it.
-		return fmt.Errorf("apply matching evaluation: provider refresh review requires explicit review: %w", ErrIncomingMatchConflict)
-	}
-	var fence IncomingMatchProviderFence
-	if err := json.Unmarshal(header.ProviderFences, &fence); err != nil {
-		return fmt.Errorf("apply matching evaluation: decode provider fences: %w", err)
-	}
-	if fence.ProviderID != header.ProviderID || fence.ProviderSourceID != header.ProviderSourceID || fence.ConfigurationIdentity != header.ProviderConfigurationIdentity || fence.Namespace != header.ProviderNamespace || fence.Endpoint != header.ProviderEndpoint || fence.CacheKey != header.CacheKey || !equalOptionalString(fence.CacheRevision, header.CacheRevision) || fence.AcceptedProjectionRevision != header.ProviderSnapshotRevision {
-		return ErrIncomingMatchConflict
-	}
-	group := IncomingMatchGroupEvaluation{GroupID: groupID, GroupRevision: header.GroupRevision, Evidence: header.EvaluationEvidence, CanonicalDependencies: header.CanonicalDependencies}
-	if err := tx.NewRaw(`SELECT file_member_id, work_id, source_sha256 FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, groupID).Scan(ctx, &group.Members); err != nil {
-		return fmt.Errorf("apply matching evaluation: read evaluated members: %w", err)
-	}
-	if len(group.Members) == 0 {
-		return ErrIncomingMatchConflict
-	}
-	var capturedMetadata map[uuid.UUID]capturedMatchingSourceMetadata
-	if header.TargetRunID != uuid.Nil {
-		var exists bool
-		var captureErr error
-		capturedMetadata, exists, captureErr = loadMatchingCapturedMetadataResults(ctx, tx, header.TargetRunID)
-		if captureErr != nil {
-			return captureErr
-		}
-		if exists {
-			for _, member := range group.Members {
-				if _, ok := capturedMetadata[member.FileMemberID]; !ok {
-					return ErrIncomingMatchConflict
-				}
-			}
-		}
-	}
-	evaluation := IncomingMatchEvaluation{
-		ExpectedGroupsRevision: header.GroupsRevision, ExpectedGroupingEpoch: header.GroupingEpoch,
-		PolicyVersion: header.PolicyVersion, Provider: fence, Groups: []IncomingMatchGroupEvaluation{group},
-	}
-	if header.FenceVersion == 2 {
-		if header.TargetRunID == uuid.Nil || len(header.TargetCapture) == 0 || len(header.TargetCaptureDigest) != 32 {
-			return ErrIncomingMatchConflict
-		}
-		evaluation.TargetFenceVersion = 2
-		evaluation.TargetRunID = header.TargetRunID
-		evaluation.TargetCapture = append(json.RawMessage(nil), header.TargetCapture...)
-		evaluation.TargetCaptureDigest = hex.EncodeToString(header.TargetCaptureDigest)
-	} else if header.FenceVersion != 1 || header.TargetRunID != uuid.Nil || len(header.TargetCapture) != 0 || len(header.TargetCaptureDigest) != 0 {
-		return ErrIncomingMatchConflict
-	}
-	if err := lockAndValidateMatchingPrelude(ctx, tx, evaluation, "apply matching evaluation"); err != nil {
-		return err
-	}
-	activity, err := ReadIncomingMembershipActivity(ctx, tx, groupID)
-	if err != nil {
-		return fmt.Errorf("apply matching evaluation: read target activity: %w", err)
-	}
-	memberIDs := make([]uuid.UUID, 0, len(group.Members))
-	for _, member := range group.Members {
-		memberIDs = append(memberIDs, member.FileMemberID)
-	}
-	if err := requireActiveIncomingMembers(activity, memberIDs); err != nil {
-		return fmt.Errorf("apply matching evaluation: %w", ErrIncomingMatchConflict)
-	}
-	if header.MatchingAuthorityMode != "automatic" {
-		return fmt.Errorf("apply matching evaluation: persisted evaluation authority is not automatic: %w", ErrIncomingMatchConflict)
-	}
-	currentAuthorityRevision, err := requireAutomaticMatchingAuthority(ctx, tx, groupID)
-	if err != nil {
-		return fmt.Errorf("apply matching evaluation: group authority is not automatic: %w", err)
-	}
-	if currentAuthorityRevision != header.MatchingAuthorityRevision {
-		return ErrIncomingMatchConflict
-	}
-	if err := rejectManualOnlyMatchingEvaluation(header.EvaluationEvidence); err != nil {
-		return err
-	}
-	decision, err := decodePersistedMatchingDecision(header.EvaluationEvidence)
-	if err != nil {
-		return err
-	}
-	if decision.GroupID != groupID || decision.PolicyVersion != header.PolicyVersion || decision.Outcome != "unique" || decision.SelectedRelease == nil {
-		return fmt.Errorf("apply matching evaluation: persisted decision is not uniquely applicable")
-	}
-	if header.CanonicalReviewStale {
-		return ErrIncomingMatchConflict
-	}
-	if err := lockAndValidateMatchProvider(ctx, tx, evaluation); err != nil {
-		if errors.Is(err, ErrMatchingCanonicalDependenciesStale) {
-			return fmt.Errorf("apply matching evaluation: canonical evidence changed: %w: %w", ErrIncomingMatchConflict, err)
-		}
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "incoming-match-evaluation:"+groupID.String()); err != nil {
-		return fmt.Errorf("apply matching evaluation: lock evaluation: %w", err)
-	}
-	var lockedHeader IncomingMatchEvaluationHeader
-	if err := tx.NewRaw(`SELECT evaluation_revision,provider_source_id,provider_configuration_identity,canonical_dependencies,canonical_review_stale FROM incoming_match_evaluation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &lockedHeader); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrIncomingMatchConflict
-		}
-		return fmt.Errorf("apply matching evaluation: read locked revision: %w", err)
-	}
-	if lockedHeader.EvaluationRevision != expectedEvaluationRevision {
-		return matchConflict("apply_locked_evaluation_revision", slog.String("expected_revision", expectedEvaluationRevision),
-			slog.String("observed_revision", lockedHeader.EvaluationRevision))
-	}
-	if !reflect.DeepEqual(header.CanonicalDependencies, lockedHeader.CanonicalDependencies) {
-		return ErrIncomingMatchConflict
-	}
-	if err := validateMatchingApplyCanonicalTx(ctx, tx, lockedHeader); err != nil {
-		return err
-	}
-	if decision.SplitLeftovers {
-		return ErrIncomingMatchConflict
-	}
-	bindings := make(matchingBindingChanges)
-	positions, err := applyPersistedMatchingDecision(ctx, tx, repository.riverInserter, group, decision, fence, bindings, capturedMetadata)
-	if err != nil {
-		return err
-	}
-	if err := requestMatchingApplyPublicationReconciliation(ctx, tx, evaluation.TargetRunID, positions); err != nil {
-		return err
-	}
-	return bindings.request(ctx, tx, positions)
 }
 
 // Legacy evaluations have no canonical witness. A non-nil witness is always
@@ -281,22 +108,23 @@ func rejectManualOnlyMatchingEvaluation(evidence json.RawMessage) error {
 
 // ApplyMatchingOperation applies one immutable automatic group intent and
 // settles the child operation with its receipt in the same transaction.
-func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Context, operationID uuid.UUID, riverJobID int64, executionEpoch int64) (bool, error) {
+func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Context, operationID uuid.UUID, riverJobID int64, executionEpoch int64, calculate MatchingApplyCalculator) (bool, error) {
+	observed, err := repository.GetOperation(ctx, operationID)
+	if err != nil || !matchingApplyOwnsDelivery(observed, riverJobID, executionEpoch) {
+		return false, err
+	}
+	intent, err := decodeCurrentArtistApplyIntent(observed.InputSnapshot, operationID)
+	if err != nil {
+		return false, err
+	}
+	check, err := repository.checkMatchingApply(ctx, intent, calculate)
+	if err != nil {
+		return false, err
+	}
 	changed := false
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching operation: lock output admission gate: %w", err)
-		}
-		var observed Operation
-		if err := tx.NewSelect().Model(&observed).Where("id = ?", operationID).Scan(ctx); err != nil {
-			return err
-		}
-		if !matchingApplyOwnsDelivery(&observed, riverJobID, executionEpoch) {
-			return nil
-		}
-		intent, err := decodeCurrentArtistApplyIntent(observed.InputSnapshot, operationID)
-		if err != nil {
-			return err
 		}
 		if err := lockMatchingApplySources(ctx, tx, intent.GroupID, intent.EvaluationRevision); err != nil {
 			return err
@@ -308,7 +136,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 		if !matchingApplyOwnsDelivery(operation, riverJobID, executionEpoch) || !bytes.Equal(observed.InputSnapshot, operation.InputSnapshot) {
 			return nil
 		}
-		changed, err = repository.applyCurrentArtistOperationTx(ctx, tx, operation, riverJobID)
+		changed, err = repository.applyCurrentArtistOperationTx(ctx, tx, operation, riverJobID, check)
 		return err
 	})
 	return changed, err
@@ -322,10 +150,10 @@ func matchingApplyOwnsDelivery(operation *Operation, riverJobID, executionEpoch 
 }
 
 type persistedMatchingDecision struct {
-	Version         int       `json:"version"`
-	GroupID         uuid.UUID `json:"group_id"`
-	PolicyVersion   string    `json:"policy_version"`
-	Outcome         string    `json:"outcome"`
+	Version int       `json:"version"`
+	GroupID uuid.UUID `json:"group_id"`
+
+	Outcome         string `json:"outcome"`
 	SelectedRelease *struct {
 		ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
 		ProviderReleaseKey string    `json:"provider_release_key"`
@@ -335,9 +163,9 @@ type persistedMatchingDecision struct {
 }
 
 type persistedMatchingOutcome struct {
-	Version         int             `json:"version"`
-	GroupID         uuid.UUID       `json:"group_id"`
-	PolicyVersion   string          `json:"policy_version"`
+	Version int       `json:"version"`
+	GroupID uuid.UUID `json:"group_id"`
+
 	Outcome         string          `json:"outcome"`
 	SelectedRelease json.RawMessage `json:"selected_release,omitempty"`
 	Assignments     json.RawMessage `json:"assignments"`
@@ -360,7 +188,7 @@ func decodeMatchingApplyOutcome(evidence json.RawMessage) (persistedMatchingOutc
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return persistedMatchingOutcome{}, fmt.Errorf("apply matching evaluation: trailing decision data")
 	}
-	if outcome.Version != 1 || outcome.GroupID == uuid.Nil || !matchingpolicy.Supported(outcome.PolicyVersion) {
+	if outcome.Version != 1 || outcome.GroupID == uuid.Nil {
 		return persistedMatchingOutcome{}, fmt.Errorf("apply matching evaluation: persisted outcome identity is invalid")
 	}
 	switch outcome.Outcome {
@@ -387,7 +215,7 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: trailing decision data")
 	}
-	if decision.Version != 1 || decision.GroupID == uuid.Nil || !matchingpolicy.Supported(decision.PolicyVersion) || decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID == uuid.Nil || decision.SelectedRelease.ProviderReleaseKey == "" || len(decision.Assignments) == 0 {
+	if decision.Version != 1 || decision.GroupID == uuid.Nil || decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID == uuid.Nil || decision.SelectedRelease.ProviderReleaseKey == "" || len(decision.Assignments) == 0 {
 		return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: persisted decision is not a valid unique assignment")
 	}
 	seen := make(map[uuid.UUID]bool, len(decision.Assignments))
@@ -406,14 +234,6 @@ const (
 	DecisionOriginMatching      = "matching"
 	DecisionOriginLocalFallback = "local_fallback"
 )
-
-// applyPersistedMatchingDecision materializes one persisted unique decision and
-// returns the release positions whose publication inputs it changed.
-func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, bindings matchingBindingChanges, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
-	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, DecisionOriginMatching, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int, _ bool) error {
-		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, DecisionOriginMatching, capturedMetadata)
-	}, bindings, false)
-}
 
 type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error
 
@@ -626,66 +446,6 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		return nil, err
 	}
 	return positions, nil
-}
-
-func attachMatchingDecisionSources(ctx context.Context, tx bun.Tx, member IncomingMatchMemberFence, localTrackID uuid.UUID, origin string, capturedMetadata []map[uuid.UUID]capturedMatchingSourceMetadata) error {
-	var variants []uuid.UUID
-	if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_work_variant_identity WHERE work_id=? ORDER BY media_variant_id`, member.WorkID).Scan(ctx, &variants); err != nil {
-		return fmt.Errorf("apply matching evaluation: read source work identity: %w", err)
-	}
-	if len(variants) == 0 {
-		return ErrIncomingMatchConflict
-	}
-	metadataResultID, err := sourceWorkMetadataResultID(ctx, tx, member.WorkID)
-	if err != nil {
-		return err
-	}
-	if len(capturedMetadata) > 0 && capturedMetadata[0] != nil {
-		captured, ok := capturedMetadata[0][member.FileMemberID]
-		if !ok || captured.WorkID != member.WorkID || !sameOptionalUUID(captured.ResultID, metadataResultID) {
-			return ErrIncomingMatchConflict
-		}
-		metadataResultID = captured.ResultID
-	}
-	for _, variantID := range variants {
-		if err := attachAutomaticTrackSource(ctx, tx, localTrackID, variantID, origin, metadataResultID); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-type capturedMatchingSourceMetadata struct {
-	WorkID   uuid.UUID
-	ResultID *uuid.UUID
-}
-
-func loadMatchingCapturedMetadataResults(ctx context.Context, tx bun.IDB, runID uuid.UUID) (map[uuid.UUID]capturedMatchingSourceMetadata, bool, error) {
-	var intent []byte
-	err := tx.NewRaw(`SELECT intent FROM matching_acquisition WHERE run_id=?`, runID).Scan(ctx, &intent)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, fmt.Errorf("apply matching evaluation: read captured source metadata: %w", err)
-	}
-	var capture struct {
-		Members []MatchingAcquisitionCapturedMember `json:"captured_members"`
-	}
-	if err := json.Unmarshal(intent, &capture); err != nil || len(capture.Members) == 0 {
-		return nil, false, ErrIncomingMatchConflict
-	}
-	results := make(map[uuid.UUID]capturedMatchingSourceMetadata, len(capture.Members))
-	for _, member := range capture.Members {
-		if member.MemberID == uuid.Nil || member.WorkID == uuid.Nil {
-			return nil, false, ErrIncomingMatchConflict
-		}
-		if _, duplicate := results[member.MemberID]; duplicate {
-			return nil, false, ErrIncomingMatchConflict
-		}
-		results[member.MemberID] = capturedMatchingSourceMetadata{WorkID: member.WorkID, ResultID: member.CaptureAnalysisID}
-	}
-	return results, true, nil
 }
 
 // matchingApplyPublicationPositions lists the release positions whose

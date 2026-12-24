@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -105,9 +104,6 @@ func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
 	}
 	if !sameOptionalRevision(prepared.ExpectedRevisions[snapshot.GroupID], expectedRevision) {
 		return PreparedMatchingEvaluation{}, fmt.Errorf("manual matching evaluation header changed after admission: %w", persistence.ErrIncomingMatchConflict)
-	}
-	if !matchingpolicy.Supported(prepared.evaluation.PolicyVersion) {
-		return PreparedMatchingEvaluation{}, fmt.Errorf("%w: manual matching policy is unsupported", errManualReviewUnprovable)
 	}
 	// The matching decision remains the actual output of the scoring kernel.
 	// The user-selected release is additional, independent authority.

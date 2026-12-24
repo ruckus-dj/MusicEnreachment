@@ -18,7 +18,6 @@ type MatchingApplyDiagnostic struct {
 	Evidence         json.RawMessage
 	Members          []uuid.UUID
 	Input            CurrentArtistCalculationInput
-	RecoveryVersion  int
 	TargetChanged    bool
 	GraphChanged     bool
 	AuthorityChanged bool
@@ -33,12 +32,8 @@ func ReadMatchingApplyDiagnostics(ctx context.Context, db *bun.DB, visit func(Ma
 			GroupID            uuid.UUID
 			ParentRunID        uuid.UUID
 			EvaluationRevision string
-			RecoveryVersion    int
 		}
-		if err := tx.NewRaw(`SELECT q.group_id, q.parent_run_id, q.evaluation_revision,
-			COALESCE((SELECT (phase.output->'recovery'->>'version')::int FROM matching_acquisition_phase phase
-				WHERE phase.run_id=q.parent_run_id AND phase.phase='artist_recovery'
-				ORDER BY phase.revision DESC LIMIT 1),0) AS recovery_version
+		if err := tx.NewRaw(`SELECT q.group_id, q.parent_run_id, q.evaluation_revision
 			FROM matching_apply_request q JOIN matching_apply_receipt r USING(apply_operation_id,group_id)
 			WHERE q.parent_run_id IS NOT NULL AND q.schema_version=? AND r.outcome='review_required' ORDER BY q.group_id`, CurrentArtistApplySchemaVersion).
 			Scan(ctx, &requests); err != nil {
@@ -57,7 +52,6 @@ func ReadMatchingApplyDiagnostics(ctx context.Context, db *bun.DB, visit func(Ma
 			if err != nil {
 				return err
 			}
-			row.RecoveryVersion = request.RecoveryVersion
 			visit(row)
 		}
 		return nil
@@ -106,6 +100,7 @@ func observeMatchingApply(ctx context.Context, tx bun.Tx, header IncomingMatchEv
 		row.Unavailable = "provider_changed"
 		return row, nil
 	}
+	input.Witness.Recovery = saved.Recovery
 	row.Input = input
 	row.TargetChanged = input.GroupRevision != header.GroupRevision || input.Witness.ActiveGroupRevision != saved.ActiveGroupRevision ||
 		input.Witness.TargetSHA256 != saved.TargetSHA256

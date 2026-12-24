@@ -32,6 +32,8 @@ type CurrentArtistCalculationInput struct {
 	Materializations []FrozenMaterialization
 	RecordingIDs     map[string]uuid.UUID
 	Witness          CurrentArtistInputV1
+	// Include missing artist cards, whose later arrival can change credit names.
+	artistKeys map[string]bool
 }
 
 // CurrentArtistCalculationStart holds the detached inputs and their start order.

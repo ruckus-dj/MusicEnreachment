@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -29,32 +30,22 @@ func currentApplyCheck(check string, err error) error {
 // applyArtistCurrentEvaluationTx materializes the decision against the facts
 // at apply time, not the values or provider evidence observed by calculation.
 // The caller holds the output admission and exact source mutation fences.
-func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, observed IncomingMatchEvaluationHeader) error {
-	selected, _, err := currentAutomaticApplyDecision(observed)
-	if err != nil {
-		return currentApplyCheck("apply_decision", err)
-	}
-	input, err := readCurrentArtistCalculationInputTx(ctx, tx, observed.GroupID, []string{selected.SelectedRelease.ProviderReleaseKey})
-	switch {
-	case errors.Is(err, ErrMatchingCanonicalGraphUnavailable), errors.Is(err, ErrMatchingRecordingCardsUnavailable),
-		errors.Is(err, ErrMatchingTargetNeedsRefresh), errors.Is(err, ErrIncomingMatchingTargetInactive):
-		return currentApplyCheck("apply_live_inputs", fmt.Errorf("read current artist apply inputs: %w: %w", ErrIncomingMatchConflict, err))
-	case err != nil:
-		return currentApplyCheck("apply_live_inputs", err)
-	}
-
-	header, err := lockCurrentArtistEvaluationHeader(ctx, tx, observed.GroupID, observed.EvaluationRevision)
-	if err != nil {
-		return currentApplyCheck("apply_locked_evaluation_revision", err)
-	}
+func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput) error {
 	decision, fullEdition, err := currentAutomaticApplyDecision(header)
 	if err != nil {
 		return currentApplyCheck("apply_locked_decision", err)
 	}
-	if header.ResultKind != observed.ResultKind || *decision.SelectedRelease != *selected.SelectedRelease || header.TargetRunID != observed.TargetRunID ||
-		header.ProviderID != input.Projection.Source.ProviderID ||
-		len(input.Projection.Releases) != 1 || len(input.Materializations) != 1 {
+	index := slices.IndexFunc(input.Projection.Releases, func(release catalogdb.MatchingRelease) bool {
+		return release.ProviderKey == decision.SelectedRelease.ProviderReleaseKey
+	})
+	if index < 0 || header.ProviderID != input.Projection.Source.ProviderID || len(input.Projection.Releases) != len(input.Materializations) {
 		return matchConflict("apply_selected_release")
+	}
+	input.Projection.Releases = input.Projection.Releases[index : index+1]
+	input.Materializations = input.Materializations[index : index+1]
+	input.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(input)
+	if err != nil {
+		return err
 	}
 	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, fullEdition, input.Projection.Releases[0]) {
 		return matchConflict("apply_fallback_tracklist")
@@ -126,7 +117,7 @@ func currentAutomaticApplyDecision(header IncomingMatchEvaluationHeader) (persis
 		return decision, false, fmt.Errorf("read current artist decision: %w: %w", ErrIncomingMatchConflict, err)
 	}
 	if _, inScope := slices.BinarySearch(header.CurrentArtistInput.ReleaseIDs, decision.SelectedRelease.ProviderReleaseKey); !inScope ||
-		decision.GroupID != header.GroupID || decision.PolicyVersion != header.PolicyVersion {
+		decision.GroupID != header.GroupID {
 		return decision, false, ErrIncomingMatchConflict
 	}
 	return decision, false, nil

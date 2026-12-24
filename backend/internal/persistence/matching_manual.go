@@ -328,7 +328,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	for _, member := range currentMembers {
 		state.currentMembers[member.FileMemberID] = member
 	}
-	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, PolicyVersion: state.header.PolicyVersion, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
+	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
 	if state.header.FenceVersion == 2 {
 		if state.header.TargetRunID == uuid.Nil || len(state.header.TargetCapture) == 0 || len(state.header.TargetCaptureDigest) != sha256.Size {
 			return result, state, ErrIncomingMatchConflict

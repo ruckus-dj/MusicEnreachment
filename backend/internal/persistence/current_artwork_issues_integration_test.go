@@ -310,19 +310,19 @@ func (f currentArtworkIssueFixture) matchingDecision(apply, edition uuid.UUID) u
 	f.exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 		VALUES (?,?,'test','test','test')`, source, f.provider)
 	f.exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,'{}',1,1,?,'test','test','succeeded')`, run, run, run.String(), make([]byte, 32), source)
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}',1,1,?,'test','succeeded')`, run, run, run.String(), make([]byte, 32), source)
 	f.exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'test')`, group)
 	f.exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 		VALUES (?,?,'test',1)`, run, group)
 	f.exec(`INSERT INTO incoming_matching_generation(group_id,committed_current_artist_order) VALUES (?,1)`, group)
-	f.exec(`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,policy_version,
+	f.exec(`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,
 		provider_source_id,provider_id,provider_configuration_identity,evaluation_revision,evaluation_evidence,
 		fence_version,target_run_id,result_kind,calc_order,current_artist_input)
-		VALUES (?,'test','test',1,'test',?,?,'test','test',
+		VALUES (?,'test','test',1,?,?,'test','test',
 			jsonb_build_object('evaluation_decision',jsonb_build_object('outcome','unique',
 				'selected_release',jsonb_build_object('provider_release_key',?::text))),
-			3,?,'artist_current_v1',1,jsonb_build_object('release_ids','[]'::jsonb,'active_group_revision','test',
+			3,?,'artist_current_v1',1,jsonb_build_object('recovery',false,'release_ids','[]'::jsonb,'active_group_revision','test',
 				'target_sha256',repeat('a',64),'effective_graph_sha256',repeat('b',64)))`, group, source, f.provider, edition, run)
 	f.exec(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id,schema_version)
 		VALUES (?,?,'test',?,3)`, group, run, apply)

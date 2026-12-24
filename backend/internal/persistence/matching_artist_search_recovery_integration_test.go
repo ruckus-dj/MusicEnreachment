@@ -276,9 +276,9 @@ func TestMandatoryArtistSearchFailureSettlesOnlyFrozenDependencyPostgreSQL(t *te
 				run.exec(t, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt)
 					VALUES (?,'matching_evaluation_v1','queued','waiting_provider','{}',1)`, otherRun)
 				run.exec(t, `INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version)
+					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version)
 					SELECT ?,?,?,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,
-						provider_configuration_identity,policy_version,'queued',fence_version FROM matching_run WHERE id=?`,
+						provider_configuration_identity,'queued',fence_version FROM matching_run WHERE id=?`,
 					otherRun, otherRun, otherRun.String(), run.admission.OriginalRunID)
 				run.exec(t, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
 					otherRun, fence.OperationID, *run.operation.ProviderCacheKey)

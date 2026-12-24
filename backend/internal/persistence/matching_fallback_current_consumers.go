@@ -44,7 +44,7 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 			return scope, ErrIncomingMatchConflict
 		}
 	case "exhausted":
-		if input.TerminalInventory == nil || !validFallbackConsumerReleaseIDs(input.TerminalInventory.ReleaseIDs) {
+		if input.TerminalInventory == nil || !validMatchingReleaseIDs(input.TerminalInventory.ReleaseIDs) {
 			return scope, ErrIncomingMatchConflict
 		}
 		scope.releaseIDs = slices.Clone(input.TerminalInventory.ReleaseIDs)
@@ -61,14 +61,14 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 	if err != nil {
 		return scope, fmt.Errorf("decode current fallback selection: %w: %w", ErrIncomingMatchConflict, err)
 	}
-	if decision.GroupID != header.GroupID || decision.PolicyVersion != header.PolicyVersion ||
+	if decision.GroupID != header.GroupID ||
 		decision.SplitLeftovers && !scope.fullEdition {
 		return scope, ErrIncomingMatchConflict
 	}
 	key := decision.SelectedRelease.ProviderReleaseKey
 	var firstStage *int
 	for i, stage := range input.ScoredStages {
-		if !validFallbackConsumerReleaseIDs(stage.RankedReleaseIDs) || i > 0 && input.ScoredStages[i-1].StageIndex >= stage.StageIndex {
+		if !validMatchingReleaseIDs(stage.RankedReleaseIDs) || i > 0 && input.ScoredStages[i-1].StageIndex >= stage.StageIndex {
 			return scope, ErrIncomingMatchConflict
 		}
 		if _, ok := slices.BinarySearch(stage.RankedReleaseIDs, key); ok && firstStage == nil {
@@ -85,7 +85,7 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 	return scope, nil
 }
 
-func validFallbackConsumerReleaseIDs(ids []string) bool {
+func validMatchingReleaseIDs(ids []string) bool {
 	if ids == nil || !slices.IsSorted(ids) {
 		return false
 	}

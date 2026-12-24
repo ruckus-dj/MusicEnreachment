@@ -490,8 +490,8 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	publication := currentMatchingPublication{
-		kind: "artist_current_v1", order: 1, policy: "policy", evidence: json.RawMessage(`{}`),
-		artistWitness: json.RawMessage(`{"release_ids":[],"active_group_revision":"group-1",
+		kind: "artist_current_v1", order: 1, evidence: json.RawMessage(`{}`),
+		artistWitness: json.RawMessage(`{"recovery":false,"release_ids":[],"active_group_revision":"group-1",
 			"target_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
 			"effective_graph_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`),
 		live: CurrentArtistCalculationInput{

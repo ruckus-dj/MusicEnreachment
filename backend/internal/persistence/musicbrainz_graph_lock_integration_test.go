@@ -233,15 +233,50 @@ func TestMusicBrainzProviderWritesOnSameSourceUseEntityScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// An apply must protect even the first insertion of an absent artist,
+	// without blocking an unrelated card on the same provider source.
+	if _, err := fence.ExecContext(ctx, "SAVEPOINT apply_cards"); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockMatchingCards(ctx, fence, source.ID, proof.observed, true); err != nil {
+		t.Fatal(err)
+	}
 	independent, cancelIndependent := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelIndependent()
+	// Even groups sharing an artist can verify their inputs concurrently.
+	if err := db.RunInTx(independent, nil, func(ctx context.Context, tx bun.Tx) error {
+		return lockMatchingCards(ctx, tx, source.ID, proof.observed, true)
+	}); err != nil {
+		t.Fatalf("concurrent apply reader was blocked: %v", err)
+	}
 	if err := cache.ApplySuccessfulResponse(independent, second); err != nil {
 		t.Fatalf("unrelated response was blocked on the same source: %v", err)
 	}
 	overlapping, cancelOverlapping := context.WithTimeout(ctx, 3*time.Second)
 	defer cancelOverlapping()
-	if err := cache.ApplySuccessfulResponse(overlapping, first); err != nil {
-		t.Fatalf("overlapping response blocked: %v", err)
+	done := make(chan error, 1)
+	go func() { done <- cache.ApplySuccessfulResponse(overlapping, first) }()
+	for {
+		var blocked bool
+		if err := fence.NewRaw(`SELECT EXISTS(SELECT 1 FROM pg_locks WHERE NOT granted AND locktype='advisory' AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))`).Scan(overlapping, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("first insert bypassed matching apply: %v", err)
+		case <-overlapping.Done():
+			t.Fatal(overlapping.Err())
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if _, err := fence.ExecContext(ctx, "ROLLBACK TO SAVEPOINT apply_cards"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 	if err := proof.advance(ctx, fence); !errors.Is(err, errMusicBrainzMergeStale) {
 		t.Fatalf("stale proof accepted: %v", err)

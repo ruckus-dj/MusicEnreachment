@@ -157,7 +157,6 @@ type matchingPublisherRun struct {
 type matchingPublisherRunPlan struct {
 	Plan                  json.RawMessage `bun:"immutable_plan"`
 	GroupingEpoch         int64           `bun:"grouping_epoch"`
-	PolicyVersion         string          `bun:"policy_version"`
 	ProviderSourceID      uuid.UUID       `bun:"provider_source_id"`
 	ConfigurationIdentity string          `bun:"provider_configuration_identity"`
 	FenceVersion          int             `bun:"fence_version"`
@@ -168,7 +167,7 @@ func validateMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID uuid.U
 		return fmt.Errorf("publish matching evaluation: evaluation is missing")
 	}
 	var run matchingPublisherRunPlan
-	if err := tx.NewRaw(`SELECT immutable_plan, grouping_epoch, policy_version, provider_source_id, provider_configuration_identity, fence_version
+	if err := tx.NewRaw(`SELECT immutable_plan, grouping_epoch, provider_source_id, provider_configuration_identity, fence_version
 		FROM matching_run WHERE id=?`, runID).Scan(ctx, &run); err != nil {
 		return fmt.Errorf("publish matching evaluation: load admitted plan: %w", err)
 	}
@@ -220,7 +219,7 @@ func validateManualMatchingPlanEvaluation(ctx context.Context, tx bun.Tx, runID 
 	if err := decoder.Decode(&plan); err != nil || decoder.Decode(new(any)) != io.EOF || plan.SchemaVersion != 1 || plan.Mode != "manual_review" || plan.RequestID == uuid.Nil || plan.GroupID == uuid.Nil || plan.GroupRevision == "" || plan.Evaluation != nil && *plan.Evaluation == "" || plan.ReleaseMBID == uuid.Nil || plan.LookupID == uuid.Nil || !jsonObject(plan.Plan) || !jsonObject(plan.GroupContext) || !jsonObject(plan.SourceContext) {
 		return fmt.Errorf("publish matching evaluation: manual plan is invalid")
 	}
-	if run.FenceVersion != 1 || evaluation.ScopeVersion != 4 || evaluation.ExpectedGroupingEpoch != run.GroupingEpoch || evaluation.PolicyVersion != run.PolicyVersion || len(evaluation.Groups) != 1 || evaluation.Groups[0].GroupID != plan.GroupID || evaluation.Groups[0].GroupRevision != plan.GroupRevision || evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
+	if run.FenceVersion != 1 || evaluation.ScopeVersion != 4 || evaluation.ExpectedGroupingEpoch != run.GroupingEpoch || len(evaluation.Groups) != 1 || evaluation.Groups[0].GroupID != plan.GroupID || evaluation.Groups[0].GroupRevision != plan.GroupRevision || evaluation.Provider.ProviderSourceID != run.ProviderSourceID || evaluation.Provider.ConfigurationIdentity != run.ConfigurationIdentity {
 		return fmt.Errorf("publish matching evaluation: manual evaluation differs from admitted scope")
 	}
 	var capturedSource struct {

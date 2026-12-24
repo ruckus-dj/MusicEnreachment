@@ -28,8 +28,8 @@ func TestMatchingApplySameDeliveryRetryRecoveryPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := db.NewRaw(`INSERT INTO matching_run(id, operation_id, plan_admission_key, plan_digest, immutable_plan, grouping_revision,
-		grouping_epoch, provider_source_id, provider_configuration_identity, policy_version, state, execution_epoch)
-		SELECT ?, ?, ?, ?, '{}'::jsonb, revision, ?, ?, 'test', 'matching-rapidfuzz-v1', 'succeeded', 1
+		grouping_epoch, provider_source_id, provider_configuration_identity,  state, execution_epoch)
+		SELECT ?, ?, ?, ?, '{}'::jsonb, revision, ?, ?, 'test', 'succeeded', 1
 		FROM incoming_grouping_state WHERE singleton=true`,
 		parentID, parentID, "retry-"+parentID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.source).Exec(ctx); err != nil {
 		t.Fatal(err)

@@ -416,8 +416,8 @@
    её аудио только при строго более высоком качестве нового источника;
    в остальных случаях CURRENT не меняется.
 - Matching confidence — одно нормализованное значение `[0,1]`; accepted link
-  хранит метод решения (`automatic`/`manual`), а не confidence. Текущая текстовая
-  policy — `matching-rapidfuzz-v1`, официальный RapidFuzz C++ `token_set_ratio`
+  хранит метод решения (`automatic`/`manual`), а не confidence. Для оценки текста используется
+  официальный RapidFuzz C++ `token_set_ratio`
   через C ABI/cgo с Unicode code-point input; используются нормализация,
   транслитерация и coverage penalty. Для автоматической связи
   хранится происхождение решения (`matching` или `local_fallback`), для ручной

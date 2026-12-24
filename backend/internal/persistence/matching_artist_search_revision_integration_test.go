@@ -36,8 +36,8 @@ func TestArtistSearchRevisionExplicitGenerationPostgreSQL(t *testing.T) {
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
 			VALUES (?,'matching_evaluation_v1','queued','waiting_provider','{}')`, runID)
 		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-				grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-			VALUES (?,?,?,?,'{}',1,1,?,'artist-search-test','matching-rapidfuzz-v1','queued')`,
+				grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+			VALUES (?,?,?,?,'{}',1,1,?,'artist-search-test','queued')`,
 			runID, runID, runID.String(), make([]byte, 32), sourceID)
 		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			return createArtistSearchRevision(ctx, tx, runID)
