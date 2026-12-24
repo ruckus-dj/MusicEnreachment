@@ -81,7 +81,7 @@ func matchingAcquisitionFailureCatalogFixture(artistID string, payload []byte) (
 		Intent:   persistence.MatchingAcquisitionIntent{SchemaVersion: 2},
 		Revision: 2,
 		Phase:    persistence.MatchingAcquisitionArtistCatalogPage,
-		Input:    json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":%d}`, artistID, matchingCatalogPageSize)),
+		Input:    json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":%d}`, artistID, artistDiscographyPageSize)),
 		Output:   encoded,
 	}}
 	provider := &matchingAcquisitionProviderFixture{}

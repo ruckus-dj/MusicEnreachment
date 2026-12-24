@@ -36,15 +36,16 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 	}
 	cache := persistence.NewProviderCacheRepository(db)
 	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
-	if err := fetch.EnsureArtistDiscography(ctx, artist); err != nil {
-		t.Fatal(err)
-	}
 	config, err := registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
 	if err != nil {
+		t.Fatal(err)
+	}
+	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
+	if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)

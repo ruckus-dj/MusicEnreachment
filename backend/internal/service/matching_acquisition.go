@@ -16,8 +16,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
-const matchingCatalogPageSize = 100
-
 var ErrInvalidMatchingAcquisitionResponse = mbcatalog.ErrInvalidResponse
 
 // ErrMatchingAcquisitionProviderFailed fences the parent matching run when a
@@ -311,14 +309,14 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 			acquisitionPhase(snapshot.Revision+1, "waiting_policy", snapshot.Input, output, cursor.RequestID, cursor.CacheKey, response.Payload))
 		return changed, true, err
 	}
-	child, err := acquisition.providers.PrepareOperation(ctx, "artist_discography", id, 0, matchingCatalogPageSize, false)
+	child, err := acquisition.providers.PrepareOperation(ctx, "artist_discography", id, 0, artistDiscographyPageSize, false)
 	if err != nil {
 		return false, true, err
 	}
 	if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "artist-discography:"+id {
 		return false, true, fmt.Errorf("prepared artist discography has an invalid cache scope")
 	}
-	input, _ := json.Marshal(map[string]any{"artist_mbid": id, "offset": 0, "limit": matchingCatalogPageSize})
+	input, _ := json.Marshal(map[string]any{"artist_mbid": id, "offset": 0, "limit": artistDiscographyPageSize})
 	output, _ := json.Marshal(map[string]any{"canonical_mode": cursor.CanonicalMode, "artist_mbid": id, "artist_ref": deps.Entities[0], "next_offset": 0, "complete": false, "next_request_id": child.ID, "next_cache_key": *child.ProviderCacheKey})
 	changed, err := acquisition.repository.AdvanceMatchingAcquisitionForDelivery(ctx, acquisition.river, runID, attempt, riverJobID, claim, snapshot.Revision,
 		acquisitionPhase(snapshot.Revision+1, persistence.MatchingAcquisitionArtistCatalogPage, input, output, cursor.RequestID, cursor.CacheKey, response.Payload),
@@ -410,7 +408,7 @@ func (acquisition *MatchingAcquisitionService) advanceCatalogPage(ctx context.Co
 	}
 	if prior.CatalogCount != nil || len(prior.ReleaseIDs) != 0 ||
 		json.Unmarshal(snapshot.Input, &inputCursor) != nil || inputCursor.ArtistMBID != prior.ArtistMBID ||
-		inputCursor.Offset != 0 || inputCursor.Limit != matchingCatalogPageSize {
+		inputCursor.Offset != 0 || inputCursor.Limit != artistDiscographyPageSize {
 		return false, true, fmt.Errorf("saved matching discography cursor is invalid")
 	}
 	response, err := acquisition.acceptedArtistResponse(ctx, runID, responseRequestID, "provider_artist_release_browse", cacheKey)

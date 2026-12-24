@@ -961,10 +961,6 @@ func TestSelfHostedProviderFetchesIndependentKeysConcurrentlyPostgreSQL(t *testi
 	}
 }
 
-// Manual first publication must hand an incomplete artist discography to the
-// provider queue. This exercises the durable operation, repeated admission
-// reuse, the production worker, and the completion marker without any HTTP work
-// inside the admission request.
 func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -976,7 +972,7 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	releaseID := "44444444-4444-4444-8444-444444444444"
 	var requests atomic.Int32
 	var artistRequests atomic.Int32
-	started := make(chan struct{})
+	started := make(chan struct{}, 1)
 	release := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := strings.TrimSuffix(r.URL.Path, "/")
@@ -1034,7 +1030,11 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	for range concurrentStarts {
 		go func() {
 			<-start
-			operation, err := fetch.StartArtistDiscographyOperation(ctx, artistID)
+			operation, err := fetch.PrepareOperation(ctx, "artist_discography", artistID, 0, 100, false)
+			if err == nil {
+				args := service.ProviderFetchOperationArgs{OperationID: operation.ID, Discography: true}
+				operation, err = repo.StartOrReuseActiveProviderOperation(ctx, operation, client, args)
+			}
 			starts <- startedOperation{operation: operation, err: err}
 		}()
 	}
@@ -1077,9 +1077,11 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	if completed.ProviderSourceID == nil || completed.ProviderConfigurationIdentity == nil {
 		t.Fatal("discography operation lost its provider identity")
 	}
-	complete, err := cache.IsArtistDiscographyComplete(ctx, *completed.ProviderSourceID, *completed.ProviderConfigurationIdentity, artistID)
-	if err != nil || !complete {
-		t.Fatalf("artist discography completion = %v, %v; want complete", complete, err)
+	snapshot, err := cache.ReadArtistDiscography(ctx, persistence.ArtistDiscographyKey{
+		ProviderSourceID: *completed.ProviderSourceID, ConfigurationIdentity: *completed.ProviderConfigurationIdentity, ArtistMBID: artistID,
+	})
+	if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != releaseID {
+		t.Fatalf("completed artist discography = %+v, %v; want release %s", snapshot, err, releaseID)
 	}
 	if requests.Load() != 1 {
 		t.Fatalf("discography HTTP requests = %d, want exactly one accepted page", requests.Load())

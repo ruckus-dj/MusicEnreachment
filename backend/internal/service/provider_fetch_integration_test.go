@@ -179,18 +179,14 @@ func TestArtistDiscographyCompletionRollsBackOnCardEnqueueFailurePostgreSQL(t *t
 	cache := persistence.NewProviderCacheRepository(db)
 	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache).
 		WithDurableOperations(nil, failingArtistCardInserter{})
-	if err := fetch.EnsureArtistDiscography(ctx, artist); err == nil || !strings.Contains(err.Error(), "queue unavailable") {
+	source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}
+	if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err == nil || !strings.Contains(err.Error(), "queue unavailable") {
 		t.Fatalf("failed card enqueue must fail discography completion: %v", err)
 	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
 	if snapshot, err := cache.ReadArtistDiscography(ctx, key); err != nil || snapshot != nil {
 		t.Fatalf("completion survived a failed enqueue: %v, %v", snapshot, err)
 	}
@@ -200,7 +196,7 @@ func TestArtistDiscographyCompletionRollsBackOnCardEnqueueFailurePostgreSQL(t *t
 	}
 	fetch.WithDurableOperations(nil, client)
 	for range 2 {
-		if err := fetch.EnsureArtistDiscography(ctx, artist); err != nil {
+		if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err != nil {
 			t.Fatalf("retry discography completion with working queue: %v", err)
 		}
 	}

@@ -54,7 +54,7 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 	for _, candidate := range candidates {
 		kind, limit := candidate.Kind+"_lookup", 0
 		if candidate.Kind == "artist_discography" {
-			kind, limit = "artist_discography", 100
+			kind, limit = "artist_discography", artistDiscographyPageSize
 		}
 		operation, err := sweep.fetch.PrepareOperation(ctx, kind, candidate.MBID, 0, limit, false)
 		if err != nil {

@@ -349,64 +349,6 @@ func confirmArtistDiscographyOwner(ctx context.Context, tx bun.Tx, sourceID uuid
 	return nil
 }
 
-// IsArtistDiscographyComplete reads the completion marker fenced by the current
-// saved MusicBrainz configuration. It performs no refresh.
-func (repository *ProviderCacheRepository) IsArtistDiscographyComplete(ctx context.Context, sourceID uuid.UUID, configurationIdentity, artistMBID string) (bool, error) {
-	artist, err := canonicalArtistMBID(artistMBID)
-	if err != nil {
-		return false, fmt.Errorf("read artist discography completion: %w", err)
-	}
-	if sourceID == uuid.Nil || configurationIdentity == "" {
-		return false, fmt.Errorf("read artist discography completion: source and configuration identity are required")
-	}
-	var complete bool
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var identity string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
-			return fmt.Errorf("read artist discography completion: read current configuration: %w", err)
-		}
-		if identity != configurationIdentity {
-			return nil
-		}
-		return tx.NewRaw(`SELECT EXISTS(
-			SELECT 1 FROM provider_artist_discography completion
-			JOIN provider_source source ON source.id=completion.provider_source_id AND source.provider_id=completion.provider_id
-			WHERE completion.provider_source_id=? AND completion.configuration_identity=?
-				AND completion.artist_mbid=? AND source.configuration_identity=completion.configuration_identity
-				AND completion.release_mbids IS NOT NULL AND completion.content_revision IS NOT NULL)`,
-			sourceID, configurationIdentity, artist).Scan(ctx, &complete)
-	})
-	if err != nil {
-		return false, fmt.Errorf("read artist discography completion: %w", err)
-	}
-	return complete, nil
-}
-
-// IsArtistDiscographyCompleteForOwner checks an existing marker only for the
-// currently active delivery; a stale worker must not advance the handoff.
-func (repository *ProviderCacheRepository) IsArtistDiscographyCompleteForOwner(ctx context.Context, owner ArtistDiscographyOwner, sourceID uuid.UUID, identity, artist string) (bool, error) {
-	var complete bool
-	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		var current string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &current); err != nil {
-			return err
-		}
-		if current != identity {
-			return errors.New("artist discography: configuration changed")
-		}
-		if err := observeArtistDiscographyOwner(ctx, tx, owner, sourceID, identity, artist); err != nil {
-			return err
-		}
-		return tx.NewRaw(`SELECT EXISTS(
-			SELECT 1 FROM provider_artist_discography completion
-			JOIN provider_source source ON source.id=completion.provider_source_id AND source.provider_id=completion.provider_id
-			WHERE completion.provider_source_id=? AND completion.configuration_identity=? AND completion.artist_mbid=?
-			AND source.configuration_identity=completion.configuration_identity
-			AND completion.release_mbids IS NOT NULL AND completion.content_revision IS NOT NULL)`, sourceID, identity, artist).Scan(ctx, &complete)
-	})
-	return complete, err
-}
-
 func (repository *ProviderCacheRepository) EnqueueArtistCardForDiscographyOwner(ctx context.Context, client RiverInserter, args MusicBrainzArtistCardArgs, owner ArtistDiscographyOwner) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
