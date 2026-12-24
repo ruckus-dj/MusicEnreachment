@@ -42,7 +42,7 @@ func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testi
 
 	// Recording credits and ISRCs require an accepted direct lookup.
 	cache := persistence.NewProviderCacheRepository(db)
-	acceptFixtureRecording(t, cache, fixture)
+	acceptFixtureRecording(t, cache, fixture.source, "Fixture Track")
 	fence := fixture.evaluation(nil).Provider
 	current, err := cache.GetMusicBrainzMatchingSnapshot(ctx, fence.Endpoint, fence.ConfigurationIdentity, fixture.releaseKeys,
 		[]string{"release-lookup:" + fixture.releaseKeys[0], "release-lookup:" + fixture.releaseKeys[1]})

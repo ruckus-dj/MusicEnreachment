@@ -21,6 +21,7 @@ type firstPublicationProviderFacts struct {
 	ReleaseTitle, TrackTitle, RecordingTitle string
 	ReleaseCredits, PositionCredits          []librarymetadata.ArtistCredit
 	PositionOverride                         bool
+	LocalExternalRecording                   bool
 	ReleaseFields                            map[string]librarymetadata.FieldValue
 	PositionFields                           map[string]librarymetadata.FieldValue
 	ReleaseID                                *uuid.UUID
@@ -473,8 +474,8 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		facts.DiscNumber = firstPublicationIntPointer(edge.Medium + 1)
 		facts.TrackTotal, facts.DiscTotal = &edge.TrackTotal, &edge.DiscTotal
 		facts.TrackTitle = edge.Title
-		facts.RecordingTitle = edge.RecordingTitle
 		if edge.ProviderID == localProviderID {
+			facts.RecordingTitle = edge.RecordingTitle
 			err = tx.NewRaw(`SELECT b.local_artist_id::text AS artist_id,
         CASE WHEN a.provider_id=(SELECT id FROM provider WHERE code='musicbrainz') THEN a.provider_key END AS mbid,c.item->>'credit_name' AS credit_name,c.item->>'join_phrase' AS join_phrase
 				FROM jsonb_array_elements(?::jsonb->'credits') WITH ORDINALITY c(item,ord)
@@ -488,6 +489,10 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 			fields, evidence, found, err := firstPublicationAcceptedMBEntity(ctx, tx, edge.ProviderID, edge.ProviderKey, "recording")
 			if err != nil {
 				return nil, err
+			}
+			facts.LocalExternalRecording = true
+			if found && hasProviderFieldEvidence(evidence, "title") {
+				facts.RecordingTitle = jsonString(fields["title"])
 			}
 			if found && hasProviderFieldEvidence(evidence, "artist-credit") {
 				facts.PositionCredits, err = firstPublicationMusicBrainzCredits(ctx, tx, edge.ProviderID, fields["artist-credit"])

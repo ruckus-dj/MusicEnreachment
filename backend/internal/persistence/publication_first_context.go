@@ -328,7 +328,14 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if result.MetadataEdition == "" {
 		result.FirstPositionTitle = resolveFirstPublicationPositionTitle(result.Metadata, track.Metadata, track.Title, recordingTitle)
 	} else {
-		result.FirstPositionTitle = resolveEditionPositionTitle(result.Metadata, manualTitle, facts.TrackTitle != "", track.Title, facts.RecordingTitle)
+		title := resolveEditionPositionTitle(result.Metadata, manualTitle, facts.TrackTitle != "", track.Title, facts.RecordingTitle)
+		// ProjectTags requires a title before it applies the desired fields.
+		if facts.LocalExternalRecording && strings.TrimSpace(title.Baseline) == "" && title.Desired != nil &&
+			title.Desired.State == librarymetadata.StateValue && title.Desired.Authority == librarymetadata.AuthorityManual {
+			title.Baseline = firstPublicationStringValue(title.Desired.Value)
+			result.TemplateTokens["TRACK_NAME"] = title.Baseline
+		}
+		result.FirstPositionTitle = title
 	}
 	if err := resolveFirstPublicationArtistCredits(ctx, tx, result, releaseEnv, positionEnv, track.Metadata, position.RecordingID); err != nil {
 		return err
@@ -719,14 +726,6 @@ func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, rel
 		if err != nil {
 			return nil, err
 		}
-		for index := range result.Artists {
-			var localArtistID uuid.UUID
-			if err := tx.NewRaw(`SELECT local_artist_id FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, localProviderID, result.Artists[index].ID).Scan(ctx, &localArtistID); err == nil {
-				result.Artists[index].LocalArtistID = &localArtistID
-			} else if !errors.Is(err, sql.ErrNoRows) {
-				return nil, fmt.Errorf("read Local provider artist binding: %w", err)
-			}
-		}
 	}
 	encoded, err := json.Marshal(struct {
 		ReleaseID uuid.UUID
@@ -805,12 +804,16 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 	artists := make([]firstPublicationLinkedProviderArtist, 0, len(credits))
 	for _, artistID := range credits {
 		var artist struct {
-			ID          uuid.UUID       `bun:"id,type:uuid"`
-			ProviderID  uuid.UUID       `bun:"provider_id,type:uuid"`
-			ProviderKey string          `bun:"provider_key"`
-			Metadata    json.RawMessage `bun:"metadata,type:jsonb"`
+			ID            uuid.UUID       `bun:"id,type:uuid"`
+			ProviderID    uuid.UUID       `bun:"provider_id,type:uuid"`
+			ProviderKey   string          `bun:"provider_key"`
+			Metadata      json.RawMessage `bun:"metadata,type:jsonb"`
+			LocalArtistID *uuid.UUID      `bun:"local_artist_id,type:uuid"`
 		}
-		query := `SELECT id,provider_id,provider_key,metadata FROM provider_artist WHERE id=?`
+		query := `SELECT a.id,a.provider_id,a.provider_key,a.metadata,b.local_artist_id
+			FROM provider_artist a
+			LEFT JOIN provider_local_artist b ON b.provider_id=a.provider_id AND b.provider_artist_id=a.id
+			WHERE a.id=?`
 		if err := tx.NewRaw(query, artistID).Scan(ctx, &artist); err != nil {
 			return nil, nil, fmt.Errorf("read linked recording artist: %w", err)
 		}
@@ -834,7 +837,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		if err != nil {
 			return nil, nil, fmt.Errorf("read linked recording artist genres: %w", err)
 		}
-		linkedArtist := firstPublicationLinkedProviderArtist{ID: artist.ID, Genres: artistGenres}
+		linkedArtist := firstPublicationLinkedProviderArtist{ID: artist.ID, LocalArtistID: artist.LocalArtistID, Genres: artistGenres}
 		if artistProviderCode == "musicbrainz" {
 			if mbid, parseErr := uuid.Parse(artist.ProviderKey); parseErr == nil && mbid != uuid.Nil {
 				value := mbid.String()
