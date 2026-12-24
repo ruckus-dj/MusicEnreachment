@@ -57,8 +57,19 @@ type decision struct {
 }
 
 func main() {
-	if len(os.Args) == 2 && os.Args[1] == "--experiment" {
-		os.Exit(runExperiment(os.Stdin, os.Stdout))
+	if len(os.Args) == 2 {
+		switch os.Args[1] {
+		case "--seal-a":
+			os.Exit(runSeal(os.Stdin, os.Stdout))
+		case "--freeze":
+			os.Exit(runFreeze(os.Stdin, os.Stdout))
+		case "--compare":
+			os.Exit(runComparison(os.Stdin, os.Stdout))
+		case "--compare-local":
+			os.Exit(compareBatch(os.Stdin, os.Stdout, true))
+		case "--experiment":
+			os.Exit(runExperiment(os.Stdin, os.Stdout))
+		}
 	}
 	selfCheck := len(os.Args) == 2 && os.Args[1] == "--self-check"
 	conflicts := len(os.Args) == 2 && os.Args[1] == "--apply-conflicts"
@@ -68,7 +79,7 @@ func main() {
 	full := len(os.Args) == 2 && os.Args[1] == "--recovery-full"
 	live := full || len(os.Args) == 2 && os.Args[1] == "--recovery-live"
 	if len(os.Args) != 1 && !albumFirst && !compilations && !recovery && !live && !conflicts && !selfCheck {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--experiment | --self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--seal-a | --freeze | --compare | --compare-local | --experiment | --self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")
