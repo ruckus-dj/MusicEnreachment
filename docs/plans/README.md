@@ -19,7 +19,7 @@
 ## Текущий статус
 
 - [План 20. Предметная модель, провайдеры и сопоставление](to-decompose/20-domain-and-matching.md)
-  — проект на согласовании, не начат. [Журнал решений](to-decompose/domain-and-matching.md).
+  — в работе. [Проверка реализации](../reports/20-review-1673288a.md) · [Журнал решений](to-decompose/domain-and-matching.md).
   Не заменяет приёмку плана 19.
 
 - [План 19. Входящие и поиск пропущенных изданий MusicBrainz](todo/19-incoming-matching-recovery.md)
