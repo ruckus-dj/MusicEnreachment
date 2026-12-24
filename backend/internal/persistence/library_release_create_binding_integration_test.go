@@ -103,7 +103,7 @@ func TestStandaloneReleaseRechecksOnlyChangedSharedBindingsPostgreSQL(t *testing
 	}
 	seed := create(request).Positions[0]
 	sharedRecording := addProviderRecording()
-	exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','test')`), provider.ID, sharedRecording.ProviderRecordingID, *seed.RecordingID)
+	exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','matching')`), provider.ID, sharedRecording.ProviderRecordingID, *seed.RecordingID)
 	request.NewRecordings = nil
 	request.Media[0].Positions[0].RecordingRef = sharedRecording
 	request.Media[0].Positions = append(request.Media[0].Positions, persistence.LibraryReleaseCreatePosition{

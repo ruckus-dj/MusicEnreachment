@@ -189,7 +189,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return err
 		}
 		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
-			capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion,
+			capture, grouping.Revision, pairThreshold,
 		)
 		if err != nil {
 			return fmt.Errorf("automatic artist matching admission: freeze layout target: %w", err)
@@ -245,7 +245,6 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Version           int                           `json:"version"`
 			Capture           json.RawMessage               `json:"target_capture"`
 			CaptureDigest     string                        `json:"target_capture_digest"`
-			LayoutPolicy      string                        `json:"layout_policy"`
 			PairThreshold     string                        `json:"pair_threshold"`
 			Corrections       []matchingLayoutTargetCapture `json:"tag_encoding"`
 			Policy            string                        `json:"policy_version"`
@@ -256,7 +255,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Endpoint          string                        `json:"provider_endpoint"`
 			Configuration     string                        `json:"provider_configuration_identity"`
 			RequestGeneration int64                         `json:"request_generation,omitempty"`
-		}{3, captureBytes, targetDigest, layoutEvidence.PolicyVersion, layoutEvidence.PairThreshold, layoutEvidence.Captures,
+		}{3, captureBytes, targetDigest, layoutEvidence.PairThreshold, layoutEvidence.Captures,
 			admission.PolicyVersion, admission.ArtistQueryPlanVersion, descriptor,
 			*admission.Provider.Operation.ProviderSourceID, *admission.Provider.Operation.ProviderID, admission.Provider.Operation.ProviderEndpoint,
 			*admission.Provider.Operation.ProviderConfigurationIdentity, admission.RequestGeneration}

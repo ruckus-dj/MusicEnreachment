@@ -142,7 +142,7 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 		t.Fatalf("read automatic fallback admission: exists=%v err=%v", exists, err)
 	}
 	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(acquisition.Intent.LayoutTarget,
-		acquisition.Intent.Targets[0].GroupID, persistence.MatchingLayoutPolicyVersion)
+		acquisition.Intent.Targets[0].GroupID)
 	if err != nil || threshold != 0.70 || len(captures) != 1 || captures[0].WorkID != acquisition.Intent.CapturedMembers[0].WorkID {
 		t.Fatalf("admission did not freeze the layout source and threshold: captures=%d threshold=%g err=%v", len(captures), threshold, err)
 	}

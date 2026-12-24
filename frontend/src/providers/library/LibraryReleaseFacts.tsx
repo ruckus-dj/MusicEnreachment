@@ -163,7 +163,7 @@ export function positionSourceItems(
     authority: {
       decision: source.decision_method,
       compatible: source.compatible,
-      policy: source.policy_version ?? "",
+      decisionOrigin: source.decision_origin ?? "",
       locations: (source.locations ?? []).map((location) => ({
         id: location.location_id,
         path: location.relative_path,

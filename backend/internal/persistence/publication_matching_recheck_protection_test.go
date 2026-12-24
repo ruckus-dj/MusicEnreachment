@@ -99,7 +99,7 @@ func TestMatchingRecheckProtectionPostgreSQL(t *testing.T) {
 		{
 			name: "provider binding changes",
 			mutate: func(t *testing.T, tx bun.Tx) {
-				exec(t, tx, `UPDATE provider_local_release SET method='automatic',policy_version='changed'
+				exec(t, tx, `UPDATE provider_local_release SET method='automatic',decision_origin='matching'
 					WHERE local_release_id=?`, fixture.release)
 				exec(t, tx, `DELETE FROM provider_local_track
 					WHERE local_track_id=(SELECT track_id FROM release_track WHERE id=?)`, fixture.position)

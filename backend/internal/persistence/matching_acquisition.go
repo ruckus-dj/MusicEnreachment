@@ -614,8 +614,7 @@ func validateMatchingAcquisitionLayoutTarget(intent MatchingAcquisitionIntent, l
 		evidence.Target.SchemaVersion != 2 ||
 		evidence.Target.GroupID != intent.Targets[0].GroupID ||
 		evidence.Target.GroupRevision != intent.Targets[0].Revision ||
-		evidence.GroupingRevision != intent.GroupingEpoch ||
-		evidence.PolicyVersion != MatchingLayoutPolicyVersion {
+		evidence.GroupingRevision != intent.GroupingEpoch {
 		return fmt.Errorf("saved layout target differs from its group snapshot")
 	}
 	targetBytes, err := json.Marshal(evidence.Target)

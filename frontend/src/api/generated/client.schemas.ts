@@ -2113,11 +2113,11 @@ export interface LibrarySourceLocationResponse {
 export interface LibraryTrackSourceResponse {
   compatible: boolean;
   decision_method: string;
+  decision_origin?: string;
   /** @nullable */
   locations: LibrarySourceLocationResponse[] | null;
   media_variant_id: string;
   metadata: unknown;
-  policy_version?: string;
   selected: boolean;
 }
 

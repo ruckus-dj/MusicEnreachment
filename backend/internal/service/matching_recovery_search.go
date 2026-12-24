@@ -40,7 +40,7 @@ func SelectRecoveryLayout(
 	snapshots []persistence.ProviderMatchingSnapshot,
 ) (MatchingLayoutStage, []MatchingInput, error) {
 	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(
-		input.Intent.LayoutTarget, input.Group.ID, MatchingLayoutPolicyVersion,
+		input.Intent.LayoutTarget, input.Group.ID,
 	)
 	if err != nil {
 		return MatchingLayoutStage{}, nil, err

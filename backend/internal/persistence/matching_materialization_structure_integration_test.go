@@ -79,7 +79,7 @@ func TestMatchingReleaseWithoutMaterializableCreditRollsBackPostgreSQL(t *testin
 		// the release's requirement for an actual saved artist edge.
 		credits := []acceptedArtistCredit{{ProviderKey: uuid.NewString()}}
 		return materializeMatchingArtistCredits(ctx, tx, uuid.New(), uuid.New(), releaseID,
-			"release_artist", credits, "test-policy", "", false, nil)
+			"release_artist", credits, "matching", "", false, nil)
 	})
 	if !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("materialize release without usable credits: %v", err)

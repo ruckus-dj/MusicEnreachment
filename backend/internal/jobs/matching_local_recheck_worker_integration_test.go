@@ -1342,7 +1342,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 		SELECT ?,id,?,'Fixture Artist' FROM provider WHERE code='musicbrainz' RETURNING id,provider_id,binding_provider_key
 	), binding_destination AS (
 		SELECT artist.provider_id,artist.id AS entity_id,credit.artist_id AS local_id,'manual'::text AS method,
-			NULL::text AS policy_version,artist.binding_provider_key FROM artist
+			NULL::text AS decision_origin,artist.binding_provider_key FROM artist
 		JOIN release_artist credit ON credit.release_id=? AND credit.position=0
 	)`),
 		providerArtistID, artistMBID, album.ReleaseID).Exec(ctx)
@@ -1376,10 +1376,10 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	var associationID uuid.UUID
 	var metadataID *uuid.UUID
 	var selected bool
-	var policy string
-	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.policy_version FROM track_source source
+	var origin string
+	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.decision_origin FROM track_source source
 		JOIN release_track position ON position.track_id=source.track_id WHERE position.id=? AND source.decision_method='automatic'`, pos).
-		Scan(ctx, &associationID, &metadataID, &selected, &policy); err != nil {
+		Scan(ctx, &associationID, &metadataID, &selected, &origin); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL WHERE id=?`, associationID); err != nil {
@@ -1478,9 +1478,9 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 			t.Fatal(err)
 		}
 	}
-	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, policy, oldJobID)
+	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, origin, oldJobID)
 	assertManualSettlement(lyricsDecision)
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',policy_version=NULL WHERE id=?`, metadataID, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, metadataID, associationID); err != nil {
 		t.Fatal(err)
 	}
 	assertReconsider(lyricsDecision) // The position now requires source review, not lyrics review.
@@ -1499,7 +1499,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		pos, album.OutputEpoch).Scan(ctx, &preserved); err != nil || preserved != published {
 		t.Fatalf("manual reconsideration altered the published generation: %s, %v", preserved, err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=?,decision_method='automatic',policy_version=? WHERE id=?`, selected, policy, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=?,decision_method='automatic',decision_origin=? WHERE id=?`, selected, origin, associationID); err != nil {
 		t.Fatal(err)
 	}
 	assertReconsider(sourceDecision)

@@ -33,7 +33,7 @@ type CurrentFallbackLayout struct {
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
-		Layout: MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: input.Target.PairThreshold,
+		Layout: MatchingLayoutStage{PairThreshold: input.Target.PairThreshold,
 			Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}},
 	}
 	if err := ctx.Err(); err != nil {

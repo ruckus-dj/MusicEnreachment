@@ -199,7 +199,7 @@ func (repository *IncomingMatchCandidateRepository) applyCurrentMatchingEvaluati
 		return ErrIncomingMatchConflict
 	}
 	bindings := make(matchingBindingChanges)
-	positions, err := applyPersistedMatchingDecision(ctx, tx, repository.riverInserter, group, decision, fence, header.PolicyVersion, bindings, capturedMetadata)
+	positions, err := applyPersistedMatchingDecision(ctx, tx, repository.riverInserter, group, decision, fence, bindings, capturedMetadata)
 	if err != nil {
 		return err
 	}
@@ -400,18 +400,25 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 	return decision, nil
 }
 
+// Decision origins distinguish Local fallback and its subsequent recheck
+// from other automatic matches, even when both bind the same provider.
+const (
+	DecisionOriginMatching      = "matching"
+	DecisionOriginLocalFallback = "local_fallback"
+)
+
 // applyPersistedMatchingDecision materializes one persisted unique decision and
 // returns the release positions whose publication inputs it changed.
-func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, bindings matchingBindingChanges, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
-	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, policy, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int, _ bool) error {
-		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, policy, capturedMetadata)
+func applyPersistedMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, bindings matchingBindingChanges, capturedMetadata ...map[uuid.UUID]capturedMatchingSourceMetadata) ([]uuid.UUID, error) {
+	return materializeMatchingDecision(ctx, tx, client, group, decision, fence, DecisionOriginMatching, nil, func(member IncomingMatchMemberFence, _, localTrackID uuid.UUID, _, _ int, _ bool) error {
+		return attachMatchingDecisionSources(ctx, tx, member, localTrackID, DecisionOriginMatching, capturedMetadata)
 	}, bindings, false)
 }
 
 type matchingPositionMaterialized func(member IncomingMatchMemberFence, releaseID, trackID uuid.UUID, medium, position int, trackCreated bool) error
 
-func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, policy string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized, bindings matchingBindingChanges, snapshotBindings bool) ([]uuid.UUID, error) {
-	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings, snapshotBindings: snapshotBindings}
+func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverInserter, group IncomingMatchGroupEvaluation, decision persistedMatchingDecision, fence IncomingMatchProviderFence, origin string, onRelease func(uuid.UUID, bool) error, onPosition matchingPositionMaterialized, bindings matchingBindingChanges, snapshotBindings bool) ([]uuid.UUID, error) {
+	authority := materializationAuthority{method: "automatic", decisionOrigin: &origin, bindings: bindings, snapshotBindings: snapshotBindings}
 	if len(decision.Assignments) != len(group.Members) {
 		return nil, fmt.Errorf("apply matching evaluation: assignments do not cover every group member")
 	}
@@ -464,7 +471,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		if err != nil {
 			return nil, err
 		}
-		if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localReleaseID, "release_artist", credits, policy, fence.AcceptedProjectionRevision, false, bindings); err != nil {
+		if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localReleaseID, "release_artist", credits, origin, fence.AcceptedProjectionRevision, false, bindings); err != nil {
 			return nil, err
 		}
 	} else {
@@ -567,7 +574,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 					return nil, err
 				}
 			}
-			if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localRecordingID, "recording_artist", recordingCredits, policy, fence.AcceptedProjectionRevision, false, bindings); err != nil {
+			if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localRecordingID, "recording_artist", recordingCredits, origin, fence.AcceptedProjectionRevision, false, bindings); err != nil {
 				return nil, err
 			}
 		} else if err := reactivateProviderArtistCredits(ctx, tx, fence.ProviderID, recordingCredits); err != nil {
@@ -594,7 +601,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 					return nil, err
 				}
 			}
-			if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localTrackID, "track_artist", credits, policy, fence.AcceptedProjectionRevision, false, bindings); err != nil {
+			if err := materializeMatchingArtistCredits(ctx, tx, fence.ProviderID, fence.ProviderSourceID, localTrackID, "track_artist", credits, origin, fence.AcceptedProjectionRevision, false, bindings); err != nil {
 				return nil, err
 			}
 			origin := artistCreditOriginRecordingFallback
@@ -621,7 +628,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 	return positions, nil
 }
 
-func attachMatchingDecisionSources(ctx context.Context, tx bun.Tx, member IncomingMatchMemberFence, localTrackID uuid.UUID, policy string, capturedMetadata []map[uuid.UUID]capturedMatchingSourceMetadata) error {
+func attachMatchingDecisionSources(ctx context.Context, tx bun.Tx, member IncomingMatchMemberFence, localTrackID uuid.UUID, origin string, capturedMetadata []map[uuid.UUID]capturedMatchingSourceMetadata) error {
 	var variants []uuid.UUID
 	if err := tx.NewRaw(`SELECT DISTINCT media_variant_id FROM source_work_variant_identity WHERE work_id=? ORDER BY media_variant_id`, member.WorkID).Scan(ctx, &variants); err != nil {
 		return fmt.Errorf("apply matching evaluation: read source work identity: %w", err)
@@ -641,7 +648,7 @@ func attachMatchingDecisionSources(ctx context.Context, tx bun.Tx, member Incomi
 		metadataResultID = captured.ResultID
 	}
 	for _, variantID := range variants {
-		if err := attachAutomaticTrackSource(ctx, tx, localTrackID, variantID, policy, metadataResultID); err != nil {
+		if err := attachAutomaticTrackSource(ctx, tx, localTrackID, variantID, origin, metadataResultID); err != nil {
 			return err
 		}
 	}
@@ -722,8 +729,8 @@ func requestMatchingApplyPublicationReconciliation(ctx context.Context, tx bun.T
 }
 
 type materializationAuthority struct {
-	method        string
-	policyVersion *string
+	method         string
+	decisionOrigin *string
 	// Only Local catalog materialization may reuse manual bindings without
 	// taking ownership. This does not relax the track_source authority check.
 	reuseManualLocalCatalog bool
@@ -858,7 +865,7 @@ func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerRele
 	err := tx.NewRaw(`SELECT local_release_id, method FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`+authority.bindingReadSuffix(), providerID, providerReleaseID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
-			if _, err := tx.NewRaw(`UPDATE provider_local_release SET method='manual', policy_version=NULL WHERE provider_id=? AND provider_release_id=?`, providerID, providerReleaseID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_local_release SET method='manual', decision_origin=NULL WHERE provider_id=? AND provider_release_id=?`, providerID, providerReleaseID).Exec(ctx); err != nil {
 				return uuid.Nil, false, fmt.Errorf("apply matching evaluation: promote local release mapping: %w", err)
 			}
 			if err := notifyProviderLocalBindings(ctx, tx, "release", localID); err != nil {
@@ -877,7 +884,7 @@ func ensureLocalRelease(ctx context.Context, tx bun.Tx, providerID, providerRele
 	if err := insertLocalCatalogOwner(ctx, tx, "local_release", localID, `INSERT INTO local_release(id,title) VALUES (?,?)`, localID, title); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: create local release: %w", err)
 	}
-	if err := insertMatchingBinding(ctx, tx, "release", providerID, providerReleaseID, localID, authority.method, authority.policyVersion); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "release", providerID, providerReleaseID, localID, authority.method, authority.decisionOrigin); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider release: %w", err)
 	}
 	authority.bindings.add("release", providerID, localID, providerReleaseID)
@@ -987,7 +994,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	err = tx.NewRaw(`SELECT local_track_id, method FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`+authority.bindingReadSuffix(), providerID, providerTrackID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
-			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual', policy_version=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual', decision_origin=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
 				return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: promote local track mapping: %w", err)
 			}
 			authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1014,7 +1021,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", recordingID, `INSERT INTO local_recording(id,title) VALUES (?,?)`, recordingID, recordingTitle); err != nil {
 			return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: create local recording: %w", err)
 		}
-		if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, recordingID, authority.method, authority.policyVersion); err != nil {
+		if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, recordingID, authority.method, authority.decisionOrigin); err != nil {
 			return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider recording: %w", err)
 		}
 		authority.bindings.add("recording", providerID, recordingID, providerRecordingID)
@@ -1030,7 +1037,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	if err := insertLocalCatalogOwner(ctx, tx, "local_track", localID, `INSERT INTO local_track(id,title) VALUES (?,?)`, localID, trackTitle); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: create local track: %w", err)
 	}
-	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.policyVersion); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.decisionOrigin); err != nil {
 		return uuid.Nil, uuid.Nil, false, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
 	authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1059,7 +1066,7 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	err := tx.NewRaw(`SELECT local_track_id,method FROM provider_local_track WHERE provider_id=? AND provider_track_id=? FOR UPDATE`, providerID, providerTrackID).Scan(ctx, &localID, &method)
 	if err == nil {
 		if method == "automatic" && authority.method == "manual" {
-			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(`UPDATE provider_local_track SET method='manual',decision_origin=NULL WHERE provider_id=? AND provider_track_id=?`, providerID, providerTrackID).Exec(ctx); err != nil {
 				return uuid.Nil, false, fmt.Errorf("apply matching evaluation: promote local track mapping: %w", err)
 			}
 			authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1075,7 +1082,7 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 	if err := insertLocalCatalogOwner(ctx, tx, "local_track", localID, `INSERT INTO local_track(id,title) VALUES (?,?)`, localID, title); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: create local track: %w", err)
 	}
-	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.policyVersion); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "track", providerID, providerTrackID, localID, authority.method, authority.decisionOrigin); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching evaluation: map provider track: %w", err)
 	}
 	authority.bindings.add("track", providerID, localID, providerTrackID)
@@ -1104,7 +1111,7 @@ func ensureManualRecordingAuthority(ctx context.Context, tx bun.Tx, providerID, 
 		return nil
 	}
 	if method == "automatic" && authority.method == "manual" {
-		if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',policy_version=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`UPDATE provider_local_recording SET method='manual',decision_origin=NULL WHERE provider_id=? AND provider_recording_id=?`, providerID, providerRecordingID).Exec(ctx); err != nil {
 			return err
 		}
 		if err := notifyProviderLocalBindings(ctx, tx, "recording", localID); err != nil {
@@ -1363,7 +1370,7 @@ func recordingProviderKey(ctx context.Context, tx bun.Tx, providerID, recordingI
 	return key
 }
 
-func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID, sourceID, parentID uuid.UUID, relation string, credits []acceptedArtistCredit, policy, projectionRevision string, manual bool, bindings matchingBindingChanges) error {
+func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID, sourceID, parentID uuid.UUID, relation string, credits []acceptedArtistCredit, origin, projectionRevision string, manual bool, bindings matchingBindingChanges) error {
 	parentColumn := map[string]string{"release_artist": "release_id", "recording_artist": "recording_id", "track_artist": "track_id"}[relation]
 	if parentColumn == "" {
 		return fmt.Errorf("apply matching evaluation: invalid artist relation")
@@ -1434,7 +1441,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 			}
 			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{provenanceKey: map[string]any{
 				"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID,
-				"projection_revision": projectionRevision, "policy_version": policy,
+				"projection_revision": projectionRevision, "decision_origin": optionalOrigin(origin, manual),
 				"source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{nameField: nameEvidence},
 				"name_source":               nameField,
 				"provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{nameField}},
@@ -1445,7 +1452,7 @@ func materializeMatchingArtistCredits(ctx context.Context, tx bun.Tx, providerID
 			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, artistID, acceptedName, string(provenance)); err != nil {
 				return fmt.Errorf("apply matching evaluation: create local artist: %w", err)
 			}
-			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, mappingMethod, optionalPolicy(policy, manual)); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, mappingMethod, optionalOrigin(origin, manual)); err != nil {
 				return fmt.Errorf("apply matching evaluation: map provider artist: %w", err)
 			}
 			bindings.add("artist", providerID, artistID, providerArtistID)
@@ -1478,15 +1485,15 @@ func requireMatchingReleaseArtist(ctx context.Context, tx bun.Tx, releaseID uuid
 	return nil
 }
 
-func optionalPolicy(policy string, manual bool) any {
+func optionalOrigin(origin string, manual bool) any {
 	if manual {
 		return nil
 	}
-	return policy
+	return origin
 }
 
-func attachAutomaticTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.UUID, policy string, metadataResultID ...*uuid.UUID) error {
-	return attachTrackSource(ctx, tx, trackID, variantID, materializationAuthority{method: "automatic", policyVersion: &policy}, metadataResultID...)
+func attachAutomaticTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.UUID, origin string, metadataResultID ...*uuid.UUID) error {
+	return attachTrackSource(ctx, tx, trackID, variantID, materializationAuthority{method: "automatic", decisionOrigin: &origin}, metadataResultID...)
 }
 
 func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.UUID, authority materializationAuthority, metadataResultID ...*uuid.UUID) error {
@@ -1514,7 +1521,7 @@ func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.U
 	for _, source := range existing {
 		if source.TrackID == trackID {
 			if source.Method == "automatic" && authority.method == "manual" {
-				if _, err := trackSourceWrite(tx, `UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE track_id=? AND media_variant_id=? AND decision_method='automatic'`, trackID, variantID).Exec(ctx); err != nil {
+				if _, err := trackSourceWrite(tx, `UPDATE track_source SET decision_method='manual', decision_origin=NULL WHERE track_id=? AND media_variant_id=? AND decision_method='automatic'`, trackID, variantID).Exec(ctx); err != nil {
 					return fmt.Errorf("apply matching evaluation: promote source association: %w", err)
 				}
 			} else if authority.method == "automatic" && source.Method != authority.method {
@@ -1534,7 +1541,7 @@ func attachTrackSource(ctx context.Context, tx bun.Tx, trackID, variantID uuid.U
 			return nil
 		}
 	}
-	if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id) VALUES (?,?,?,false,true,?,?,?)`, uuid.New(), trackID, variantID, authority.method, authority.policyVersion, sourceMetadataResultID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id) VALUES (?,?,?,false,true,?,?,?)`, uuid.New(), trackID, variantID, authority.method, authority.decisionOrigin, sourceMetadataResultID).Exec(ctx); err != nil {
 		return fmt.Errorf("apply matching evaluation: attach source variant: %w", err)
 	}
 	return nil
@@ -1604,7 +1611,7 @@ func ensureMatchingManualLocalRecording(ctx context.Context, tx bun.Tx, provider
 // ensureAutomaticLocalRecording keeps the provider recording's title separate
 // from any release-track title override.
 // The caller locks the resolved recording identities in canonical order.
-func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title, policy string, bindings matchingBindingChanges) (uuid.UUID, bool, error) {
+func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, title, origin string, bindings matchingBindingChanges) (uuid.UUID, bool, error) {
 	var localID uuid.UUID
 	var method string
 	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording
@@ -1622,7 +1629,7 @@ func ensureAutomaticLocalRecording(ctx context.Context, tx bun.Tx, providerID, p
 	if err := insertLocalCatalogOwner(ctx, tx, "local_recording", localID, `INSERT INTO local_recording(id,title) VALUES (?,?)`, localID, title); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching operation: create local recording: %w", err)
 	}
-	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, "automatic", policy); err != nil {
+	if err := insertMatchingBinding(ctx, tx, "recording", providerID, providerRecordingID, localID, "automatic", origin); err != nil {
 		return uuid.Nil, false, fmt.Errorf("apply matching operation: map provider recording: %w", err)
 	}
 	bindings.add("recording", providerID, localID, providerRecordingID)
@@ -1637,7 +1644,7 @@ func writeProjectedMatchingMetadata(ctx context.Context, tx bun.Tx, table string
 	return writeMatchingMetadataFromEntity(ctx, tx, table, id, field, entityKey, fieldSource.EntityKind, sourceID, providerID, revision, evidence, "automatic_matching")
 }
 
-func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceID, providerID, parentID uuid.UUID, relation string, credits []FrozenArtistCredit, policy, revision string, changes ...matchingBindingChanges) error {
+func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceID, providerID, parentID uuid.UUID, relation string, credits []FrozenArtistCredit, origin, revision string, changes ...matchingBindingChanges) error {
 	var bindings matchingBindingChanges
 	if len(changes) > 0 {
 		bindings = changes[0]
@@ -1702,14 +1709,14 @@ func materializeProjectedMatchingCredits(ctx context.Context, tx bun.Tx, sourceI
 				sourceKind, sourceKey, field = credit.ArtistNameSource.EntityKind, credit.ArtistNameSource.ProviderKey, credit.ArtistNameSource.Field
 				ev = catalogdb.FieldEvidence{Authority: credit.ArtistNameSource.Authority, FetchOrder: credit.ArtistNameSource.FetchOrder}
 			}
-			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{"automatic_matching": map[string]any{"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID, "projection_revision": revision, "policy_version": policy, "source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}}, credit.ArtistSortName, "sort-name", credit.ArtistProviderKey)
+			provenance, marshalErr := encodeMatchedArtistMetadata(map[string]any{"automatic_matching": map[string]any{"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID, "projection_revision": revision, "decision_origin": origin, "source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{field: ev}, "name_source": field, "provider_fields_reference": map[string]any{"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field}}}}, credit.ArtistSortName, "sort-name", credit.ArtistProviderKey)
 			if marshalErr != nil {
 				return marshalErr
 			}
 			if err := writeLocalLibraryOwner(ctx, tx, "artist", `INSERT INTO local_artist(id,name,metadata) VALUES (?,?,?::jsonb)`, artistID, name, string(provenance)); err != nil {
 				return err
 			}
-			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, "automatic", policy); err != nil {
+			if err := insertMatchingBinding(ctx, tx, "artist", providerID, providerArtistID, artistID, "automatic", origin); err != nil {
 				return err
 			}
 			bindings.add("artist", providerID, artistID, providerArtistID)

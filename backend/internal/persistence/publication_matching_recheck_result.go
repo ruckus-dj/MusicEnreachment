@@ -338,7 +338,7 @@ func matchingRecheckPredecessorCanRetireTx(
 		SELECT 1 FROM position_source_authority WHERE position_id=? AND mode='manual'
 		UNION ALL SELECT 1 FROM release_track position
 			JOIN track_source source ON source.track_id=position.track_id
-			WHERE position.id=? AND (source.decision_method<>'automatic' OR source.policy_version IS DISTINCT FROM ?
+			WHERE position.id=? AND (source.decision_method<>'automatic' OR source.decision_origin IS DISTINCT FROM ?
 				OR NOT EXISTS (SELECT 1 FROM owned WHERE owned.track_source_id=source.id
 					AND owned.local_track_id=source.track_id AND owned.media_variant_id=source.media_variant_id))
 		UNION ALL SELECT 1 FROM release_track position JOIN release_track shared ON shared.track_id=position.track_id
@@ -348,7 +348,7 @@ func matchingRecheckPredecessorCanRetireTx(
 			JOIN owned ON owned.track_source_id=source.id AND owned.local_track_id=source.track_id AND owned.media_variant_id=source.media_variant_id
 			WHERE position.id=?)
 	)`, snapshot, previous.PositionID, previous.PositionID, previous.PositionID,
-		MatchingLayoutPolicyVersion, previous.PositionID, previous.PositionID).Scan(ctx, &protected); err != nil {
+		DecisionOriginLocalFallback, previous.PositionID, previous.PositionID).Scan(ctx, &protected); err != nil {
 		return false, fmt.Errorf("check matching predecessor protection: %w", err)
 	}
 	return !protected, nil
@@ -395,7 +395,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 	removed, err := pruning.deleteTrackSources(ctx, tx, `DELETE FROM track_source source USING matching_local_recheck recheck, release_track position
 		WHERE recheck.id=? AND recheck.state='publishing' AND recheck.incumbent_snapshot=?::jsonb
 		AND position.id=? AND position.track_id=source.track_id
-		AND source.decision_method='automatic' AND source.policy_version=?
+		AND source.decision_method='automatic' AND source.decision_origin=?
 		AND to_jsonb(source)=ANY(ARRAY[?]::jsonb[])
 		AND NOT EXISTS (SELECT 1 FROM position_source_authority WHERE position_id=position.id AND mode='manual')
 		AND NOT EXISTS (SELECT 1 FROM release_track shared WHERE shared.track_id=source.track_id AND shared.id<>position.id)
@@ -404,7 +404,7 @@ func retireMatchingRecheckMovedAssociationTx(ctx context.Context, tx bun.Tx, mem
 			WHERE entry->>'release_track_id'=position.id::text AND entry->>'track_source_id'=source.id::text
 			AND entry->>'local_track_id'=source.track_id::text
 			AND entry->>'media_variant_id'=source.media_variant_id::text AND entry->'track_source_inserted'='true'::jsonb)`,
-		member.RecheckID, raw, previous.PositionID, MatchingLayoutPolicyVersion, bun.List(witnesses))
+		member.RecheckID, raw, previous.PositionID, DecisionOriginLocalFallback, bun.List(witnesses))
 	if err != nil {
 		return fmt.Errorf("retire moved automatic matching association: %w", err)
 	}

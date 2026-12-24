@@ -103,7 +103,7 @@ func TestMatchingSharedBindingReconciliationPostgreSQL(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-				exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','test')`), fixture.provider, providerRecording, sharedRecording)
+				exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','matching')`), fixture.provider, providerRecording, sharedRecording)
 			}
 			exec(`WITH fixture_position AS (
 				INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,1) RETURNING release_id, medium

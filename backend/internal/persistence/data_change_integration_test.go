@@ -859,8 +859,8 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata)
-			VALUES (?,?,?,false,true,'automatic','policy-1','{}'::jsonb)`, linkID, trackID, variantID).Exec(ctx); err != nil {
+		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata)
+			VALUES (?,?,?,false,true,'automatic','matching','{}'::jsonb)`, linkID, trackID, variantID).Exec(ctx); err != nil {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
@@ -876,7 +876,7 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
-	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', decision_origin=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID))

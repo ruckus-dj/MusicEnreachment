@@ -50,8 +50,8 @@ func seedMatchingRecheckMove(t *testing.T, f publicationExecutionFixture, output
 		ON CONFLICT (release_id,medium) DO NOTHING
 	) SELECT 1 FROM fixture_position`, position, release, track)
 	exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,10)`, variant)
-	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version,compatible,selected,metadata)
-		VALUES (?,?,?,'automatic',?,true,true,'{}'::jsonb)`, association, track, variant, MatchingLayoutPolicyVersion)
+	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin,compatible,selected,metadata)
+		VALUES (?,?,?,'automatic',?,true,true,'{}'::jsonb)`, association, track, variant, DecisionOriginLocalFallback)
 	old := TrackPublication{
 		PositionID: position, Epoch: f.guard.Epoch, Generation: uuid.New(), RelativePath: outcome.Observation.RelativePath,
 		Ownership: mustJSON(outcome.InstalledOwnership), ActualAudio: outcome.Observation.ActualAudio,
@@ -215,7 +215,7 @@ func seedMatchingRecheckBatch(t *testing.T, db *bun.DB, sources ...matchingLocal
 		VALUES (?,'matching_apply_v1','succeeded','succeeded','{}'::jsonb,1,now(),now())`, applied).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	snapshot := matchingLocalRecheckSnapshot{Version: 1, LocalApplyOperationID: applied, PolicyVersion: MatchingLayoutPolicyVersion, Sources: sources}
+	snapshot := matchingLocalRecheckSnapshot{Version: 1, LocalApplyOperationID: applied, Sources: sources}
 	if _, err := db.NewRaw(`INSERT INTO matching_local_recheck(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
 		VALUES (?,?,'publishing',now(),?::jsonb)`, recheck, applied, string(mustJSON(snapshot))).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -296,13 +296,13 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	// Preserve legacy exact-receipt coverage for the callback's retirement
 	// fencing. Fresh moves are covered by the ordinary permit tests.
 	seedMatchingRecheckLegacySamePathResult(t, f, outcome)
-	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, association).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='manual', decision_origin=NULL WHERE id=?`, association).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := simulateLegacyMatchingRecheckSamePath(ctx, repository, f.guard, old.RelativePath, install); !errors.Is(err, ErrPublicationAdmissionConflict) || calls != 0 {
 		t.Fatalf("manual protection reached native callback: calls=%d err=%v", calls, err)
 	}
-	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic', policy_version=? WHERE id=?`, MatchingLayoutPolicyVersion, association).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic', decision_origin=? WHERE id=?`, DecisionOriginLocalFallback, association).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	foreignVariant := uuid.New()
@@ -680,7 +680,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	})
 	t.Run("manual association changes while retirement waits", func(t *testing.T) {
 		holder, pid := beginPublicationNamespaceBlocker(t, ctx, first.db)
-		if _, err := holder.ExecContext(ctx, `UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`,
+		if _, err := holder.ExecContext(ctx, `UPDATE track_source SET decision_method='manual',decision_origin=NULL WHERE id=?`,
 			firstSource.TrackSourceID); err != nil {
 			t.Fatal(err)
 		}
@@ -706,8 +706,8 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 			Scan(ctx, &retained); err != nil || !retained {
 			t.Fatalf("stale retirement changed predecessor authority: retained=%v err=%v", retained, err)
 		}
-		if _, err := first.db.ExecContext(ctx, `UPDATE track_source SET decision_method='automatic',policy_version=? WHERE id=?`,
-			MatchingLayoutPolicyVersion, firstSource.TrackSourceID); err != nil {
+		if _, err := first.db.ExecContext(ctx, `UPDATE track_source SET decision_method='automatic',decision_origin=? WHERE id=?`,
+			DecisionOriginLocalFallback, firstSource.TrackSourceID); err != nil {
 			t.Fatal(err)
 		}
 	})

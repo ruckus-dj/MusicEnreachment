@@ -46,11 +46,11 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 	if _, err := db.ExecContext(ctx, testpostgres.BindingSQL("artist", `VALUES (?,? ,?,'manual',NULL)`), providerA, providerArtistB, artist); err == nil {
 		t.Fatal("provider identity link accepted another provider's artist ID")
 	}
-	automaticPolicy := "matching-go-v1"
+	origin := "matching"
 	repository := newCollectionTestRepository(db)
 	if err := repository.upsertProviderIdentityLink(ctx, "artist", collectionTestProviderIdentityLink{
 		ProviderID: providerA, ProviderEntityID: providerArtistA, LocalEntityID: artist,
-		Method: "automatic", PolicyVersion: &automaticPolicy,
+		Method: "automatic", DecisionOrigin: &origin,
 	}); err == nil {
 		t.Fatal("automatic provider mapping replaced manual mapping")
 	}
@@ -88,7 +88,7 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 		t.Fatalf("associate one variant to multiple tracks: %v", err)
 	}
 	if err := repository.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
-		TrackID: localTrack, MediaVariantID: variantWithoutSHA, Method: "automatic", PolicyVersion: &automaticPolicy,
+		TrackID: localTrack, MediaVariantID: variantWithoutSHA, Method: "automatic", DecisionOrigin: &origin,
 		Selected: true, Compatible: true, Metadata: json.RawMessage(`{}`),
 	}); err == nil {
 		t.Fatal("automatic update replaced manual decision")
@@ -249,7 +249,7 @@ func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing
 	ctx := context.Background()
 	fixtures := seedCollectionProviderFixtures(t, db)
 	repository := newCollectionTestRepository(db)
-	policy := "matching-go-v1"
+	origin := "matching"
 
 	manual := []struct {
 		kind          string
@@ -286,12 +286,12 @@ func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing
 	}
 	for _, testCase := range automatic {
 		if err := repository.upsertProviderIdentityLink(ctx, testCase.kind, collectionTestProviderIdentityLink{
-			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.first, Method: "automatic", PolicyVersion: &policy,
+			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.first, Method: "automatic", DecisionOrigin: &origin,
 		}); err != nil {
 			t.Fatalf("%s: insert automatic provider link: %v", testCase.kind, err)
 		}
 		if err := repository.upsertProviderIdentityLink(ctx, testCase.kind, collectionTestProviderIdentityLink{
-			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.second, Method: "automatic", PolicyVersion: &policy,
+			ProviderID: fixtures.automaticProvider, ProviderEntityID: testCase.providerID, LocalEntityID: testCase.second, Method: "automatic", DecisionOrigin: &origin,
 		}); err != nil {
 			t.Fatalf("%s: update automatic provider link: %v", testCase.kind, err)
 		}
@@ -299,9 +299,9 @@ func TestCollectionFoundationProviderIdentityLinkWritesWithPostgreSQL(t *testing
 }
 
 // TestCollectionFoundationDecisionConstraintsWithPostgreSQL inserts rows directly
-// to prove the database, not only the fixture helper, enforces the decision policy
-// invariant: an automatic decision must carry the policy version and a manual
-// decision must not carry one. A NULL policy version must not slip past the
+// to prove the database, not only the fixture helper, enforces the decision origin
+// invariant: an automatic decision must carry the decision origin and a manual
+// decision must not carry one. A NULL decision origin must not slip past the
 // automatic branch of the CHECK.
 func TestCollectionFoundationDecisionConstraintsWithPostgreSQL(t *testing.T) {
 	t.Parallel()
@@ -309,7 +309,7 @@ func TestCollectionFoundationDecisionConstraintsWithPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	fixtures := seedCollectionProviderFixtures(t, db)
 
-	automaticWithoutPolicy := []struct {
+	automaticWithoutOrigin := []struct {
 		table string
 		query string
 		args  []any
@@ -318,42 +318,30 @@ func TestCollectionFoundationDecisionConstraintsWithPostgreSQL(t *testing.T) {
 		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
 		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
 		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',NULL)`), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
-		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',NULL)`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
+		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin) VALUES (?,?,?,'automatic',NULL)`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
 	}
-	for _, testCase := range automaticWithoutPolicy {
+	for _, testCase := range automaticWithoutOrigin {
 		if _, err := db.ExecContext(ctx, testCase.query, testCase.args...); err == nil {
-			t.Fatalf("%s accepted an automatic decision with no policy version", testCase.table)
+			t.Fatalf("%s accepted an automatic decision with no decision origin", testCase.table)
 		}
 	}
 
-	manualWithPolicy := []struct {
+	manualWithOrigin := []struct {
 		table string
 		query string
 		args  []any
 	}{
-		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
-		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
-		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
-		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'manual','matching-go-v1')`), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
-		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'manual','matching-go-v1')`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
+		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'manual','matching')`), []any{fixtures.manualProvider, fixtures.manualArtist, fixtures.localArtistFirst}},
+		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual','matching')`), []any{fixtures.manualProvider, fixtures.manualRelease, fixtures.localReleaseFirst}},
+		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'manual','matching')`), []any{fixtures.manualProvider, fixtures.manualRecording, fixtures.localRecordingFirst}},
+		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'manual','matching')`), []any{fixtures.manualProvider, fixtures.manualTrack, fixtures.localTrackFirst}},
+		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin) VALUES (?,?,?,'manual','matching')`, []any{uuid.New(), fixtures.localTrackFirst, fixtures.mediaVariant}},
 	}
-	for _, testCase := range manualWithPolicy {
+	for _, testCase := range manualWithOrigin {
 		if _, err := db.ExecContext(ctx, testCase.query, testCase.args...); err == nil {
-			t.Fatalf("%s accepted a manual decision with a policy version", testCase.table)
+			t.Fatalf("%s accepted a manual decision with a decision origin", testCase.table)
 		}
 	}
-}
-
-// TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL proves the
-// decision policy version is an opaque, caller-owned algorithm token rather
-// than a fixed constant: the schema and fixture helper accept any non-blank text
-// (not only the currently shipped matching-go-v1 value), a manual decision
-// carries no version, and a blank or whitespace-only version is still rejected.
-func TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL(t *testing.T) {
-	t.Parallel()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	ctx := context.Background()
-	fixtures := seedCollectionProviderFixtures(t, db)
 
 	manual := []struct {
 		table string
@@ -368,86 +356,20 @@ func TestCollectionFoundationPolicyVersionIsOpaqueWithPostgreSQL(t *testing.T) {
 	}
 	for _, testCase := range manual {
 		if _, err := db.ExecContext(ctx, testCase.query, testCase.args...); err != nil {
-			t.Fatalf("%s rejected a manual decision with no policy version: %v", testCase.table, err)
+			t.Fatalf("%s rejected a manual decision with no decision origin: %v", testCase.table, err)
 		}
 	}
+}
 
-	// A version no shipped algorithm emits must still persist: the field records
-	// which algorithm produced the decision, not a fixed constant.
-	policy := "matching-go-v2-test"
-	automatic := []struct {
-		table string
-		query string
-		args  []any
-	}{
-		{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticArtist, fixtures.localArtistFirst, policy}},
-		{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticRelease, fixtures.localReleaseFirst, policy}},
-		{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticRecording, fixtures.localRecordingFirst, policy}},
-		{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), []any{fixtures.automaticProvider, fixtures.automaticTrack, fixtures.localTrackFirst, policy}},
-		{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{uuid.New(), fixtures.localTrackSecond, fixtures.mediaVariant, policy}},
-	}
-	for _, testCase := range automatic {
-		if _, err := db.ExecContext(ctx, testCase.query, testCase.args...); err != nil {
-			t.Fatalf("%s rejected automatic policy version %q: %v", testCase.table, policy, err)
+func TestCollectionAutomaticDecisionOrigin(t *testing.T) {
+	for _, origin := range []string{"matching", "local_fallback"} {
+		if err := validateCollectionTestDecision("automatic", &origin); err != nil {
+			t.Fatalf("fixture rejected origin %q: %v", origin, err)
 		}
 	}
-
-	// The fixture helper must accept the same opaque version and reject blank text.
-	repository := newCollectionTestRepository(db)
-	if err := repository.upsertProviderIdentityLink(ctx, "artist", collectionTestProviderIdentityLink{
-		ProviderID: fixtures.automaticProvider, ProviderEntityID: fixtures.automaticArtist, LocalEntityID: fixtures.localArtistSecond,
-		Method: "automatic", PolicyVersion: &policy,
-	}); err != nil {
-		t.Fatalf("fixture helper rejected automatic policy version %q: %v", policy, err)
-	}
-	blank := ""
-	if err := repository.upsertProviderIdentityLink(ctx, "artist", collectionTestProviderIdentityLink{
-		ProviderID: fixtures.automaticProvider, ProviderEntityID: fixtures.automaticArtist, LocalEntityID: fixtures.localArtistSecond,
-		Method: "automatic", PolicyVersion: &blank,
-	}); err == nil {
-		t.Fatal("fixture helper accepted a blank automatic policy version")
-	}
-
-	// Blank and whitespace-only versions remain invalid at the schema level. A
-	// fresh provider keeps the rejection from being mistaken for a primary-key
-	// collision with the accepted rows above.
-	blankProvider := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,'provider-blank')`, blankProvider); err != nil {
-		t.Fatal(err)
-	}
-	blankArtist, blankRelease, blankRecording, blankTrack := uuid.New(), uuid.New(), uuid.New(), uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Artist')`, blankArtist, blankProvider, uuid.NewString()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Release')`, blankRelease, blankProvider, uuid.NewString()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Recording')`, blankRecording, blankProvider, uuid.NewString()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number) VALUES (?,?,?,?,1,1,'1')`, blankTrack, blankProvider, blankRelease, blankRecording); err != nil {
-		t.Fatal(err)
-	}
-	blankTrackSource := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?,'Blank source track')`, blankTrackSource); err != nil {
-		t.Fatal(err)
-	}
-	for _, version := range []string{"", "   ", "\t\n", "\u00a0", "\u2003"} {
-		blankRows := []struct {
-			table string
-			query string
-			args  []any
-		}{
-			{"provider_local_artist", testpostgres.BindingSQL("artist", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankArtist, fixtures.localArtistFirst, version}},
-			{"provider_local_release", testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankRelease, fixtures.localReleaseFirst, version}},
-			{"provider_local_recording", testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankRecording, fixtures.localRecordingFirst, version}},
-			{"provider_local_track", testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), []any{blankProvider, blankTrack, fixtures.localTrackFirst, version}},
-			{"track_source", `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version) VALUES (?,?,?,'automatic',?)`, []any{uuid.New(), blankTrackSource, fixtures.mediaVariant, version}},
-		}
-		for _, testCase := range blankRows {
-			if _, err := db.ExecContext(ctx, testCase.query, testCase.args...); err == nil {
-				t.Fatalf("%s accepted a blank automatic policy version %q", testCase.table, version)
-			}
+	for _, origin := range []string{"", " ", "unknown", " matching "} {
+		if err := validateCollectionTestDecision("automatic", &origin); err == nil {
+			t.Fatalf("fixture accepted invalid origin %q", origin)
 		}
 	}
 }

@@ -299,7 +299,7 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 					return err
 				}
 			}
-			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, evaluation.Groups[0].GroupID, MatchingLayoutPolicyVersion, layoutTarget); err != nil {
+			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, evaluation.Groups[0].GroupID, layoutTarget); err != nil {
 				return err
 			}
 		}

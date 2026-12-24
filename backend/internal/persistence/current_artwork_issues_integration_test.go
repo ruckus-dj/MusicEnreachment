@@ -198,8 +198,8 @@ func TestCurrentArtworkIssuesVerifyNoCoverAndSavedSourceEvidence(t *testing.T) {
 		ON CONFLICT (release_id,medium) DO NOTHING
 	) SELECT 1 FROM fixture_position`, release, track)
 	f.exec(`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, variant)
-	f.exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version)
-		VALUES (?,?,?,true,true,'automatic','1')`, uuid.New(), track, variant)
+	f.exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin)
+		VALUES (?,?,?,true,true,'automatic','matching')`, uuid.New(), track, variant)
 	f.requireIssue(release, true) // No observation for the selected source.
 	f.exec(`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id,
 		cover_observed,cover_data,cover_mime,cover_sha256,cover_size_bytes)

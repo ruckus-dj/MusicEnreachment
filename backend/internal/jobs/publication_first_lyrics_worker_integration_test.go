@@ -207,8 +207,8 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,1)`, []any{variantID}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
 			VALUES (?,?::jsonb,'{}',now(),?,?)`, []any{metadataID, sourceTags, winningID, applyID}},
-		{`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version,source_metadata_result_id)
-			VALUES (?,?,?,'automatic','test',?)`, []any{sourceID, trackID, variantID, metadataID}},
+		{`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin,source_metadata_result_id)
+			VALUES (?,?,?,'automatic','matching',?)`, []any{sourceID, trackID, variantID, metadataID}},
 		{`INSERT INTO scan_pipeline_run(scan_operation_id,scan_attempt,started_at,scan_finished_at)
 			VALUES(?,1,clock_timestamp(),clock_timestamp())`, []any{scanID}},
 		{`INSERT INTO scan_pipeline_match_request VALUES(?,1,?,1,false)`, []any{scanID, groupID}},
@@ -234,7 +234,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		},
 	}
 	if err := db.NewRaw(`UPDATE publication_automatic_album SET local_layout=jsonb_build_object(
-		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":"0.7"}'::jsonb,
 		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb), output_epoch=(
 		SELECT output_epoch FROM publication_namespace_state WHERE singleton
 	) WHERE apply_operation_id=? RETURNING output_epoch,local_layout`, applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {

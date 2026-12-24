@@ -68,9 +68,9 @@ func TestReadReleaseDetailUsesFreshProbeObservationOnlyPostgreSQL(t *testing.T) 
 			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{selectedWorkA, selectedProbeA}},
 			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{selectedWorkB, selectedProbeB}},
 			{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{staleWork, staleProbe}},
-			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, unselectedVariantID}},
-			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, selectedVariantID}},
-			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), staleTrackID, staleVariantID}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, unselectedVariantID}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), trackID, selectedVariantID}},
+			{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata) VALUES (?,?,?,true,true,'manual',NULL,'{}'::jsonb)`, []any{uuid.New(), staleTrackID, staleVariantID}},
 		}
 		for _, statement := range statements {
 			if _, err := tx.NewRaw(statement.query, statement.args...).Exec(ctx); err != nil {

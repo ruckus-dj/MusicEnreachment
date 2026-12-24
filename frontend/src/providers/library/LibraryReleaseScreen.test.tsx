@@ -324,7 +324,7 @@ function release(
             ],
             media_variant_id: mediaVariantID,
             metadata: {},
-            policy_version: "test-policy-v1",
+            decision_origin: "local_fallback",
             selected: true,
           },
         ],
@@ -626,7 +626,7 @@ it("shows publication and source details from release detail without source inve
   const sourceRow = within(sources).getByRole("row", {
     name: /1 Selected · manual/,
   });
-  expect(sourceRow).toHaveTextContent("test-policy-v1");
+  expect(sourceRow).toHaveTextContent("local_fallback");
   expect(sourceRow).not.toHaveTextContent(mediaVariantID);
   expect(screen.queryByText(mediaVariantID)).not.toBeInTheDocument();
 });

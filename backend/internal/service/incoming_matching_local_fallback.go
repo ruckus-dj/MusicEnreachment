@@ -14,7 +14,7 @@ import (
 // failure marker and the dedicated generation, never by provider health alone.
 type incomingMatchingOutageFallbackRepository interface {
 	CurrentMatchingMusicBrainzOutageFallback(context.Context, uuid.UUID, int64) (uuid.UUID, error)
-	CaptureMatchingLayoutTarget(context.Context, uuid.UUID, string) (persistence.MatchingLayoutTarget, error)
+	CaptureMatchingLayoutTarget(context.Context, uuid.UUID) (persistence.MatchingLayoutTarget, error)
 	ApplyAutomaticLocalFallback(context.Context, persistence.AutomaticLocalFallbackCommit) (persistence.AutomaticLocalFallbackResult, error)
 	SettleAutomaticLocalFallbackManual(context.Context, persistence.AutomaticLocalFallbackSettlement) error
 }
@@ -54,7 +54,7 @@ func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx conte
 	if outageRunID == uuid.Nil {
 		return false, nil
 	}
-	target, err := service.localFallback.CaptureMatchingLayoutTarget(ctx, groupID, MatchingLayoutPolicyVersion)
+	target, err := service.localFallback.CaptureMatchingLayoutTarget(ctx, groupID)
 	if err != nil {
 		if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			return true, ErrIncomingMatchingReconciliationDeferred

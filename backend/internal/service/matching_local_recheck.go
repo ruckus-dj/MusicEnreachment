@@ -354,7 +354,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		if err != nil {
 			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 		}
-		if err := decision.Validate(MatchingLayoutPolicyVersion, target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Snapshot.Releases); err != nil {
+		if err := decision.Validate(target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Snapshot.Releases); err != nil {
 			return errors.Join(fmt.Errorf("validate MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 		}
 		return service.apply(ctx, *target, retrieval.Evidence, decision)

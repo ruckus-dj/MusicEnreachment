@@ -56,8 +56,8 @@ func TestReadReleaseCoverCandidatesWithPostgreSQL(t *testing.T) {
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id,cover_observed,cover_data,cover_mime,cover_sha256,cover_size_bytes)
 			VALUES (?, '{}','{}',now(),?,?,true,?,'image/png',?,?),(?, '{}','{}',now(),?,?,true,?,'image/jpeg',?,?)`,
 			[]any{resultA, winningA, uuid.New(), []byte("cover-a"), make([]byte, 32), int64(len("cover-a")), resultB, winningB, uuid.New(), []byte("cover-b"), make([]byte, 32), int64(len("cover-b"))}},
-		{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id)
-			VALUES (?,?,?,true,true,'automatic','1',?),(?,?,?,false,true,'manual',NULL,?),(?,?,?,false,true,'manual',NULL,?)`,
+		{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id)
+			VALUES (?,?,?,true,true,'automatic','matching',?),(?,?,?,false,true,'manual',NULL,?),(?,?,?,false,true,'manual',NULL,?)`,
 			[]any{uuid.New(), trackA, variantA, resultA, uuid.New(), trackA, variantB, resultA, uuid.New(), trackB, variantC, resultB}},
 	}
 	for _, statement := range statements {

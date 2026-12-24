@@ -104,7 +104,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 				return err
 			}
 		}
-		if _, err := tx.NewRaw(testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual',NULL),(?,?,?,'automatic','policy-v1')`),
+		if _, err := tx.NewRaw(testpostgres.BindingSQL("release", `VALUES (?,?,?,'manual',NULL),(?,?,?,'automatic','matching')`),
 			musicbrainz, musicbrainzRelease, releaseID, alpha, alphaRelease, releaseID).Exec(ctx); err != nil {
 			return err
 		}
@@ -124,7 +124,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		}
 		if _, err := tx.NewRaw(testpostgres.BindingSQL("recording", `VALUES
 			(?,?,?,'manual',NULL),
-			(?,?,?,'automatic','policy-v1'),
+			(?,?,?,'automatic','matching'),
 			(?,?,?,'manual',NULL)`),
 			musicbrainz, musicbrainzRecordingA, recordingA,
 			alpha, alphaRecording, recordingA,

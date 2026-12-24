@@ -133,11 +133,11 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	}
 	ready := []uuid.UUID{firstFile, secondFile}
 	projection := []catalogdb.MatchingRelease{layouts[rankedReleaseIDs[0]]}
-	if err := sealed.Validate(MatchingLayoutPolicyVersion, 0.99, ready, projection); err != nil {
+	if err := sealed.Validate(0.99, ready, projection); err != nil {
 		t.Fatalf("validate exact selected layout: %v", err)
 	}
 	sealed.Assignments = sealed.Assignments[:1]
-	if err := sealed.Validate(MatchingLayoutPolicyVersion, 0.99, ready, projection); err == nil {
+	if err := sealed.Validate(0.99, ready, projection); err == nil {
 		t.Fatal("durable decision accepted a partial layout")
 	}
 

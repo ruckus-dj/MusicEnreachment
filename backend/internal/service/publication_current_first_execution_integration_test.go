@@ -49,7 +49,7 @@ func (fixture *t11FirstPublication) enableCurrentFirstExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	var association uuid.UUID
-	if err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='fixture'
+	if err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching'
 		WHERE track_id=? AND media_variant_id=? RETURNING id`, fixture.trackID, fixture.variantID).Scan(fixture.ctx, &association); err != nil {
 		t.Fatal(err)
 	}

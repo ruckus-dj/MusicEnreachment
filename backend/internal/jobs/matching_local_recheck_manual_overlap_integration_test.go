@@ -18,7 +18,7 @@ import (
 func verifyOverlappingManualSettlementSeesSourceRepair(
 	t *testing.T, parent context.Context, fixture analysisDispatchFixture,
 	client persistence.RiverInserter, decision *service.AutomaticAlbumManualDecision,
-	associationID uuid.UUID, metadataID *uuid.UUID, selected bool, policy string, oldJobID int64,
+	associationID uuid.UUID, metadataID *uuid.UUID, selected bool, origin string, oldJobID int64,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
@@ -60,7 +60,7 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 	repairCtx, stopRepair := context.WithTimeout(ctx, 5*time.Second)
 	defer stopRepair()
 	var repaired uuid.UUID
-	if err := db.NewRaw(`UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',policy_version=NULL
+	if err := db.NewRaw(`UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',decision_origin=NULL
 		WHERE id=? RETURNING id`, metadataID, associationID).Scan(repairCtx, &repaired); err != nil || repaired != associationID {
 		t.Fatalf("repair could not commit while classification was paused: %s, %v", repaired, err)
 	}
@@ -94,7 +94,7 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, wake); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL,selected=?,decision_method='automatic',policy_version=? WHERE id=?`, selected, policy, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL,selected=?,decision_method='automatic',decision_origin=? WHERE id=?`, selected, origin, associationID); err != nil {
 		t.Fatal(err)
 	}
 }

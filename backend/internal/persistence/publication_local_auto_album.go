@@ -47,21 +47,21 @@ type publicationAutoAlbumLocalSource struct {
 // apply operation rather than to matching_local_recheck, which a retained Local
 // outcome deliberately deletes.
 type publicationAutoAlbumLocalLayout struct {
-	Version                   int                               `json:"version"`
-	LocalApplyOperationID     uuid.UUID                         `json:"local_apply_operation_id"`
-	GroupID                   uuid.UUID                         `json:"group_id"`
-	GroupRevision             string                            `json:"group_revision"`
-	AuthorityRevision         int64                             `json:"authority_revision"`
-	OutageRunID               uuid.UUID                         `json:"outage_run_id"`
-	ObservedRequestGeneration int64                             `json:"observed_request_generation"`
-	HighWater                 int64                             `json:"high_water"`
-	ProviderReleaseID         uuid.UUID                         `json:"provider_release_id"`
-	LocalReleaseID            uuid.UUID                         `json:"local_release_id"`
-	PolicyVersion             string                            `json:"policy_version"`
-	DecisionDigest            string                            `json:"decision_digest"`
-	CatalogDigest             string                            `json:"catalog_digest"`
-	LayoutTarget              json.RawMessage                   `json:"layout_target"`
-	Sources                   []publicationAutoAlbumLocalSource `json:"sources"`
+	Version                   int       `json:"version"`
+	LocalApplyOperationID     uuid.UUID `json:"local_apply_operation_id"`
+	GroupID                   uuid.UUID `json:"group_id"`
+	GroupRevision             string    `json:"group_revision"`
+	AuthorityRevision         int64     `json:"authority_revision"`
+	OutageRunID               uuid.UUID `json:"outage_run_id"`
+	ObservedRequestGeneration int64     `json:"observed_request_generation"`
+	HighWater                 int64     `json:"high_water"`
+	ProviderReleaseID         uuid.UUID `json:"provider_release_id"`
+	LocalReleaseID            uuid.UUID `json:"local_release_id"`
+
+	DecisionDigest string                            `json:"decision_digest"`
+	CatalogDigest  string                            `json:"catalog_digest"`
+	LayoutTarget   json.RawMessage                   `json:"layout_target"`
+	Sources        []publicationAutoAlbumLocalSource `json:"sources"`
 }
 
 // requestLocalAutoAlbumPublication freezes the fresh automatic Local outcome
@@ -87,7 +87,7 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 	if err := json.Unmarshal(commit.LayoutTarget, &target); err != nil ||
 		target.SchemaVersion != matchingLayoutTargetEvidenceVersion || target.Target.SchemaVersion != 2 ||
 		target.Target.GroupID != commit.GroupID || target.Target.GroupID == uuid.Nil ||
-		target.Target.GroupRevision == "" || target.Target.AuthorityRevision < 0 || target.PolicyVersion != MatchingLayoutPolicyVersion {
+		target.Target.GroupRevision == "" || target.Target.AuthorityRevision < 0 {
 		return fmt.Errorf("automatic Local album target is invalid: %w", ErrIncomingMatchConflict)
 	}
 	threshold, err := parseMatchingLayoutPairThreshold(target.PairThreshold)
@@ -200,7 +200,6 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		HighWater:                 generation.HighWater,
 		ProviderReleaseID:         commit.ProviderReleaseID,
 		LocalReleaseID:            incumbent.LocalReleaseID,
-		PolicyVersion:             MatchingLayoutPolicyVersion,
 		DecisionDigest:            decisionDigest,
 		CatalogDigest:             selected.Digest,
 		LayoutTarget:              append(json.RawMessage(nil), commit.LayoutTarget...),
@@ -264,7 +263,7 @@ func decodePublicationLocalLayout(raw json.RawMessage) (publicationAutoAlbumLoca
 		layout.GroupID == uuid.Nil || layout.GroupRevision == "" || layout.AuthorityRevision < 0 ||
 		layout.OutageRunID == uuid.Nil || layout.ObservedRequestGeneration < 1 || layout.HighWater < 0 ||
 		layout.ProviderReleaseID == uuid.Nil || layout.LocalReleaseID == uuid.Nil ||
-		layout.PolicyVersion != MatchingLayoutPolicyVersion || layout.DecisionDigest == "" ||
+		layout.DecisionDigest == "" ||
 		!publicationLocalCatalogDigest(layout.CatalogDigest) || !jsonObject(layout.LayoutTarget) || len(layout.Sources) == 0 {
 		return layout, errors.New("invalid Local automatic album layout")
 	}
@@ -456,8 +455,7 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 	if json.Unmarshal([]byte(snapshot), &stored) != nil ||
 		stored.SchemaVersion != 1 || stored.GroupID != layout.GroupID || stored.OutageRunID != layout.OutageRunID ||
 		stored.ObservedRequestGeneration != layout.ObservedRequestGeneration ||
-		stored.ProviderReleaseID != layout.ProviderReleaseID || stored.DecisionDigest != layout.DecisionDigest ||
-		stored.PolicyVersion != layout.PolicyVersion {
+		stored.ProviderReleaseID != layout.ProviderReleaseID || stored.DecisionDigest != layout.DecisionDigest {
 		return false, nil
 	}
 	// Reconciliation is requested globally. Wait for it to settle; the original
@@ -489,7 +487,7 @@ func validatePublicationLocalAutoAlbum(ctx context.Context, tx bun.Tx, admission
 	if !publicationLocalSourceForPosition(layout, admission.PositionID, admission.Source) {
 		return ErrPublicationAdmissionConflict
 	}
-	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.PolicyVersion, layout.LayoutTarget, false)
+	captures, err := recheckMatchingLayoutTarget(ctx, tx, layout.GroupID, layout.LayoutTarget, false)
 	if err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
 			return ErrAutomaticAlbumPositionSuperseded

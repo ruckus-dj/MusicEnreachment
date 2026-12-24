@@ -172,7 +172,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
-			capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion,
+			capture, grouping.Revision, pairThreshold,
 		)
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
