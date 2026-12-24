@@ -130,8 +130,12 @@ func TestPublicationProviderTagRefreshPathOnly(t *testing.T) {
 	digest := sha256.Sum256([]byte("original audio"))
 	for _, source := range [][]byte{digest[:], nil} {
 		current := TrackPublication{Generation: generation, RelativePath: input.Rewrite.RelativePath, SourceSHA256: source}
-		got, err := publicationResultSource(t.Context(), nil, input, &current)
-		if err != nil || string(got) != string(source) || (got == nil) != (source == nil) {
+		if source != nil {
+			probe := uuid.New()
+			current.SourceProbeResultID = &probe
+		}
+		got, probeID, err := publicationResultSource(t.Context(), nil, input, &current)
+		if err != nil || !sameOptionalUUID(probeID, current.SourceProbeResultID) || string(got) != string(source) || (got == nil) != (source == nil) {
 			t.Fatalf("path-only refresh source = %x, %v, want %x", got, err, source)
 		}
 	}

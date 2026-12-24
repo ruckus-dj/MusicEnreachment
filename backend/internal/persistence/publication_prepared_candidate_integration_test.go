@@ -53,6 +53,16 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	if err := validatePublicationSourceIdentity(ctx, db, *fixture.request.Source, wrong); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("unrelated digest accepted for held variant: %v", err)
 	}
+	wrong = *input.Audio
+	wrong.ProbeResultID = uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
+		SELECT ?,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count
+		FROM media_variant WHERE id=?`, wrong.ProbeResultID, input.Audio.ProbeResultID); err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePublicationSourceIdentity(ctx, db, *fixture.request.Source, wrong); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("unselected probe with identical facts: %v", err)
+	}
 	republish := input.SourceRepublish
 	input.Version = PublicationAudioUpgradeInputsVersion
 	input.SourceAuthorityMode = fixture.authority.Mode
@@ -492,9 +502,9 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	}
 	requirePublicationResultReceipt(t, db, guard)
 	var verified bool
-	if err := db.NewRaw(`SELECT source_sha256=decode(?,'hex') AND ownership #>> '{identity,sha256}'=?
+	if err := db.NewRaw(`SELECT source_sha256=decode(?,'hex') AND source_probe_result_id=? AND ownership #>> '{identity,sha256}'=?
 		AND encode(source_sha256,'hex')<>(ownership #>> '{identity,sha256}')
-		FROM track_publication WHERE position_id=? AND generation=?`, source, recovery.InstalledOwnership.Identity.SHA256,
+		FROM track_publication WHERE position_id=? AND generation=?`, source, input.Audio.ProbeResultID, recovery.InstalledOwnership.Identity.SHA256,
 		fixture.position, guard.CandidateGeneration).Scan(ctx, &verified); err != nil || !verified {
 		t.Fatalf("recovered upgrade lost independent source and installed hashes: %v, %v", verified, err)
 	}

@@ -677,7 +677,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			MatchingConfidence:   attempt.MatchingConfidence,
 			QualityPolicyVersion: observation.QualityPolicyVersion,
 		}
-		publication.SourceSHA256, err = publicationResultSource(ctx, tx, input, previous)
+		publication.SourceSHA256, publication.SourceProbeResultID, err = publicationResultSource(ctx, tx, input, previous)
 		if err != nil {
 			return err
 		}
@@ -819,11 +819,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		} else {
 			res, err := tx.NewUpdate().Model(&publication).
-				Column("epoch", "generation", "source_sha256", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
+				Column("epoch", "generation", "source_sha256", "source_probe_result_id", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
 					"initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").
 				Where("position_id=? AND epoch=? AND generation=?", attempt.PositionID, attempt.Epoch, *attempt.ExpectedGeneration).
 				Where("relative_path=? AND ownership=?::jsonb", previous.RelativePath, string(previous.Ownership)).
 				Where("source_sha256 IS NOT DISTINCT FROM ?", previous.SourceSHA256).
+				Where("source_probe_result_id IS NOT DISTINCT FROM ?", previous.SourceProbeResultID).
 				Where(publicationCurrentWithoutInstall).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("commit publication result: replace current publication: %w", err)
@@ -997,30 +998,38 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 
 // Recovery uses the same verified input as preparation, even after its
 // location or selection has changed. A rewrite never selects new audio.
-func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationInputs, previous *TrackPublication) ([]byte, error) {
+func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationInputs, previous *TrackPublication) ([]byte, *uuid.UUID, error) {
 	if input.Rewrite != nil {
 		if previous == nil || previous.Generation != input.Rewrite.CurrentGeneration {
-			return nil, ErrPublicationAdmissionConflict
+			return nil, nil, ErrPublicationAdmissionConflict
 		}
-		return previous.SourceSHA256, nil
+		return previous.SourceSHA256, previous.SourceProbeResultID, nil
 	}
 	audio := input.Audio
 	if audio == nil || audio.SourceSHA256 == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	digest, err := hex.DecodeString(audio.SourceSHA256)
 	if err != nil || len(digest) != sha256.Size {
-		return nil, ErrPublicationAdmissionConflict
+		return nil, nil, ErrPublicationAdmissionConflict
 	}
+	// Admission verified the selected step against this exact work. A separate
+	// probe observation has no digest of its own. Recovery must not resolve
+	// it through the cache, which may have been filled by another copy.
 	var matches bool
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant
-		WHERE id=? AND source_sha256=? AND size_bytes=?)`, audio.MediaVariantID, digest, audio.SizeBytes).Scan(ctx, &matches); err != nil {
-		return nil, fmt.Errorf("commit publication result: verify source variant: %w", err)
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant v
+		JOIN media_variant probe ON probe.id=? AND probe.size_bytes=v.size_bytes
+		WHERE v.id=? AND v.source_sha256=? AND v.size_bytes=?
+		AND (probe.id=v.id OR probe.source_sha256 IS NULL)
+		AND probe.ffprobe_version=? AND probe.analysis_policy_version=?)`,
+		audio.ProbeResultID, audio.MediaVariantID, digest, audio.SizeBytes,
+		audio.FFProbeVersion, audio.AnalysisPolicyVersion).Scan(ctx, &matches); err != nil {
+		return nil, nil, fmt.Errorf("commit publication result: verify source variant: %w", err)
 	}
 	if !matches {
-		return nil, ErrPublicationAdmissionConflict
+		return nil, nil, ErrPublicationAdmissionConflict
 	}
-	return digest, nil
+	return digest, &audio.ProbeResultID, nil
 }
 
 type publicationResultHolds struct {

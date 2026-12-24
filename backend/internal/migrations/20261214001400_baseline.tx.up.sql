@@ -3486,6 +3486,8 @@ CREATE TABLE public.track_edition_revision (
 CREATE TABLE public.track_publication (
     position_id uuid NOT NULL,
     source_sha256 bytea,
+    source_probe_result_id uuid,
+    CONSTRAINT track_publication_source_pair CHECK ((source_sha256 IS NULL) = (source_probe_result_id IS NULL)),
     epoch uuid NOT NULL,
     generation uuid NOT NULL,
     relative_path text NOT NULL,
@@ -8138,6 +8140,7 @@ ALTER TABLE ONLY public.track_publication
     ADD CONSTRAINT track_publication_position_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY public.track_publication
+    ADD CONSTRAINT track_publication_source_probe_fkey FOREIGN KEY (source_probe_result_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
     ADD CONSTRAINT track_publication_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 

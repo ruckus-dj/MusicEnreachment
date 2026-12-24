@@ -72,16 +72,17 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 	err := tx.NewRaw(`SELECT v.id AS variant_id, v.id AS media_variant_id, v.source_sha256, v.size_bytes,
 		m.id AS capture_analysis_id, m.observed_tags AS tags, m.tag_encoding,
 		m.winning_result_id AS metadata_winner, m.observed_at AS metadata_observed_at,
-		m.provenance AS metadata_provenance, v.ffprobe_json AS probe_result,
-		v.id AS probe_winner, v.ffprobe_version AS probe_version,
-		v.analysis_policy_version AS probe_policy, v.inspected_at AS probe_inspected_at,
+		m.provenance AS metadata_provenance, probe.ffprobe_json AS probe_result,
+		probe.id AS probe_winner, probe.ffprobe_version AS probe_version,
+		probe.analysis_policy_version AS probe_policy, probe.inspected_at AS probe_inspected_at,
 		f.id AS fingerprint_result_id, f.fingerprint, f.reported_duration AS fingerprint_duration,
 		true AS ready
 		FROM track_publication p
 		JOIN media_variant v ON v.source_sha256=p.source_sha256
+		JOIN media_variant probe ON probe.id=p.source_probe_result_id
 		JOIN media_metadata_result m ON m.source_sha256=v.source_sha256
 		LEFT JOIN media_fingerprint_result f ON f.source_sha256=v.source_sha256
-		WHERE p.position_id=? AND p.generation=? AND v.ffprobe_json IS NOT NULL`,
+		WHERE p.position_id=? AND p.generation=? AND probe.ffprobe_json IS NOT NULL`,
 		positionID, input.Rewrite.CurrentGeneration).Scan(ctx, &capture)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

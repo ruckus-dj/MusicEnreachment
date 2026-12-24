@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -114,7 +115,8 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	// can supply a capture once publication history is gone.
 	if _, err := f.db.NewRaw(`WITH frozen AS (
 		UPDATE track_publication_attempt SET matching_confidence=0,
-			frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+			frozen_inputs=jsonb_set(jsonb_set(frozen_inputs,'{audio,probe_result_id}',frozen_inputs#>'{audio,media_variant_id}'),
+				'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
 		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
 	), variant AS (
 		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,
@@ -238,7 +240,12 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	if _, err := f.db.ExecContext(ctx, `WITH frozen AS (
 		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
 		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
-	) INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+	), probe AS (
+		INSERT INTO media_variant(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		SELECT (audio->>'probe_result_id')::uuid,(audio->>'size_bytes')::bigint,
+			audio->>'ffprobe_version','{}',(audio->>'analysis_policy_version')::integer,'{}',now() FROM frozen
+	)
+	INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
 	SELECT ?, (audio->>'size_bytes')::bigint, ?, now(),'SHA-256' FROM frozen`, digest[:], f.guard.OperationID, uuid.New(), digest[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -288,4 +295,54 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	if err := f.db.NewRaw(`SELECT candidate_generation FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID).Scan(ctx, &generation); err != nil || generation != f.guard.CandidateGeneration {
 		t.Fatalf("attempt changed after rollback: generation=%s err=%v", generation, err)
 	}
+}
+
+func PublicationCapturesAcrossRootRemoval(t *testing.T, db *bun.DB, audio PublicationAudioInput, digest [sha256.Size]byte, locations int64) (IncomingGroupingCapture, IncomingGroupingCapture) {
+	t.Helper()
+	ctx := t.Context()
+	repo := NewSetupManagerRepository(db)
+	f := preparePublicationResultFixtureWithDatabase(t, db, "probe")
+	position := f.guard.ExpectedPositionID
+	check := func(label string, input PublicationInputs) IncomingGroupingCapture {
+		t.Helper()
+		var result IncomingGroupingCapture
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			capture, err := publicationMatchingCapture(ctx, tx, position, input)
+			if err != nil || capture == nil {
+				t.Fatalf("%s capture = %+v, %v", label, capture, err)
+			}
+			duration, err := exactStoredMetadataDuration(capture.ProbeResult)
+			if err != nil || duration == nil {
+				t.Fatalf("%s duration from %s: %v", label, capture.ProbeResult, err)
+			}
+			t.Logf("%s duration = %.0f s", label, *duration)
+			if *duration != 180 || capture.ProbeWinner == nil || *capture.ProbeWinner != audio.ProbeResultID {
+				t.Errorf("%s probe = %v, duration = %v, want %s and 180", label, capture.ProbeWinner, *duration, audio.ProbeResultID)
+			}
+			result = *capture
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	before := check("selected work", PublicationInputs{Audio: &audio})
+	input := publicationInputsFixture(t, "audio")
+	input.Audio.WorkID, input.Audio.MediaVariantID, input.Audio.ProbeResultID = audio.WorkID, audio.MediaVariantID, audio.ProbeResultID
+	input.Audio.RootID, input.Audio.LocationID = audio.RootID, audio.LocationID
+	input.Audio.SourceSHA256, input.Audio.SizeBytes = hex.EncodeToString(digest[:]), before.SizeBytes
+	input.Audio.FFProbeVersion, input.Audio.AnalysisPolicyVersion = *before.ProbeVersion, *before.ProbePolicy
+	if _, err := db.ExecContext(ctx, "UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?", string(mustJSON(input)), f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); err != nil || !ok {
+		t.Fatalf("commit selected probe: %v, %v", ok, err)
+	}
+	if err := NewSourceInventoryRepository(db).DeleteSourceRoot(ctx, audio.RootID, audio.ConfiguredRootPath, locations); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	return before, check("CURRENT rewrite after cleanup", PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: f.guard.CandidateGeneration}})
 }
