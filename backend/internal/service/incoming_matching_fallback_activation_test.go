@@ -89,7 +89,8 @@ func TestCurrentReconcileAdmitsEmptyFallbackWithoutProviderChild(t *testing.T) {
 }
 
 func fallbackActivationSnapshot(groupID, memberID uuid.UUID, tags string) persistence.IncomingMatchingReconcileSnapshot {
-	capture := persistence.IncomingGroupingCapture{VariantID: memberID, CaptureAnalysisID: reconcileUUIDPointer(uuid.New()), Ready: true, Tags: json.RawMessage(tags)}
+	capture := selectedReconcileCapture(tags)
+	capture.VariantID = memberID
 	return persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{{
 		Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: []uuid.UUID{memberID}},
 		Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},

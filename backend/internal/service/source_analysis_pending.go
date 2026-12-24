@@ -217,6 +217,15 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 	}
 	if len(ordinary) > 0 {
 		steps := pendingSteps(ordinary)
+		// A verified copy can inherit completed fingerprints even without
+		// an installed fpcalc. Only cache misses require the executable.
+		var reusedFingerprints map[uuid.UUID]bool
+		if steps[persistence.SourceStepFingerprint] {
+			reusedFingerprints, err = s.reusePendingCache(ctx, ordinary, persistence.SourceStepFingerprint, "")
+			if err != nil {
+				return firstOperation, err
+			}
+		}
 		selections := make(map[persistence.SourceStepName][]persistence.SourceAnalysisToolSelection)
 		var deferredProbes map[uuid.UUID]bool
 		for _, step := range []persistence.SourceStepName{persistence.SourceStepProbe, persistence.SourceStepFingerprint} {
@@ -226,12 +235,11 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 			selection, selectErr := s.selectedTools(ctx, step)
 			if selectErr == nil {
 				selections[step] = selection
-				deferred, cacheErr := s.reusePendingCache(ctx, ordinary, step, selection[0].VersionBanner)
-				if cacheErr != nil {
-					return firstOperation, cacheErr
-				}
 				if step == persistence.SourceStepProbe {
-					deferredProbes = deferred
+					deferredProbes, err = s.reusePendingCache(ctx, ordinary, step, selection[0].VersionBanner)
+					if err != nil {
+						return firstOperation, err
+					}
 				}
 				continue
 			}
@@ -239,6 +247,9 @@ func (s *SourceAnalysisOperations) AdmitPending(ctx context.Context, rootID uuid
 				return firstOperation, selectErr
 			}
 			for _, pending := range ordinary {
+				if step == persistence.SourceStepFingerprint && reusedFingerprints[pending.Work.ID] {
+					continue
+				}
 				for _, row := range pending.Steps {
 					if row.Step == string(step) {
 						if _, failErr := repository.FailPendingSourceAnalysisStep(ctx, rootID, pending.Work.ID, step, "The selected analysis tool is unavailable."); failErr != nil {
@@ -524,7 +535,7 @@ func (s *SourceAnalysisOperations) reusePendingCache(
 		if resultID == uuid.Nil || !pendingSourceFileCurrent(ctx, pending) {
 			continue
 		}
-		_, err = repository.ReusePendingSourceAnalysisCache(
+		reused, err := repository.ReusePendingSourceAnalysisCache(
 			ctx,
 			pending.Root.ID,
 			pending.Work.ID,
@@ -533,7 +544,7 @@ func (s *SourceAnalysisOperations) reusePendingCache(
 			probeVersion,
 			s.platform.Platform,
 		)
-		if errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) {
+		if (reused && err == nil && step == persistence.SourceStepFingerprint) || errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) {
 			if deferred == nil {
 				deferred = make(map[uuid.UUID]bool)
 			}

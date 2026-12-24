@@ -53,6 +53,7 @@ type MatchingInput struct {
 }
 
 type matchingScoringOptions struct {
+	acceptedPublication     bool
 	releaseReader           catalogdb.ReleaseReader
 	searchKeys              map[uuid.UUID]MatchingSearchKeys
 	acoustIDScores          map[MatchingAcoustIDKey]float64
@@ -91,6 +92,21 @@ func scoreCatalog(ctx context.Context, captures []persistence.IncomingGroupingCa
 	})
 }
 
+func matchingAudioReady(capture persistence.IncomingGroupingCapture, technical SourceTechnicalAnalysis) bool {
+	return capture.Ready && len(technical.Streams) == 1 && technical.Container.DurationMS != nil &&
+		*technical.Container.DurationMS > 0 && capture.HasLocalFingerprint()
+}
+
+func matchingGroupAudioReady(captures []persistence.IncomingGroupingCapture) bool {
+	for _, capture := range captures {
+		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
+		if err != nil || !matchingAudioReady(capture, technical) {
+			return false
+		}
+	}
+	return true
+}
+
 func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions) ([]MatchingInput, error) {
 	if len(candidates.Releases) != len(candidates.Layouts) {
 		return nil, catalog.ErrIncomplete
@@ -113,6 +129,11 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 		trackNumber, trackTotal := matching.PositionAndTotal(fields["track_number"], fields["track_total"])
 		discNumber, discTotal := matching.PositionAndTotal(fields["disc_number"], fields["disc_total"])
 		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
+		// Retained publication confidence uses the accepted observation even
+		// after the live analysis and its fingerprint are gone.
+		if !options.acceptedPublication && (err != nil || !matchingAudioReady(capture, technical)) {
+			return nil, nil
+		}
 		if err != nil && !isEmptyProbe(capture.ProbeResult) {
 			return nil, fmt.Errorf("parse saved source technical analysis: %w", err)
 		}

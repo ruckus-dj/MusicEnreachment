@@ -15,7 +15,7 @@ import (
 )
 
 // StartNormalizedSourceAnalysisDelivery atomically fences a queued River
-// delivery, reads the current root mode and active executables, and takes the
+// delivery, captures the root mode once per execution, and takes the
 // installation holds used by this attempt.
 func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelivery(
 	ctx context.Context,
@@ -143,6 +143,9 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 		if _, err := ValidateSourceAnalysisOperationContract(locked); err != nil {
 			return fmt.Errorf("start source analysis delivery: %w", err)
 		}
+		// A snoozed delivery keeps its execution identity and any staged
+		// artifact. Root mode changes apply only to new executions.
+		processingMode = root.ProcessingMode
 		for _, work := range works {
 			if _, err := tx.NewRaw(`INSERT INTO source_analysis_work_execution
 				(work_id, operation_id, operation_attempt, job_id, processing_mode)
@@ -150,14 +153,10 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 				work.WorkID, operationID, delivery.Attempt, delivery.JobID, root.ProcessingMode).Exec(ctx); err != nil {
 				return fmt.Errorf("start source analysis delivery: record work execution identity: %w", err)
 			}
-			var recordedMode string
 			if err := tx.NewRaw(`SELECT processing_mode FROM source_analysis_work_execution
 				WHERE work_id=? AND operation_id=? AND operation_attempt=? AND job_id=?`,
-				work.WorkID, operationID, delivery.Attempt, delivery.JobID).Scan(ctx, &recordedMode); err != nil {
+				work.WorkID, operationID, delivery.Attempt, delivery.JobID).Scan(ctx, &processingMode); err != nil {
 				return fmt.Errorf("start source analysis delivery: verify work execution identity: %w", err)
-			}
-			if recordedMode != root.ProcessingMode {
-				return fmt.Errorf("start source analysis delivery: execution mode was already recorded differently")
 			}
 		}
 		if _, err := tx.NewRaw(`DELETE FROM operation_tool_read_hold WHERE operation_id=?`, operationID).Exec(ctx); err != nil {
@@ -175,7 +174,7 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
 			return fmt.Errorf("start source analysis delivery: %w", err)
 		}
-		started, processingMode = locked, root.ProcessingMode
+		started = locked
 		return nil
 	})
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,37 @@ func TestSourceAnalysisApplyCacheAndRetryLifecycleWithPostgreSQL(t *testing.T) {
 	t.Run("successful_probe_retry_clears_error", func(t *testing.T) { runSuccessfulProbeRetryClearsPriorProbeFailure(t, database) })
 	t.Run("fingerprint_promotion_and_digestless_rerun", func(t *testing.T) { runFingerprintPromotionAndDigestlessRerunSerializeAcrossRoots(t, database) })
 	t.Run("concurrent_sha_apply_canonical_variant", func(t *testing.T) { runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t, database) })
+	t.Run("conflicting_size", func(t *testing.T) {
+		ctx := t.Context()
+		f := normalizedWorkOperationWithDatabase(t, database, canonicalAnalysisRootPath(t, "size-conflict"), true, []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}})
+		op := f.batchOperation(t)
+		admitAndRunNormalizedAnalysis(t, ctx, database, f.repository, f.client, op)
+		claim := persistence.SourceStepClaim{WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: *op.RiverJobID, Step: persistence.SourceStepSHA256}
+		attempt, err := f.repository.ClaimSourceAnalysisStep(ctx, claim)
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte("size conflict"))
+		id := uuid.New()
+		if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+ VALUES(?,512,?,now(),'sha256',?)`, id, digest[:], op.ID); err != nil {
+			t.Fatal(err)
+		}
+		_, err = f.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: claim.JobID, StepAttempt: attempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256"})
+		if err == nil || !strings.Contains(err.Error(), "conflicting size") {
+			t.Fatalf("size conflict: %v", err)
+		}
+		var state, diagnostic string
+		var intact bool
+		if err := database.NewRaw(`SELECT s.state,coalesce(s.safe_error,''),s.success_sha_variant_id IS NULL AND l.media_variant_id IS NULL
+ AND EXISTS(SELECT 1 FROM media_variant WHERE id=? AND source_sha256=? AND size_bytes=512)
+ FROM source_analysis_step s CROSS JOIN source_location l WHERE s.work_id=? AND s.step='sha256' AND l.id=?`, id, digest[:], f.work.ID, f.location.ID).Scan(ctx, &state, &diagnostic, &intact); err != nil {
+			t.Fatal(err)
+		}
+		if state != "failed" || !strings.Contains(diagnostic, "conflicting size") || !intact {
+			t.Fatalf("size conflict: state=%s diagnostic=%q original intact and unlinked=%v", state, diagnostic, intact)
+		}
+	})
 	t.Run("held_digest_does_not_block_another_file", func(t *testing.T) { runHeldDigestDoesNotBlockAnotherFile(t, database) })
 }
 
@@ -406,8 +438,8 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 	digest := sha256.Sum256([]byte("probe-cache-sha-first"))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var audio persistence.PublicationAudioInput
-	var probes []persistence.SourceProbeApply
-	// All copies miss before any worker publishes its probe. The oldest finishes last.
+	var first uuid.UUID
+	// Each owner settles before the next observation. The oldest observation arrives last.
 	for i, file := range copies {
 		location := insertAnalysisLocation(t, ctx, database, root.ID, file.path, 4096, probeMtime())
 		steps := []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}, {Step: persistence.SourceStepProbe, State: "pending"}}
@@ -443,13 +475,11 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 			FFProbeJSON:  json.RawMessage(`{"format":{"format_name":"flac","duration":"` + file.duration + `"},"streams":[{"index":1,"codec_type":"audio","codec_name":"flac","channels":2,"bits_per_raw_sample":"16"}]}`),
 			ObservedTags: json.RawMessage(`{}`), InspectedAt: now.Add(-file.age), AudioStreamCount: 1,
 		}
-		if _, hit, err := repository.LookupSourceProbe(ctx, digest, probe.FFProbeVersion, probe.AnalysisPolicy); err != nil || hit {
-			t.Fatalf("initial probe lookup %d = %v, %v", i, hit, err)
+		if i == 0 {
+			if _, hit, err := repository.LookupSourceProbe(ctx, digest, probe.FFProbeVersion, probe.AnalysisPolicy); err != nil || hit {
+				t.Fatalf("initial probe lookup = %v, %v", hit, err)
+			}
 		}
-		probes = append(probes, probe)
-	}
-	var first uuid.UUID
-	for i, probe := range probes {
 		selected, err := repository.ApplySourceProbe(ctx, probe)
 		if err != nil {
 			t.Fatal(err)

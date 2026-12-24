@@ -32,6 +32,7 @@ func prepareIndependentPendingAnalysis(t *testing.T, ctx context.Context, fixtur
 	}
 	other := fixture
 	other.track, other.work, other.metadataStep = location, work, false
+	other.fpcalcID = uuid.Nil
 	op := other.startScheduled(t, ctx)
 	return func() {
 		t.Helper()

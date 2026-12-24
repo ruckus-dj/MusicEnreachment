@@ -65,7 +65,7 @@ DECLARE
         'scan_pipeline_publication', 'scan_pipeline_publication_request', 'scan_pipeline_recheck_completion',
         'scan_pipeline_run', 'source_analysis_artifact', 'source_analysis_artifact_cleanup_item',
         'source_analysis_step', 'source_analysis_work', 'source_analysis_work_artifact_binding',
-        'source_analysis_work_execution', 'source_cleanup_completion', 'source_cleanup_explicit_retry',
+        'media_variant_analysis', 'source_analysis_work_execution', 'source_cleanup_completion', 'source_cleanup_explicit_retry',
         'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution',
         'source_cleanup_item', 'source_cleanup_owner', 'source_cleanup_recovery_item',
         'source_cleanup_recovery_state', 'source_cleanup_root_abandonment', 'source_location',

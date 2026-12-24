@@ -54,7 +54,10 @@ func (repository *SourceInventoryRepository) InvalidateSourceAnalysisWork(ctx co
 		if !held || !executionRecorded {
 			return ErrSourceAnalysisStale
 		}
-		return invalidateCurrentSourceAnalysisWork(ctx, tx, locked.Work.ID, locked.Location.ID)
+		if err := invalidateCurrentSourceAnalysisWork(ctx, tx, locked.Work.ID, locked.Location.ID); err != nil {
+			return err
+		}
+		return resumeVerifiedCopy(ctx, tx, claim.OperationID, repository.riverInserter)
 	})
 }
 

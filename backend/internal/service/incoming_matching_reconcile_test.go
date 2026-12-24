@@ -232,6 +232,14 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 	if len(admission.groups) != 1 || len(requests.acked) != 1 || requests.acked[0].GroupID != groupID || requests.acked[0].RequestedGeneration != 7 {
 		t.Fatalf("admissions=%v acknowledgements=%#v", admission.groups, requests.acked)
 	}
+	requests.requests[0].RequestedGeneration = 8
+	captures[0].ProbeResult = json.RawMessage(`{"format":{"duration":"180"},"streams":[{"codec_type":"audio"},{"codec_type":"audio"}]}`)
+	if err := reconciler.ReconcileCurrent(t.Context(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 18, RiverAttempt: 1, Epoch: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if len(admission.groups) != 1 || len(requests.acked) != 2 || requests.acked[1].RequestedGeneration != 8 {
+		t.Fatalf("ineligible audio should settle without admission: %v, %#v", admission.groups, requests.acked)
+	}
 	localQuery, err := mbcatalog.ArtistQuery(persistence.MatchingMembersFromCaptures(captures))
 	if err != nil || len(provider.queries) != 1 || provider.queries[0] != localQuery ||
 		localQuery != `(artist:"Corrected" OR artist:"corrected")` {
@@ -248,7 +256,7 @@ func reconcileTestSnapshot(t *testing.T, groups map[uuid.UUID]string, _ []uuid.U
 		if artist == "" {
 			tags = `{}`
 		}
-		capture := persistence.IncomingGroupingCapture{VariantID: memberID, CaptureAnalysisID: reconcileUUIDPointer(uuid.New()), Ready: true, Tags: json.RawMessage(tags)}
+		capture := persistence.IncomingGroupingCapture{VariantID: memberID, CaptureAnalysisID: reconcileUUIDPointer(uuid.New()), Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"), Tags: json.RawMessage(tags)}
 		snapshot.Groups = append(snapshot.Groups, persistence.IncomingMatchingReconcileGroup{
 			Group:          persistence.IncomingGroupingGroup{ID: groupID, Revision: "revision-" + groupID.String(), Members: []uuid.UUID{memberID}},
 			Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: groupID, Mode: "automatic"},

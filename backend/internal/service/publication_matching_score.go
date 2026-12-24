@@ -182,7 +182,7 @@ func scoreSelectedPublicationPair(captures []persistence.IncomingGroupingCapture
 ) (matching.MatchingScore, bool, error) {
 	inputs, err := buildMatchingInputs(
 		captures, snapshot,
-		matchingScoringOptions{searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, ignoreCompilationCredit: true},
+		matchingScoringOptions{acceptedPublication: true, searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, ignoreCompilationCredit: true},
 	)
 	if err != nil {
 		return matching.MatchingScore{}, false, err

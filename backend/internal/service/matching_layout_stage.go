@@ -240,6 +240,9 @@ func calculateMatchingLayoutUniverse(
 }
 
 func matchingLayoutStageFiles(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, map[uuid.UUID]bool, error) {
+	if !matchingGroupAudioReady(captures) {
+		return incomingCaptureView{}, nil, fmt.Errorf("matching layout stage requires completed audio analysis")
+	}
 	byMember := make(map[uuid.UUID]persistence.IncomingGroupingCapture)
 	conflicts := make(map[uuid.UUID]bool)
 	locations := make(map[uuid.UUID]bool)

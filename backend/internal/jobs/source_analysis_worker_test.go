@@ -699,6 +699,11 @@ func (preparer *metadataGateInputPreparer) PrepareMode(ctx context.Context, fenc
 	if err := os.Rename(preparer.sourcePath, preparer.movedPath); err != nil {
 		return nil, err
 	}
+	// A temporary non-regular entry is a read error. A missing path
+	// after hashing would instead transfer work to another copy.
+	if err := os.Mkdir(preparer.sourcePath, 0o700); err != nil {
+		return nil, err
+	}
 	return input, nil
 }
 
@@ -751,6 +756,10 @@ func TestSourceAnalysisWorkerMetadataPreValidationFailureSkipsReaderAndKeepsSibl
 		release()
 		t.Fatalf("metadata reader ran %d times despite failed pre-validation", calls)
 	}
+	if err := os.Remove(sourcePath); err != nil {
+		release()
+		t.Fatal(err)
+	}
 	if err := os.Rename(movedPath, sourcePath); err != nil {
 		release()
 		t.Fatal(err)
@@ -796,4 +805,20 @@ func preparedProbe() service.SourceAnalysisPreparation {
 
 func preparedFingerprint() service.SourceAnalysisPreparation {
 	return service.SourceAnalysisPreparation{Fingerprint: service.SourceAnalysisFingerprintOutcome{SourceAnalysisStepOutcome: service.SourceAnalysisStepOutcome{State: service.SourceAnalysisSucceeded}, Result: &persistence.SourceFingerprintResult{FPCalcVersion: "1.0", Fingerprint: "AQID"}}}
+}
+
+func (*workerGroupRepository) AcquireVariantAnalysis(context.Context, persistence.SourceStepClaim, int) (bool, error) {
+	return true, nil
+}
+
+func (*workerGroupRepository) ReuseSourceMetadata(context.Context, persistence.SourceStepClaim, int) (bool, error) {
+	return false, nil
+}
+
+func (*workerGroupRepository) LookupSourceProbe(context.Context, [32]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
+	return nil, false, nil
+}
+
+func (*workerGroupRepository) LookupSourceFingerprint(context.Context, [32]byte) (*persistence.SourceFingerprintResult, bool, error) {
+	return nil, false, nil
 }

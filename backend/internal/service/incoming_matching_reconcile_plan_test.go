@@ -90,8 +90,10 @@ func TestPlanIncomingMatchingReconcileSkipsManualAuthorityAndUnreadyGroups(t *te
 		}
 		return result
 	}
+	incomplete := group(uuid.New(), "automatic", true)
+	incomplete.MemberCaptures[memberID][0].Fingerprint = nil
 	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{
-		group(manualID, "manual", true), group(unreadyID, "automatic", false), group(chosenID, "automatic", true),
+		incomplete, group(manualID, "manual", true), group(unreadyID, "automatic", false), group(chosenID, "automatic", true),
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -548,7 +550,7 @@ func fallbackSnapshot(groupID, memberID uuid.UUID, tags string) persistence.Inco
 func selectedReconcileCapture(tags string) persistence.IncomingGroupingCapture {
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
-		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true,
+		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
 		Tags: json.RawMessage(tags),
 	}
 }

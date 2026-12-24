@@ -35,6 +35,7 @@ const (
 )
 
 type analysisWorkerRepository interface {
+	variantAnalysisRepository
 	service.SourceAnalysisRepository
 	service.SourceAnalysisCacheLookup
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
@@ -325,11 +326,35 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	if worker.inputPreparer == nil {
 		return fmt.Errorf("source analysis input preparer is unavailable")
 	}
+	steps := withoutAnalysisSteps(ordered, []persistence.SourceStepName{persistence.SourceStepSHA256})
+
+	waiting := false
+	acquire := func() error {
+		if len(steps) == 0 {
+			return nil
+		}
+		claim := variantClaim(fence, steps[0])
+		ok, err := worker.repository.AcquireVariantAnalysis(ctx, claim, claims[claim.Step])
+		if err != nil {
+			return err
+		}
+		if !ok {
+			waiting = true
+			return river.JobSnooze(time.Second)
+		}
+		return nil
+	}
+	digest := executions[0].ExistingSHA256
+	if _, hashing := byStep[persistence.SourceStepSHA256]; !hashing && digest != nil {
+		if err := acquire(); err != nil {
+			return err
+		}
+	}
 	prepareStarted := time.Now()
 	input, err := worker.inputPreparer.PrepareMode(ctx, fence, execution.ProcessingMode)
 	logSourceAnalysisStep(ctx, fence, "", 0, "prepare_input", prepareStarted, maintenanceReason(err), err != nil)
 	if err != nil {
-		if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
+		if errors.Is(err, service.ErrSourceAnalysisInputChanged) || digest != nil && errors.Is(err, service.ErrSourceAnalysisInputMissing) {
 			err := worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
 			return deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
 				Action: deliverydiagnostic.ActionPrepareFile,
@@ -354,11 +379,10 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			slog.WarnContext(ctx, "close prepared source analysis input", "work_id", workID, "operation_id", operation.ID, "reason", classifyBackgroundError(closeErr))
 			return
 		}
-		if input.ArtifactID != nil {
+		if !waiting && input.ArtifactID != nil {
 			worker.retireStagedArtifact(ctx, fence, *input.ArtifactID, input.ArtifactVersion)
 		}
 	}()
-	digest := executions[0].ExistingSHA256
 	if sha, selected := byStep[persistence.SourceStepSHA256]; selected {
 		preparer := worker.preparer
 		if preparer == nil {
@@ -386,17 +410,34 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			return errors.Join(err, worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
 				"Analysis requires a source digest.", failure.facts))
 		}
+		delete(claims, persistence.SourceStepSHA256)
+		if err := acquire(); err != nil {
+			return err
+		}
 	}
 	if digest == nil {
 		return worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
 			"Analysis requires a source digest.", invalidAnalysisDiagnostic())
 	}
-	steps := make([]persistence.SourceStepName, 0, len(ordered))
-	for _, step := range ordered {
-		if step != persistence.SourceStepSHA256 {
-			steps = append(steps, step)
+	if _, hashed := byStep[persistence.SourceStepSHA256]; hashed && len(steps) > 0 {
+		if err := input.Validate(ctx); err != nil {
+			if errors.Is(err, service.ErrSourceAnalysisInputChanged) || errors.Is(err, service.ErrSourceAnalysisInputMissing) {
+				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+			}
+			return worker.failClaimedSteps(ctx, operation, jobID, executions, claims, safeAnalysisReadFailure(err, "The source file could not be checked before analysis."), analysisInputDiagnostic(err, deliverydiagnostic.StageAnalyzingSource))
 		}
 	}
+	missing := make([]persistence.SourceStepName, 0, len(steps))
+	for _, step := range steps {
+		hit, err := reuseVariantStep(ctx, worker.repository, variantClaim(fence, step), claims[step], *digest, snapshot, operation.RerunTarget)
+		if err != nil {
+			return err
+		}
+		if !hit {
+			missing = append(missing, step)
+		}
+	}
+	steps = missing
 	var failures []error
 	var toolConfig service.SourceAnalysisPreparerConfig
 	toolConfigErr := error(nil)
@@ -411,6 +452,8 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	}
 	preparer := worker.preparer
 	if preparer == nil {
+		// All reusable results have already been selected.
+		toolConfig.Cache = nil
 		preparer = service.NewSourceAnalysisPreparer(toolConfig)
 	}
 	if toolConfigErr != nil {
@@ -467,7 +510,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		if inputChanged {
 			continue
 		}
-		if errors.Is(outcome.err, service.ErrSourceAnalysisInputChanged) {
+		if errors.Is(outcome.err, service.ErrSourceAnalysisInputChanged) || errors.Is(outcome.err, service.ErrSourceAnalysisInputMissing) {
 			inputChanged = true
 			cancelRunners()
 			invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.step)
@@ -479,7 +522,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			continue
 		}
 		if err := input.Validate(ctx); err != nil {
-			if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
+			if errors.Is(err, service.ErrSourceAnalysisInputChanged) || errors.Is(err, service.ErrSourceAnalysisInputMissing) {
 				inputChanged = true
 				cancelRunners()
 				invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.step)
@@ -594,6 +637,9 @@ func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, opera
 			return nil, worker.persistStepFailure(ctx, failure, prepared.SHA256.Diagnostic)
 		}
 		applied, applyErr := worker.repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: jobID, StepAttempt: attempt, SHA256: prepared.SHA256.Digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256"})
+		if errors.Is(applyErr, persistence.ErrSourceDigestSizeConflict) {
+			return nil, &sourceAnalysisStepFailure{safeError: applyErr.Error(), facts: analysisSaveDiagnostic("invalid_input")}
+		}
 		err = applyErr
 		if err == nil && applied != nil && len(applied.SourceSHA256) == 32 {
 			var digest [32]byte

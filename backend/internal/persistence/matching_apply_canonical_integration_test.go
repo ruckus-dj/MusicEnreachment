@@ -4,7 +4,6 @@ package persistence_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -45,9 +44,9 @@ func TestMatchingManualCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T)
 						size_bytes,mtime,origin_scan_operation_id FROM source_analysis_work WHERE id=?`, next, previous)
 				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)
 					VALUES (?,'sha256','succeeded',?,'executed')`, next, fixture.memberA)
-				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin)
-					SELECT ?,'metadata','succeeded',success_metadata_result_id,'sha256'
-					FROM source_analysis_step WHERE work_id=? AND step='metadata'`, next, previous)
+				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin,success_probe_variant_id,success_fingerprint_result_id)
+					SELECT ?,step,'succeeded',success_metadata_result_id,'sha256',success_probe_variant_id,success_fingerprint_result_id
+					FROM source_analysis_step WHERE work_id=? AND step<>'sha256'`, next, previous)
 				exec(`DELETE FROM source_work_variant_identity WHERE work_id=?`, previous)
 				exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, next, fixture.memberA)
 				return next
@@ -101,13 +100,12 @@ func TestMatchingManualCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T)
 			}
 			requestID := uuid.New()
 			if scenario.replace {
-				replaceWork(fixture.workA)
-				changed := sha256.Sum256([]byte("different audio"))
-				exec(`UPDATE media_variant SET source_sha256=? WHERE id=?`, changed[:], fixture.memberA)
+				next := replaceWork(fixture.workA)
+				exec(`UPDATE source_analysis_step SET success_sha_variant_id=? WHERE work_id=? AND step='sha256'`, fixture.memberB, next)
 				if _, err := repo.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 					t.Fatalf("changed SHA accepted after work replacement: %v", err)
 				}
-				exec(`UPDATE media_variant SET source_sha256=? WHERE id=?`, fixture.sourceSHA256A, fixture.memberA)
+				exec(`UPDATE source_analysis_step SET success_sha_variant_id=? WHERE work_id=? AND step='sha256'`, fixture.memberA, next)
 			}
 			saved, err := repo.ConfirmMatchingManual(ctx, fixture.group.ID, header.EvaluationRevision, fixture.releaseID, assignments, preview.PreviewDigest, requestID)
 			if err != nil {

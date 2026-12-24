@@ -179,6 +179,7 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 		if err := inventory.SettleNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "succeeded", "complete", ""); err != nil {
 			t.Fatalf("settle completed metadata analysis: %v", err)
 		}
+		seedMatchingAudio(t, db, work.ID)
 		works = append(works, work)
 	}
 	grouping := persistence.NewIncomingGroupingRepository(db)
@@ -948,5 +949,27 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	if got := snapshot.Tags.Position.Title; got != "" {
 		t.Errorf("missing lookup supplied registry title %q", got)
+	}
+}
+
+func seedMatchingAudio(t *testing.T, db *bun.DB, workID uuid.UUID) {
+	t.Helper()
+	fp := uuid.New()
+	if _, err := db.ExecContext(t.Context(), `WITH probe AS (
+		UPDATE media_variant SET ffprobe_version='fixture', analysis_policy_version=1,
+			ffprobe_json='{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}',
+			audio_stream_count=1, inspected_at=now(), observed_tags='{}'
+		WHERE id=(SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256')
+		RETURNING id,source_sha256
+	), fingerprint AS (
+		INSERT INTO media_fingerprint_result(id,fpcalc_version,version_banner,algorithm_namespace,
+			algorithm_id,fingerprint,reported_duration,calculated_at,parser_contract_version,source_sha256,winning_result_id)
+		SELECT ?, '1.4.0','fpcalc version 1.4.0','chromaprint',1,'fixture',180,now(),1,source_sha256,? FROM probe
+		RETURNING id
+	)
+	INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_variant_id,success_fingerprint_result_id)
+	VALUES (?,'probe','succeeded','executed',(SELECT id FROM probe),NULL),
+	       (?,'fingerprint','succeeded','executed',NULL,(SELECT id FROM fingerprint))`, workID, fp, fp, workID, workID); err != nil {
+		t.Fatal(err)
 	}
 }

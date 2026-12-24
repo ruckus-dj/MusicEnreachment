@@ -224,6 +224,23 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			deferred = true
 			continue
 		}
+		// An otherwise settled group can have no matching target (for example
+		// a multi-stream probe). A later analysis requests its own generation.
+		if _, artist := planned[groupID]; !artist {
+			if _, fallback := fallbacks[groupID]; !fallback {
+				captures := flattenReconcileCaptures(group)
+				if len(captures) == 0 {
+					deferred = true
+					continue
+				}
+				if !matchingGroupAudioReady(captures) {
+					if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
+						return fmt.Errorf("acknowledge ineligible audio for group %s: %w", groupID, err)
+					}
+					continue
+				}
+			}
+		}
 		if handled, err := service.reconcileOutageFallback(ctx, groupID, request.RequestedGeneration); err != nil {
 			if errors.Is(err, persistence.ErrCatalogDisabled) {
 				deferred = true

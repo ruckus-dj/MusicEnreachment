@@ -440,7 +440,7 @@ func matchingLayoutIncomingCapture(id, root uuid.UUID, position int) persistence
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
 		VariantID: id, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
-		CaptureAnalysisID: &analysisID, Ready: true,
+		CaptureAnalysisID: &analysisID, Ready: true, Fingerprint: new("fp"),
 		RelativePath: fmt.Sprintf("%s.flac", id), ConfiguredPath: "/music", InventoryPath: "/music",
 		Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(fmt.Sprintf(

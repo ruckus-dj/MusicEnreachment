@@ -42,6 +42,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 		SourceSHA256   []byte
 		Tags           currentArtistTags
 		Probe          currentArtistProbe
+		HasFingerprint bool
 	}
 	values := struct {
 		GroupID                uuid.UUID
@@ -71,6 +72,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 		value := captureValue{
 			LocationID: capture.LocationID, MediaVariantID: capture.MediaVariantID, SourceSHA256: capture.SourceSHA256,
 			Tags: tags, Probe: currentArtistScoringProbe(capture.ProbeResult),
+			HasFingerprint: capture.HasLocalFingerprint(),
 		}
 		if index, ok := first[capture.VariantID]; ok {
 			prior := scoring[index]
@@ -98,6 +100,10 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 	}
 	digest, err := digestCurrentArtistValues("melo:matching:artist-current:target:v1", values)
 	return digest, scoring, err
+}
+
+func (capture IncomingGroupingCapture) HasLocalFingerprint() bool {
+	return capture.Fingerprint != nil && strings.TrimSpace(*capture.Fingerprint) != ""
 }
 
 func currentArtistFingerprintAbsent(capture IncomingGroupingCapture) bool {

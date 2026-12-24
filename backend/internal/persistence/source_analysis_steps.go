@@ -232,6 +232,19 @@ func (repository *SourceInventoryRepository) ClaimSourceAnalysisStep(ctx context
 			WHERE work_id=? AND step=?`, attempt, claim.OperationID, claim.OperationAttempt, claim.JobID, claim.WorkID, claim.Step).Exec(ctx); err != nil {
 			return fmt.Errorf("claim source analysis step: persist claim: %w", err)
 		}
+		// A recovered delivery can start with an already committed digest.
+		// Claim only reserves a step. An occupied variant still requires
+		// AcquireVariantAnalysis before executing and the owner fence at apply.
+		if claim.Step != SourceStepSHA256 && locked.Location.MediaVariantID != nil {
+			if err := readStepDigest(ctx, tx, locked); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			_, err = electVariantAnalysis(ctx, tx, locked, locked.Digest)
+			return err
+		}
 		return nil
 	})
 	return attempt, err
@@ -248,6 +261,8 @@ func selectsSourceAnalysisStep(selections []SourceAnalysisStepSelection, workID 
 	}
 	return false
 }
+
+var ErrSourceDigestSizeConflict = errors.New("SHA-256 integrity error: canonical digest has conflicting size. Review the source file manually")
 
 // ApplySourceSHA256 commits the digest independently and promotes selected
 // results. INSERT and SELECT are separate statements for READ COMMITTED races.
@@ -292,7 +307,11 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 			return fmt.Errorf("apply source sha256: select canonical digest: %w", err)
 		}
 		if canonical.SizeBytes != locked.Work.SizeBytes {
-			return fmt.Errorf("apply source sha256: canonical digest has conflicting size")
+			canonical = nil
+			return persistSourceStepFailure(ctx, tx, locked, SourceStepFailure{
+				WorkID: apply.WorkID, OperationID: apply.OperationID, Step: SourceStepSHA256,
+				SafeError: ErrSourceDigestSizeConflict.Error(),
+			})
 		}
 		if err := fenceSourcePromotionConsumers(ctx, tx, apply.WorkID, scope); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
@@ -318,6 +337,9 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
+		if _, err := electVariantAnalysis(ctx, tx, locked, apply.SHA256); err != nil {
+			return fmt.Errorf("register variant analysis: %w", err)
+		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepSHA256, true)
 	}
 	options := &sql.TxOptions{Isolation: sql.LevelReadCommitted}
@@ -327,6 +349,10 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Report the conflict only after the failed step and its diagnostic commit.
+	if canonical == nil {
+		return nil, ErrSourceDigestSizeConflict
 	}
 	return canonical, nil
 }
@@ -746,24 +772,28 @@ func (repository *SourceInventoryRepository) FailSourceAnalysisStep(ctx context.
 		if err := checkSourceStepApplyFence(locked, failure.StepAttempt); err != nil || locked.Operation.State != "running" {
 			return fmt.Errorf("fail source analysis step: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed', safe_error=?, skip_reason=NULL,
+		return persistSourceStepFailure(ctx, tx, locked, failure)
+	})
+}
+
+func persistSourceStepFailure(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, failure SourceStepFailure) error {
+	if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='failed', safe_error=?, skip_reason=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL,
 			last_operation_id=?, updated_at=now() WHERE work_id=? AND step=?`, failure.SafeError, failure.OperationID, failure.WorkID, failure.Step).Exec(ctx); err != nil {
-			return fmt.Errorf("fail source analysis step: persist failure: %w", err)
-		}
-		if failure.Step == SourceStepProbe {
-			if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET probe_status='probe_error',safe_error=?,updated_at=now()
+		return fmt.Errorf("fail source analysis step: persist failure: %w", err)
+	}
+	if failure.Step == SourceStepProbe {
+		if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET probe_status='probe_error',safe_error=?,updated_at=now()
 				WHERE id=? AND probe_status='not_analyzed'`, failure.SafeError, locked.Location.ID); err != nil {
-				return fmt.Errorf("fail source analysis step: persist location probe status: %w", err)
-			}
+			return fmt.Errorf("fail source analysis step: persist location probe status: %w", err)
 		}
-		if failure.Step == SourceStepSHA256 {
-			if err := failPendingAfterSHA(ctx, tx, tx.NewSelect().ColumnExpr("?::uuid", failure.WorkID)); err != nil {
-				return err
-			}
+	}
+	if failure.Step == SourceStepSHA256 {
+		if err := failPendingAfterSHA(ctx, tx, tx.NewSelect().ColumnExpr("?::uuid", failure.WorkID)); err != nil {
+			return err
 		}
-		return recordScanPipelineAnalysis(ctx, tx, failure.WorkID, failure.Step, false)
-	})
+	}
+	return recordScanPipelineAnalysis(ctx, tx, failure.WorkID, failure.Step, false)
 }
 
 func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUID, operationAttempt int, jobID int64, stepName SourceStepName) (*lockedSourceStep, error) {
@@ -809,20 +839,38 @@ func lockSourceAnalysisStep(ctx context.Context, tx bun.Tx, workID, operationID 
 // Claims and failure recording must remain possible when hashing failed.
 // Only a successful result or cache reuse requires a current digest.
 func lockHashedSourceStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUID, operationAttempt int, jobID int64, stepName SourceStepName) (*lockedSourceStep, error) {
+	locked, err := lockDigestStep(ctx, tx, workID, operationID, operationAttempt, jobID, stepName)
+	if err != nil {
+		return nil, err
+	}
+	if locked.Step.State == "running" {
+		if err := checkVariantOwner(ctx, tx, locked); err != nil {
+			return nil, err
+		}
+	}
+	return locked, nil
+}
+
+func lockDigestStep(ctx context.Context, tx bun.Tx, workID, operationID uuid.UUID, operationAttempt int, jobID int64, stepName SourceStepName) (*lockedSourceStep, error) {
 	locked, err := lockSourceAnalysisStep(ctx, tx, workID, operationID, operationAttempt, jobID, stepName)
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.NewRaw(`SELECT v.id, v.source_sha256 FROM source_analysis_step sha
-			JOIN media_variant v ON v.id=sha.success_sha_variant_id
-			WHERE sha.work_id=? AND sha.step='sha256' AND sha.state='succeeded'
-			AND octet_length(v.source_sha256)=32`, workID).Scan(ctx, &locked.SHAVariantID, &locked.Digest); err != nil {
+	if err := readStepDigest(ctx, tx, locked); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, ErrSourceAnalysisStale
 		}
 		return nil, fmt.Errorf("read successful SHA-256: %w", err)
 	}
 	return locked, nil
+}
+
+func readStepDigest(ctx context.Context, tx bun.Tx, locked *lockedSourceStep) error {
+	return tx.NewRaw(`SELECT v.id,v.source_sha256 FROM source_analysis_step sha
+		JOIN media_variant v ON v.id=sha.success_sha_variant_id
+		WHERE sha.work_id=? AND sha.step='sha256' AND sha.state='succeeded'
+		AND v.id=? AND v.size_bytes=? AND octet_length(v.source_sha256)=32`,
+		locked.Work.ID, locked.Location.MediaVariantID, locked.Work.SizeBytes).Scan(ctx, &locked.SHAVariantID, &locked.Digest)
 }
 
 func checkSourceStepApplyFence(locked *lockedSourceStep, attempt int) error {

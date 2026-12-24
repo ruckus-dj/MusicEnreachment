@@ -12,10 +12,12 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
+const matchingAudioProbe = `{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}`
+
 func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing.T) {
 	analysisID := uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
-		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true,
+		VariantID: uuid.New(), CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
 		Tags: json.RawMessage(`{"ALBUM":["Compilation"],"ALBUMARTIST":["Performer"],"ARTIST":["Performer"],"TITLE":["Song"]}`),
 	}}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
@@ -63,6 +65,20 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	release := snapshot.Releases[0]
 	release.Tracks[0].ID = uuid.New()
 	provider := persistence.PublicationProviderTagContext{Release: release, Position: release.Tracks[0]}
+	for _, probe := range []string{
+		`{}`, `{"format":{"duration":"12"},"streams":[{"codec_type":"audio"},{"codec_type":"audio"}]}`, `{"format":{"duration":"12"},"streams":[{"codec_type":"video"}]}`,
+		`{"format":{"duration":"0"},"streams":[{"codec_type":"audio"}]}`, string(captures[0].ProbeResult),
+	} {
+		incomplete := captures[0]
+		incomplete.ProbeResult = json.RawMessage(probe)
+		if probe != string(captures[0].ProbeResult) {
+			incomplete.Fingerprint = new("fp")
+		}
+		if edges, err := BuildLayoutMatchingInputs([]persistence.IncomingGroupingCapture{incomplete}, snapshot, nil, nil); err != nil || len(edges) != 0 {
+			t.Fatalf("incomplete audio %s produced %d edges, %v", probe, len(edges), err)
+		}
+	}
+	captures[0].Fingerprint = new("fp")
 	live := captures[0]
 	live.MediaVariantID = &fileID
 	before, err := ScorePublicationMatchingCapture(live, provider)
@@ -175,7 +191,7 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 	capture := persistence.IncomingGroupingCapture{
 		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
-		Tags: json.RawMessage(`{"ARTIST":["Recording Artist"],"TITLE":["Song"]}`), ProbeResult: json.RawMessage(`{"format":{"duration":"200"},"streams":[{"codec_type":"audio","duration":"200"}]}`),
+		Tags: json.RawMessage(`{"ARTIST":["Recording Artist"],"TITLE":["Song"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(`{"format":{"duration":"200"},"streams":[{"codec_type":"audio","duration":"200"}]}`),
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
 		ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Release Artist"}},
@@ -209,7 +225,7 @@ func TestBuildMatchingInputsKeepsSearchScoresFileScopedAndOptional(t *testing.T)
 	fileOne, fileTwo := uuid.New(), uuid.New()
 	analysisOne, analysisTwo := uuid.New(), uuid.New()
 	capture := func(file, analysis uuid.UUID, path string) persistence.IncomingGroupingCapture {
-		return persistence.IncomingGroupingCapture{VariantID: file, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysis, Ready: true, RelativePath: path, ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"TITLE":["Song"],"ARTIST":["Artist"]}`), ProbeResult: json.RawMessage(`{}`)}
+		return persistence.IncomingGroupingCapture{VariantID: file, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysis, Ready: true, RelativePath: path, ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"TITLE":["Song"],"ARTIST":["Artist"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe)}
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{ProviderKey: "r", Name: "Album", Tracks: []catalogdb.MatchingReleaseTrack{{Position: 1, Medium: 0, RecordingProviderKey: "rec", RecordingTitle: "Song"}}}}, SearchScores: map[string]map[string]persistence.MatchingSearchScore{"query-one": {"r": {Value: 95, Present: true}}}}
 	inputs, err := buildMatchingInputs([]persistence.IncomingGroupingCapture{capture(fileOne, analysisOne, "one.flac"), capture(fileTwo, analysisTwo, "two.flac")}, snapshot, matchingScoringOptions{searchKeys: map[uuid.UUID]MatchingSearchKeys{fileOne: {Release: "query-one"}, fileTwo: {Release: "query-two"}}, acoustIDScores: map[MatchingAcoustIDKey]float64{{FileID: fileTwo, RecordingID: "rec"}: .75}})
@@ -247,7 +263,7 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 	capture := persistence.IncomingGroupingCapture{
 		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
 		CaptureAnalysisID: &analysisID, Ready: true, RelativePath: "song.flac", ConfiguredPath: "/music", InventoryPath: "/music",
-		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), ProbeResult: json.RawMessage(`{}`),
+		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{
 		Releases: []catalogdb.MatchingRelease{
@@ -324,7 +340,7 @@ func TestBuildMatchingInputsDoesNotInventTotalsForIncompleteTracks(t *testing.T)
 	capture := persistence.IncomingGroupingCapture{
 		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(), CaptureAnalysisID: &analysisID,
 		Ready: true, RelativePath: "track.flac", ConfiguredPath: "/music", InventoryPath: "/music", Mtime: time.Unix(1, 0),
-		Tags: json.RawMessage(`{"ALBUM":["Album"],"ARTIST":["Artist"]}`), ProbeResult: json.RawMessage(`{}`),
+		Tags: json.RawMessage(`{"ALBUM":["Album"],"ARTIST":["Artist"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
 	}
 	track := catalogdb.MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording", RecordingTitle: "Song"}
 	for _, complete := range []bool{false, true} {

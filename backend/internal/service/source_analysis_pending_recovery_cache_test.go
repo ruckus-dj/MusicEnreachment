@@ -252,12 +252,12 @@ func TestPendingSourceAnalysisAdmitsOneBatchPerWorkWithExactSteps(t *testing.T) 
 
 func TestRetainedRecoveryUsesApplicableCurrentCache(t *testing.T) {
 	for _, tt := range []struct {
-		name          string
-		probeCache    string
-		activeProbe   bool
-		probeChanged  bool
-		rerun         bool
-		ordinaryProbe bool
+		name         string
+		probeCache   string
+		activeProbe  bool
+		probeChanged bool
+		rerun        bool
+		ordinary     bool
 	}{
 		{name: "old probe cache misses, fingerprint needs no fpcalc", probeCache: "ffprobe version 7", activeProbe: true},
 		{name: "compatible current probe and fingerprint hit", probeCache: "ffprobe version 8", activeProbe: true},
@@ -266,16 +266,16 @@ func TestRetainedRecoveryUsesApplicableCurrentCache(t *testing.T) {
 		{name: "active probe change leaves the step pending", probeCache: "ffprobe version 8", activeProbe: true, probeChanged: true},
 		{
 			name: "active probe change leaves never-admitted probe pending", probeCache: "ffprobe version 8",
-			activeProbe: true, probeChanged: true, ordinaryProbe: true,
+			activeProbe: true, probeChanged: true, ordinary: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			testRetainedRecoveryCache(t, tt.probeCache, tt.activeProbe, tt.probeChanged, tt.rerun, tt.ordinaryProbe)
+			testRetainedRecoveryCache(t, tt.probeCache, tt.activeProbe, tt.probeChanged, tt.rerun, tt.ordinary)
 		})
 	}
 }
 
-func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, probeChanged, rerun, ordinaryProbe bool) {
+func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, probeChanged, rerun, ordinary bool) {
 	t.Helper()
 	rootPath, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -331,7 +331,7 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 			t.Fatal(err)
 		}
 		step.InputSnapshot = raw
-		if ordinaryProbe && stepName == string(persistence.SourceStepProbe) {
+		if ordinary {
 			step.InputSnapshot = nil
 			step.LastOperationID = nil
 		}

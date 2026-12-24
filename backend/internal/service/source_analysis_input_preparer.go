@@ -23,6 +23,10 @@ const sourceAnalysisCopyBufferSize = 128 * 1024
 // ordinary errors so that they can be retried or diagnosed.
 var ErrSourceAnalysisInputChanged = errors.New("source analysis input changed")
 
+// ErrSourceAnalysisInputMissing distinguishes a missing source path from
+// failures opening the staging area or managed tools.
+var ErrSourceAnalysisInputMissing = errors.New("source analysis input missing")
+
 type sourceAnalysisInputRepository interface {
 	GetSourceAnalysisInputSnapshot(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, *persistence.SourceRoot, error)
 }
@@ -129,12 +133,12 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	if mode == "in_place" {
 		pinnedRoot, openErr := preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
 		if openErr != nil {
-			return nil, fmt.Errorf("open pinned inventory root: %w", openErr)
+			return nil, sourceInputOpenError("open pinned inventory root", openErr)
 		}
 		file, openErr := sourcefs.OpenRegularAt(ctx, pinnedRoot, work.RelativePath)
 		if openErr != nil {
 			_ = pinnedRoot.Close()
-			return nil, fmt.Errorf("open pinned inventory file: %w", openErr)
+			return nil, sourceInputOpenError("open pinned inventory file", openErr)
 		}
 		input := &SourceAnalysisPreparedInput{File: file, ServerPath: filepath.Join(work.InventoryPath, filepath.FromSlash(work.RelativePath))}
 		input.validate = func(ctx context.Context) error {
@@ -270,11 +274,11 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 
 	sourceRoot, err = preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
 	if err != nil {
-		return failAcquisition(fmt.Errorf("open pinned inventory root: %w", err))
+		return failAcquisition(sourceInputOpenError("open pinned inventory root", err))
 	}
 	sourceFile, err = sourcefs.OpenRegularAt(ctx, sourceRoot, work.RelativePath)
 	if err != nil {
-		return failAcquisition(fmt.Errorf("open pinned inventory file: %w", err))
+		return failAcquisition(sourceInputOpenError("open pinned inventory file", err))
 	}
 	if err := preparer.verifySourceFileVersion(ctx, work, sourceFile); err != nil {
 		return failAcquisition(fmt.Errorf("verify inventory namespace before copy: %w", err))
@@ -510,7 +514,7 @@ func (preparer *SourceAnalysisInputPreparer) prepareRetained(
 func (preparer *SourceAnalysisInputPreparer) verifyCurrentSourceVersion(ctx context.Context, work *persistence.SourceAnalysisWork) error {
 	info, err := statRegularInCurrentNamespace(ctx, preparer.sourceOpen, work.InventoryPath, work.RelativePath)
 	if err != nil {
-		return fmt.Errorf("stat source analysis input: %w", err)
+		return sourceInputOpenError("stat source analysis input", err)
 	}
 	return checkSourceAnalysisVersion(work, info)
 }
@@ -637,4 +641,11 @@ func verifyOutputFileNamespace(ctx context.Context, opener sourcefs.Opener, root
 		return sourcefs.ErrRegisteredArtifactChanged
 	}
 	return nil
+}
+
+func sourceInputOpenError(action string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.Join(ErrSourceAnalysisInputMissing, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }

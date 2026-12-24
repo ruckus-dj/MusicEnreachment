@@ -28,6 +28,9 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 			continue
 		}
 		captures := flattenReconcileCaptures(group)
+		if len(captures) == 0 || !matchingGroupAudioReady(captures) {
+			continue
+		}
 		if _, err := incomingFilesFromCaptures(captures); err != nil {
 			return mbcatalog.InitialPlan{}, fmt.Errorf("select incoming matching metadata captures: %w", err)
 		}
@@ -43,7 +46,15 @@ func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) 
 	sort.Slice(members, func(i, j int) bool { return members[i].String() < members[j].String() })
 	captures := make([]persistence.IncomingGroupingCapture, 0)
 	for _, member := range members {
-		captures = append(captures, group.MemberCaptures[member]...)
+		before := len(captures)
+		for _, capture := range group.MemberCaptures[member] {
+			if incomingCaptureReady(capture) {
+				captures = append(captures, capture)
+			}
+		}
+		if len(captures) == before {
+			return nil
+		}
 	}
 	return captures
 }

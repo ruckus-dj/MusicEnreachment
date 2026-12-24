@@ -162,7 +162,7 @@ func matchingLayoutRecheckCapture(
 	analysisID := uuid.New()
 	return persistence.IncomingGroupingCapture{
 		VariantID: fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: root,
-		CaptureAnalysisID: &analysisID, Ready: true,
+		CaptureAnalysisID: &analysisID, Ready: true, Fingerprint: new("fp"),
 		RelativePath: fmt.Sprintf("%s.flac", fileID), ConfiguredPath: "/music", InventoryPath: "/music",
 		Mtime: time.Unix(1, 0),
 		Tags: json.RawMessage(fmt.Sprintf(

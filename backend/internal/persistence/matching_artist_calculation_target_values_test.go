@@ -156,6 +156,13 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 			input.Captures[1] = second
 		})
 	}
+	for i := range input.Captures {
+		input.Captures[i].Fingerprint = nil
+	}
+	if got, _ := read(); got == baseline {
+		t.Fatal("missing local fingerprints did not change matching readiness witness")
+	}
+	input.Captures[0].Fingerprint = first.Fingerprint
 	input.Captures[1].Fingerprint = new("different")
 	if got, scoring := read(); got == baseline || SameAcoustIDFingerprintIdentity(scoring[0], scoring[1]) {
 		t.Fatal("a fingerprint that changes the selector's conflict outcome was not witnessed")

@@ -347,6 +347,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 		t.Fatalf("metadata without a successful SHA step must remain unready: %+v, %v", partial, err)
 	}
 	variantID := seedSuccessfulSHA(t, db, &persistence.SourceAnalysisWork{ID: workID, LocationID: location.ID, SizeBytes: location.SizeBytes})
+	seedMatchingAudio(t, db, workID)
 	captures, err := grouping.CurrentCaptures(ctx)
 	if err != nil || len(captures) != 1 {
 		t.Fatalf("read CURRENT metadata baseline: captures=%+v err=%v", captures, err)

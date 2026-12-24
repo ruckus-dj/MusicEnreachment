@@ -8243,3 +8243,14 @@ WHERE l.media_variant_id IS NOT NULL;
 
 CREATE INDEX matching_provider_dependency_request_idx ON public.matching_provider_dependency(request_id);
 CREATE INDEX matching_apply_request_parent_idx ON public.matching_apply_request(parent_run_id);
+
+-- The owner is a delivery, not a lease on a path. Its live steps determine
+-- whether another verified copy must wait.
+CREATE TABLE public.media_variant_analysis (
+    source_sha256 bytea PRIMARY KEY REFERENCES public.media_variant(source_sha256) ON DELETE CASCADE,
+    owner_work_id uuid NOT NULL REFERENCES public.source_analysis_work(id) ON DELETE CASCADE,
+    operation_id uuid NOT NULL,
+    operation_attempt integer NOT NULL CHECK (operation_attempt > 0),
+    job_id bigint NOT NULL CHECK (job_id > 0)
+);
+CREATE INDEX media_variant_analysis_owner_idx ON public.media_variant_analysis(owner_work_id);

@@ -180,14 +180,11 @@ func newAnalysisDispatchFixtureWithMetadataBytes(t *testing.T, sourceBytes []byt
 		fixture = newAnalysisDispatchFixtureConfigured(t, nil, "in_place", "pending", sourceBytes)
 	}
 	fixture.metadataStep = true
-	fixture.worker.WithPreparer(service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{
-		ProbeExecutable: fixture.helperPath,
-		FFProbeVersion:  analysisDispatchRelease,
-		AnalysisPolicy:  persistence.SourceAnalysisPolicyVersion,
-		ProbeResult:     persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
-		Cache:           fixture.inventory,
-		MetadataReader:  matchingFixtureMetadataReader{},
-	}))
+	fixture.installAnalysisDispatchFPCalc(t, t.Context())
+	if _, err := fixture.database.ExecContext(t.Context(), "UPDATE source_analysis_step SET state='pending' WHERE work_id=? AND step='fingerprint'", fixture.work.ID); err != nil {
+		t.Fatal(err)
+	}
+	fixture.configureMatchingAnalysis(false)
 	return fixture
 }
 
@@ -209,13 +206,20 @@ func (reader matchingFixtureMetadataReader) Read(context.Context, string, metada
 
 // useArtistRouteMetadata preserves artist-search coverage under album-first matching.
 func (fixture *analysisDispatchFixture) useArtistRouteMetadata() {
+	fixture.configureMatchingAnalysis(true)
+}
+
+func (fixture *analysisDispatchFixture) configureMatchingAnalysis(withoutAlbum bool) {
 	fixture.worker.WithPreparer(service.NewSourceAnalysisPreparer(service.SourceAnalysisPreparerConfig{
-		ProbeExecutable: fixture.helperPath,
-		FFProbeVersion:  analysisDispatchRelease,
-		AnalysisPolicy:  persistence.SourceAnalysisPolicyVersion,
-		ProbeResult:     persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
-		Cache:           fixture.inventory,
-		MetadataReader:  matchingFixtureMetadataReader{withoutAlbum: true},
+		ProbeExecutable:   fixture.helperPath,
+		FFProbeVersion:    analysisDispatchRelease,
+		AnalysisPolicy:    persistence.SourceAnalysisPolicyVersion,
+		ProbeResult:       persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
+		Cache:             fixture.inventory,
+		MetadataReader:    matchingFixtureMetadataReader{withoutAlbum: withoutAlbum},
+		FPCalcExecutable:  filepath.Join(fixture.toolsRoot, "fpcalc", analysisDispatchRelease, tools.ExpectedExecutables(tools.PackageFPCalc, runtime.GOOS)[0]),
+		FPCalcVersion:     tools.FPCalcVersion{Version: analysisDispatchRelease, Banner: "fpcalc version " + analysisDispatchRelease},
+		FingerprintResult: persistence.SourceFingerprintResult{ID: uuid.New(), AlgorithmNamespace: "chromaprint", ParserContractVersion: 1},
 	}))
 }
 

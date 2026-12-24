@@ -3,13 +3,17 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io/fs"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/uptrace/bun"
 )
 
@@ -96,10 +100,21 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		JOIN source_analysis_work w ON w.id=h.work_id WHERE h.operation_id=? ORDER BY h.work_id`, operationID).Scan(ctx, &held); err != nil {
 		return fmt.Errorf("recover source analysis: read held work: %w", err)
 	}
+	// Inspect only a verified owner's path and never hold transaction locks
+	// while opening it. Ordinary recovery keeps the original pending intent.
+	unavailable, err := variantOwnerUnavailable(ctx, db, operationID)
+	if err != nil {
+		return err
+	}
 	var diagnostic sourceAnalysisTerminalDiagnostic
-	err := db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("recover source analysis: lock output admission gate: %w", err)
+		}
+		if unavailable {
+			if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
+				return err
+			}
 		}
 		rootIDs := make(map[uuid.UUID]struct{}, len(held)+1)
 		if captured.TargetSourceRootID != nil {
@@ -188,6 +203,36 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		if !strictFence && !invalidated && client != nil && operation.State == "queued" && operation.StartedAt == nil && len(artifactWorkIDs) == 0 {
 			restored, err := restoreMissingQueuedAnalysisDelivery(ctx, tx, operation, client)
 			if err != nil || restored {
+				return err
+			}
+		}
+		if !invalidated && unavailable && len(held) == 1 {
+			// The delivery and its root, location and immutable work are now
+			// locked. Recheck that the observed path still names this owner.
+			var current bool
+			work := held[0]
+			if err := tx.NewRaw(`SELECT EXISTS (
+				SELECT 1 FROM source_analysis_work w
+				JOIN source_root r ON r.id=w.source_root_id
+				JOIN source_location l ON l.id=w.current_location_id
+				JOIN media_variant v ON v.id=l.media_variant_id
+				JOIN media_variant_analysis a ON a.source_sha256=v.source_sha256 AND a.owner_work_id=w.id
+				WHERE w.id=? AND w.location_id=? AND w.current_location_id=w.location_id AND w.invalidated_at IS NULL
+				AND r.configured_path=w.configured_path AND r.inventory_path=w.inventory_path
+				AND l.relative_path=w.relative_path AND l.size_bytes=w.size_bytes AND l.mtime=w.mtime
+				AND a.operation_id=? AND a.operation_attempt=? AND a.job_id=?)`,
+				work.WorkID, work.LocationID, operationID, delivery.Attempt, delivery.JobID).Scan(ctx, &current); err != nil {
+				return err
+			}
+			if current {
+				if err := invalidateCurrentSourceAnalysisWork(ctx, tx, work.WorkID, work.LocationID); err != nil {
+					return err
+				}
+				invalidated = true
+			}
+		}
+		if invalidated {
+			if err := resumeVerifiedCopy(ctx, tx, operationID, client); err != nil {
 				return err
 			}
 		}
@@ -324,4 +369,39 @@ func insertReplacementSourceAnalysisDelivery(ctx context.Context, tx bun.Tx, cli
 		return 0, fmt.Errorf("replacement analysis delivery is not available")
 	}
 	return result.Job.ID, nil
+}
+
+// A changed stamp or absent path permits another verified copy to continue.
+// Unrelated IO failures do not establish that the owner disappeared.
+func variantOwnerUnavailable(ctx context.Context, db bun.IDB, operationID uuid.UUID) (bool, error) {
+	var work SourceAnalysisWork
+	err := db.NewRaw(`SELECT w.* FROM operation_source_work_hold h
+		JOIN source_analysis_work w ON w.id=h.work_id
+		JOIN source_root r ON r.id=w.source_root_id
+		JOIN media_variant_analysis a ON a.owner_work_id=w.id AND a.operation_id=h.operation_id
+		WHERE h.operation_id=? AND w.invalidated_at IS NULL AND w.current_location_id=w.location_id
+		AND r.configured_path=w.configured_path AND r.inventory_path=w.inventory_path
+		AND EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.work_id=w.id AND s.step<>'sha256'
+			AND s.execution_operation_id=h.operation_id AND s.state IN ('queued','running'))`, operationID).Scan(ctx, &work)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read variant owner for recovery: %w", err)
+	}
+	root, err := sourcefs.NewOpener().OpenRoot(ctx, work.InventoryPath)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist), ctx.Err()
+	}
+	defer func() { _ = root.Close() }()
+	file, err := sourcefs.OpenRegularAt(ctx, root, work.RelativePath)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist), ctx.Err()
+	}
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat(ctx)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist), ctx.Err()
+	}
+	return !fileversion.Same(info.Size(), info.ModTime(), work.SizeBytes, work.Mtime), nil
 }
