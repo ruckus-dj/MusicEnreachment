@@ -71,6 +71,7 @@ func main() {
 			os.Exit(runExperiment(os.Stdin, os.Stdout))
 		}
 	}
+	capture := len(os.Args) == 2 && os.Args[1] == "--capture-a"
 	selfCheck := len(os.Args) == 2 && os.Args[1] == "--self-check"
 	conflicts := len(os.Args) == 2 && os.Args[1] == "--apply-conflicts"
 	albumFirst := len(os.Args) == 2 && os.Args[1] == "--album-first"
@@ -78,14 +79,17 @@ func main() {
 	recovery := len(os.Args) == 2 && os.Args[1] == "--recovery"
 	full := len(os.Args) == 2 && os.Args[1] == "--recovery-full"
 	live := full || len(os.Args) == 2 && os.Args[1] == "--recovery-live"
-	if len(os.Args) != 1 && !albumFirst && !compilations && !recovery && !live && !conflicts && !selfCheck {
-		fmt.Fprintln(os.Stderr, "usage: matching-replay [--seal-a | --freeze | --compare | --compare-local | --experiment | --self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
+	if len(os.Args) != 1 && !capture && !albumFirst && !compilations && !recovery && !live && !conflicts && !selfCheck {
+		fmt.Fprintln(os.Stderr, "usage: matching-replay [--capture-a | --seal-a | --freeze | --compare | --compare-local | --experiment | --self-check | --album-first | --apply-conflicts | --compilations | --recovery | --recovery-live | --recovery-full]")
 		os.Exit(2)
 	}
 	dsn := os.Getenv("MATCHING_REPLAY_DSN")
 	if dsn == "" {
 		fmt.Fprintln(os.Stderr, "matching-replay: MATCHING_REPLAY_DSN is required")
 		os.Exit(1)
+	}
+	if capture {
+		os.Exit(runCapture(dsn, os.Stdin, os.Stdout))
 	}
 	if selfCheck {
 		os.Exit(runSelfCheck(dsn, os.Stdout))

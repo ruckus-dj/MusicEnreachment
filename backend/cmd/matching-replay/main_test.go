@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -140,6 +141,72 @@ func TestReplay(t *testing.T) {
 				row.Additional = append(row.Additional, other)
 				decode(`[{"FileID":"a","State":"ready","Candidates":[{`+recording+`,"Score":0},
 					{"ReleaseIDs":[{"Namespace":"musicbrainz","ID":"`+otherEdition+`"}]}]}]`, &row.Identification)
+				e := captureEvidence{
+					Control: row.Control, GroupID: uuid.NewString(), RunID: uuid.NewString(),
+					Revision: uuid.NewString(), Policy: "matching-rapidfuzz-v1", Members: map[string]string{"a": uuid.NewString()},
+					BuildVerified: true, ProbesVerified: true, CardsVerified: true,
+					WithoutAcoustID: true, BeforeSplit: true, CurrentVerified: true, OutcomesVerified: true, Mixed: &row.Control.Mixed,
+				}
+				saved := captureEvaluation{
+					GroupID: e.GroupID, RunID: e.RunID, Revision: e.Revision, Policy: e.Policy,
+					Kind: "artist_current_v1", Threshold: "0.7", Artist: []string{edition},
+					Hashes: map[string]string{e.Members["a"]: ""},
+					Decision: fmt.Sprintf(`{"version":1,"group_id":"%s","policy_version":"%s","outcome":"unique",
+						"selected_release":{"provider_release_id":"%s","provider_release_key":"%s"},
+						"assignments":[{"file_member_id":"%s","provider_track_id":"%s","medium":1,"position":1}]}`,
+						e.GroupID, e.Policy, uuid.NewString(), edition, e.Members["a"], uuid.NewString()),
+				}
+				missing := prepareCapture(e, saved)
+				if missing.Excluded != "missing_source_sha256" || missing.Control.Complete || missing.Control.A != nil || missing.Control.Input.Sources != nil {
+					t.Fatalf("missing SHA: %+v", missing)
+				}
+				var data, out bytes.Buffer
+				if json.NewEncoder(&data).Encode(missing.Control) != nil || runSeal(&data, &out) != 1 || out.Len() != 0 {
+					t.Fatal("expected seal rejection")
+				}
+				rejected := row
+				rejected.Control = missing.Control
+				var report comparisonReport
+				if json.NewEncoder(&data).Encode([]comparison{rejected}) != nil || runComparison(&data, &out) != 0 ||
+					json.Unmarshal(out.Bytes(), &report) != nil || report.Excluded["invalid_control"] != 1 || report.Compared != 0 {
+					t.Fatalf("expected invalid_control: %s", &out)
+				}
+				for pair, diff := range report.Changes {
+					if diff.Lost != 0 {
+						t.Fatalf("excluded capture affected %s: %+v", pair, diff)
+					}
+				}
+				saved.Hashes[e.Members["a"]] = v.SHA256
+				for reason, flag := range map[string]*bool{
+					"unverified_build": &e.BuildVerified, "unverified_probe": &e.ProbesVerified,
+					"unverified_cards": &e.CardsVerified, "unverified_group": &e.BeforeSplit,
+					"unverified_outcomes": &e.OutcomesVerified, "unverified_current": &e.CurrentVerified,
+				} {
+					*flag = false
+					got := prepareCapture(e, saved)
+					if got.Excluded != reason || got.Control.Complete || got.Control.valid() {
+						t.Fatalf("expected exclusion %s, got %q", reason, got.Excluded)
+					}
+					*flag = true
+				}
+				if saved.sameDecision(e.Control.A, map[string]string{e.Members["a"]: "a", uuid.NewString(): "leftover"}) {
+					t.Fatal("accepted an unreported split")
+				}
+				conflict := saved
+				conflict.Decision = strings.Replace(saved.Decision, `"position":1`, `"position":2`, 1)
+				if prepareCapture(e, conflict).Excluded != "different_decision" {
+					t.Fatal("accepted conflicting position")
+				}
+				conflict = saved
+				conflict.Artist = []string{otherEdition}
+				if prepareCapture(e, conflict).Excluded != "different_candidates" {
+					t.Fatal("accepted changed candidates")
+				}
+				captured := prepareCapture(e, saved)
+				if captured.Excluded != "" {
+					t.Fatal(captured.Excluded)
+				}
+				row.Control = captured.Control
 				changed := changes{Recording: 1, Edition: 1, Position: 1}
 				checkComparison(t, row, map[string]modeTotals{
 					"A": full, "B": full, "C": {Manual: 1}, "D": full, "DWithoutScore": full,
