@@ -6,16 +6,14 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 var ErrCacheMiss = fmt.Errorf("%w: accepted MusicBrainz evidence unavailable", ErrIncomplete)
 var ErrInvalidArtistDiscographyEvidence = errors.New("invalid artist discography evidence")
-
-type Ranker func([]persistence.MatchingAcquisitionCapturedMember, []MatchingReleaseHeader) ([]string, error)
 
 type Reader interface {
 	GetCurrentCachedResponse(context.Context, uuid.UUID, string, string) (*persistence.ProviderCachedResponse, error)
@@ -40,61 +38,73 @@ type InitialSearch struct {
 	Payload []byte
 }
 
+// ArtistSelection is an immutable projection, including the accepted
+// shortlist or its subset for the recovery tie check.
+type ArtistSelection struct {
+	ReleaseIDs []string
+	Projection persistence.ProviderMatchingSnapshot
+}
+
 // Catalog is bound to one captured source for live requests. CacheOnly
-// consumes exactly one accepted input: artist receipts, exhausted stages
+// consumes exactly one accepted input: an artist projection, exhausted stages
 // or a recheck continuation. It never consults Transport.
 type Catalog struct {
-	Artist    *ArtistHydration
+	Artist    *ArtistSelection
 	Stages    []persistence.CurrentFallbackStageInput
 	Scope     *Scope
 	Cache     Reader
 	Transport Transport
-	Rank      Ranker
 	Initial   *InitialSearch
 	Accepted  *Continuation
 	force     bool
 	refreshed map[string]bool
 }
 
-type Candidates = domain.CatalogCandidates[catalogdb.MatchingRelease, Retrieval]
-type Provider = domain.CatalogProvider[persistence.MatchingAcquisitionCapturedMember, catalogdb.MatchingRelease, Retrieval]
+var _ catalog.CatalogProvider = Catalog{}
 
-func (c Catalog) Candidates(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember, mode domain.CatalogMode) (Candidates, error) {
+func (Catalog) Code() string { return "musicbrainz" }
+func (Catalog) Name() string { return "MusicBrainz" }
+
+func (c Catalog) Candidates(ctx context.Context, members []domain.CatalogMember, mode domain.CatalogMode) (catalog.Candidates, error) {
 	if err := ctx.Err(); err != nil {
-		return Candidates{}, err
+		return catalog.Candidates{}, err
 	}
-	var result Retrieval
+	var result retrieval
 	var err error
 	switch mode {
 	case domain.CacheOnly:
 		if c.Initial != nil {
-			return Candidates{}, ErrCacheMiss
+			return catalog.Candidates{}, ErrCacheMiss
 		}
+
 		if c.Artist != nil {
-			if c.Accepted != nil || c.Stages != nil {
-				return Candidates{}, ErrCacheMiss
+			if c.Stages != nil || c.Accepted != nil || len(members) == 0 {
+				return catalog.Candidates{}, ErrCacheMiss
 			}
-			return c.Artist.candidates(ctx)
+			result.Shortlist = c.Artist.ReleaseIDs
+			result.Snapshot = c.Artist.Projection
+			result.CanonicalDependencies = result.Snapshot.CanonicalDependencies
+			break
 		}
 		if c.Stages != nil {
 			if c.Accepted != nil || len(c.Stages) == 0 || len(members) == 0 {
-				return Candidates{}, ErrCacheMiss
+				return catalog.Candidates{}, ErrCacheMiss
 			}
-			return acceptedStages(c.Stages)
+			return acceptedStages(ctx, c.Stages)
 		}
 		if c.Accepted == nil || c.Cache == nil || c.Scope == nil {
-			return Candidates{}, ErrCacheMiss
+			return catalog.Candidates{}, ErrCacheMiss
 		}
 		result, err = c.resume(ctx, members, *c.Accepted)
 		if err != nil && errors.Is(err, ErrIncomplete) {
-			return Candidates{}, fmt.Errorf("%w: %w", ErrCacheMiss, err)
+			return catalog.Candidates{}, fmt.Errorf("%w: %w", ErrCacheMiss, err)
 		}
 	case domain.Default, domain.ForceRefresh:
-		if len(members) == 0 || c.Accepted != nil || c.Stages != nil || c.Artist != nil || c.Transport == nil || c.Cache == nil || c.Rank == nil || c.Scope == nil {
-			return Candidates{}, ErrIncomplete
+		if len(members) == 0 || c.Accepted != nil || c.Stages != nil || c.Artist != nil || c.Transport == nil || c.Cache == nil || c.Scope == nil {
+			return catalog.Candidates{}, ErrIncomplete
 		}
 		if c.Scope.Config.Identity != c.Scope.Source.ConfigurationIdentity || Endpoint(c.Scope.Config) != c.Scope.Source.Endpoint {
-			return Candidates{}, ErrSourceChanged
+			return catalog.Candidates{}, ErrSourceChanged
 		}
 		c.force = mode == domain.ForceRefresh
 		if c.force {
@@ -106,19 +116,25 @@ func (c Catalog) Candidates(ctx context.Context, members []persistence.MatchingA
 			result, err = c.retrieve(ctx, members, c.Scope)
 		}
 	default:
-		return Candidates{}, fmt.Errorf("unknown catalog mode %d", mode)
+		return catalog.Candidates{}, fmt.Errorf("unknown catalog mode %d", mode)
 	}
 	if err != nil {
-		return Candidates{}, err
+		return catalog.Candidates{}, err
 	}
-	candidates := Candidates{Shortlist: result.Shortlist, Releases: result.Snapshot.Releases}
-	result.Shortlist, result.Snapshot.Releases = nil, nil
-	candidates.Evidence = result
-	return candidates, nil
+	result.Layouts = result.Snapshot.Releases
+	result.SearchScores = result.Snapshot.SearchScores
+	prepared, err := result.Prepare(c, result.Snapshot.Source.ProviderID)
+	if errors.Is(err, catalog.ErrIncomplete) {
+		if mode == domain.CacheOnly {
+			return catalog.Candidates{}, ErrCacheMiss
+		}
+		return catalog.Candidates{}, ErrIncomplete
+	}
+	return prepared, err
 }
 
-func (c *Catalog) recoverAccepted(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember) (Retrieval, error) {
-	var result Retrieval
+func (c *Catalog) recoverAccepted(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember) (retrieval, error) {
+	var result retrieval
 	d, deps, err := c.discoverRecovery(ctx, c.Scope, members, c.Initial.Key, c.Initial.Payload)
 	if err != nil || d == nil {
 		return result, err
@@ -130,14 +146,14 @@ func (c *Catalog) recoverAccepted(ctx context.Context, members []persistence.Mat
 	}
 	snapshot, err := c.HydrateShortlist(ctx, c.Scope, d.Shortlist)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	if snapshot.CanonicalDependencies == nil {
-		return Retrieval{}, ErrIncomplete
+		return retrieval{}, ErrIncomplete
 	}
 	merged, err := persistence.MergeMatchingCanonicalDependencies(*deps, *snapshot.CanonicalDependencies)
 	if err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	result.CanonicalDependencies = &merged
 	result.Shortlist, result.Snapshot = d.Shortlist, snapshot

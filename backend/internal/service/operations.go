@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -762,7 +763,7 @@ func (s *Operations) enqueueRetry(ctx context.Context, existing *persistence.Ope
 		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, ProviderFetchOperationArgs{OperationID: existing.ID}, acoustIDFetchInsertOpts())
 	case "provider_release_lookup", "provider_recording_lookup", "provider_release_search", "provider_recording_search", "provider_artist_search", "provider_artist_lookup", "provider_artist_release_browse":
 		discography := existing.Kind == artistDiscographyOperationKind &&
-			existing.ProviderCacheKey != nil && strings.HasPrefix(*existing.ProviderCacheKey, artistDiscographyCachePrefix)
+			existing.ProviderCacheKey != nil && strings.HasPrefix(*existing.ProviderCacheKey, mbcatalog.ArtistDiscographyPrefix)
 		args := ProviderFetchOperationArgs{OperationID: existing.ID, Discography: discography}
 		return s.enqueuer.RetryOperationAndEnqueue(ctx, existing.ID, s.river, args, nil)
 	case SourceScanOperationKind:

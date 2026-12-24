@@ -79,7 +79,7 @@ func (p *liveProbe) participants(input persistence.RecoveryDiagnosticInput, stag
 		p.stats.Empty++
 		return nil, nil
 	}
-	headers, fit, err := service.RecoveryParticipantHeaders(
+	headers, fit, err := mbcatalog.RecoveryParticipantHeaders(
 		p.ctx, p.provider, input.Intent.CapturedMembers, page.Items[0].ID,
 	)
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -22,27 +23,27 @@ func (service *ProviderFetchService) RetrieveMatchingLocalRecheckMusicBrainzAtSo
 	captures []persistence.IncomingGroupingCapture,
 	_ float64,
 	source persistence.AutomaticFallbackProviderSource,
-) (MatchingLocalRecheckMusicBrainzRetrieval, error) {
+) (catalog.Candidates, error) {
 	if service == nil || service.registry == nil || service.cache == nil || service.factory == nil {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, fmt.Errorf("MusicBrainz provider fetch service is unavailable")
+		return catalog.Candidates{}, fmt.Errorf("MusicBrainz provider fetch service is unavailable")
 	}
 	if err := ctx.Err(); err != nil {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+		return catalog.Candidates{}, err
 	}
 	scope, err := service.matchingLocalRecheckProviderScope(ctx, source)
 	if err != nil {
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+		return catalog.Candidates{}, err
 	}
 	members, err := MatchingLayoutRetrievalMembers(captures)
 	if err != nil {
-		return mbcatalog.Retrieval{}, err
+		return catalog.Candidates{}, err
 	}
-	result, err := runCatalog(ctx, service.musicBrainzCatalog(scope), members, domain.Default)
+	result, err := service.musicBrainzCatalog(scope).Candidates(ctx, members, domain.Default)
 	if err != nil {
 		if service.matchingLocalRecheckProviderChanged(ctx, source) {
-			return MatchingLocalRecheckMusicBrainzRetrieval{}, mbcatalog.ErrSourceChanged
+			return catalog.Candidates{}, mbcatalog.ErrSourceChanged
 		}
-		return MatchingLocalRecheckMusicBrainzRetrieval{}, err
+		return catalog.Candidates{}, err
 	}
 	return result, nil
 }
@@ -91,7 +92,7 @@ func (service *ProviderFetchService) matchingLocalRecheckProviderChanged(ctx con
 // SearchArtists runs one artist search on the captured source.
 func (transport catalogTransport) SearchArtists(ctx context.Context, scope *mbcatalog.Scope, query string, offset, limit int) (musicbrainz.SearchResult, error) {
 	canonicalQuery := strings.TrimSpace(query)
-	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, fmt.Sprintf("artist-search:%d:%d:%s", offset, limit, canonicalQuery),
+	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("artist", offset, limit, canonicalQuery),
 		func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.SearchArtists(ctx, canonicalQuery, offset, limit)
 			if err != nil {
@@ -105,7 +106,7 @@ func (transport catalogTransport) SearchArtists(ctx context.Context, scope *mbca
 // Search runs one artistless fallback stage.
 func (transport catalogTransport) Search(ctx context.Context, scope *mbcatalog.Scope, kind, query string, offset, limit int) (musicbrainz.SearchResult, error) {
 	if kind == "provider_recording_search" {
-		return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, fmt.Sprintf("recording-search:%d:%d:%s", offset, limit, query),
+		return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("recording", offset, limit, query),
 			func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 				result, err := provider.SearchRecordings(ctx, query, offset, limit)
 				if err != nil {
@@ -115,7 +116,7 @@ func (transport catalogTransport) Search(ctx context.Context, scope *mbcatalog.S
 				return result, graph, result.Raw, result.Created.UTC().Format(time.RFC3339Nano), err
 			})
 	}
-	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, fmt.Sprintf("release-search:%d:%d:%s", offset, limit, query),
+	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("release", offset, limit, query),
 		func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.SearchReleases(ctx, query, offset, limit)
 			if err != nil {
@@ -126,7 +127,6 @@ func (transport catalogTransport) Search(ctx context.Context, scope *mbcatalog.S
 		})
 }
 
-type MatchingLocalRecheckMusicBrainzRetrieval = mbcatalog.Retrieval
 type MatchingLocalRecheckRetrievalResult = mbcatalog.Continuation
 type MatchingLocalRecheckTargetWitness = mbcatalog.TargetWitness
 type MatchingLocalRecheckContinuationOwner = mbcatalog.Owner
@@ -136,39 +136,28 @@ var ErrMatchingLocalRecheckMusicBrainzIncomplete = mbcatalog.ErrIncomplete
 type catalogTransport struct{ service *ProviderFetchService }
 
 func (service *ProviderFetchService) musicBrainzCatalog(scope *mbcatalog.Scope) *mbcatalog.Catalog {
-	return &mbcatalog.Catalog{Scope: scope, Cache: service.cache, Transport: catalogTransport{service}, Rank: RankMatchingReleaseShortlist}
+	return &mbcatalog.Catalog{Scope: scope, Cache: service.cache, Transport: catalogTransport{service}}
 }
 
-func runCatalog(ctx context.Context, provider mbcatalog.Provider, members []persistence.MatchingAcquisitionCapturedMember, mode domain.CatalogMode) (mbcatalog.Retrieval, error) {
-	candidates, err := provider.Candidates(ctx, members, mode)
-	if err != nil {
-		return mbcatalog.Retrieval{}, err
-	}
-	result := candidates.Evidence
-	result.Shortlist = candidates.Shortlist
-	result.Snapshot.Releases = candidates.Releases
-	return result, nil
-}
-
-func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(ctx context.Context, source persistence.AutomaticFallbackProviderSource, captures []persistence.IncomingGroupingCapture, result mbcatalog.Continuation) (mbcatalog.Retrieval, error) {
+func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(ctx context.Context, source persistence.AutomaticFallbackProviderSource, captures []persistence.IncomingGroupingCapture, result mbcatalog.Continuation) (catalog.Candidates, error) {
 	members, err := MatchingLayoutRetrievalMembers(captures)
 	if err != nil {
-		return mbcatalog.Retrieval{}, mbcatalog.ErrCacheMiss
+		return catalog.Candidates{}, mbcatalog.ErrCacheMiss
 	}
 	if err := mbcatalog.ValidateContinuation(result); err != nil {
-		return mbcatalog.Retrieval{}, fmt.Errorf("%w: %w", mbcatalog.ErrCacheMiss, err)
+		return catalog.Candidates{}, fmt.Errorf("%w: %w", mbcatalog.ErrCacheMiss, err)
 	}
 	if service == nil || service.registry == nil || service.cache == nil {
-		return mbcatalog.Retrieval{}, mbcatalog.ErrCacheMiss
+		return catalog.Candidates{}, mbcatalog.ErrCacheMiss
 	}
 	scope, err := service.matchingLocalRecheckProviderScope(ctx, source)
 	if err != nil {
-		return mbcatalog.Retrieval{}, err
+		return catalog.Candidates{}, err
 	}
 	accepted := mbcatalog.Catalog{Scope: scope, Cache: service.cache, Accepted: &result}
-	retrieval, err := runCatalog(ctx, accepted, members, domain.CacheOnly)
+	retrieval, err := accepted.Candidates(ctx, members, domain.CacheOnly)
 	if err != nil && service.matchingLocalRecheckProviderChanged(ctx, source) {
-		return mbcatalog.Retrieval{}, mbcatalog.ErrSourceChanged
+		return catalog.Candidates{}, mbcatalog.ErrSourceChanged
 	}
 	return retrieval, err
 }
@@ -179,7 +168,7 @@ func (transport catalogTransport) Lookup(ctx context.Context, scope *mbcatalog.S
 		mode = providerReadFresh
 	}
 	var accepted []byte
-	_, err := fetchProviderResponsePinnedWithMode(transport.service, ctx, scope.Config, scope.Source, kind+"-lookup:"+id,
+	_, err := fetchProviderResponsePinnedWithMode(transport.service, ctx, scope.Config, scope.Source, mbcatalog.LookupKey(kind, id),
 		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			lookup, normalize := provider.LookupRelease, NormalizeMusicBrainzReleaseLookup
 			switch kind {

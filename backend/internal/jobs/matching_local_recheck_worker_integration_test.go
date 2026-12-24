@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
@@ -306,9 +307,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	inserter := &incomingMatchingReconcileInserterSlot{}
 	operations := service.NewOperationsWithRiver(fixture.setup, inserter)
 	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, fetch, fixture.setup, inserter, fixture.inventory).
-		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
 			Repository: persistence.NewMatchingLocalCatalogRepository(db),
-			Rank:       service.RankLocalHeaders,
 		}))
 	reconcileWorker := NewIncomingMatchingReconcileWorker(fixture.inventory, reconcile)
 	evaluator := service.NewMatchingEvaluationService(groups, grouping, providerCache, candidates, fixture.registry)

@@ -9,8 +9,8 @@ import (
 	"maps"
 	"reflect"
 	"slices"
-	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -20,17 +20,13 @@ const AlbumNoCandidates = "album_first_no_candidates"
 
 // Keep discovery run-owned. Shared search responses can be refreshed without
 // changing the accepted candidate universe or contributing to its pair scores.
-type AlbumReceipt struct {
-	Key        string   `json:"key"`
-	Digest     string   `json:"digest"`
-	ReleaseIDs []string `json:"release_ids"`
-}
+type AlbumReceipt = catalog.AlbumReceipt
 
 func (service *Catalog) album(
 	ctx context.Context,
 	plan policy.TypedFallbackQueryPlan, scope *Scope,
-) (Retrieval, error) {
-	var result Retrieval
+) (retrieval, error) {
+	var result retrieval
 	var err error
 	if len(plan.Stages) == 0 {
 		// Missing query evidence is not a successful empty provider response.
@@ -41,7 +37,7 @@ func (service *Catalog) album(
 	for _, stage := range plan.Stages {
 		receipt, err := service.retrieveLocalAlbumFirstStage(ctx, scope, stage)
 		if err != nil {
-			return Retrieval{}, err
+			return retrieval{}, err
 		}
 		result.AlbumFirst = append(result.AlbumFirst, receipt)
 	}
@@ -61,19 +57,19 @@ func (service *Catalog) album(
 		result.Snapshot, err = service.hydrateRecoveryUniverse(ctx, scope, result.Shortlist)
 	}
 	if err != nil {
-		return Retrieval{}, fmt.Errorf("hydrate Local recheck release universe: %w", err)
+		return retrieval{}, fmt.Errorf("hydrate Local recheck release universe: %w", err)
 	}
 	if result.Snapshot.CanonicalDependencies == nil {
-		return Retrieval{}, ErrIncomplete
+		return retrieval{}, ErrIncomplete
 	}
 	if err := validateLocalAlbumFirstDirectLookup(result.AlbumFirst, result.Snapshot); err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	result.Snapshot.SearchScores = nil
 	result.CanonicalDependencies = result.Snapshot.CanonicalDependencies
 	result.CanonicalScoringDependencies = result.Snapshot.CanonicalDependencies
 	if err := sealLocalRecheckProviderRevision(&result); err != nil {
-		return Retrieval{}, err
+		return retrieval{}, err
 	}
 	return result, nil
 }
@@ -88,17 +84,6 @@ func AlbumPlan(members []persistence.MatchingAcquisitionCapturedMember) (policy.
 		return policy.TypedFallbackQueryPlan{}, ErrIncomplete
 	}
 	return plan, nil
-}
-
-func StageKey(stage policy.TypedFallbackQueryStage) (kind, key string, ok bool) {
-	kind, prefix, ok := policy.ProviderKindForFallbackStage(stage.Kind)
-	if !ok {
-		return "", "", false
-	}
-	if kind == "provider_release_lookup" {
-		return kind, prefix + ":" + stage.Query, true
-	}
-	return kind, fmt.Sprintf("%s:%d:%d:%s", prefix, stage.Offset, stage.Limit, stage.Query), true
 }
 
 func (service *Catalog) retrieveLocalAlbumFirstStage(
@@ -155,7 +140,7 @@ func AlbumEvidence(receipts []AlbumReceipt) persistence.MatchingProviderLayoutEv
 	var evidence persistence.MatchingProviderLayoutEvidence
 	ids := make(map[string]struct{})
 	for _, receipt := range receipts {
-		if strings.HasPrefix(receipt.Key, "release-lookup:") {
+		if IsReleaseLookupKey(receipt.Key) {
 			// A direct lookup gets its own receipt. The persistence shape
 			// exposes it as a separate field only when it was the sole query.
 			if len(receipts) == 1 {
@@ -170,7 +155,7 @@ func AlbumEvidence(receipts []AlbumReceipt) persistence.MatchingProviderLayoutEv
 	}
 	evidence.ReleaseKeys = slices.Sorted(maps.Keys(ids))
 	for _, id := range evidence.ReleaseKeys {
-		evidence.HydrationKeys = append(evidence.HydrationKeys, "release-lookup:"+id)
+		evidence.HydrationKeys = append(evidence.HydrationKeys, LookupKey("release", id))
 	}
 	slices.Sort(evidence.QueryKeys)
 	evidence.QueryKeys = slices.Compact(evidence.QueryKeys)
@@ -192,7 +177,7 @@ func ValidateAlbumContinuation(result Continuation) error {
 				return ErrIncomplete
 			}
 		}
-		if id, direct := strings.CutPrefix(receipt.Key, "release-lookup:"); direct {
+		if kind, id, direct := CutLookupKey(receipt.Key); direct && kind == "release" {
 			canonical, err := CanonicalMBID(id)
 			if err != nil || !ValidMBID(id) || canonical != id || i != 0 || len(receipt.ReleaseIDs) > 1 ||
 				(len(receipt.ReleaseIDs) == 1 && receipt.ReleaseIDs[0] != id) {
@@ -205,8 +190,7 @@ func ValidateAlbumContinuation(result Continuation) error {
 					return ErrIncomplete
 				}
 			}
-		} else if !strings.HasPrefix(receipt.Key, "release-search:0:10:") &&
-			!strings.HasPrefix(receipt.Key, "recording-search:0:10:") {
+		} else if !isAlbumSearchKey(receipt.Key) {
 			return ErrIncomplete
 		}
 	}
@@ -229,7 +213,7 @@ func ValidateAlbumContinuation(result Continuation) error {
 }
 
 func validateLocalAlbumFirstDirectLookup(receipts []AlbumReceipt, snapshot persistence.ProviderMatchingSnapshot) error {
-	if len(receipts) == 0 || !strings.HasPrefix(receipts[0].Key, "release-lookup:") || len(receipts[0].ReleaseIDs) == 0 {
+	if len(receipts) == 0 || !IsReleaseLookupKey(receipts[0].Key) || len(receipts[0].ReleaseIDs) == 0 {
 		return nil
 	}
 	direct := receipts[0]

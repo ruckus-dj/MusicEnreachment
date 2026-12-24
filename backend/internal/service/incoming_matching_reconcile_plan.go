@@ -11,76 +11,31 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
-type IncomingMatchingReconcilePlan struct {
-	PlannedGroups    []IncomingMatchingReconcileTarget `json:"planned_groups"`
-	DeferredGroupIDs []uuid.UUID                       `json:"deferred_group_ids"`
-}
-
 const TypedFallbackQueryPlanVersion = policy.TypedFallbackQueryPlanVersion
 
 type TypedFallbackQueryPlan = policy.TypedFallbackQueryPlan
 type TypedFallbackQueryStage = policy.TypedFallbackQueryStage
 
-type IncomingMatchingFallbackTarget struct {
-	GroupID       uuid.UUID              `json:"group_id"`
-	GroupRevision string                 `json:"group_revision"`
-	Plan          TypedFallbackQueryPlan `json:"plan"`
-}
+type IncomingMatchingFallbackTarget = mbcatalog.FallbackTarget
+type IncomingMatchingReconcileTarget = mbcatalog.ArtistTarget
 
-type IncomingMatchingReconcileTarget struct {
-	GroupID       uuid.UUID `json:"group_id"`
-	GroupRevision string    `json:"group_revision"`
-	Query         string    `json:"query"`
-}
-
-// PlanIncomingMatchingReconcile reserves artist acquisition for ready groups
-// without an edition identity or title. Deferred groups use typed searches.
-func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcileSnapshot) (IncomingMatchingReconcilePlan, error) {
+func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcileSnapshot) (mbcatalog.InitialPlan, error) {
 	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
-	plan := IncomingMatchingReconcilePlan{
-		PlannedGroups:    make([]IncomingMatchingReconcileTarget, 0),
-		DeferredGroupIDs: make([]uuid.UUID, 0),
-	}
+	plan := mbcatalog.InitialPlan{Artists: []mbcatalog.ArtistTarget{}, Fallbacks: []mbcatalog.FallbackTarget{}}
 	for _, group := range groups {
 		if group.Authority.Mode != "automatic" || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
 			continue
 		}
-		tagSets, err := reconcileGroupTagSets(group)
-		if err != nil {
-			return IncomingMatchingReconcilePlan{}, err
+		captures := flattenReconcileCaptures(group)
+		if _, err := incomingFilesFromCaptures(captures); err != nil {
+			return mbcatalog.InitialPlan{}, fmt.Errorf("select incoming matching metadata captures: %w", err)
 		}
-		_, query := mbcatalog.Plan(tagSets)
-		if query == "" {
-			plan.DeferredGroupIDs = append(plan.DeferredGroupIDs, group.Group.ID)
-			continue
+		if err := plan.AddGroup(group.Group.ID, group.Group.Revision, persistence.MatchingMembersFromCaptures(captures)); err != nil {
+			return mbcatalog.InitialPlan{}, err
 		}
-		plan.PlannedGroups = append(plan.PlannedGroups, IncomingMatchingReconcileTarget{GroupID: group.Group.ID, GroupRevision: group.Group.Revision, Query: query})
 	}
 	return plan, nil
-}
-
-// PlanIncomingMatchingFallbacks plans edition-first retrieval and its recording
-// backups. A typed empty plan also accounts for groups with no search terms.
-func PlanIncomingMatchingFallbacks(snapshot persistence.IncomingMatchingReconcileSnapshot) ([]IncomingMatchingFallbackTarget, error) {
-	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
-	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
-	plans := make([]IncomingMatchingFallbackTarget, 0)
-	for _, group := range groups {
-		if group.Authority.Mode != "automatic" || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
-			continue
-		}
-		tagSets, err := reconcileGroupTagSets(group)
-		if err != nil {
-			return nil, err
-		}
-		fallbackPlan, artistQuery := mbcatalog.Plan(tagSets)
-		if artistQuery != "" {
-			continue
-		}
-		plans = append(plans, IncomingMatchingFallbackTarget{GroupID: group.Group.ID, GroupRevision: group.Group.Revision, Plan: fallbackPlan})
-	}
-	return plans, nil
 }
 
 func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) []persistence.IncomingGroupingCapture {
@@ -91,14 +46,6 @@ func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) 
 		captures = append(captures, group.MemberCaptures[member]...)
 	}
 	return captures
-}
-
-func reconcileGroupTagSets(group persistence.IncomingMatchingReconcileGroup) ([]map[string][]string, error) {
-	captures := flattenReconcileCaptures(group)
-	if _, err := incomingFilesFromCaptures(captures); err != nil {
-		return nil, fmt.Errorf("select incoming matching metadata captures: %w", err)
-	}
-	return persistence.MatchingCapturedTagSets(persistence.MatchingMembersFromCaptures(captures))
 }
 
 func escapeLucenePhrase(value string) string {

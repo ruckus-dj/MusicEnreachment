@@ -1,6 +1,8 @@
 package persistence
 
-const MatchingReleaseShortlistLimit = 10
+import "github.com/ruckus/MusicEnreachment/backend/internal/domain"
+
+const MatchingReleaseShortlistLimit = domain.MatchingReleaseShortlistLimit
 
 // MatchingAcceptedShortlist separates every accepted search hit from the
 // ranked subset authorized for layout hydration. Ranking order is not SQL

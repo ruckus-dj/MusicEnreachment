@@ -1,18 +1,17 @@
-package service
+package catalog
 
 import (
 	"fmt"
 	"sort"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 type MatchingReleaseHeader = domain.MatchingReleaseHeader
 
 // MatchingReleaseShortlistLimit is the approved maximum number of release
 // headers a pure shortlist may select.
-const MatchingReleaseShortlistLimit = persistence.MatchingReleaseShortlistLimit
+const MatchingReleaseShortlistLimit = domain.MatchingReleaseShortlistLimit
 
 type matchingReleaseHeaderEntry struct {
 	evidence      matchingRetrievalRank
@@ -32,7 +31,7 @@ type matchingReleaseHeaderEntry struct {
 // count. Counts never reject a header. The function performs no provider,
 // network, database, or filesystem I/O and never assigns files to positions.
 // Duplicate canonical release IDs are rejected rather than collapsed.
-func RankMatchingReleaseShortlist(captured []persistence.MatchingAcquisitionCapturedMember, headers []MatchingReleaseHeader) ([]string, error) {
+func RankMatchingReleaseShortlist(captured []domain.CatalogMember, headers []MatchingReleaseHeader) ([]string, error) {
 	if len(captured) == 0 {
 		return nil, fmt.Errorf("matching release shortlist requires captured members")
 	}
@@ -58,7 +57,7 @@ func RankMatchingReleaseShortlist(captured []persistence.MatchingAcquisitionCapt
 // evaluates every header through the shared ranking inputs. Headers are
 // processed in raw ID order so duplicate detection and error reporting are
 // deterministic; canonical duplicate identities are still rejected.
-func matchingReleaseHeaderEntries(captured []persistence.MatchingAcquisitionCapturedMember, headers []MatchingReleaseHeader) ([]*matchingReleaseHeaderEntry, error) {
+func matchingReleaseHeaderEntries(captured []domain.CatalogMember, headers []MatchingReleaseHeader) ([]*matchingReleaseHeaderEntry, error) {
 	files, err := matchingRetrievalSourceFiles(captured)
 	if err != nil {
 		return nil, err

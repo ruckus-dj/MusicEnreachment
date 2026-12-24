@@ -2,11 +2,13 @@ package catalog
 
 import (
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
 
+	shared "github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -70,7 +72,7 @@ func RecoveryLocalHeader(id string, fields json.RawMessage) (MatchingReleaseHead
 
 // RankRecoveryCandidates deduplicates all recovery sources before applying
 // the shared top-ten once, using the original group evidence for every release.
-func RankRecoveryCandidates(rank Ranker,
+func RankRecoveryCandidates(
 	members []persistence.MatchingAcquisitionCapturedMember,
 	sources ...[]MatchingReleaseHeader,
 ) ([]string, error) {
@@ -92,7 +94,7 @@ func RankRecoveryCandidates(rank Ranker,
 	for _, header := range byID {
 		headers = append(headers, header)
 	}
-	return rank(members, headers)
+	return shared.RankMatchingReleaseShortlist(members, headers)
 }
 
 func keepRecoveryHeader(byID map[string]MatchingReleaseHeader, header MatchingReleaseHeader) {
@@ -151,4 +153,42 @@ func recoveryHeaderCompleteness(header MatchingReleaseHeader) int {
 
 func recoveryNonblank(value string) bool {
 	return strings.TrimSpace(value) != ""
+}
+
+// RecoveryParticipantHeaders reads the complete catalogue of a fitting
+// participant. The caller supplies only the first hit of one alternative query.
+func RecoveryParticipantHeaders(
+	ctx context.Context,
+	provider *musicbrainz.Provider,
+	members []persistence.MatchingAcquisitionCapturedMember,
+	artistID string,
+) ([]MatchingReleaseHeader, bool, error) {
+	artist, err := provider.LookupArtist(ctx, artistID)
+	if err != nil {
+		return nil, false, err
+	}
+	score, available, err := persistence.MatchingCapturedArtistFit(members, artist.Entity.Name)
+	if err != nil || !available || score < ArtistFitMinimum {
+		return nil, false, err
+	}
+	var releases []musicbrainz.Entity
+	total := -1
+	for {
+		page, err := provider.BrowseReleasesByArtist(ctx, artistID, len(releases), ArtistDiscographyPageSize)
+		if err != nil {
+			return nil, true, err
+		}
+		if total < 0 {
+			total = page.Count
+		}
+		releases = append(releases, page.Items...)
+		if total != page.Count || len(releases) > total || (len(page.Items) == 0 && len(releases) < total) {
+			return nil, true, fmt.Errorf("inconsistent diagnostic artist catalogue")
+		}
+		if len(releases) == total {
+			break
+		}
+	}
+	headers, err := RecoveryReleaseHeaders(releases)
+	return headers, true, err
 }

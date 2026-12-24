@@ -56,10 +56,10 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 		t.Fatalf("read saved incoming matching projection: %v", err)
 	}
 	plan, err := service.PlanIncomingMatchingReconcile(snapshot)
-	if err != nil || len(plan.PlannedGroups) == 0 {
-		t.Fatalf("plan saved groups: planned=%d err=%v", len(plan.PlannedGroups), err)
+	if err != nil || len(plan.Artists) == 0 {
+		t.Fatalf("plan saved groups: planned=%d err=%v", len(plan.Artists), err)
 	}
-	for _, target := range plan.PlannedGroups {
+	for _, target := range plan.Artists {
 		if !strings.Contains(target.Query, `artist:"Fixture Artist"`) {
 			t.Fatalf("query %q did not use the persisted analysis artist", target.Query)
 		}
@@ -181,9 +181,9 @@ func TestIncomingMatchingReconcileWorkerProcessesAnalysisEventPostgreSQL(t *test
 		(SELECT count(*) FROM matching_run_target) AS targets`).Scan(ctx, &projectionCounts); err != nil {
 		t.Fatalf("count admitted matching projection: %v", err)
 	}
-	if projectionCounts.Parents != len(plan.PlannedGroups) || projectionCounts.Providers != len(plan.PlannedGroups) ||
-		projectionCounts.Dependencies != len(plan.PlannedGroups) || projectionCounts.Receipts != len(plan.PlannedGroups) || projectionCounts.Targets != len(plan.PlannedGroups) {
-		t.Fatalf("matching admission counts do not cover planned groups: planned=%d counts=%+v", len(plan.PlannedGroups), projectionCounts)
+	if projectionCounts.Parents != len(plan.Artists) || projectionCounts.Providers != len(plan.Artists) ||
+		projectionCounts.Dependencies != len(plan.Artists) || projectionCounts.Receipts != len(plan.Artists) || projectionCounts.Targets != len(plan.Artists) {
+		t.Fatalf("matching admission counts do not cover planned groups: planned=%d counts=%+v", len(plan.Artists), projectionCounts)
 	}
 	var planVersion int
 	if err := fixture.database.NewRaw(`SELECT (immutable_plan->>'schema_version')::int FROM matching_run ORDER BY created_at LIMIT 1`).Scan(ctx, &planVersion); err != nil || planVersion != 4 {

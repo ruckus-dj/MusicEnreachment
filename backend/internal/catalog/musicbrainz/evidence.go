@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -35,24 +36,12 @@ type Scope struct {
 	Source persistence.ProviderSource
 }
 
-// Retrieval carries the evidence for the selected route. Only Continuation
+// retrieval carries the evidence for the selected route. Only Continuation
 // is serialized for a Local recheck. Durable phases retain their own receipts.
-type Retrieval struct {
-	Hydration                    persistence.MatchingArtistHydrationOutput
-	Receipts                     []ReleaseReceipt
-	FirstStage                   map[string]int
-	Recovery                     *Recovery
-	AlbumFirst                   []AlbumReceipt
-	CanonicalDependencies        *persistence.MatchingCanonicalDependencies
-	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies
-	Snapshot                     persistence.ProviderMatchingSnapshot
-	Shortlist                    []string
-	CacheKeys                    []string
-	SearchKeys                   map[uuid.UUID]SearchKeys
-	Evidence                     []persistence.MatchingProviderLayoutEvidence
-	Discovery                    map[string][]byte
-	NoResult                     bool
-	Reason                       string
+type retrieval struct {
+	catalog.Candidates
+	Snapshot  persistence.ProviderMatchingSnapshot
+	Discovery map[string][]byte
 }
 
 const (
@@ -109,10 +98,7 @@ func (witness TargetWitness) Matches(target *persistence.MatchingLocalRecheckTar
 
 // SearchKeys identify the exact cached search responses associated with
 // one source file. Scores are never borrowed from another file or candidate.
-type SearchKeys struct {
-	Release   string `json:"release"`
-	Recording string `json:"recording"`
-}
+type SearchKeys = catalog.SearchKeys
 
 type MatchingReleaseHeader = domain.MatchingReleaseHeader
 type MatchingRetrievalCandidate = domain.MatchingRetrievalCandidate

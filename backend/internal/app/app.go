@@ -18,8 +18,8 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
-
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
@@ -339,12 +339,11 @@ func Run(ctx context.Context, config Config) error {
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
-	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
 		CheckEnabled: func(ctx context.Context) error {
 			return persistence.CheckCatalogEnabled(ctx, db, "local")
 		},
 		Repository: persistence.NewMatchingLocalCatalogRepository(db),
-		Rank:       service.RankLocalHeaders,
 	})
 	incomingMatchingReconciliation.WithLocalFallback(localRecheckRepository, localFallbackCatalog)
 	localRecheck := service.NewMatchingLocalRecheckService(localRecheckRepository, providerFetch).WithPublicationAdmission(libraryPublications, riverSlot)

@@ -332,12 +332,7 @@ type MatchingProjectionEntity struct {
 	Complete      bool
 }
 
-// MatchingSearchScore is scoped to one exact cached query key and candidate.
-// Present=false is distinct from a valid numeric score of zero.
-type MatchingSearchScore struct {
-	Value   float64
-	Present bool
-}
+type MatchingSearchScore = domain.MatchingSearchScore
 
 // GetMusicBrainzMatchingSnapshot reads a consistent cache-only projection for
 // one configured source. releaseKeys and cacheKeys are exact provider keys and

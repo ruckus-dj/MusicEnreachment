@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -19,7 +20,7 @@ func TestValidProviderMBIDRejectsNil(t *testing.T) {
 func TestIsCompoundDiscographyOperation(t *testing.T) {
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	source, identity := uuid.New(), "configuration"
-	key := artistDiscographyCacheKey(artist)
+	key := mbcatalog.ArtistDiscographyKey(artist)
 	base := persistence.Operation{Kind: artistDiscographyOperationKind, ProviderSourceID: &source,
 		ProviderConfigurationIdentity: &identity, ProviderCacheKey: &key,
 		InputSnapshot: []byte(`{"schema_version":1,"mbid":"` + artist + `","discography":true,"limit":100}`)}
@@ -40,12 +41,12 @@ func TestIsCompoundDiscographyOperation(t *testing.T) {
 		}},
 		{name: "ordinary page", mutate: func(op *persistence.Operation) {
 			op.InputSnapshot = []byte(`{"schema_version":1,"mbid":"` + artist + `","offset":0,"limit":100}`)
-			pageKey := artistReleaseBrowseCacheKey(artist, 0, 100)
+			pageKey := mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)
 			op.ProviderCacheKey = &pageKey
 		}},
 		{name: "wrong kind", mutate: func(op *persistence.Operation) { op.Kind = "provider_release_lookup" }},
 		{name: "wrong key", mutate: func(op *persistence.Operation) {
-			wrong := artistReleaseBrowseCacheKey(artist, 0, 100)
+			wrong := mbcatalog.ArtistReleaseBrowseKey(artist, 0, 100)
 			op.ProviderCacheKey = &wrong
 		}},
 		{name: "compound with page offset", mutate: func(op *persistence.Operation) {

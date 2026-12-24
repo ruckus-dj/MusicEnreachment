@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -28,17 +30,22 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 		{FileMemberID: second, ProviderTrackID: secondLocal},
 	}
 	input := MatchingLayoutRecheckInput{
-		AuthorityMode:        "automatic",
-		Captures:             captures,
-		MusicBrainzShortlist: []string{"musicbrainz-edition"},
-		MusicBrainzSnapshot: persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{
-			matchingLayoutRecheckRelease("musicbrainz-edition", firstMusicBrainz, secondMusicBrainz, "One", "Two"),
-		}},
+		AuthorityMode: "automatic",
+		Captures:      captures,
+		MusicBrainz: catalog.Candidates{Shortlist: []string{"musicbrainz-edition"},
+			Layouts: []catalogdb.MatchingRelease{
+				matchingLayoutRecheckRelease("musicbrainz-edition", firstMusicBrainz, secondMusicBrainz, "One", "Two"),
+			}},
 		CurrentLocal:            matchingLayoutRecheckRelease("local-edition", firstLocal, secondLocal, "One", "Two"),
 		CurrentLocalAssignments: localAssignments,
 		Threshold:               0.70,
 	}
 
+	var err error
+	input.MusicBrainz, err = input.MusicBrainz.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Run("equal exact sums retain Local", func(t *testing.T) {
 		got, err := RecheckMatchingLayout(t.Context(), input)
 		if err != nil {
@@ -70,7 +77,7 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 		}
 		localCoordinates := matchingLayoutRecheckCoordinates(input.CurrentLocal, localAssignments)
 		musicBrainzCoordinates := matchingLayoutRecheckCoordinates(
-			input.MusicBrainzSnapshot.Releases[0], got.MusicBrainz.Assignments,
+			input.MusicBrainz.Layouts[0], got.MusicBrainz.Assignments,
 		)
 		if !maps.Equal(localCoordinates, musicBrainzCoordinates) {
 			t.Fatalf("win changed provider coordinates: local=%v musicbrainz=%v", localCoordinates, musicBrainzCoordinates)

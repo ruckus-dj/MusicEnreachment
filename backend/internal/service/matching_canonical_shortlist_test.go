@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -127,7 +128,7 @@ func TestMatchingCanonicalShortlistUsesFullSetAndCount(t *testing.T) {
 	captured := []persistence.MatchingAcquisitionCapturedMember{{
 		MemberID: uuid.New(), Tags: json.RawMessage(`{"ALBUM":["Album"]}`),
 	}}
-	ranked, err := RankMatchingReleaseShortlist(captured, headers)
+	ranked, err := catalog.RankMatchingReleaseShortlist(captured, headers)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,12 +147,12 @@ func TestMatchingCanonicalShortlistUsesFullSetAndCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fromBrowse, err := RankMatchingReleaseShortlist(captured, browseHeaders)
+	fromBrowse, err := catalog.RankMatchingReleaseShortlist(captured, browseHeaders)
 	if err != nil || !slices.Equal(fromBrowse, expected) {
 		t.Fatalf("discography shortlist = %v, err = %v, want %v", fromBrowse, err, expected)
 	}
 	slices.Reverse(headers)
-	reversed, err := RankMatchingReleaseShortlist(captured, headers)
+	reversed, err := catalog.RankMatchingReleaseShortlist(captured, headers)
 	if err != nil || !slices.Equal(reversed, expected) {
 		t.Fatalf("reversed shortlist = %v, err = %v, want %v", reversed, err, expected)
 	}

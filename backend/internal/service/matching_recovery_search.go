@@ -4,8 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -81,44 +80,7 @@ func RecoveryLayoutsTied(a, b MatchingLayoutSelection) bool {
 		a.exactScore != nil && b.exactScore != nil && a.exactScore.Cmp(b.exactScore) == 0
 }
 
-// RecoveryParticipantHeaders reads the complete catalogue of a fitting
-// participant. The caller supplies only the first hit of one alternative query.
-func RecoveryParticipantHeaders(
-	ctx context.Context,
-	provider *musicbrainz.Provider,
-	members []persistence.MatchingAcquisitionCapturedMember,
-	artistID string,
-) ([]MatchingReleaseHeader, bool, error) {
-	artist, err := provider.LookupArtist(ctx, artistID)
-	if err != nil {
-		return nil, false, err
-	}
-	score, available, err := MatchingArtistFit(members, artist.Entity.Name)
-	if err != nil || !available || score < mbcatalog.ArtistFitMinimum {
-		return nil, false, err
-	}
-	var releases []musicbrainz.Entity
-	total := -1
-	for {
-		page, err := provider.BrowseReleasesByArtist(ctx, artistID, len(releases), artistDiscographyPageSize)
-		if err != nil {
-			return nil, true, err
-		}
-		if total < 0 {
-			total = page.Count
-		}
-		releases = append(releases, page.Items...)
-		if total != page.Count || len(releases) > total || (len(page.Items) == 0 && len(releases) < total) {
-			return nil, true, fmt.Errorf("inconsistent diagnostic artist catalogue")
-		}
-		if len(releases) == total {
-			break
-		}
-	}
-	headers, err := mbcatalog.RecoveryReleaseHeaders(releases)
-	return headers, true, err
-}
+type MatchingReleaseHeader = domain.MatchingReleaseHeader
+type MatchingRetrievalCandidate = domain.MatchingRetrievalCandidate
 
-func RankRecoveryCandidates(members []persistence.MatchingAcquisitionCapturedMember, sources ...[]MatchingReleaseHeader) ([]string, error) {
-	return mbcatalog.RankRecoveryCandidates(RankMatchingReleaseShortlist, members, sources...)
-}
+const MatchingReleaseShortlistLimit = persistence.MatchingReleaseShortlistLimit

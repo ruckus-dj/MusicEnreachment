@@ -641,13 +641,13 @@ func TestMatchingEvaluationKeepsMissingQueryScoreDistinctFromZero(t *testing.T) 
 	zero := persistence.ProviderMatchingSnapshot{SearchScores: map[string]map[string]persistence.MatchingSearchScore{
 		"exact-query": {"release-id": {Present: true, Value: 0}},
 	}}
-	if value := matchingSnapshotSearchScore(zero, "exact-query", "release-id"); value == nil || *value != 0 {
+	if value := matchingSnapshotSearchScore(zero.SearchScores, "exact-query", "release-id"); value == nil || *value != 0 {
 		t.Fatalf("explicit zero score = %v, want present zero", value)
 	}
-	if value := matchingSnapshotSearchScore(zero, "exact-query", "other-release"); value != nil {
+	if value := matchingSnapshotSearchScore(zero.SearchScores, "exact-query", "other-release"); value != nil {
 		t.Fatalf("missing result score = %v, want missing", value)
 	}
-	if value := matchingSnapshotSearchScore(zero, "other-query", "release-id"); value != nil {
+	if value := matchingSnapshotSearchScore(zero.SearchScores, "other-query", "release-id"); value != nil {
 		t.Fatalf("missing query score = %v, want missing", value)
 	}
 }

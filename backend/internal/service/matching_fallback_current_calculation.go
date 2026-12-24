@@ -46,7 +46,7 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	}
 
 	provider := mbcatalog.Catalog{Stages: input.Stages}
-	candidates, err := runCatalog(ctx, provider, persistence.MatchingMembersFromCaptures(input.Target.ScoringCaptures), domain.CacheOnly)
+	candidates, err := provider.Candidates(ctx, persistence.MatchingMembersFromCaptures(input.Target.ScoringCaptures), domain.CacheOnly)
 	if errors.Is(err, mbcatalog.ErrCacheMiss) {
 		result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
 		result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
@@ -55,11 +55,11 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	if err != nil {
 		return result, err
 	}
-	keys, releases, firstStage := candidates.Shortlist, candidates.Snapshot.Releases, candidates.FirstStage
+	keys, releases, firstStage := candidates.Shortlist, candidates.Layouts, candidates.FirstStage
 	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
 	layout, err := calculateMatchingLayoutUniverse(
 		ctx, captures, keys, releases, threshold,
-		func() ([]MatchingInput, error) { return scoreFallbackReleases(ctx, captures, releases) },
+		func() ([]MatchingInput, error) { return scoreCatalog(ctx, captures, candidates, nil) },
 		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
 			return SelectGlobalMatchingLayout(ctx, input, threshold)
 		},

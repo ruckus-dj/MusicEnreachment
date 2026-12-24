@@ -6,6 +6,7 @@ import (
 	"math/big"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -40,9 +41,7 @@ type MatchingLayoutRecheckInput struct {
 
 	Captures []persistence.IncomingGroupingCapture
 
-	MusicBrainzShortlist      []string
-	MusicBrainzSnapshot       persistence.ProviderMatchingSnapshot
-	MusicBrainzSearchKeys     map[uuid.UUID]MatchingSearchKeys
+	MusicBrainz               catalog.Candidates
 	MusicBrainzAcoustIDScores map[MatchingAcoustIDKey]float64
 
 	CurrentLocal               catalogdb.MatchingRelease
@@ -99,8 +98,7 @@ func RecheckMatchingLayout(ctx context.Context, input MatchingLayoutRecheckInput
 	// builds exactly one assignment per saved member. A selected stage is
 	// therefore already a complete, non-duplicated MusicBrainz scope.
 	stage, err := CalculateMatchingLayoutStage(
-		ctx, input.Captures, input.MusicBrainzShortlist, input.MusicBrainzSnapshot,
-		input.MusicBrainzSearchKeys, input.MusicBrainzAcoustIDScores, input.Threshold,
+		ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores, input.Threshold,
 	)
 	if err != nil {
 		return MatchingLayoutRecheck{}, err

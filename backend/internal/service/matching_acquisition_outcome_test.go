@@ -19,10 +19,17 @@ func TestMatchingAcquisitionParksAcceptedEmptyArtistSearch(t *testing.T) {
 	}}}
 	repository := &matchingAcquisitionRepositoryFixture{snapshot: persistence.MatchingAcquisitionSnapshot{Intent: intent, Revision: 0, Phase: "admitted", Output: json.RawMessage(`{"canonical_mode":"canonical_artist_v1"}`)}}
 	provider := &matchingAcquisitionProviderFixture{}
-	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, []byte(`{"artists":[],"count":0,"offset":0}`))
+	runID := uuid.New()
+	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
+	payload := []byte(`{"artists":[],"count":0,"offset":0}`)
+	repository.acceptArtistResponse(uuid.New(), "provider_artist_search", cacheKey, payload)
 	acquisition := NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
-
-	changed, acquired, err := acquisition.AdvanceDelivery(context.Background(), uuid.New(), 1, 3, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}, 0)
+	if _, _, err := acquisition.AdvanceDelivery(t.Context(), runID, 1, 3, claim, 0); !errors.Is(err, ErrMatchingAcquisitionReceiptMissing) {
+		t.Fatalf("another request's receipt satisfied the requested response: %v", err)
+	}
+	repository.acceptArtistResponse(searchID, "provider_artist_search", cacheKey, payload)
+	acquisition = NewMatchingAcquisitionService(repository, provider, matchingAcquisitionRiverFixture{})
+	changed, acquired, err := acquisition.AdvanceDelivery(t.Context(), runID, 1, 3, claim, 0)
 	if err != nil || !changed || !acquired {
 		t.Fatalf("advance: changed=%t acquired=%t err=%v", changed, acquired, err)
 	}

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -309,11 +310,11 @@ func factorsContainRecordingEvidence(score matching.MatchingScore) bool {
 }
 
 func TestMatchingSourceFieldsBlankAlbumArtistFallbackPreservesRawValues(t *testing.T) {
-	fields := matchingSourceFields(map[string][]string{"ALBUMARTIST": {" ", ""}, "ARTIST": {"Artist"}})
+	fields := catalog.SourceFields(map[string][]string{"ALBUMARTIST": {" ", ""}, "ARTIST": {"Artist"}})
 	if len(fields["album_artist"]) != 3 || fields["album_artist"][0] != " " || fields["album_artist"][1] != "" || fields["album_artist"][2] != "Artist" {
 		t.Fatalf("fallback did not preserve raw values: %#v", fields["album_artist"])
 	}
-	if !matchingHasUsableText(fields["album_artist"]) {
+	if !catalog.HasUsableText(fields["album_artist"]) {
 		t.Fatal("artist fallback is not usable comparison text")
 	}
 }

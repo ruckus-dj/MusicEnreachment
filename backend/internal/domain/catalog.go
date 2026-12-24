@@ -1,7 +1,7 @@
 package domain
 
 import (
-	"context"
+	"encoding/json"
 
 	"github.com/google/uuid"
 )
@@ -14,18 +14,9 @@ const (
 	CacheOnly
 )
 
-// CatalogProvider prepares hydrated candidates for a frozen group (one member
-// for a single file). CacheOnly must never initiate network requests.
-type CatalogProvider[Member, Release, Evidence any] interface {
-	Candidates(context.Context, []Member, CatalogMode) (CatalogCandidates[Release, Evidence], error)
-}
-
-// Shortlist holds ranked provider keys. Evidence binds the hydrated releases
-// to the provider-specific observations needed when applying a decision.
-type CatalogCandidates[Release, Evidence any] struct {
-	Shortlist []string
-	Releases  []Release
-	Evidence  Evidence
+type Provider interface {
+	Code() string
+	Name() string
 }
 
 // LocalSelectionEvidence identifies the exact Local snapshot for apply validation.
@@ -33,4 +24,14 @@ type LocalSelectionEvidence struct {
 	HeaderDigest string
 	ReleaseIDs   []uuid.UUID
 	LayoutDigest string
+}
+
+// CatalogMember freezes one file in the incoming group.
+type CatalogMember struct {
+	MemberID            uuid.UUID       `json:"member_id"`
+	WorkID              uuid.UUID       `json:"work_id"`
+	CaptureAnalysisID   *uuid.UUID      `json:"capture_analysis_id,omitempty"`
+	AnalysisInputSHA256 string          `json:"analysis_input_sha256,omitempty"`
+	Tags                json.RawMessage `json:"tags"`
+	TagEncoding         json.RawMessage `json:"tag_encoding,omitempty"`
 }

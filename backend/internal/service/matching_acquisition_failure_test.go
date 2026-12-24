@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -81,7 +82,7 @@ func matchingAcquisitionFailureCatalogFixture(artistID string, payload []byte) (
 		Intent:   persistence.MatchingAcquisitionIntent{SchemaVersion: 2},
 		Revision: 2,
 		Phase:    persistence.MatchingAcquisitionArtistCatalogPage,
-		Input:    json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":%d}`, artistID, artistDiscographyPageSize)),
+		Input:    json.RawMessage(fmt.Sprintf(`{"artist_mbid":%q,"offset":0,"limit":%d}`, artistID, mbcatalog.ArtistDiscographyPageSize)),
 		Output:   encoded,
 	}}
 	provider := &matchingAcquisitionProviderFixture{}

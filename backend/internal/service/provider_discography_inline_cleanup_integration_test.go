@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -58,7 +59,7 @@ func TestDiscographyInlineCheckpointCleanupPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		response := persistence.ProviderSuccessfulResponse{
-			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: artistReleaseBrowseCacheKey(key.ArtistMBID, 0, 100)},
+			Ticket:    persistence.ProviderRefreshTicket{ProviderSourceID: source.ID, ProviderID: source.ProviderID, ConfigurationIdentity: config.Identity, CacheKey: mbcatalog.ArtistReleaseBrowseKey(key.ArtistMBID, 0, 100)},
 			FetchedAt: time.Now(), Payload: json.RawMessage(`{"release-count":101,"release-offset":0,"releases":[` + strings.Join(raws, ",") + `]` + `}`), Graph: graph,
 		}
 		if err := cache.ApplySuccessfulDiscographyPage(ctx, response, owner, key.ArtistMBID, persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: keys}, 0, claim); err != nil {
