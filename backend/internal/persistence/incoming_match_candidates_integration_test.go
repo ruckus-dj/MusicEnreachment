@@ -7,16 +7,20 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -349,18 +353,22 @@ func (f *incomingMatchFixture) candidate(member uuid.UUID, score float64) persis
 	}
 }
 
-func acceptFixtureRecording(t *testing.T, cache *persistence.ProviderCacheRepository, fixture *incomingMatchFixture) {
+func acceptFixtureRecording(t *testing.T, cache *persistence.ProviderCacheRepository, sourceID uuid.UUID, title string) {
 	t.Helper()
 	ctx := t.Context()
 	const recordingKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":"Fixture Track","length":201000,"isrcs":["USABC2400001"],
+	encodedTitle, err := json.Marshal(title)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":` + string(encodedTitle) + `,"length":201000,"isrcs":["USABC2400001"],
 		"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{
 		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}],"releases":[]}`)
 	graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ticket, err := cache.BeginRefresh(ctx, fixture.source, "recording-lookup:"+recordingKey, "incoming-match-integration")
+	ticket, err := cache.BeginRefresh(ctx, sourceID, "recording-lookup:"+recordingKey, "incoming-match-integration")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -416,7 +424,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		t.Fatalf("read cross-provider recording: %v", err)
 	}
 	cache := persistence.NewProviderCacheRepository(db)
-	acceptFixtureRecording(t, cache, fixture)
+	acceptFixtureRecording(t, cache, fixture.source, "Fixture Track")
 	browse := json.RawMessage(`{"id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","title":"Later browse","artist-credit":[{"name":"Browse alias","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Wrong browse name"}}]}`)
 	browseGraph, err := service.NormalizeMusicBrainzArtistReleaseBrowse(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: browse}}})
 	if err != nil {
@@ -764,5 +772,125 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		reordered.ConfirmedSources[0].TrackSourceID == confirmedSource.TrackSourceID {
 		t.Fatalf("confirm reordered Local release: sources=%+v err=%v; want the remaining member linked to position %s",
 			reordered.ConfirmedSources, err, confirmedSource.PositionID)
+	}
+
+	if mapped || noEvidence || fieldOrder {
+		return
+	}
+	// The reordered edition no longer has release genres. Resolve the artist
+	// credited on the external recording, independently of the album artist.
+	const key = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+	payload := json.RawMessage(`{"id":"` + key + `","name":"Canonical Recording Artist","sort-name":"Recording Artist, Canonical","genres":[{"id":"11111111-2222-4333-8444-555555555555","name":"Artist genre","count":1}]}`)
+	graph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := cache.BeginRefresh(ctx, fixture.source, "artist-lookup:"+key, "incoming-match-integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
+		t.Fatal(err)
+	}
+	var owner uuid.UUID
+	if err := db.NewRaw(`SELECT b.local_artist_id FROM provider_local_artist b
+		JOIN provider_artist a ON a.id=b.provider_artist_id AND a.provider_id=b.provider_id
+		JOIN recording_artist c ON c.artist_id=b.local_artist_id
+		JOIN release_track p ON p.recording_id=c.recording_id
+		WHERE p.id=? AND a.provider_id=? AND a.provider_key=?`, positionID, fixture.provider, key).Scan(ctx, &owner); err != nil {
+		t.Fatal(err)
+	}
+	releaseID := *confirmed.LocalReleaseID
+	library := persistence.NewLibraryRepository(db)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	publications := service.NewLibraryPublications(repository, registry, nil, tools.Platform{})
+	// Both sources share a registry row. Only the configured endpoint supplies publication fields.
+	other := persistence.ProviderSource{ProviderID: fixture.provider, Namespace: "other-recordings",
+		Endpoint: "https://other.example/ws/2", ConfigurationIdentity: "incoming-match-integration"}
+	if err := cache.CreateProviderSource(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	acceptFixtureRecording(t, cache, other.ID, "Other source")
+	var registryTitle, acceptedTitle string
+	if err := db.NewRaw(`SELECT r.title, e.fields->>'title' FROM provider_recording r
+		JOIN provider_source_entity e ON e.provider_id=r.provider_id AND e.provider_key=r.provider_key
+		WHERE r.id=? AND e.provider_source_id=? AND e.entity_kind='recording' AND e.field_evidence->'title' IS NOT NULL`,
+		recordingID, fixture.source).Scan(ctx, &registryTitle, &acceptedTitle); err != nil || registryTitle != "Other source" || acceptedTitle != "Fixture Track" {
+		t.Fatalf("registry title=%q, configured source title=%q, err=%v", registryTitle, acceptedTitle, err)
+	}
+	checkPreview := func(name, title string, genres ...string) {
+		t.Helper()
+		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if snapshot.MetadataEdition != "local" {
+			t.Fatalf("%s: selected edition = %q, want local", name, snapshot.MetadataEdition)
+		}
+		if got := snapshot.PublicationPathTokens()["TRACK_NAME"]; got != title {
+			t.Errorf("%s: TRACK_NAME=%q, want %q", name, got, title)
+		}
+		plan, err := publications.PreviewFirst(ctx, releaseID, positionID)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := plan.DesiredTags.Tags
+		if title == "" {
+			if len(got["TITLE"]) != 0 || !strings.Contains(strings.Join(plan.Blockers, " "), "desired tags are incomplete") {
+				t.Errorf("unconfirmed TITLE=%q, blockers=%v", got["TITLE"], plan.Blockers)
+			}
+			return
+		}
+		if !slices.Equal(got["TITLE"], []string{title}) || !slices.Equal(got["GENRE"], genres) {
+			t.Errorf("%s: TITLE=%q GENRE=%q, want %q %q, blockers=%v", name, got["TITLE"], got["GENRE"], title, genres, plan.Blockers)
+		}
+	}
+	checkPreview("position override", titleOverride, "Artist Genre")
+
+	edit, err := library.ReadMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit.Envelope.Desired["genre"] = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+	if _, err := library.UpdateMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, owner, edit.Revision, edit.Envelope, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview("artist clear", titleOverride)
+
+	updated.Tracks[1].TitleOverride = nil
+	if _, err := catalog.Update(ctx, "release", created.ID, service.LocalProviderItem{Title: updated.Title, ReleaseGroupTitle: updated.ReleaseGroupTitle, Credits: updated.Credits, Tracks: updated.Tracks}); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview("accepted title", "Fixture Track")
+
+	// Retain the field to ensure its value alone is not treated as confirmation.
+	var retained string
+	if err := db.NewRaw(`UPDATE provider_source_entity SET field_evidence=field_evidence-'title'
+				WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=(SELECT provider_key FROM provider_recording WHERE id=? AND title='Other source')
+				AND field_evidence->'title' IS NOT NULL RETURNING fields->>'title'`, fixture.source, recordingID).Scan(ctx, &retained); err != nil || retained != "Fixture Track" {
+		t.Fatalf("title evidence fixture: %q, %v", retained, err)
+	}
+	checkPreview("unconfirmed title", "")
+
+	edit, err = library.ReadMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit.Envelope.Desired["title"] = librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Manual title", true)
+	if _, err := library.UpdateMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID, edit.Revision, edit.Envelope, nil); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview("manual title", "Manual title")
+
+	// A newly selected endpoint has no accepted recording at all.
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://fresh.example"); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := snapshot.Tags.Position.Title; got != "" {
+		t.Errorf("missing lookup supplied registry title %q", got)
 	}
 }
