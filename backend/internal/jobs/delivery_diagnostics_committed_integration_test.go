@@ -36,6 +36,7 @@ func (*committedDiagnosticWorker) Work(context.Context, *river.Job[committedDiag
 }
 
 func TestRiverCommittedDetachedErrorIsRedacted(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

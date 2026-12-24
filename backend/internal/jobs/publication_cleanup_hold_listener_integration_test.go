@@ -18,6 +18,7 @@ import (
 )
 
 func TestPublicationCleanupHoldListenerRetriesGatedReleaseOnReconnect(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.Open(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()

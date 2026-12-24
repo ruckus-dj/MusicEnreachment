@@ -24,6 +24,7 @@ import (
 )
 
 func TestProviderFetchTTLCooldownSurvivesDismissPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -128,7 +129,7 @@ func TestProviderFetchTTLCooldownSurvivesDismissPostgreSQL(t *testing.T) {
 	}
 	fail.Store(true)
 	failed := deliver(due)
-	if failed.State != "failed" || failed.SafeError == nil || requests.Load() < 2 {
+	if failed.State != "failed" || failed.SafeError == nil || requests.Load() != 7 {
 		t.Fatalf("failed delivery=%+v requests=%d", failed, requests.Load())
 	}
 	if after := readCard(); after != beforeCard {

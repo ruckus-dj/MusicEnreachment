@@ -26,6 +26,7 @@ import (
 // Exercise the persisted River job identity and production worker against a
 // real database and an in-memory provider transport.
 func TestProviderFetchWorkerDirectTTLPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"artist", "release", "recording"} {
 		t.Run(kind, func(t *testing.T) {
 			db := testpostgres.OpenMigratedWithRiver(t)

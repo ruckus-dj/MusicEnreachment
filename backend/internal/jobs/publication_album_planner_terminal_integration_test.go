@@ -13,6 +13,7 @@ import (
 )
 
 func TestAutomaticAlbumTerminalPlannerRecoveryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"notification", "catchup", "pruned", "position_owner"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()

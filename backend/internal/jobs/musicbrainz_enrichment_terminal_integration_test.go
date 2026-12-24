@@ -44,6 +44,7 @@ func (executor *blockingCatalogExecutor) ExecuteCatalogEntity(ctx context.Contex
 }
 
 func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, reconnect := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reconnect=%t", reconnect), func(t *testing.T) {
 			// Fixture cloning has its own deadline and must not consume the delivery budget.
@@ -184,6 +185,7 @@ func TestMusicBrainzEnrichmentTerminalUncapsRiverPostgreSQL(t *testing.T) {
 }
 
 func TestMusicBrainzEnrichmentRenewedByUnchangedReleasePostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)

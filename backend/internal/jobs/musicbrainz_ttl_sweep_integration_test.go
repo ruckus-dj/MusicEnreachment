@@ -20,6 +20,7 @@ import (
 )
 
 func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const dueID = "11111111-1111-4111-8111-111111111111"
 	const freshID = "22222222-2222-4222-8222-222222222222"
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -75,35 +76,15 @@ func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 	fetch.WithDurableOperations(repo, client)
 	sweepWorker.sweeper = service.NewMusicBrainzTTLSweep(fetch, repo, client)
 	fetchWorker.operations = service.NewOperationsWithRiver(repo, client)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
+	defer unsubscribe()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer stopCancel()
-		if err := client.Stop(stopCtx); err != nil {
-			t.Errorf("stop River: %v", err)
-		}
-	}()
+	defer stopRiverClient(t, client)
 
-	// Both jobs must finish before the deadline, well before the next minute tick.
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		var count int
-		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind IN (?,?) AND state='completed'`,
-			(MusicBrainzTTLSweepArgs{}).Kind(), (service.MusicBrainzTTLBackgroundArgs{}).Kind()).Scan(ctx, &count); err != nil {
-			t.Fatal(err)
-		}
-		if count == 2 {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatalf("waiting for sweep and delivery: %v (completed %d)", ctx.Err(), count)
-		case <-ticker.C:
-		}
-	}
+	// RunOnStart must complete both jobs before the next minute tick.
+	waitForTTLJobs(t, ctx, events, 2)
 	type jobRow struct {
 		Kind     string `bun:"kind"`
 		Queue    string `bun:"queue"`
@@ -144,6 +125,7 @@ func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 }
 
 func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const release = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -153,13 +135,14 @@ func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T
 	var browseHealthy atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/ws/2/artist/"+artist {
+		if isArtistCardRequest(t, r, artist) {
 			cards.Add(1)
 			fmt.Fprintf(w, `{"id":%q,"name":"Artist","sort-name":"Artist","genres":[]}`, artist)
 			return
 		}
 		browses.Add(1)
 		if !browseHealthy.Load() {
+			w.Header().Set("Retry-After", "0")
 			http.Error(w, "temporary", http.StatusServiceUnavailable)
 			return
 		}
@@ -198,6 +181,8 @@ func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T
 	defer pool.Close()
 	fetch.WithDurableOperations(repo, client)
 	worker.operations = service.NewOperationsWithRiver(repo, client)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
+	defer unsubscribe()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -206,28 +191,20 @@ func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T
 	if err := sweep.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitStates := func(succeeded, failed int) {
+	checkStates := func(succeeded, failed int) {
 		t.Helper()
-		ticker := time.NewTicker(20 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			var successCount, failedCount int
-			if err := db.NewRaw(`SELECT count(*) FILTER (WHERE state='succeeded'), count(*) FILTER (WHERE state='failed') FROM operation`).Scan(ctx, &successCount, &failedCount); err != nil {
-				t.Fatal(err)
-			}
-			if successCount == succeeded && failedCount == failed {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("waiting for operations: success=%d failed=%d: %v", successCount, failedCount, ctx.Err())
-			case <-ticker.C:
-			}
+		var successCount, failedCount int
+		if err := db.NewRaw(`SELECT count(*) FILTER (WHERE state='succeeded'), count(*) FILTER (WHERE state='failed') FROM operation`).Scan(ctx, &successCount, &failedCount); err != nil {
+			t.Fatal(err)
+		}
+		if successCount != succeeded || failedCount != failed {
+			t.Fatalf("operations: succeeded=%d failed=%d, want %d/%d", successCount, failedCount, succeeded, failed)
 		}
 	}
-	waitStates(1, 1)
+	waitForTTLJobs(t, ctx, events, 2)
+	checkStates(1, 1)
 	failedBrowseRequests := browses.Load()
-	if cards.Load() != 1 || failedBrowseRequests == 0 {
+	if cards.Load() != 1 || failedBrowseRequests != 6 {
 		t.Fatalf("initial requests: card=%d browse=%d", cards.Load(), failedBrowseRequests)
 	}
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}
@@ -248,12 +225,29 @@ func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T
 	if err := sweep.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitStates(2, 1)
+	waitForTTLJobs(t, ctx, events, 1)
+	checkStates(2, 1)
 	snapshot, err = cache.ReadArtistDiscography(ctx, key)
 	if err != nil || snapshot == nil || !snapshot.LastVerifiedAt.After(due) || snapshot.ContentRevision != 1 || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != release {
 		t.Fatalf("successful retry snapshot: %+v, %v", snapshot, err)
 	}
 	if cards.Load() != 1 || browses.Load() != failedBrowseRequests+1 {
 		t.Fatalf("retry requests: card=%d browse=%d", cards.Load(), browses.Load())
+	}
+}
+
+// Subscribe before startup so fast deliveries cannot race the assertions.
+// The operation and job rows below each wait are authoritative.
+func waitForTTLJobs(t *testing.T, ctx context.Context, events <-chan *river.Event, count int) {
+	t.Helper()
+	for range count {
+		select {
+		case event := <-events:
+			if event == nil || event.Job == nil {
+				t.Fatal("missing TTL job event")
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for TTL jobs: %v", ctx.Err())
+		}
 	}
 }

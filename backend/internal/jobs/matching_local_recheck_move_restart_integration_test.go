@@ -138,10 +138,13 @@ func newMatchingMoveRealMediaFixture(t *testing.T) analysisDispatchFixture {
 }
 
 func TestMatchingLocalRecheckMoveFrozenPublicationAfterRestartPostgreSQL(t *testing.T) {
+	t.Parallel()
 	t.Run("different path", func(t *testing.T) {
+		t.Parallel()
 		runLocalFallbackAndMusicBrainzRecovery(t, "different position", localRecheckProviderMoveRestart)
 	})
 	t.Run("same path", func(t *testing.T) {
+		t.Parallel()
 		runLocalFallbackAndMusicBrainzRecovery(t, "different position", localRecheckProviderSamePathRestart)
 	})
 }

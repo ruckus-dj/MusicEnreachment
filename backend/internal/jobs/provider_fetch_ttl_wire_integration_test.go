@@ -23,6 +23,7 @@ import (
 )
 
 func TestProviderFetchTTLWorkerRechecksAfterPermitPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const id = "11111111-1111-4111-8111-111111111111"
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)

@@ -4,10 +4,12 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,12 +23,38 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 type lookupRetryTransport func(*http.Request) (*http.Response, error)
 
 func (transport lookupRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return transport(req)
+}
+
+// Manual deliveries share an insert-only River client. Each operation has
+// its own cache key and parent. Cases changing global policy or schema need
+// a separate database.
+func newProviderRetryStore(t *testing.T, public bool) (*bun.DB, *settings.Registry, *river.Client[*sql.Tx]) {
+	t.Helper()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	mode, endpoint := "self-hosted", "https://provider.invalid"
+	if public {
+		mode, endpoint = "public", musicbrainz.OfficialWebsite
+	}
+	if err := registry.SetMusicBrainzConfig(t.Context(), mode, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	client, pool, err := PrepareWithWorkers(t.Context(), testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+		river.AddWorker(workers, &ttlDiscardWorker{})
+		river.AddWorker(workers, &terminalMatchingWakeWorker{})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	return db, registry, client
 }
 
 func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
@@ -36,6 +64,8 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		cooling              = -2
 		retryWindowExpired   = -3
 	)
+	t.Parallel()
+	sharedDB, sharedRegistry, sharedClient := newProviderRetryStore(t, false)
 	for _, tt := range []struct {
 		name        string
 		statuses    []int
@@ -54,20 +84,16 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		{"server cooldown outlasts retry window", []int{429, cooling, retryWindowExpired}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			db := testpostgres.OpenMigratedWithRiver(t)
+			t.Parallel()
 			ctx := t.Context()
+			db, registry, client := sharedDB, sharedRegistry, sharedClient
+			if tt.retryAfter > 0 || tt.name == "timeout recovers" || slices.Contains(tt.statuses, configurationChanged) {
+				db, registry, client = newProviderRetryStore(t, tt.retryAfter > 0)
+			}
 			repo := persistence.NewSetupManagerRepository(db)
 			cache := persistence.NewProviderCacheRepository(db)
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			mode, endpoint := "self-hosted", "https://provider.invalid"
-			if tt.retryAfter > 0 {
-				mode, endpoint = "public", musicbrainz.OfficialWebsite
-			}
-			if err := registry.SetMusicBrainzConfig(ctx, mode, endpoint); err != nil {
-				t.Fatal(err)
-			}
-			const mbid = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
-			const valid = `{"id":"` + mbid + `","title":"Fixture Release","media":[]}`
+			mbid := uuid.NewString()
+			valid := `{"id":"` + mbid + `","title":"Fixture Release","media":[]}`
 			const secret = "untrusted upstream diagnostic"
 			requests := 0
 			wireAttempt := 0
@@ -100,14 +126,6 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					Body:   io.NopCloser(strings.NewReader(payload)),
 				}, nil
 			})
-			client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
-				river.AddWorker(workers, &ttlDiscardWorker{}) // Manual deliveries below.
-				river.AddWorker(workers, &terminalMatchingWakeWorker{})
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer pool.Close()
 			ops := service.NewOperationsWithRiver(repo, client)
 			newFetch := func() *service.ProviderFetchService {
 				return service.NewProviderFetchService(registry,

@@ -17,6 +17,7 @@ import (
 )
 
 func TestLocalRecheckRecordingMergePreservesHeldSourcePostgreSQL(t *testing.T) {
+	t.Parallel()
 	runLocalFallbackAndMusicBrainzRecoveryWithHook(t, "same position", localRecheckProviderHealthy, 0,
 		func(ctx context.Context, fixture analysisDispatchFixture, cache *persistence.ProviderCacheRepository, recheck uuid.UUID) {
 			testLocalRecheckRecordingMerge(t, ctx, fixture, cache, recheck)

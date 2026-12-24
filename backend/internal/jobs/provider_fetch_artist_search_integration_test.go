@@ -20,8 +20,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -53,6 +51,8 @@ func (h *competingArtistCharge) BeforeQuery(ctx context.Context, event *bun.Quer
 func (*competingArtistCharge) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
+	t.Parallel()
+	sharedDB, sharedRegistry, sharedClient := newProviderRetryStore(t, false)
 	for _, tt := range []struct {
 		name                string
 		statuses            []int
@@ -87,17 +87,13 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx := t.Context()
+			db, registry, client := sharedDB, sharedRegistry, sharedClient
+			public := tt.publicCool || tt.changeBeforeReserve
+			if public || tt.deferFailures > 0 || tt.reservationFailures > 0 || tt.competingCharge || (len(tt.statuses) == 0 && !tt.changeTarget) {
+				db, registry, client = newProviderRetryStore(t, public)
+			}
 			repository := persistence.NewSetupManagerRepository(db)
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			mode, endpoint := "self-hosted", "https://provider.invalid"
-			if tt.publicCool || tt.changeBeforeReserve {
-				mode, endpoint = "public", musicbrainz.OfficialWebsite
-			}
-			if err := registry.SetMusicBrainzConfig(ctx, mode, endpoint); err != nil {
-				t.Fatal(err)
-			}
 			requests := 0
 			var operationID, runID uuid.UUID
 			changeGroupTarget := func() {
@@ -149,14 +145,6 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				}
 				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(payload))}, nil
 			})
-			client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
-				river.AddWorker(workers, &ttlDiscardWorker{}) // Manual deliveries below.
-				river.AddWorker(workers, &terminalMatchingWakeWorker{})
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(pool.Close)
 			cache := persistence.NewProviderCacheRepository(db)
 			charge := &competingArtistCharge{db: db}
 			if tt.competingCharge {
@@ -178,7 +166,7 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				}
 			}
 			fetch := service.NewProviderFetchService(registry, factory, cache).WithDurableOperations(repository, client)
-			op, err := fetch.PrepareOperation(ctx, "artist_search", "artist:Fixture Artist", 0, 1, false)
+			op, err := fetch.PrepareOperation(ctx, "artist_search", "artist:Fixture Artist "+uuid.NewString(), 0, 1, false)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -20,6 +20,7 @@ import (
 )
 
 func TestPublicationReconciliationReleaseWakeAndRestartPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, restart := range []bool{false, true} {
 		name := "release wake"
 		if restart {

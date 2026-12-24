@@ -57,6 +57,7 @@ const (
 )
 
 func TestMatchingLocalRecheckPublicationRejectsLostAuthorityPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name string
 		mode localRecheckProviderMode
@@ -73,14 +74,17 @@ func TestMatchingLocalRecheckPublicationRejectsLostAuthorityPostgreSQL(t *testin
 }
 
 func TestMatchingLocalRecheckFrozenPublicationSurvivesBindingChangePostgreSQL(t *testing.T) {
+	t.Parallel()
 	runLocalFallbackAndMusicBrainzRecovery(t, "same position", localRecheckProviderBindingChange)
 }
 
 func TestMatchingLocalRecheckDestinationMappingRacePostgreSQL(t *testing.T) {
+	t.Parallel()
 	runLocalFallbackAndMusicBrainzRecovery(t, "different position", localRecheckProviderDestinationRace)
 }
 
 func TestMatchingLocalRecheckReconciliationGenerationRacePostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"same position", "different position"} {
 		t.Run(scenario, func(t *testing.T) {
 			t.Parallel()
@@ -90,6 +94,7 @@ func TestMatchingLocalRecheckReconciliationGenerationRacePostgreSQL(t *testing.T
 }
 
 func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name, scenario string
 		mode           localRecheckProviderMode
@@ -138,6 +143,7 @@ func TestMatchingLocalRecheckHandoffRedeliveryPostgreSQL(t *testing.T) {
 }
 
 func TestMatchingLocalRecheckProviderFailurePostponesPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name  string
 		mode  localRecheckProviderMode

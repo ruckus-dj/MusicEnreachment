@@ -25,6 +25,7 @@ import (
 )
 
 func TestSourceScanQueuesLargeAnalysisBatchPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const files = 1201
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)

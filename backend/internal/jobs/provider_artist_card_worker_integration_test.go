@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,6 +33,7 @@ func (client failArtistCardInsert) InsertTx(ctx context.Context, tx *sql.Tx, arg
 }
 
 func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const release = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -142,6 +142,7 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 }
 
 func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
@@ -151,7 +152,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	started, unblock := make(chan struct{}), make(chan struct{})
 	unblockOnce := sync.OnceFunc(func() { close(unblock) })
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.Contains(r.URL.Path, "/artist/") {
+		if isArtistCardRequest(t, r, artist) {
 			if cardCalls.Add(1) == 1 {
 				close(started)
 				select {
@@ -161,6 +162,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 				}
 			}
 			if !healthy.Load() {
+				w.Header().Set("Retry-After", "0")
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
@@ -172,10 +174,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"release-count":0,"release-offset":0,"releases":[]}`))
 	}))
-	defer func() {
-		unblockOnce()
-		server.Close()
-	}()
+	defer server.Close()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
 		t.Fatal(err)
@@ -194,12 +193,15 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	}
 	defer pool.Close()
 	fetch.WithDurableOperations(repo, client)
-	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted, river.EventKindJobFailed)
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
 	defer unsubscribe()
+	failures, unsubscribeFailures := client.Subscribe(river.EventKindJobFailed)
+	defer unsubscribeFailures()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
 	defer stopRiverClient(t, client)
+	defer unblockOnce()
 	op, err := fetch.StartProviderOperation(ctx, "artist_release_browse", artist, 0, 100, false)
 	if err != nil {
 		t.Fatal(err)
@@ -236,15 +238,17 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	}
 	unblockOnce()
 	var cardJobID int64
-	for cardJobID == 0 {
-		select {
-		case event := <-events:
-			if event.Kind == river.EventKindJobFailed && event.Job.Kind == (persistence.MusicBrainzArtistCardArgs{}).Kind() {
-				cardJobID = event.Job.ID
-			}
-		case <-ctx.Done():
-			t.Fatal("artist job did not fail for retry")
+	select {
+	case event := <-failures:
+		if event == nil || event.Job == nil || event.Job.Kind != (persistence.MusicBrainzArtistCardArgs{}).Kind() {
+			t.Fatalf("unexpected failed delivery: %+v", event)
 		}
+		cardJobID = event.Job.ID
+	case <-ctx.Done():
+		t.Fatal("artist job did not fail for retry")
+	}
+	if calls := cardCalls.Load(); calls != 6 {
+		t.Fatalf("failed artist job made %d requests, want 6", calls)
 	}
 	healthy.Store(true)
 	if _, err := client.JobRetry(ctx, cardJobID); err != nil {
@@ -256,6 +260,9 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 		t.Fatalf("artist card=%+v browse requests=%d err=%v", card, browseCalls.Load(), err)
 	}
 	calls := cardCalls.Load()
+	if calls != 7 {
+		t.Fatalf("artist requests after retry = %d, want 7", calls)
+	}
 	if err := fetch.ExecuteArtistCard(ctx, persistence.MusicBrainzArtistCardArgs{
 		SourceID: card.ProviderSourceID, ConfigurationIdentity: "stale", ArtistMBID: artist,
 	}); err != nil || cardCalls.Load() != calls {
@@ -276,4 +283,19 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	if cardJobs != 2 || browseCalls.Load() != 3 {
 		t.Fatalf("completed artist job blocked new enqueue: jobs=%d browse=%d", cardJobs, browseCalls.Load())
 	}
+}
+
+// Both worker scenarios expect exactly the artist lookup and its first
+// browse page. Retry-After zero exercises all six 503 attempts with the
+// shorter adapter backoff.
+func isArtistCardRequest(t *testing.T, r *http.Request, artist string) bool {
+	t.Helper()
+	query := r.URL.Query()
+	card := r.URL.Path == "/ws/2/artist/"+artist
+	browse := r.URL.Path == "/ws/2/release/" && query.Get("artist") == artist &&
+		query.Get("offset") == "0" && query.Get("limit") == "100"
+	if r.Method != http.MethodGet || query.Has("query") || (!card && !browse) {
+		t.Errorf("unexpected provider request: %s %s", r.Method, r.URL)
+	}
+	return card
 }

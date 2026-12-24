@@ -18,6 +18,7 @@ import (
 // The fixture's ffprobe/fpcalc executables are fakes: this verifies filesystem
 // immutability across worker orchestration, not behavior of real media tools.
 func TestSourceAnalysisWorkerPreservesSourceBytesAndMetadataWithPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"in_place", "staged"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()

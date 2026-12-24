@@ -47,6 +47,7 @@ func (scanDiagnosticApplyError) Error() string    { return "private injected SQL
 func (scanDiagnosticApplyError) SQLState() string { return "40001" }
 
 func TestSourceScanFailureDiagnosticCommitsBeforeAck(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name       string
 		stage      string

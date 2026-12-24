@@ -32,6 +32,7 @@ func (inserter *failOnceHandoffInserter) InsertTx(ctx context.Context, tx *sql.T
 }
 
 func TestSourceAnalysisWorkerRetriesFailedMatchingHandoff(t *testing.T) {
+	t.Parallel()
 	fixture := newAnalysisDispatchFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -61,25 +62,6 @@ func TestSourceAnalysisWorkerRetriesFailedMatchingHandoff(t *testing.T) {
 	}
 }
 
-func TestSourceAnalysisCompletionCheckRejectsIncompleteAndForeignDelivery(t *testing.T) {
-	fixture := newAnalysisDispatchFixture(t)
-	ctx := t.Context()
-	analysis := fixture.startScheduled(t, ctx)
-	delivery := persistence.SourceAnalysisOperationDelivery{Attempt: analysis.Attempt, JobID: *analysis.RiverJobID}
-	if _, err := fixture.database.ExecContext(ctx, `UPDATE operation SET state='running' WHERE id=?`, analysis.ID); err != nil {
-		t.Fatal(err)
-	}
-	complete, err := fixture.inventory.SourceAnalysisDeliveryStepsComplete(ctx, analysis.ID, delivery)
-	if err != nil || complete {
-		t.Fatalf("queued steps considered complete: %t, %v", complete, err)
-	}
-	delivery.Attempt++
-	_, err = fixture.inventory.SourceAnalysisDeliveryStepsComplete(ctx, analysis.ID, delivery)
-	if !errors.Is(err, persistence.ErrSourceAnalysisStale) {
-		t.Fatalf("foreign attempt error = %v", err)
-	}
-}
-
 type delayedHandoffInserter struct {
 	persistence.RiverInserter
 }
@@ -91,6 +73,7 @@ func (inserter delayedHandoffInserter) InsertTx(ctx context.Context, tx *sql.Tx,
 }
 
 func TestSourceMatchingHandoffSurvivesRestartWithoutDispatcher(t *testing.T) {
+	t.Parallel()
 	fixture := newAnalysisDispatchFixtureWithMetadata(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()

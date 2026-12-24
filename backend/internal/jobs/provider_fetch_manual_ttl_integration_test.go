@@ -24,6 +24,7 @@ import (
 )
 
 func TestManualReleaseAcquisitionAndTTLDoNotReuseOrdinaryWork(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
@@ -175,6 +176,7 @@ func TestManualReleaseAcquisitionAndTTLDoNotReuseOrdinaryWork(t *testing.T) {
 }
 
 func TestRematchCandidateWorkerAcquiresExactRelease(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()

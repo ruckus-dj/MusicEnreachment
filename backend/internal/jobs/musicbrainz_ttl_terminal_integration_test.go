@@ -54,6 +54,7 @@ func (*ttlDiscardWorker) Work(context.Context, *river.Job[service.ProviderFetchO
 }
 
 func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	repo := persistence.NewSetupManagerRepository(db)
@@ -193,6 +194,7 @@ func TestMusicBrainzDirectTerminalRecoveryOwnershipPostgreSQL(t *testing.T) {
 }
 
 func TestMusicBrainzTTLTerminalRecoveryFreesBudgetPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

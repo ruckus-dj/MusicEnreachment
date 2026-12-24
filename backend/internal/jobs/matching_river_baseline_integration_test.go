@@ -20,6 +20,7 @@ import (
 // This baseline uses a real durable child and dependency, but manually invokes
 // the worker. The transport is entirely synthetic; no provider is contacted.
 func TestMatchingRiverDependencyBaselinePostgreSQL(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	assertNoAddedRoutinesOrTriggers := testpostgres.CheckRoutineInventory(t, db)

@@ -45,6 +45,7 @@ func TestMatchingCurrentArtistIgnoresHistoricalRecordingWaveFailurePostgreSQL(t 
 }
 
 func TestMatchingReleaseHeaderExplicitRetryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"cached", "retried_child", "fetched", "exhausted"} {
 		t.Run(outcome, func(t *testing.T) {
 			runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{headerRetry: outcome})

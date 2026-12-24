@@ -24,6 +24,7 @@ import (
 )
 
 func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
+	t.Parallel()
 	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	for _, kind := range []string{"release", "recording"} {
 		t.Run(kind, func(t *testing.T) {
@@ -95,12 +96,26 @@ func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
 }
 
 func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const (
-		mbid     = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 		endpoint = "https://provider.invalid"
 		private  = "untrusted upstream detail"
-		valid    = `{"id":"` + mbid + `","title":"Recording","artist-credit":[],"releases":[]}`
 	)
+	db := testpostgres.OpenMigrated(t)
+	ctx := t.Context()
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicbrainz.APIEndpoint(endpoint), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range []struct {
 		name        string
 		status      int
@@ -116,21 +131,9 @@ func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
 		{name: "invalid response", status: http.StatusOK, calls: 1, reason: "invalid_response"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx := t.Context()
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
-				t.Fatal(err)
-			}
-			config, err := registry.GetMusicBrainzConfig(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cache := persistence.NewProviderCacheRepository(db)
-			source, err := cache.ResolveMusicBrainzSource(ctx, musicbrainz.APIEndpoint(endpoint), config.Identity)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mbid := uuid.NewString()
+			valid := `{"id":"` + mbid + `","title":"Recording","artist-credit":[],"releases":[]}`
 			var calls atomic.Int32
 			client := &http.Client{Transport: lookupRetryTransport(func(*http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, valid
@@ -152,7 +155,7 @@ func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
 				SourceID: source.ID, ConfigurationIdentity: config.Identity, EntityKind: "recording", MBID: mbid,
 			}}
 
-			err = worker.Work(ctx, job)
+			err := worker.Work(ctx, job)
 			facts, safeErr := safeDeliveryError(ctx, err)
 			if facts.Reason != tt.reason || facts.HTTPStatus != tt.httpStatus {
 				t.Errorf("delivery diagnostic = %q, HTTP %d; want %q, HTTP %d", facts.Reason, facts.HTTPStatus, tt.reason, tt.httpStatus)

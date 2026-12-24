@@ -272,6 +272,15 @@ func runVariantRecovery(t *testing.T) {
 	if _, _, _, err := f.inventory.StartNormalizedSourceAnalysisDelivery(ctx, op.ID, delivery, f.platform.Platform.GOOS, f.platform.Platform.GOARCH); err != nil {
 		t.Fatal(err)
 	}
+	complete, err := f.inventory.SourceAnalysisDeliveryStepsComplete(ctx, op.ID, delivery)
+	if err != nil || complete {
+		t.Fatalf("queued steps considered complete: %t, %v", complete, err)
+	}
+	foreign := delivery
+	foreign.Attempt++
+	if _, err := f.inventory.SourceAnalysisDeliveryStepsComplete(ctx, op.ID, foreign); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("foreign attempt error = %v", err)
+	}
 	claim := func(step persistence.SourceStepName) int {
 		t.Helper()
 		n, err := f.inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{WorkID: f.work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: delivery.JobID, Step: step})

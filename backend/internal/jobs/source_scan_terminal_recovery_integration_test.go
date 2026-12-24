@@ -20,6 +20,7 @@ import (
 )
 
 func TestSourceScanTerminalRecoveryListenerPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
