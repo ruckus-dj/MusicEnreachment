@@ -100,7 +100,8 @@ func (evaluator *MatchingEvaluationService) prepareManualSealed(
 		searchKeysByFile[id] = MatchingSearchKeys{}
 	}
 	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
-		Grouping: grouping, Captures: captures, Provider: providerSnapshot,
+		releaseReader: evaluator.releaseReader,
+		Grouping:      grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: groupIDs, ReleaseKeysByFile: releasesByFile, SearchKeysByFile: searchKeysByFile,
 		allowMissingSearchKeys: true,
 	})
