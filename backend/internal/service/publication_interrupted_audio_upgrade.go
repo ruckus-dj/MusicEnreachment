@@ -92,6 +92,9 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 			_ = os.RemoveAll(tempDir)
 		}
 	}()
+	if current := input.AudioUpgrade.Current; target.RelativePath == current.RelativePath && matchesOrdinaryPublicationVersion(before, current.Ownership) && digest != current.Ownership.SHA256 {
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
 	if commands.QuiescenceUnknown() {
 		return false, errors.New("publication command quiescence is unknown")
 	}
@@ -160,10 +163,9 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	if comparison != publication.QualityBetter {
 		return false, nil
 	}
-	if input.AudioUpgrade.ReceiptTrackSourceID != nil {
-		matches, err := executor.matchInterruptedReceiptAudio(ctx, guard, input, commands, toolPair.FFmpeg, tempDir, inspectionPath)
-		if err != nil || !matches {
-			return false, errors.Join(err, errors.New("interrupted audio-upgrade target does not prove the confirmed source"))
+	if input.Audio.SourceSHA256 != "" || input.AudioUpgrade.ReceiptTrackSourceID != nil {
+		if err := executor.verifyInterruptedPublicationAudio(ctx, guard, input, commands, toolPair.FFmpeg, tempDir, inspectionPath); err != nil {
+			return false, err
 		}
 	}
 	if commands.QuiescenceUnknown() {
@@ -232,31 +234,37 @@ func (executor *PublicationExecutor) recoverInterruptedAudioUpgrade(
 	return true, nil
 }
 
-// A coincidentally better file with the same tags is not evidence of an
+// An unrelated file with the same tags is not evidence of an
 // interrupted install. Rebuild the audio-only transform privately from the
 // held selection and compare its encoded packets to the inspected target.
-func (executor *PublicationExecutor) matchInterruptedReceiptAudio(ctx context.Context, guard persistence.PublicationDeliveryGuard, input persistence.PublicationInputs, commands *simplePublicationTrackingRunner, ffmpeg, tempDir, inspection string) (bool, error) {
+func (executor *PublicationExecutor) verifyInterruptedPublicationAudio(ctx context.Context, guard persistence.PublicationDeliveryGuard, input persistence.PublicationInputs, commands *simplePublicationTrackingRunner, ffmpeg, tempDir, inspection string) error {
 	if _, err := executor.openSimpleAudioSource(ctx, guard, *input.Audio); err != nil {
-		return false, err
+		return err
 	}
 	privateSource := filepath.Join(tempDir, simplePublicationPrivateInputName)
 	if err := copyHeldPublicationSource(ctx, input.Audio, privateSource); err != nil {
-		return false, err
+		return err
 	}
 	facts := inputAudioFacts(input).AudioSourceFacts()
 	transform, err := publication.PlanAudioTransform(input.Format, facts)
 	if err != nil {
-		return false, err
+		return err
 	}
 	expected := filepath.Join(tempDir, "expected."+transform.Extension)
 	runner := commands.PublicationCommandRunner()
 	if err := buildSimpleAudioCandidate(ctx, runner, ffmpeg, input.Format, facts, privateSource, expected); err != nil {
-		return false, fmt.Errorf("prove interrupted audio-upgrade candidate source: %w", err)
+		return fmt.Errorf("prove interrupted publication candidate source: %w", err)
 	}
 	expectedDigest, err := publicationEncodedAudioSHA256(ctx, runner, ffmpeg, expected, transform.OutputContainer)
 	if err != nil {
-		return false, err
+		return err
 	}
 	actualDigest, err := publicationEncodedAudioSHA256(ctx, runner, ffmpeg, inspection, transform.OutputContainer)
-	return err == nil && actualDigest == expectedDigest, err
+	if err != nil {
+		return err
+	}
+	if actualDigest != expectedDigest {
+		return fmt.Errorf("interrupted target does not match the frozen audio source: %w", persistence.ErrPublicationAdmissionConflict)
+	}
+	return nil
 }

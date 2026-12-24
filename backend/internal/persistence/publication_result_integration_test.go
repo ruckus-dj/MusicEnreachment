@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -108,7 +109,22 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
 	repository := NewSetupManagerRepository(f.db)
-	if _, err := f.db.NewRaw(`UPDATE track_publication_attempt SET matching_confidence=0 WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {
+	digest := sha256.Sum256([]byte("original source"))
+	// Seed only durable evidence. No location, analysis work or source selection
+	// can supply a capture once publication history is gone.
+	if _, err := f.db.NewRaw(`WITH frozen AS (
+		UPDATE track_publication_attempt SET matching_confidence=0,
+			frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
+	), variant AS (
+		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,
+			ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		SELECT (audio->>'media_variant_id')::uuid,(audio->>'size_bytes')::bigint,?,now(),'sha256',
+			'7.1','{"format":{"duration":"42"}}',1,'{}',now() FROM frozen RETURNING source_sha256
+	)
+	INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+	SELECT ?,?,source_sha256,'{"TITLE":["Original title"]}','{}',now() FROM variant`,
+		digest[:], f.guard.OperationID, digest[:], uuid.New(), uuid.New()).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()
@@ -186,6 +202,28 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	if err != nil || snapshot.Current == nil || snapshot.Current.Record.Generation != current.Generation || snapshot.ActiveAttempt != nil {
 		t.Fatalf("publication after history cleanup: %v", err)
 	}
+	if string(current.SourceSHA256) != string(digest[:]) {
+		t.Fatalf("committed source SHA-256 = %x, want %x", current.SourceSHA256, digest)
+	}
+	if err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		rewrite := PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: current.Generation}}
+		capture, err := publicationMatchingCapture(ctx, tx, current.PositionID, rewrite)
+		if err != nil {
+			return err
+		}
+		if capture == nil || capture.WorkID != uuid.Nil || capture.LocationID != uuid.Nil ||
+			!sameJSONValue(capture.Tags, json.RawMessage(`{"TITLE":["Original title"]}`)) ||
+			!sameJSONValue(capture.ProbeResult, json.RawMessage(`{"format":{"duration":"42"}}`)) {
+			t.Fatalf("original matching evidence after cleanup = %+v", capture)
+		}
+		rewrite.Rewrite.CurrentGeneration = uuid.New()
+		if stale, err := publicationMatchingCapture(ctx, tx, current.PositionID, rewrite); err != nil || stale != nil {
+			t.Fatalf("unrelated generation returned %+v, %v", stale, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if after := requirePublicationResultReceipt(t, f.db, f.guard); !after.Equal(recordedAt) {
 		t.Fatal("cleanup changed generation receipt")
 	}
@@ -195,6 +233,21 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 	t.Parallel()
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
+	// The digest exists and has the correct size, but belongs to another variant.
+	digest := sha256.Sum256([]byte("other source"))
+	if _, err := f.db.ExecContext(ctx, `WITH frozen AS (
+		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
+	) INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+	SELECT ?, (audio->>'size_bytes')::bigint, ?, now(),'SHA-256' FROM frozen`, digest[:], f.guard.OperationID, uuid.New(), digest[:]); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := NewSetupManagerRepository(f.db).CommitPublicationResult(ctx, f.guard, publicationResultForFixture(f)); ok || !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("settled with another variant's digest: %v, %v", ok, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=frozen_inputs #- '{audio,source_sha256}' WHERE operation_id=?`, f.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
 	var generation uuid.UUID
 	if err := f.db.NewRaw(`SELECT candidate_generation FROM track_publication_attempt WHERE operation_id=?`, f.guard.OperationID).Scan(ctx, &generation); err != nil {
 		t.Fatal(err)

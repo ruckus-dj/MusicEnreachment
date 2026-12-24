@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"testing"
 
@@ -125,6 +126,14 @@ func TestPublicationProviderTagRefreshPathOnly(t *testing.T) {
 	attempt := &TrackPublicationAttempt{IntentKind: "rewrite", ExpectedGeneration: &generation}
 	if !publicationPreparedCandidateInput(attempt, input) || !publicationUsesPreparationQueue(input, &generation, false) {
 		t.Fatal("refresh must use prepared candidate handoff")
+	}
+	digest := sha256.Sum256([]byte("original audio"))
+	for _, source := range [][]byte{digest[:], nil} {
+		current := TrackPublication{Generation: generation, RelativePath: input.Rewrite.RelativePath, SourceSHA256: source}
+		got, err := publicationResultSource(t.Context(), nil, input, &current)
+		if err != nil || string(got) != string(source) || (got == nil) != (source == nil) {
+			t.Fatalf("path-only refresh source = %x, %v, want %x", got, err, source)
+		}
 	}
 	clone := input.Clone()
 	clone.ProviderTags.Refresh.TargetRelativePath = input.ProviderTags.Current.RelativePath

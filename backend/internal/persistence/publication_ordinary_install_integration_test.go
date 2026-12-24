@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"path"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -20,6 +22,17 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	ctx := t.Context()
 	f, repository, input, observation := prepareManualLyricsCommitFixture(t)
 	guard := f.guard
+	source := sha256.Sum256([]byte("original audio"))
+	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication SET source_sha256=? WHERE position_id=?`, source[:], guard.ExpectedPositionID); deliverydiagnostic.SQLStateOf(err) != "23503" {
+		t.Fatalf("CURRENT accepted an unknown variant digest: %v", err)
+	}
+	if _, err := f.db.ExecContext(ctx, `WITH original AS (
+		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+		VALUES (?,14,?,now(),'SHA-256') RETURNING source_sha256
+	) UPDATE track_publication SET source_sha256=original.source_sha256 FROM original WHERE position_id=?`,
+		uuid.New(), source[:], guard.ExpectedPositionID); err != nil {
+		t.Fatal(err)
+	}
 	root := t.TempDir()
 	if _, err := f.db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('output_directory',?)`, root); err != nil {
 		t.Fatal(err)
@@ -163,11 +176,11 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 		t.Fatalf("exact receipt finish = %v, %v", ok, err)
 	}
 	var generation uuid.UUID
-	var latestLyricsClaimed bool
-	err = f.db.NewRaw(`SELECT p.generation, EXISTS (SELECT 1 FROM publication_manual_lyrics_receipt r WHERE r.position_id=p.position_id)
-		FROM track_publication p WHERE p.position_id=?`, guard.ExpectedPositionID).Scan(ctx, &generation, &latestLyricsClaimed)
-	if err != nil || generation != guard.CandidateGeneration || latestLyricsClaimed {
-		t.Fatalf("installed generation = %s, latest lyrics claimed = %v, err = %v", generation, latestLyricsClaimed, err)
+	var latestLyricsClaimed, inherited bool
+	err = f.db.NewRaw(`SELECT p.generation, p.source_sha256=?, EXISTS (SELECT 1 FROM publication_manual_lyrics_receipt r WHERE r.position_id=p.position_id)
+		FROM track_publication p WHERE p.position_id=?`, source[:], guard.ExpectedPositionID).Scan(ctx, &generation, &inherited, &latestLyricsClaimed)
+	if err != nil || generation != guard.CandidateGeneration || latestLyricsClaimed || !inherited {
+		t.Fatalf("installed generation = %s, latest lyrics claimed = %v, inherited source = %v, err = %v", generation, latestLyricsClaimed, inherited, err)
 	}
 	if pending, err := repository.PendingOrdinaryPublicationInstall(ctx, successor); pending != nil || err != nil {
 		t.Fatalf("permit remained after finish: %#v, %v", pending, err)
