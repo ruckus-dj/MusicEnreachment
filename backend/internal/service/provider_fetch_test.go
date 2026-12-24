@@ -3,12 +3,31 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
+
+const MusicBrainzTestURL = "https://provider.invalid"
+
+// MusicBrainzTestTransport keeps the real client and response decoding in both service test packages.
+type MusicBrainzTestTransport http.HandlerFunc
+
+func (serve MusicBrainzTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme+"://"+req.URL.Host != MusicBrainzTestURL {
+		return nil, errors.New("unexpected MusicBrainz endpoint")
+	}
+	w := httptest.NewRecorder()
+	serve(w, req)
+	response := w.Result()
+	response.Request = req
+	return response, nil
+}
 
 func TestReleaseURLRelationsReusesLookup(t *testing.T) {
 	now := time.Now()

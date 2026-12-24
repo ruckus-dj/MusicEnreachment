@@ -19,6 +19,7 @@ import (
 )
 
 func TestPublicationPreparationFencesOutputResetAndRetiresQueuedCandidate(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx, cancel := context.WithTimeout(fixture.ctx, 15*time.Second)
 		defer cancel()

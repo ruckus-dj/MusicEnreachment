@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
@@ -186,12 +185,11 @@ func TestComplete_RequiresMusicBrainzVerification(t *testing.T) {
 
 func TestComplete_Success(t *testing.T) {
 	store := newMockStore()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	transport := service.MusicBrainzTestTransport(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := w.Write([]byte(`{"id":"5b11f4ce-a62d-471e-81fc-a69a8278c7da"}`)); err != nil {
 			t.Error(err)
 		}
-	}))
-	defer upstream.Close()
+	})
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_ = store.Set(context.Background(), settings.PlatformGOOSKey, "linux")
 	_ = store.Set(context.Background(), settings.PlatformGOARCHKey, "amd64")
@@ -205,7 +203,7 @@ func TestComplete_Success(t *testing.T) {
 	_ = store.Set(context.Background(), settings.ActiveFPCalcInstallationKey, fpcalcID.String())
 
 	registry := settings.New(store, nil)
-	if err := registry.SetMusicBrainzConfig(t.Context(), "self-hosted", upstream.URL); err != nil {
+	if err := registry.SetMusicBrainzConfig(t.Context(), "self-hosted", service.MusicBrainzTestURL); err != nil {
 		t.Fatal(err)
 	}
 	if err := registry.MarkMusicBrainzVerified(t.Context()); err != nil {
@@ -227,7 +225,7 @@ func TestComplete_Success(t *testing.T) {
 	}}
 	setupService := service.NewSetup(store, registry, settings.PlatformState{
 		Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"},
-	}, installations, nil)
+	}, installations, musicbrainz.NewClientWithHTTPClient(&http.Client{Transport: transport}))
 
 	if err := setupService.Complete(context.Background(), config.Identity); err != nil {
 		t.Errorf("expected Complete to succeed, got: %v", err)

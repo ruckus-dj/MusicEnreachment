@@ -122,6 +122,7 @@ func (fixture *t11FirstPublication) replaceCurrentSourceLyrics(t *testing.T, lyr
 }
 
 func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		fixture.enableCurrentFirstExecution(t)
 		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]At worker start")
@@ -227,6 +228,7 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 }
 
 func TestCurrentFirstPreparationConflictsOnPostStartChange(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		fixture.enableCurrentFirstExecution(t)
 		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]Started value")
@@ -270,6 +272,7 @@ func TestCurrentFirstPreparationConflictsOnPostStartChange(t *testing.T) {
 }
 
 func TestAutomaticFirstRestartsPrivateCandidateWithCurrentInputs(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		fixture.enableCurrentFirstExecution(t)
 		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]First worker read")
@@ -306,6 +309,7 @@ func TestAutomaticFirstRestartsPrivateCandidateWithCurrentInputs(t *testing.T) {
 }
 
 func TestExplicitFirstRestartsPrivateCandidateWithCurrentInputsAtSameTarget(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		queued := fixture.readAttempt(t)
 		if queued.CurrentFirstScope == nil || queued.CurrentFirstScope.ExplicitReleaseID != fixture.releaseID {
@@ -356,6 +360,7 @@ func TestExplicitFirstRestartsPrivateCandidateWithCurrentInputsAtSameTarget(t *t
 }
 
 func TestCurrentFirstReturnsToDispatcherAfterAlbumRetired(t *testing.T) {
+	t.Parallel()
 	t.Run("previously consumed", func(t *testing.T) { testCurrentFirstAlbumHandback(t, false, false) })
 	t.Run("manual sibling", func(t *testing.T) { testCurrentFirstAlbumHandback(t, true, false) })
 	t.Run("revoked with manual sibling", func(t *testing.T) { testCurrentFirstAlbumHandback(t, true, true) })

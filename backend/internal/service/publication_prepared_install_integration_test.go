@@ -28,6 +28,7 @@ func (repo *interceptPreparedNativeRepository) InstallPreparedPublicationCandida
 }
 
 func TestPreparedInstallPermitOrdersLaterPublicationFormat(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx, cancel := context.WithTimeout(fixture.ctx, 10*time.Second)
 		defer cancel()
@@ -56,6 +57,7 @@ func TestPreparedInstallPermitOrdersLaterPublicationFormat(t *testing.T) {
 }
 
 func TestPreparedInstallRetryRequiresProofNativeMutationDidNotRun(t *testing.T) {
+	t.Parallel()
 	for _, occupied := range []bool{false, true} {
 		name := "unchanged"
 		if occupied {

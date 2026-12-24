@@ -2,6 +2,8 @@ package service
 
 import (
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -64,4 +66,33 @@ func TestIsCompoundDiscographyOperation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestColdLookupPauseIsScopedAndExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var gate providerFetchGate
+		key := providerFetchKey{uuid.New(), "current", "release-lookup:one"}
+		release, err := gate.acquire(t.Context(), key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gate.pause(key)
+		release()
+		for _, other := range []providerFetchKey{
+			{uuid.New(), key.configurationIdentity, key.cacheKey},
+			{key.sourceID, "changed", key.cacheKey},
+			{key.sourceID, key.configurationIdentity, "release-lookup:two"},
+		} {
+			if remaining := gate.cooldownRemaining(other); remaining != 0 {
+				t.Fatalf("unrelated key %+v paused for %v", other, remaining)
+			}
+		}
+		if remaining := gate.cooldownRemaining(key); remaining != 5*time.Second {
+			t.Fatalf("pause = %v, want 5s", remaining)
+		}
+		time.Sleep(5 * time.Second)
+		if remaining := gate.cooldownRemaining(key); remaining != 0 {
+			t.Fatalf("pause at expiry = %v", remaining)
+		}
+	})
 }

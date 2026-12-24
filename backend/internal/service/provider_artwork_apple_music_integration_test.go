@@ -32,6 +32,7 @@ func (download appleMusicAlbumFixture) DownloadAlbum(ctx context.Context, url st
 
 func TestProviderArtworkPrefersConfirmedAppleMusicAlbum(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	const appleURL = "https://music.apple.com/gb/album/42"
 	for _, test := range []struct {
 		name        string
@@ -45,7 +46,6 @@ func TestProviderArtworkPrefersConfirmedAppleMusicAlbum(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
 			repository := persistence.NewLibraryRepository(db)
 			mbid := uuid.NewString()
 			seedProviderArtworkIntegrationRelease(t, ctx, db, mbid)

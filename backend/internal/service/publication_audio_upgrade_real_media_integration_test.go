@@ -174,10 +174,12 @@ func runAudioUpgradeCrashChild(t *testing.T, db *bun.DB, operationID uuid.UUID, 
 // The initial publication, reconciliation, audio-upgrade admission, candidate
 // validation, installation, and settlement all use the production services.
 func TestAudioUpgradeReconciliationPreservesRealMultiImageCurrentPostgreSQL(t *testing.T) {
+	t.Parallel()
 	testAudioUpgradeRealMultiImageCurrentPostgreSQL(t, false)
 }
 
 func TestPreparedAudioUpgradeChangedExtensionPostgreSQL(t *testing.T) {
+	t.Parallel()
 	testAudioUpgradeRealMultiImageCurrentPostgreSQL(t, true)
 }
 

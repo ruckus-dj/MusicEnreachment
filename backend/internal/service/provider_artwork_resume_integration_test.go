@@ -218,6 +218,7 @@ func TestProviderArtworkGalleryResumesInterruptedFrontAndNextFrontReusesIt(t *te
 
 func TestProviderArtworkEditionDeliveryDefersOnlyProvenFrontOriginal(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	body := providerArtworkResumePNG(t)
 	split := len(body) / 2
 	for _, mode := range []string{
@@ -225,7 +226,6 @@ func TestProviderArtworkEditionDeliveryDefersOnlyProvenFrontOriginal(t *testing.
 	} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigrated(t)
 			repository := persistence.NewLibraryRepository(db)
 			ctx := t.Context()
 			release := uuid.New()

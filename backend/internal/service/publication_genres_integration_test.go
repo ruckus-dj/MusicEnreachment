@@ -20,6 +20,7 @@ import (
 )
 
 func TestFirstPublicationPersistsAndPublishesOrderedGenresPostgreSQL(t *testing.T) {
+	t.Parallel()
 	genreReferences := []librarymetadata.GenreReference{
 		{ID: "11111111-1111-4111-8111-111111111111", SourceName: "post-punk", Name: "Post-Punk"},
 		{ID: "22222222-2222-4222-8222-222222222222", SourceName: "dream pop", Name: "Dream Pop"},
@@ -184,6 +185,7 @@ func decodeGenreReferences(t *testing.T, value any) []librarymetadata.GenreRefer
 // persistence. Those lifecycle assertions belong to the executor integration
 // tests; this bounded test isolates final genre serialization behavior.
 func TestPublicationGenreProjectionNativeWriterReadback(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	directory := t.TempDir()
 	path := filepath.Join(directory, "genre-publication.flac")

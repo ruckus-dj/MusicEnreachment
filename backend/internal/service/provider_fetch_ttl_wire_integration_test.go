@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -18,30 +20,39 @@ import (
 )
 
 func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
-	const id = "11111111-1111-4111-8111-111111111111"
+	t.Parallel()
+	// The governed client holds its only permit until the HTTP response body closes.
+	// Each sequential case changes persisted settings or freshness while waiting.
+	db := testpostgres.OpenMigrated(t)
+	store := persistence.NewSettingsRepository(db)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/hold" {
+			_, _ = fmt.Fprint(w, "hold")
+			return
+		}
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if _, id, ok := strings.Cut(r.URL.Path, "/ws/2/release/"); ok && id != "" {
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture","media":[]}`, id)
+		} else {
+			_, _ = fmt.Fprint(w, `{"release-count":0,"release-offset":0,"releases":[]}`)
+		}
+	}))
+	defer server.Close()
+
 	for _, kind := range []string{"release", "artist_discography"} {
 		for _, change := range []string{"ttl", "success", "configuration"} {
 			t.Run(kind+"/"+change, func(t *testing.T) {
-				db := testpostgres.OpenMigrated(t)
+				id := uuid.NewString()
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				var requests atomic.Int32
-				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.URL.Path == "/hold" {
-						_, _ = fmt.Fprint(w, "hold")
-						return
-					}
-					requests.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					if kind == "release" {
-						_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture","media":[]}`, id)
-					} else {
-						_, _ = fmt.Fprint(w, `{"release-count":0,"release-offset":0,"releases":[]}`)
-					}
-				}))
-				defer server.Close()
-				registry := settings.New(persistence.NewSettingsRepository(db), nil)
-				if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+				before := requests.Load()
+				if err := store.Set(ctx, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours)); err != nil {
+					t.Fatal(err)
+				}
+				registry := settings.New(store, nil)
+				if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/"+id); err != nil {
 					t.Fatal(err)
 				}
 				cache := persistence.NewProviderCacheRepository(db)
@@ -116,7 +127,7 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				}
 				switch change {
 				case "ttl":
-					_, err = db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours+1))
+					err = store.Set(ctx, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours+1))
 				case "success":
 					setChecked(now)
 				case "configuration":
@@ -136,8 +147,8 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				} else if !errors.Is(err, ErrMusicBrainzMetadataFresh) {
 					t.Fatalf("fresh pre-wire result: %v", err)
 				}
-				if requests.Load() != 1 {
-					t.Fatalf("requests = %d, want initial request only", requests.Load())
+				if calls := requests.Load() - before; calls != 1 {
+					t.Fatalf("requests = %d, want initial request only", calls)
 				}
 			})
 		}

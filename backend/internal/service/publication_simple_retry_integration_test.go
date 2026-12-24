@@ -28,6 +28,7 @@ import (
 )
 
 func TestPublicationRejectsChangedSourceAfterCandidatePreparationPostgreSQL(t *testing.T) {
+	t.Parallel()
 	t.Run("unchanged baseline publishes", func(t *testing.T) {
 		testPublicationSourceExecution(t)
 	})
@@ -124,6 +125,7 @@ func mutatePublicationSourceForFreshnessTest(sourceFile, changed string) error {
 }
 
 func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	testPublicationSourceExecution(t, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, operationID uuid.UUID, riverJobID int64, sourceFile, output, target string, sourceBytes []byte) {
 		writer := &countingPublicationMetadataWriter{delegate: metadata.Writer{}}
 		executor.metadata = writer
@@ -184,6 +186,7 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 }
 
 func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgreSQL(t *testing.T) {
+	t.Parallel()
 	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
 		if err := executor.ExecutePublicationDelivery(deliveryCtx, firstOperationID, firstRiverJobID, 1); err != nil {
 			t.Fatalf("first publication delivery: %v", err)

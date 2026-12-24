@@ -44,24 +44,14 @@ func (h *checkpointCASHook) BeforeQuery(ctx context.Context, event *bun.QueryEve
 func (*checkpointCASHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestDiscographyCheckpointLateDriftPostgreSQL(t *testing.T) {
+	t.Parallel()
 	open := func(t *testing.T) (*bun.DB, persistence.ProviderSource) {
 		t.Helper()
 		db := testpostgres.OpenMigrated(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		registry := settings.New(persistence.NewSettingsRepository(db), nil)
-		if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://localhost:9000"); err != nil {
-			t.Fatal(err)
-		}
-		config, err := registry.GetMusicBrainzConfig(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		plain := persistence.NewProviderCacheRepository(db)
-		source, err := plain.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-		if err != nil {
-			t.Fatal(err)
-		}
+		_, source := configureDiscographySource(t, ctx, registry, persistence.NewProviderCacheRepository(db), "http://localhost:9000")
 		return db, source
 	}
 	// Sequential cases use distinct owners, artists and releases. Snapshot counts

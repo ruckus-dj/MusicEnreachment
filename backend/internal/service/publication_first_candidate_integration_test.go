@@ -378,6 +378,7 @@ func (fixture *t11FirstPublication) assertCurrent(t *testing.T, attempt *persist
 }
 
 func TestPublicationPreparationRunsInParallelAndInstallsOnSingleSlotPostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(first *t11FirstPublication) {
 		second := first.addSecond(t, "Published track", "Second/{TRACK_NAME}.{EXT}")
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}, started: make(chan struct{}, 4), release: make(chan struct{})}
@@ -465,6 +466,7 @@ func TestPublicationPreparationRunsInParallelAndInstallsOnSingleSlotPostgreSQL(t
 }
 
 func TestPublicationReconciliationCoalescesAcrossQueuedAndRunningFLACPreparation(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 		defer cancel()
@@ -567,6 +569,7 @@ func TestPublicationReconciliationCoalescesAcrossQueuedAndRunningFLACPreparation
 }
 
 func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		preparationExecutor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -682,6 +685,7 @@ func TestPublicationPreparedCandidateRestartAfterHandoffDoesNotReencodePostgreSQ
 }
 
 func TestCommittedPreparedPublicationDefersCleanupUntilPreparationJobCompletes(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
 		fixture.startPreparation(t)
@@ -718,6 +722,7 @@ func TestCommittedPreparedPublicationDefersCleanupUntilPreparationJobCompletes(t
 }
 
 func TestFirstPublicationRejectsDifferentOutputPathPostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
 		fixture.startPreparation(t)
@@ -743,6 +748,7 @@ func TestFirstPublicationRejectsDifferentOutputPathPostgreSQL(t *testing.T) {
 }
 
 func TestPublicationPreparationRestartBeforeHandoffRebuildsUncommittedFile(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		first := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -804,6 +810,7 @@ func TestPublicationPreparationRestartBeforeHandoffRebuildsUncommittedFile(t *te
 }
 
 func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -921,6 +928,7 @@ func TestPublicationPreparedCandidateRenameBeforeCommitSettlesMatchingTuplePostg
 }
 
 func TestPublicationPreparedCandidatePreservesMovedTargetWithoutPermitPostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -958,6 +966,7 @@ func TestPublicationPreparedCandidatePreservesMovedTargetWithoutPermitPostgreSQL
 }
 
 func TestPublicationPreparedCandidateMissingStagingStopsRetryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, missing := range []string{"tree", "directory"} {
 		t.Run(missing, func(t *testing.T) {
 			runT11FirstPublication(t, func(fixture *t11FirstPublication) {
@@ -986,6 +995,7 @@ func TestPublicationPreparedCandidateMissingStagingStopsRetryPostgreSQL(t *testi
 }
 
 func TestPublicationPreparedCandidateRejectsForeignTargetAndTamperPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name                string
 		afterRename         bool
@@ -1156,6 +1166,7 @@ func (r *delayedPublicationReturn) MarkPublicationDeliveryReturned(_ context.Con
 }
 
 func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -1226,6 +1237,7 @@ func TestRetryFirstPublicationRestoresMissingInstallerAfterRename(t *testing.T) 
 }
 
 func TestRecoverFirstPublicationRestoresQueuedPreparation(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		oldJob := fixture.riverJobID
 		if _, err := fixture.db.ExecContext(fixture.ctx, `DELETE FROM river_job WHERE id=?`, oldJob); err != nil {
@@ -1255,6 +1267,7 @@ func TestRecoverFirstPublicationRestoresQueuedPreparation(t *testing.T) {
 }
 
 func TestPublicationPreparationCancelReclaimsOnlyAfterWriterReturnsPostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		// Stop before the encoder writes anything. Cancellation must not race
 		// with creation of a partial file for which we have no ownership proof.
@@ -1359,6 +1372,7 @@ func TestPublicationPreparationCancelReclaimsOnlyAfterWriterReturnsPostgreSQL(t 
 }
 
 func TestPublicationPreparedCandidateRejectsChangedSourceAuthorityPostgreSQL(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())

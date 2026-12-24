@@ -19,31 +19,15 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type sourceAnalysisStartIntegration struct {
-	starter   *service.SourceAnalysisOperations
-	inventory *persistence.SourceInventoryRepository
-	setup     *persistence.SetupManagerRepository
-	registry  *settings.Registry
-	database  *bun.DB
-	platform  settings.PlatformState
-	root      *persistence.SourceRoot
-	location  persistence.SourceLocation
-	work      *persistence.SourceAnalysisWork
-}
-
-// newSourceAnalysisStartIntegration builds a current-work fixture with one
-// failed, tool-free SHA step. A retry therefore exercises normalized admission
-// without pretending that a legacy whole-analysis snapshot still exists.
-func newSourceAnalysisStartIntegration(t *testing.T, completeSetup bool) sourceAnalysisStartIntegration {
-	t.Helper()
-	ctx := context.Background()
+// Check the normalized claim and its replacement against actual River rows.
+func TestSourceAnalysisRetryStepEnqueuesNormalizedWorkWithPostgreSQL(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	client := openSourceScanRiver(t, database)
 	registry := settings.New(persistence.NewSettingsRepository(database), nil)
-	if completeSetup {
-		if err := registry.CompleteSetup(ctx); err != nil {
-			t.Fatalf("complete setup: %v", err)
-		}
+	if err := registry.CompleteSetup(ctx); err != nil {
+		t.Fatalf("complete setup: %v", err)
 	}
 	inventory := persistence.NewSourceInventoryRepository(database)
 	setup := persistence.NewSetupManagerRepository(database)
@@ -73,30 +57,20 @@ func newSourceAnalysisStartIntegration(t *testing.T, completeSetup bool) sourceA
 	}}); err != nil {
 		t.Fatalf("store current analysis work: %v", err)
 	}
-	return sourceAnalysisStartIntegration{
-		starter:   service.NewSourceAnalysisOperations(analysisstore.NewSourceAnalysisStartStore(database), registry, registry, platform, client),
-		inventory: inventory, setup: setup, registry: registry, database: database,
-		platform: platform, root: root, location: location, work: work,
-	}
-}
-
-func TestSourceAnalysisRetryStepEnqueuesNormalizedWorkWithPostgreSQL(t *testing.T) {
-	t.Parallel()
-	fixture := newSourceAnalysisStartIntegration(t, true)
-	ctx := context.Background()
-	operation, err := fixture.starter.RetryStep(ctx, service.SourceAnalysisStepRequest{
-		RootID: fixture.root.ID, LocationID: fixture.location.ID, Step: persistence.SourceStepSHA256,
-		ExpectedSizeBytes: fixture.location.SizeBytes, ExpectedMtime: fixture.location.Mtime,
+	starter := service.NewSourceAnalysisOperations(analysisstore.NewSourceAnalysisStartStore(database), registry, registry, platform, client)
+	operation, err := starter.RetryStep(ctx, service.SourceAnalysisStepRequest{
+		RootID: root.ID, LocationID: location.ID, Step: persistence.SourceStepSHA256,
+		ExpectedSizeBytes: location.SizeBytes, ExpectedMtime: location.Mtime,
 	})
 	if err != nil {
 		t.Fatalf("retry the failed SHA step: %v", err)
 	}
 	if operation.State != "queued" || operation.SourceAnalysisMode != persistence.SourceAnalysisModeSingleStep ||
-		operation.TargetWorkID == nil || *operation.TargetWorkID != fixture.work.ID || operation.TargetStep == nil ||
+		operation.TargetWorkID == nil || *operation.TargetWorkID != work.ID || operation.TargetStep == nil ||
 		*operation.TargetStep != string(persistence.SourceStepSHA256) || operation.ToolsReadRequired || operation.RiverJobID == nil {
 		t.Fatalf("retry operation = %+v, want a queued tool-free SHA step", operation)
 	}
-	stored, err := fixture.setup.GetOperation(ctx, operation.ID)
+	stored, err := setup.GetOperation(ctx, operation.ID)
 	if err != nil {
 		t.Fatalf("read the stored operation: %v", err)
 	}
@@ -109,51 +83,40 @@ func TestSourceAnalysisRetryStepEnqueuesNormalizedWorkWithPostgreSQL(t *testing.
 	}
 	want := persistence.SourceAnalysisOperationSnapshot{
 		SchemaVersion: persistence.SourceAnalysisOperationSnapshotVersion,
-		Mode:          persistence.SourceAnalysisModeSingleStep, WorkIDs: []uuid.UUID{fixture.work.ID},
-		TargetWorkID: &fixture.work.ID, TargetStep: stored.TargetStep,
-		RerunTarget: boolPointer(false),
+		Mode:          persistence.SourceAnalysisModeSingleStep, WorkIDs: []uuid.UUID{work.ID},
+		TargetWorkID: &work.ID, TargetStep: stored.TargetStep,
+		RerunTarget: new(false),
 	}
 	if !reflect.DeepEqual(snapshot, want) {
 		t.Fatalf("stored snapshot = %+v, want %+v", snapshot, want)
 	}
 	var queued int
-	if err := fixture.database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='queued' AND execution_operation_id=?`, fixture.work.ID, operation.ID).Scan(ctx, &queued); err != nil {
+	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='queued' AND execution_operation_id=?`, work.ID, operation.ID).Scan(ctx, &queued); err != nil {
 		t.Fatalf("read claimed step: %v", err)
 	}
 	if queued != 1 {
 		t.Fatalf("queued target step count = %d, want 1", queued)
 	}
-}
 
-func TestSourceAnalysisRetryReplacesPrunedFailedDelivery(t *testing.T) {
-	t.Parallel()
-	fixture := newSourceAnalysisStartIntegration(t, true)
-	ctx := t.Context()
-	original, err := fixture.starter.RetryStep(ctx, service.SourceAnalysisStepRequest{
-		RootID: fixture.root.ID, LocationID: fixture.location.ID, Step: persistence.SourceStepSHA256,
-		ExpectedSizeBytes: fixture.location.SizeBytes, ExpectedMtime: fixture.location.Mtime,
-	})
+	// Simulate pruning the failed delivery and verify the same work is reclaimed.
+	if err := inventory.SettleNormalizedSourceAnalysisOperation(ctx, operation.ID, "failed", "applying", "Digest could not be calculated."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *operation.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := starter.RetryOperation(ctx, operation.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := fixture.inventory.SettleNormalizedSourceAnalysisOperation(ctx, original.ID, "failed", "applying", "Digest could not be calculated."); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := fixture.database.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *original.RiverJobID); err != nil {
-		t.Fatal(err)
-	}
-	retried, err := fixture.starter.RetryOperation(ctx, original.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if retried.ID != original.ID || retried.Attempt != original.Attempt+1 || retried.RiverJobID == nil ||
-		*retried.RiverJobID == *original.RiverJobID || retried.TargetWorkID == nil || *retried.TargetWorkID != fixture.work.ID {
+	if retried.ID != operation.ID || retried.Attempt != operation.Attempt+1 || retried.RiverJobID == nil ||
+		*retried.RiverJobID == *operation.RiverJobID || retried.TargetWorkID == nil || *retried.TargetWorkID != work.ID {
 		t.Fatalf("retry did not keep the work and replace only its delivery: %+v", retried)
 	}
 	var selected int
-	if err := fixture.database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256'
+	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256'
 		AND state='queued' AND execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=?`,
-		fixture.work.ID, retried.ID, retried.Attempt, retried.RiverJobID).Scan(ctx, &selected); err != nil || selected != 1 {
+		work.ID, retried.ID, retried.Attempt, retried.RiverJobID).Scan(ctx, &selected); err != nil || selected != 1 {
 		t.Fatalf("replacement retry selected %d steps: %v", selected, err)
 	}
 }
@@ -170,5 +133,3 @@ func establishAnalysisStartInventory(t *testing.T, ctx context.Context, database
 	inventoryPath := root.ConfiguredPath
 	root.InventoryPath = &inventoryPath
 }
-
-func boolPointer(value bool) *bool { return &value }

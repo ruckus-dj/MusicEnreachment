@@ -80,6 +80,7 @@ func (repo *matchingInstallAbortAcknowledgementLoss) AbortUnstartedOrdinaryPubli
 }
 
 func TestMatchingRecheckNativeInstallAndRecoveryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	t.Run("same path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true, false) })
 	t.Run("different path", func(t *testing.T) { testMatchingRecheckNativeInstall(t, false, false) })
 	t.Run("ambiguous legacy same-path permit", func(t *testing.T) { testMatchingRecheckNativeInstall(t, true, true) })

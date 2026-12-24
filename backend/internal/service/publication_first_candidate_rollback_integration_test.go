@@ -51,6 +51,7 @@ func (journal interruptedAbortJournal) Advance(ctx context.Context, from, to per
 }
 
 func TestPreparedCandidateAbortResumesWithLiveRiverJob(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(f *t11FirstPublication) {
 		repo := interruptedAbortRepository{&rollbackCandidateRepository{SetupManagerRepository: f.manager}}
 		executor := f.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
@@ -87,6 +88,7 @@ func TestPreparedCandidateAbortResumesWithLiveRiverJob(t *testing.T) {
 }
 
 func TestPreparedCandidateAbortPreservesForeignContents(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(f *t11FirstPublication) {
 		repo := &rollbackCandidateRepository{SetupManagerRepository: f.manager}
 		executor := f.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
@@ -138,6 +140,7 @@ func (rejectedInstaller) InsertTx(ctx context.Context, tx *sql.Tx, args river.Jo
 }
 
 func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx := fixture.ctx
 		source, err := os.ReadFile(fixture.sourceFile)
@@ -205,6 +208,7 @@ func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
 }
 
 func TestPreparedCandidateAmbiguousHandoffRetainsDurableWorkspace(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		executor := fixture.newExecutor(publication.NewCoordinator(), audioDeliveryTestCommands{}, uuid.New())
 		repo := &rollbackCandidateRepository{

@@ -279,6 +279,7 @@ func TestProviderArtworkGalleryTurnPersistsListingCooldownWithoutDebit(t *testin
 
 func TestProviderArtworkGalleryTurnFencesDispatchAndSettlementAgainstSupersession(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, tt := range []struct {
 		name         string
 		beforeSend   bool
@@ -292,7 +293,6 @@ func TestProviderArtworkGalleryTurnFencesDispatchAndSettlementAgainstSupersessio
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx := t.Context()
 			repo := persistence.NewLibraryRepository(db)
 			edition := uuid.New()
@@ -356,10 +356,10 @@ func TestProviderArtworkGalleryTurnFencesDispatchAndSettlementAgainstSupersessio
 
 func TestProviderArtworkGalleryRetrySkipsTargetChangedAfterSelection(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
 	for _, change := range []string{"removed", "superseded", "cached by ordinary turn"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx := t.Context()
 			repo := persistence.NewLibraryRepository(db)
 			edition := uuid.New()

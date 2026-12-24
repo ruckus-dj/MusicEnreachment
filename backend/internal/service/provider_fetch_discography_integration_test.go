@@ -44,6 +44,7 @@ func discographyOperation(t *testing.T, db *bun.DB, source persistence.ProviderS
 }
 
 func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	type scenario struct {
@@ -52,7 +53,7 @@ func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
 		failSecond, short bool
 	}
 	var current atomic.Pointer[scenario]
-	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
+	fetch, config, source := newMusicBrainzFetch(t, db, discographyTransport(func(w http.ResponseWriter, offset int) error {
 		tc := current.Load()
 		switch {
 		case tc.short:
@@ -63,7 +64,7 @@ func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
 			writeDiscographyPage(w, offset, tc.total)
 		}
 		return nil
-	})
+	}))
 	for _, tc := range []scenario{
 		{name: "empty"},
 		{name: "multiple pages", total: 101},
@@ -100,6 +101,7 @@ func TestArtistDiscographyTraversalPostgreSQL(t *testing.T) {
 }
 
 func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = discographyArtist
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
@@ -108,7 +110,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 	var replaceEpoch atomic.Bool
 	id := uuid.New()
 	fail.Store(true)
-	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
+	fetch, config, source := newMusicBrainzFetch(t, db, discographyTransport(func(w http.ResponseWriter, offset int) error {
 		if offset == 0 {
 			firstPage.Add(1)
 		} else {
@@ -124,7 +126,7 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 		}
 		writeDiscographyPage(w, offset, 101)
 		return nil
-	})
+	}))
 	cache := fetch.cache
 	owner := discographyOperation(t, db, source, config, id, 12)
 	if err := fetch.ensureArtistDiscographyForConfig(ctx, config, source, artist, owner); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
@@ -258,11 +260,12 @@ func TestArtistDiscographyOperationResumeAndFencePostgreSQL(t *testing.T) {
 }
 
 func TestArtistDiscographyResumedCursorDriftRestartsPostgreSQL(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
 	var resumed atomic.Bool
 	var requests atomic.Int32
-	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, offset int) error {
+	fetch, config, source := newMusicBrainzFetch(t, db, discographyTransport(func(w http.ResponseWriter, offset int) error {
 		if !resumed.Load() {
 			if offset == 0 {
 				writeDiscographyPage(w, offset, 101)
@@ -288,7 +291,7 @@ func TestArtistDiscographyResumedCursorDriftRestartsPostgreSQL(t *testing.T) {
 			_, _ = fmt.Fprint(w, `{"release-count":1,"release-offset":0,"releases":[{"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","title":"New"}]}`)
 		}
 		return nil
-	})
+	}))
 	owner := discographyOperation(t, db, source, config, uuid.New(), 12)
 	run := func() error {
 		return fetch.ensureArtistDiscographyForConfig(ctx, config, source, discographyArtist, owner)

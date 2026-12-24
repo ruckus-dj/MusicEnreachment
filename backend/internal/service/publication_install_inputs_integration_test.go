@@ -33,6 +33,7 @@ func (b *beforePreparedPermit) BeforeQuery(ctx context.Context, event *bun.Query
 func (*beforePreparedPermit) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestPreparedInstallRejectsEditDuringPermitAdmissionPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"cover", "format", "source"} {
 		t.Run(field, func(t *testing.T) {
 			runT11FirstPublication(t, func(f *t11FirstPublication) {
@@ -91,6 +92,7 @@ func TestPreparedInstallRejectsEditDuringPermitAdmissionPostgreSQL(t *testing.T)
 }
 
 func TestPreparedInstallPreservesNewInputsPostgreSQL(t *testing.T) {
+	t.Parallel()
 	for _, step := range []string{"before permit", "after permit", "after rename"} {
 		t.Run(step, func(t *testing.T) {
 			runT11FirstPublication(t, func(f *t11FirstPublication) {

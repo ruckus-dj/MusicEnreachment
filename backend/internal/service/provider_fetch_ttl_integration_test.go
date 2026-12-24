@@ -35,40 +35,46 @@ func (serve discographyTransport) RoundTrip(req *http.Request) (*http.Response, 
 	return w.Result(), nil
 }
 
-func newDiscographyFetch(t *testing.T, db *bun.DB, transport discographyTransport) (*ProviderFetchService, settings.MusicBrainzConfig, persistence.ProviderSource) {
+func newMusicBrainzFetch(t *testing.T, db *bun.DB, transport http.RoundTripper) (*ProviderFetchService, settings.MusicBrainzConfig, persistence.ProviderSource) {
+	t.Helper()
+	fetch := newMusicBrainzService(t, db, transport)
+	ctx := t.Context()
+	config, err := fetch.registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := fetch.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fetch, config, source
+}
+
+func newMusicBrainzService(t *testing.T, db *bun.DB, transport http.RoundTripper) *ProviderFetchService {
 	t.Helper()
 	ctx := t.Context()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://provider.invalid"); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", MusicBrainzTestURL); err != nil {
 		t.Fatal(err)
 	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	return NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), cache), config, source
+	return NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), persistence.NewProviderCacheRepository(db))
 }
 
 func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	var requests atomic.Int32
 	var fail atomic.Bool
-	fetch, config, source := newDiscographyFetch(t, db, func(w http.ResponseWriter, _ int) error {
+	fetch, config, source := newMusicBrainzFetch(t, db, discographyTransport(func(w http.ResponseWriter, _ int) error {
 		requests.Add(1)
 		if fail.Load() {
 			return context.DeadlineExceeded
 		}
 		_, _ = fmt.Fprint(w, `{"release-count":0,"release-offset":0,"releases":[]}`)
 		return nil
-	})
+	}))
 	registry := fetch.registry
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
 	if _, err := fetch.ensureCatalogDiscography(ctx, key, false); err != nil {
@@ -91,8 +97,8 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 		t.Fatal("fresh discography made an HTTP request")
 	}
 	setChecked(now.Add(-ttl))
-	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`,
-		settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours+1)); err != nil {
+	store := persistence.NewSettingsRepository(db)
+	if err := store.Set(ctx, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours+1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := fetch.ensureArtistDiscographyForConfigTTL(ctx, config, source, artist, nil, true); !errors.Is(err, ErrMusicBrainzMetadataFresh) {
@@ -101,8 +107,7 @@ func TestDiscographyTTLExecutionPostgreSQL(t *testing.T) {
 	if requests.Load() != 1 {
 		t.Fatal("extended TTL made an HTTP request")
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name=?`,
-		fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours), settings.MusicBrainzMetadataTTLHoursKey); err != nil {
+	if err := store.Set(ctx, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours)); err != nil {
 		t.Fatal(err)
 	}
 	if err := fetch.ensureArtistDiscographyForConfigTTL(ctx, config, source, artist, nil, true); err != nil {

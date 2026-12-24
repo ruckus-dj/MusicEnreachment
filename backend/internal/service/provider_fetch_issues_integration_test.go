@@ -7,26 +7,25 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
 func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const release = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const target = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	var status atomic.Int32
 	status.Store(http.StatusOK)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, _ *http.Request) {
 		switch status.Load() {
 		case http.StatusNotFound:
 			w.WriteHeader(http.StatusNotFound)
@@ -37,14 +36,8 @@ func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T)
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Accepted release","media":[]}`, release)
 		}
-	}))
-	defer server.Close()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	})
+	fetch := newMusicBrainzService(t, db, transport)
 	source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +63,7 @@ func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T)
 		t.Fatal(err)
 	}
 	expireReleaseCard(t, db, release)
-	before, err := cache.MusicBrainzCardCheckedAt(ctx, source.ID, source.ConfigurationIdentity, "release", release)
+	before, err := fetch.cache.MusicBrainzCardCheckedAt(ctx, source.ID, source.ConfigurationIdentity, "release", release)
 	if err != nil || before == nil {
 		t.Fatalf("read accepted freshness: %v, %v", before, err)
 	}
@@ -102,7 +95,7 @@ func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T)
 	}
 	readIssue(persistence.MusicBrainzLookupReplacementPending, target)
 
-	checked, err := cache.MusicBrainzCardCheckedAt(ctx, source.ID, source.ConfigurationIdentity, "release", release)
+	checked, err := fetch.cache.MusicBrainzCardCheckedAt(ctx, source.ID, source.ConfigurationIdentity, "release", release)
 	if err != nil || checked == nil || !checked.Equal(*before) {
 		t.Fatalf("issue changed accepted freshness: %v → %v, %v", before, checked, err)
 	}
@@ -110,7 +103,7 @@ func TestMusicBrainzDirectLookupIssueRetainsAcceptedCardPostgreSQL(t *testing.T)
 	if err != nil || accepted == nil || musicbrainz.ValidateLookupPayload("release", release, accepted.Payload) != nil {
 		t.Fatalf("issue replaced the last good card: %+v, %v", accepted, err)
 	}
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL+"/changed"); err != nil {
+	if err := fetch.registry.SetMusicBrainzConfig(ctx, "self-hosted", MusicBrainzTestURL+"/changed"); err != nil {
 		t.Fatal(err)
 	}
 	detail, err := persistence.NewLibraryRepository(db).ReadReleaseDetail(ctx, localRelease)

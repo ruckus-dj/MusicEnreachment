@@ -323,7 +323,7 @@ func assertProviderArtworkRead(t *testing.T, ctx context.Context, service *Provi
 
 func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db *bun.DB, releaseMBID string) uuid.UUID {
 	t.Helper()
-	providerID := uuid.New()
+	var providerID uuid.UUID
 	providerReleaseID := uuid.New()
 	localReleaseID := uuid.New()
 	artistID := uuid.New()
@@ -331,7 +331,9 @@ func seedProviderArtworkIntegrationRelease(t *testing.T, ctx context.Context, db
 	positionID := uuid.New()
 	variantID := domain.MediaVariantID(sha256.Sum256([]byte(releaseMBID)))
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.NewRaw(`INSERT INTO provider(id,code) VALUES (?, 'musicbrainz')`, providerID).Exec(ctx); err != nil {
+		// Parallel cases share only the provider. Each edition owns its release, tracks and request ledger.
+		if err := tx.NewRaw(`INSERT INTO provider(id,code) VALUES (?, 'musicbrainz')
+			ON CONFLICT (code) DO UPDATE SET code=EXCLUDED.code RETURNING id`, uuid.New()).Scan(ctx, &providerID); err != nil {
 			return fmt.Errorf("insert provider: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Release')`,

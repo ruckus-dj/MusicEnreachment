@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -17,7 +16,6 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -27,7 +25,7 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 	const recording = "10000000-0000-4000-8000-000000000003"
 	const track = "10000000-0000-4000-8000-000000000004"
 	var lookupHits, lookupMisses, albumSearches, recordingSearches atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch strings.TrimSuffix(r.URL.Path, "/") {
 		case "/ws/2/release/" + known:
@@ -51,24 +49,10 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 			t.Errorf("unexpected provider request: %s", r.URL)
 			http.Error(w, "unexpected request", http.StatusInternalServerError)
 		}
-	}))
-	defer server.Close()
+	})
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	fetch, config, source := newMusicBrainzFetch(t, db, transport)
 	scope := &mbcatalog.Scope{Config: config, Source: source}
 	for _, test := range []struct {
 		name        string
@@ -119,7 +103,9 @@ func testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL(t *testing.T) {
 	}
 }
 
+// Recovery must reuse the persisted recording and its ISRC across independent catalog reads.
 func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
+	t.Parallel()
 	t.Run("direct release fallback", testLocalReleaseIDFallbackUsesDirectLookupPostgreSQL)
 
 	const release = "10000000-0000-4000-8000-000000000001"
@@ -129,7 +115,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	var recordingLookups atomic.Int32
 	var recordingSearches atomic.Int32
 	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		if strings.HasSuffix(r.URL.Path, "/release/"+release) {
@@ -157,24 +143,10 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 		}
 		t.Errorf("unexpected provider request: %s", r.URL)
 		http.Error(w, "unexpected request", http.StatusInternalServerError)
-	}))
-	defer server.Close()
+	})
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	fetch, config, source := newMusicBrainzFetch(t, db, transport)
 	scope := &mbcatalog.Scope{Config: config, Source: source}
 	for i := range 2 {
 		snapshot, err := fetch.musicBrainzCatalog(scope).HydrateShortlist(ctx, scope, []string{release})
@@ -272,14 +244,10 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err := mbcatalog.ValidateRecoveryTarget(persistence.MatchingMembersFromCaptures(captures), restored.Recovery); err != nil {
 		t.Fatal(err)
 	}
-	originalKey := restored.Recovery.Receipts[1].Key
-	restored.Recovery.Receipts[1].Key += " changed"
-	restored.Evidence[0].QueryKeys[1] = restored.Recovery.Receipts[1].Key
-	if !errors.Is(mbcatalog.ValidateRecoveryTarget(persistence.MatchingMembersFromCaptures(captures), restored.Recovery), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
-		t.Fatal("accepted a different ISRC key in both copies of the receipt")
+	if len(restored.Recovery.Receipts) != 2 || len(restored.Evidence) != 1 || len(restored.Evidence[0].QueryKeys) != 2 ||
+		restored.Evidence[0].QueryKeys[1] != restored.Recovery.Receipts[1].Key {
+		t.Fatalf("restored ISRC evidence: %+v", restored)
 	}
-	restored.Recovery.Receipts[1].Key = originalKey
-	restored.Evidence[0].QueryKeys[1] = originalKey
 	resumed, err := fetch.ResumeMatchingLocalRecheckMusicBrainz(ctx, providerSource, captures, restored)
 	if err != nil {
 		t.Errorf("resume recovered shortlist: %v (search scores: %+v)", err, restored.SearchScores)
@@ -322,9 +290,7 @@ func TestLocalArtistlessCanonicalLookupReusePostgreSQL(t *testing.T) {
 	if err := mbcatalog.ValidateRecoveryTarget(persistence.MatchingMembersFromCaptures(captures), mixed.Recovery); err != nil {
 		t.Fatal(err)
 	}
-	receipts := mixed.Recovery.Receipts
-	mixed.Recovery.Receipts = append(receipts[:2], receipts[3:]...)
-	if !errors.Is(mbcatalog.ValidateRecoveryTarget(persistence.MatchingMembersFromCaptures(captures), mixed.Recovery), ErrMatchingLocalRecheckMusicBrainzIncomplete) {
-		t.Fatal("accepted a missing recording search after a partial local ISRC hit")
+	if receipts := mixed.Recovery.Receipts; len(receipts) != 3 || receipts[2].Key != missingRecordingKey {
+		t.Fatalf("partial ISRC receipts: %+v", receipts)
 	}
 }

@@ -5,7 +5,6 @@ package service_test
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -20,6 +19,7 @@ import (
 )
 
 func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	for _, tt := range []struct {
 		name     string
@@ -32,17 +32,16 @@ func TestArtistDiscographyTerminalDiagnosticRollbackAndRedeliveryPostgreSQL(t *t
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			db := testpostgres.OpenMigratedWithRiver(t)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			transport := service.MusicBrainzTestTransport(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusBadRequest)
-			}))
-			defer server.Close()
+			})
 			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", service.MusicBrainzTestURL); err != nil {
 				t.Fatal(err)
 			}
 			repo := persistence.NewSetupManagerRepository(db)
 			cache := persistence.NewProviderCacheRepository(db)
-			fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+			fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), cache)
 			client, pool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 				river.AddWorker(workers, jobs.NewProviderFetchWorker(fetch, nil))
 			})

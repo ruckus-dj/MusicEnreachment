@@ -25,6 +25,7 @@ import (
 // TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves proves that
 // confirmation never authorizes lyrics content the preview did not show.
 func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testing.T) {
+	t.Parallel()
 	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(
 		ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor,
 		firstOperationID uuid.UUID, firstRiverJobID int64, _ string, _ string, _ string, _ []byte,

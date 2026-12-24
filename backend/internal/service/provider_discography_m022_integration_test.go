@@ -24,6 +24,7 @@ import (
 )
 
 func TestM022ConcurrentDiscographyInstancesPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	db := testpostgres.OpenMigrated(t)
@@ -33,7 +34,7 @@ func TestM022ConcurrentDiscographyInstancesPostgreSQL(t *testing.T) {
 	var releaseOnce sync.Once
 	var mu sync.Mutex
 	requests := map[string][]int{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		id := r.URL.Query().Get("artist")
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		mu.Lock()
@@ -60,26 +61,12 @@ func TestM022ConcurrentDiscographyInstancesPostgreSQL(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprintf(w, `{"release-count":%d,"release-offset":%d,"releases":[%s]}`, total, offset, strings.Join(items, ","))
-	}))
-	defer server.Close()
+	})
 	defer releaseOnce.Do(func() { close(release) })
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newFetch := func() *ProviderFetchService {
-		return NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), persistence.NewProviderCacheRepository(db))
-	}
-	first, second := newFetch(), newFetch()
+	first, config, source := newMusicBrainzFetch(t, db, transport)
+	second := NewProviderFetchService(first.registry,
+		NewProviderFactory(first.registry, nil, nil, &http.Client{Transport: transport}, nil),
+		persistence.NewProviderCacheRepository(db))
 	type result struct {
 		snapshot *persistence.ArtistDiscographySnapshot
 		err      error
@@ -134,22 +121,13 @@ func TestM022ConcurrentDiscographyInstancesPostgreSQL(t *testing.T) {
 }
 
 func TestM022ForcedDiscographyVerificationPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://localhost:9000"); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	config, source := configureDiscographySource(t, ctx, registry, cache, "http://localhost:9000")
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
 	a := "00000001-0000-4000-8000-000000000000"
 	b := "00000002-0000-4000-8000-000000000000"
@@ -272,6 +250,7 @@ func TestM022ForcedDiscographyVerificationPostgreSQL(t *testing.T) {
 }
 
 func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const releaseID = "00000001-0000-4000-8000-000000000000"
 	db := testpostgres.OpenMigrated(t)
@@ -300,18 +279,8 @@ func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
 	}))
 	defer newServer.Close()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", oldServer.URL); err != nil {
-		t.Fatal(err)
-	}
-	oldConfig, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := persistence.NewProviderCacheRepository(db)
-	oldSource, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(oldConfig), oldConfig.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	oldConfig, oldSource := configureDiscographySource(t, ctx, registry, cache, oldServer.URL)
 	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, oldServer.Client(), nil), cache)
 	finished := make(chan error, 1)
 	go func() { finished <- fetch.ensureArtistDiscographyForConfig(ctx, oldConfig, oldSource, artist, nil) }()
@@ -346,17 +315,7 @@ func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
 	if err := cache.ApplySuccessfulDiscographyPage(ctx, firstPage, oldOwner, artist, persistence.ArtistDiscographyProgress{Total: 101, ReleaseKeys: keys}, 0, oldClaim); err != nil {
 		t.Fatalf("seed accepted page under held claim: %v", err)
 	}
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", newServer.URL); err != nil {
-		t.Fatal(err)
-	}
-	newConfig, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	newSource, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(newConfig), newConfig.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	newConfig, newSource := configureDiscographySource(t, ctx, registry, cache, newServer.URL)
 	if oldSource.ID == newSource.ID || oldConfig.Identity == newConfig.Identity {
 		t.Fatalf("rotation did not change source and identity: old=%+v new=%+v", oldSource, newSource)
 	}
@@ -406,22 +365,13 @@ func TestM022ConfigurationRotationFencesBlockedWalkPostgreSQL(t *testing.T) {
 }
 
 func TestM022ExpiredDiscographyLeaseFencesOldOwnerPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const artist = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://localhost:9000"); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	config, source := configureDiscographySource(t, ctx, registry, cache, "http://localhost:9000")
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artist}
 	oldOwner := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
 	newOwner := persistence.ArtistDiscographyOwner{Inline: uuid.New()}
@@ -487,4 +437,20 @@ func TestM022ExpiredDiscographyLeaseFencesOldOwnerPostgreSQL(t *testing.T) {
 	if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 0 {
 		t.Fatalf("verified empty snapshot=%+v err=%v", snapshot, err)
 	}
+}
+
+func configureDiscographySource(t *testing.T, ctx context.Context, registry *settings.Registry, cache *persistence.ProviderCacheRepository, endpoint string) (settings.MusicBrainzConfig, persistence.ProviderSource) {
+	t.Helper()
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return config, source
 }

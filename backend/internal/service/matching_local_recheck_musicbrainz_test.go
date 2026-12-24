@@ -10,6 +10,7 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 func TestMatchingDiscographyHeadersPreservesBrowseRankingEvidence(t *testing.T) {
@@ -94,6 +95,51 @@ func TestMatchingDiscographyHeadersRejectsIncompleteMembership(t *testing.T) {
 			_, err := mbcatalog.DiscographyHeaders(&persistence.ArtistDiscographySnapshot{ReleaseKeys: tt.keys, ReleaseHints: tt.hints})
 			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 				t.Fatalf("error = %v, want incomplete", err)
+			}
+		})
+	}
+}
+
+const missingRecordingKey = `recording-search:0:10:isrc:"USABC1234568"`
+
+func TestMusicBrainzRecoveryRequiresExactISRCReceipts(t *testing.T) {
+	for _, tc := range []struct {
+		name, tags string
+		partial    bool
+	}{
+		{"changed local lookup key", `{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567"]}`, false},
+		{"missing search after partial local hit", `{"ARTIST":["Unknown Artist"],"TITLE":["Direct Song"],"ISRC":["USABC1234567","USABC1234568"]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			members := []persistence.MatchingAcquisitionCapturedMember{{Tags: []byte(tc.tags)}}
+			tags, err := persistence.MatchingCapturedTagSets(members)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stages := policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)
+			if len(stages) != 1 || stages[0].Kind != "isrc" {
+				t.Fatalf("recovery stages: %+v", stages)
+			}
+			stage := stages[0].Key
+			receipts := []policy.RecoveryReceipt{
+				{Stage: "initial", Key: mbcatalog.SearchKey("artist", 0, 1, policy.PlanArtistQuery(tags))},
+				{Stage: stage, Key: "local-isrc:" + stage, Count: 1},
+			}
+			if tc.partial {
+				receipts[1].MissingISRC = []string{"USABC1234568"}
+				receipts = append(receipts, policy.RecoveryReceipt{Stage: stage, Key: missingRecordingKey})
+			}
+			recovery := &mbcatalog.Recovery{Version: policy.RecoveryPlanVersion, Receipts: receipts}
+			if err := mbcatalog.ValidateRecoveryTarget(members, recovery); err != nil {
+				t.Fatalf("valid receipts: %v", err)
+			}
+			if tc.partial {
+				recovery.Receipts = receipts[:2]
+			} else {
+				receipts[1].Key += " changed"
+			}
+			if err := mbcatalog.ValidateRecoveryTarget(members, recovery); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+				t.Fatalf("invalid receipts: got %v, want incomplete", err)
 			}
 		})
 	}

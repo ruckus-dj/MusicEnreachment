@@ -25,6 +25,22 @@ func TestPublicationCoverDerivativeEnsureUsesLockedConnectionUnderSinglePoolSlot
 	repository := persistence.NewLibraryRepository(db)
 	preparer := NewPublicationCoverDerivatives(repository)
 	original := audioUpgradeImage(t, "image/png", color.RGBA{A: 255})
+	preparer.render = func(context.Context, []byte, int) ([]byte, error) {
+		return nil, errors.New("temporary staging failure")
+	}
+	if err := preparer.Ensure(ctx, original); err == nil {
+		t.Fatal("transient conversion failure was reported as settled")
+	}
+	digest := sha256.Sum256(original)
+	pending, err := repository.ReadPublicationCoverDerivative(ctx, digest[:], false)
+	if err != nil {
+		t.Fatalf("read derivative after transient failure: %v", err)
+	}
+	if pending.State != "" {
+		t.Fatalf("transient failure was persisted as %q", pending.State)
+	}
+
+	// A transient failure must leave the same digest available for retry.
 	conversions := 0
 	preparer.render = func(ctx context.Context, data []byte, dimension int) ([]byte, error) {
 		conversions++
@@ -36,7 +52,6 @@ func TestPublicationCoverDerivativeEnsureUsesLockedConnectionUnderSinglePoolSlot
 	if conversions != 1 {
 		t.Fatalf("rendered %d times, want one", conversions)
 	}
-	digest := sha256.Sum256(original)
 	ready, err := repository.ReadPublicationCoverDerivative(ctx, digest[:], true)
 	if err != nil {
 		t.Fatalf("read ready derivative: %v", err)
@@ -83,29 +98,5 @@ func TestPublicationCoverDerivativeEnsureRecordsUnusableTerminalState(t *testing
 	}
 	if err := restarted.Ensure(ctx, original); err != nil {
 		t.Fatalf("ensure settled unusable derivative after restart: %v", err)
-	}
-}
-
-func TestPublicationCoverDerivativeEnsureDoesNotPersistTransientFailure(t *testing.T) {
-	t.Parallel()
-	db := testpostgres.OpenMigrated(t)
-	db.SetMaxOpenConns(1)
-	ctx := context.Background()
-	repository := persistence.NewLibraryRepository(db)
-	preparer := NewPublicationCoverDerivatives(repository)
-	original := audioUpgradeImage(t, "image/png", color.RGBA{A: 255})
-	preparer.render = func(context.Context, []byte, int) ([]byte, error) {
-		return nil, errors.New("temporary staging failure")
-	}
-	if err := preparer.Ensure(ctx, original); err == nil {
-		t.Fatal("transient conversion failure was reported as settled")
-	}
-	digest := sha256.Sum256(original)
-	pending, err := repository.ReadPublicationCoverDerivative(ctx, digest[:], false)
-	if err != nil {
-		t.Fatalf("read derivative after transient failure: %v", err)
-	}
-	if pending.State != "" {
-		t.Fatalf("transient failure was persisted as %q", pending.State)
 	}
 }

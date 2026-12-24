@@ -5,7 +5,6 @@ package service_test
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -21,20 +20,20 @@ import (
 )
 
 func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const mbid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	transport := service.MusicBrainzTestTransport(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer server.Close()
+	})
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", service.MusicBrainzTestURL); err != nil {
 		t.Fatal(err)
 	}
 	repo := persistence.NewSetupManagerRepository(db)
 	cache := persistence.NewProviderCacheRepository(db)
-	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil), cache)
 	client, pool, err := jobfixture.PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, jobs.NewProviderFetchWorker(fetch, nil))
 	})
@@ -186,7 +185,7 @@ func TestMusicBrainzLookupIssueSettlesDurableFailureAtomicallyPostgreSQL(t *test
 		t.Fatal(err)
 	}
 	decoded, valid := deliverydiagnostic.DecodeOutput([]byte(output), attemptedAt, 1)
-	if !valid || !decoded.Failed || strings.Contains(output, server.URL) || strings.Contains(output, mbid) {
+	if !valid || !decoded.Failed || strings.Contains(output, service.MusicBrainzTestURL) || strings.Contains(output, mbid) {
 		t.Fatalf("missing or unsafe River output: %s", output)
 	}
 }

@@ -6,20 +6,18 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
 func TestMusicBrainzDirectReleaseEditionTrackIdentityPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const oldRelease = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const newRelease = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	const track = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
@@ -29,7 +27,7 @@ func TestMusicBrainzDirectReleaseEditionTrackIdentityPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigrated(t)
 	ctx := t.Context()
 	var changed atomic.Bool
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		id, ok := strings.CutPrefix(r.URL.Path, "/ws/2/release/")
 		if !ok || (id != oldRelease && id != newRelease) {
 			http.NotFound(w, r)
@@ -41,14 +39,8 @@ func TestMusicBrainzDirectReleaseEditionTrackIdentityPostgreSQL(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Edition %s","media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"number":"1","position":1,"title":"Track","recording":{"id":%q,"title":"Recording"}}]}]}`, id, id, track, recordingID)
-	}))
-	defer server.Close()
-	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	})
+	fetch := newMusicBrainzService(t, db, transport)
 	source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
 	if err != nil {
 		t.Fatal(err)

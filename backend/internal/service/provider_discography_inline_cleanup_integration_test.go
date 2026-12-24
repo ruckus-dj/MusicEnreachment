@@ -19,22 +19,13 @@ import (
 )
 
 func TestDiscographyInlineCheckpointCleanupPostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "http://127.0.0.1:8081"); err != nil {
-		t.Fatal(err)
-	}
-	config, err := registry.GetMusicBrainzConfig(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := persistence.NewProviderCacheRepository(db)
-	source, err := cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
-	if err != nil {
-		t.Fatal(err)
-	}
+	config, source := configureDiscographySource(t, ctx, registry, cache, "http://127.0.0.1:8081")
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: uuid.NewString()}
 	claim := func(owner persistence.ArtistDiscographyOwner) *persistence.ArtistDiscographyClaim {
 		t.Helper()

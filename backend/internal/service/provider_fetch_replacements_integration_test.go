@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,13 +14,12 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
 func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *testing.T) {
+	t.Parallel()
 	const old = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 	const target = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	const third = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
@@ -38,7 +36,7 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 			db := testpostgres.OpenMigrated(t)
 			ctx := t.Context()
 			var redirected atomic.Bool
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 				key, ok := strings.CutPrefix(r.URL.Path, "/ws/2/release/")
 				if !ok || (key != old && key != target && key != third) {
 					t.Errorf("unexpected MusicBrainz request: %s", r.URL)
@@ -63,14 +61,8 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 					{"id":%q,"position":1,"number":"1","title":"One","recording":{"id":%q,"title":"Shared"}},
 					{"id":%q,"position":2,"number":"2","title":"Two","recording":{"id":%q,"title":"Shared"}}
 				]}]}`, wireID, track1, recording, track2, recording)
-			}))
-			defer server.Close()
-			registry := settings.New(persistence.NewSettingsRepository(db), nil)
-			if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
-				t.Fatal(err)
-			}
-			cache := persistence.NewProviderCacheRepository(db)
-			fetch := NewProviderFetchService(registry, NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+			})
+			fetch := newMusicBrainzService(t, db, transport)
 			source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
 			if err != nil {
 				t.Fatal(err)
@@ -149,7 +141,7 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 			}
 			reconcile := func() {
 				t.Helper()
-				if err := cache.ReconcileMusicBrainzReplacements(ctx, source, time.Now().Add(-time.Hour)); err != nil {
+				if err := fetch.cache.ReconcileMusicBrainzReplacements(ctx, source, time.Now().Add(-time.Hour)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -180,7 +172,7 @@ func TestMusicBrainzReplacementRetainsExactPositionsAndCurrentPostgreSQL(t *test
 			if len(trackIDs) != 2 || trackIDs[0] != musicbrainz.ReleaseTrackID(wantMBID, firstTrack) || trackIDs[1] != musicbrainz.ReleaseTrackID(wantMBID, secondTrack) {
 				t.Fatalf("position bindings changed unsafely: %v", trackIDs)
 			}
-			issue, err := cache.GetMusicBrainzLookupIssue(ctx, source.ID, source.ConfigurationIdentity, "release", old)
+			issue, err := fetch.cache.GetMusicBrainzLookupIssue(ctx, source.ID, source.ConfigurationIdentity, "release", old)
 			if err != nil || (conflict && (issue == nil || issue.ConflictReason != "release_positions_unverified")) || (!conflict && issue != nil) {
 				t.Fatalf("unexpected replacement outcome: %+v, %v", issue, err)
 			}

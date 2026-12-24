@@ -18,6 +18,7 @@ import (
 )
 
 func TestPublicationCoverDerivativeTenPositionsReuseAfterRestart(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	releaseID, positions := seedPublicationCoverAlbum(t, db, 10)
 	repository := persistence.NewLibraryRepository(db)
@@ -93,6 +94,7 @@ func TestPublicationCoverDerivativeTenPositionsReuseAfterRestart(t *testing.T) {
 }
 
 func TestPublicationCoverDerivativeDoesNotReplaceNewerManualChoice(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	releaseID, positions := seedPublicationCoverAlbum(t, db, 1)
 	tabA, tabB := persistence.NewLibraryRepository(db), persistence.NewLibraryRepository(db)

@@ -41,6 +41,7 @@ func (repo *concurrentPreparedInstallRepository) InstallPreparedPublicationCandi
 }
 
 func TestExplicitFirstPreparationSharesEpochWithOtherReaders(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		runner := &t11TestRunner{delegate: audioDeliveryTestCommands{}}
 		executor := fixture.newExecutor(publication.NewCoordinator(), runner, uuid.New())
@@ -65,6 +66,7 @@ func TestExplicitFirstPreparationSharesEpochWithOtherReaders(t *testing.T) {
 }
 
 func TestPreparedNativeInstallDoesNotHoldDatabaseRows(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx, cancel := context.WithTimeout(fixture.ctx, 10*time.Second)
 		defer cancel()
@@ -137,6 +139,7 @@ func TestPreparedNativeInstallDoesNotHoldDatabaseRows(t *testing.T) {
 }
 
 func TestPreparedNativeInstallTerminalDeliverySchedulesRecovery(t *testing.T) {
+	t.Parallel()
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx := fixture.ctx
 		client, err := river.NewClient(riverdatabasesql.New(fixture.db.DB), &river.Config{})
@@ -181,6 +184,7 @@ func TestPreparedNativeInstallTerminalDeliverySchedulesRecovery(t *testing.T) {
 }
 
 func TestDistinctCurrentFirstInstallRecoveriesOverlapPostgreSQL(t *testing.T) {
+	t.Parallel()
 	t.Run("different parents", func(t *testing.T) {
 		testDistinctCurrentFirstInstallRecoveriesOverlap(t, false)
 	})

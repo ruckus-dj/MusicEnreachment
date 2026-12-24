@@ -22,6 +22,7 @@ import (
 
 func TestProviderArtworkRangeSettlementWithPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	for _, tt := range []struct {
 		name        string
 		status      int
@@ -36,7 +37,6 @@ func TestProviderArtworkRangeSettlementWithPostgreSQL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
 			repository := persistence.NewLibraryRepository(db)
 			edition := uuid.New()
 			seedProviderArtworkIntegrationRelease(t, ctx, db, edition.String())
@@ -230,6 +230,7 @@ func (store ambiguousArtworkCompletionStore) SaveClaimedCoverArtArchiveFront(ctx
 
 func TestProviderArtworkUnprovenCacheWriteRequiresLiveClaim(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	for _, tt := range []struct {
 		name        string
 		front, live bool
@@ -241,7 +242,6 @@ func TestProviderArtworkUnprovenCacheWriteRequiresLiveClaim(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
 			repository := persistence.NewLibraryRepository(db)
 			edition := uuid.New()
 			seedProviderArtworkIntegrationRelease(t, ctx, db, edition.String())
@@ -321,6 +321,7 @@ func TestProviderArtworkUnprovenCacheWriteRequiresLiveClaim(t *testing.T) {
 
 func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 
 	for _, terminal := range []struct {
 		name  string
@@ -332,7 +333,6 @@ func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) 
 	} {
 		t.Run(terminal.name, func(t *testing.T) {
 			t.Parallel()
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			mbid := uuid.New()
@@ -421,6 +421,7 @@ func TestProviderArtworkSharesOriginalRequestBudgetWithPostgreSQL(t *testing.T) 
 
 func TestProviderArtworkRecoversCacheCommittedDuringAdmissionWithPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	for _, tt := range []struct {
 		name   string
 		proven bool
@@ -433,7 +434,6 @@ func TestProviderArtworkRecoversCacheCommittedDuringAdmissionWithPostgreSQL(t *t
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigrated(t)
 			repository := persistence.NewLibraryRepository(db)
 			mbid := uuid.New()
 			seedProviderArtworkIntegrationRelease(t, ctx, db, mbid.String())
