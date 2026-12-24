@@ -4,19 +4,11 @@ import (
 	"fmt"
 	"sort"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// MatchingReleaseHeader is the complete public release-header evidence shared
-// by the Plan 14 shortlist. It deliberately
-// contains no tracklist or assignment evidence: callers compare headers
-// against frozen group metadata only.
-type MatchingReleaseHeader struct {
-	MatchingRetrievalCandidate
-	// PositionCount is the known number of release positions. Nil means the
-	// provider did not expose a count; it is never treated as zero.
-	PositionCount *int
-}
+type MatchingReleaseHeader = domain.MatchingReleaseHeader
 
 // MatchingReleaseShortlistLimit is the approved maximum number of release
 // headers a pure shortlist may select.

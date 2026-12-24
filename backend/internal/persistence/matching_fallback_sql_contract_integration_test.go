@@ -16,7 +16,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -142,7 +141,7 @@ func testFallbackStageFactAcceptance(t *testing.T, accepted json.RawMessage, hit
 		t.Fatalf("read automatic fallback admission: exists=%v err=%v", exists, err)
 	}
 	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(acquisition.Intent.LayoutTarget,
-		acquisition.Intent.Targets[0].GroupID, persistence.MatchingLayoutPolicyVersion)
+		acquisition.Intent.Targets[0].GroupID)
 	if err != nil || threshold != 0.70 || len(captures) != 1 || captures[0].WorkID != acquisition.Intent.CapturedMembers[0].WorkID {
 		t.Fatalf("admission did not freeze the layout source and threshold: captures=%d threshold=%g err=%v", len(captures), threshold, err)
 	}
@@ -441,7 +440,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
 		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
-		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", PolicyVersion: matching.MatchingPolicyVersion, Plan: plan,
+		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", Plan: plan,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	}
 	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)

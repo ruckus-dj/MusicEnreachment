@@ -8,12 +8,14 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 )
 
 type matchingLocalLayoutStageRepository struct {
-	headers      persistence.MatchingLocalSelectionCatalog
+	headers      catalogdb.MatchingLocalSelectionCatalog
 	layouts      map[uuid.UUID]catalogdb.MatchingRelease
 	digest       string
 	hydrated     []uuid.UUID
@@ -21,13 +23,13 @@ type matchingLocalLayoutStageRepository struct {
 }
 
 func (repository *matchingLocalLayoutStageRepository) ReadMatchingLocalSelection(
-	_ context.Context, selectReleases func([]persistence.MatchingLocalSelectionHeader) ([]uuid.UUID, error),
-) (persistence.MatchingLocalSelection, error) {
+	_ context.Context, selectReleases func([]catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error),
+) (catalogdb.MatchingLocalSelection, error) {
 	releaseIDs, err := selectReleases(repository.headers.Headers)
 	if err != nil {
-		return persistence.MatchingLocalSelection{}, err
+		return catalogdb.MatchingLocalSelection{}, err
 	}
-	result := persistence.MatchingLocalSelection{HeaderDigest: repository.headers.Digest}
+	result := catalogdb.MatchingLocalSelection{HeaderDigest: repository.headers.Digest}
 	if len(releaseIDs) == 0 {
 		return result, nil
 	}
@@ -37,11 +39,11 @@ func (repository *matchingLocalLayoutStageRepository) ReadMatchingLocalSelection
 	for _, releaseID := range releaseIDs {
 		release, ok := repository.layouts[releaseID]
 		if !ok {
-			return persistence.MatchingLocalSelection{}, fmt.Errorf("unexpected Local hydration of %s", releaseID)
+			return catalogdb.MatchingLocalSelection{}, fmt.Errorf("unexpected Local hydration of %s", releaseID)
 		}
 		releases = append(releases, release)
 	}
-	result.Layouts = persistence.MatchingLocalSelectionSnapshot{Releases: releases, Digest: repository.digest}
+	result.Layouts = catalogdb.MatchingLocalSelectionSnapshot{Releases: releases, Digest: repository.digest}
 	return result, nil
 }
 
@@ -56,8 +58,8 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	providerKey := func(index int) string {
 		return fmt.Sprintf("00000000-0000-4000-8000-%012d", index)
 	}
-	header := func(key string, releaseID uuid.UUID, title string) persistence.MatchingLocalSelectionHeader {
-		return persistence.MatchingLocalSelectionHeader{
+	header := func(key string, releaseID uuid.UUID, title string) catalogdb.MatchingLocalSelectionHeader {
+		return catalogdb.MatchingLocalSelectionHeader{
 			ProviderID: uuid.New(), ReleaseID: releaseID, ProviderKey: key, Title: title,
 			Credits:       []catalogdb.MatchingReleaseCredit{{Position: 0, Name: "Artist"}},
 			PositionCount: 2,
@@ -67,7 +69,7 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	firstTrack, secondTrack := uuid.New(), uuid.New()
 	rankedReleaseIDs := make([]uuid.UUID, 10)
 	layouts := make(map[uuid.UUID]catalogdb.MatchingRelease, 10)
-	headers := make([]persistence.MatchingLocalSelectionHeader, 0, 12)
+	headers := make([]catalogdb.MatchingLocalSelectionHeader, 0, 12)
 	for index := 10; index >= 1; index-- {
 		rankedReleaseIDs[index-1] = uuid.New()
 		headers = append(headers, header(providerKey(index), rankedReleaseIDs[index-1], "Album"))
@@ -88,14 +90,15 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	}
 
 	repository := &matchingLocalLayoutStageRepository{
-		headers: persistence.MatchingLocalSelectionCatalog{
+		headers: catalogdb.MatchingLocalSelectionCatalog{
 			Headers: headers,
 			Digest:  "local-header-digest",
 		},
 		layouts: layouts,
 		digest:  "local-layout-digest",
 	}
-	service := NewMatchingLocalCatalogSnapshotService(repository)
+	provider := local.Catalog[persistence.MatchingAcquisitionCapturedMember]{Repository: repository, Rank: RankLocalHeaders}
+	service := NewMatchingLocalCatalogSnapshotService(provider)
 	stage, err := service.CalculateLayout(t.Context(), captures, 0.99)
 	if err != nil {
 		t.Fatal(err)
@@ -133,24 +136,59 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	}
 	ready := []uuid.UUID{firstFile, secondFile}
 	projection := []catalogdb.MatchingRelease{layouts[rankedReleaseIDs[0]]}
-	if err := sealed.Validate(MatchingLayoutPolicyVersion, 0.99, ready, projection); err != nil {
+	if err := sealed.Validate(0.99, ready, projection); err != nil {
 		t.Fatalf("validate exact selected layout: %v", err)
 	}
 	sealed.Assignments = sealed.Assignments[:1]
-	if err := sealed.Validate(MatchingLayoutPolicyVersion, 0.99, ready, projection); err == nil {
+	if err := sealed.Validate(0.99, ready, projection); err == nil {
 		t.Fatal("durable decision accepted a partial layout")
+	}
+
+	members, err := MatchingLayoutRetrievalMembers(captures[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []domain.CatalogMode{domain.ForceRefresh, domain.CacheOnly} {
+		candidates, err := provider.Candidates(t.Context(), members, mode)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(candidates.Evidence.ReleaseIDs, rankedReleaseIDs) || len(candidates.Releases) != 10 || len(candidates.Shortlist) != 10 {
+			t.Fatalf("mode %d: unexpected shortlist %v", mode, candidates.Shortlist)
+		}
+		for i, key := range candidates.Shortlist {
+			if key != providerKey(i+1) || candidates.Releases[i].ID != rankedReleaseIDs[i] {
+				t.Fatalf("mode %d: unexpected release for %q", mode, key)
+			}
+		}
+	}
+	delete(layouts, rankedReleaseIDs[1])
+	partial, err := provider.Candidates(t.Context(), members, domain.CacheOnly)
+	if err == nil {
+		t.Fatal("missing Local hydration returned success")
+	}
+	if len(partial.Shortlist) != 0 || len(partial.Releases) != 0 || len(partial.Evidence.ReleaseIDs) != 0 ||
+		partial.Evidence.HeaderDigest != "" || partial.Evidence.LayoutDigest != "" {
+		t.Fatal("failed Local hydration leaked candidates or apply evidence")
+	}
+
+	repository.headers.Headers = []catalogdb.MatchingLocalSelectionHeader{header(providerKey(1), uuid.Nil, "Album")}
+	calls := repository.hydrateCalls
+	if _, err := provider.Candidates(t.Context(), members, domain.Default); err == nil || repository.hydrateCalls != calls {
+		t.Fatal("Local shortlist must reject missing release identity before hydration")
 	}
 
 	t.Run("empty catalogue hydrates nothing", func(t *testing.T) {
 		empty := &matchingLocalLayoutStageRepository{
-			headers: persistence.MatchingLocalSelectionCatalog{Digest: "empty-header-digest"},
+			headers: catalogdb.MatchingLocalSelectionCatalog{Digest: "empty-header-digest"},
 			layouts: map[uuid.UUID]catalogdb.MatchingRelease{},
 		}
-		stage, err := NewMatchingLocalCatalogSnapshotService(empty).CalculateLayout(t.Context(), captures, 0.99)
+		provider.Repository = empty
+		stage, err := NewMatchingLocalCatalogSnapshotService(provider).CalculateLayout(t.Context(), captures, 0.99)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if empty.hydrateCalls != 0 || len(stage.ReleaseIDs) != 0 ||
+		if empty.hydrateCalls != 0 || len(stage.ReleaseIDs) != 0 || stage.HeaderDigest != empty.headers.Digest ||
 			stage.LayoutDigest != "" || stage.Stage.Decision.Status != MatchingLayoutSelectionNone {
 			t.Fatalf("empty catalogue = %+v (hydrated %v)", stage, empty.hydrated)
 		}

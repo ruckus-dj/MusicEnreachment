@@ -2048,7 +2048,7 @@ describe("SettingsScreen", () => {
     ).toHaveValue("4");
     expect(
       screen.getByRole("textbox", {
-        name: /Параллельные запросы к собственному MusicBrainz/,
+        name: /Параллельные фоновые задачи для собственного MusicBrainz/,
       }),
     ).toHaveValue("4");
 

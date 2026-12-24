@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 type currentFallbackRuntimeRepository interface {
@@ -51,18 +50,13 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	case err == nil:
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
 	case errors.As(err, &missing):
+		operations, prepareErr := mbcatalog.PrepareHydration(ctx, acquisition.providers, missing.Releases, missing.Recordings)
+		if prepareErr != nil {
+			return true, false, prepareErr
+		}
 		var children []persistence.MatchingProviderRequest
-		for _, lookup := range []struct {
-			kind string
-			ids  []string
-		}{{"release_lookup", missing.Releases}, {"recording_lookup", missing.Recordings}} {
-			for _, id := range lookup.ids {
-				child, err := acquisition.prepareCurrentFallbackProvider(ctx, lookup.kind, id, 0, 0)
-				if err != nil {
-					return true, false, err
-				}
-				children = append(children, child)
-			}
+		for _, op := range operations {
+			children = append(children, persistence.MatchingProviderRequest{Operation: op, Args: ProviderFetchOperationArgs{OperationID: op.ID}})
 		}
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, children)
 	}
@@ -89,15 +83,11 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		if start.NextStage == nil {
 			return false, fmt.Errorf("current fallback calculation has no next stage")
 		}
-		stage := *start.NextStage
-		kind, _, known := policy.ProviderKindForFallbackStage(stage.Kind)
-		if !known {
-			return false, fmt.Errorf("current fallback next stage has an invalid kind")
-		}
-		child, err := acquisition.prepareCurrentFallbackProvider(ctx, kind, stage.Query, stage.Offset, stage.Limit)
+		operation, err := mbcatalog.PrepareStage(ctx, acquisition.providers, *start.NextStage)
 		if err != nil {
 			return false, err
 		}
+		child := persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
 		changed, err := repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, *delivery, start, child)
 		if err != nil {
 			return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
@@ -125,18 +115,6 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
 	return changed, nil
-}
-
-func (acquisition *MatchingAcquisitionService) prepareCurrentFallbackProvider(ctx context.Context, kind, value string, offset, limit int) (persistence.MatchingProviderRequest, error) {
-	kind = strings.TrimPrefix(kind, "provider_")
-	op, err := acquisition.providers.PrepareOperation(ctx, kind, value, offset, limit, false)
-	if err != nil {
-		return persistence.MatchingProviderRequest{}, err
-	}
-	if op == nil || op.ID == uuid.Nil {
-		return persistence.MatchingProviderRequest{}, fmt.Errorf("current fallback provider operation has no identity")
-	}
-	return persistence.MatchingProviderRequest{Operation: op, Args: ProviderFetchOperationArgs{OperationID: op.ID}}, nil
 }
 
 func (acquisition *MatchingAcquisitionService) handleCurrentFallbackFailure(ctx context.Context, repository currentFallbackRuntimeRepository,

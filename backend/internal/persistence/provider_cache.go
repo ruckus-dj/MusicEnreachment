@@ -741,6 +741,9 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 					return err
 				}
 			}
+			if err := lockMatchingCards(ctx, tx, ticket.ProviderSourceID, cards.observed, false); err != nil {
+				return err
+			}
 		}
 		if !replayed && directEntity != nil {
 			var err error

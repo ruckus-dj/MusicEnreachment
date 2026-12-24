@@ -74,7 +74,7 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parent.ID},
 		Provider: persistence.MatchingProviderRequest{Operation: child, Args: service.ProviderFetchOperationArgs{OperationID: child.ID}},
 		GroupID:  fixture.group.ID, ExpectedGroupRevision: fixture.group.Revision,
-		PolicyVersion: "matching-rapidfuzz-v1", ArtistQueryPlanVersion: 1, QueryDescriptor: query,
+		ArtistQueryPlanVersion: 1, QueryDescriptor: query,
 		EventID: event.ID, EventRiverJobID: *dispatched.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: eventEpoch,
 		RequestGeneration: generation,
 	}
@@ -145,7 +145,7 @@ func TestQuiescencePreservesRescuedActiveOwnerPostgreSQL(t *testing.T) {
 		Parent: newParent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: newParent.ID},
 		Provider: persistence.MatchingProviderRequest{Operation: newChild, Args: service.ProviderFetchOperationArgs{OperationID: newChild.ID}},
 		GroupID:  fixture.group.ID, ExpectedGroupRevision: fixture.group.Revision,
-		PolicyVersion: "matching-rapidfuzz-v1", ArtistQueryPlanVersion: 1, QueryDescriptor: query,
+		ArtistQueryPlanVersion: 1, QueryDescriptor: query,
 		EventID: newerEvent.ID, EventRiverJobID: *newerEvent.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: newerEpoch,
 		RequestGeneration: newerGeneration,
 	})

@@ -86,7 +86,7 @@ func validateCurrentArtistApplyAdmission(ctx context.Context, tx bun.Tx, intent 
 }
 
 // The caller holds the exact source scope and owns the locked child operation.
-func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, operation *Operation, riverJobID int64) (bool, error) {
+func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, operation *Operation, riverJobID int64, check matchingApplyCheck) (bool, error) {
 	intent, err := decodeCurrentArtistApplyIntent(operation.InputSnapshot, operation.ID)
 	if err != nil {
 		return false, err
@@ -110,7 +110,17 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 		return false, fmt.Errorf("read current artist apply receipt: %w", err)
 	}
 	if outcome == "" {
-		outcome, err = repository.materializeCurrentArtistOperationTx(ctx, tx, intent)
+		input, current, err := verifyMatchingApply(ctx, tx, intent, check)
+		if err != nil {
+			return false, err
+		}
+		outcome = "stale"
+		if input.AuthorityMode != "automatic" {
+			outcome = "review_required"
+		}
+		if current {
+			outcome, err = repository.materializeCurrentArtistOperationTx(ctx, tx, intent, check.header, input)
+		}
 		if err != nil {
 			return false, err
 		}
@@ -132,28 +142,15 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 	return true, nil
 }
 
-func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent) (string, error) {
+func (repository *SetupManagerRepository) materializeCurrentArtistOperationTx(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent, header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput) (string, error) {
 	rejected := func(cause error) {
 		LogMatchingRejection(ctx, "current_apply", cause, slog.String("operation_id", intent.ApplyOperationID.String()))
-	}
-	header, err := readIncomingMatchEvaluationHeader(ctx, tx, intent.GroupID)
-	if errors.Is(err, sql.ErrNoRows) {
-		rejected(matchConflict("apply_evaluation_missing"))
-		return "review_required", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("read current artist apply evaluation: %w", err)
-	}
-	if header.ResultKind != intent.Mode || header.TargetRunID != intent.ParentRunID ||
-		header.EvaluationRevision != intent.EvaluationRevision {
-		rejected(matchConflict("apply_evaluation_replaced"))
-		return "review_required", nil
 	}
 	if _, err := tx.ExecContext(ctx, `SAVEPOINT current_artist_apply_materialization`); err != nil {
 		return "", fmt.Errorf("save current artist apply materialization: %w", err)
 	}
 	candidates := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter)
-	err = candidates.applyArtistCurrentEvaluationTx(ctx, tx, header)
+	err := candidates.applyArtistCurrentEvaluationTx(ctx, tx, header, input)
 	outcome := "applied"
 	if isMatchingWriteContention(err) {
 		// Abort and retry the entire delivery, not just its savepoint. A

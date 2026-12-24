@@ -40,7 +40,7 @@ type PublicationSourceAssociation struct {
 	Selected               bool
 	Compatible             bool
 	DecisionMethod         string
-	PolicyVersion          *string
+	DecisionOrigin         *string
 	Metadata               json.RawMessage
 	UpdatedAt              time.Time
 }
@@ -178,9 +178,9 @@ func cloneFirstPublicationSourceSelection(selection FirstPublicationSourceSelect
 			id := *association.SourceMetadataResultID
 			result.Associations[i].SourceMetadataResultID = &id
 		}
-		if association.PolicyVersion != nil {
-			policy := *association.PolicyVersion
-			result.Associations[i].PolicyVersion = &policy
+		if association.DecisionOrigin != nil {
+			origin := *association.DecisionOrigin
+			result.Associations[i].DecisionOrigin = &origin
 		}
 	}
 	return result
@@ -231,7 +231,7 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 	selectedFound := false
 	for i, actual := range current {
 		witness := selection.Associations[i]
-		if actual.ID != witness.ID || actual.TrackID != witness.TrackID || actual.MediaVariantID != witness.MediaVariantID || !sameOptionalUUID(actual.SourceMetadataResultID, witness.SourceMetadataResultID) || actual.Selected != witness.Selected || actual.Compatible != witness.Compatible || actual.DecisionMethod != witness.DecisionMethod || !sameOptionalString(actual.PolicyVersion, witness.PolicyVersion) || !bytes.Equal(actual.Metadata, witness.Metadata) || !actual.UpdatedAt.Equal(witness.UpdatedAt) {
+		if actual.ID != witness.ID || actual.TrackID != witness.TrackID || actual.MediaVariantID != witness.MediaVariantID || !sameOptionalUUID(actual.SourceMetadataResultID, witness.SourceMetadataResultID) || actual.Selected != witness.Selected || actual.Compatible != witness.Compatible || actual.DecisionMethod != witness.DecisionMethod || !sameOptionalString(actual.DecisionOrigin, witness.DecisionOrigin) || !bytes.Equal(actual.Metadata, witness.Metadata) || !actual.UpdatedAt.Equal(witness.UpdatedAt) {
 			return uuid.Nil, false, fmt.Errorf("%s: %w", errorContext, errPublicationSourceSelectionChanged)
 		}
 		if actual.ID == selection.AssociationID {
@@ -300,9 +300,9 @@ func applyTrackSourceSelection(ctx context.Context, tx bun.Tx, position uuid.UUI
 			result, err := trackSourceWrite(tx, `UPDATE track_source SET selected=?,updated_at=now()
 				WHERE id=? AND track_id=? AND media_variant_id=? AND selected=? AND updated_at=?
 				AND source_metadata_result_id IS NOT DISTINCT FROM ? AND compatible=? AND decision_method=?
-				AND policy_version IS NOT DISTINCT FROM ? AND metadata=?::jsonb`,
+				AND decision_origin IS NOT DISTINCT FROM ? AND metadata=?::jsonb`,
 				selectNext, row.ID, trackID, row.MediaVariantID, row.Selected, row.UpdatedAt,
-				row.SourceMetadataResultID, row.Compatible, row.DecisionMethod, row.PolicyVersion, row.Metadata).Exec(ctx)
+				row.SourceMetadataResultID, row.Compatible, row.DecisionMethod, row.DecisionOrigin, row.Metadata).Exec(ctx)
 			if err != nil {
 				var pg *pgconn.PgError
 				if errors.As(err, &pg) && pg.ConstraintName == "track_source_one_selected_idx" {

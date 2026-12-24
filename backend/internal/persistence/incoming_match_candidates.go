@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -124,7 +123,6 @@ type IncomingMatchEvaluation struct {
 	TargetCapture              json.RawMessage
 	ExpectedGroupsRevision     string
 	ExpectedGroupingEpoch      int64
-	PolicyVersion              string
 	MatchingAuthorityMode      string
 	MatchingAuthorityRevisions map[uuid.UUID]int64
 	Provider                   IncomingMatchProviderFence
@@ -139,6 +137,7 @@ const (
 // CurrentArtistInputV1 identifies the current facts consumed by a calculation.
 // The release shortlist is sorted and unique; an empty shortlist is encoded as [].
 type CurrentArtistInputV1 struct {
+	Recovery             bool     `json:"recovery"`
 	ReleaseIDs           []string `json:"release_ids"`
 	ActiveGroupRevision  string   `json:"active_group_revision"`
 	TargetSHA256         string   `json:"target_sha256"`
@@ -152,7 +151,6 @@ type IncomingMatchEvaluationHeader struct {
 	GroupRevision                 string
 	GroupsRevision                string
 	GroupingEpoch                 int64
-	PolicyVersion                 string
 	ProviderID                    uuid.UUID
 	ProviderSourceID              uuid.UUID
 	ProviderConfigurationIdentity string
@@ -302,7 +300,7 @@ func lockAndValidateMatchingPrelude(ctx context.Context, tx bun.Tx, evaluation I
 					return err
 				}
 			}
-			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, evaluation.Groups[0].GroupID, MatchingLayoutPolicyVersion, layoutTarget); err != nil {
+			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, evaluation.Groups[0].GroupID, layoutTarget); err != nil {
 				return err
 			}
 		}
@@ -544,12 +542,12 @@ func replaceIncomingMatchesTx(ctx context.Context, tx bun.Tx, evaluation Incomin
 			groupEvidence = json.RawMessage(`{}`)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation
-				(group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch, policy_version,
+				(group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
 				provider_source_id, provider_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 				cache_key, cache_revision, provider_snapshot_revision, provider_fences, matching_authority_mode, matching_authority_revision,
 				result_kind, fence_version, target_run_id, target_capture, target_capture_digest, canonical_dependencies)
-			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
-			evaluation.ExpectedGroupsRevision, evaluation.ExpectedGroupingEpoch, evaluation.PolicyVersion,
+			VALUES (?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?, ?, ?, ?::jsonb, ?, ?::jsonb)`, group.GroupID, evaluationRevision, string(groupEvidence), group.GroupRevision,
+			evaluation.ExpectedGroupsRevision, evaluation.ExpectedGroupingEpoch,
 			evaluation.Provider.ProviderSourceID, evaluation.Provider.ProviderID,
 			evaluation.Provider.ConfigurationIdentity, evaluation.Provider.Namespace, evaluation.Provider.Endpoint,
 			evaluation.Provider.CacheKey, evaluation.Provider.CacheRevision, evaluation.Provider.AcceptedProjectionRevision, string(providerFences), allowedAuthorityMode, authority.Revision,
@@ -578,7 +576,7 @@ func validateIncomingMatchEvaluation(evaluation IncomingMatchEvaluation) error {
 // the v2 run and capture until it derives those fields from the immutable run.
 func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation, requireTargetAuthority bool) error {
 	if evaluation.TargetFenceVersion != 0 && (evaluation.TargetFenceVersion != 2 || evaluation.TargetCaptureDigest == "" || len(evaluation.Groups) != 1) ||
-		(evaluation.ScopeVersion != 0 && evaluation.ScopeVersion != 4) || evaluation.ExpectedGroupsRevision == "" || evaluation.ExpectedGroupingEpoch < 0 || !matchingpolicy.Supported(evaluation.PolicyVersion) ||
+		(evaluation.ScopeVersion != 0 && evaluation.ScopeVersion != 4) || evaluation.ExpectedGroupsRevision == "" || evaluation.ExpectedGroupingEpoch < 0 ||
 		evaluation.Provider.ProviderID == uuid.Nil || evaluation.Provider.ProviderSourceID == uuid.Nil ||
 		evaluation.Provider.Namespace == "" || evaluation.Provider.Endpoint == "" || evaluation.Provider.ConfigurationIdentity == "" || evaluation.Provider.CacheKey == "" || evaluation.Provider.AcceptedProjectionRevision == "" || len(evaluation.Groups) == 0 {
 		return fmt.Errorf("replace incoming matches: complete snapshot and provider fences are required")
@@ -1208,7 +1206,7 @@ func validateMatchingResultKind(kind string) error {
 func readIncomingMatchEvaluationHeader(ctx context.Context, db bun.IDB, groupID uuid.UUID) (IncomingMatchEvaluationHeader, error) {
 	var header IncomingMatchEvaluationHeader
 	err := db.NewRaw(`SELECT group_id, evaluation_revision, evaluation_evidence, group_revision, groups_revision, grouping_epoch,
-		policy_version, provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
+		provider_id, provider_source_id, provider_configuration_identity, provider_namespace, provider_endpoint,
 		cache_key, cache_revision, provider_snapshot_revision, provider_fences, evaluated_at,
 		matching_authority_mode, matching_authority_revision, fence_version, target_run_id, target_capture, target_capture_digest,
 		canonical_dependencies, canonical_review_stale,

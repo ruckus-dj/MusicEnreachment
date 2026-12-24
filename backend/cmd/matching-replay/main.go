@@ -11,7 +11,6 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -32,7 +31,6 @@ type totals struct {
 	BaselineAutomatic  int `json:"baseline_automatic"`
 	BaselineReview     int `json:"baseline_review"`
 	BaselineAmbiguous  int `json:"baseline_ambiguous"`
-	PolicyMismatch     int `json:"policy_mismatch"`
 	FallbackRows       int `json:"fallback_rows"`
 	ProviderFencedRows int `json:"provider_fenced_rows"`
 	NotComparable      int `json:"not_comparable"`
@@ -132,9 +130,6 @@ func (t *totals) addRow(r row) {
 			t.BaselineAmbiguous++
 		}
 	}
-	if baseline.PolicyVersion != matching.MatchingPolicyVersion {
-		t.PolicyMismatch++
-	}
 	if r.Kind != persistence.MatchingArtistCurrentResultKind {
 		return
 	}
@@ -232,46 +227,7 @@ func decodeDecision(raw json.RawMessage, members map[uuid.UUID]struct{}) (decisi
 
 func decodeMatchingDecision(raw json.RawMessage) (service.MatchingEvaluationDecision, bool) {
 	d, err := service.DecodeMatchingDecision(raw)
-	if err == nil {
-		return d, true
-	}
-	// Previous policy versions with a compatible decision format remain
-	// comparable; keep all other strict evidence validation intact.
-	var envelope struct {
-		EvaluationDecision json.RawMessage `json:"evaluation_decision"`
-	}
-	if json.Unmarshal(raw, &envelope) != nil || len(envelope.EvaluationDecision) == 0 {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(envelope.EvaluationDecision, &fields) != nil {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	var policy string
-	if rawPolicy, ok := fields["policy_version"]; !ok || json.Unmarshal(rawPolicy, &policy) != nil || policy == "" {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	normalizedPolicy, err := json.Marshal(matching.MatchingPolicyVersion)
-	if err != nil {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	fields["policy_version"] = normalizedPolicy
-	normalizedDecision, err := json.Marshal(fields)
-	if err != nil {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	normalizedEvidence, err := json.Marshal(struct {
-		EvaluationDecision json.RawMessage `json:"evaluation_decision"`
-	}{normalizedDecision})
-	if err != nil {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	d, err = service.DecodeMatchingDecision(normalizedEvidence)
-	if err != nil {
-		return service.MatchingEvaluationDecision{}, false
-	}
-	d.PolicyVersion = policy
-	return d, true
+	return d, err == nil
 }
 
 func (d decision) automatic(id uuid.UUID) bool {

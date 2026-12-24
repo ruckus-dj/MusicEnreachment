@@ -11,15 +11,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// MatchingLayoutPolicyVersion identifies the two-stage selection rule, distinct
-// from the underlying text scorer version.
-const MatchingLayoutPolicyVersion = persistence.MatchingLayoutPolicyVersion
-
 // MatchingLayoutStage is the result of one shortlist stage. A selected stage
 // carries the exact saved provider positions, not instructions to rescore.
 // It is a calculation result, not an apply authorization or a freshness fence.
 type MatchingLayoutStage struct {
-	PolicyVersion     string                     `json:"policy_version"`
 	PairThreshold     float64                    `json:"pair_threshold"`
 	Decision          MatchingLayoutSelection    `json:"decision"`
 	ProviderReleaseID *uuid.UUID                 `json:"provider_release_id,omitempty"`
@@ -43,7 +38,6 @@ func (stage MatchingLayoutStage) DurableDecision() (persistence.MatchingLayoutDe
 	}
 	return persistence.MatchingLayoutDecision{
 		SchemaVersion:     persistence.MatchingLayoutDecisionSchemaVersion,
-		PolicyVersion:     stage.PolicyVersion,
 		PairThreshold:     threshold,
 		Status:            persistence.MatchingLayoutDecisionStatus(stage.Decision.Status),
 		ProviderReleaseID: cloneUUID(stage.ProviderReleaseID),
@@ -153,7 +147,7 @@ func calculateMatchingLayoutUniverse(
 	if err != nil {
 		return MatchingLayoutStage{}, err
 	}
-	result := MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: threshold}
+	result := MatchingLayoutStage{PairThreshold: threshold}
 	expected := make(map[string]bool, len(releaseKeys))
 	for _, key := range releaseKeys {
 		if strings.TrimSpace(key) == "" || expected[key] {

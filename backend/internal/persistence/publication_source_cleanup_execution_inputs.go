@@ -400,7 +400,7 @@ func cleanupSnapshotEqual(a, b publicationSourceCleanupSnapshot) bool {
 	al, bl := links(a.SourceLinks), links(b.SourceLinks)
 	for i := range al {
 		x, y := al[i], bl[i]
-		policyEqual := x.PolicyVersion == nil && y.PolicyVersion == nil || x.PolicyVersion != nil && y.PolicyVersion != nil && *x.PolicyVersion == *y.PolicyVersion
+		policyEqual := x.DecisionOrigin == nil && y.DecisionOrigin == nil || x.DecisionOrigin != nil && y.DecisionOrigin != nil && *x.DecisionOrigin == *y.DecisionOrigin
 		if x.ID != y.ID || x.TrackID != y.TrackID || x.MediaVariantID != y.MediaVariantID || x.Selected != y.Selected || x.Compatible != y.Compatible || x.DecisionMethod != y.DecisionMethod || !policyEqual || !x.UpdatedAt.UTC().Truncate(time.Microsecond).Equal(y.UpdatedAt.UTC().Truncate(time.Microsecond)) {
 			return false
 		}

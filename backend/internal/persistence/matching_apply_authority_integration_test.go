@@ -98,10 +98,9 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	const executionEpoch = int64(1)
 	if _, err := db.NewRaw(`INSERT INTO matching_run(
 		id, operation_id, plan_admission_key, plan_digest, immutable_plan, grouping_revision,
-		grouping_epoch, provider_source_id, provider_configuration_identity, policy_version,
+		grouping_epoch, provider_source_id, provider_configuration_identity,
 		state, execution_epoch
-	) SELECT ?, ?, ?, ?, '{}'::jsonb, revision, ?, ?, 'incoming-match-integration',
-		'matching-rapidfuzz-v1', 'succeeded', ? FROM incoming_grouping_state WHERE singleton=true`,
+	) SELECT ?, ?, ?, ?, '{}'::jsonb, revision, ?, ?, 'incoming-match-integration', 'succeeded', ? FROM incoming_grouping_state WHERE singleton=true`,
 		parentID, parentID, "authority-test-"+parentID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.source, executionEpoch).Exec(ctx); err != nil {
 		t.Fatalf("persist original matching run: %v", err)
 	}
@@ -327,7 +326,31 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 		t.Fatal(err)
 	}
 
-	beforeCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider)
+	type matchingApplyCounts struct {
+		LocalArtists, LocalReleases, LocalRecordings, LocalTracks             int
+		ProviderArtists, ProviderReleases, ProviderRecordings, ProviderTracks int
+		ReleaseTracks, TrackSources                                           int
+	}
+	persistedCounts := func() matchingApplyCounts {
+		t.Helper()
+		var counts matchingApplyCounts
+		err := db.NewRaw(`SELECT
+            (SELECT count(*) FROM local_artist) AS local_artists,
+            (SELECT count(*) FROM local_release) AS local_releases,
+            (SELECT count(*) FROM local_recording) AS local_recordings,
+            (SELECT count(*) FROM local_track) AS local_tracks,
+            (SELECT count(*) FROM provider_local_artist WHERE provider_id=?0) AS provider_artists,
+            (SELECT count(*) FROM provider_local_release WHERE provider_id=?0) AS provider_releases,
+            (SELECT count(*) FROM provider_local_recording WHERE provider_id=?0) AS provider_recordings,
+            (SELECT count(*) FROM provider_local_track WHERE provider_id=?0) AS provider_tracks,
+            (SELECT count(*) FROM release_track rt JOIN provider_local_release plr ON plr.local_release_id=rt.release_id WHERE plr.provider_id=?0) AS release_tracks,
+            (SELECT count(*) FROM track_source ts JOIN provider_local_track plt ON plt.local_track_id=ts.track_id WHERE plt.provider_id=?0) AS track_sources`, fixture.provider).Scan(ctx, &counts)
+		if err != nil {
+			t.Fatalf("count apply rows: %v", err)
+		}
+		return counts
+	}
+	beforeCounts := persistedCounts()
 	var linksBefore int
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, sourceID).Scan(ctx, &linksBefore); err != nil || linksBefore != 0 {
 		t.Fatalf("manual unlink left %d source links (err=%v), want none", linksBefore, err)
@@ -349,7 +372,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if err := db.NewRaw(`SELECT count(*) FROM track_source WHERE media_variant_id=?`, sourceID).Scan(ctx, &linksAfter); err != nil || linksAfter != 0 {
 		t.Fatalf("old apply restored %d source links (err=%v), want none", linksAfter, err)
 	}
-	if afterCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider); afterCounts != beforeCounts {
+	if afterCounts := persistedCounts(); afterCounts != beforeCounts {
 		t.Fatalf("old apply changed materialized counts: before=%+v after=%+v", beforeCounts, afterCounts)
 	}
 
@@ -357,7 +380,7 @@ func TestMatchingApplyWorkerDoesNotOverrideManualUnlinkPostgreSQL(t *testing.T) 
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatalf("redeliver completed apply: %v", err)
 	}
-	if replayCounts := matchingApplyPersistedCounts(t, ctx, db, fixture.provider); replayCounts != beforeCounts {
+	if replayCounts := persistedCounts(); replayCounts != beforeCounts {
 		t.Fatalf("redelivered apply changed materialized counts: before=%+v after=%+v", beforeCounts, replayCounts)
 	}
 }

@@ -50,7 +50,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	if _, err := f.db.NewRaw(`UPDATE source_analysis_work SET configured_path=?,inventory_path=?`, rootPath, rootPath).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='cleanup-validation-v1' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	inserter := new(publicationSourceCleanupTestInserter)
@@ -121,7 +121,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		{"source root unavailable", `UPDATE source_root SET status='unavailable',safe_error='source unavailable' WHERE id IN (SELECT source_root_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
 		{"link selection", `UPDATE track_source SET selected=NOT selected WHERE media_variant_id=?`, variantID},
 		{"link revision", `UPDATE track_source SET updated_at=updated_at+interval '1 microsecond' WHERE media_variant_id=?`, variantID},
-		{"link policy value", `UPDATE track_source SET policy_version='cleanup-validation-v2' WHERE media_variant_id=?`, variantID},
+		{"link origin", `UPDATE track_source SET decision_origin='local_fallback' WHERE media_variant_id=?`, variantID},
 		{"link removal", `DELETE FROM track_source WHERE media_variant_id=?`, variantID},
 		{"borrower validation", `UPDATE track_publication SET validated_at=validated_at+interval '1 microsecond' WHERE position_id=?`, request.PositionID},
 		{"owner root mismatch", `UPDATE source_cleanup_owner SET source_root_id='11111111-1111-4111-8111-111111111111' WHERE operation_id=?`, admitted.OperationID},
@@ -388,7 +388,7 @@ func TestStartPublicationSourceCleanupExecutionConcurrentSingleWinnerPostgreSQL(
 	t.Parallel()
 	ctx := context.Background()
 	f, repo, variantID := publicationSourceCleanupReadyFixture(t)
-	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='cleanup-validation-v1' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	guard, _ := admitAndClaimSourceCleanup(t, ctx, f, repo)

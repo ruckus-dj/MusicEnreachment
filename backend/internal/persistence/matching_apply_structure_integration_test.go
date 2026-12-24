@@ -15,10 +15,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-// TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL proves
-// that a new automatic MusicBrainz match passes accepted release metadata
+// TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL proves
+// that a confirmed MusicBrainz match passes accepted release metadata
 // through both the library graph and the publication snapshot.
-func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *testing.T) {
+func TestMatchingManualConfirmationPreservesPositionStructurePostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -28,7 +28,6 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 				`"release-group":{"id":"aa000000-bbbb-4ccc-8ddd-eeeeeeeeeeee","primary-type":"Album","secondary-types":["Live"],"first-release-date":"2014-05"},`,
 			`"position":1,"track-count"`, `"position":1,"title":"Disc A","format":"CD","track-count"`,
 			`"number":"1","recording"`, `"number":"07","length":123000,"recording"`,
-			`"length":201000,`, `"length":201000,"isrcs":["USABC2400001"],`,
 			`"name":"Fixture Artist"}}`, `"name":"Fixture Artist","sort-name":"Artist, Fixture"}}`,
 		)
 		return json.RawMessage(response.Replace(string(raw)))
@@ -39,18 +38,19 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 		t.Fatalf("configure exact provider source for publication: %v", err)
 	}
 
-	repository := persistence.NewIncomingMatchCandidateRepository(db)
-	evaluation := fixture.evaluation([]persistence.IncomingMatchCandidate{
-		fixture.candidate(fixture.memberA, .95), fixture.candidate(fixture.memberB, .95),
-	})
-	evaluation.Groups[0].Evidence = matchingApplyEvidence(t, fixture, fixture.trackID)
-	if err := repository.Replace(ctx, evaluation); err != nil {
-		t.Fatalf("persist unique matching evaluation: %v", err)
+	// Recording credits and ISRCs require an accepted direct lookup.
+	cache := persistence.NewProviderCacheRepository(db)
+	acceptFixtureRecording(t, cache, fixture)
+	fence := fixture.evaluation(nil).Provider
+	current, err := cache.GetMusicBrainzMatchingSnapshot(ctx, fence.Endpoint, fence.ConfigurationIdentity, fixture.releaseKeys,
+		[]string{"release-lookup:" + fixture.releaseKeys[0], "release-lookup:" + fixture.releaseKeys[1]})
+	if err != nil {
+		t.Fatal(err)
 	}
-	header, _ := mustIncomingMatchResult(t, ctx, repository, fixture.group.ID)
-
-	if err := repository.ApplyCurrentMatchingEvaluation(ctx, fixture.group.ID, header.EvaluationRevision); err != nil {
-		t.Fatalf("apply matching evaluation: %v", err)
+	fixture.acceptedProjectionRev = current.AcceptedProjectionRevision
+	confirm := manualMatchConfirmation(t, db, fixture, "07")
+	if err := confirm(); err != nil {
+		t.Fatalf("confirm manual match: %v", err)
 	}
 
 	var displayedNumber, mediumTitle, mediumFormat string
@@ -79,7 +79,7 @@ func TestApplyCurrentMatchingEvaluationPreservesPositionStructurePostgreSQL(t *t
 	}
 	projection, err := publication.ProjectTags(snapshot.Tags)
 	if err != nil {
-		t.Fatalf("project new publication tags: %v", err)
+		t.Fatalf("project new publication tags: %v, release=%+v position=%+v", err, snapshot.Tags.Release, snapshot.Tags.Position)
 	}
 	for key, want := range map[string][]string{
 		"TRACKNUMBER": {"1"}, "TRACKTOTAL": {"1"}, "DISCNUMBER": {"1"}, "DISCTOTAL": {"1"},

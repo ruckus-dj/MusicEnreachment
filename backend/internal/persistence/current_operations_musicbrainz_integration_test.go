@@ -93,8 +93,8 @@ func TestCurrentOperationsMusicBrainzAttributedFailure(t *testing.T) {
 	f.exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,created_at,finished_at,safe_error)
 		VALUES(?,'matching_evaluation_v1','failed','failed','{}',?,?,'matching failed')`, parent, f.now, parentFinished)
 	f.exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version)
-		VALUES(?,?,?,?, '{"mode":"automatic"}',1,1,?,?,'test','failed',2)`,
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version)
+		VALUES(?,?,?,?, '{"mode":"automatic"}',1,1,?,?,'failed',2)`,
 		parent, parent, parent.String(), make([]byte, 32), f.src, currentMusicBrainzTestConfig)
 	f.exec(`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key,terminal_outcome,settled_at,parent_failure_at)
 		VALUES(?,?,?,'failed',?,?),(?,?,?,'failed',?,NULL)`,

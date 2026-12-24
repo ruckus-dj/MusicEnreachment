@@ -497,8 +497,8 @@ func TestSelfHostedPoolGatesOnlyNonPublicHosts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		waiter := new(countingRequestWaiter)
 		gate := NewPublicRateGateWithWaiter(waiter, time.Now)
-		pool := providerpool.New(1, 0)
-		entered := make(chan string, 4)
+		pool := providerpool.New(SelfHostedHTTPLimit(32), 0)
+		entered := make(chan string, 6)
 		releaseSelfHosted := make(chan struct{})
 		base := musicBrainzTestRoundTripper(func(request *http.Request) (*http.Response, error) {
 			entered <- request.URL.Host
@@ -512,23 +512,36 @@ func TestSelfHostedPoolGatesOnlyNonPublicHosts(t *testing.T) {
 				Request:    request,
 			}, nil
 		})
-		client := &http.Client{
-			Transport: &governedTransport{base: base, gate: gate, selfHostedPool: pool},
-			Timeout:   RequestTimeout,
+		var requests []chan error
+		for range 5 {
+			client := &http.Client{
+				Transport: &governedTransport{base: base, gate: gate, selfHostedPool: pool},
+				Timeout:   RequestTimeout,
+			}
+			requests = append(requests, governedTestDo(t, client, t.Context(), "https://mb.example.test/ws/2/artist"))
+		}
+		checkUsage := func(wantBusy, wantLimit, wantWaiting int) {
+			t.Helper()
+			synctest.Wait()
+			busy, limit, waiting := pool.Usage()
+			if busy != wantBusy || limit != wantLimit || waiting != wantWaiting {
+				t.Fatalf("shared pool busy/limit/waiting = %d/%d/%d, want %d/%d/%d", busy, limit, waiting, wantBusy, wantLimit, wantWaiting)
+			}
+		}
+		checkUsage(4, 4, 1)
+		for range 4 {
+			if got := <-entered; got != "mb.example.test" {
+				t.Fatalf("self-hosted host = %q", got)
+			}
+		}
+		pool.SetLimit(SelfHostedHTTPLimit(2))
+		checkUsage(4, 2, 1)
+		for busy := 3; busy >= 2; busy-- {
+			releaseSelfHosted <- struct{}{}
+			checkUsage(busy, 2, 1)
 		}
 
-		first := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/one")
-		if got := <-entered; got != "mb.example.test" {
-			t.Fatalf("first self-hosted host = %q", got)
-		}
-		second := governedTestDo(t, client, context.Background(), "https://mb.example.test/ws/2/two")
-		synctest.Wait()
-		select {
-		case host := <-entered:
-			t.Fatalf("second self-hosted request %q bypassed the pool", host)
-		default:
-		}
-
+		client := &http.Client{Transport: &governedTransport{base: base, gate: gate, selfHostedPool: pool}}
 		public := governedTestDo(t, client, context.Background(), "https://musicbrainz.org/ws/2/artist")
 		synctest.Wait()
 		select {
@@ -540,15 +553,15 @@ func TestSelfHostedPoolGatesOnlyNonPublicHosts(t *testing.T) {
 			t.Fatal("self-hosted pool blocked a public request")
 		}
 
+		releaseSelfHosted <- struct{}{}
+		checkUsage(2, 2, 0)
+		pool.SetLimit(SelfHostedHTTPLimit(8))
+		checkUsage(2, 4, 0)
 		close(releaseSelfHosted)
-		if err := <-first; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-second; err != nil {
-			t.Fatal(err)
-		}
-		if err := <-public; err != nil {
-			t.Fatal(err)
+		for _, done := range append(requests, public) {
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
 		}
 		if got := waiter.calls.Load(); got != 1 {
 			t.Fatalf("public gate waits = %d, want only the public request", got)

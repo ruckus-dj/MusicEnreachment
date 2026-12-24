@@ -161,6 +161,10 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 	if err != nil || !published {
 		t.Fatalf("publish recovery calculation: published=%t err=%v", published, err)
 	}
+	var recovery bool
+	if err := recovered.db.NewRaw(`SELECT (current_artist_input->>'recovery')::boolean FROM incoming_match_evaluation WHERE group_id=?`, delivery.GroupID).Scan(recovered.ctx, &recovery); err != nil || !recovery {
+		t.Fatalf("recovery tie rule missing from evaluation: %t, %v", recovery, err)
+	}
 }
 
 func finishEmptyRecovery(t *testing.T, recovery *automaticArtistReviewDelivery, releaseIDs ...string) {
@@ -710,7 +714,7 @@ func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Cont
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parent.ID},
 		Provider: persistence.MatchingProviderRequest{Operation: providerOperation, Args: service.ProviderFetchOperationArgs{OperationID: providerOperation.ID}},
 		GroupID:  sourceFixture.group.ID, ExpectedGroupRevision: sourceFixture.group.Revision,
-		PolicyVersion: "matching-rapidfuzz-v1", ArtistQueryPlanVersion: 1, QueryDescriptor: query,
+		ArtistQueryPlanVersion: 1, QueryDescriptor: query,
 		EventID: event.ID, EventRiverJobID: *dispatched.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 		RequestGeneration: requestGeneration,
 	})

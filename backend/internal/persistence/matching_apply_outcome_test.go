@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 )
 
 func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
@@ -13,7 +12,7 @@ func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			groupID := uuid.New()
 			evidence, err := json.Marshal(map[string]any{"evaluation_decision": map[string]any{
-				"version": 1, "group_id": groupID, "policy_version": matchingpolicy.CurrentVersion,
+				"version": 1, "group_id": groupID,
 				"outcome": outcome, "assignments": []any{},
 			}})
 			if err != nil {

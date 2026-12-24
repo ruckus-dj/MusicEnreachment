@@ -353,10 +353,6 @@ func EvaluateMatchingGroupFromInputs(ctx context.Context, input MatchingGroupEva
 		if !validMatchingConfidence(candidate.ReleaseScore.Confidence) || !validMatchingConfidence(candidate.AssignmentScore.Confidence) {
 			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge has an invalid confidence")
 		}
-		if candidate.ReleaseScore.PolicyVersion != "" && candidate.ReleaseScore.PolicyVersion != matching.MatchingPolicyVersion ||
-			candidate.AssignmentScore.PolicyVersion != "" && candidate.AssignmentScore.PolicyVersion != matching.MatchingPolicyVersion {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge has an invalid scoring policy version")
-		}
 		edgeIdentity := fmt.Sprintf("%s/%s/%d/%d", candidate.FileID, candidate.ReleaseID, candidate.Medium, candidate.Track)
 		if seenEdges[edgeIdentity] {
 			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation contains a duplicate file-release-position edge")
@@ -677,7 +673,7 @@ func evaluateMatchingGroup(
 		score := func() ([]MatchingInput, error) {
 			var err error
 			inputs, err = buildMatchingInputs(allCaptures, filtered, matchingScoringOptions{
-				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores, layoutPolicy: true,
+				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores, ignoreCompilationCredit: true,
 			})
 			return inputs, err
 		}
@@ -866,7 +862,7 @@ func renderMatchingGroupResult(
 		}
 	}
 	evaluationDecision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: group.ID, PolicyVersion: matching.MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: group.ID,
 		Outcome: decisionOutcome, SelectedRelease: selectedReleaseIdentity, Assignments: decisionAssignments,
 		SplitLeftovers: splitLeftovers,
 	}
@@ -981,7 +977,7 @@ func renderMatchingGroupResult(
 		acoustIDFences = append(acoustIDFences, persistence.IncomingMatchAcoustIDFence{FileMemberID: member.FileMemberID, CacheKey: key, AcceptedRevision: *response.Revision, SourceInputs: snapshot.acoustIDSourceInputs[member.FileMemberID]})
 	}
 	providerFence := persistence.IncomingMatchProviderFence{ProviderID: snapshot.Provider.Source.ProviderID, ProviderSourceID: snapshot.Provider.Source.ID, Namespace: snapshot.Provider.Source.Namespace, Endpoint: snapshot.Provider.Source.Endpoint, ConfigurationIdentity: snapshot.Provider.Source.ConfigurationIdentity, CacheKey: cacheKey, CacheRevision: cacheRevision, CacheRevisions: cacheRevisions, AcceptedProjectionRevision: snapshot.Provider.AcceptedProjectionRevision, ReleaseKeys: releaseKeys, AcoustID: acoustIDFences, AcoustIDSources: acoustIDSources}
-	evaluation := persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: groupsRevision, ExpectedGroupingEpoch: snapshot.Grouping.Epoch, PolicyVersion: matching.MatchingPolicyVersion, Provider: providerFence, Groups: []persistence.IncomingMatchGroupEvaluation{groupEval}}
+	evaluation := persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: groupsRevision, ExpectedGroupingEpoch: snapshot.Grouping.Epoch, Provider: providerFence, Groups: []persistence.IncomingMatchGroupEvaluation{groupEval}}
 	return evaluation, decision, reason, nil
 }
 

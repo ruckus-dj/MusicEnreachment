@@ -6,10 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -61,11 +65,11 @@ func TestLocalCanonicalRefsCompatible(t *testing.T) {
 	ref := persistence.MatchingCanonicalEntityRef{Kind: "release", MBID: "00000000-0000-0000-0000-000000000001", ContentRevision: 1}
 	a := &persistence.MatchingCanonicalDependencies{Scope: scope, Entities: []persistence.MatchingCanonicalEntityRef{ref}}
 	b := &persistence.MatchingCanonicalDependencies{Scope: scope, Entities: []persistence.MatchingCanonicalEntityRef{ref}}
-	if !matchingLocalCanonicalRefsCompatible(a, b) {
+	if !mbcatalog.Compatible(a, b) {
 		t.Fatal("equal references should be compatible")
 	}
 	b.Entities[0].ContentRevision++
-	if matchingLocalCanonicalRefsCompatible(a, b) {
+	if mbcatalog.Compatible(a, b) {
 		t.Fatal("changed reference should be rejected")
 	}
 }
@@ -119,12 +123,36 @@ func TestResumeLocalRecheckRejectsLegacyBeforeCacheAccess(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			// A nil service proves rejection occurs before source or cache access.
 			var service *ProviderFetchService
-			_, err := service.ResumeMatchingLocalRecheckMusicBrainz(context.Background(), persistence.AutomaticFallbackProviderSource{}, tt.result)
+			_, err := service.ResumeMatchingLocalRecheckMusicBrainz(context.Background(), persistence.AutomaticFallbackProviderSource{}, []persistence.IncomingGroupingCapture{matchingLayoutRecheckCapture(uuid.New(), uuid.New(), "One", 1)}, tt.result)
 			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 				t.Fatalf("got %v, want incomplete", err)
 			}
 		})
 	}
+}
+
+type directMissCatalog struct {
+	mbcatalog.Reader
+	mbcatalog.Transport
+	deps      *persistence.MatchingCanonicalDependencies
+	calls     int
+	lookupErr error
+}
+
+func (stub *directMissCatalog) Lookup(_ context.Context, _ *mbcatalog.Scope, kind, id string, fresh bool) ([]byte, error) {
+	if kind != "release" || !fresh {
+		return nil, fmt.Errorf("unexpected lookup %s %s", kind, id)
+	}
+	stub.calls++
+	return nil, stub.lookupErr
+}
+
+func (stub *directMissCatalog) GetCanonicalMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
+	return persistence.ProviderMatchingSnapshot{CanonicalDependencies: stub.deps}, nil
+}
+
+func (*directMissCatalog) CheckRecoveryDependencies(context.Context, persistence.MatchingCanonicalDependencies) error {
+	return nil
 }
 
 func TestLocalArtistlessCanonicalWitness(t *testing.T) {
@@ -140,48 +168,88 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := localAlbumFirstPlan(members)
+	plan, err := mbcatalog.AlbumPlan(members)
 	if err != nil || len(plan.Stages) < 2 {
 		t.Fatalf("missing stages: %v, %v", plan, err)
 	}
-	var receipts []localAlbumFirstReceipt
+	var receipts []mbcatalog.AlbumReceipt
 	for _, stage := range plan.Stages {
-		_, key, _ := localAlbumFirstStageKey(stage)
-		receipts = append(receipts, localAlbumFirstReceipt{Key: key, Digest: fmt.Sprintf("%064x", len(receipts)+1)})
+		_, key, _ := mbcatalog.StageKey(stage)
+		receipts = append(receipts, mbcatalog.AlbumReceipt{Key: key, Digest: fmt.Sprintf("%064x", len(receipts)+1)})
 	}
 	const universeSize = 120
 	for i := 1; i <= universeSize; i++ {
 		receipts[1].ReleaseIDs = append(receipts[1].ReleaseIDs, fmt.Sprintf("10000000-0000-4000-8000-%012x", i))
 	}
-	receipts[0].ReleaseIDs = receipts[1].ReleaseIDs[:1]
-	stage := localAlbumFirstEvidence(receipts)
+	expected := slices.Clone(receipts[1].ReleaseIDs)
+	receipts[0].ReleaseIDs = expected[universeSize-2:]
+	receipts[1].ReleaseIDs = receipts[1].ReleaseIDs[:universeSize-1]
+	stage := mbcatalog.AlbumEvidence(receipts)
 	stage.ProviderSourceID, stage.ConfigurationIdentity = scope.ProviderSourceID, scope.ConfigurationIdentity
 	positive := MatchingLocalRecheckRetrievalResult{
 		AlbumFirst: receipts, Evidence: []persistence.MatchingProviderLayoutEvidence{stage},
 		CanonicalDependencies: deps, CanonicalScoringDependencies: deps,
 		Shortlist: stage.ReleaseKeys, CacheKeys: stage.HydrationKeys,
 	}
-	if len(positive.Shortlist) != universeSize {
-		t.Fatalf("merged universe size = %d, want %d", len(positive.Shortlist), universeSize)
+	if !slices.Equal(positive.Shortlist, expected) || len(positive.CacheKeys) != universeSize {
+		t.Fatalf("unexpected merged universe: %v", positive.Shortlist)
 	}
-	if err := validateLocalAlbumFirstContinuation(positive); err != nil {
+	for i, id := range expected {
+		if positive.CacheKeys[i] != "release-lookup:"+id {
+			t.Fatalf("hydration key %d = %q, want lookup for %s", i, positive.CacheKeys[i], id)
+		}
+	}
+	if err := mbcatalog.ValidateAlbumContinuation(positive); err != nil {
 		t.Fatalf("reject complete candidate universe: %v", err)
 	}
-	if err := validateLocalAlbumFirstTarget(captures, receipts); err != nil {
+	if err := mbcatalog.ValidateAlbumTarget(members, receipts); err != nil {
 		t.Fatalf("accept exact planned stage receipts: %v", err)
 	}
-	if err := validateLocalAlbumFirstTarget(captures, receipts[:len(receipts)-1]); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+	if err := mbcatalog.ValidateAlbumTarget(members, receipts[:len(receipts)-1]); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("accept an early-success continuation: %v", err)
 	}
 	positive.Shortlist = positive.Shortlist[:10]
-	if err := validateLocalAlbumFirstContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+	if err := mbcatalog.ValidateAlbumContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("accept an incomplete universe: %v", err)
 	}
 	positive.Shortlist = stage.ReleaseKeys
 	positive.SearchKeys = map[uuid.UUID]MatchingSearchKeys{members[0].MemberID: {Recording: receipts[1].Key}}
-	if err := validateLocalAlbumFirstContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
+	if err := mbcatalog.ValidateAlbumContinuation(positive); !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 		t.Fatalf("accept album-first search scores: %v", err)
 	}
+
+	t.Run("accepted direct 404 survives cache-only resume", func(t *testing.T) {
+		stub := &directMissCatalog{deps: deps, lookupErr: musicbrainz.ErrEntityNotFound}
+		source := persistence.ProviderSource{ID: scope.ProviderSourceID, ProviderID: uuid.New(), ConfigurationIdentity: scope.ConfigurationIdentity, Endpoint: musicbrainz.OfficialEndpoint}
+		pinned := &mbcatalog.Scope{Source: source}
+		pinned.Config.Identity = source.ConfigurationIdentity
+		provider := mbcatalog.Catalog{Scope: pinned, Cache: stub, Transport: stub, Rank: RankMatchingReleaseShortlist}
+		group := slices.Clone(members)
+		group[0].Tags = json.RawMessage(`{"RELEASEMBID":["10000000-0000-4000-8000-000000000001"]}`)
+		if _, err := provider.Candidates(t.Context(), group, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) || stub.calls != 0 {
+			t.Fatalf("unowned lookup: %v", err)
+		}
+		result, err := runCatalog(t.Context(), provider, group, domain.ForceRefresh)
+		if err != nil || !result.NoResult || len(result.AlbumFirst) != 1 || stub.calls != 1 {
+			t.Fatalf("direct miss: %+v %v", result, err)
+		}
+		accepted := matchingLocalRecheckRetrievalResult(result)
+		accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
+		stub.lookupErr = musicbrainz.ErrTemporarilyUnavailable
+		failed, err := provider.Candidates(t.Context(), group, domain.ForceRefresh)
+		if !errors.Is(err, stub.lookupErr) || stub.calls != 2 || failed.Evidence.NoResult || len(failed.Evidence.AlbumFirst) != 0 {
+			t.Fatalf("failed refresh produced a negative receipt or reused the previous response: %+v, %v", failed, err)
+		}
+		provider.Accepted = &accepted
+		resumed, err := provider.Candidates(t.Context(), group, domain.CacheOnly)
+		if err != nil || !resumed.Evidence.NoResult || stub.calls != 2 {
+			t.Fatalf("resume: %+v %v", resumed, err)
+		}
+		accepted.AlbumFirst[0].Digest = fmt.Sprintf("%064x", 1)
+		if _, err := provider.Candidates(t.Context(), group, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) || stub.calls != 2 {
+			t.Fatalf("unproved 404: %v", err)
+		}
+	})
 
 	t.Run("no usable query cannot produce an accepted empty handoff", func(t *testing.T) {
 		captures := []persistence.IncomingGroupingCapture{
@@ -193,7 +261,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		service := &ProviderFetchService{}
-		result, err := service.retrieveArtistlessLocalRecheck(t.Context(), members, nil)
+		result, err := runCatalog(t.Context(), service.musicBrainzCatalog(&mbcatalog.Scope{Source: persistence.ProviderSource{Endpoint: musicbrainz.OfficialEndpoint}}), members, domain.Default)
 		if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) || result.NoResult {
 			t.Fatalf("missing query must fail without claiming an empty provider response: %+v, %v", result, err)
 		}
@@ -283,8 +351,8 @@ func TestLocalEmptyProofsContinueToRetain(t *testing.T) {
 		SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion, Scope: scope,
 		Entities: []persistence.MatchingCanonicalEntityRef{}, Discographies: []persistence.MatchingCanonicalDiscographyRef{},
 	}
-	receipts := []localAlbumFirstReceipt{{Key: "release-search:0:10:test", Digest: fmt.Sprintf("%064x", 1)}}
-	stage := localAlbumFirstEvidence(receipts)
+	receipts := []mbcatalog.AlbumReceipt{{Key: "release-search:0:10:test", Digest: fmt.Sprintf("%064x", 1)}}
+	stage := mbcatalog.AlbumEvidence(receipts)
 	stage.ProviderSourceID, stage.ConfigurationIdentity = scope.ProviderSourceID, scope.ConfigurationIdentity
 	for _, tt := range []struct {
 		name   string
@@ -292,16 +360,16 @@ func TestLocalEmptyProofsContinueToRetain(t *testing.T) {
 		stage  persistence.MatchingProviderLayoutEvidence
 		album  bool
 	}{
-		{"empty artist search", matchingLocalRecheckArtistNoResults, persistence.MatchingProviderLayoutEvidence{QueryKeys: []string{"artist-search:0:1:test"}}, false},
-		{"empty canonical stage", localAlbumFirstNoCandidates, stage, true},
+		{"empty artist search", mbcatalog.ArtistNoResults, persistence.MatchingProviderLayoutEvidence{QueryKeys: []string{"artist-search:0:1:test"}}, false},
+		{"empty canonical stage", mbcatalog.AlbumNoCandidates, stage, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			retrieval := MatchingLocalRecheckRetrievalResult{NoResult: true, Reason: tt.reason, Evidence: []persistence.MatchingProviderLayoutEvidence{tt.stage}}
-			validate := validateLocalArtistlessCanonicalWitness
+			validate := mbcatalog.ValidateArtistWitness
 			if tt.album {
 				retrieval.AlbumFirst = receipts
 				retrieval.CanonicalDependencies, retrieval.CanonicalScoringDependencies = deps, deps
-				validate = validateLocalAlbumFirstContinuation
+				validate = mbcatalog.ValidateAlbumContinuation
 			}
 			if err := validate(retrieval); err != nil {
 				t.Fatal(err)
@@ -386,20 +454,94 @@ func TestLegacyArtistlessSettlementPostponesExactTarget(t *testing.T) {
 	}
 }
 
-func TestLocalRecheckSearchScoresPreservesCachedProjection(t *testing.T) {
-	scores, err := localRecheckSearchScores([]byte(`{"recordings":[{"id":"a","score":0},{"id":"b"},{"id":"c","score":91}]}`), "provider_recording_search")
-	if err != nil {
+type coldDiscography struct {
+	mbcatalog.Reader
+	mbcatalog.Transport
+	source                     persistence.ProviderSource
+	artist, release, recording string
+	calls                      int
+}
+
+func (c *coldDiscography) SearchArtists(context.Context, *mbcatalog.Scope, string, int, int) (musicbrainz.SearchResult, error) {
+	return musicbrainz.SearchResult{Raw: []byte(fmt.Sprintf(`{"artists":[{"id":%q}]}`, c.artist))}, nil
+}
+
+func (c *coldDiscography) Discography(_ context.Context, key persistence.ArtistDiscographyKey, _ bool) (*persistence.ArtistDiscographySnapshot, error) {
+	return &persistence.ArtistDiscographySnapshot{Key: key, ContentRevision: 1, ReleaseKeys: []string{c.release}}, nil
+}
+
+func (c *coldDiscography) ReadCanonicalMatchingData(ctx context.Context, scope persistence.MatchingCanonicalScope, keys []persistence.MatchingCanonicalKey, artists []string) (persistence.MatchingCanonicalData, error) {
+	data := persistence.MatchingCanonicalData{Dependencies: persistence.MatchingCanonicalDependencies{Scope: scope, SchemaVersion: persistence.MatchingCanonicalDependenciesSchemaVersion, Discographies: []persistence.MatchingCanonicalDiscographyRef{}}}
+	for _, key := range keys {
+		if key.Kind == "recording" && c.calls == 0 {
+			data.Missing = append(data.Missing, key)
+			continue
+		}
+		entity := canonicalShortlistEntity(key.Kind, key.MBID, `{"name":"Artist","title":"Album"}`)
+		data.Entities = append(data.Entities, entity)
+		data.Dependencies.Entities = append(data.Dependencies.Entities, entity.Ref)
+	}
+	if len(artists) > 0 {
+		disc, _ := c.Discography(ctx, persistence.ArtistDiscographyKey{ArtistMBID: c.artist, ProviderSourceID: scope.ProviderSourceID, ConfigurationIdentity: scope.ConfigurationIdentity}, false)
+		data.Discographies = []persistence.ArtistDiscographySnapshot{*disc}
+		data.Dependencies.Discographies = []persistence.MatchingCanonicalDiscographyRef{{ArtistMBID: c.artist, ContentRevision: 1}}
+	}
+	return data, nil
+}
+
+func (c *coldDiscography) GetCurrentCachedResponse(context.Context, uuid.UUID, string, string) (*persistence.ProviderCachedResponse, error) {
+	return &persistence.ProviderCachedResponse{Payload: []byte(fmt.Sprintf(`{"id":%q,"title":"Album","media":[]}`, c.release))}, nil
+}
+
+func (c *coldDiscography) GetMusicBrainzMatchingSnapshot(context.Context, string, string, []string, []string) (persistence.ProviderMatchingSnapshot, error) {
+	return persistence.ProviderMatchingSnapshot{Source: c.source, Releases: []catalogdb.MatchingRelease{{ProviderKey: c.release, Complete: true, Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: c.recording}}}}}, nil
+}
+
+func (c *coldDiscography) Lookup(_ context.Context, _ *mbcatalog.Scope, kind, id string, fresh bool) ([]byte, error) {
+	if kind != "recording" || id != c.recording || fresh {
+		return nil, fmt.Errorf("unexpected lookup %s %s", kind, id)
+	}
+	c.calls++
+	return nil, nil
+}
+
+func (c *coldDiscography) GetCanonicalMusicBrainzMatchingSnapshot(ctx context.Context, endpoint, identity string, ids, keys []string) (persistence.ProviderMatchingSnapshot, error) {
+	snapshot, _ := c.GetMusicBrainzMatchingSnapshot(ctx, endpoint, identity, ids, keys)
+	cached, _ := c.GetCurrentCachedResponse(ctx, c.source.ID, keys[0], identity)
+	snapshot.Responses = map[string]*persistence.ProviderCachedResponse{keys[0]: cached}
+	data, _ := c.ReadCanonicalMatchingData(ctx, persistence.MatchingCanonicalScope{ProviderSourceID: c.source.ID, ConfigurationIdentity: identity}, []persistence.MatchingCanonicalKey{{Kind: "recording", MBID: c.recording}, {Kind: "release", MBID: c.release}}, nil)
+	snapshot.CanonicalDependencies = &data.Dependencies
+	return snapshot, nil
+}
+
+func TestLocalDiscographyColdRecording(t *testing.T) {
+	cache := &coldDiscography{artist: uuid.NewString(), release: uuid.NewString(), recording: uuid.NewString(), source: persistence.ProviderSource{ID: uuid.New(), ProviderID: uuid.New(), Endpoint: musicbrainz.OfficialEndpoint, ConfigurationIdentity: "config"}}
+	scope := &mbcatalog.Scope{Source: cache.source}
+	scope.Config.Identity = cache.source.ConfigurationIdentity
+	provider := mbcatalog.Catalog{Scope: scope, Cache: cache, Transport: cache, Rank: RankMatchingReleaseShortlist}
+	members := []persistence.MatchingAcquisitionCapturedMember{{MemberID: uuid.New(), Tags: json.RawMessage(`{"ARTIST":["Artist"]}`)}}
+	result, err := runCatalog(t.Context(), provider, members, domain.Default)
+	if err != nil || cache.calls != 1 || len(result.Snapshot.Releases) != 1 {
+		t.Fatalf("cold recording calls=%d err=%v", cache.calls, err)
+	}
+	accepted := matchingLocalRecheckRetrievalResult(result)
+	accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
+	provider.Accepted = &accepted
+	provider.Transport = nil
+	if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); err != nil {
 		t.Fatal(err)
 	}
-	want := map[string]persistence.MatchingSearchScore{
-		"a": {Value: 0, Present: true},
-		"b": {},
-		"c": {Value: 91, Present: true},
+	cache.calls = 0
+	if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+		t.Fatalf("resumed without a direct recording: %v", err)
 	}
-	if !reflect.DeepEqual(scores, want) {
-		t.Fatalf("scores = %#v, want %#v", scores, want)
-	}
-	if _, err := localRecheckSearchScores([]byte(`{"recordings":[{"id":"a","score":101}]}`), "provider_recording_search"); err == nil {
-		t.Fatal("expected invalid score to fail")
+	empty := accepted.Evidence[0]
+	empty.ReleaseKeys, empty.HydrationKeys = nil, nil
+	accepted = mbcatalog.Continuation{Owner: accepted.Owner, NoResult: true, Evidence: []persistence.MatchingProviderLayoutEvidence{empty}}
+	for _, reason := range []string{"", "unknown", mbcatalog.ArtistNotFit, mbcatalog.CatalogNoResults} {
+		accepted.Reason = reason
+		if _, err := provider.Candidates(t.Context(), members, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Fatalf("accepted unproved artist outcome %q: %v", reason, err)
+		}
 	}
 }

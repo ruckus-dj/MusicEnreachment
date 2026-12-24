@@ -21,7 +21,7 @@ func TestCurrentMatchingEvaluationConstraintsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := strings.Repeat("a", 64)
-	artist := `{"active_group_revision":"group","release_ids":[],"target_sha256":"` + digest + `",
+	artist := `{"recovery":false,"active_group_revision":"group","release_ids":[],"target_sha256":"` + digest + `",
 		"effective_graph_sha256":"` + digest + `"}`
 	fallback := `{"active_group_revision":"group","scored_stages":[],"selected_stage_index":null,"target_sha256":"` + digest + `",
 		"plan_sha256":"` + digest + `","completion":"no_query","terminal_inventory":null}`
@@ -42,10 +42,10 @@ func TestCurrentMatchingEvaluationConstraintsPostgreSQL(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := db.ExecContext(ctx, `INSERT INTO current_result_shape
-				(group_id,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,provider_id,
+				(group_id,group_revision,groups_revision,grouping_epoch,provider_source_id,provider_id,
 				 provider_configuration_identity,evaluation_revision,target_run_id,fence_version,result_kind,calc_order,
 				 current_artist_input,current_fallback_input)
-				VALUES (?,'group','groups',0,'policy',?,?,'configuration',?,?,3,?,?,?::jsonb,?::jsonb)`,
+				VALUES (?,'group','groups',0,?,?,'configuration',?,?,3,?,?,?::jsonb,?::jsonb)`,
 				uuid.New(), uuid.New(), uuid.New(), tc.revision, uuid.New(), tc.kind, tc.order, tc.artist, tc.fallback)
 			if tc.valid {
 				if err != nil {

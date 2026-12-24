@@ -60,7 +60,7 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 			settlement.GroupID, settlement.OutageRunID, settlement.ObservedRequestGeneration); err != nil {
 			return err
 		}
-		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, settlement.GroupID, MatchingLayoutPolicyVersion, settlement.LayoutTarget)
+		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, settlement.GroupID, settlement.LayoutTarget)
 		if err != nil {
 			return fmt.Errorf("settle automatic Local fallback: recheck layout target: %w", err)
 		}

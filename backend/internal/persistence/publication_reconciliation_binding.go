@@ -45,7 +45,7 @@ type publicationBindingArtist struct {
 	ProviderKey      *string
 	ProviderMetadata json.RawMessage
 	Method           *string
-	PolicyVersion    *string
+	DecisionOrigin   *string
 }
 
 // Observe effective local metadata using the same authority rules as the
@@ -142,7 +142,7 @@ func readPublicationBindingChangeFacts(
 		}
 		err := tx.NewRaw(`SELECT artist.id,artist.name,artist.metadata,artist.metadata_revision,
 			link.provider_id,link.provider_artist_id,linked.provider_key,linked.metadata AS provider_metadata,
-			link.method,link.policy_version
+			link.method,link.decision_origin
 			FROM local_artist artist
 			LEFT JOIN provider_local_artist link ON link.local_artist_id=artist.id
 			LEFT JOIN provider_artist linked ON linked.provider_id=link.provider_id AND linked.id=link.provider_artist_id

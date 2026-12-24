@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -161,13 +162,23 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			if got := prepared.evaluation.Groups[0].Members[0].WorkID; got != workID {
 				t.Fatalf("member work = %s, want selected witness %s", got, workID)
 			}
+			releaseKey := uuid.NewString()
+			providerSnapshot.Releases = []catalogdb.MatchingRelease{{
+				ID: uuid.New(), ProviderKey: releaseKey, Name: "Album", Complete: true,
+				Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New(), RecordingProviderKey: uuid.NewString(), RecordingTitle: "Track"}},
+			}}
+			reader := &sealedReleaseReader{}
+			evaluator.WithReleaseReader(reader)
 			sealed, err := evaluator.prepareManualSealed(t.Context(),
-				scope.GroupIDs, nil,
+				scope.GroupIDs, []string{releaseKey},
 				map[uuid.UUID][]string{variantID: {"release-query"}},
 				providerSnapshot,
 			)
 			if err != nil {
 				t.Fatalf("prepare live sealed evaluation: %v", err)
+			}
+			if reader.providerID != providerSnapshot.Source.ProviderID || reader.releaseKey != releaseKey || reader.profile != domain.ReleaseMatching() {
+				t.Fatalf("sealed evaluation did not use the injected reader for the accepted snapshot: %+v", reader)
 			}
 			if got := sealed.evaluation.Groups[0].Members[0].WorkID; got != workID {
 				t.Fatalf("sealed member work = %s, want selected witness %s", got, workID)
@@ -178,6 +189,22 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 			}
 		})
 	}
+}
+
+type sealedReleaseReader struct {
+	providerID uuid.UUID
+	releaseKey string
+	profile    domain.ReleaseProfile
+}
+
+func (r *sealedReleaseReader) LoadReleases(
+	providerID uuid.UUID, rows []catalogdb.MatchingRelease, profile domain.ReleaseProfile,
+) ([]domain.Release, error) {
+	r.providerID, r.profile = providerID, profile
+	if len(rows) == 1 {
+		r.releaseKey = rows[0].ProviderKey
+	}
+	return (catalogdb.SnapshotReader{}).LoadReleases(providerID, rows, profile)
 }
 
 type staticMatchingGroups struct{ snapshot IncomingGroupingSnapshot }
@@ -265,7 +292,7 @@ func (store *baselineRaceStore) ReplaceIfCurrent(_ context.Context, evaluation p
 }
 
 func baselineRaceEvaluation(group IncomingGroup, provider persistence.ProviderMatchingSnapshot, candidate persistence.IncomingMatchCandidate) persistence.IncomingMatchEvaluation {
-	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, PolicyVersion: matching.MatchingPolicyVersion, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: group.Members[0], WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
+	return persistence.IncomingMatchEvaluation{ExpectedGroupsRevision: "groups-r1", ExpectedGroupingEpoch: 1, Provider: persistence.IncomingMatchProviderFence{ProviderID: provider.Source.ProviderID, ProviderSourceID: provider.Source.ID, Namespace: provider.Source.Namespace, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity, CacheKey: "release-query", AcceptedProjectionRevision: provider.AcceptedProjectionRevision, ReleaseKeys: []string{}}, Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: group.ID, GroupRevision: group.Revision, Members: []persistence.IncomingMatchMemberFence{{FileMemberID: group.Members[0], WorkID: uuid.New()}}, Candidates: []persistence.IncomingMatchCandidate{candidate}}}}
 }
 func baselineRaceCandidate(file, provider, source, release uuid.UUID, score float64) persistence.IncomingMatchCandidate {
 	return persistence.IncomingMatchCandidate{FileMemberID: file, ProviderID: provider, ProviderSourceID: source, ReleaseID: release, Score: score, Evidence: json.RawMessage(`{"kind":"race-test"}`), Positions: []persistence.IncomingMatchPosition{{TrackID: uuid.New(), Medium: 0, Position: 0}}}
@@ -627,6 +654,6 @@ func TestMatchingEvaluationKeepsMissingQueryScoreDistinctFromZero(t *testing.T) 
 
 func syntheticMatchingInput(file uuid.UUID, release string, medium, position int, releaseScore, assignmentScore float64) MatchingInput {
 	return MatchingInput{FileID: file, ReleaseID: release, RecordingID: "recording", Medium: medium, Track: position,
-		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, PolicyVersion: matching.MatchingPolicyVersion, Confidence: releaseScore},
-		AssignmentScore: matching.MatchingScore{Profile: matching.RecordingReleaseMatchingProfile, PolicyVersion: matching.MatchingPolicyVersion, Confidence: assignmentScore}}
+		ReleaseScore:    matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: releaseScore},
+		AssignmentScore: matching.MatchingScore{Profile: matching.RecordingReleaseMatchingProfile, Confidence: assignmentScore}}
 }

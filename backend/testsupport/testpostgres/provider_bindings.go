@@ -16,7 +16,7 @@ func ManualBindingSQL(kind string, count int) string {
 }
 
 // BindingSQL inserts fixture bindings from trusted SQL. The columns are
-// provider ID, provider entity ID, local ID, method and policy version.
+// provider ID, provider entity ID, local ID, method and decision origin.
 func BindingSQL(kind, candidates string) string {
 	return bindingidentity.InsertSQL(kind, candidates, "")
 }

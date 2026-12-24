@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
 )
@@ -24,7 +23,6 @@ type AutomaticFallbackMatchingAdmission struct {
 	Source                AutomaticFallbackProviderSource
 	GroupID               uuid.UUID
 	ExpectedGroupRevision string
-	PolicyVersion         string
 	Plan                  policy.TypedFallbackQueryPlan
 	EventID               uuid.UUID
 	EventRiverJobID       int64
@@ -46,7 +44,7 @@ type AutomaticFallbackProviderSource struct {
 // current dispatcher wake, and optional first search in one transaction.
 // An empty plan has no provider child and is settled by the current worker.
 func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx context.Context, client RiverInserter, admission AutomaticFallbackMatchingAdmission) (AutomaticArtistMatchingAdmissionResult, error) {
-	if client == nil || admission.Parent == nil || admission.Parent.Kind != "matching_evaluation_v1" || admission.GroupID == uuid.Nil || admission.ExpectedGroupRevision == "" || admission.EventID == uuid.Nil || admission.EventRiverJobID < 1 || admission.EventRiverAttempt < 1 || admission.EventDeliveryEpoch < 1 || admission.RequestGeneration < 0 || !matchingpolicy.Supported(admission.PolicyVersion) {
+	if client == nil || admission.Parent == nil || admission.Parent.Kind != "matching_evaluation_v1" || admission.GroupID == uuid.Nil || admission.ExpectedGroupRevision == "" || admission.EventID == uuid.Nil || admission.EventRiverJobID < 1 || admission.EventRiverAttempt < 1 || admission.EventDeliveryEpoch < 1 || admission.RequestGeneration < 0 {
 		return AutomaticArtistMatchingAdmissionResult{}, fmt.Errorf("automatic fallback matching admission is incomplete")
 	}
 	planBytes, err := json.Marshal(admission.Plan)
@@ -172,7 +170,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
-			capture, grouping.Revision, pairThreshold, MatchingLayoutPolicyVersion,
+			capture, grouping.Revision, pairThreshold,
 		)
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching admission: freeze layout target: %w", err)
@@ -227,7 +225,6 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			Metadata          string          `json:"metadata_capture_digest"`
 			LayoutTarget      string          `json:"layout_target_sha256"`
 			Plan              json.RawMessage `json:"fallback_query_plan"`
-			Policy            string          `json:"policy_version"`
 			Source            uuid.UUID       `json:"provider_source_id"`
 			Provider          uuid.UUID       `json:"provider_id"`
 			Endpoint          string          `json:"provider_endpoint"`
@@ -235,7 +232,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			RequestGeneration int64           `json:"request_generation,omitempty"`
 			CanonicalMode     string          `json:"canonical_mode,omitempty"`
 			RuntimeRoute      string          `json:"runtime_route,omitempty"`
-		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.PolicyVersion, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode, MatchingAcquisitionCurrentFallbackWait})
+		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode, MatchingAcquisitionCurrentFallbackWait})
 		if err != nil {
 			return err
 		}
@@ -270,10 +267,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			Target             string                         `json:"target_capture_digest"`
 			Metadata           string                         `json:"metadata_capture_digest"`
 			LayoutTargetSHA256 string                         `json:"layout_target_sha256,omitempty"`
-			Policy             string                         `json:"policy_version"`
 			Fallback           json.RawMessage                `json:"fallback_query_plan"`
 			ProviderSource     MatchingFallbackProviderSource `json:"fallback_provider_source"`
-		}{5, "automatic_fallback_acquisition", "automatic", targetDigest, metadataDigest, layoutTargetSHA256, admission.PolicyVersion, planBytes, MatchingFallbackProviderSource{
+		}{5, "automatic_fallback_acquisition", "automatic", targetDigest, metadataDigest, layoutTargetSHA256, planBytes, MatchingFallbackProviderSource{
 			ID: admission.Source.ID, ProviderID: admission.Source.ProviderID, Endpoint: admission.Source.Endpoint,
 			ConfigurationIdentity: admission.Source.ConfigurationIdentity,
 		}})
@@ -306,7 +302,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		}
 		sourceID := admission.Source.ID
 		configuration := admission.Source.ConfigurationIdentity
-		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,?,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-fallback:"+hex.EncodeToString(fingerprint[:]), planHash[:], string(planDocument), grouping.Revision, grouping.Revision, sourceID, configuration, admission.PolicyVersion).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-fallback:"+hex.EncodeToString(fingerprint[:]), planHash[:], string(planDocument), grouping.Revision, grouping.Revision, sourceID, configuration).Exec(ctx); err != nil {
 			return err
 		}
 		if admission.Parent.RiverJobID == nil || *admission.Parent.RiverJobID < 1 {
@@ -343,7 +339,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			}
 			providerInputs = append(providerInputs, MatchingAcquisitionProviderRequest{OperationID: provider.ID, Kind: provider.Kind, CacheKey: *provider.ProviderCacheKey, Input: append(json.RawMessage(nil), provider.InputSnapshot...)})
 		}
-		intent := MatchingAcquisitionIntent{SchemaVersion: 3, FenceVersion: 2, GroupingEpoch: grouping.Revision, PlanDigest: hex.EncodeToString(planHash[:]), CaptureDigest: metadataDigest, CapturedMembers: metadata, PolicyVersion: admission.PolicyVersion, TargetCaptureDigest: targetDigest, LayoutTarget: canonicalLayoutTarget, FallbackQueryPlan: planBytes,
+		intent := MatchingAcquisitionIntent{SchemaVersion: 3, FenceVersion: 2, GroupingEpoch: grouping.Revision, PlanDigest: hex.EncodeToString(planHash[:]), CaptureDigest: metadataDigest, CapturedMembers: metadata, TargetCaptureDigest: targetDigest, LayoutTarget: canonicalLayoutTarget, FallbackQueryPlan: planBytes,
 			FallbackProviderSource: &MatchingFallbackProviderSource{ID: admission.Source.ID, ProviderID: admission.Source.ProviderID, Endpoint: admission.Source.Endpoint, ConfigurationIdentity: admission.Source.ConfigurationIdentity},
 			Targets:                []MatchingTarget{{GroupID: admission.GroupID, Revision: group.Revision}}, InitialProviderInputs: providerInputs}
 		intentBytes, err := canonicalMatchingAcquisitionIntentBytes(intent)

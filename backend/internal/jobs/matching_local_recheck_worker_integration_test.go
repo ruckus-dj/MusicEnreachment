@@ -189,6 +189,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	const releaseMBID = "44444444-4444-4444-8444-444444444444"
 	var healthy atomic.Bool
 	var initialOutageRequests atomic.Int64
+	var recordingLookups atomic.Int64
 	var recheckPhase atomic.Bool
 	recheckEntered := make(chan struct{})
 	var recheckEnteredOnce sync.Once
@@ -233,6 +234,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[],"relations":[]}`, artistMBID)
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
+		case "/ws/2/recording/66666666-6666-4666-8666-666666666666":
+			recordingLookups.Add(1)
+			_, _ = fmt.Fprintf(w, `{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"releases":[]}`, artistMBID)
 		case "/ws/2/release/" + releaseMBID:
 			relations := ""
 			if !recheckPhase.Load() {
@@ -286,7 +290,10 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	inserter := &incomingMatchingReconcileInserterSlot{}
 	operations := service.NewOperationsWithRiver(fixture.setup, inserter)
 	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, fetch, fixture.setup, inserter, fixture.inventory).
-		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db)))
+		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+			Repository: persistence.NewMatchingLocalCatalogRepository(db),
+			Rank:       service.RankLocalHeaders,
+		}))
 	reconcileWorker := NewIncomingMatchingReconcileWorker(fixture.inventory, reconcile)
 	evaluator := service.NewMatchingEvaluationService(groups, grouping, providerCache, candidates, fixture.registry)
 	matchingWorker := NewMatchingEvaluationWorker(fixture.setup, evaluator, operations).
@@ -665,6 +672,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		verifyMatchingLocalRecheckHandoffRedelivery(t, ctx, fixture, runner, publications, client, recheckID, server.Config.Handler)
 	default:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
+	}
+	if mode == localRecheckProviderHealthy && recordingLookups.Load() != 1 {
+		t.Fatalf("cold recheck fetched %d direct recording cards, want one", recordingLookups.Load())
 	}
 	if scenario == "same position" && mode == localRecheckProviderHealthy {
 		response, err := fetch.CachedResponse(ctx, "release-lookup:"+releaseMBID)
@@ -1342,7 +1352,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 		SELECT ?,id,?,'Fixture Artist' FROM provider WHERE code='musicbrainz' RETURNING id,provider_id,binding_provider_key
 	), binding_destination AS (
 		SELECT artist.provider_id,artist.id AS entity_id,credit.artist_id AS local_id,'manual'::text AS method,
-			NULL::text AS policy_version,artist.binding_provider_key FROM artist
+			NULL::text AS decision_origin,artist.binding_provider_key FROM artist
 		JOIN release_artist credit ON credit.release_id=? AND credit.position=0
 	)`),
 		providerArtistID, artistMBID, album.ReleaseID).Exec(ctx)
@@ -1376,10 +1386,10 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	var associationID uuid.UUID
 	var metadataID *uuid.UUID
 	var selected bool
-	var policy string
-	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.policy_version FROM track_source source
+	var origin string
+	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.decision_origin FROM track_source source
 		JOIN release_track position ON position.track_id=source.track_id WHERE position.id=? AND source.decision_method='automatic'`, pos).
-		Scan(ctx, &associationID, &metadataID, &selected, &policy); err != nil {
+		Scan(ctx, &associationID, &metadataID, &selected, &origin); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL WHERE id=?`, associationID); err != nil {
@@ -1478,9 +1488,9 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 			t.Fatal(err)
 		}
 	}
-	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, policy, oldJobID)
+	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, origin, oldJobID)
 	assertManualSettlement(lyricsDecision)
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',policy_version=NULL WHERE id=?`, metadataID, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, metadataID, associationID); err != nil {
 		t.Fatal(err)
 	}
 	assertReconsider(lyricsDecision) // The position now requires source review, not lyrics review.
@@ -1499,7 +1509,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		pos, album.OutputEpoch).Scan(ctx, &preserved); err != nil || preserved != published {
 		t.Fatalf("manual reconsideration altered the published generation: %s, %v", preserved, err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=?,decision_method='automatic',policy_version=? WHERE id=?`, selected, policy, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=?,decision_method='automatic',decision_origin=? WHERE id=?`, selected, origin, associationID); err != nil {
 		t.Fatal(err)
 	}
 	assertReconsider(sourceDecision)

@@ -7,7 +7,6 @@ import (
 	"io"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 )
 
 const matchingDecisionVersion = 1
@@ -27,7 +26,6 @@ const (
 type MatchingEvaluationDecision struct {
 	Version         int                               `json:"version"`
 	GroupID         uuid.UUID                         `json:"group_id"`
-	PolicyVersion   string                            `json:"policy_version"`
 	Outcome         MatchingEvaluationDecisionOutcome `json:"outcome"`
 	SelectedRelease *MatchingDecisionSelectedRelease  `json:"selected_release,omitempty"`
 	Assignments     []MatchingDecisionAssignment      `json:"assignments"`
@@ -82,8 +80,8 @@ func validateMatchingEvaluationDecision(decision MatchingEvaluationDecision) err
 	if decision.Version != matchingDecisionVersion {
 		return fmt.Errorf("decode matching evaluation decision: unsupported version %d", decision.Version)
 	}
-	if decision.GroupID == uuid.Nil || !matchingpolicy.Supported(decision.PolicyVersion) {
-		return fmt.Errorf("decode matching evaluation decision: group and policy identities are required")
+	if decision.GroupID == uuid.Nil {
+		return fmt.Errorf("decode matching evaluation decision: group identity is required")
 	}
 	switch decision.Outcome {
 	case MatchingDecisionOutcomeUnique, MatchingDecisionOutcomeTie, MatchingDecisionOutcomeInfeasible, MatchingDecisionOutcomeReview:

@@ -8,7 +8,6 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -64,7 +63,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 		return
 	}
 	if !known || before.reviewOnly || before.GroupID != row.Input.GroupID || before.SelectedRelease == nil ||
-		before.PolicyVersion != matching.MatchingPolicyVersion || before.Outcome != service.MatchingDecisionOutcomeUnique {
+		before.Outcome != service.MatchingDecisionOutcomeUnique {
 		count("incompatible_decision")
 		return
 	}
@@ -78,7 +77,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 			count(key)
 		}
 	}
-	result, err := service.CalculateArtistDeliveryResult(ctx, row.Input, row.RecoveryVersion)
+	result, err := service.CalculateCurrentArtistResult(ctx, row.Input)
 	if err != nil {
 		count("replay_error")
 		return
@@ -89,7 +88,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 		return
 	}
 	after, ok := decodeDecision(result.Evidence, members)
-	if !ok || after.GroupID != before.GroupID || after.PolicyVersion != before.PolicyVersion {
+	if !ok || after.GroupID != before.GroupID {
 		count("replay_error")
 		return
 	}

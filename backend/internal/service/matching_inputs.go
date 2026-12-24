@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
@@ -18,12 +19,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
-// MatchingSearchKeys identify the exact cached search responses associated with
-// one source file. Scores are never borrowed from another file or candidate.
-type MatchingSearchKeys struct {
-	Release   string `json:"release"`
-	Recording string `json:"recording"`
-}
+type MatchingSearchKeys = mbcatalog.SearchKeys
 
 // MatchingAcoustIDKey scopes a fingerprint result to the exact candidate
 // recording that the provider matched.
@@ -58,11 +54,11 @@ type MatchingInput struct {
 }
 
 type matchingScoringOptions struct {
-	releaseReader    catalogdb.ReleaseReader
-	searchKeys       map[uuid.UUID]MatchingSearchKeys
-	acoustIDScores   map[MatchingAcoustIDKey]float64
-	recordingArtists map[string][]string
-	layoutPolicy     bool
+	releaseReader           catalogdb.ReleaseReader
+	searchKeys              map[uuid.UUID]MatchingSearchKeys
+	acoustIDScores          map[MatchingAcoustIDKey]float64
+	recordingArtists        map[string][]string
+	ignoreCompilationCredit bool
 }
 
 // BuildLayoutMatchingInputs scores two-stage layout pairs from frozen inputs.
@@ -74,7 +70,7 @@ func BuildLayoutMatchingInputs(
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 ) ([]MatchingInput, error) {
 	return buildMatchingInputs(captures, snapshot, matchingScoringOptions{
-		searchKeys: searchKeys, acoustIDScores: acoustIDScores, layoutPolicy: true,
+		searchKeys: searchKeys, acoustIDScores: acoustIDScores, ignoreCompilationCredit: true,
 	})
 }
 
@@ -134,7 +130,7 @@ func buildMatchingInputs(
 			for _, credit := range credits {
 				candidateArtists = append(candidateArtists, credit.Name)
 			}
-			variousArtists := options.layoutPolicy && len(candidateArtists) == 1 &&
+			variousArtists := options.ignoreCompilationCredit && len(candidateArtists) == 1 &&
 				strings.EqualFold(strings.TrimSpace(candidateArtists[0]), "Various Artists")
 			tracksPerMedium := make(map[int]int)
 			mediumCount := make(map[int]struct{})

@@ -45,12 +45,12 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 	}
 	values := struct {
 		GroupID                uuid.UUID
-		Policy, Threshold      string
+		Threshold              string
 		Locations              []locationValue
 		Captures               []captureValue
 		ConflictingFingerprint map[uuid.UUID]bool
 	}{
-		GroupID: input.GroupID, Policy: MatchingLayoutPolicyVersion, Threshold: threshold,
+		GroupID: input.GroupID, Threshold: threshold,
 		Locations: make([]locationValue, 0, len(input.Locations)), Captures: make([]captureValue, 0, len(input.Captures)),
 		ConflictingFingerprint: make(map[uuid.UUID]bool),
 	}

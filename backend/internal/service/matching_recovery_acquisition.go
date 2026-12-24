@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -25,7 +27,7 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 	if len(intent.Targets) != 1 {
 		return false, ErrInvalidMatchingAcquisitionResponse
 	}
-	captures, _, err := persistence.DecodeMatchingLayoutTarget(intent.LayoutTarget, intent.Targets[0].GroupID, MatchingLayoutPolicyVersion)
+	captures, _, err := persistence.DecodeMatchingLayoutTarget(intent.LayoutTarget, intent.Targets[0].GroupID)
 	if err != nil {
 		return false, err
 	}
@@ -48,28 +50,17 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 	if err != nil {
 		return false, err
 	}
-	d, deps, err := fetch.discoverRecovery(ctx, scope, members, intent.InitialProviderInputs[0].CacheKey, initial)
+	provider := fetch.musicBrainzCatalog(scope)
+	provider.Initial = &mbcatalog.InitialSearch{Key: intent.InitialProviderInputs[0].CacheKey, Payload: initial}
+	candidates, err := runCatalog(ctx, provider, members, domain.Default)
 	if err != nil {
 		return false, err
 	}
+	d := candidates.Recovery
 	if d == nil {
 		return a.repository.ParkMatchingAcquisitionForDelivery(ctx, runID, attempt, jobID, claim, snapshot.Revision, phase)
 	}
-	result := persistence.MatchingRecoveryResult{Dependencies: *deps}
-	if !d.Truncated && len(d.Shortlist) != 0 {
-		projection, err := fetch.hydrateRecoveryShortlist(ctx, scope, d.Shortlist)
-		if err != nil {
-			return false, err
-		}
-		if projection.CanonicalDependencies == nil {
-			return false, ErrMatchingLocalRecheckMusicBrainzIncomplete
-		}
-		result.Dependencies, err = persistence.MergeMatchingCanonicalDependencies(result.Dependencies, *projection.CanonicalDependencies)
-		if err != nil {
-			return false, err
-		}
-		result.ReleaseIDs = d.Shortlist
-	}
+	result := persistence.MatchingRecoveryResult{Dependencies: *candidates.CanonicalDependencies, ReleaseIDs: candidates.Shortlist}
 	result.Evidence, err = json.Marshal(d)
 	if err != nil {
 		return false, err

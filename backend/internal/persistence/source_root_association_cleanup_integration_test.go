@@ -28,15 +28,15 @@ func TestDeleteSourceRootCleansAssociationsForUnlocatedVariantsWithPostgreSQL(t 
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "sha.flac", shaVariant)
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "digestless.flac", digestlessVariant)
 
-	automaticPolicy := "association-cleanup-test"
+	automaticOrigin := persistence.DecisionOriginMatching
 	for _, association := range []struct {
 		variant  uuid.UUID
 		method   string
 		selectIt bool
-		policy   *string
+		origin   *string
 	}{
 		{variant: shaVariant, method: "manual", selectIt: true},
-		{variant: digestlessVariant, method: "automatic", policy: &automaticPolicy},
+		{variant: digestlessVariant, method: "automatic", origin: &automaticOrigin},
 	} {
 		trackID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Root deletion association')`, trackID); err != nil {
@@ -44,7 +44,7 @@ func TestDeleteSourceRootCleansAssociationsForUnlocatedVariantsWithPostgreSQL(t 
 		}
 		if err := collections.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
 			TrackID: trackID, MediaVariantID: association.variant, Method: association.method,
-			Selected: association.selectIt, Compatible: true, PolicyVersion: association.policy, Metadata: json.RawMessage(`{}`),
+			Selected: association.selectIt, Compatible: true, DecisionOrigin: association.origin, Metadata: json.RawMessage(`{}`),
 		}); err != nil {
 			t.Fatalf("insert %s track association: %v", association.method, err)
 		}

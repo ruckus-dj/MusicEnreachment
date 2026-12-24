@@ -45,6 +45,7 @@ func readCurrentArtistMaterializations(ctx context.Context, tx bun.Tx, input *Cu
 			addArtists(fields["artist-credit"])
 		}
 	}
+	input.artistKeys = artistKeys
 	source := projection.Source
 	if len(artistKeys) > 0 {
 		var artists []MatchingProjectionEntity

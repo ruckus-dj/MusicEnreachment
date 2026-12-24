@@ -30,7 +30,6 @@ func matchingApplyEvidence(t *testing.T, fixture *incomingMatchFixture, trackID 
 	decision, err := json.Marshal(struct {
 		Version         int       `json:"version"`
 		GroupID         uuid.UUID `json:"group_id"`
-		PolicyVersion   string    `json:"policy_version"`
 		Outcome         string    `json:"outcome"`
 		SelectedRelease struct {
 			ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
@@ -43,7 +42,7 @@ func matchingApplyEvidence(t *testing.T, fixture *incomingMatchFixture, trackID 
 			Position        int       `json:"position"`
 		} `json:"assignments"`
 	}{
-		Version: 1, GroupID: fixture.group.ID, PolicyVersion: "matching-rapidfuzz-v1", Outcome: "unique",
+		Version: 1, GroupID: fixture.group.ID, Outcome: "unique",
 		SelectedRelease: struct {
 			ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
 			ProviderReleaseKey string    `json:"provider_release_key"`
@@ -309,7 +308,7 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 func (f *incomingMatchFixture) evaluation(candidates []persistence.IncomingMatchCandidate) persistence.IncomingMatchEvaluation {
 	lookupKey := "release-lookup:" + f.releaseKeys[0]
 	return persistence.IncomingMatchEvaluation{
-		ExpectedGroupsRevision: f.groupsRevision, ExpectedGroupingEpoch: f.groupingEpoch, PolicyVersion: "matching-rapidfuzz-v1",
+		ExpectedGroupsRevision: f.groupsRevision, ExpectedGroupingEpoch: f.groupingEpoch,
 		Provider: persistence.IncomingMatchProviderFence{
 			ProviderID: f.provider, ProviderSourceID: f.source, Namespace: "incoming-match",
 			Endpoint: "https://musicbrainz.example/ws/2", ConfigurationIdentity: "incoming-match-integration",
@@ -347,6 +346,28 @@ func (f *incomingMatchFixture) candidate(member uuid.UUID, score float64) persis
 	return persistence.IncomingMatchCandidate{
 		FileMemberID: member, ProviderID: f.provider, ProviderSourceID: f.source,
 		ReleaseID: f.releaseID, Score: score, Evidence: json.RawMessage(`{"kind":"test"}`),
+	}
+}
+
+func acceptFixtureRecording(t *testing.T, cache *persistence.ProviderCacheRepository, fixture *incomingMatchFixture) {
+	t.Helper()
+	ctx := t.Context()
+	const recordingKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":"Fixture Track","length":201000,"isrcs":["USABC2400001"],
+		"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{
+		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}],"releases":[]}`)
+	graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := cache.BeginRefresh(ctx, fixture.source, "recording-lookup:"+recordingKey, "incoming-match-integration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+	}); err != nil {
+		t.Fatalf("accept dedicated recording lookup: %v", err)
 	}
 }
 
@@ -394,24 +415,8 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	if err := db.NewRaw(`SELECT recording_id FROM provider_release_track WHERE provider_id=? AND release_id=? ORDER BY id LIMIT 1`, fixture.provider, fixture.releaseID).Scan(ctx, &recordingID); err != nil {
 		t.Fatalf("read cross-provider recording: %v", err)
 	}
-	const recordingKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":"Fixture Track","length":201000,
-		"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{
-		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}],"releases":[]}`)
-	graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	cache := persistence.NewProviderCacheRepository(db)
-	ticket, err := cache.BeginRefresh(ctx, fixture.source, "recording-lookup:"+recordingKey, "incoming-match-integration")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
-	}); err != nil {
-		t.Fatalf("accept dedicated recording lookup: %v", err)
-	}
+	acceptFixtureRecording(t, cache, fixture)
 	browse := json.RawMessage(`{"id":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","title":"Later browse","artist-credit":[{"name":"Browse alias","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Wrong browse name"}}]}`)
 	browseGraph, err := service.NormalizeMusicBrainzArtistReleaseBrowse(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: browse}}})
 	if err != nil {

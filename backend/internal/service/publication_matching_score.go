@@ -175,7 +175,7 @@ func ScorePublicationMatching(
 			Releases:     selectedReleases,
 			SearchScores: snapshot.SearchScores,
 		},
-		matchingScoringOptions{searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, layoutPolicy: true},
+		matchingScoringOptions{searchKeys: evidence.SearchKeys, acoustIDScores: evidence.AcoustIDScores, recordingArtists: evidence.RecordingArtists, ignoreCompilationCredit: true},
 	)
 	if err != nil {
 		return matching.MatchingScore{}, false, err

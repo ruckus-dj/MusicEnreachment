@@ -32,13 +32,13 @@ func TestMatchingCanonicalDependenciesMigrationPostgreSQL(t *testing.T) {
 		{`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
 			VALUES (?,?,'canonical-test','https://example.test','config')`, []any{source, provider}},
 		{`INSERT INTO incoming_match_evaluation
-			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,
 			 provider_source_id,provider_id,provider_configuration_identity,result_kind,provider_fences)
-			VALUES (?,'rev','group','groups',0,'policy',?,?,'config','provider_fenced','{}')`, []any{group, source, provider}},
+			VALUES (?,'rev','group','groups',0,?,?,'config','provider_fenced','{}')`, []any{group, source, provider}},
 		{`INSERT INTO incoming_match_evaluation
-			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,
 			 provider_source_id,provider_id,provider_configuration_identity,result_kind,provider_fences)
-			VALUES (?,'rev','group','groups',0,'policy',?,?,'config','provider_fenced','{}')`, []any{otherGroup, source, provider}},
+			VALUES (?,'rev','group','groups',0,?,?,'config','provider_fenced','{}')`, []any{otherGroup, source, provider}},
 	} {
 		if _, err := db.ExecContext(ctx, stmt.sql, stmt.args...); err != nil {
 			t.Fatal(err)
@@ -175,13 +175,13 @@ func TestMatchingCanonicalAuthorityRollbackGuardPostgreSQL(t *testing.T) {
 			(group_id,evaluation_revision,provider_source_id,configuration_identity,entity_kind,provider_key,observed_revision)
 			VALUES (?,'rev',gen_random_uuid(),'config','artist','11111111-1111-1111-1111-111111111111',1)`},
 		{"canonical evaluation", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
-			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,provider_source_id,
 			 provider_id,provider_configuration_identity,result_kind,provider_fences,canonical_dependencies)
-			VALUES (?,'rev','group','groups',0,'policy',gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}','{}')`},
+			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}','{}')`},
 		{"stale evaluation", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
-			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,provider_source_id,
 			 provider_id,provider_configuration_identity,result_kind,provider_fences,canonical_review_stale)
-			VALUES (?,'rev','group','groups',0,'policy',gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}',true)`},
+			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config','provider_fenced','{}',true)`},
 		{"provider dependency", "matching_provider_dependency", `INSERT INTO matching_provider_dependency
 			(parent_run_id,request_id,cache_key,accepted_artist_response)
 			VALUES (?,gen_random_uuid(),'key','{"kind":"provider_artist_lookup","cache_key":"key","payload":{}}')`},
@@ -190,10 +190,10 @@ func TestMatchingCanonicalAuthorityRollbackGuardPostgreSQL(t *testing.T) {
 		{"fallback phase", "matching_acquisition_phase", `INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
 			VALUES (?,1,'release_hydration','{"canonical_mode":"canonical_fallback_v1"}','{}','[]')`},
 		{"current artist result", "incoming_match_evaluation", `INSERT INTO incoming_match_evaluation
-			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,policy_version,provider_source_id,
+			(group_id,evaluation_revision,group_revision,groups_revision,grouping_epoch,provider_source_id,
 			 provider_id,provider_configuration_identity,target_run_id,fence_version,result_kind,calc_order,current_artist_input)
-			VALUES (?,'rev','group','groups',0,'policy',gen_random_uuid(),gen_random_uuid(),'config',
-			 gen_random_uuid(),3,'artist_current_v1',1,jsonb_build_object('active_group_revision','group',
+			VALUES (?,'rev','group','groups',0,gen_random_uuid(),gen_random_uuid(),'config',
+			 gen_random_uuid(),3,'artist_current_v1',1,jsonb_build_object('recovery',false,'active_group_revision','group',
 			 'target_sha256',repeat('0',64),'effective_graph_sha256',repeat('1',64),'release_ids','[]'::jsonb))`},
 		{"current fallback stage", "matching_fallback_stage_fact", `INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact)
 			VALUES (?,0,'{}')`},

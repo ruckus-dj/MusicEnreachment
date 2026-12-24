@@ -50,9 +50,9 @@ func insertUnquiescedMatchingRunTimestampFixture(t *testing.T, ctx context.Conte
 	}
 	if _, err := database.NewRaw(`INSERT INTO matching_run(
 			id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,
-			provider_source_id,provider_configuration_identity,policy_version,state,fence_version
-		) VALUES (?,?,?,?, '{}'::jsonb,0,0,?,?,?,'queued',2)`, runID, runID, "migration-test-"+runID.String(),
-		make([]byte, 32), sourceID, configuration, "migration-test-policy").Exec(ctx); err != nil {
+			provider_source_id,provider_configuration_identity,state,fence_version
+		) VALUES (?,?,?,?, '{}'::jsonb,0,0,?,?,'queued',2)`, runID, runID, "migration-test-"+runID.String(),
+		make([]byte, 32), sourceID, configuration).Exec(ctx); err != nil {
 		t.Fatalf("insert unquiesced version-2 matching run: %v", err)
 	}
 	return runID

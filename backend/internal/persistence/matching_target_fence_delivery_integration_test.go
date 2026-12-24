@@ -12,7 +12,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -370,7 +369,7 @@ func newAutomaticMatchingTargetFenceFixtureWithDatabase(t *testing.T, database *
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parentID},
 		Provider: persistence.MatchingProviderRequest{Operation: provider, Args: service.ProviderFetchOperationArgs{OperationID: providerOperationID}},
 		GroupID:  incoming.group.ID, ExpectedGroupRevision: incoming.group.Revision, GroupingEpoch: incoming.groupingEpoch,
-		PolicyVersion: matching.MatchingPolicyVersion, ArtistQueryPlanVersion: 1, QueryDescriptor: query,
+		ArtistQueryPlanVersion: 1, QueryDescriptor: query,
 		EventID: event.ID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	})
 	if err != nil || admitted.AlreadyAdmitted || admitted.Operation == nil {
@@ -405,14 +404,13 @@ func assertMatchingLayoutTargetEvidenceFences(t *testing.T, fixture automaticTar
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const policy = service.MatchingLayoutPolicyVersion
-	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(baseline, groupID, policy)
+	captures, threshold, err := persistence.DecodeMatchingLayoutTarget(baseline, groupID)
 	if err != nil || len(captures) == 0 || captures[0].CaptureAnalysisID == nil || threshold != 0.70 {
 		t.Fatalf("capture layout target baseline: captures=%d threshold=%v err=%v", len(captures), threshold, err)
 	}
 	checkBaseline := func() {
 		t.Helper()
-		ready, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, groupID, policy, baseline)
+		ready, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, groupID, baseline)
 		if err != nil || len(ready) != len(captures) {
 			t.Fatalf("baseline layout recheck: captures=%d err=%v", len(ready), err)
 		}
@@ -429,7 +427,7 @@ func assertMatchingLayoutTargetEvidenceFences(t *testing.T, fixture automaticTar
 		if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 			t.Fatalf("change %s: rows=%d err=%v", label, changed, err)
 		}
-		if _, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, groupID, policy, baseline); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		if _, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, groupID, baseline); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			t.Fatalf("%s-only change was not rejected: %v", label, err)
 		}
 		if inspect != nil {
@@ -454,11 +452,11 @@ func assertMatchingLayoutTargetEvidenceFences(t *testing.T, fixture automaticTar
 		t.Fatalf("encode tag encoding revision: %v", err)
 	}
 	checkChange("tag encoding", func() {
-		frozen, _, _, err := persistence.CaptureMatchingLayoutTargetTx(ctx, tx, groupID, policy)
+		frozen, _, _, err := persistence.CaptureMatchingLayoutTargetTx(ctx, tx, groupID)
 		if err != nil {
 			t.Fatal(err)
 		}
-		decoded, _, err := persistence.DecodeMatchingLayoutTarget(frozen, groupID, policy)
+		decoded, _, err := persistence.DecodeMatchingLayoutTarget(frozen, groupID)
 		if err != nil || len(decoded) != len(captures) {
 			t.Fatalf("decode layout evidence: members=%d err=%v", len(decoded), err)
 		}

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -27,7 +28,7 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 		"artist-credit":[{"name":"First","joinphrase":" & "},{"name":"Second"}],
 		"label-info":[{"catalog-number":"CAT-1"}],
 		"track-count":"misleading","normalized_tracks":[{},{}]}`)
-	headers, err := matchingCanonicalReleaseHeaders([]persistence.MatchingCanonicalEntity{entity})
+	headers, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{entity})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,7 +49,7 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 		{name: "explicit empty", fields: `{"title":"Title","normalized_tracks":[]}`, known: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			headers, err := matchingCanonicalReleaseHeaders([]persistence.MatchingCanonicalEntity{
+			headers, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{
 				canonicalShortlistEntity("release", id, tc.fields),
 			})
 			if err != nil {
@@ -64,7 +65,7 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 	}
 	for _, fields := range []string{`null`, `{}`, `{"title":42}`, `{"title":"X","normalized_tracks":null}`, `{"title":"X","normalized_tracks":[null]}`} {
 		t.Run("invalid "+fields, func(t *testing.T) {
-			_, err := matchingCanonicalReleaseHeaders([]persistence.MatchingCanonicalEntity{
+			_, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{
 				canonicalShortlistEntity("release", id, fields),
 			})
 			if err == nil {
@@ -79,7 +80,7 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 	} {
 		invalid := entity
 		mutate(&invalid)
-		if _, err := matchingCanonicalReleaseHeaders([]persistence.MatchingCanonicalEntity{invalid}); err == nil {
+		if _, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{invalid}); err == nil {
 			t.Fatalf("expected invalid reference error for %+v", invalid.Ref)
 		}
 	}
@@ -88,13 +89,13 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 func TestMatchingCanonicalArtistName(t *testing.T) {
 	id := "00000000-0000-0000-0000-000000000001"
 	entity := canonicalShortlistEntity("artist", id, `{"name":"Direct artist"}`)
-	name, err := matchingCanonicalArtistName(entity)
+	name, err := mbcatalog.ArtistName(entity)
 	if err != nil || name != "Direct artist" {
 		t.Fatalf("name = %q, err = %v", name, err)
 	}
 	for _, fields := range []string{`{}`, `{"name":""}`, `{"name":null}`, `{"name":42}`} {
 		t.Run(fields, func(t *testing.T) {
-			_, err := matchingCanonicalArtistName(canonicalShortlistEntity("artist", id, fields))
+			_, err := mbcatalog.ArtistName(canonicalShortlistEntity("artist", id, fields))
 			if err == nil {
 				t.Fatal("expected invalid card error")
 			}
@@ -103,17 +104,23 @@ func TestMatchingCanonicalArtistName(t *testing.T) {
 }
 
 func TestMatchingCanonicalShortlistUsesFullSetAndCount(t *testing.T) {
+	var browse persistence.ArtistDiscographySnapshot
 	entities := make([]persistence.MatchingCanonicalEntity, 0, 11)
 	for i := 1; i <= 11; i++ {
+		count := 2
 		tracks := `[{},{}]`
 		if i == 11 {
+			count = 1
 			tracks = `[{}]`
 		}
 		entities = append(entities, canonicalShortlistEntity("release",
 			fmt.Sprintf("00000000-0000-0000-0000-%012d", i),
 			fmt.Sprintf(`{"title":"Album","normalized_tracks":%s}`, tracks)))
+		id := entities[i-1].Ref.MBID
+		browse.ReleaseKeys = append(browse.ReleaseKeys, id)
+		browse.ReleaseHints = append(browse.ReleaseHints, persistence.ArtistDiscographyReleaseHint{ReleaseID: id, Title: "Album", TrackCount: &count})
 	}
-	headers, err := matchingCanonicalReleaseHeaders(entities)
+	headers, err := mbcatalog.CanonicalHeaders(entities)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +141,14 @@ func TestMatchingCanonicalShortlistUsesFullSetAndCount(t *testing.T) {
 	}
 	if !slices.Equal(ranked, expected) {
 		t.Fatalf("shortlist = %v, want %v", ranked, expected)
+	}
+	browseHeaders, err := mbcatalog.DiscographyHeaders(&browse)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fromBrowse, err := RankMatchingReleaseShortlist(captured, browseHeaders)
+	if err != nil || !slices.Equal(fromBrowse, expected) {
+		t.Fatalf("discography shortlist = %v, err = %v, want %v", fromBrowse, err, expected)
 	}
 	slices.Reverse(headers)
 	reversed, err := RankMatchingReleaseShortlist(captured, headers)

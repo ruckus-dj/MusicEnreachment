@@ -1,31 +1,33 @@
 package service
 
 import (
-	"context"
 	"strings"
 
-	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// MatchingLocalSelectionRepository reads headers and shortlisted release layouts
-// in one read-only snapshot.
-type MatchingLocalSelectionRepository interface {
-	ReadMatchingLocalSelection(context.Context, func([]persistence.MatchingLocalSelectionHeader) ([]uuid.UUID, error)) (persistence.MatchingLocalSelection, error)
-}
+type localCatalogProvider = domain.CatalogProvider[persistence.MatchingAcquisitionCapturedMember, catalogdb.MatchingRelease, domain.LocalSelectionEvidence]
 
-// MatchingLocalCatalogSnapshotService maps the read-only Local persistence
-// adapter onto matching retrieval types. It never applies a layout or writes.
 type MatchingLocalCatalogSnapshotService struct {
-	repository MatchingLocalSelectionRepository
+	provider localCatalogProvider
 }
 
-// NewMatchingLocalCatalogSnapshotService wires the read-only Local adapter.
-func NewMatchingLocalCatalogSnapshotService(repository MatchingLocalSelectionRepository) *MatchingLocalCatalogSnapshotService {
-	return &MatchingLocalCatalogSnapshotService{repository: repository}
+func NewMatchingLocalCatalogSnapshotService(provider localCatalogProvider) *MatchingLocalCatalogSnapshotService {
+	return &MatchingLocalCatalogSnapshotService{provider: provider}
 }
 
-func localShortlistHeader(header persistence.MatchingLocalSelectionHeader) MatchingReleaseHeader {
+// RankLocalHeaders adapts Local headers to the shared pure shortlist policy.
+func RankLocalHeaders(members []persistence.MatchingAcquisitionCapturedMember, headers []catalogdb.MatchingLocalSelectionHeader) ([]string, error) {
+	rankHeaders := make([]MatchingReleaseHeader, 0, len(headers))
+	for _, header := range headers {
+		rankHeaders = append(rankHeaders, localShortlistHeader(header))
+	}
+	return RankMatchingReleaseShortlist(members, rankHeaders)
+}
+
+func localShortlistHeader(header catalogdb.MatchingLocalSelectionHeader) MatchingReleaseHeader {
 	credits := make([]string, 0, len(header.Credits))
 	positionCount := header.PositionCount
 	var caption strings.Builder

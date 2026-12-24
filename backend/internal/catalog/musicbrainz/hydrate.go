@@ -1,4 +1,4 @@
-package service
+package catalog
 
 import (
 	"context"
@@ -11,34 +11,34 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// hydrateRecoveryShortlist fills the selected layouts and their direct
+// HydrateShortlist fills the selected layouts and their direct
 // recording cards in the same provider scope used for discovery.
-func (service *ProviderFetchService) hydrateRecoveryShortlist(
+func (service *Catalog) HydrateShortlist(
 	ctx context.Context,
-	scope *matchingLocalRecheckProviderScope,
+	scope *Scope,
 	ids []string,
 ) (persistence.ProviderMatchingSnapshot, error) {
-	if len(ids) == 0 || len(ids) > MatchingReleaseShortlistLimit {
+	if len(ids) == 0 || len(ids) > persistence.MatchingReleaseShortlistLimit {
 		return persistence.ProviderMatchingSnapshot{}, fmt.Errorf("%w: recovery shortlist must contain 1 to %d releases",
-			ErrMatchingLocalRecheckMusicBrainzIncomplete, MatchingReleaseShortlistLimit)
+			ErrIncomplete, persistence.MatchingReleaseShortlistLimit)
 	}
 	return service.hydrateRecoveryUniverse(ctx, scope, ids)
 }
 
 // hydrateRecoveryUniverse hydrates each distinct release and its required
 // recording cards. The discovery query limit does not bound the release set.
-func (service *ProviderFetchService) hydrateRecoveryUniverse(
+func (service *Catalog) hydrateRecoveryUniverse(
 	ctx context.Context,
-	scope *matchingLocalRecheckProviderScope,
+	scope *Scope,
 	ids []string,
 ) (persistence.ProviderMatchingSnapshot, error) {
 	var empty persistence.ProviderMatchingSnapshot
 	if len(ids) == 0 {
-		return empty, fmt.Errorf("%w: recovery universe has no releases", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		return empty, fmt.Errorf("%w: recovery universe has no releases", ErrIncomplete)
 	}
 	if scope == nil || scope.Config.Identity != scope.Source.ConfigurationIdentity ||
-		musicBrainzEndpoint(scope.Config) != scope.Source.Endpoint {
-		return empty, errMatchingLocalRecheckProviderChanged
+		scope.Source.Endpoint != Endpoint(scope.Config) {
+		return empty, ErrSourceChanged
 	}
 	canonicalScope := persistence.MatchingCanonicalScope{
 		ProviderSourceID: scope.Source.ID, ConfigurationIdentity: scope.Source.ConfigurationIdentity,
@@ -49,19 +49,19 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 	for _, id := range ids {
 		parsed, err := uuid.Parse(id)
 		if err != nil || parsed == uuid.Nil || parsed.String() != id || seen[id] {
-			return empty, fmt.Errorf("%w: invalid or duplicate recovery release identity", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+			return empty, fmt.Errorf("%w: invalid or duplicate recovery release identity", ErrIncomplete)
 		}
 		seen[id] = true
 		releaseKeys = append(releaseKeys, persistence.MatchingCanonicalKey{Kind: "release", MBID: id})
 		cacheKeys = append(cacheKeys, "release-lookup:"+id)
 	}
-	releases, err := service.cache.ReadCanonicalMatchingData(ctx, canonicalScope, releaseKeys, nil)
+	releases, err := service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, releaseKeys, nil)
 	if err != nil {
 		return empty, fmt.Errorf("read canonical recovery releases: %w", err)
 	}
 	for i, key := range releaseKeys {
-		if !slices.Contains(releases.Missing, key) {
-			response, err := service.cache.GetCurrentCachedResponse(ctx, scope.Source.ID, cacheKeys[i], scope.Config.Identity)
+		if (!service.force || service.refreshed[key.MBID]) && !slices.Contains(releases.Missing, key) {
+			response, err := service.Cache.GetCurrentCachedResponse(ctx, scope.Source.ID, cacheKeys[i], scope.Config.Identity)
 			if err != nil {
 				return empty, fmt.Errorf("read recovery release lookup %s: %w", key.MBID, err)
 			}
@@ -76,25 +76,25 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 
 	// Use only the selected layouts to discover required IDs. This preliminary
 	// read does not supply scoring evidence: some direct cards may still be missing.
-	layout, err := service.cache.GetMusicBrainzMatchingSnapshot(ctx, scope.Source.Endpoint, scope.Config.Identity, ids, nil)
+	layout, err := service.Cache.GetMusicBrainzMatchingSnapshot(ctx, scope.Source.Endpoint, scope.Config.Identity, ids, nil)
 	if err != nil {
 		return empty, fmt.Errorf("read recovery release layouts: %w", err)
 	}
 	if layout.Source.ID != scope.Source.ID || layout.Source.ProviderID != scope.Source.ProviderID {
-		return empty, errMatchingLocalRecheckProviderChanged
+		return empty, ErrSourceChanged
 	}
 	if err := validateLocalRecheckShortlist(layout, ids); err != nil {
 		return empty, err
 	}
 	recordingIDs, err := persistence.MatchingRequiredRecordingIDs(layout.Releases)
 	if err != nil {
-		return empty, fmt.Errorf("%w: derive recovery recordings: %w", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+		return empty, fmt.Errorf("%w: derive recovery recordings: %w", ErrIncomplete, err)
 	}
 	recordingKeys := make([]persistence.MatchingCanonicalKey, 0, len(recordingIDs))
 	for _, id := range recordingIDs {
 		recordingKeys = append(recordingKeys, persistence.MatchingCanonicalKey{Kind: "recording", MBID: id})
 	}
-	recordings, err := service.cache.ReadCanonicalMatchingData(ctx, canonicalScope, recordingKeys, nil)
+	recordings, err := service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, recordingKeys, nil)
 	if err != nil {
 		return empty, fmt.Errorf("read canonical recovery recordings: %w", err)
 	}
@@ -106,7 +106,7 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 		var evidence map[string]json.RawMessage
 		if err := json.Unmarshal(entity.FieldEvidence, &evidence); err != nil {
 			return empty, fmt.Errorf("%w: read recovery recording %s evidence: %w",
-				ErrMatchingLocalRecheckMusicBrainzIncomplete, entity.ProviderKey, err)
+				ErrIncomplete, entity.ProviderKey, err)
 		}
 		_, direct[entity.ProviderKey] = evidence[persistence.DirectRecordingLookupEvidence]
 	}
@@ -115,7 +115,7 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 		missing[key] = true
 	}
 	for _, key := range recordingKeys {
-		if direct[key.MBID] && !missing[key] {
+		if !service.force && direct[key.MBID] && !missing[key] {
 			continue
 		}
 		if err := service.fetchRecoveryCard(ctx, scope, key); err != nil {
@@ -123,14 +123,14 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 		}
 	}
 
-	snapshot, err := service.cache.GetCanonicalMusicBrainzMatchingSnapshot(
+	snapshot, err := service.Cache.GetCanonicalMusicBrainzMatchingSnapshot(
 		ctx, scope.Source.Endpoint, scope.Config.Identity, ids, cacheKeys,
 	)
 	if err != nil {
-		return empty, fmt.Errorf("%w: read canonical recovery snapshot: %w", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+		return empty, fmt.Errorf("%w: read canonical recovery snapshot: %w", ErrIncomplete, err)
 	}
 	if snapshot.Source.ID != scope.Source.ID || snapshot.Source.ProviderID != scope.Source.ProviderID {
-		return empty, errMatchingLocalRecheckProviderChanged
+		return empty, ErrSourceChanged
 	}
 	if err := validateLocalRecheckShortlist(snapshot, ids); err != nil {
 		return empty, err
@@ -138,23 +138,26 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 	for i, key := range cacheKeys {
 		response := snapshot.Responses[key]
 		if response == nil || musicbrainz.ValidateLookupPayload("release", ids[i], response.Payload) != nil {
-			return empty, fmt.Errorf("%w: missing or invalid accepted response %q", ErrMatchingLocalRecheckMusicBrainzIncomplete, key)
+			return empty, fmt.Errorf("%w: missing or invalid accepted response %q", ErrIncomplete, key)
 		}
 	}
 	finalIDs, err := persistence.MatchingRequiredRecordingIDs(snapshot.Releases)
 	if err != nil || !slices.Equal(recordingIDs, finalIDs) {
-		return empty, fmt.Errorf("%w: required recovery recordings changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		return empty, fmt.Errorf("%w: required recovery recordings changed", ErrIncomplete)
 	}
 
+	if err := requireRecordingCards(snapshot); err != nil {
+		return empty, err
+	}
 	// The canonical snapshot can represent absent optional entities. Require all
 	// selected releases and recordings to be usable at the captured revisions.
 	keys := append(releaseKeys, recordingKeys...)
-	data, err := service.cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
+	data, err := service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
 	if err != nil {
 		return empty, fmt.Errorf("verify canonical recovery cards: %w", err)
 	}
-	if len(data.Missing) != 0 || !matchingLocalCanonicalRefsCompatible(&data.Dependencies, snapshot.CanonicalDependencies) {
-		return empty, fmt.Errorf("%w: canonical recovery cards are missing or changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	if len(data.Missing) != 0 || !Compatible(&data.Dependencies, snapshot.CanonicalDependencies) {
+		return empty, fmt.Errorf("%w: canonical recovery cards are missing or changed", ErrIncomplete)
 	}
 	// The snapshot reader initializes score entries even for lookup keys.
 	// Recovery uses ranks for discovery, not search scores for scoring.
@@ -162,28 +165,34 @@ func (service *ProviderFetchService) hydrateRecoveryUniverse(
 	return snapshot, nil
 }
 
-func (service *ProviderFetchService) fetchRecoveryCard(
-	ctx context.Context, scope *matchingLocalRecheckProviderScope, key persistence.MatchingCanonicalKey,
+func (service *Catalog) fetchRecoveryCard(
+	ctx context.Context, scope *Scope, key persistence.MatchingCanonicalKey,
 ) error {
-	_, err := fetchProviderResponseForConfig(
-		service, ctx, scope.Config, scope.Source, key.Kind+"-lookup:"+key.MBID,
-		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
-			lookup := provider.LookupRelease
-			normalize := NormalizeMusicBrainzReleaseLookup
-			if key.Kind == "recording" {
-				lookup = provider.LookupRecording
-				normalize = NormalizeMusicBrainzRecordingLookup
-			}
-			result, err := lookup(ctx, key.MBID)
-			if err != nil {
-				return result, persistence.ProviderGraph{}, nil, "", err
-			}
-			graph, err := normalize(result)
-			return result, graph, result.Raw, "", err
-		},
-	)
+	_, err := service.Transport.Lookup(ctx, scope, key.Kind, key.MBID, service.force)
 	if err != nil {
 		return fmt.Errorf("look up recovery %s %s: %w", key.Kind, key.MBID, err)
+	}
+	return nil
+}
+
+// A canonical projection may describe absent recordings. Matching requires
+// every recording on the selected tracklists to be present in that projection.
+func requireRecordingCards(snapshot persistence.ProviderMatchingSnapshot) error {
+	if snapshot.CanonicalDependencies == nil {
+		return ErrIncomplete
+	}
+	present := make(map[string]bool)
+	for _, ref := range snapshot.CanonicalDependencies.Entities {
+		if ref.Kind == "recording" && !ref.Absent && ref.ContentRevision > 0 {
+			present[ref.MBID] = true
+		}
+	}
+	for _, release := range snapshot.Releases {
+		for _, track := range release.Tracks {
+			if !present[track.RecordingProviderKey] {
+				return fmt.Errorf("%w: missing direct recording %q", ErrIncomplete, track.RecordingProviderKey)
+			}
+		}
 	}
 	return nil
 }

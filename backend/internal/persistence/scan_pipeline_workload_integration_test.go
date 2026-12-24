@@ -34,8 +34,8 @@ func TestScanPipelineAttemptSnapshotMixedMatchingWorkload(t *testing.T) {
 		run, group := uuid.New(), uuid.New()
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES(?,'matching_evaluation_v1','running',?,'{}')`, run, state)
 		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-			VALUES(?,?,?,?,'{}',1,1,?,'test','test',?)`, run, run, run.String(), make([]byte, 32), source, state)
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+			VALUES(?,?,?,?,'{}',1,1,?,'test',?)`, run, run, run.String(), make([]byte, 32), source, state)
 		exec(`INSERT INTO scan_pipeline_match_request VALUES(?,?,?,1,false)`, scan.ScanID, attempt, group)
 		exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
 			VALUES(?,1,?,clock_timestamp())`, group, run)

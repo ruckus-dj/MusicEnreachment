@@ -145,7 +145,7 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 	}
 	if err := db.NewRaw(`UPDATE publication_automatic_album SET scope=?::jsonb,
 		output_epoch=(SELECT output_epoch FROM publication_namespace_state WHERE singleton), local_layout=jsonb_build_object(
-		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+		'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":"0.7"}'::jsonb,
 		'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb) WHERE apply_operation_id=?
 		RETURNING output_epoch,local_layout`, string(encoded), applyID).Scan(ctx, &request.OutputEpoch, &request.LocalLayout); err != nil {
 		t.Fatal(err)

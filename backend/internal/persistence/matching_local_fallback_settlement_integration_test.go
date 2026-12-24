@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -140,12 +141,12 @@ func prepareAutomaticLocalFallbackSettlement(t *testing.T) (*automaticArtistRevi
 		t.Fatalf("read admitted target generation: generation=%d err=%v", admitted, err)
 	}
 	target, err := persistence.NewIncomingMatchCandidateRepository(run.db).
-		CaptureMatchingLayoutTarget(run.ctx, groupID, persistence.MatchingLayoutPolicyVersion)
+		CaptureMatchingLayoutTarget(run.ctx, groupID)
 	if err != nil || len(target.Evidence) == 0 || len(target.Captures) == 0 {
 		t.Fatalf("capture fallback layout target: captures=%d err=%v", len(target.Captures), err)
 	}
 	selection, err := persistence.NewMatchingLocalCatalogRepository(run.db).ReadMatchingLocalSelection(run.ctx,
-		func(headers []persistence.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+		func(headers []catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
 			if len(headers) != 0 {
 				t.Fatalf("fixture Local catalog is not empty: %d headers", len(headers))
 			}

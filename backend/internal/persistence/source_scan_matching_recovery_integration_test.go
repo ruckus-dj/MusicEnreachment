@@ -105,8 +105,8 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
 			VALUES(?,'matching_evaluation_v1','queued','waiting_provider','{}')`, operationID)
 		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version)
-			VALUES(?,?,?,?,?::jsonb,1,1,?,?,'matching-rapidfuzz-v1','queued',2)`,
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version)
+			VALUES(?,?,?,?,?::jsonb,1,1,?,?,'queued',2)`,
 			runID, operationID, runID.String(), make([]byte, 32), fmt.Sprintf(`{"mode":%q}`, f.mode), sourceID, f.capturedConfig)
 		exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation,reconciliation_generation)
 			VALUES(?,?,?,1,1)`, runID, f.id, f.name)

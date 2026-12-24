@@ -70,7 +70,7 @@ func provisionSQL(identitySQL string) string {
 
 // InsertProvisionedSQL is used with ProvisionEntity when the caller nests
 // the binding DML in a larger statement (for example, catalog edge capture).
-// candidates returns provider ID, entity ID, local ID, method and policy version.
+// candidates returns provider ID, entity ID, local ID, method and decision origin.
 // Both candidates and the optional ON CONFLICT suffix must be trusted SQL.
 func InsertProvisionedSQL(kind, candidates, suffix string) string {
 	return insertBindingSQL(kind, candidates, suffix, false)
@@ -78,10 +78,10 @@ func InsertProvisionedSQL(kind, candidates, suffix string) string {
 
 func insertBindingSQL(kind, candidates, suffix string, provision bool) string {
 	b := table(kind)
-	return insertSQL(b, `WITH binding_input(provider_id,entity_id,local_id,method,policy_version) AS (`+candidates+`),
+	return insertSQL(b, `WITH binding_input(provider_id,entity_id,local_id,method,decision_origin) AS (`+candidates+`),
 		binding_destination AS (
 			SELECT i.provider_id::uuid AS provider_id,i.entity_id::uuid AS entity_id,i.local_id::uuid AS local_id,
-				i.method::text AS method,i.policy_version::text AS policy_version,r.binding_provider_key`+b.releaseDerived+`
+				i.method::text AS method,i.decision_origin::text AS decision_origin,r.binding_provider_key`+b.releaseDerived+`
 			FROM binding_input i LEFT JOIN `+b.registryJoin+` ON (`+b.registryAlias()+`.provider_id,`+b.registryAlias()+`.id)=(i.provider_id::uuid,i.entity_id::uuid)
 		)`, suffix, provision)
 }
@@ -95,8 +95,8 @@ func insertSQL(b bindingTable, destination, suffix string, provision bool) strin
 		destination += b.provisionDestinationSQL()
 	}
 	return destination + `
-		INSERT INTO provider_local_` + b.kind + `(provider_id,provider_` + b.kind + `_id,local_` + b.kind + `_id,method,policy_version,binding_provider_key` + b.releaseColumn + `)
-		SELECT provider_id,entity_id,local_id,method,policy_version,binding_provider_key` + b.releaseSelect + `
+		INSERT INTO provider_local_` + b.kind + `(provider_id,provider_` + b.kind + `_id,local_` + b.kind + `_id,method,decision_origin,binding_provider_key` + b.releaseColumn + `)
+		SELECT provider_id,entity_id,local_id,method,decision_origin,binding_provider_key` + b.releaseSelect + `
 		FROM binding_destination ` + suffix
 }
 

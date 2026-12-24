@@ -12,7 +12,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-func TestLocalAutomaticPolicyRejectsUnicodeWhitespace(t *testing.T) {
+func TestLocalAutomaticDecisionRejectsUnknownOrigin(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigrated(t)
 	ctx := context.Background()
@@ -43,16 +43,16 @@ func TestLocalAutomaticPolicyRejectsUnicodeWhitespace(t *testing.T) {
 		{"track_source", "", uuid.New(), uuid.New()},
 	} {
 		t.Run(table.name, func(t *testing.T) {
-			query := `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version)
+			query := `INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin)
 				VALUES (?,?,?,'automatic',?)`
 			if table.kind != "" {
 				query = testpostgres.BindingSQL(table.kind, `VALUES (?,?,?,'automatic',?)`)
 			}
-			for _, policy := range []string{"\r", "\t\n\v\f\r ", "\u0085\u00a0\u2003\u2028\u3000"} {
-				_, err := database.ExecContext(ctx, query, table.providerID, table.registryID, uuid.New(), policy)
+			for _, origin := range []string{"unknown", "", "   ", "\t\n", "\u00a0", "\u2003", " matching "} {
+				_, err := database.ExecContext(ctx, query, table.providerID, table.registryID, uuid.New(), origin)
 				var databaseError *pgconn.PgError
 				if !errors.As(err, &databaseError) || databaseError.Code != "23514" || databaseError.ConstraintName != table.name+"_check" {
-					t.Fatalf("whitespace policy %q returned %v, want the policy CHECK violation (not an unrelated FK failure)", policy, err)
+					t.Fatalf("invalid origin %q returned %v, want the origin CHECK violation (not an unrelated FK failure)", origin, err)
 				}
 			}
 		})

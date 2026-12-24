@@ -217,7 +217,7 @@ func Run(ctx context.Context, config Config) error {
 	publicationCoordinator := publication.NewCoordinator()
 	outputReset := service.NewOutputReset(setupManagerRepository, settings.NewResetFilesystem(), []string{"analysis", "publication", "checks", "media"}).WithPublicationCoordinator(publicationCoordinator)
 	musicBrainzGate := musicbrainz.NewPublicRateGate()
-	selfHostedPool := providerpool.New(load.MusicBrainzSelfHostedConcurrency, 0)
+	selfHostedPool := providerpool.New(musicbrainz.SelfHostedHTTPLimit(load.MusicBrainzSelfHostedConcurrency), 0)
 	governedHTTPClient := musicbrainz.NewGovernedHTTPClientWithSelfHostedPool(musicBrainzGate, selfHostedPool)
 	connectivityChecker := musicbrainz.NewClientWithHTTPClient(governedHTTPClient)
 	acoustIDHTTPClient := &http.Client{Transport: acoustid.NewPublicTransport(nil), Timeout: acoustid.RequestTimeout}
@@ -336,7 +336,10 @@ func Run(ctx context.Context, config Config) error {
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
-	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(persistence.NewMatchingLocalCatalogRepository(db))
+	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(local.Catalog[persistence.MatchingAcquisitionCapturedMember]{
+		Repository: persistence.NewMatchingLocalCatalogRepository(db),
+		Rank:       service.RankLocalHeaders,
+	})
 	incomingMatchingReconciliation.WithLocalFallback(localRecheckRepository, localFallbackCatalog)
 	localRecheck := service.NewMatchingLocalRecheckService(localRecheckRepository, providerFetch).WithPublicationAdmission(libraryPublications, riverSlot)
 	localRecheckWorker := jobs.NewMatchingLocalRecheckDueWorker(localRecheck)
@@ -469,7 +472,7 @@ func Run(ctx context.Context, config Config) error {
 	})
 	registry.SetBackgroundLoadObserver(func(next settings.BackgroundLoadSettings) {
 		tools.SetHeavySubprocessLimit(next.SubprocessLimit)
-		selfHostedPool.SetLimit(next.MusicBrainzSelfHostedConcurrency)
+		selfHostedPool.SetLimit(musicbrainz.SelfHostedHTTPLimit(next.MusicBrainzSelfHostedConcurrency))
 		queueLimits.ApplyBackgroundLoad(next.QueueWorkers, next.MusicBrainzSelfHostedConcurrency)
 	})
 	riverClient, riverListenerPool, err := jobs.PrepareWithWorkerLimits(

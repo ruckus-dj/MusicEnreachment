@@ -74,7 +74,7 @@ func materializeFrozenManualArtistCredits(ctx context.Context, tx bun.Tx, provid
 			}
 			metadata, err := encodeMatchedArtistMetadata(map[string]any{"manual_matching": map[string]any{
 				"source_id": sourceID, "provider_id": providerID, "provider_artist_id": providerArtistID,
-				"projection_revision": projectionRevision, "policy_version": nil,
+				"projection_revision": projectionRevision, "decision_origin": nil,
 				"source_entity_id": sourceKey, "field_evidence": map[string]catalogdb.FieldEvidence{field: evidence},
 				"name_source": field, "provider_fields_reference": map[string]any{
 					"entity_kind": sourceKind, "provider_key": sourceKey, "fields": []string{field},

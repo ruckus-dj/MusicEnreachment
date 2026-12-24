@@ -49,8 +49,8 @@ func transitionDependencyFixture(t *testing.T, f m014Fixture, ticket persistence
 		{`UPDATE operation SET input_snapshot='{"schema_version":1,"ttl_refresh":true}' WHERE id=?`, []any{fence.OperationID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES(?,'matching_evaluation_v1','running','waiting_provider','{}')`, []any{parent}},
 		{`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-			VALUES(?,?,?,?,'{}',1,1,?,'m014','test','waiting_provider')`, []any{parent, parent, parent.String(), make([]byte, 32), f.source.ID}},
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+			VALUES(?,?,?,?,'{}',1,1,?,'m014','waiting_provider')`, []any{parent, parent, parent.String(), make([]byte, 32), f.source.ID}},
 		{`INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES(?,?,?)`, []any{parent, fence.OperationID, ticket.CacheKey}},
 	} {
 		if _, err := f.db.ExecContext(t.Context(), query.sql, query.args...); err != nil {

@@ -3,11 +3,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -33,7 +35,7 @@ type CurrentFallbackLayout struct {
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
-		Layout: MatchingLayoutStage{PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: input.Target.PairThreshold,
+		Layout: MatchingLayoutStage{PairThreshold: input.Target.PairThreshold,
 			Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}},
 	}
 	if err := ctx.Err(); err != nil {
@@ -43,48 +45,17 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 		return result, nil
 	}
 
-	keys := make([]string, 0)
-	releases := make([]catalogdb.MatchingRelease, 0)
-	releaseIndex := make(map[string]int)
-	firstStage := make(map[string]int)
-	for _, stage := range input.Stages {
-		stageKeys := stage.Fact.Result.ReleaseIDs
-		expected := make(map[string]bool, len(stageKeys))
-		for _, key := range stageKeys {
-			if expected[key] {
-				return result, fmt.Errorf("repeated fallback stage release %q", key)
-			}
-			expected[key] = true
-		}
-		for _, release := range stage.Projection.Releases {
-			key := release.ProviderKey
-			if !expected[key] {
-				return result, fmt.Errorf("unexpected or repeated hydrated fallback stage release %q", key)
-			}
-			delete(expected, key)
-			if !release.Complete {
-				result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
-				result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
-				return result, nil
-			}
-			if index, exists := releaseIndex[key]; exists {
-				if release.ID != releases[index].ID {
-					return result, fmt.Errorf("inconsistent hydrated fallback release identity %q", key)
-				}
-				firstStage[key] = min(firstStage[key], stage.Index)
-				continue
-			}
-			releaseIndex[key] = len(releases)
-			firstStage[key] = stage.Index
-			keys = append(keys, key)
-			releases = append(releases, release)
-		}
-		if len(expected) != 0 {
-			result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
-			result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
-			return result, nil
-		}
+	provider := mbcatalog.Catalog{Stages: input.Stages}
+	candidates, err := runCatalog(ctx, provider, persistence.MatchingMembersFromCaptures(input.Target.ScoringCaptures), domain.CacheOnly)
+	if errors.Is(err, mbcatalog.ErrCacheMiss) {
+		result.Layout.Decision.Status = MatchingLayoutSelectionIndeterminate
+		result.Layout.Decision.Reason = "a fallback edition has no complete hydrated tracklist"
+		return result, nil
 	}
+	if err != nil {
+		return result, err
+	}
+	keys, releases, firstStage := candidates.Shortlist, candidates.Snapshot.Releases, candidates.FirstStage
 	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
 	layout, err := calculateMatchingLayoutUniverse(
 		ctx, captures, keys, releases, threshold,
@@ -147,7 +118,7 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 	}
 	core := matchingLayoutReviewCore(selected, nil, layout)
 	decision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: input.Target.GroupID, PolicyVersion: matching.MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: input.Target.GroupID,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
 	}
 	if layout.ProviderReleaseID != nil {

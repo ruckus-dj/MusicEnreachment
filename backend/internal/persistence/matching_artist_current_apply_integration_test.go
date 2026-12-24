@@ -98,7 +98,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		t.Fatal(err)
 	}
 	decision := service.MatchingEvaluationDecision{
-		Version: 1, GroupID: fixture.group.ID, PolicyVersion: evaluation.PolicyVersion, Outcome: service.MatchingDecisionOutcomeUnique, SplitLeftovers: split,
+		Version: 1, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique, SplitLeftovers: split,
 		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: fixture.releaseKeys[0]},
 		Assignments: []service.MatchingDecisionAssignment{
 			{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1},
@@ -119,9 +119,9 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,'{}',?,?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
-		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion)
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}',?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
+		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity)
 	input, err := json.Marshal(persistence.CurrentArtistInputV1{
 		ReleaseIDs: fixture.releaseKeys, ActiveGroupRevision: fixture.group.Revision,
 		TargetSHA256: strings.Repeat("a", 64), EffectiveGraphSHA256: strings.Repeat("b", 64),
@@ -154,10 +154,10 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		exec(`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,policy_version,
+		exec(`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,
 			provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,
 			evaluation_revision,evaluation_evidence,fence_version,target_run_id,result_kind,calc_order,current_artist_input)
-			SELECT ?,'second-group',groups_revision,grouping_epoch,policy_version,provider_source_id,provider_id,
+			SELECT ?,'second-group',groups_revision,grouping_epoch,provider_source_id,provider_id,
 			provider_configuration_identity,provider_namespace,provider_endpoint,'second-evaluation',?::jsonb,
 			fence_version,target_run_id,result_kind,nextval('incoming_match_calculation_start_seq'),
 			jsonb_set(current_artist_input,'{active_group_revision}','"second-group"'::jsonb)
@@ -207,39 +207,44 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	}
 	exec(`DELETE FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, fixture.releaseKeys[1])
 	exec(`UPDATE incoming_group SET revision='refreshed-revision' WHERE id=?`, fixture.group.ID)
-	apply := func(revision string) error {
-		return repository.ApplyCurrentMatchingEvaluation(ctx, fixture.group.ID, revision)
+	mode := persistence.MatchingArtistCurrentResultKind
+	if fallback {
+		mode = persistence.MatchingFallbackCurrentResultKind
 	}
-	requireConflict := func(err error) {
+	applyCtx := ctx
+	apply := func(revision string) (string, error) {
+		return setup.MaterializeCurrentArtistOperationForTest(applyCtx, runID, fixture.group.ID, mode, revision)
+	}
+	requireReview := func(outcome string, err error) {
 		t.Helper()
-		if !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			t.Fatalf("want conflict, got %v", err)
+		if err != nil || outcome != "review_required" {
+			t.Fatalf("want review_required, got %q, %v", outcome, err)
 		}
 		var count int
 		if err := db.NewRaw(`SELECT count(*) FROM provider_local_release WHERE provider_id=?`, fixture.provider).Scan(ctx, &count); err != nil || count != 0 {
 			t.Fatalf("obsolete apply wrote releases: %d %v", count, err)
 		}
 	}
-	requireConflict(apply("obsolete-result"))
+	requireReview(apply("obsolete-result"))
 	if fallback {
 		// The selected MBID is still in the manual terminal inventory, but not
 		// an automatic choice in any stage except its exact scored rank scope.
 		fallbackInput.ScoredStages[0].RankedReleaseIDs = fixture.releaseKeys[1:]
 		setFallbackInput()
-		requireConflict(apply(header.EvaluationRevision))
+		requireReview(apply(header.EvaluationRevision))
 		fallbackInput.ScoredStages[0].RankedReleaseIDs = fixture.releaseKeys
 		setFallbackInput()
 	}
 	// A genuinely newer persisted result must survive an old apply attempt.
 	exec(`UPDATE incoming_match_evaluation SET evaluation_revision='newer-result' WHERE group_id=?`, fixture.group.ID)
-	requireConflict(apply(header.EvaluationRevision))
+	requireReview(apply(header.EvaluationRevision))
 	var revision string
 	if err := db.NewRaw(`SELECT evaluation_revision FROM incoming_match_evaluation WHERE group_id=?`, fixture.group.ID).Scan(ctx, &revision); err != nil || revision != "newer-result" {
 		t.Fatalf("newer result was overwritten: revision=%q err=%v", revision, err)
 	}
 	exec(`UPDATE incoming_match_evaluation SET evaluation_revision=? WHERE group_id=?`, header.EvaluationRevision, fixture.group.ID)
 	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, fixture.group.ID)
-	requireConflict(apply(header.EvaluationRevision))
+	requireReview(apply(header.EvaluationRevision))
 	// A revision-only change before apply start does not invalidate the current
 	// automatic authority. Its lock is held from the new read through commit.
 	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, fixture.group.ID)
@@ -252,7 +257,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	manualTrack, manualSource := uuid.New(), uuid.New()
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'Competing manual track')`, manualTrack)
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, manualSource, manualTrack, linkedVariant)
-	requireConflict(apply(header.EvaluationRevision))
+	requireReview(apply(header.EvaluationRevision))
 	var stillManual bool
 	if err := db.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_source WHERE id=? AND track_id=? AND media_variant_id=? AND decision_method='manual')`,
 		manualSource, manualTrack, linkedVariant).Scan(ctx, &stillManual); err != nil || !stillManual {
@@ -261,7 +266,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	exec(`DELETE FROM track_source WHERE id=?`, manualSource)
 	exec(`DELETE FROM local_track WHERE id=?`, manualTrack)
 	exec(`UPDATE incoming_group_member SET ready=false WHERE group_id=? AND variant_id=?`, fixture.group.ID, fixture.memberA)
-	requireConflict(apply(header.EvaluationRevision))
+	requireReview(apply(header.EvaluationRevision))
 	exec(`UPDATE incoming_group_member SET ready=true WHERE group_id=? AND variant_id=?`, fixture.group.ID, fixture.memberA)
 	setSecondPosition := func(position int) {
 		exec(`UPDATE provider_source_release_track SET position=? WHERE provider_source_id=? AND track_id=?`, position, fixture.source, secondTrack)
@@ -269,7 +274,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, position, fixture.source, fixture.releaseKeys[0])
 	}
 	setSecondPosition(2)
-	requireConflict(apply(header.EvaluationRevision))
+	requireReview(apply(header.EvaluationRevision))
 	setSecondPosition(1)
 	if split {
 		incomplete := decision
@@ -280,7 +285,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			t.Fatal(err)
 		}
 		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(bad), fixture.group.ID)
-		requireConflict(apply(header.EvaluationRevision))
+		requireReview(apply(header.EvaluationRevision))
 		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(evidence), fixture.group.ID)
 
 		// Abort while inserting the fork authority, after materialization and
@@ -289,6 +294,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			"provider_local_artist", "provider_local_release", "provider_local_recording", "provider_local_track",
 			"release_track", "track_source", "incoming_group", "incoming_group_member", "incoming_group_member_location",
 			"incoming_group_matching_authority", "incoming_grouping_state", "incoming_matching_reconcile_event",
+			"incoming_match_evaluation", "incoming_match_evaluation_member", "incoming_match_evaluation_location",
 			"publication_reconciliation_request", "publication_reconciliation_dirty_scope", "scan_pipeline_publication"}
 		snapshot := func() map[string]string {
 			t.Helper()
@@ -315,7 +321,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			END $$`)
 		exec(`CREATE TRIGGER test_current_artist_fork_failure BEFORE INSERT ON incoming_group_matching_authority
 			FOR EACH ROW EXECUTE FUNCTION test_current_artist_fork_failure()`)
-		if err := apply(header.EvaluationRevision); err == nil || !strings.Contains(err.Error(), "injected current artist fork failure") {
+		if _, err := apply(header.EvaluationRevision); err == nil || !strings.Contains(err.Error(), "injected current artist fork failure") {
 			t.Fatalf("expected injected fork failure after attachments, got %v", err)
 		}
 		after := snapshot()
@@ -338,7 +344,14 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			winners[*capture.MediaVariantID] = *capture.CaptureAnalysisID
 		}
 	}
+	var consumers matchingBindingConsumers
 	if !split && !fallback {
+		consumers = seedMatchingBindingConsumers(t, db, fixture, false)
+		consumers.requireRollback(t, func() error {
+			_, err := apply(header.EvaluationRevision)
+			return err
+		})
+
 		holder, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -348,7 +361,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			t.Fatal(err)
 		}
 		blockedCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
-		err = repository.ApplyCurrentMatchingEvaluation(blockedCtx, fixture.group.ID, header.EvaluationRevision)
+		_, err = setup.MaterializeCurrentArtistOperationForTest(blockedCtx, runID, fixture.group.ID, mode, header.EvaluationRevision)
 		cancel()
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("apply should wait for the canonical variant even with no track_source link: %v", err)
@@ -376,12 +389,13 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 		currentCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		apply = func(revision string) error {
-			return repository.ApplyCurrentMatchingEvaluation(currentCtx, fixture.group.ID, revision)
-		}
+		applyCtx = currentCtx
 	}
-	if err := apply(header.EvaluationRevision); err != nil {
-		t.Fatalf("apply first group: %v", err)
+	if outcome, err := apply(header.EvaluationRevision); err != nil || outcome != "applied" {
+		t.Fatalf("apply first group: %q, %v", outcome, err)
+	}
+	if !split && !fallback {
+		consumers.requireRequests(t, len(decision.Assignments), "automatic_matching")
 	}
 	var rows []struct {
 		Title      string
@@ -410,8 +424,8 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		if linkedVariant == uuid.Nil || otherVariant == uuid.Nil || linkedVariant == otherVariant || rows[0].VariantID != linkedVariant {
 			t.Fatalf("first position and second group must use distinct canonical variants: first=%s second=%s first row=%s", linkedVariant, otherVariant, rows[0].VariantID)
 		}
-		if err := repository.ApplyCurrentMatchingEvaluation(ctx, otherGroup, "second-evaluation"); err != nil {
-			t.Fatalf("apply second automatic group to the same position: %v", err)
+		if outcome, err := setup.MaterializeCurrentArtistOperationForTest(ctx, runID, otherGroup, mode, "second-evaluation"); err != nil || outcome != "applied" {
+			t.Fatalf("apply second automatic group to the same position: %q, %v", outcome, err)
 		}
 		var count int
 		if err := db.NewRaw(`SELECT count(DISTINCT s.media_variant_id) FROM provider_local_release release
