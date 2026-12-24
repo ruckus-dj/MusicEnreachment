@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -214,7 +215,7 @@ func (fixture *analysisDispatchFixture) configureMatchingAnalysis(withoutAlbum b
 		ProbeExecutable:   fixture.helperPath,
 		FFProbeVersion:    analysisDispatchRelease,
 		AnalysisPolicy:    persistence.SourceAnalysisPolicyVersion,
-		ProbeResult:       persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
+		ProbeResult:       persistence.MediaProbeResult{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
 		Cache:             fixture.inventory,
 		MetadataReader:    matchingFixtureMetadataReader{withoutAlbum: withoutAlbum},
 		FPCalcExecutable:  filepath.Join(fixture.toolsRoot, "fpcalc", analysisDispatchRelease, tools.ExpectedExecutables(tools.PackageFPCalc, runtime.GOOS)[0]),
@@ -292,7 +293,7 @@ func (fixture *analysisDispatchFixture) startAllRequestedSteps(t *testing.T, ctx
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='pending',step_attempt=0,
 		safe_error=NULL,skip_reason=NULL,input_snapshot=NULL,execution_operation_id=NULL,
 		execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=NULL,
-		success_probe_variant_id=NULL,success_reuse_origin=NULL,updated_at=now()
+		success_probe_result_id=NULL,success_reuse_origin=NULL,updated_at=now()
 		WHERE work_id=? AND step IN ('sha256','probe','fingerprint')`, fixture.work.ID); err != nil {
 		t.Fatalf("request all analysis steps for current work: %v", err)
 	}
@@ -311,7 +312,7 @@ func (fixture *analysisDispatchFixture) startWithScheduleAndReset(t *testing.T, 
 		if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='pending',step_attempt=0,
 		safe_error=NULL,skip_reason=NULL,input_snapshot=NULL,execution_operation_id=NULL,
 		execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=NULL,
-		success_probe_variant_id=NULL,success_reuse_origin=NULL,updated_at=now()
+		success_probe_result_id=NULL,success_reuse_origin=NULL,updated_at=now()
 		WHERE work_id=? AND step IN ('sha256','probe')`, fixture.work.ID); err != nil {
 			t.Fatalf("reset current analysis work for a fresh delivery: %v", err)
 		}
@@ -470,11 +471,11 @@ func registerAnalysisDispatchLocation(t *testing.T, ctx context.Context, databas
 	if err != nil {
 		t.Fatalf("stat %q: %v", relativePath, err)
 	}
-	location := persistence.SourceLocation{
+	location := persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: root.ID, RelativePath: relativePath,
 		SizeBytes: info.Size(), Mtime: info.ModTime().Truncate(time.Microsecond),
 		LastSeenScanGeneration: generation, ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatalf("insert the analysis location: %v", err)
 	}

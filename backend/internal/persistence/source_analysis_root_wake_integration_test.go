@@ -14,6 +14,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -50,7 +51,7 @@ func TestSourceAnalysisRootWakeScanSettlement(t *testing.T) {
 		t.Fatalf("wake count without pending work = %d, %v", count, err)
 	}
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
-	location := SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "older.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio}
+	location := SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "older.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio}}
 	if _, err := db.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

@@ -400,11 +400,10 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 		for index := range byMember[member.FileMemberID] {
 			capture := &byMember[member.FileMemberID][index]
 			if capture.WorkID == uuid.Nil || !capture.Ready || capture.RootStale ||
-				capture.RootID == uuid.Nil || capture.LocationID == uuid.Nil || capture.ConfiguredPath == "" || capture.InventoryPath != capture.ConfiguredPath || capture.RelativePath == "" ||
-				len(capture.SourceSHA256) != 0 && len(capture.SourceSHA256) != sha256.Size {
+				capture.RootID == uuid.Nil || capture.LocationID == uuid.Nil || capture.ConfiguredPath == "" || capture.InventoryPath != capture.ConfiguredPath || capture.RelativePath == "" {
 				continue
 			}
-			if len(capture.SourceSHA256) == sha256.Size && (capture.MediaVariantID == nil || *capture.MediaVariantID != member.FileMemberID) {
+			if capture.SourceSHA256 != nil && (capture.MediaVariantID == nil || *capture.MediaVariantID != member.FileMemberID) {
 				return nil, ErrIncomingMatchConflict
 			}
 			if current == nil || capture.LocationID.String() < current.LocationID.String() {
@@ -414,7 +413,7 @@ func currentManualMatchingMembers(ctx context.Context, tx bun.Tx, groupID uuid.U
 		if current == nil {
 			return nil, ErrIncomingMatchConflict
 		}
-		result = append(result, IncomingMatchMemberFence{FileMemberID: member.FileMemberID, WorkID: current.WorkID, SourceSHA256: append([]byte(nil), current.SourceSHA256...)})
+		result = append(result, IncomingMatchMemberFence{FileMemberID: member.FileMemberID, WorkID: current.WorkID, SourceSHA256: current.SourceSHA256})
 		delete(active, member.FileMemberID)
 	}
 	if len(active) != 0 {
@@ -431,8 +430,8 @@ func sameManualMemberFences(left, right []IncomingMatchMemberFence) bool {
 		// A replacement work is equivalent only for an identified variant.
 		// The live work is still checked against the exact saved locations.
 		a, b := left[index], right[index]
-		if a.FileMemberID != b.FileMemberID || !equalOptionalBytes(a.SourceSHA256, b.SourceSHA256) ||
-			a.WorkID == uuid.Nil || b.WorkID == uuid.Nil || (a.WorkID != b.WorkID && len(a.SourceSHA256) != sha256.Size) {
+		if a.FileMemberID != b.FileMemberID || !a.SourceSHA256.Equal(b.SourceSHA256) ||
+			a.WorkID == uuid.Nil || b.WorkID == uuid.Nil || (a.WorkID != b.WorkID && a.SourceSHA256 == nil) {
 			return false
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -986,7 +987,7 @@ func newInputPreparerFixture(t *testing.T, wrap func(sourcefs.OutputFile) source
 	inventoryPath := sourcePath
 	work := &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, CurrentLocationID: &locationID, SourceRootID: rootID, ConfiguredPath: sourcePath,
 		InventoryPath: sourcePath, RelativePath: "audio.bin", SizeBytes: info.Size(), Mtime: info.ModTime()}
-	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: work.RelativePath, SizeBytes: info.Size(), Mtime: info.ModTime()}
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: work.RelativePath, SizeBytes: info.Size(), Mtime: info.ModTime()}}
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: sourcePath, InventoryPath: &inventoryPath, ProcessingMode: "staged"}
 	fence := persistence.SourceAnalysisArtifactFence{WorkID: workID, OperationID: uuid.New(), OperationAttempt: 1, JobID: 71}
 	artifactID := uuid.New()

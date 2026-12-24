@@ -401,7 +401,7 @@ func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUI
 	}
 	for memberID, capture := range publication.members {
 		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member (group_id,file_member_id,work_id,source_sha256)
-			VALUES (?,?,?,?)`, groupID, memberID, capture.WorkID, nullableBytes(capture.SourceSHA256)).Exec(ctx); err != nil {
+			VALUES (?,?,?,?)`, groupID, memberID, capture.WorkID, capture.SourceSHA256).Exec(ctx); err != nil {
 			return fmt.Errorf("publish current artist calculation: insert evaluated member: %w", err)
 		}
 	}

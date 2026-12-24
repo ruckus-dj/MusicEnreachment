@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL(t *testing.T) {
@@ -48,11 +49,11 @@ func TestDeleteSourceRootPreservesCurrentPublicationAndManualSelectionPostgreSQL
 		if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 			t.Fatalf("insert source media variant %s: %v", variantID, err)
 		}
-		location := &SourceLocation{
+		location := &SourceLocation{SourceFile: domain.SourceFile{
 			ID: locationIDs[i], SourceRootID: rootID, RelativePath: filepath.Join("album", string(rune('a'+i))+".flac"),
 			SizeBytes: int64(20 + i), Mtime: time.Now().UTC(), LastSeenScanGeneration: 1,
 			ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID,
-		}
+		}}
 		if i == 1 {
 			location.SourceRootID = alternateRootID
 		}
@@ -187,7 +188,7 @@ func TestDeleteSourceRootRollsBackAssociationsWhenGroupingInvalidationFailsPostg
 	if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	location := &SourceLocation{ID: uuid.New(), SourceRootID: rootID, RelativePath: "rollback.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}
+	location := &SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: rootID, RelativePath: "rollback.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}}
 	if _, err := f.db.NewInsert().Model(location).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -266,7 +267,7 @@ func TestDeleteSourceRootWrongConfirmationLeavesLibraryAssociationsPostgreSQL(t 
 	if _, err := f.db.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	location := &SourceLocation{ID: uuid.New(), SourceRootID: rootID, RelativePath: "one.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}
+	location := &SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: rootID, RelativePath: "one.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}}
 	if _, err := f.db.NewInsert().Model(location).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +310,7 @@ func TestDeleteSourceRootKeepsAssociationWithSurvivingRootLocationPostgreSQL(t *
 		t.Fatal(err)
 	}
 	for i, rootID := range rootIDs {
-		location := &SourceLocation{ID: uuid.New(), SourceRootID: rootID, RelativePath: "shared.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}
+		location := &SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: rootID, RelativePath: "shared.flac", SizeBytes: 5, Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio, MediaVariantID: &variantID}}
 		if _, err := f.db.NewInsert().Model(location).Exec(ctx); err != nil {
 			t.Fatalf("insert location for root %d: %v", i, err)
 		}

@@ -821,7 +821,7 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 		}
 		var variantID uuid.UUID
 		err = tx.NewRaw(`SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?`, member.WorkID).Scan(ctx, &variantID)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && len(member.SourceSHA256) != 0 && variantID != member.FileMemberID {
+		if errors.Is(err, sql.ErrNoRows) || err == nil && member.SourceSHA256 != nil && variantID != member.FileMemberID {
 			return ErrIncomingMatchConflict
 		}
 		if err != nil {

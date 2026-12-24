@@ -123,6 +123,6 @@ func deleteUnreferencedSourceMetadataResult(ctx context.Context, tx bun.IDB, res
 	}
 	return deleteSupersededCapture(ctx, tx, resultID, "media_metadata_result", artistSearchMetadataMutation, `
 		AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_metadata_result_id = result.id)
-		AND NOT EXISTS (SELECT 1 FROM media_variant v WHERE v.retained_metadata_result_id = result.id)
+		AND NOT EXISTS (SELECT 1 FROM source_retained_analysis v WHERE v.metadata_result_id = result.id)
 		AND NOT EXISTS (SELECT 1 FROM track_source t WHERE t.source_metadata_result_id = result.id)`)
 }

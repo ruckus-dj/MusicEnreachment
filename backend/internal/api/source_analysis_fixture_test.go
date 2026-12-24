@@ -25,7 +25,7 @@ import (
 // integration tests, not by this fake.
 type sourceAnalysisAPIRepository struct {
 	*sourceAPIRepository
-	variants      map[uuid.UUID]*persistence.MediaVariant
+	variants      map[uuid.UUID]*persistence.MediaProbeResult
 	installations map[uuid.UUID]*persistence.ToolInstallation
 	works         map[uuid.UUID]*persistence.SourceAnalysisWork
 	steps         map[uuid.UUID][]persistence.SourceAnalysisStep
@@ -49,7 +49,7 @@ func (repository *sourceAnalysisAPIRepository) ReadSourceLocationDetail(ctx cont
 	if location == nil {
 		return nil, fmt.Errorf("read source location detail location: %w", persistence.ErrSourceLocationNotFound)
 	}
-	var variant *persistence.MediaVariant
+	var variant *persistence.MediaProbeResult
 	if location.MediaVariantID != nil {
 		variant = repository.variants[*location.MediaVariantID]
 		if variant == nil {
@@ -186,7 +186,7 @@ func newSourceAnalysisAPIFixture(t *testing.T, platform settings.PlatformState, 
 	}
 	repository := &sourceAnalysisAPIRepository{
 		sourceAPIRepository: base,
-		variants:            map[uuid.UUID]*persistence.MediaVariant{},
+		variants:            map[uuid.UUID]*persistence.MediaProbeResult{},
 		installations:       map[uuid.UUID]*persistence.ToolInstallation{},
 		works:               map[uuid.UUID]*persistence.SourceAnalysisWork{},
 		steps:               map[uuid.UUID][]persistence.SourceAnalysisStep{},

@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -44,10 +45,10 @@ type analysisWorkerRepository interface {
 	GetNormalizedSourceAnalysisWork(context.Context, uuid.UUID) (*persistence.SourceAnalysisWork, *persistence.SourceLocation, error)
 	ClaimSourceAnalysisStep(context.Context, persistence.SourceStepClaim) (int, error)
 	ApplySourceSHA256(context.Context, persistence.SourceSHA256Apply) (*persistence.SourceMediaVariant, error)
-	ApplySourceProbe(context.Context, persistence.SourceProbeApply) (*persistence.SourceMediaVariant, error)
+	ApplySourceProbe(context.Context, persistence.SourceProbeApply) (*persistence.MediaProbeResult, error)
 	ApplySourceFingerprint(context.Context, persistence.SourceFingerprintApply) (*persistence.SourceFingerprintResult, error)
 	ApplySourceMetadata(context.Context, persistence.SourceMetadataApply) (*persistence.SourceMetadataResult, error)
-	ReuseSourceProbe(context.Context, persistence.SourceStepClaim, int, uuid.UUID, string, int) (*persistence.SourceMediaVariant, error)
+	ReuseSourceProbe(context.Context, persistence.SourceStepClaim, int, uuid.UUID, string, int) (*persistence.MediaProbeResult, error)
 	ReuseSourceFingerprint(context.Context, persistence.SourceStepClaim, int) (*persistence.SourceFingerprintResult, error)
 	FailSourceAnalysisStep(context.Context, persistence.SourceStepFailure) error
 	InvalidateSourceAnalysisWork(context.Context, persistence.SourceStepClaim, int) error
@@ -613,7 +614,7 @@ func (worker *SourceAnalysisWorker) failClaimedSteps(ctx context.Context, operat
 	return errors.Join(failures...)
 }
 
-func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, operation *persistence.Operation, snapshot persistence.SourceAnalysisOperationSnapshot, jobID int64, execution persistence.SourceAnalysisExecution, attempt int, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, prepared service.SourceAnalysisPreparation) (_ *[32]byte, result error) {
+func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, operation *persistence.Operation, snapshot persistence.SourceAnalysisOperationSnapshot, jobID int64, execution persistence.SourceAnalysisExecution, attempt int, work *persistence.SourceAnalysisWork, step persistence.SourceStepName, prepared service.SourceAnalysisPreparation) (_ *domain.MediaVariantID, result error) {
 	started := time.Now()
 	defer func() {
 		reason := maintenanceReason(result)
@@ -642,7 +643,7 @@ func (worker *SourceAnalysisWorker) applyPreparedStep(ctx context.Context, opera
 		}
 		err = applyErr
 		if err == nil && applied != nil && len(applied.SourceSHA256) == 32 {
-			var digest [32]byte
+			var digest domain.MediaVariantID
 			copy(digest[:], applied.SourceSHA256)
 			return &digest, nil
 		}
@@ -855,7 +856,7 @@ func (worker *SourceAnalysisWorker) preparerConfig(ctx context.Context, snapshot
 				return config, fmt.Errorf("pinned ffprobe path is invalid")
 			}
 		}
-		config.ProbeResult = persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: work.SizeBytes, AppliedOperationID: uuidPointer(operationID), ObservedTags: []byte(`{}`)}
+		config.ProbeResult = persistence.MediaProbeResult{ID: uuid.New(), SizeBytes: work.SizeBytes, AppliedOperationID: uuidPointer(operationID), ObservedTags: []byte(`{}`)}
 	}
 	if needsFingerprint {
 		selection := selected[persistence.SourceStepFingerprint]

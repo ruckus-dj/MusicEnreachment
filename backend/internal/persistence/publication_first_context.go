@@ -1491,25 +1491,25 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	// Candidate sources must still point at inventory's current location and
 	// have successful probe provenance for that exact variant.
 	var rows []struct {
-		AssociationID      uuid.UUID          `bun:"association_id,type:uuid"`
-		MetadataResultID   *uuid.UUID         `bun:"metadata_result_id,type:uuid,nullzero"`
-		MetadataTags       json.RawMessage    `bun:"metadata_tags,type:jsonb,nullzero"`
-		MetadataProperties json.RawMessage    `bun:"metadata_properties,type:jsonb,nullzero"`
-		WinningResultID    uuid.UUID          `bun:"winning_result_id,type:uuid"`
-		Selected           bool               `bun:"selected"`
-		AutomaticSettled   bool               `bun:"automatic_settled"`
-		ProbeResultID      uuid.UUID          `bun:"probe_result_id,type:uuid"`
-		RootID             uuid.UUID          `bun:"root_id,type:uuid"`
-		LocationID         uuid.UUID          `bun:"location_id,type:uuid"`
-		WorkID             uuid.UUID          `bun:"work_id,type:uuid"`
-		VariantID          uuid.UUID          `bun:"variant_id,type:uuid"`
-		Configured         string             `bun:"configured_path"`
-		Inventory          string             `bun:"inventory_path"`
-		Relative           string             `bun:"relative_path"`
-		Size               int64              `bun:"size_bytes"`
-		MTime              time.Time          `bun:"mtime"`
-		Variant            SourceMediaVariant `bun:"embed:variant__"`
-		CanonicalSourceSHA []byte             `bun:"canonical_source_sha256"`
+		AssociationID      uuid.UUID        `bun:"association_id,type:uuid"`
+		MetadataResultID   *uuid.UUID       `bun:"metadata_result_id,type:uuid,nullzero"`
+		MetadataTags       json.RawMessage  `bun:"metadata_tags,type:jsonb,nullzero"`
+		MetadataProperties json.RawMessage  `bun:"metadata_properties,type:jsonb,nullzero"`
+		WinningResultID    uuid.UUID        `bun:"winning_result_id,type:uuid"`
+		Selected           bool             `bun:"selected"`
+		AutomaticSettled   bool             `bun:"automatic_settled"`
+		ProbeResultID      uuid.UUID        `bun:"probe_result_id,type:uuid"`
+		RootID             uuid.UUID        `bun:"root_id,type:uuid"`
+		LocationID         uuid.UUID        `bun:"location_id,type:uuid"`
+		WorkID             uuid.UUID        `bun:"work_id,type:uuid"`
+		VariantID          uuid.UUID        `bun:"variant_id,type:uuid"`
+		Configured         string           `bun:"configured_path"`
+		Inventory          string           `bun:"inventory_path"`
+		Relative           string           `bun:"relative_path"`
+		Size               int64            `bun:"size_bytes"`
+		MTime              time.Time        `bun:"mtime"`
+		Variant            MediaProbeResult `bun:"embed:variant__"`
+		CanonicalSourceSHA []byte           `bun:"canonical_source_sha256"`
 	}
 	var rejected struct {
 		UnavailableRoots int `bun:"unavailable_roots"`
@@ -1519,14 +1519,14 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	if err := tx.NewRaw(`SELECT
 		count(*) FILTER (WHERE root.id IS NULL OR root.status<>'available' OR root.inventory_path IS DISTINCT FROM work.inventory_path OR root.configured_path IS DISTINCT FROM work.configured_path) AS unavailable_roots,
 			count(*) FILTER (WHERE work.invalidated_at IS NOT NULL OR location.id IS NULL OR work.current_location_id IS DISTINCT FROM location.id OR location.media_variant_id IS DISTINCT FROM identity.media_variant_id OR location.relative_path IS DISTINCT FROM work.relative_path OR location.size_bytes<>work.size_bytes OR location.mtime<>work.mtime OR location.probe_status<>'audio') AS stale_locations,
-		count(*) FILTER (WHERE probe.work_id IS NULL OR probe.state<>'succeeded' OR probe.success_probe_variant_id IS NULL OR probeResult.id IS NULL) AS unprobed
+		count(*) FILTER (WHERE probe.work_id IS NULL OR probe.state<>'succeeded' OR probe.success_probe_result_id IS NULL OR probeResult.id IS NULL) AS unprobed
 		FROM track_source selected
 		LEFT JOIN source_work_variant_identity identity ON identity.media_variant_id=selected.media_variant_id
 		LEFT JOIN source_analysis_work work ON work.id=identity.work_id
 		LEFT JOIN source_root root ON root.id=work.source_root_id
 		LEFT JOIN source_location location ON location.id=work.current_location_id
 		LEFT JOIN source_analysis_step probe ON probe.work_id=work.id AND probe.step='probe'
-		LEFT JOIN media_variant probeResult ON probeResult.id=probe.success_probe_variant_id
+		LEFT JOIN media_probe_result probeResult ON probeResult.id=probe.success_probe_result_id
 		WHERE selected.track_id=? AND selected.selected`, trackID).Scan(ctx, &rejected); err != nil {
 		return fmt.Errorf("read first publication source blockers: %w", err)
 	}
@@ -1542,7 +1542,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	}
 	err := tx.NewRaw(`SELECT ts.id AS association_id, ts.source_metadata_result_id AS metadata_result_id, mr.observed_tags AS metadata_tags, mr.properties AS metadata_properties, mr.winning_result_id,
 		 ts.selected, (ts.decision_method='automatic' AND p.execution_operation_id IS NULL) AS automatic_settled,
-		 p.success_probe_variant_id AS probe_result_id, identity_variant.source_sha256 AS canonical_source_sha256,
+		 p.success_probe_result_id AS probe_result_id, identity_variant.source_sha256 AS canonical_source_sha256,
 		r.id AS root_id, l.id AS location_id, w.id AS work_id, i.media_variant_id AS variant_id,
 		w.configured_path, w.inventory_path, w.relative_path, l.size_bytes, l.mtime,
 		v.id AS "variant__id", v.size_bytes AS "variant__size_bytes", v.analysis_policy_version AS "variant__analysis_policy_version",
@@ -1552,8 +1552,8 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 		JOIN source_work_variant_identity i ON i.media_variant_id=identity_variant.id JOIN source_analysis_work w ON w.id=i.work_id
 		JOIN source_location l ON l.id=w.current_location_id AND l.id=w.location_id AND l.source_root_id=w.source_root_id
 		JOIN source_root r ON r.id=w.source_root_id
-		JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded' AND p.success_probe_variant_id IS NOT NULL
-		JOIN media_variant v ON v.id=p.success_probe_variant_id
+		JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded' AND p.success_probe_result_id IS NOT NULL
+		JOIN media_probe_result v ON v.id=p.success_probe_result_id AND v.source_sha256 IS NOT DISTINCT FROM identity_variant.source_sha256
 		WHERE ts.track_id=? AND ts.compatible AND r.status='available' AND r.inventory_path=w.inventory_path
 		AND r.configured_path=w.configured_path AND l.probe_status='audio' AND v.size_bytes=w.size_bytes
 		AND v.analysis_policy_version IS NOT NULL AND v.ffprobe_version IS NOT NULL AND v.inspected_at IS NOT NULL

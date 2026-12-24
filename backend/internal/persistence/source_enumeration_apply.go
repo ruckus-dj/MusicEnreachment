@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -157,7 +158,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			}
 			unchanged := !isNew && !root.Stale() && fileversion.Same(current.SizeBytes, current.Mtime, candidate.SizeBytes, candidate.Mtime)
 			if isNew {
-				current = SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: candidate.RelativePath}
+				current = SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: candidate.RelativePath}}
 			}
 			status, safeError, mediaVariant := SourceProbeStatusNotAnalyzed, (*string)(nil), (*uuid.UUID)(nil)
 			if unchanged {

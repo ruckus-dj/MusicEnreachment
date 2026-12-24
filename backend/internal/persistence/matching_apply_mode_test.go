@@ -7,12 +7,13 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestRejectManualOnlyMatchingEvaluation(t *testing.T) {
 	t.Run("manual scope survives only an equivalent replacement work", func(t *testing.T) {
-		digest := sha256.Sum256([]byte("manual audio"))
-		original := IncomingMatchMemberFence{FileMemberID: uuid.New(), WorkID: uuid.New(), SourceSHA256: digest[:]}
+		digest := domain.MediaVariantID(sha256.Sum256([]byte("manual audio")))
+		original := IncomingMatchMemberFence{FileMemberID: uuid.New(), WorkID: uuid.New(), SourceSHA256: &digest}
 		current := original
 		current.WorkID = uuid.New()
 		same := func() bool {
@@ -26,7 +27,7 @@ func TestRejectManualOnlyMatchingEvaluation(t *testing.T) {
 			t.Fatal("different variant accepted with same SHA")
 		}
 		current.FileMemberID = original.FileMemberID
-		current.SourceSHA256 = make([]byte, sha256.Size)
+		current.SourceSHA256 = &domain.MediaVariantID{}
 		if same() {
 			t.Fatal("changed SHA accepted")
 		}

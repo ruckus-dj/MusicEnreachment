@@ -350,7 +350,7 @@ func makeCompletedSourceAnalysisArtifactsCleanupEligible(ctx context.Context, tx
 				  AND octet_length(result.source_sha256)=32 AND result.sha256_calculated_at IS NOT NULL
 			   ))
 			   OR (requested.step='probe' AND NOT EXISTS (
-				SELECT 1 FROM media_variant result WHERE result.id=analysis_step.success_probe_variant_id
+				SELECT 1 FROM media_probe_result result WHERE result.id=analysis_step.success_probe_result_id
 				  AND result.ffprobe_json IS NOT NULL AND result.audio_stream_count IS NOT NULL
 			   ))
 			   OR (requested.step='fingerprint' AND NOT EXISTS (

@@ -94,9 +94,10 @@ func (c MatchingControl) readFacts(ctx context.Context, tx bun.Tx, kind, query s
 var controlQueries = []struct{ kind, query string }{
 	{"root", `SELECT id,configured_path,inventory_path,processing_mode FROM source_root`},
 	{"file", `SELECT id,source_root_id,relative_path,size_bytes,mtime,probe_status,media_variant_id FROM source_location`},
-	{"variant", `SELECT id,size_bytes,source_sha256,analysis_policy_version,ffprobe_version,observed_tags,audio_stream_count FROM media_variant`},
+	{"variant", `SELECT id,size_bytes,source_sha256 FROM media_variant`},
+	{"probe", `SELECT id,size_bytes,source_sha256,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,audio_stream_count FROM media_probe_result`},
 	{"work", `SELECT id,location_id,current_location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,invalidated_at FROM source_analysis_work`},
-	{"analysis", `SELECT work_id,step,state,success_sha_variant_id,success_probe_variant_id,success_metadata_result_id FROM source_analysis_step`},
+	{"analysis", `SELECT work_id,step,state,success_sha_variant_id,success_probe_result_id,success_metadata_result_id FROM source_analysis_step`},
 	{"metadata", `SELECT id,source_sha256,observed_tags,winning_result_id,properties,tag_encoding FROM media_metadata_result`},
 	{"work_variant", `SELECT work_id,media_variant_id FROM source_work_variant_identity`},
 	{"grouping", `SELECT revision,needs_refresh FROM incoming_grouping_state`},

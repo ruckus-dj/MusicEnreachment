@@ -180,6 +180,13 @@ func (s *SourceLocationDetails) Read(ctx context.Context, rootID, locationID uui
 		StagedArtifact: SourceStagedArtifactDetail{State: "unknown", RequestedSteps: []string{}},
 	}
 	if variant := snapshot.Variant; variant != nil {
+		if variant.AnalysisPolicyVersion == nil || variant.FFProbeVersion == nil || variant.InspectedAt == nil {
+			return SourceLocationDetail{}, fmt.Errorf("incomplete probe observation")
+		}
+		var operationID uuid.UUID
+		if variant.AppliedOperationID != nil {
+			operationID = *variant.AppliedOperationID
+		}
 		selectedProbeVariantID := variant.ID
 		detail.SelectedProbeVariantID = &selectedProbeVariantID
 		analysis, err := ParseSourceTechnicalAnalysis(variant.FFProbeJSON)
@@ -187,10 +194,10 @@ func (s *SourceLocationDetails) Read(ctx context.Context, rootID, locationID uui
 			return SourceLocationDetail{}, fmt.Errorf("read source location detail: the stored technical result cannot be read: %w", err)
 		}
 		detail.Result = &SourceTechnicalResult{
-			AnalysisPolicyVersion: variant.AnalysisPolicyVersion,
-			FFProbeVersion:        variant.FFProbeVersion,
-			InspectedAt:           variant.InspectedAt,
-			AppliedOperationID:    variant.AppliedOperationID,
+			AnalysisPolicyVersion: *variant.AnalysisPolicyVersion,
+			FFProbeVersion:        *variant.FFProbeVersion,
+			InspectedAt:           *variant.InspectedAt,
+			AppliedOperationID:    operationID,
 			Analysis:              analysis,
 		}
 	}

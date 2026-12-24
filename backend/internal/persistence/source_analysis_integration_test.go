@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/uptrace/bun"
@@ -47,10 +49,10 @@ func establishInventory(t *testing.T, ctx context.Context, database *bun.DB, roo
 
 func insertAnalysisLocation(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, relativePath string, sizeBytes int64, mtime time.Time) persistence.SourceLocation {
 	t.Helper()
-	location := persistence.SourceLocation{
+	location := persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: rootID, RelativePath: relativePath, SizeBytes: sizeBytes,
 		Mtime: mtime.Truncate(time.Microsecond), LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatalf("insert analysis location %s: %v", relativePath, err)
 	}
@@ -122,15 +124,27 @@ func canonicalVerifiedFixtureVersion(t *testing.T, kind tools.PackageKind, versi
 
 func insertMediaVariantRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) uuid.UUID {
 	t.Helper()
-	variant := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: sizeBytes, AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion, FFProbeVersion: "7.1",
-		FFProbeJSON: json.RawMessage(`{}`), ObservedTags: json.RawMessage(`{}`),
-		InspectedAt: time.Now().UTC(), AppliedOperationID: appliedOperationID,
+	digest := sha256.Sum256(appliedOperationID[:])
+	variant := &persistence.SourceMediaVariant{
+		ID: uuid.New(), SizeBytes: sizeBytes, SourceSHA256: digest[:],
+		SHA256Algorithm: new("SHA-256"), SHA256CalculatedAt: new(time.Now().UTC()), SHA256AppliedOperationID: &appliedOperationID,
 	}
 	if _, err := database.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatalf("insert media variant: %v", err)
 	}
 	return variant.ID
+}
+
+func insertProbeRow(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, operation uuid.UUID, variantID *uuid.UUID) uuid.UUID {
+	t.Helper()
+	id := uuid.New()
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result
+		(id,source_sha256,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+		VALUES (?,(SELECT source_sha256 FROM media_variant WHERE id=?),?,'7.1','{"format":{"format_name":"flac"}}',?,'{}',now(),?,1)`,
+		id, variantID, sizeBytes, persistence.SourceAnalysisPolicyVersion, operation); err != nil {
+		t.Fatal(err)
+	}
+	return id
 }
 
 func linkLocationVariant(t *testing.T, ctx context.Context, database *bun.DB, locationID, variantID uuid.UUID) {

@@ -127,7 +127,7 @@ func newMatchingMoveRealMediaFixture(t *testing.T) analysisDispatchFixture {
 		ProbeExecutable: filepath.Join(dir, analysisProbeExecutableName(t, "ffprobe")),
 		FFProbeVersion:  probeBanner,
 		AnalysisPolicy:  persistence.SourceAnalysisPolicyVersion,
-		ProbeResult:     persistence.SourceMediaVariant{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
+		ProbeResult:     persistence.MediaProbeResult{ID: uuid.New(), SizeBytes: fixture.work.SizeBytes},
 		Cache:           fixture.inventory,
 		MetadataReader:  metadata.Reader{},
 	}))

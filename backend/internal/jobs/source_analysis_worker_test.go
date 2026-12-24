@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -140,14 +141,14 @@ func (repository *workerGroupRepository) ApplySourceSHA256(_ context.Context, ap
 	return &persistence.SourceMediaVariant{SourceSHA256: append([]byte(nil), apply.SHA256...)}, nil
 }
 
-func (repository *workerGroupRepository) ApplySourceProbe(context.Context, persistence.SourceProbeApply) (*persistence.SourceMediaVariant, error) {
+func (repository *workerGroupRepository) ApplySourceProbe(context.Context, persistence.SourceProbeApply) (*persistence.MediaProbeResult, error) {
 	repository.applyMu.Lock()
 	repository.probeApplies++
 	repository.applyMu.Unlock()
 	if repository.probeApplied != nil {
 		close(repository.probeApplied)
 	}
-	return &persistence.SourceMediaVariant{}, nil
+	return &persistence.MediaProbeResult{}, nil
 }
 
 func (repository *workerGroupRepository) ApplySourceFingerprint(context.Context, persistence.SourceFingerprintApply) (*persistence.SourceFingerprintResult, error) {
@@ -301,7 +302,7 @@ func newWorkerGroup(t *testing.T, repo *workerInputRepository, runner service.So
 	repo.mode = "in_place"
 	repo.work = &persistence.SourceAnalysisWork{ID: workID, LocationID: locationID, CurrentLocationID: &locationID, SourceRootID: rootID,
 		ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: filepath.Base(path), SizeBytes: info.Size(), Mtime: info.ModTime()}
-	repo.location = &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: filepath.Base(path), SizeBytes: info.Size(), Mtime: info.ModTime()}
+	repo.location = &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: filepath.Base(path), SizeBytes: info.Size(), Mtime: info.ModTime()}}
 	repo.root = &persistence.SourceRoot{ID: rootID, ConfiguredPath: rootPath, InventoryPath: &rootPath}
 	input := &recordingWorkerInputPreparer{preparer: service.NewSourceAnalysisInputPreparer(repo, nil, nil, nil, nil)}
 	worker := &SourceAnalysisWorker{repository: repo, inputPreparer: input, preparer: runner,
@@ -800,7 +801,7 @@ func preparedSHA() service.SourceAnalysisPreparation {
 
 func preparedProbe() service.SourceAnalysisPreparation {
 	policy, version, inspected := persistence.SourceAnalysisPolicyVersion, "8.0", time.Now().UTC()
-	return service.SourceAnalysisPreparation{Probe: service.SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: service.SourceAnalysisStepOutcome{State: service.SourceAnalysisSucceeded}, Result: &persistence.SourceMediaVariant{AnalysisPolicyVersion: &policy, FFProbeVersion: &version, InspectedAt: &inspected}}}
+	return service.SourceAnalysisPreparation{Probe: service.SourceAnalysisProbeOutcome{SourceAnalysisStepOutcome: service.SourceAnalysisStepOutcome{State: service.SourceAnalysisSucceeded}, Result: &persistence.MediaProbeResult{AnalysisPolicyVersion: &policy, FFProbeVersion: &version, InspectedAt: &inspected}}}
 }
 
 func preparedFingerprint() service.SourceAnalysisPreparation {
@@ -815,10 +816,10 @@ func (*workerGroupRepository) ReuseSourceMetadata(context.Context, persistence.S
 	return false, nil
 }
 
-func (*workerGroupRepository) LookupSourceProbe(context.Context, [32]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
+func (*workerGroupRepository) LookupSourceProbe(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error) {
 	return nil, false, nil
 }
 
-func (*workerGroupRepository) LookupSourceFingerprint(context.Context, [32]byte) (*persistence.SourceFingerprintResult, bool, error) {
+func (*workerGroupRepository) LookupSourceFingerprint(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 	return nil, false, nil
 }

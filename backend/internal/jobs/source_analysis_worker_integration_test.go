@@ -93,7 +93,7 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	requireLinkedCanonicalSHAIdentity(t, ctx, fixture, firstVariant)
 	requireAnalysisHolds(t, ctx, fixture, first.ID, nil, nil)
 	if variants := fixture.countVariants(t, ctx); variants != 1 {
-		t.Fatalf("media variants after the first analysis = %d, want the canonical SHA/probe identity", variants)
+		t.Fatalf("media variants after the first analysis = %d, want the canonical SHA identity", variants)
 	}
 	probesAfterFirst := scanDispatchProbeCount(t, fixture.probeLog)
 
@@ -125,7 +125,7 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("linked variant after failed probe = %s, want fresh SHA identity %s, not previous %s", failedVariant, failedSHA, firstVariant)
 	}
 	if variants := fixture.countVariants(t, ctx); variants != 2 {
-		t.Fatalf("media variants after the failure = %d, want previous probe and fresh SHA identities", variants)
+		t.Fatalf("media variants after the failure = %d, want previous and fresh SHA identities", variants)
 	}
 	fixture.restoreFFProbe(t)
 
@@ -150,7 +150,7 @@ func TestSourceAnalysisWorkerRiverDispatchPostgreSQL(t *testing.T) {
 		t.Fatalf("linked variant after the retry = %s, want the recovered failed-probe identity %s", finalVariant, failedVariant)
 	}
 	if variants := fixture.countVariants(t, ctx); variants != 2 {
-		t.Fatalf("media variants after the retry = %d, want the canonical SHA/probe identity", variants)
+		t.Fatalf("media variants after the retry = %d, want the canonical SHA identity", variants)
 	}
 
 	// A terminal bookkeeping failure is recovered on redelivery. Previously
@@ -187,7 +187,7 @@ waitForApplyFailure:
 		t.Fatal("a failed apply changed the linked variant")
 	}
 	if variants := fixture.countVariants(t, ctx); variants != 2 {
-		t.Fatalf("media variants after the failed apply = %d, want the canonical SHA/probe identity", variants)
+		t.Fatalf("media variants after the failed apply = %d, want the canonical SHA identity", variants)
 	}
 
 	// A deleted active installation makes the failed step impossible to retry; the
@@ -309,7 +309,9 @@ func runVariantRecovery(t *testing.T) {
 	if !errors.Is(err, persistence.ErrSourceAnalysisStale) {
 		t.Fatalf("late probe: %v", err)
 	}
-	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant WHERE id=? AND sha256_applied_operation_id=? AND applied_operation_id=? AND ffprobe_json->'late' IS NULL`, variant.ID, op.ID, next.ID) != 1 {
+	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256)
+		WHERE v.id=? AND v.sha256_applied_operation_id=? AND p.applied_operation_id=? AND p.ffprobe_json->'late' IS NULL
+		AND (SELECT count(*) FROM media_probe_result WHERE source_sha256=v.source_sha256)=1`, variant.ID, op.ID, next.ID) != 1 {
 		t.Fatal("recovery repeated SHA or late probe replaced the result")
 	}
 }
@@ -518,11 +520,14 @@ func runVariantCopies(t *testing.T, missing bool) {
 	if duplicate.requireLinkedVariant(t, ctx) != id {
 		t.Fatal("copy lost the shared digest")
 	}
+	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=?`, id) != 1 {
+		t.Fatal("expected one probe for both copies")
+	}
 	if missing {
 		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM source_analysis_work WHERE id=? AND invalidated_at IS NOT NULL", f.work.ID) != 1 {
 			t.Fatal("missing owner is still current")
 		}
-		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM media_variant WHERE id=? AND applied_operation_id=?", id, second.ID) != 1 {
+		if countScanDispatchRows(t, ctx, f.database, "SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=? AND p.applied_operation_id=?", id, second.ID) != 1 {
 			t.Fatal("surviving copy did not finish the probe")
 		}
 		return
@@ -537,8 +542,8 @@ func runVariantCopies(t *testing.T, missing bool) {
 	}
 	if countScanDispatchRows(t, ctx, f.database, `SELECT count(*) FROM source_analysis_step a JOIN source_analysis_step b USING(step)
  WHERE a.work_id=? AND b.work_id=? AND a.state='succeeded' AND b.state='succeeded'
- AND coalesce(a.success_sha_variant_id,a.success_probe_variant_id,a.success_metadata_result_id,a.success_fingerprint_result_id)
- =coalesce(b.success_sha_variant_id,b.success_probe_variant_id,b.success_metadata_result_id,b.success_fingerprint_result_id)`, f.work.ID, duplicate.work.ID) != 4 {
+ AND coalesce(a.success_sha_variant_id,a.success_probe_result_id,a.success_metadata_result_id,a.success_fingerprint_result_id)
+ =coalesce(b.success_sha_variant_id,b.success_probe_result_id,b.success_metadata_result_id,b.success_fingerprint_result_id)`, f.work.ID, duplicate.work.ID) != 4 {
 		t.Fatal("copies did not retain the same four successful selections")
 	}
 }

@@ -44,8 +44,8 @@ func TestMatchingManualCanonicalWitnessIgnoresCacheDriftPostgreSQL(t *testing.T)
 						size_bytes,mtime,origin_scan_operation_id FROM source_analysis_work WHERE id=?`, next, previous)
 				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_sha_variant_id,success_reuse_origin)
 					VALUES (?,'sha256','succeeded',?,'executed')`, next, fixture.memberA)
-				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin,success_probe_variant_id,success_fingerprint_result_id)
-					SELECT ?,step,'succeeded',success_metadata_result_id,'sha256',success_probe_variant_id,success_fingerprint_result_id
+				exec(`INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin,success_probe_result_id,success_fingerprint_result_id)
+					SELECT ?,step,'succeeded',success_metadata_result_id,'sha256',success_probe_result_id,success_fingerprint_result_id
 					FROM source_analysis_step WHERE work_id=? AND step<>'sha256'`, next, previous)
 				exec(`DELETE FROM source_work_variant_identity WHERE work_id=?`, previous)
 				exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, next, fixture.memberA)

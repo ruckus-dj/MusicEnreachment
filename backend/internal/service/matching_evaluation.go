@@ -653,7 +653,7 @@ func evaluateMatchingGroup(
 			}
 			snapshot.acoustIDDiagnostics[memberID] = "shared source locations have conflicting selected fingerprint identities; group requires review"
 		}
-		memberFences = append(memberFences, persistence.IncomingMatchMemberFence{FileMemberID: memberID, WorkID: first.WorkID, SourceSHA256: append([]byte(nil), first.SourceSHA256...)})
+		memberFences = append(memberFences, persistence.IncomingMatchMemberFence{FileMemberID: memberID, WorkID: first.WorkID, SourceSHA256: first.SourceSHA256})
 		allCaptures = append(allCaptures, captures...)
 	}
 

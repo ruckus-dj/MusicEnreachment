@@ -1,7 +1,6 @@
 package persistence
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -148,13 +148,13 @@ func matchingLocalRecheckAssignmentSuperseded(ctx context.Context, tx bun.Tx, in
 	if err != nil {
 		return false, err
 	}
-	frozen := make(map[uuid.UUID][]byte, len(incumbent.Sources))
+	frozen := make(map[uuid.UUID]*domain.MediaVariantID, len(incumbent.Sources))
 	for _, source := range incumbent.Sources {
 		frozen[source.SourceLocationID] = source.Capture.SourceSHA256
 	}
 	for _, capture := range loaded {
 		old := frozen[capture.LocationID]
-		if len(old) == 32 && len(capture.SourceSHA256) == 32 && !bytes.Equal(old, capture.SourceSHA256) {
+		if old != nil && capture.SourceSHA256 != nil && *old != *capture.SourceSHA256 {
 			return true, nil
 		}
 	}
@@ -266,7 +266,7 @@ func matchingLocalRecheckSameHeldFile(current, incumbent IncomingGroupingCapture
 		current.ConfiguredPath == incumbent.ConfiguredPath && current.InventoryPath == incumbent.InventoryPath &&
 		current.RelativePath == incumbent.RelativePath &&
 		fileversion.Same(current.SizeBytes, current.Mtime, incumbent.SizeBytes, incumbent.Mtime) &&
-		bytes.Equal(current.SourceSHA256, incumbent.SourceSHA256)
+		current.SourceSHA256.Equal(incumbent.SourceSHA256)
 }
 
 func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (string, error) {

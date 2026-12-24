@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -275,7 +276,7 @@ func TestInstallationSettlementWakesPendingAnalysisWhileClaimBorrowed(t *testing
 				t.Fatal(err)
 			}
 			stamp := time.Now().UTC().Truncate(time.Microsecond)
-			location := &persistence.SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "audio.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio}
+			location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "audio.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio}}
 			if _, err := db.NewInsert().Model(location).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}

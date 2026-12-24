@@ -30,6 +30,9 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 		sha256_calculated_at=now(),sha256_algorithm='SHA-256',sha256_applied_operation_id=? WHERE id=?`, source, uuid.New(), base.variantID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE media_probe_result SET source_sha256=decode(?,'hex') WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe')`, source, base.workID); err != nil {
+		t.Fatal(err)
+	}
 	fixture := seedSourceRepublishAdmissionFixture(t, base, "prepared-upgrade")
 	fixture.admission.Prepare = sourceRepublishAdmissionPlanner(t, base.selections[0].InstallationID, new(int), false)
 	client := newSourceRepublishRiverClient(t, ctx, db)
@@ -55,9 +58,9 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	}
 	wrong = *input.Audio
 	wrong.ProbeResultID = uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
-		SELECT ?,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count
-		FROM media_variant WHERE id=?`, wrong.ProbeResultID, input.Audio.ProbeResultID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count)
+		SELECT ?,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,audio_stream_count
+		FROM media_probe_result WHERE id=?`, wrong.ProbeResultID, input.Audio.ProbeResultID); err != nil {
 		t.Fatal(err)
 	}
 	if err := validatePublicationSourceIdentity(ctx, db, *fixture.request.Source, wrong); !errors.Is(err, sql.ErrNoRows) {

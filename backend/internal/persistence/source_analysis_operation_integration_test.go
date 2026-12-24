@@ -63,14 +63,8 @@ func runNormalizedSourceAnalysisAdmissionClaimAndTerminalRelease(t *testing.T, d
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
-	probeVariantID := uuid.New()
-	inspectedAt := time.Now().UTC()
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES (?,?,?,?::jsonb,?,?,?, ?,1)`, probeVariantID, location.SizeBytes, "ffprobe version 7.1.2", `{"format":{"format_name":"flac"}}`, persistence.SourceAnalysisPolicyVersion, `{}`, inspectedAt, uuid.New()); err != nil {
-		t.Fatalf("insert prior successful probe result: %v", err)
-	}
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeVariantID, work.ID); err != nil {
+	probeResultID := insertProbeRow(t, ctx, database, location.SizeBytes, uuid.New(), nil)
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeResultID, work.ID); err != nil {
 		t.Fatalf("preserve successful sibling step fixture: %v", err)
 	}
 	operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
@@ -114,7 +108,7 @@ func runNormalizedSourceAnalysisAdmissionClaimAndTerminalRelease(t *testing.T, d
 	if err := database.NewSelect().Model(&sibling).Where("work_id=?", work.ID).Where("step='probe'").Scan(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if sibling.State != "succeeded" || sibling.SuccessProbeVariantID == nil || *sibling.SuccessProbeVariantID != probeVariantID {
+	if sibling.State != "succeeded" || sibling.SuccessProbeResultID == nil || *sibling.SuccessProbeResultID != probeResultID {
 		t.Fatalf("terminal SHA failure changed successful probe sibling: %+v", sibling)
 	}
 	stored, err := persistence.NewSetupManagerRepository(database).GetOperation(ctx, operation.ID)

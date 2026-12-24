@@ -292,7 +292,15 @@ func (repository *SourceInventoryRepository) CreateNormalizedSourceAnalysisOpera
 					}
 					var cached bool
 					if row.Step == string(SourceStepProbe) {
-						if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE source_sha256=? AND ffprobe_version=? AND analysis_policy_version=?)`, digest, version, SourceAnalysisPolicyVersion).Scan(ctx, &cached); err != nil {
+						if err := tx.NewRaw(`SELECT EXISTS(
+							SELECT 1 FROM media_probe_cache cache
+							JOIN media_probe_result result ON result.id=cache.result_id
+								AND result.ffprobe_version=cache.ffprobe_version
+								AND result.analysis_policy_version=cache.analysis_policy_version
+							WHERE cache.source_sha256=? AND cache.ffprobe_version_sha256=sha256(convert_to(?, 'UTF8'))
+								AND cache.ffprobe_version=? AND cache.analysis_policy_version=?
+								AND result.size_bytes=? AND result.audio_stream_count IS NOT NULL
+						)`, digest, version, version, SourceAnalysisPolicyVersion, work.SizeBytes).Scan(ctx, &cached); err != nil {
 							return fmt.Errorf("admit source analysis: check probe cache: %w", err)
 						}
 					} else if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_fingerprint_result WHERE source_sha256=? AND fpcalc_version=?)`, digest, version).Scan(ctx, &cached); err != nil {

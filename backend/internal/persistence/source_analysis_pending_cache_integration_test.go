@@ -55,7 +55,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	digest, _ := hex.DecodeString("7a00000000000000000000000000000000000000000000000000000000000000")
 	originalOperation := uuid.New()
 	shaVariantID := uuid.New()
-	probeVariantID := shaVariantID
+	probeResultID := uuid.New()
 	inspected := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := database.NewRaw(`INSERT INTO media_variant
 		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
@@ -82,23 +82,21 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	setActiveAnalysisFFmpeg(t, ctx, database, originalInstallation)
 	probeVersion := "ffprobe version 7.1.2"
 	analysisPolicy, audioStreams := persistence.SourceAnalysisPolicyVersion, 1
-	probeVariant := &persistence.SourceMediaVariant{
-		ID: shaVariantID, AnalysisPolicyVersion: &analysisPolicy, FFProbeVersion: &probeVersion,
+	probeResult := &persistence.MediaProbeResult{
+		ID: probeResultID, SourceSHA256: digest, SizeBytes: location.SizeBytes, AnalysisPolicyVersion: &analysisPolicy, FFProbeVersion: &probeVersion,
 		FFProbeJSON: json.RawMessage(`{"format":{"format_name":"flac"}}`), ObservedTags: json.RawMessage(`{}`),
 		InspectedAt: &inspected, AppliedOperationID: &originalOperation, AudioStreamCount: &audioStreams,
 	}
-	if _, err := database.NewUpdate().Model(probeVariant).
-		Column("analysis_policy_version", "ffprobe_version", "ffprobe_json", "observed_tags", "inspected_at", "applied_operation_id", "audio_stream_count").
-		WherePK().Exec(ctx); err != nil {
-		t.Fatalf("promote canonical SHA identity with cached probe metadata: %v", err)
+	if _, err := database.NewInsert().Model(probeResult).Exec(ctx); err != nil {
+		t.Fatalf("insert cached probe: %v", err)
 	}
 	if _, err := database.NewRaw(`INSERT INTO media_probe_cache(source_sha256,ffprobe_version,ffprobe_version_sha256,analysis_policy_version,result_id)
-		VALUES(?,?,sha256(convert_to(?, 'UTF8')),?,?)`, digest, probeVersion, probeVersion, analysisPolicy, probeVariantID).Exec(ctx); err != nil {
+		VALUES(?,?,sha256(convert_to(?, 'UTF8')),?,?)`, digest, probeVersion, probeVersion, analysisPolicy, probeResultID).Exec(ctx); err != nil {
 		t.Fatalf("register promoted canonical probe cache result: %v", err)
 	}
 	lookedUp, hit, err := repository.LookupSourceProbe(ctx, [sha256.Size]byte(digest), probeVersion, analysisPolicy)
-	if err != nil || !hit || lookedUp == nil || lookedUp.ID != probeVariantID {
-		t.Fatalf("lookup active probe cache = %+v, %t, %v; want %s", lookedUp, hit, err, probeVariantID)
+	if err != nil || !hit || lookedUp == nil || lookedUp.ID != probeResultID {
+		t.Fatalf("lookup active probe cache = %+v, %t, %v; want %s", lookedUp, hit, err, probeResultID)
 	}
 	if reused, err := repository.ReusePendingSourceAnalysisCache(ctx, root.ID, work.ID, persistence.SourceStepProbe, lookedUp.ID, probeVersion, platform); err != nil || reused {
 		t.Fatalf("reused stale SHA selection after failure: %t, %v", reused, err)
@@ -131,7 +129,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	if err := database.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM source_analysis_step s JOIN source_location l ON l.id=?
 		WHERE s.work_id=? AND s.step='probe' AND s.state='pending' AND s.safe_error IS NULL
-		AND s.success_probe_variant_id IS NULL AND l.probe_status='not_analyzed'
+		AND s.success_probe_result_id IS NULL AND l.probe_status='not_analyzed'
 	)`, location.ID, work.ID).Scan(ctx, &cleanPending); err != nil || !cleanPending {
 		t.Fatalf("probe left pending without obsolete artifacts = %t, %v", cleanPending, err)
 	}
@@ -153,13 +151,13 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		t.Fatalf("count baseline River jobs before cache reuse: %v", err)
 	}
 	if reused, err := repository.ReusePendingSourceAnalysisCache(
-		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, "ffprobe 7.0", platform,
+		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeResultID, "ffprobe 7.0", platform,
 	); !errors.Is(err, persistence.ErrPendingSourceProbeVersionChanged) || reused {
 		t.Fatalf("reuse retained probe under an incompatible banner = %t, %v; want pending version mismatch", reused, err)
 	}
 	for i := 0; i < 2; i++ {
 		reused, err := repository.ReusePendingSourceAnalysisCache(
-			ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, probeVersion, platform,
+			ctx, root.ID, work.ID, persistence.SourceStepProbe, probeResultID, probeVersion, platform,
 		)
 		if err != nil {
 			t.Fatalf("reuse cached probe (attempt %d): %v", i, err)
@@ -171,11 +169,11 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	var probeState, fpState, origin string
 	var selected uuid.UUID
 	var lastOperation *uuid.UUID
-	if err := database.NewRaw(`SELECT state,success_probe_variant_id,success_reuse_origin,last_operation_id FROM source_analysis_step WHERE work_id=? AND step='probe'`, work.ID).
+	if err := database.NewRaw(`SELECT state,success_probe_result_id,success_reuse_origin,last_operation_id FROM source_analysis_step WHERE work_id=? AND step='probe'`, work.ID).
 		Scan(ctx, &probeState, &selected, &origin, &lastOperation); err != nil {
 		t.Fatalf("read selected probe: %v", err)
 	}
-	if probeState != "succeeded" || selected != probeVariantID || origin != "sha256" || lastOperation != nil {
+	if probeState != "succeeded" || selected != probeResultID || origin != "sha256" || lastOperation != nil {
 		t.Fatalf("probe selection = state %q, id %s, origin %q, last operation %v", probeState, selected, origin, lastOperation)
 	}
 	var probeStatus string
@@ -184,7 +182,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 	}
 	var retainedProvenance uuid.UUID
 	var retainedInspection time.Time
-	if err := database.NewRaw(`SELECT applied_operation_id,inspected_at FROM media_variant WHERE id=?`, probeVariantID).Scan(ctx, &retainedProvenance, &retainedInspection); err != nil || retainedProvenance != originalOperation || !retainedInspection.Equal(inspected) {
+	if err := database.NewRaw(`SELECT applied_operation_id,inspected_at FROM media_probe_result WHERE id=?`, probeResultID).Scan(ctx, &retainedProvenance, &retainedInspection); err != nil || retainedProvenance != originalOperation || !retainedInspection.Equal(inspected) {
 		t.Fatalf("cached result provenance = %s inspected=%s, %v; want original operation %s and inspection %s", retainedProvenance, retainedInspection, err, originalOperation, inspected)
 	}
 	var retainedSHA []byte
@@ -278,7 +276,7 @@ func runReusePendingSourceAnalysisCache(t *testing.T, database *bun.DB, ctx cont
 		t.Fatalf("mark probe failed: %v", err)
 	}
 	if reused, err := repository.ReusePendingSourceAnalysisCache(
-		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeVariantID, probeVersion, platform,
+		ctx, root.ID, work.ID, persistence.SourceStepProbe, probeResultID, probeVersion, platform,
 	); err != nil || reused {
 		t.Fatalf("reuse failed probe = %t, %v; want false without error", reused, err)
 	}

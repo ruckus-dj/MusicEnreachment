@@ -63,9 +63,7 @@ func TestCollectionFoundationLinksCreditsAndTrackSourcesWithPostgreSQL(t *testin
 	}
 
 	variantWithoutSHA, variantWithSHA := uuid.New(), uuid.New()
-	// A variant is only an identity here: the digestless row keeps every probe
-	// column NULL, which media_variant_probe_group_all_or_none accepts, and no
-	// invented ffprobe result is needed to reference it from a decision.
+	// A decision can reference a variant without a probe.
 	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,123)`, variantWithoutSHA); err != nil {
 		t.Fatal(err)
 	}

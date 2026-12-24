@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -26,22 +27,7 @@ type SourceRoot struct {
 
 type SourceLocation struct {
 	bun.BaseModel `bun:"table:source_location"`
-
-	ID                     uuid.UUID `bun:"id,pk,type:uuid"`
-	SourceRootID           uuid.UUID `bun:"source_root_id,type:uuid"`
-	RelativePath           string    `bun:"relative_path"`
-	SizeBytes              int64     `bun:"size_bytes"`
-	Mtime                  time.Time `bun:"mtime,nullzero"`
-	LastSeenScanGeneration int64     `bun:"last_seen_scan_generation"`
-	ProbeStatus            string    `bun:"probe_status"`
-	SafeError              *string   `bun:"safe_error,nullzero"`
-	// MediaVariantID is the saved technical result of the last successful
-	// analysis of this path, or nil when the file was never analyzed or changed
-	// since. It is never backfilled: an existing location keeps its NULL until a
-	// successful analysis replaces it.
-	MediaVariantID *uuid.UUID `bun:"media_variant_id,type:uuid,nullzero"`
-	CreatedAt      time.Time  `bun:"created_at,nullzero"`
-	UpdatedAt      time.Time  `bun:"updated_at,nullzero"`
+	domain.SourceFile
 }
 
 type SourceScanCandidate struct {

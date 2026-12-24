@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -1009,18 +1010,16 @@ func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationI
 	if audio == nil || audio.SourceSHA256 == "" {
 		return nil, nil, nil
 	}
-	digest, err := hex.DecodeString(audio.SourceSHA256)
-	if err != nil || len(digest) != sha256.Size {
+	var digest domain.MediaVariantID
+	if err := digest.UnmarshalText([]byte(audio.SourceSHA256)); err != nil {
 		return nil, nil, ErrPublicationAdmissionConflict
 	}
-	// Admission verified the selected step against this exact work. A separate
-	// probe observation has no digest of its own. Recovery must not resolve
-	// it through the cache, which may have been filled by another copy.
+	// Admission verified the selected step against this exact work. Recovery
+	// must keep that observation even when another copy filled the cache.
 	var matches bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM media_variant v
-		JOIN media_variant probe ON probe.id=? AND probe.size_bytes=v.size_bytes
+		JOIN media_probe_result probe ON probe.id=? AND probe.size_bytes=v.size_bytes AND probe.source_sha256=v.source_sha256
 		WHERE v.id=? AND v.source_sha256=? AND v.size_bytes=?
-		AND (probe.id=v.id OR probe.source_sha256 IS NULL)
 		AND probe.ffprobe_version=? AND probe.analysis_policy_version=?)`,
 		audio.ProbeResultID, audio.MediaVariantID, digest, audio.SizeBytes,
 		audio.FFProbeVersion, audio.AnalysisPolicyVersion).Scan(ctx, &matches); err != nil {
@@ -1029,7 +1028,7 @@ func publicationResultSource(ctx context.Context, tx bun.IDB, input PublicationI
 	if !matches {
 		return nil, nil, ErrPublicationAdmissionConflict
 	}
-	return digest, &audio.ProbeResultID, nil
+	return digest[:], &audio.ProbeResultID, nil
 }
 
 type publicationResultHolds struct {

@@ -1,7 +1,6 @@
 package persistence
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
@@ -39,7 +39,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 	type captureValue struct {
 		LocationID     uuid.UUID
 		MediaVariantID *uuid.UUID
-		SourceSHA256   []byte
+		SourceSHA256   *domain.MediaVariantID
 		Tags           currentArtistTags
 		Probe          currentArtistProbe
 		HasFingerprint bool
@@ -78,7 +78,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 			prior := scoring[index]
 			priorValue := values.Captures[index]
 			if !reflect.DeepEqual(priorValue.Tags, value.Tags) || !reflect.DeepEqual(priorValue.Probe, value.Probe) ||
-				!bytes.Equal(priorValue.SourceSHA256, value.SourceSHA256) {
+				!priorValue.SourceSHA256.Equal(value.SourceSHA256) {
 				return "", nil, fmt.Errorf("current artist member %s has conflicting effective source values: %w", capture.VariantID, ErrIncomingMatchConflict)
 			}
 			// Compare actual values above, then reuse the first real observation

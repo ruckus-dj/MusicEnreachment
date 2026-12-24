@@ -98,10 +98,14 @@ func (fixture *t11FirstPublication) replaceCurrentSourceLyrics(t *testing.T, lyr
 	if err != nil {
 		t.Fatal(err)
 	}
+	admitted, err := persistence.DecodePublicationInputs(fixture.readAttempt(t).FrozenInputs)
+	if err != nil || admitted.Audio == nil {
+		t.Fatalf("read first source observation: %v", err)
+	}
 	if _, err := fixture.db.ExecContext(fixture.ctx, `INSERT INTO media_metadata_result
 		(id,observed_tags,provenance,properties,observed_at,winning_result_id,applied_operation_id,cover_observed)
-		SELECT ?,?::jsonb,'{}'::jsonb,'{}'::jsonb,now(),?,applied_operation_id,true FROM media_variant WHERE id=?`,
-		resultID, string(tags), resultID, fixture.variantID); err != nil {
+		SELECT ?,?::jsonb,'{}'::jsonb,'{}'::jsonb,now(),?,applied_operation_id,true FROM media_probe_result WHERE id=?`,
+		resultID, string(tags), resultID, admitted.Audio.ProbeResultID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE track_source SET source_metadata_result_id=? WHERE track_id=? AND media_variant_id=?`,

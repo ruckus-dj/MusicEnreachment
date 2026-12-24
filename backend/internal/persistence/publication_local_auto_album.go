@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -23,23 +24,23 @@ const publicationAutoAlbumLocalLayoutVersion = 1
 // Local automatic-album grant. It is intentionally independent of the incoming
 // group and of the replaceable recheck obligation.
 type publicationAutoAlbumLocalSource struct {
-	FileMemberID        uuid.UUID       `json:"file_member_id"`
-	WorkID              uuid.UUID       `json:"work_id"`
-	SourceRootID        uuid.UUID       `json:"source_root_id"`
-	SourceLocationID    uuid.UUID       `json:"source_location_id"`
-	MediaVariantID      uuid.UUID       `json:"media_variant_id"`
-	ProviderTrackID     uuid.UUID       `json:"provider_track_id"`
-	ReleaseTrackID      uuid.UUID       `json:"release_track_id"`
-	LocalTrackID        uuid.UUID       `json:"local_track_id"`
-	TrackSourceID       uuid.UUID       `json:"track_source_id"`
-	TrackSourceInserted bool            `json:"track_source_inserted"`
-	ConfiguredPath      string          `json:"configured_path"`
-	InventoryPath       string          `json:"inventory_path"`
-	RelativePath        string          `json:"relative_path"`
-	SizeBytes           int64           `json:"size_bytes"`
-	MTime               time.Time       `json:"mtime"`
-	SourceSHA256        []byte          `json:"source_sha256,omitempty"`
-	TagEncoding         json.RawMessage `json:"tag_encoding,omitempty"`
+	FileMemberID        uuid.UUID              `json:"file_member_id"`
+	WorkID              uuid.UUID              `json:"work_id"`
+	SourceRootID        uuid.UUID              `json:"source_root_id"`
+	SourceLocationID    uuid.UUID              `json:"source_location_id"`
+	MediaVariantID      uuid.UUID              `json:"media_variant_id"`
+	ProviderTrackID     uuid.UUID              `json:"provider_track_id"`
+	ReleaseTrackID      uuid.UUID              `json:"release_track_id"`
+	LocalTrackID        uuid.UUID              `json:"local_track_id"`
+	TrackSourceID       uuid.UUID              `json:"track_source_id"`
+	TrackSourceInserted bool                   `json:"track_source_inserted"`
+	ConfiguredPath      string                 `json:"configured_path"`
+	InventoryPath       string                 `json:"inventory_path"`
+	RelativePath        string                 `json:"relative_path"`
+	SizeBytes           int64                  `json:"size_bytes"`
+	MTime               time.Time              `json:"mtime"`
+	SourceSHA256        *domain.MediaVariantID `json:"source_sha256,omitempty"`
+	TagEncoding         json.RawMessage        `json:"tag_encoding,omitempty"`
 }
 
 // publicationAutoAlbumLocalLayout is the durable Local side of
@@ -249,7 +250,7 @@ func publicationLocalAlbumSource(source matchingLocalRecheckSnapshotSource) publ
 		RelativePath:        source.Capture.RelativePath,
 		SizeBytes:           source.Capture.SizeBytes,
 		MTime:               fileversion.NormalizeMTime(source.Capture.Mtime),
-		SourceSHA256:        append([]byte(nil), source.Capture.SourceSHA256...),
+		SourceSHA256:        source.Capture.SourceSHA256,
 		TagEncoding:         append(json.RawMessage(nil), source.TagEncoding...),
 	}
 }
@@ -376,7 +377,7 @@ func publicationLocalSourceMatchesCapture(source publicationAutoAlbumLocalSource
 		*capture.MediaVariantID == source.MediaVariantID && capture.ConfiguredPath == source.ConfiguredPath &&
 		capture.InventoryPath == source.InventoryPath && capture.RelativePath == source.RelativePath &&
 		fileversion.Same(capture.SizeBytes, capture.Mtime, source.SizeBytes, source.MTime) &&
-		bytes.Equal(capture.SourceSHA256, source.SourceSHA256)
+		capture.SourceSHA256.Equal(source.SourceSHA256)
 }
 
 func publicationLocalSourceForPosition(

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -375,7 +376,8 @@ func (input PublicationAudioInput) Validate() error {
 	if input.WorkID == uuid.Nil || input.RootID == uuid.Nil || input.LocationID == uuid.Nil || input.MediaVariantID == uuid.Nil || input.ProbeResultID == uuid.Nil {
 		return fmt.Errorf("work, root, location, canonical media variant and probe result selectors are required")
 	}
-	if input.SourceSHA256 != "" && !validSHA256(input.SourceSHA256) {
+	var digest domain.MediaVariantID
+	if input.SourceSHA256 != "" && digest.UnmarshalText([]byte(input.SourceSHA256)) != nil {
 		return errors.New("publication source SHA-256 must be lowercase hexadecimal")
 	}
 	if !filepath.IsAbs(input.ConfiguredRootPath) || !filepath.IsAbs(input.InventoryRootPath) {

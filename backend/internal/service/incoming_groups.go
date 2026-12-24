@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
@@ -325,7 +326,7 @@ func pendingIncomingFolders(captures []persistence.IncomingGroupingCapture) map[
 }
 
 func incomingCaptureReady(capture persistence.IncomingGroupingCapture) bool {
-	return capture.Ready && capture.CaptureAnalysisID != nil
+	return capture.VariantID != uuid.Nil && capture.Ready && capture.CaptureAnalysisID != nil
 }
 
 // Scope captures before reading evidence. In particular, a ready duplicate in
@@ -354,7 +355,7 @@ func incomingGroupingCaptureView(
 		member := capture.VariantID
 		location := incomingInventoryLocation(capture)
 		exact := hasSurvivingLocation(member, saved[member], []IncomingLocation{location})
-		provisional := capture.VariantID == capture.WorkID || capture.VariantID == capture.LocationID
+		provisional := capture.VariantID == uuid.Nil
 		if !exact && provisional && !incomingCaptureReady(capture) && capture.MediaVariantID != nil {
 			member = *capture.MediaVariantID
 			exact = hasSurvivingLocation(member, saved[member], []IncomingLocation{location})
@@ -405,6 +406,10 @@ func buildIncomingCaptureView(
 	dormant := make(map[uuid.UUID]bool)
 	blocked := make(map[uuid.UUID]bool)
 	for _, capture := range captures {
+		// A provisional path blocks its folder, but cannot supply content.
+		if capture.VariantID == uuid.Nil {
+			continue
+		}
 		technicalIdentity, err := incomingTechnicalIdentity(capture)
 		if err != nil {
 			return incomingCaptureView{}, err
@@ -533,11 +538,11 @@ func incomingTagDisplay(tags map[string][]string, encoded json.RawMessage) (map[
 
 func incomingCaptureIdentity(capture persistence.IncomingGroupingCapture) (string, error) {
 	identity := struct {
-		MetadataWinner *uuid.UUID      `json:"metadata_winner"`
-		ObservedAt     string          `json:"observed_at"`
-		Provenance     json.RawMessage `json:"provenance"`
-		Tags           json.RawMessage `json:"tags"`
-		SHA256         []byte          `json:"sha256,omitempty"`
+		MetadataWinner *uuid.UUID             `json:"metadata_winner"`
+		ObservedAt     string                 `json:"observed_at"`
+		Provenance     json.RawMessage        `json:"provenance"`
+		Tags           json.RawMessage        `json:"tags"`
+		SHA256         *domain.MediaVariantID `json:"sha256,omitempty"`
 	}{capture.MetadataWinner, incomingTimeValue(capture.MetadataObservedAt), capture.MetadataProvenance, capture.Tags, capture.SourceSHA256}
 	encoded, err := json.Marshal(identity)
 	if err != nil {

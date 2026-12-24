@@ -17,6 +17,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -27,8 +28,7 @@ import (
 
 // TestSourceAnalysisHTTPAgainstPostgreSQL drives the inspector and the analysis
 // start through the real repository. Root ownership of a location, the stored
-// variant read and the active-analysis discovery are PostgreSQL behaviour, not
-// properties of a fake.
+// observation and active analysis all come from PostgreSQL.
 func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
@@ -70,34 +70,22 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 
 	root := decodeSourceRoot(t, sourceRequest(t, handler, http.MethodPost, "/sources",
 		fmt.Sprintf(`{"display_name":"Music","configured_path":%q,"processing_mode":"in_place"}`, t.TempDir())))
-	location := persistence.SourceLocation{
+	location := persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: root.ID, RelativePath: "disc/track.flac", SizeBytes: 2048,
 		Mtime: time.Now().UTC().Truncate(time.Microsecond), LastSeenScanGeneration: 1,
 		ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatalf("store a source location: %v", err)
 	}
-	variant := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion,
-		FFProbeVersion: "6.1.1", FFProbeJSON: json.RawMessage(technicalResultFixture),
-		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: time.Now().UTC(), AppliedOperationID: uuid.New(),
+	probeResult := &persistence.MediaProbeResult{
+		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
+		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: new(time.Now().UTC()), AppliedOperationID: new(uuid.New()),
 	}
-	if _, err := database.NewInsert().Model(variant).Exec(ctx); err != nil {
-		t.Fatalf("store a media variant: %v", err)
+	if _, err := database.NewInsert().Model(probeResult).Exec(ctx); err != nil {
+		t.Fatalf("store a probe observation: %v", err)
 	}
-	if _, err := database.NewUpdate().Model((*persistence.SourceLocation)(nil)).
-		Set("media_variant_id = ?", variant.ID).Where("id = ?", location.ID).Exec(ctx); err != nil {
-		t.Fatalf("link the stored variant: %v", err)
-	}
-
-	detailPath := "/sources/" + root.ID.String() + "/locations/" + location.ID.String()
-	detail := decodeSourceLocationDetail(t, sourceRequest(t, handler, http.MethodGet, detailPath, ""))
-	if detail.AnalysisState != "analyzed" || detail.Result == nil || len(detail.Result.Streams) != 2 ||
-		detail.ActiveAnalysisOperationID != nil {
-		t.Fatalf("stored detail = %+v", detail)
-	}
-
 	if _, err := database.NewUpdate().Model((*persistence.SourceRoot)(nil)).
 		Set("scan_generation = 1").Set("inventory_path = configured_path").
 		Set("last_successful_scan_at = now()").Set("status = ?", persistence.SourceRootStatusAvailable).
@@ -116,6 +104,16 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	}}); err != nil {
 		t.Fatalf("store current failed SHA-256 work: %v", err)
 	}
+	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, work.ID, probeResult.ID); err != nil {
+		t.Fatal(err)
+	}
+	detailPath := "/sources/" + root.ID.String() + "/locations/" + location.ID.String()
+	detail := decodeSourceLocationDetail(t, sourceRequest(t, handler, http.MethodGet, detailPath, ""))
+	if detail.AnalysisState != "analyzed" || detail.Result == nil || len(detail.Result.Streams) != 2 ||
+		detail.ActiveAnalysisOperationID != nil || detail.MediaVariantID != nil || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != probeResult.ID {
+		t.Fatalf("stored detail = %+v", detail)
+	}
+
 	retryPath := detailPath + "/retry"
 	rerunPath := detailPath + "/fingerprint/rerun"
 	for _, test := range []struct {
@@ -267,6 +265,10 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	}
 	if err := analysis.SettleNormalizedSourceAnalysisOperation(ctx, hashRow.ID, "succeeded", "sha256", ""); err != nil {
 		t.Fatal(err)
+	}
+	cached, hit, err := analysis.LookupSourceProbe(ctx, hash, *probeResult.FFProbeVersion, *probeResult.AnalysisPolicyVersion)
+	if err != nil || !hit || cached == nil || cached.ID != probeResult.ID {
+		t.Fatalf("probe after SHA retry = %+v, %v, want original observation %s", cached, err, probeResult.ID)
 	}
 	rerunResponse := sourceRequest(t, handler, http.MethodPost, detailPath+"/fingerprint/rerun", fingerprintBody)
 	if rerunResponse.Code != http.StatusAccepted {
@@ -438,8 +440,7 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	if err := store.Set(ctx, settings.ActiveFFmpegInstallationKey, ffmpegID.String()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,safe_error)
-		VALUES(?,'probe','failed','synthetic prior probe failure')`, work.ID); err != nil {
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='failed',safe_error='synthetic prior probe failure' WHERE work_id=? AND step='probe'`, work.ID); err != nil {
 		t.Fatal(err)
 	}
 	probeResponse := sourceRequest(t, handler, http.MethodPost, retryPath,
@@ -543,11 +544,11 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 	}
 	sharedPaths := []string{"shared/one.flac", "shared/two.flac"}
 	for _, relativePath := range sharedPaths {
-		sharedLocation := persistence.SourceLocation{
+		sharedLocation := persistence.SourceLocation{SourceFile: domain.SourceFile{
 			ID: uuid.New(), SourceRootID: root.ID, RelativePath: relativePath, SizeBytes: 512,
 			Mtime: time.Now().UTC().Truncate(time.Microsecond), LastSeenScanGeneration: 1,
 			ProbeStatus: persistence.SourceProbeStatusAudio, MediaVariantID: &sharedVariant.ID,
-		}
+		}}
 		if _, err := database.NewInsert().Model(&sharedLocation).Exec(ctx); err != nil {
 			t.Fatalf("insert shared location %s: %v", relativePath, err)
 		}
@@ -581,10 +582,10 @@ func TestSourceAnalysisHTTPAgainstPostgreSQL(t *testing.T) {
 
 	foreignRoot := decodeSourceRoot(t, sourceRequest(t, handler, http.MethodPost, "/sources",
 		fmt.Sprintf(`{"display_name":"Other","configured_path":%q,"processing_mode":"in_place"}`, t.TempDir())))
-	foreign := persistence.SourceLocation{
+	foreign := persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: foreignRoot.ID, RelativePath: "other.flac", SizeBytes: 64,
 		Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(&foreign).Exec(ctx); err != nil {
 		t.Fatalf("store a foreign location: %v", err)
 	}

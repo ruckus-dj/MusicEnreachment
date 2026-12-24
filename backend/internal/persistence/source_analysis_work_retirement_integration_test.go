@@ -45,10 +45,7 @@ func runEnumerationRetainsArtifactWorkAsIrreversibleTombstone(t *testing.T, data
 	if err := database.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=?`, location.ID).Scan(ctx, &workID); err != nil {
 		t.Fatalf("read original work: %v", err)
 	}
-	anchorID := uuid.New()
-	if _, err := database.NewRaw(`INSERT INTO media_variant(id,size_bytes) VALUES (?,5)`, anchorID).Exec(ctx); err != nil {
-		t.Fatalf("insert digestless work identity anchor: %v", err)
-	}
+	anchorID := insertMediaVariantRow(t, ctx, database, location.SizeBytes, first.ID)
 	if _, err := database.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, anchorID).Exec(ctx); err != nil {
 		t.Fatalf("insert work identity mapping: %v", err)
 	}
@@ -154,10 +151,9 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := database.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=?`, removedLocation.ID).Scan(ctx, &removedID); err != nil {
 		t.Fatalf("read artifact-free work: %v", err)
 	}
-	probeID := insertMediaVariantRow(t, ctx, database, removedLocation.SizeBytes, first.ID)
-	linkLocationVariant(t, ctx, database, removedLocation.ID, probeID)
+	probeID := insertProbeRow(t, ctx, database, removedLocation.SizeBytes, first.ID, nil)
 	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
-		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeID, removedID); err != nil {
+		success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeID, removedID); err != nil {
 		t.Fatal(err)
 	}
 	unreadableLocation := readLocation(t, ctx, database, root.ID, "unreadable.flac")
@@ -202,8 +198,8 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(second, root, nil)); err != nil {
 		t.Fatalf("apply complete missing-file enumeration: %v", err)
 	}
-	if !mediaVariantExists(t, ctx, database, probeID) {
-		t.Fatal("scan lost the unassigned probe result")
+	if probe, err := inventory.GetMediaProbeResult(ctx, probeID); err != nil || probe.SourceSHA256 != nil {
+		t.Fatalf("partial probe after scan = %+v, %v", probe, err)
 	}
 	var invalidatedCount int
 	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=? AND invalidated_at IS NOT NULL AND current_location_id IS NULL`, removedID).Scan(ctx, &invalidatedCount); err != nil {
@@ -275,7 +271,7 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if err := database.NewRaw(`SELECT state FROM river_job WHERE id=?`, *failedOperation.RiverJobID).Scan(ctx, &failedJobState); err != nil || failedJobState != "cancelled" {
 		t.Fatalf("failed analysis delivery after root deletion: state=%q err=%v", failedJobState, err)
 	}
-	probe, err := inventory.GetSourceMediaVariant(ctx, probeID)
+	probe, err := inventory.GetMediaProbeResult(ctx, probeID)
 	if err != nil || probe.FFProbeVersion == nil || *probe.FFProbeVersion != "7.1" || probe.SizeBytes != removedLocation.SizeBytes {
 		t.Fatalf("unassigned probe after root deletion = %+v, %v", probe, err)
 	}

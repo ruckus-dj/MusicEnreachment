@@ -203,6 +203,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 		t.Fatal(err)
 	}
 	workID, variantID, scanID, metadataID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	probeID := uuid.New()
 	releaseID, trackID, positionID, candidateID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	artistID, recordingID := uuid.New(), uuid.New()
 	installationID := uuid.New()
@@ -216,7 +217,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 			{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "ffmpeg/1", Executable: "ffprobe", Version: "1", VersionBanner: "ffprobe version 1"},
 		},
 		Audio: &persistence.PublicationAudioInput{
-			WorkID: workID, RootID: root.ID, LocationID: location.ID, MediaVariantID: variantID, ProbeResultID: variantID,
+			WorkID: workID, RootID: root.ID, LocationID: location.ID, MediaVariantID: variantID, ProbeResultID: probeID,
 			ConfiguredRootPath: root.ConfiguredPath, InventoryRootPath: root.ConfiguredPath, RelativePath: location.RelativePath,
 			SizeBytes: location.SizeBytes, MTime: location.Mtime.UTC(), AnalysisPolicyVersion: 1, FFProbeVersion: "1",
 			AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels,
@@ -251,16 +252,17 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 			ON CONFLICT (release_id,medium) DO NOTHING
 		) SELECT 1 FROM fixture_position`, []any{positionID, releaseID, trackID, recordingID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}',now())`, []any{scanID}},
-		{`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-			VALUES (?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{variantID, location.SizeBytes, scanID}},
+		{`INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, []any{variantID, location.SizeBytes}},
+		{`INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+			VALUES (?,?,1,'1','{"format":{"duration":"12.25"}}','{}',now(),?,1)`, []any{probeID, location.SizeBytes, scanID}},
 		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
 			VALUES (?,?,?,?,?,?,?,?,?,?)`, []any{workID, location.ID, root.ID, root.ConfiguredPath, root.ConfiguredPath, location.RelativePath, location.SizeBytes, location.Mtime, scanID, location.ID}},
 		{`INSERT INTO media_metadata_result(id,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
 			VALUES (?,'{"TITLE":["Title"],"ARTIST":["Artist"],"ALBUM":["Album"]}','{}',now(),?,?)`, []any{metadataID, metadataID, scanID}},
 		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)
 			VALUES (?,'metadata','succeeded','executed',?)`, []any{workID, metadataID}},
-		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_variant_id)
-			VALUES (?,'probe','succeeded','executed',?)`, []any{workID, variantID}},
+		{`INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_result_id)
+			VALUES (?,'probe','succeeded','executed',?)`, []any{workID, probeID}},
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id,finished_at)
 			VALUES (?,'publish_track_v1','succeeded','queued',jsonb_build_object('version',1,'position_id',?::text,'output_epoch',?::text,'intent_kind','audio'),1,?,now())`,
 			[]any{operationID, positionID, epoch, jobID}},

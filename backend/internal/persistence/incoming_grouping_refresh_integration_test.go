@@ -39,6 +39,15 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		return insertAnalysisLocation(t, ctx, db, root.ID, path, 4096, probeMtime())
 	}
 	locationA, locationB := insertLocation("one/a.flac"), insertLocation("two/b.flac")
+	pending, err := grouping.CurrentCaptures(ctx)
+	if err != nil || len(pending) != 2 {
+		t.Fatalf("unanalysed inventory: %v, %v", pending, err)
+	}
+	for _, c := range pending {
+		if c.VariantID != uuid.Nil || c.WorkID != c.LocationID || c.Variant() != nil || c.Ready {
+			t.Fatal("path became confirmed content before analysis")
+		}
+	}
 	observedAt := time.Now().UTC()
 	settle := func(location persistence.SourceLocation, digestMarker byte, tagsObservedAt time.Time) uuid.UUID {
 		t.Helper()

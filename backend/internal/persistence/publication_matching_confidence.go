@@ -79,7 +79,7 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 		true AS ready
 		FROM track_publication p
 		JOIN media_variant v ON v.source_sha256=p.source_sha256
-		JOIN media_variant probe ON probe.id=p.source_probe_result_id
+		JOIN media_probe_result probe ON probe.id=p.source_probe_result_id
 		JOIN media_metadata_result m ON m.source_sha256=v.source_sha256
 		LEFT JOIN media_fingerprint_result f ON f.source_sha256=v.source_sha256
 		WHERE p.position_id=? AND p.generation=? AND probe.ffprobe_json IS NOT NULL`,

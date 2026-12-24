@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 func TestCurrentArtistScoringProbeUsesExactEffectiveDuration(t *testing.T) {
@@ -95,7 +96,7 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		"algorithm":   func(c *IncomingGroupingCapture) { c.FingerprintAlgorithmID = new(int16(2)) },
 		"fpcalc":      func(c *IncomingGroupingCapture) { c.FingerprintVersion = new("other") },
 		"parser":      func(c *IncomingGroupingCapture) { c.FingerprintParserVersion = new(2) },
-		"source":      func(c *IncomingGroupingCapture) { c.SourceSHA256 = make([]byte, 32) },
+		"source":      func(c *IncomingGroupingCapture) { c.SourceSHA256 = &domain.MediaVariantID{} },
 	} {
 		changed := second
 		change(&changed)
@@ -146,7 +147,7 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		{"effective duration", func(c *IncomingGroupingCapture) {
 			c.ProbeResult = json.RawMessage(`{"format":{"duration":2},"streams":[{"codec_type":"audio"}]}`)
 		}},
-		{"source content", func(c *IncomingGroupingCapture) { c.SourceSHA256 = []byte{1} }},
+		{"source content", func(c *IncomingGroupingCapture) { c.SourceSHA256 = &domain.MediaVariantID{1} }},
 	} {
 		t.Run(conflict.name, func(t *testing.T) {
 			conflict.edit(&input.Captures[1])

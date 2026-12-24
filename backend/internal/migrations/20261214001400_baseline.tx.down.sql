@@ -36,7 +36,7 @@ DECLARE
         'matching_local_recheck', 'matching_local_recheck_handoff', 'matching_local_recheck_publication',
         'matching_local_recheck_source', 'matching_provider_dependency', 'matching_run',
         'matching_run_target', 'media_fingerprint_result',
-        'media_metadata_result', 'media_probe_cache', 'media_variant',
+        'media_metadata_result', 'media_probe_cache', 'media_probe_result', 'media_variant',
         'musicbrainz_accepted_alias', 'musicbrainz_binding_eligibility', 'musicbrainz_evidence_revision',
         'musicbrainz_graph_revision', 'musicbrainz_lookup_issue', 'musicbrainz_manual_entity_receipt',
         'musicbrainz_manual_release_receipt', 'obsolete_publication_output_cleanup', 'operation',
@@ -69,7 +69,7 @@ DECLARE
         'source_cleanup_explicit_retry_item', 'source_cleanup_explicit_retry_resolution',
         'source_cleanup_item', 'source_cleanup_owner', 'source_cleanup_recovery_item',
         'source_cleanup_recovery_state', 'source_cleanup_root_abandonment', 'source_location',
-        'source_root', 'source_scan_apply_receipt', 'source_scan_candidate', 'source_work_variant_identity',
+        'source_retained_analysis', 'source_root', 'source_scan_apply_receipt', 'source_scan_candidate', 'source_work_variant_identity',
         'tool_installation', 'tools_execution_claim', 'track_artist',
         'track_edition_revision', 'track_publication', 'track_publication_attempt',
         'track_source', 'track_source_visibility'

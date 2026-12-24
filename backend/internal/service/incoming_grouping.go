@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 // IncomingLocation describes one current inventory location for a file
@@ -50,20 +51,8 @@ type IncomingTagCorrection struct {
 	Candidates int `json:"candidates"`
 }
 
-type IncomingGroup struct {
-	ID             uuid.UUID
-	Revision       string
-	Manual         bool
-	Members        []uuid.UUID
-	UnreadyMembers []uuid.UUID
-	Diagnostics    []IncomingGroupingDiagnostic
-}
-
-type IncomingGroupingDiagnostic struct {
-	VariantID uuid.UUID
-	Code      string
-	Values    []string
-}
+type IncomingGroup = domain.IncomingGroup
+type IncomingGroupingDiagnostic = domain.IncomingGroupingDiagnostic
 
 type incomingTagFields struct {
 	Album       []string `json:"album"`

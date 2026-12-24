@@ -444,10 +444,12 @@ const currentOperationTargets = `
 	) AS target ON run.id IS NOT NULL
 	LEFT JOIN incoming_group AS grp ON grp.id=target.group_id AND grp.revision=target.revision
 	LEFT JOIN LATERAL (
-		SELECT min(NULLIF(btrim(variant.observed_tags->'ALBUM'->>0), '')) AS title
-		FROM incoming_group_member member JOIN media_variant variant ON variant.id=member.variant_id
+		SELECT min(NULLIF(btrim(probe.observed_tags->'ALBUM'->>0), '')) AS title
+		FROM incoming_group_location_execution member
+		JOIN source_analysis_step step ON step.work_id=member.work_id AND step.step='probe' AND step.state='succeeded'
+		JOIN media_probe_result probe ON probe.id=step.success_probe_result_id
 		WHERE member.group_id=grp.id
-		HAVING count(DISTINCT lower(NULLIF(btrim(variant.observed_tags->'ALBUM'->>0), '')))=1
+		HAVING count(DISTINCT lower(NULLIF(btrim(probe.observed_tags->'ALBUM'->>0), '')))=1
 	) AS album ON grp.id IS NOT NULL`
 
 // currentOperationTargetRefs resolves the identities of a linked target. It is
