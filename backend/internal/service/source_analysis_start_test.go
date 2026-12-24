@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -79,7 +80,7 @@ func TestRetryStepTargetsExactFailedSHA(t *testing.T) {
 	rootID, locationID, workID := uuid.New(), uuid.New(), uuid.New()
 	mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}}
 	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	repository := &sourceAnalysisStartRepositoryFixture{detail: &persistence.SourceLocationDetailSnapshot{
 		Root: root, Location: location, Work: work,
@@ -105,7 +106,7 @@ func TestRetryStepRejectsSucceededAndMismatchedWork(t *testing.T) {
 	rootID, locationID, workID := uuid.New(), uuid.New(), uuid.New()
 	mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}}
 	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	repository := &sourceAnalysisStartRepositoryFixture{detail: &persistence.SourceLocationDetailSnapshot{Root: root, Location: location, Work: work,
 		Steps: []persistence.SourceAnalysisStep{{WorkID: workID, Step: "sha256", State: "succeeded"}},
@@ -138,7 +139,7 @@ func TestToolStepsUseOnlyTheirSelectedManagedExecutableTransiently(t *testing.T)
 			mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 			stepName := persistence.SourceStepName(test.step)
 			root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-			location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
+			location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}}
 			work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 			evidence := map[string]string{test.executable: test.banner}
 			if test.packageKind == "ffmpeg" {
@@ -201,7 +202,7 @@ func TestFingerprintRetryAndRerunDoNotDependOnProbeOrMatchingEligibility(t *test
 			rootID, locationID, workID, installationID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 			root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-			location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, ProbeStatus: persistence.SourceProbeStatusNoAudio}
+			location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime, ProbeStatus: persistence.SourceProbeStatusNoAudio}}
 			work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 			installation := &persistence.ToolInstallation{ID: installationID, PackageKind: "fpcalc", State: "ready", RelativePath: "fpcalc/1.6.1", PlatformGOOS: "linux", PlatformGOARCH: "amd64", Version: "1.6.1", VerifiedAt: new(time.Now()), ExecutableVerificationOutput: []byte(`{"fpcalc":"fpcalc version 1.6.1"}`)}
 			repository := &sourceAnalysisStartRepositoryFixture{detail: &persistence.SourceLocationDetailSnapshot{
@@ -254,7 +255,7 @@ func TestRetryOperationUsesCurrentToolsWithoutPersistingToolPins(t *testing.T) {
 	}
 	mtime := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}}
 	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	currentTool := persistence.SourceAnalysisToolSelection{PackageKind: "fpcalc", InstallationID: currentToolID, RelativePath: "fpcalc/current", Executable: "fpcalc", Version: "1.6.1", VersionBanner: "fpcalc version 1.6.1"}
 	repository := &sourceAnalysisStartRepositoryFixture{operations: map[uuid.UUID]*persistence.Operation{original.ID: original},
@@ -308,7 +309,7 @@ func TestRetryOperationBatchRetriesOnlyStepsFailedByTheOriginalOperation(t *test
 		SourceAnalysisMode: persistence.SourceAnalysisModeBatch, InputSnapshot: raw,
 	}
 	root := &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", InventoryPath: new("/music"), Status: persistence.SourceRootStatusAvailable}
-	location := &persistence.SourceLocation{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}}
 	work := &persistence.SourceAnalysisWork{ID: workID, SourceRootID: rootID, LocationID: locationID, CurrentLocationID: &locationID, ConfiguredPath: "/music", InventoryPath: "/music", RelativePath: "track.flac", SizeBytes: 123, Mtime: mtime}
 	otherOperationID := uuid.New()
 	repository := &sourceAnalysisStartRepositoryFixture{

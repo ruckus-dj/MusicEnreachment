@@ -4,7 +4,6 @@ package jobs
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -79,13 +78,8 @@ func TestSourceAnalysisFailureWakesSubscriberPostgreSQL(t *testing.T) {
 // location to it, which is the previous result a failing analysis must keep.
 func (fixture *analysisDispatchFixture) insertLinkedPreviousVariant(t *testing.T, ctx context.Context) uuid.UUID {
 	t.Helper()
-	variant := &persistence.MediaVariant{
+	variant := &persistence.SourceMediaVariant{
 		ID: uuid.New(), SizeBytes: fixture.track.SizeBytes,
-		AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion,
-		FFProbeVersion:        "ffprobe version " + analysisDispatchRelease,
-		FFProbeJSON:           json.RawMessage(`{"format":{},"streams":[]}`),
-		ObservedTags:          json.RawMessage(`{}`),
-		InspectedAt:           time.Now().UTC(), AppliedOperationID: uuid.New(),
 	}
 	if _, err := fixture.database.NewInsert().Model(variant).Exec(ctx); err != nil {
 		t.Fatalf("insert the previous variant: %v", err)

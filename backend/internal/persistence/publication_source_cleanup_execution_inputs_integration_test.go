@@ -116,6 +116,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		name, query string
 		argument    any
 	}{
+		{"source digest", `UPDATE source_cleanup_item SET source_snapshot=jsonb_set(source_snapshot,'{source_sha256}',to_jsonb(repeat('ab',32))) WHERE operation_id=?`, admitted.OperationID},
 		{"source size", `UPDATE source_location SET size_bytes=size_bytes+1 WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
 		{"source mtime", `UPDATE source_location SET mtime=mtime+interval '1 microsecond' WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
 		{"source root unavailable", `UPDATE source_root SET status='unavailable',safe_error='source unavailable' WHERE id IN (SELECT source_root_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},

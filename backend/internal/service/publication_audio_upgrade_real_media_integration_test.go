@@ -309,8 +309,10 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE media_variant SET size_bytes=?,ffprobe_version=?,ffprobe_json=?::jsonb,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=1 WHERE id=?`,
-			info.Size(), ffprobeBanner, string(probe), mustJSONText(t, capture.Tags), info.ModTime().UTC(), scanOperationID, variantID); err != nil {
+		if _, err := db.ExecContext(ctx, `WITH resized AS (UPDATE media_variant SET size_bytes=? WHERE id=?)
+			UPDATE media_probe_result SET size_bytes=?,ffprobe_version=?,ffprobe_json=?::jsonb,observed_tags=?::jsonb,inspected_at=?,applied_operation_id=?,audio_stream_count=1
+			WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe')`,
+			info.Size(), variantID, info.Size(), ffprobeBanner, string(probe), mustJSONText(t, capture.Tags), info.ModTime().UTC(), scanOperationID, workID); err != nil {
 			t.Fatalf("refresh real low-quality probe facts before admission: %v", err)
 		}
 		if _, err := db.ExecContext(ctx, `UPDATE source_location SET size_bytes=?,mtime=?,probe_status='audio' WHERE id=?`, info.Size(), info.ModTime().UTC(), locationID); err != nil {
@@ -1287,8 +1289,12 @@ func mustJSONText(t *testing.T, value any) string {
 }
 
 func insertRealSourceFacts(ctx context.Context, db *bun.DB, rootID uuid.UUID, configured, inventory, relative string, variantID, locationID, workID, scanOperationID uuid.UUID, size int64, mtime time.Time, probe, ffprobeVersion string, capture metadata.Capture) error {
-	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?, ?,1,?,?::jsonb,?::jsonb,?,?,1)`,
-		variantID, size, ffprobeVersion, probe, mustJSONNoFatal(capture.Tags), mtime, scanOperationID); err != nil {
+	probeID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes) VALUES (?,?)`, variantID, size); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?, ?,1,?,?::jsonb,?::jsonb,?,?,1)`,
+		probeID, size, ffprobeVersion, probe, mustJSONNoFatal(capture.Tags), mtime, scanOperationID); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) SELECT ?,id,?,?,?,scan_generation,'audio',? FROM source_root WHERE id=?`,
@@ -1302,7 +1308,7 @@ func insertRealSourceFacts(ctx context.Context, db *bun.DB, rootID uuid.UUID, co
 	if _, err := db.ExecContext(ctx, `INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, workID, variantID); err != nil {
 		return err
 	}
-	_, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, workID, variantID)
+	_, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, workID, probeID)
 	return err
 }
 

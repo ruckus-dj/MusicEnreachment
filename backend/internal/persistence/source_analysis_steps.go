@@ -313,15 +313,16 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 				SafeError: ErrSourceDigestSizeConflict.Error(),
 			})
 		}
+		var shared incomingSharedAnalysisResults
+		// Lock the selected observation before the fingerprint, in delivery order.
+		if err := promoteSourceProbe(ctx, tx, locked.Work.ID, canonical, &shared); err != nil {
+			return fmt.Errorf("apply source sha256: promote probe: %w", err)
+		}
 		if err := fenceSourcePromotionConsumers(ctx, tx, apply.WorkID, scope); err != nil {
 			return fmt.Errorf("apply source sha256: %w", err)
 		}
-		var shared incomingSharedAnalysisResults
 		if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
 			return fmt.Errorf("apply source sha256: promote selected results: %w", err)
-		}
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, canonical); err != nil {
-			return fmt.Errorf("apply source sha256: read promoted canonical digest: %w", err)
 		}
 		if _, err := writeSourceLocationWithDataChange(ctx, tx, `UPDATE source_location SET media_variant_id=?, updated_at=now() WHERE id=?`, canonical.ID, locked.Location.ID); err != nil {
 			return fmt.Errorf("apply source sha256: link canonical identity: %w", err)
@@ -357,14 +358,13 @@ func (repository *SourceInventoryRepository) ApplySourceSHA256(ctx context.Conte
 	return canonical, nil
 }
 
-// ApplySourceProbe commits a successful technical probe while preserving SHA
-// identity and prior selected consumers. Canonical probe provenance is filled
-// only if absent; otherwise this work retains its own probe-bearing row.
-func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Context, apply SourceProbeApply) (*SourceMediaVariant, error) {
+// ApplySourceProbe selects the exact observation produced by this attempt.
+// The cache may already point at another observation of the same content.
+func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Context, apply SourceProbeApply) (*MediaProbeResult, error) {
 	if apply.SizeBytes < 0 || apply.AnalysisPolicy < 1 || apply.FFProbeVersion == "" || len(apply.FFProbeJSON) == 0 || apply.ObservedTags == nil || apply.InspectedAt.IsZero() || apply.AudioStreamCount < 0 {
 		return nil, fmt.Errorf("apply source probe: complete probe result is required")
 	}
-	var result *SourceMediaVariant
+	var result *MediaProbeResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("apply source probe: lock source mutation compatibility: %w", err)
@@ -374,12 +374,12 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 			return fmt.Errorf("apply source probe: %w", err)
 		}
 		if err := checkSourceStepApplyFence(locked, apply.StepAttempt); err != nil {
-			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == apply.StepAttempt && sameUUID(locked.Step.LastOperationID, apply.OperationID) && locked.Step.SuccessProbeVariantID != nil {
-				id := *locked.Step.SuccessProbeVariantID
+			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == apply.StepAttempt && sameUUID(locked.Step.LastOperationID, apply.OperationID) && locked.Step.SuccessProbeResultID != nil {
+				id := *locked.Step.SuccessProbeResultID
 				var matches bool
-				if scanErr := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_variant WHERE id=? AND size_bytes=? AND ffprobe_version=? AND ffprobe_json=?::jsonb AND observed_tags=?::jsonb AND analysis_policy_version=? AND inspected_at=? AND audio_stream_count=?)`, id, apply.SizeBytes, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.AnalysisPolicy, apply.InspectedAt, apply.AudioStreamCount).Scan(ctx, &matches); scanErr == nil && matches {
-					result = new(SourceMediaVariant)
-					if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, id).Scan(ctx, result); err == nil {
+				if scanErr := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM media_probe_result WHERE id=? AND source_sha256=? AND size_bytes=? AND ffprobe_version=? AND ffprobe_json=?::jsonb AND observed_tags=?::jsonb AND analysis_policy_version=? AND inspected_at=? AND audio_stream_count=?)`, id, locked.Digest, apply.SizeBytes, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.AnalysisPolicy, apply.InspectedAt, apply.AudioStreamCount).Scan(ctx, &matches); scanErr == nil && matches {
+					result = new(MediaProbeResult)
+					if err := tx.NewRaw(`SELECT * FROM media_probe_result WHERE id=?`, id).Scan(ctx, result); err == nil {
 						return repairReplayedSourceProbe(ctx, tx, locked, apply.AudioStreamCount)
 					}
 				}
@@ -389,31 +389,18 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if locked.Operation.State != "running" || apply.SizeBytes != locked.Work.SizeBytes {
 			return fmt.Errorf("apply source probe: %w", ErrSourceAnalysisStale)
 		}
-		result = new(SourceMediaVariant)
-		var shared incomingSharedAnalysisResults
-		canonical := new(SourceMediaVariant)
-		if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=? FOR NO KEY UPDATE`, locked.SHAVariantID).Scan(ctx, canonical); err != nil {
-			return fmt.Errorf("apply source probe: lock canonical identity: %w", err)
-		}
-		if canonical.FFProbeVersion == nil {
-			if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant SET ffprobe_version=?, ffprobe_json=?::jsonb, analysis_policy_version=?, observed_tags=?::jsonb,
-					inspected_at=?, applied_operation_id=?, audio_stream_count=? WHERE id=? AND ffprobe_version IS NULL`, apply.FFProbeVersion, apply.FFProbeJSON, apply.AnalysisPolicy, apply.ObservedTags, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount, canonical.ID).Exec(ctx); err != nil {
-				return fmt.Errorf("apply source probe: fill canonical probe: %w", err)
-			}
-			if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, canonical.ID).Scan(ctx, result); err != nil {
-				return fmt.Errorf("apply source probe: read canonical result: %w", err)
-			}
-			shared.probe = &result.ID
-		} else {
-			result, err = insertSourceProbeVariant(ctx, tx, locked.Work.SizeBytes, apply)
-			if err != nil {
-				return err
-			}
+		result = new(MediaProbeResult)
+		if err := tx.NewRaw(`INSERT INTO media_probe_result
+			(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+			VALUES(?,?,?,?,?,?::jsonb,?::jsonb,?,?,?) RETURNING *`,
+			uuid.New(), locked.Digest, apply.SizeBytes, apply.AnalysisPolicy, apply.FFProbeVersion,
+			apply.FFProbeJSON, apply.ObservedTags, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount).Scan(ctx, result); err != nil {
+			return fmt.Errorf("apply source probe: insert observation: %w", err)
 		}
 		if err := updateSourceLocationProbeStatus(ctx, tx, locked.Location.ID, apply.AudioStreamCount); err != nil {
 			return fmt.Errorf("apply source probe: persist location probe status: %w", err)
 		}
-		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_probe_variant_id=?, success_reuse_origin='executed', safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded', success_probe_result_id=?, success_reuse_origin='executed', safe_error=NULL,
 			execution_operation_id=NULL, execution_operation_attempt=NULL, execution_job_id=NULL, last_operation_id=?, updated_at=now()
 			WHERE work_id=? AND step='probe' AND step_attempt=?`, result.ID, apply.OperationID, locked.Work.ID, apply.StepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("apply source probe: persist step: %w", err)
@@ -424,7 +411,7 @@ func (repository *SourceInventoryRepository) ApplySourceProbe(ctx context.Contex
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
-		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
+		if err := invalidateIncomingGroupingForLocations(ctx, tx, locked.Location.ID); err != nil {
 			return fmt.Errorf("apply source probe: %w", err)
 		}
 		return recordScanPipelineAnalysis(ctx, tx, locked.Work.ID, SourceStepProbe, true)
@@ -688,11 +675,11 @@ func (repository *SourceInventoryRepository) ReuseSourceFingerprint(ctx context.
 // ReuseSourceProbe selects an immutable probe cache row for the current SHA
 // identity. It never rewrites canonical provenance or attaches the cache row to
 // the location; the step records only which reusable result it selected.
-func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Context, claim SourceStepClaim, capturedStepAttempt int, resultID uuid.UUID, ffprobeVersion string, policy int) (*SourceMediaVariant, error) {
+func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Context, claim SourceStepClaim, capturedStepAttempt int, resultID uuid.UUID, ffprobeVersion string, policy int) (*MediaProbeResult, error) {
 	if claim.Step != SourceStepProbe || claim.WorkID == uuid.Nil || claim.OperationID == uuid.Nil || claim.OperationAttempt < 1 || claim.JobID < 1 || capturedStepAttempt < 1 || resultID == uuid.Nil || ffprobeVersion == "" || policy < 1 {
 		return nil, fmt.Errorf("reuse source probe: valid probe fence, result identity, version, and policy are required")
 	}
-	var selected *SourceMediaVariant
+	var selected *MediaProbeResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("reuse source probe: lock source mutation compatibility: %w", err)
@@ -705,9 +692,10 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if err := tx.NewRaw(`SELECT source_sha256 FROM media_variant WHERE id=? FOR SHARE`, locked.SHAVariantID).Scan(ctx, &digest); err != nil || len(digest) != 32 {
 			return fmt.Errorf("reuse source probe: selected SHA identity is unavailable")
 		}
-		selected = new(SourceMediaVariant)
+		selected = new(MediaProbeResult)
 		if err := tx.NewRaw(`SELECT result.* FROM media_probe_cache cache
-			JOIN media_variant result ON result.id=cache.result_id
+			JOIN media_probe_result result ON result.id=cache.result_id AND result.source_sha256=cache.source_sha256
+			AND result.ffprobe_version=cache.ffprobe_version AND result.analysis_policy_version=cache.analysis_policy_version
 			WHERE cache.source_sha256=? AND cache.ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND cache.ffprobe_version=? AND cache.analysis_policy_version=?
 			AND result.id=? AND result.size_bytes=?`, digest, ffprobeVersion, ffprobeVersion, policy, resultID, locked.Work.SizeBytes).Scan(ctx, selected); err != nil {
 			return fmt.Errorf("reuse source probe: cache result does not match current digest, size, version, and policy: %w", err)
@@ -716,7 +704,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 			return fmt.Errorf("reuse source probe: cached result has no audio stream count")
 		}
 		if err := checkSourceStepApplyFence(locked, capturedStepAttempt); err != nil {
-			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == capturedStepAttempt && sameUUID(locked.Step.LastOperationID, claim.OperationID) && sameUUID(locked.Step.SuccessProbeVariantID, resultID) {
+			if locked.Step.State == "succeeded" && locked.Step.StepAttempt == capturedStepAttempt && sameUUID(locked.Step.LastOperationID, claim.OperationID) && sameUUID(locked.Step.SuccessProbeResultID, resultID) {
 				return repairReplayedSourceProbe(ctx, tx, locked, *selected.AudioStreamCount)
 			}
 			return fmt.Errorf("reuse source probe: %w", ErrSourceAnalysisStale)
@@ -724,7 +712,7 @@ func (repository *SourceInventoryRepository) ReuseSourceProbe(ctx context.Contex
 		if locked.Operation.State != "running" {
 			return fmt.Errorf("reuse source probe: %w", ErrSourceAnalysisStale)
 		}
-		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=?,success_reuse_origin='sha256',safe_error=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET state='succeeded',success_probe_result_id=?,success_reuse_origin='sha256',safe_error=NULL,
 			execution_operation_id=NULL,execution_operation_attempt=NULL,execution_job_id=NULL,last_operation_id=?,updated_at=now()
 			WHERE work_id=? AND step='probe' AND step_attempt=?`, resultID, claim.OperationID, claim.WorkID, capturedStepAttempt).Exec(ctx); err != nil {
 			return fmt.Errorf("reuse source probe: select cached result: %w", err)
@@ -752,7 +740,7 @@ func deleteUnreferencedSourceFingerprintResult(ctx context.Context, tx bun.IDB, 
 	}
 	return deleteSupersededCapture(ctx, tx, resultID, "media_fingerprint_result", artistSearchFingerprintMutation, `
 		AND NOT EXISTS (SELECT 1 FROM source_analysis_step s WHERE s.success_fingerprint_result_id = result.id)
-		AND NOT EXISTS (SELECT 1 FROM media_variant v WHERE v.retained_fingerprint_result_id = result.id)`)
+		AND NOT EXISTS (SELECT 1 FROM source_retained_analysis v WHERE v.fingerprint_result_id = result.id)`)
 }
 
 // FailSourceAnalysisStep records one safe error while retaining any successful
@@ -880,19 +868,6 @@ func checkSourceStepApplyFence(locked *lockedSourceStep, attempt int) error {
 	return nil
 }
 
-func insertSourceProbeVariant(ctx context.Context, tx bun.Tx, size int64, apply SourceProbeApply) (*SourceMediaVariant, error) {
-	id := uuid.New()
-	if _, err := tx.NewRaw(`INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES(?,?,?, ?,?::jsonb,?::jsonb,?,?,?)`, id, size, apply.AnalysisPolicy, apply.FFProbeVersion, apply.FFProbeJSON, apply.ObservedTags, apply.InspectedAt, apply.OperationID, apply.AudioStreamCount).Exec(ctx); err != nil {
-		return nil, fmt.Errorf("insert probe-bearing result: %w", err)
-	}
-	result := new(SourceMediaVariant)
-	if err := tx.NewRaw(`SELECT * FROM media_variant WHERE id=?`, id).Scan(ctx, result); err != nil {
-		return nil, fmt.Errorf("read probe-bearing result: %w", err)
-	}
-	return result, nil
-}
-
 func registerSourceProbeCache(ctx context.Context, tx bun.IDB, digest []byte, resultID uuid.UUID) error {
 	if len(digest) != 32 || resultID == uuid.Nil {
 		return fmt.Errorf("valid digest and probe result are required")
@@ -900,8 +875,8 @@ func registerSourceProbeCache(ctx context.Context, tx bun.IDB, digest []byte, re
 	var version string
 	var policy int
 	if err := tx.NewRaw(`SELECT result.ffprobe_version, result.analysis_policy_version
-		FROM media_variant result
-		JOIN media_variant canonical ON canonical.source_sha256=? AND canonical.size_bytes=result.size_bytes
+		FROM media_probe_result result
+		JOIN media_variant canonical ON canonical.source_sha256=result.source_sha256 AND canonical.source_sha256=? AND canonical.size_bytes=result.size_bytes
 		WHERE result.id=? AND result.ffprobe_version IS NOT NULL`, digest, resultID).Scan(ctx, &version, &policy); err != nil {
 		return fmt.Errorf("probe cache association does not match digest size, version and policy: %w", err)
 	}
@@ -921,25 +896,34 @@ func registerSourceProbeCache(ctx context.Context, tx bun.IDB, digest []byte, re
 	return nil
 }
 
-func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, canonical *SourceMediaVariant, shared *incomingSharedAnalysisResults) error {
-	var probeStep SourceAnalysisStep
-	if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='probe'`, locked.Work.ID).Scan(ctx, &probeStep); err != nil && err != sql.ErrNoRows {
+// A partial observation may acquire its digest once. Its ID and evidence stay fixed.
+func promoteSourceProbe(ctx context.Context, tx bun.Tx, workID uuid.UUID, canonical *SourceMediaVariant, shared *incomingSharedAnalysisResults) error {
+	var id uuid.UUID
+	err := tx.NewRaw(`SELECT success_probe_result_id FROM source_analysis_step
+	WHERE work_id=? AND step='probe' AND success_probe_result_id IS NOT NULL`, workID).Scan(ctx, &id)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
-	if probeStep.SuccessProbeVariantID != nil && canonical.FFProbeVersion == nil {
-		if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant dst SET ffprobe_version=src.ffprobe_version, ffprobe_json=src.ffprobe_json,
-			analysis_policy_version=src.analysis_policy_version, observed_tags=src.observed_tags, inspected_at=src.inspected_at,
-			applied_operation_id=src.applied_operation_id, audio_stream_count=src.audio_stream_count
-			FROM media_variant src WHERE dst.id=? AND dst.ffprobe_version IS NULL AND src.id=?`, canonical.ID, *probeStep.SuccessProbeVariantID).Exec(ctx); err != nil {
-			return err
-		}
-		shared.probe = &canonical.ID
+	changed, err := artistSearchWrite(tx, artistSearchProbeMutation, `UPDATE media_probe_result
+	SET source_sha256=? WHERE id=? AND size_bytes=? AND source_sha256 IS NULL`,
+		canonical.SourceSHA256, id, canonical.SizeBytes).Exec(ctx)
+	if err != nil {
+		return err
 	}
-	if probeStep.SuccessProbeVariantID != nil {
-		if err := registerSourceProbeCache(ctx, tx, canonical.SourceSHA256, *probeStep.SuccessProbeVariantID); err != nil {
-			return fmt.Errorf("register probe cache: %w", err)
-		}
+	count, err := changed.RowsAffected()
+	if err != nil {
+		return err
 	}
+	if count != 0 {
+		shared.probe = &id
+	}
+	return registerSourceProbeCache(ctx, tx, canonical.SourceSHA256, id)
+}
+
+func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, canonical *SourceMediaVariant, shared *incomingSharedAnalysisResults) error {
 	var fingerprintStep SourceAnalysisStep
 	if err := tx.NewRaw(`SELECT * FROM source_analysis_step WHERE work_id=? AND step='fingerprint'`, locked.Work.ID).Scan(ctx, &fingerprintStep); err != nil && err != sql.ErrNoRows {
 		return err

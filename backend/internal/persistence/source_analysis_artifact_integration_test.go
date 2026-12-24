@@ -634,19 +634,14 @@ func runSourceAnalysisArtifactSettlementKeepsCumulativeCopyForSingleStepRetryWit
 	if probe.State != "failed" || fingerprint.State != "failed" {
 		t.Fatalf("single-step settlement changed failed siblings: probe=%q fingerprint=%q", probe.State, fingerprint.State)
 	}
-	probeResultID := uuid.New()
-	if _, err := fixture.database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES (?,?,?,?,?,?,?, ?,1)`, probeResultID, fixture.work.SizeBytes, "ffprobe version 7.1.2", `{"format":{"format_name":"flac"}}`, persistence.SourceAnalysisPolicyVersion, `{}`, time.Now().UTC(), operation.ID); err != nil {
-		t.Fatalf("insert successful probe result: %v", err)
-	}
+	probeResultID := insertProbeRow(t, ctx, fixture.database, fixture.work.SizeBytes, operation.ID, &resultID)
 	fingerprintResultID := uuid.New()
 	if _, err := fixture.database.ExecContext(ctx, `INSERT INTO media_fingerprint_result
 		(id,winning_result_id,fpcalc_version,version_banner,algorithm_namespace,algorithm_id,fingerprint,reported_duration,calculated_at,applied_operation_id,parser_contract_version)
 		VALUES (?,?,?,?,?,?,?,?,?,?,?)`, fingerprintResultID, fingerprintResultID, "1.5.1", "fpcalc version 1.5.1", "chromaprint", 1, "AQAA", 1.0, time.Now().UTC(), operation.ID, 1); err != nil {
 		t.Fatalf("insert successful fingerprint result: %v", err)
 	}
-	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=CASE WHEN step='probe' THEN ? ELSE success_probe_variant_id END,success_fingerprint_result_id=CASE WHEN step='fingerprint' THEN ? ELSE success_fingerprint_result_id END,success_reuse_origin='executed',safe_error=NULL WHERE work_id=? AND step IN ('probe','fingerprint')`, probeResultID, fingerprintResultID, fixture.work.ID); err != nil {
+	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_probe_result_id=CASE WHEN step='probe' THEN ? ELSE success_probe_result_id END,success_fingerprint_result_id=CASE WHEN step='fingerprint' THEN ? ELSE success_fingerprint_result_id END,success_reuse_origin='executed',safe_error=NULL WHERE work_id=? AND step IN ('probe','fingerprint')`, probeResultID, fingerprintResultID, fixture.work.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := fixture.database.NewSelect().Model(&stored).Where("id=?", artifactID).Scan(ctx); err != nil {

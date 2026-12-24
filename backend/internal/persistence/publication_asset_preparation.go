@@ -239,7 +239,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 			JOIN source_analysis_work w ON w.id=i.work_id
 			JOIN media_metadata_result m ON m.id=a.source_metadata_result_id
 			JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded'
-			JOIN media_variant v ON v.id=p.success_probe_variant_id
+			JOIN media_probe_result v ON v.id=p.success_probe_result_id
 			WHERE position.id=? AND position.release_id=? AND a.id=? AND a.media_variant_id=?
 				AND w.id=? AND w.current_location_id=? AND w.source_root_id=? AND w.invalidated_at IS NULL
 				AND w.size_bytes=? AND w.mtime=?`, attempt.PositionID, scope.ExplicitReleaseID, scope.AssociationID,
@@ -252,7 +252,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		JOIN source_analysis_step s ON s.work_id=w.id AND s.step='metadata' AND s.state='succeeded'
 		JOIN media_metadata_result m ON m.id=s.success_metadata_result_id
 		LEFT JOIN source_analysis_step p ON p.work_id=w.id AND p.step='probe' AND p.state='succeeded'
-		LEFT JOIN media_variant v ON v.id=p.success_probe_variant_id
+		LEFT JOIN media_probe_result v ON v.id=p.success_probe_result_id
 		WHERE w.id=? AND w.current_location_id=? AND w.source_root_id=? AND w.invalidated_at IS NULL
 			AND w.size_bytes=? AND w.mtime=?`, input.Audio.WorkID, input.Audio.LocationID, input.Audio.RootID, input.Audio.SizeBytes, sourceMtime).
 			Scan(ctx, &metadata.MetadataResultID, &metadata.WinningResultID, &tags, &probe)

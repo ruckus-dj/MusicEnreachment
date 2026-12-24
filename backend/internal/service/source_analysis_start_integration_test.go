@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -51,11 +52,11 @@ func newSourceAnalysisStartIntegration(t *testing.T, completeSetup bool) sourceA
 	if err := inventory.CreateSourceRoot(ctx, root); err != nil {
 		t.Fatalf("create the analysis root: %v", err)
 	}
-	location := persistence.SourceLocation{
+	location := persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: root.ID, RelativePath: "album/track.flac",
 		SizeBytes: 2048, Mtime: time.Now().UTC().Truncate(time.Microsecond),
 		LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatalf("insert the analysis location: %v", err)
 	}

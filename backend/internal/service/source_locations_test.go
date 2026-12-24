@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -67,10 +68,10 @@ func newSourceLocationsFixture(t *testing.T, paths ...string) (*service.SourceLo
 	mtime := time.Date(2026, time.September, 4, 10, 0, 0, 0, time.UTC)
 	locations := make([]persistence.SourceLocation, 0, len(paths))
 	for _, path := range paths {
-		locations = append(locations, persistence.SourceLocation{
+		locations = append(locations, persistence.SourceLocation{SourceFile: domain.SourceFile{
 			ID: uuid.New(), SourceRootID: root.ID, RelativePath: path, SizeBytes: 128,
 			Mtime: mtime, ProbeStatus: persistence.SourceProbeStatusAudio,
-		})
+		}})
 	}
 	fixture := &sourceLocationRepositoryFixture{root: root, locations: locations}
 	return service.NewSourceLocations(fixture), fixture, root

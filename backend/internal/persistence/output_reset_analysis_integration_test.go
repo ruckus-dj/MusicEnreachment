@@ -103,19 +103,17 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 	digest := make([]byte, 32)
 	digest[0] = 0xa5
 	shaVariant := uuid.New()
-	probeVariant := uuid.New()
+	probeResult := uuid.New()
 	fingerprintID := uuid.New()
 	inspected := time.Now().UTC().Truncate(time.Microsecond)
 	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id,
-		 ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES(?,?,?,now(),'SHA-256',?,?,?::jsonb,?,?,?, ?,1)`, shaVariant, location.SizeBytes, digest, firstOperation.ID,
-		"7.1.2", `{"format":{"format_name":"flac"}}`, persistence.SourceAnalysisPolicyVersion, `{}`, inspected, firstOperation.ID); err != nil {
-		t.Fatalf("insert successful SHA/probe variant: %v", err)
+		(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id)
+		VALUES(?,?,?,now(),'SHA-256',?)`, shaVariant, location.SizeBytes, digest, firstOperation.ID); err != nil {
+		t.Fatalf("insert successful SHA variant: %v", err)
 	}
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES(?,?,?,?::jsonb,?,?,?, ?,1)`, probeVariant, location.SizeBytes, "7.1.2", `{"format":{"format_name":"flac"}}`,
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result
+		(source_sha256,id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
+		VALUES(?,?,?,?,?::jsonb,?,?,?, ?,1)`, digest, probeResult, location.SizeBytes, "7.1.2", `{"format":{"format_name":"flac"}}`,
 		persistence.SourceAnalysisPolicyVersion, `{}`, inspected, firstOperation.ID); err != nil {
 		t.Fatalf("insert successful probe result: %v", err)
 	}
@@ -129,7 +127,7 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 		step   string
 		column string
 		id     uuid.UUID
-	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_variant_id", probeVariant}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
+	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_result_id", probeResult}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
 		if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',`+selection.column+`=?,success_reuse_origin='executed',last_operation_id=? WHERE work_id=? AND step=?`, selection.id, firstOperation.ID, work.ID, selection.step); err != nil {
 			t.Fatalf("preserve successful %s selection: %v", selection.step, err)
 		}
@@ -208,7 +206,7 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 		step   string
 		column string
 		want   uuid.UUID
-	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_variant_id", probeVariant}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
+	}{{"sha256", "success_sha_variant_id", shaVariant}, {"probe", "success_probe_result_id", probeResult}, {"fingerprint", "success_fingerprint_result_id", fingerprintID}} {
 		var retained uuid.UUID
 		var origin string
 		var lastOperation uuid.UUID
@@ -220,13 +218,13 @@ func TestOutputResetCancelsQueuedNormalizedAnalysisAndRetainsSuccesses(t *testin
 		}
 	}
 	var variants, fingerprints int
-	if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE id IN (?,?)`, shaVariant, probeVariant).Scan(ctx, &variants); err != nil {
+	if err := database.NewRaw(`SELECT count(*) FROM media_variant v JOIN media_probe_result p USING(source_sha256) WHERE v.id=? AND p.id=?`, shaVariant, probeResult).Scan(ctx, &variants); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.NewRaw(`SELECT count(*) FROM media_fingerprint_result WHERE id=?`, fingerprintID).Scan(ctx, &fingerprints); err != nil {
 		t.Fatal(err)
 	}
-	if variants != 2 || fingerprints != 1 {
+	if variants != 1 || fingerprints != 1 {
 		t.Fatalf("reset removed success refs: variants=%d fingerprints=%d", variants, fingerprints)
 	}
 

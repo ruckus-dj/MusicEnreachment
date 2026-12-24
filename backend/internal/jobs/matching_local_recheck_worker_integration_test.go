@@ -1579,13 +1579,13 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	var probeID uuid.UUID
 	var goodProbe string
 	if err := db.NewRaw(`SELECT v.id,v.ffprobe_json::text FROM source_analysis_step step
-		JOIN media_variant v ON v.id=step.success_probe_variant_id
+		JOIN media_probe_result v ON v.id=step.success_probe_result_id
 		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded'`, workID).Scan(ctx, &probeID, &goodProbe); err != nil {
 		t.Fatal(err)
 	}
 	setProbe := func(probe string) {
 		t.Helper()
-		if _, err := db.ExecContext(ctx, `UPDATE media_variant SET ffprobe_json=?::jsonb WHERE id=?`, probe, probeID); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE media_probe_result SET ffprobe_json=?::jsonb WHERE id=?`, probe, probeID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1604,14 +1604,14 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		t.Fatalf("pending probe with a prior unusable result: %v", err)
 	}
 	assertReconsider(unusableDecision)
-	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_variant_id=NULL
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_result_id=NULL
 		WHERE work_id=? AND step='probe'`, workID); err != nil {
 		t.Fatal(err)
 	}
 	if err := publications.AdmitAutomaticAlbum(ctx, album); !errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) {
 		t.Fatalf("missing probe result was treated as unusable: %v", err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_variant_id=?
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET success_probe_result_id=?
 		WHERE work_id=? AND step='probe'`, probeID, workID); err != nil {
 		t.Fatal(err)
 	}

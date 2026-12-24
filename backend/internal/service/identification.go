@@ -2,7 +2,6 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -24,7 +23,8 @@ type FingerprintProvider interface {
 }
 
 type IdentificationVariant struct {
-	persistence.IncomingGroupingCapture
+	domain.MediaVariant
+	workID   uuid.UUID
 	Previous domain.IdentificationResult
 }
 
@@ -56,20 +56,20 @@ func (s *ProviderFetchService) IdentifyGroup(ctx context.Context, files []domain
 		if !matchingGroupAudioReady(captures) {
 			return persistence.ErrSourceAnalysisStale
 		}
-		keys := make(map[uuid.UUID]string, len(files))
+		keys := make(map[domain.MediaVariantID]string, len(files))
 		ordered := make([]string, 0, len(files))
 		for _, c := range captures {
-			if len(c.SourceSHA256) != sha256.Size || c.ProbeWinner == nil || c.FingerprintDuration == nil {
+			if c.SourceSHA256 == nil || c.ProbeWinner == nil || c.FingerprintDuration == nil {
 				return persistence.ErrSourceAnalysisStale
 			}
 			if _, valid := acoustid.LookupDuration(*c.FingerprintDuration); !valid {
 				return persistence.ErrSourceAnalysisStale
 			}
 			key, err := persistence.AcoustIDRequestCacheKeyForCapture(c)
-			if err != nil || keys[c.VariantID] != "" && keys[c.VariantID] != key {
+			if err != nil || keys[*c.SourceSHA256] != "" && keys[*c.SourceSHA256] != key {
 				return persistence.ErrSourceAnalysisStale
 			}
-			keys[c.VariantID] = key
+			keys[*c.SourceSHA256] = key
 			ordered = append(ordered, key)
 		}
 		source, err := group.LockAcoustID(ctx, ordered)
@@ -116,7 +116,11 @@ func identifyVariants(ctx context.Context, files []domain.IdentificationFile, ca
 			key := request{file.VariantID, provider.SourceID(), provider.Code()}
 			result, ok := resolved[key]
 			if !ok {
-				variant := IdentificationVariant{IncomingGroupingCapture: captures[i], Previous: prior[key]}
+				media := captures[i].Variant()
+				if media == nil {
+					return nil, persistence.ErrSourceAnalysisStale
+				}
+				variant := IdentificationVariant{MediaVariant: *media, workID: file.WorkID, Previous: prior[key]}
 				var err error
 				result, err = provider.Identify(ctx, variant)
 				if err != nil {
@@ -142,7 +146,7 @@ type acoustIDIdentifier struct {
 	group  *persistence.IdentificationGroup
 	client persistence.RiverInserter
 	source uuid.UUID
-	keys   map[uuid.UUID]string
+	keys   map[domain.MediaVariantID]string
 }
 
 func (acoustIDIdentifier) Name() string          { return "AcoustID" }
@@ -150,7 +154,7 @@ func (p acoustIDIdentifier) Code() string        { return "acoustid" }
 func (p acoustIDIdentifier) SourceID() uuid.UUID { return p.source }
 
 func (p acoustIDIdentifier) Identify(ctx context.Context, variant IdentificationVariant) (domain.IdentificationResult, error) {
-	key := p.keys[variant.VariantID]
+	key := p.keys[variant.ID]
 	var previous uuid.UUID
 	if variant.Previous.CacheKey == key {
 		// A settled member of this trial is independent of later refreshes
@@ -161,7 +165,7 @@ func (p acoustIDIdentifier) Identify(ctx context.Context, variant Identification
 		}
 		previous = variant.Previous.OperationID
 	}
-	lookup, err := p.group.IdentifyAcoustID(ctx, variant.WorkID, previous, key, p.client, acoustIDFetchInsertOpts(),
+	lookup, err := p.group.IdentifyAcoustID(ctx, variant.workID, previous, key, p.client, acoustIDFetchInsertOpts(),
 		acoustIDOperationBuilder(false))
 	if err != nil {
 		return domain.IdentificationResult{}, err

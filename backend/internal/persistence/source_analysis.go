@@ -43,8 +43,16 @@ func (repository *SourceInventoryRepository) GetSourceLocation(ctx context.Conte
 	return location, nil
 }
 
-// GetSourceMediaVariant reads the nullable full result shape, preserving the
-// distinction between SHA-only and a successful ffprobe result.
+// GetMediaProbeResult reads the exact observation selected by a consumer.
+func (repository *SourceInventoryRepository) GetMediaProbeResult(ctx context.Context, id uuid.UUID) (*MediaProbeResult, error) {
+	result := new(MediaProbeResult)
+	if err := repository.db.NewSelect().Model(result).Where("id = ?", id).Scan(ctx); err != nil {
+		return nil, fmt.Errorf("get media probe result: %w", err)
+	}
+	return result, nil
+}
+
+// GetSourceMediaVariant reads a stored content identity.
 func (repository *SourceInventoryRepository) GetSourceMediaVariant(ctx context.Context, id uuid.UUID) (*SourceMediaVariant, error) {
 	variant := new(SourceMediaVariant)
 	if err := repository.db.NewSelect().Model(variant).Where("id = ?", id).Scan(ctx); err != nil {

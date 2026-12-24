@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -113,7 +114,7 @@ func pendingWork(rootID uuid.UUID, rootPath, relativePath string, size int64, mt
 	return persistence.SourceAnalysisPendingWork{
 		Root:     persistence.SourceRoot{ID: rootID, ConfiguredPath: rootPath, InventoryPath: &rootPath},
 		Work:     persistence.SourceAnalysisWork{ID: uuid.New(), SourceRootID: rootID, ConfiguredPath: rootPath, InventoryPath: rootPath, RelativePath: relativePath, SizeBytes: size, Mtime: mtime},
-		Location: persistence.SourceLocation{SourceRootID: rootID, RelativePath: relativePath, SizeBytes: size, Mtime: mtime},
+		Location: persistence.SourceLocation{SourceFile: domain.SourceFile{SourceRootID: rootID, RelativePath: relativePath, SizeBytes: size, Mtime: mtime}},
 	}
 }
 
@@ -122,7 +123,7 @@ func TestPendingSourceFileCurrentRejectsUnavailableOrMismatchedWorkBeforeOpening
 	work := persistence.SourceAnalysisPendingWork{
 		Root:     persistence.SourceRoot{ID: uuid.New(), ConfiguredPath: configuredPath, InventoryPath: &configuredPath},
 		Work:     persistence.SourceAnalysisWork{ConfiguredPath: configuredPath, InventoryPath: configuredPath, RelativePath: "song.flac"},
-		Location: persistence.SourceLocation{RelativePath: "song.flac"},
+		Location: persistence.SourceLocation{SourceFile: domain.SourceFile{RelativePath: "song.flac"}},
 	}
 	work.Root.InventoryPath = nil
 	if pendingSourceFileCurrent(t.Context(), work) {

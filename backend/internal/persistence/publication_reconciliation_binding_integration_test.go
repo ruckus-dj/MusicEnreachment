@@ -88,9 +88,9 @@ func TestPublicationBindingChangeDoesNotSelectBetterSourceButMixedAudioDoes(t *t
 	seedBindingReconciliationCurrent(t, repo, epoch, position, generation)
 	seedLocalNoopAuthority(t, ctx, repo.db, epoch, position, generation)
 	source := newFirstAdmissionFixture(t, ctx, repo.db)
-	if _, err := repo.db.ExecContext(ctx, `UPDATE media_variant
-		SET ffprobe_json=jsonb_set(ffprobe_json,'{streams,0,channel_layout}','"stereo"') WHERE id=?`,
-		source.variantID); err != nil {
+	if _, err := repo.db.ExecContext(ctx, `UPDATE media_probe_result
+		SET ffprobe_json=jsonb_set(ffprobe_json,'{streams,0,channel_layout}','"stereo"') WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE step='probe' AND work_id=?)`,
+		source.workID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := repo.db.ExecContext(ctx, `UPDATE position_source_authority SET mode='automatic' WHERE position_id=?`, position); err != nil {

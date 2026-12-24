@@ -97,14 +97,13 @@ func runSourceAnalysisEnqueueHoldsPreviousVariant(t *testing.T, database *bun.DB
 	root := createInventoryRoot(t, ctx, inventory, mustFixturePath(t, t.TempDir()))
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "album/track.flac", 2048, probeMtime())
 	establishInventory(t, ctx, database, root)
-	variantID := insertMediaVariantRow(t, ctx, database, location.SizeBytes, uuid.New())
-	linkLocationVariant(t, ctx, database, location.ID, variantID)
 	work := normalizedWork(t, ctx, inventory, root, location,
 		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepProbe, State: "pending"},
 	)
-	seedSuccessfulSHA(t, database, work)
+	variantID := seedSuccessfulSHA(t, database, work)
+	probeID := insertProbeRow(t, ctx, database, location.SizeBytes, uuid.New(), &variantID)
 	previousFailure := "previous probe attempt failed"
-	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='failed',safe_error=?,success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, previousFailure, variantID, work.ID); err != nil {
+	if _, err := database.ExecContext(ctx, `UPDATE source_analysis_step SET state='failed',safe_error=?,success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, previousFailure, probeID, work.ID); err != nil {
 		t.Fatalf("retain the previous probe result on the failed retry target: %v", err)
 	}
 	// The failed probe is an explicit single-step retry target; its successful
@@ -134,7 +133,7 @@ func runSourceAnalysisEnqueueHoldsPreviousVariant(t *testing.T, database *bun.DB
 	if heldWorkID != work.ID {
 		t.Fatalf("persisted work hold = %s, want %s", heldWorkID, work.ID)
 	}
-	if _, err := database.ExecContext(ctx, `DELETE FROM media_variant WHERE id=?`, variantID); err == nil {
+	if _, err := database.ExecContext(ctx, `DELETE FROM media_probe_result WHERE id=?`, probeID); err == nil {
 		t.Fatal("deleting the successful probe result referenced by retained work was accepted")
 	}
 	if !mediaVariantExists(t, ctx, database, variantID) {

@@ -116,14 +116,16 @@ func TestCommitPublicationResultInstallsCurrentProjectionPostgreSQL(t *testing.T
 	// can supply a capture once publication history is gone.
 	if _, err := f.db.NewRaw(`WITH frozen AS (
 		UPDATE track_publication_attempt SET matching_confidence=0,
-			frozen_inputs=jsonb_set(jsonb_set(frozen_inputs,'{audio,probe_result_id}',frozen_inputs#>'{audio,media_variant_id}'),
-				'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
+			frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
 		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
 	), variant AS (
-		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,
-			ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
-		SELECT (audio->>'media_variant_id')::uuid,(audio->>'size_bytes')::bigint,?,now(),'sha256',
-			'7.1','{"format":{"duration":"42"}}',1,'{}',now() FROM frozen RETURNING source_sha256
+		INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm)
+		SELECT (audio->>'media_variant_id')::uuid,(audio->>'size_bytes')::bigint,?,now(),'sha256' FROM frozen RETURNING source_sha256,size_bytes
+	), observation AS (
+		INSERT INTO media_probe_result(id,size_bytes,source_sha256,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		SELECT (audio->>'probe_result_id')::uuid,size_bytes,source_sha256,audio->>'ffprobe_version',
+			'{"format":{"duration":"42"}}',(audio->>'analysis_policy_version')::integer,'{}',now()
+		FROM frozen CROSS JOIN variant
 	)
 	INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
 	SELECT ?,?,source_sha256,'{"TITLE":["Original title"]}','{}',now() FROM variant`,
@@ -242,7 +244,7 @@ func TestCommitPublicationResultSQLFailureRollsBackAllStatePostgreSQL(t *testing
 		UPDATE track_publication_attempt SET frozen_inputs=jsonb_set(frozen_inputs,'{audio,source_sha256}',to_jsonb(encode(?::bytea,'hex')))
 		WHERE operation_id=? RETURNING frozen_inputs->'audio' AS audio
 	), probe AS (
-		INSERT INTO media_variant(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
+		INSERT INTO media_probe_result(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at)
 		SELECT (audio->>'probe_result_id')::uuid,(audio->>'size_bytes')::bigint,
 			audio->>'ffprobe_version','{}',(audio->>'analysis_policy_version')::integer,'{}',now() FROM frozen
 	)
@@ -367,7 +369,7 @@ func PublicationCapturesAcrossRootRemoval(t *testing.T, db *bun.DB, audio Public
 			t.Fatal(err)
 		}
 		var retained bool
-		if err := db.NewRaw(`SELECT source_sha256=? AND source_probe_result_id=? FROM track_publication WHERE position_id=? AND generation=?`, digest[:], audio.ProbeResultID, position, f.guard.CandidateGeneration).Scan(ctx, &retained); err != nil || !retained {
+		if err := db.NewRaw(`SELECT p.source_sha256=? AND p.source_probe_result_id=? FROM track_publication p JOIN media_probe_result r ON (r.source_sha256,r.id)=(p.source_sha256,p.source_probe_result_id) WHERE p.position_id=? AND p.generation=?`, digest[:], audio.ProbeResultID, position, f.guard.CandidateGeneration).Scan(ctx, &retained); err != nil || !retained {
 			t.Fatalf("%s pin changed CURRENT source or probe: %v", code, err)
 		}
 	}

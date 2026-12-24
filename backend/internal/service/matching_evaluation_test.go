@@ -106,7 +106,7 @@ func TestLiveMatchingEvaluationUsesOnlyGroupingWitnesses(t *testing.T) {
 		WorkID: workID, VariantID: variantID, CaptureAnalysisID: &analysisID, Ready: true,
 		RootID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music",
 		RelativePath: "selected/track.flac", SizeBytes: 10, Mtime: time.Unix(1, 0),
-		Tags: json.RawMessage(`{"ALBUM":["Album"]}`), ProbeResult: json.RawMessage(`{}`), SourceSHA256: make([]byte, 32),
+		Tags: json.RawMessage(`{"ALBUM":["Album"]}`), ProbeResult: json.RawMessage(`{}`), SourceSHA256: &domain.MediaVariantID{},
 		Fingerprint: &fingerprint, FingerprintWinner: &fingerprintID, FingerprintResultID: &fingerprintID,
 		FingerprintAlgorithmNamespace: &namespace, FingerprintAlgorithmID: &algorithm, FingerprintVersion: &version,
 		FingerprintParserVersion: &parser, FingerprintDuration: &duration,

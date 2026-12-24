@@ -3,7 +3,6 @@ package service
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -56,8 +56,8 @@ type SourceAnalysisMetadataReader interface {
 // SourceAnalysisCacheLookup resolves the independently reusable results for one
 // content digest. Returned persistence models are preserved as provenance.
 type SourceAnalysisCacheLookup interface {
-	LookupSourceProbe(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error)
-	LookupSourceFingerprint(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error)
+	LookupSourceProbe(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error)
+	LookupSourceFingerprint(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error)
 }
 
 type SourceAnalysisOutcomeState string
@@ -78,7 +78,7 @@ type SourceAnalysisStepOutcome struct {
 
 type SourceAnalysisSHA256Outcome struct {
 	SourceAnalysisStepOutcome
-	Digest [sha256.Size]byte
+	Digest domain.MediaVariantID
 }
 
 type SourceAnalysisProbeOutcome struct {
@@ -86,7 +86,7 @@ type SourceAnalysisProbeOutcome struct {
 	RawJSON          json.RawMessage
 	AudioStreamCount int
 	MatchEligible    bool
-	Result           *persistence.SourceMediaVariant
+	Result           *persistence.MediaProbeResult
 }
 
 type SourceAnalysisFingerprintOutcome struct {
@@ -111,7 +111,7 @@ type SourceAnalysisPrepareRequest struct {
 	ServerPath string
 	Targets    SourceAnalysisTarget
 	// ExistingSHA256 is used for lookups only when SHA256 itself is not targeted.
-	ExistingSHA256 *[sha256.Size]byte
+	ExistingSHA256 *domain.MediaVariantID
 	// BypassFingerprintCache is the explicit rerun override for a fingerprint target.
 	BypassFingerprintCache bool
 }
@@ -125,7 +125,7 @@ type SourceAnalysisPreparerConfig struct {
 	// FFProbeVersion is the verified banner for the pinned ffprobe selection.
 	FFProbeVersion   string
 	AnalysisPolicy   int
-	ProbeResult      persistence.SourceMediaVariant
+	ProbeResult      persistence.MediaProbeResult
 	FPCalcExecutable string
 	// FPCalcVersion is the Setup-persisted version selection. New fingerprint
 	// results record it as provenance; analysis never re-runs tool verification.
@@ -252,7 +252,7 @@ func (preparer *SourceAnalysisPreparer) Prepare(ctx context.Context, request Sou
 }
 
 type cacheProbeResult struct {
-	result *persistence.SourceMediaVariant
+	result *persistence.MediaProbeResult
 	failed *SourceAnalysisStepOutcome
 }
 type cacheFingerprintResult struct {
@@ -376,14 +376,14 @@ func (preparer *SourceAnalysisPreparer) acquireHold(ctx context.Context, step So
 	return preparer.config.Hold(ctx, step)
 }
 
-func preparationDigest(request SourceAnalysisPrepareRequest, hashed SourceAnalysisSHA256Outcome) ([sha256.Size]byte, bool) {
+func preparationDigest(request SourceAnalysisPrepareRequest, hashed SourceAnalysisSHA256Outcome) (domain.MediaVariantID, bool) {
 	if hashed.State == SourceAnalysisSucceeded {
 		return hashed.Digest, true
 	}
 	if request.ExistingSHA256 != nil {
 		return *request.ExistingSHA256, true
 	}
-	return [sha256.Size]byte{}, false
+	return domain.MediaVariantID{}, false
 }
 
 func failedSHA256(err error) SourceAnalysisSHA256Outcome {

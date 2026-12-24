@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -39,11 +41,11 @@ func TestSourceLocationDetailKeepsCanonicalAndSelectedProbeIdentityAndActiveVers
 	detail, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 		snapshot: &persistence.SourceLocationDetailSnapshot{
 			Root: &persistence.SourceRoot{ID: rootID, ConfiguredPath: "/music", Status: "available"},
-			Location: &persistence.SourceLocation{
+			Location: &persistence.SourceLocation{SourceFile: domain.SourceFile{
 				ID: locationID, SourceRootID: rootID, RelativePath: "track.flac", MediaVariantID: &canonicalID,
-			},
-			Variant: &persistence.MediaVariant{
-				ID: selectedID, FFProbeJSON: []byte(`{"format":{},"streams":[]}`),
+			}},
+			Variant: &persistence.MediaProbeResult{
+				ID: selectedID, AnalysisPolicyVersion: new(1), FFProbeVersion: new("7.1"), InspectedAt: new(time.Now().UTC()), FFProbeJSON: []byte(`{"format":{},"streams":[]}`),
 			},
 			ActiveFPCalcInstallation: &persistence.ToolInstallation{
 				Version:                      "1.6.0",
@@ -75,7 +77,7 @@ func TestSourceLocationDetailDoesNotInventActiveFPCalcVersion(t *testing.T) {
 		detail, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 			snapshot: &persistence.SourceLocationDetailSnapshot{
 				Root:                     &persistence.SourceRoot{ID: rootID},
-				Location:                 &persistence.SourceLocation{ID: locationID, SourceRootID: rootID},
+				Location:                 &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID}},
 				ActiveFPCalcInstallation: installation,
 			},
 		}).Read(context.Background(), rootID, locationID)
@@ -93,7 +95,7 @@ func TestSourceLocationDetailProjectsStagedArtifactWithoutInventingPreparationId
 	preparing, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 		snapshot: &persistence.SourceLocationDetailSnapshot{
 			Root:           &persistence.SourceRoot{ID: rootID},
-			Location:       &persistence.SourceLocation{ID: locationID, SourceRootID: rootID},
+			Location:       &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID}},
 			StagedArtifact: &persistence.SourceLocationStagedArtifact{State: "preparation", RequestedSteps: []string{"sha256"}, RequestedStepsKnown: true},
 		},
 	}).Read(context.Background(), rootID, locationID)
@@ -109,7 +111,7 @@ func TestSourceLocationDetailProjectsStagedArtifactWithoutInventingPreparationId
 	projected, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 		snapshot: &persistence.SourceLocationDetailSnapshot{
 			Root:     &persistence.SourceRoot{ID: rootID},
-			Location: &persistence.SourceLocation{ID: locationID, SourceRootID: rootID},
+			Location: &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID}},
 			StagedArtifact: &persistence.SourceLocationStagedArtifact{
 				ID: artifactID, State: "cleanup_failed", RequestedSteps: []string{"sha256", "probe"}, RequestedStepsKnown: true,
 				CreatorOperationID: &creatorID, BorrowerOperationID: &borrowerID, SafeError: &safeError,
@@ -133,7 +135,7 @@ func TestSourceLocationDetailKeepsUnknownArtifactShapeAndProjectsRegisteredState
 		detail, err := service.NewSourceLocationDetails(sourceLocationDetailRepositoryFixture{
 			snapshot: &persistence.SourceLocationDetailSnapshot{
 				Root:           &persistence.SourceRoot{ID: rootID},
-				Location:       &persistence.SourceLocation{ID: locationID, SourceRootID: rootID},
+				Location:       &persistence.SourceLocation{SourceFile: domain.SourceFile{ID: locationID, SourceRootID: rootID}},
 				StagedArtifact: artifact,
 			},
 		}).Read(context.Background(), rootID, locationID)

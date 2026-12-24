@@ -144,13 +144,13 @@ func TestPublicationProbeFactsChannelLayoutComesFromSelectedStream(t *testing.T)
 	}
 }
 
-func publicationProbeFixture(codec, format, rawBits, bits string) SourceMediaVariant {
+func publicationProbeFixture(codec, format, rawBits, bits string) MediaProbeResult {
 	policyVersion := 1
 	ffprobeVersion := "ffprobe version test"
 	inspectedAt := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	operationID := uuid.New()
 	audioStreamCount := 1
-	return SourceMediaVariant{
+	return MediaProbeResult{
 		AnalysisPolicyVersion: &policyVersion,
 		FFProbeVersion:        &ffprobeVersion,
 		FFProbeJSON: json.RawMessage(fmt.Sprintf(

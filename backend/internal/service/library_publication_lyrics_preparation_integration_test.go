@@ -56,9 +56,9 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 			if !source.Selected {
 				continue
 			}
-			if _, err := db.ExecContext(ctx, `UPDATE media_variant
+			if _, err := db.ExecContext(ctx, `UPDATE media_probe_result
 				SET ffprobe_json = jsonb_set(ffprobe_json, '{format,duration}', '"1.000000"')
-				WHERE id=?`, source.Selection.MediaVariantID); err != nil {
+				WHERE id=?`, source.Input.ProbeResultID); err != nil {
 				t.Fatalf("seed source duration: %v", err)
 			}
 		}

@@ -42,7 +42,7 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 			write(`INSERT INTO app_setting(setting_name,setting_value) VALUES
 				('publication_format','mka'),('active_ffmpeg_installation_id',?),('output_directory',?)
 				ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, input.Tools[0].InstallationID.String(), root)
-			write(`UPDATE media_variant SET ffprobe_json=jsonb_set(ffprobe_json,'{streams,0,channel_layout}','"stereo"') WHERE id=?`, base.variantID)
+			write(`UPDATE media_probe_result SET ffprobe_json=jsonb_set(ffprobe_json,'{streams,0,channel_layout}','"stereo"') WHERE id=?`, input.Audio.ProbeResultID)
 			input.Audio.AudioFacts.ChannelLayout = "stereo"
 			current.AudioFacts = PersistedAudioFacts{Lossless: boolPointer(false), Codec: "mp3", Channels: new(2),
 				ChannelLayout: "stereo", Container: publication.AudioContainerMKA, SupportedSourceContainer: true}
@@ -100,8 +100,8 @@ func TestAudioUpgradeAdmissionDoesNotLockCatalogEvidencePostgreSQL(t *testing.T)
 				if err != nil {
 					return fmt.Errorf("insert association during audio upgrade admission: %w", err)
 				}
-				if err := publicationGuardWriteWithTimeout(ctx, db, `UPDATE media_variant SET observed_tags='{"comment":["during admission"]}' WHERE id=?`, base.variantID); err != nil {
-					return fmt.Errorf("update probe variant during audio upgrade admission: %w", err)
+				if err := publicationGuardWriteWithTimeout(ctx, db, `UPDATE media_probe_result SET observed_tags='{"comment":["during admission"]}' WHERE id=?`, input.Audio.ProbeResultID); err != nil {
+					return fmt.Errorf("update probe result during audio upgrade admission: %w", err)
 				}
 				return requestDemand(ctx)
 			}}

@@ -298,8 +298,8 @@ func seedLocalRecheckCurrent(t *testing.T, ctx context.Context, fixture analysis
 
 func prepareMatchingPublicationAdmissionFixture(t *testing.T, ctx context.Context, fixture analysisDispatchFixture) {
 	t.Helper()
-	result, err := fixture.database.NewRaw(`UPDATE media_variant SET ffprobe_json=?::jsonb
-		WHERE id=(SELECT success_probe_variant_id FROM source_analysis_step WHERE work_id=? AND step='probe')`,
+	result, err := fixture.database.NewRaw(`UPDATE media_probe_result SET ffprobe_json=?::jsonb
+		WHERE id=(SELECT success_probe_result_id FROM source_analysis_step WHERE work_id=? AND step='probe')`,
 		matchingRecheckProbe, fixture.work.ID).Exec(ctx)
 	if err != nil {
 		t.Fatal(err)

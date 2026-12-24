@@ -1285,6 +1285,39 @@ CREATE TABLE public.media_metadata_result (
 
 
 --
+-- Name: media_probe_result; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.media_probe_result (
+    id uuid PRIMARY KEY,
+    source_sha256 bytea,
+    size_bytes bigint NOT NULL,
+    analysis_policy_version integer NOT NULL,
+    ffprobe_version text NOT NULL,
+    ffprobe_json jsonb NOT NULL,
+    observed_tags jsonb NOT NULL,
+    inspected_at timestamp with time zone NOT NULL,
+    applied_operation_id uuid,
+    audio_stream_count integer,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT media_probe_result_source_unique UNIQUE (source_sha256, id),
+    CONSTRAINT media_probe_result_size_not_negative CHECK (size_bytes >= 0),
+    CONSTRAINT media_probe_result_analysis_policy_version_positive CHECK (analysis_policy_version >= 1),
+    CONSTRAINT media_probe_result_ffprobe_version_not_empty CHECK (ffprobe_version <> ''),
+    CONSTRAINT media_probe_result_audio_stream_count_nonnegative CHECK (audio_stream_count >= 0),
+    CONSTRAINT media_probe_result_observed_tags_object CHECK (jsonb_typeof(observed_tags) = 'object')
+);
+
+-- A detached partial analysis outlives its work and never becomes a variant.
+CREATE TABLE public.source_retained_analysis (
+    work_id uuid PRIMARY KEY,
+    probe_result_id uuid,
+    metadata_result_id uuid,
+    fingerprint_result_id uuid,
+    CHECK (num_nonnulls(probe_result_id, metadata_result_id, fingerprint_result_id) > 0)
+);
+
+--
 -- Name: media_probe_cache; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1308,28 +1341,11 @@ CREATE TABLE public.media_probe_cache (
 CREATE TABLE public.media_variant (
     id uuid NOT NULL,
     size_bytes bigint NOT NULL,
-    analysis_policy_version integer,
-    ffprobe_version text,
-    ffprobe_json jsonb,
-    observed_tags jsonb,
-    inspected_at timestamp with time zone,
-    applied_operation_id uuid,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     source_sha256 bytea,
     sha256_calculated_at timestamp with time zone,
     sha256_algorithm text,
     sha256_applied_operation_id uuid,
-    audio_stream_count integer,
-    retained_probe_variant_id uuid,
-    retained_metadata_result_id uuid,
-    retained_fingerprint_result_id uuid,
-    CONSTRAINT media_variant_retained_analysis_digestless CHECK (source_sha256 IS NULL OR
-        (retained_probe_variant_id IS NULL AND retained_metadata_result_id IS NULL AND retained_fingerprint_result_id IS NULL)),
-    CONSTRAINT media_variant_analysis_policy_version_positive CHECK ((analysis_policy_version >= 1)),
-    CONSTRAINT media_variant_audio_stream_count_nonnegative CHECK (((audio_stream_count IS NULL) OR (audio_stream_count >= 0))),
-    CONSTRAINT media_variant_ffprobe_version_not_empty CHECK ((ffprobe_version <> ''::text)),
-    CONSTRAINT media_variant_probe_group_all_or_none CHECK ((((ffprobe_version IS NULL) AND (ffprobe_json IS NULL) AND (analysis_policy_version IS NULL) AND (observed_tags IS NULL) AND (inspected_at IS NULL) AND (applied_operation_id IS NULL)) OR ((ffprobe_version IS NOT NULL) AND (ffprobe_json IS NOT NULL) AND (analysis_policy_version IS NOT NULL) AND (observed_tags IS NOT NULL) AND (inspected_at IS NOT NULL)))),
-    CONSTRAINT media_variant_probe_values_valid CHECK (((ffprobe_version IS NULL) OR ((ffprobe_version <> ''::text) AND (analysis_policy_version >= 1) AND (jsonb_typeof(observed_tags) = 'object'::text)))),
     CONSTRAINT media_variant_sha256_length CHECK (((source_sha256 IS NULL) OR (octet_length(source_sha256) = 32))),
     CONSTRAINT media_variant_sha256_provenance CHECK ((((source_sha256 IS NULL) AND (sha256_calculated_at IS NULL) AND (sha256_algorithm IS NULL) AND (sha256_applied_operation_id IS NULL)) OR ((source_sha256 IS NOT NULL) AND (sha256_calculated_at IS NOT NULL) AND (sha256_algorithm IS NOT NULL) AND (sha256_algorithm <> ''::text)))),
     CONSTRAINT media_variant_size_not_negative CHECK ((size_bytes >= 0))
@@ -3049,7 +3065,7 @@ CREATE TABLE public.source_analysis_step (
     execution_job_id bigint,
     last_operation_id uuid,
     success_sha_variant_id uuid,
-    success_probe_variant_id uuid,
+    success_probe_result_id uuid,
     success_fingerprint_result_id uuid,
     success_reuse_origin text,
     input_snapshot jsonb,
@@ -3066,13 +3082,13 @@ CASE
 END AND (NOT (((input_snapshot -> 'work_ids'::text) ->> 0) IS DISTINCT FROM (work_id)::text)) AND (NOT ((input_snapshot ->> 'target_work_id'::text) IS DISTINCT FROM (work_id)::text)) AND (NOT ((input_snapshot ->> 'target_step'::text) IS DISTINCT FROM step)) AND (step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text])) AND (NOT (jsonb_typeof((input_snapshot -> 'rerun_target'::text)) IS DISTINCT FROM 'boolean'::text)) AND (NOT (jsonb_typeof((input_snapshot -> 'analysis_policy_version'::text)) IS DISTINCT FROM 'number'::text)) AND (((input_snapshot ->> 'analysis_policy_version'::text) ~ '^[1-9][0-9]*$'::text) IS TRUE)))),
     CONSTRAINT source_analysis_step_error_shape CHECK ((((state = 'failed'::text) AND (safe_error IS NOT NULL) AND (safe_error <> ''::text)) OR ((state <> 'failed'::text) AND (safe_error IS NULL)))),
     CONSTRAINT source_analysis_step_execution_all_or_none CHECK ((((execution_operation_id IS NULL) AND (execution_operation_attempt IS NULL) AND (execution_job_id IS NULL)) OR ((execution_operation_id IS NOT NULL) AND (execution_operation_attempt IS NOT NULL) AND (execution_operation_attempt > 0) AND (execution_job_id IS NOT NULL)))),
-    CONSTRAINT source_analysis_step_result_matches_step CHECK ((((success_sha_variant_id IS NULL) OR (step = 'sha256'::text)) AND ((success_probe_variant_id IS NULL) OR (step = 'probe'::text)) AND ((success_fingerprint_result_id IS NULL) OR (step = 'fingerprint'::text)) AND ((success_metadata_result_id IS NULL) OR (step = 'metadata'::text)))),
+    CONSTRAINT source_analysis_step_result_matches_step CHECK ((((success_sha_variant_id IS NULL) OR (step = 'sha256'::text)) AND ((success_probe_result_id IS NULL) OR (step = 'probe'::text)) AND ((success_fingerprint_result_id IS NULL) OR (step = 'fingerprint'::text)) AND ((success_metadata_result_id IS NULL) OR (step = 'metadata'::text)))),
     CONSTRAINT source_analysis_step_reuse_origin_shape CHECK (((state <> 'succeeded'::text) OR (success_reuse_origin IS NOT NULL))),
     CONSTRAINT source_analysis_step_skip_shape CHECK ((((state = 'skipped'::text) AND (skip_reason IS NOT NULL) AND (skip_reason <> ''::text)) OR ((state <> 'skipped'::text) AND (skip_reason IS NULL)))),
     CONSTRAINT source_analysis_step_state_check CHECK ((state = ANY (ARRAY['not_requested'::text, 'pending'::text, 'queued'::text, 'running'::text, 'succeeded'::text, 'failed'::text, 'skipped'::text]))),
     CONSTRAINT source_analysis_step_step_attempt_check CHECK ((step_attempt >= 0)),
     CONSTRAINT source_analysis_step_step_check CHECK ((step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text]))),
-    CONSTRAINT source_analysis_step_success_has_result CHECK (((state <> 'succeeded'::text) OR ((step = 'sha256'::text) AND (success_sha_variant_id IS NOT NULL)) OR ((step = 'probe'::text) AND (success_probe_variant_id IS NOT NULL)) OR ((step = 'fingerprint'::text) AND (success_fingerprint_result_id IS NOT NULL)) OR ((step = 'metadata'::text) AND (success_metadata_result_id IS NOT NULL)))),
+    CONSTRAINT source_analysis_step_success_has_result CHECK (((state <> 'succeeded'::text) OR ((step = 'sha256'::text) AND (success_sha_variant_id IS NOT NULL)) OR ((step = 'probe'::text) AND (success_probe_result_id IS NOT NULL)) OR ((step = 'fingerprint'::text) AND (success_fingerprint_result_id IS NOT NULL)) OR ((step = 'metadata'::text) AND (success_metadata_result_id IS NOT NULL)))),
     CONSTRAINT source_analysis_step_success_reuse_origin_check CHECK (((success_reuse_origin IS NULL) OR (success_reuse_origin = ANY (ARRAY['executed'::text, 'sha256'::text, 'work'::text]))))
 );
 
@@ -5653,7 +5669,7 @@ CREATE INDEX artist_search_location_root ON public.incoming_group_member_locatio
 -- Name: artist_search_probe; Type: INDEX; Schema: public; Owner: -
 --
 
-CREATE INDEX artist_search_probe ON public.source_analysis_step USING btree (success_probe_variant_id) WHERE (success_probe_variant_id IS NOT NULL);
+CREATE INDEX artist_search_probe ON public.source_analysis_step USING btree (success_probe_result_id) WHERE (success_probe_result_id IS NOT NULL);
 
 
 --
@@ -6846,24 +6862,18 @@ ALTER TABLE ONLY public.media_fingerprint_result
 --
 
 ALTER TABLE ONLY public.media_probe_cache
-    ADD CONSTRAINT media_probe_cache_result_id_fkey FOREIGN KEY (result_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT media_probe_cache_result_id_fkey FOREIGN KEY (source_sha256, result_id) REFERENCES public.media_probe_result(source_sha256, id) ON DELETE RESTRICT;
 
+ALTER TABLE ONLY public.media_probe_result
+    ADD CONSTRAINT media_probe_result_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
---
--- Name: media_probe_cache media_probe_cache_source_sha256_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
+ALTER TABLE ONLY public.source_retained_analysis
+    ADD FOREIGN KEY (probe_result_id) REFERENCES public.media_probe_result(id) ON DELETE RESTRICT,
+    ADD FOREIGN KEY (metadata_result_id) REFERENCES public.media_metadata_result(id) ON DELETE RESTRICT,
+    ADD FOREIGN KEY (fingerprint_result_id) REFERENCES public.media_fingerprint_result(id) ON DELETE RESTRICT;
 
-ALTER TABLE ONLY public.media_probe_cache
-    ADD CONSTRAINT media_probe_cache_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
-
-ALTER TABLE ONLY public.media_variant
-    ADD CONSTRAINT media_variant_retained_probe_fkey FOREIGN KEY (retained_probe_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
-    ADD CONSTRAINT media_variant_retained_metadata_fkey FOREIGN KEY (retained_metadata_result_id) REFERENCES public.media_metadata_result(id) ON DELETE RESTRICT,
-    ADD CONSTRAINT media_variant_retained_fingerprint_fkey FOREIGN KEY (retained_fingerprint_result_id) REFERENCES public.media_fingerprint_result(id) ON DELETE RESTRICT;
-
-CREATE INDEX media_variant_retained_metadata_idx ON public.media_variant (retained_metadata_result_id) WHERE retained_metadata_result_id IS NOT NULL;
-CREATE INDEX media_variant_retained_fingerprint_idx ON public.media_variant (retained_fingerprint_result_id) WHERE retained_fingerprint_result_id IS NOT NULL;
-
+CREATE INDEX source_retained_analysis_metadata_idx ON public.source_retained_analysis (metadata_result_id) WHERE metadata_result_id IS NOT NULL;
+CREATE INDEX source_retained_analysis_fingerprint_idx ON public.source_retained_analysis (fingerprint_result_id) WHERE fingerprint_result_id IS NOT NULL;
 
 --
 -- Name: musicbrainz_accepted_alias musicbrainz_accepted_alias_provider_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
@@ -7795,11 +7805,11 @@ ALTER TABLE ONLY public.source_analysis_step
 
 
 --
--- Name: source_analysis_step source_analysis_step_success_probe_variant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+-- Name: source_analysis_step source_analysis_step_success_probe_result_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.source_analysis_step
-    ADD CONSTRAINT source_analysis_step_success_probe_variant_id_fkey FOREIGN KEY (success_probe_variant_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT;
+    ADD CONSTRAINT source_analysis_step_success_probe_result_id_fkey FOREIGN KEY (success_probe_result_id) REFERENCES public.media_probe_result(id) ON DELETE RESTRICT;
 
 
 --
@@ -8139,7 +8149,7 @@ ALTER TABLE ONLY public.track_publication
     ADD CONSTRAINT track_publication_position_fkey FOREIGN KEY (position_id) REFERENCES public.release_track(id) ON DELETE RESTRICT;
 
 ALTER TABLE ONLY public.track_publication
-    ADD CONSTRAINT track_publication_source_probe_fkey FOREIGN KEY (source_probe_result_id) REFERENCES public.media_variant(id) ON DELETE RESTRICT,
+    ADD CONSTRAINT track_publication_source_probe_fkey FOREIGN KEY (source_sha256, source_probe_result_id) REFERENCES public.media_probe_result(source_sha256, id) ON DELETE RESTRICT,
     ADD CONSTRAINT track_publication_source_sha256_fkey FOREIGN KEY (source_sha256) REFERENCES public.media_variant(source_sha256) ON DELETE RESTRICT;
 
 

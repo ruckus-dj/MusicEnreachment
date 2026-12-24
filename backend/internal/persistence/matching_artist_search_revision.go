@@ -96,12 +96,11 @@ var (
 		 JOIN artist_search_keys ON key=member.media_variant_id
 		 JOIN incoming_matching_generation generation ON generation.group_id=member.group_id`,
 	}
-	artistSearchVariantMutation = artistSearchMutation{
+	artistSearchProbeMutation = artistSearchMutation{
 		`old.id AS old_key, NULL::uuid AS new_key`,
-		artistSearchRunsForWorksPrefix + `
-		 SELECT work_id FROM source_work_variant_identity JOIN artist_search_keys ON key=media_variant_id
-		 UNION SELECT work_id FROM source_analysis_step JOIN artist_search_keys
-		   ON key=success_probe_variant_id OR key=success_sha_variant_id` + artistSearchRunsForWorksSuffix,
+		artistSearchRunsForWorksPrefix +
+			`SELECT work_id FROM source_analysis_step JOIN artist_search_keys ON key=success_probe_result_id` +
+			artistSearchRunsForWorksSuffix,
 	}
 	artistSearchMetadataMutation = artistSearchMutation{
 		`old.id AS old_key, NULL::uuid AS new_key`,

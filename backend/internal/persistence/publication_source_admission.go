@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,7 +172,7 @@ func validatePublicationAssociationMetadata(ctx context.Context, tx bun.IDB, pos
 			return fmt.Errorf("admit publication: %s source metadata changed: %w", label, ErrPublicationAdmissionConflict)
 		}
 		var probeJSON string
-		if err := tx.NewRaw(`SELECT variant.ffprobe_json::text FROM source_analysis_step step JOIN media_variant variant ON variant.id=step.success_probe_variant_id WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_variant_id=?`, workID, frozen.ProbeResultID).Scan(ctx, &probeJSON); err != nil {
+		if err := tx.NewRaw(`SELECT variant.ffprobe_json::text FROM source_analysis_step step JOIN media_probe_result variant ON variant.id=step.success_probe_result_id WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_result_id=?`, workID, frozen.ProbeResultID).Scan(ctx, &probeJSON); err != nil {
 			return fmt.Errorf("admit publication: read %s probe duration: %w", label, err)
 		}
 		duration, err := exactStoredMetadataDuration(json.RawMessage(probeJSON))
@@ -182,22 +183,22 @@ func validatePublicationAssociationMetadata(ctx context.Context, tx bun.IDB, pos
 	return nil
 }
 
-func readSelectedPublicationProbe(ctx context.Context, tx bun.IDB, frozen PublicationAudioInput) (SourceMediaVariant, error) {
-	var probe SourceMediaVariant
-	if err := tx.NewRaw(`SELECT result.* FROM source_analysis_step step JOIN media_variant result ON result.id=step.success_probe_variant_id
-		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_variant_id=?`,
+func readSelectedPublicationProbe(ctx context.Context, tx bun.IDB, frozen PublicationAudioInput) (MediaProbeResult, error) {
+	var probe MediaProbeResult
+	if err := tx.NewRaw(`SELECT result.* FROM source_analysis_step step JOIN media_probe_result result ON result.id=step.success_probe_result_id
+		WHERE step.work_id=? AND step.step='probe' AND step.state='succeeded' AND step.success_probe_result_id=?`,
 		frozen.WorkID, frozen.ProbeResultID).Scan(ctx, &probe); err != nil {
-		return SourceMediaVariant{}, fmt.Errorf("admit publication: read selected probe result: %w", err)
+		return MediaProbeResult{}, fmt.Errorf("admit publication: read selected probe result: %w", err)
 	}
-	if probe.SizeBytes != frozen.SizeBytes || probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion != frozen.AnalysisPolicyVersion || probe.FFProbeVersion == nil || *probe.FFProbeVersion != frozen.FFProbeVersion {
-		return SourceMediaVariant{}, fmt.Errorf("admit publication: selected probe provenance does not match frozen analysis")
+	if hex.EncodeToString(probe.SourceSHA256) != frozen.SourceSHA256 || probe.SizeBytes != frozen.SizeBytes || probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion != frozen.AnalysisPolicyVersion || probe.FFProbeVersion == nil || *probe.FFProbeVersion != frozen.FFProbeVersion {
+		return MediaProbeResult{}, fmt.Errorf("admit publication: selected probe provenance does not match frozen analysis")
 	}
 	actual, err := publicationAudioFactsFromProbe(probe, frozen.AudioFacts.StreamIndex)
 	if err != nil {
-		return SourceMediaVariant{}, fmt.Errorf("admit publication: verify selected probe result: %w", err)
+		return MediaProbeResult{}, fmt.Errorf("admit publication: verify selected probe result: %w", err)
 	}
 	if !reflect.DeepEqual(actual, frozen.AudioFacts) {
-		return SourceMediaVariant{}, fmt.Errorf("admit publication: frozen audio facts do not match selected probe result")
+		return MediaProbeResult{}, fmt.Errorf("admit publication: frozen audio facts do not match selected probe result")
 	}
 	return probe, nil
 }
@@ -310,14 +311,14 @@ func insertPublicationSourceHold(ctx context.Context, tx bun.Tx, hold Publicatio
 	return nil
 }
 
-func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid.UUID, frozen PublicationAudioInput, probe SourceMediaVariant) (string, []any, error) {
+func publicationSourceHoldMatch(hold PublicationSourceHold, position, track uuid.UUID, frozen PublicationAudioInput, probe MediaProbeResult) (string, []any, error) {
 	match := `FROM source_root root
 		JOIN source_location loc ON loc.source_root_id=root.id
 		JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
 		JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
 		JOIN media_variant variant ON variant.id=identity.media_variant_id AND variant.size_bytes=loc.size_bytes
 		JOIN source_analysis_step step ON step.work_id=work.id AND step.step='probe' AND step.state='succeeded'
-		JOIN media_variant probe ON probe.id=step.success_probe_variant_id
+		JOIN media_probe_result probe ON probe.id=step.success_probe_result_id AND probe.source_sha256 IS NOT DISTINCT FROM variant.source_sha256
 		JOIN track_source association ON association.media_variant_id=identity.media_variant_id
 		JOIN release_track position ON position.track_id=association.track_id
 		LEFT JOIN media_metadata_result metadata ON metadata.id=association.source_metadata_result_id
@@ -378,7 +379,7 @@ type publicationFFProbeStream struct {
 
 var errPublicationUnusableProbeAudio = errors.New("successful probe has unusable audio facts")
 
-func publicationAudioFactsFromProbe(probe SourceMediaVariant, selectedIndex int) (PersistedAudioFacts, error) {
+func publicationAudioFactsFromProbe(probe MediaProbeResult, selectedIndex int) (PersistedAudioFacts, error) {
 	if probe.AnalysisPolicyVersion == nil || *probe.AnalysisPolicyVersion <= 0 || probe.FFProbeVersion == nil || strings.TrimSpace(*probe.FFProbeVersion) == "" || len(probe.FFProbeJSON) == 0 || probe.InspectedAt == nil || probe.InspectedAt.IsZero() || probe.AudioStreamCount == nil {
 		return PersistedAudioFacts{}, fmt.Errorf("probe provenance is incomplete")
 	}

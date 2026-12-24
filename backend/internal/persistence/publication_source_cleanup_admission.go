@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -61,6 +62,7 @@ type publicationSourceCleanupSnapshot struct {
 	RelativePath     string                            `json:"relative_path"`
 	SizeBytes        int64                             `json:"size_bytes"`
 	Mtime            string                            `json:"mtime"`
+	SourceSHA256     *domain.MediaVariantID            `json:"source_sha256"`
 	SourceLinks      []publicationSourceCleanupLink    `json:"source_links"`
 	Borrowers        []publicationSourceCleanupWitness `json:"borrowers"`
 }
@@ -237,7 +239,8 @@ const cleanupOwnerAdmissionMatch = `FROM source_root root
 	JOIN source_location loc ON loc.source_root_id=root.id
 	JOIN source_analysis_work work ON work.source_root_id=root.id AND work.location_id=loc.id AND work.current_location_id=loc.id
 	JOIN source_work_variant_identity identity ON identity.work_id=work.id AND identity.media_variant_id=loc.media_variant_id
-	WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=?
+	JOIN media_variant variant ON variant.id=identity.media_variant_id
+	WHERE root.id=? AND loc.id=? AND work.id=? AND identity.media_variant_id=? AND variant.source_sha256 IS NOT DISTINCT FROM ?::bytea
 	AND root.configured_path=? AND root.inventory_path=?
 	AND loc.relative_path=? AND loc.size_bytes=? AND loc.mtime=?::timestamptz
 	AND work.invalidated_at IS NULL AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
@@ -251,7 +254,7 @@ const cleanupOwnerAdmissionMatch = `FROM source_root root
 	AND NOT EXISTS (SELECT 1 FROM publication_source_hold held WHERE held.source_location_id=loc.id OR held.work_id=work.id)`
 
 func cleanupOwnerAdmissionMatchArgs(request PublicationSourceCleanupAdmission, epoch uuid.UUID, snapshot publicationSourceCleanupSnapshot) []any {
-	return []any{snapshot.SourceRootID, snapshot.SourceLocationID, snapshot.WorkID, snapshot.MediaVariantID,
+	return []any{snapshot.SourceRootID, snapshot.SourceLocationID, snapshot.WorkID, snapshot.MediaVariantID, snapshot.SourceSHA256,
 		snapshot.ConfiguredPath, snapshot.InventoryPath, snapshot.RelativePath, snapshot.SizeBytes, snapshot.Mtime,
 		request.PositionID, epoch, request.ExpectedGeneration}
 }
@@ -320,10 +323,11 @@ func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c 
 		return snapshot, err
 	}
 	var facts struct {
-		Size  int64     `bun:"size_bytes"`
-		Mtime time.Time `bun:"mtime"`
+		SourceSHA256 *domain.MediaVariantID
+		Size         int64     `bun:"size_bytes"`
+		Mtime        time.Time `bun:"mtime"`
 	}
-	if err := tx.NewRaw(`SELECT size_bytes,mtime FROM source_location WHERE id=?`, c.SourceLocationID).Scan(ctx, &facts); err != nil {
+	if err := tx.NewRaw(`SELECT l.size_bytes,l.mtime,v.source_sha256 FROM source_location l JOIN media_variant v ON v.id=l.media_variant_id WHERE l.id=? AND v.id=?`, c.SourceLocationID, c.MediaVariantID).Scan(ctx, &facts); err != nil {
 		return snapshot, err
 	}
 	mtime := fileversion.NormalizeMTime(facts.Mtime)
@@ -343,7 +347,7 @@ func capturePublicationSourceCleanupSnapshot(ctx context.Context, tx bun.IDB, c 
 	}
 	// The source snapshot is a frozen fact set; its token is intentionally not a
 	// maintained borrower revision and must be revalidated by the executor.
-	snapshot = publicationSourceCleanupSnapshot{Version: 1, WorkID: c.WorkID, SourceRootID: c.SourceRootID, SourceLocationID: c.SourceLocationID, MediaVariantID: c.MediaVariantID, ConfiguredPath: root.ConfiguredPath, InventoryPath: root.InventoryPath, RelativePath: c.RelativePath, SizeBytes: facts.Size, Mtime: mtime.Format(time.RFC3339Nano), SourceLinks: links, Borrowers: borrowers}
+	snapshot = publicationSourceCleanupSnapshot{Version: 1, WorkID: c.WorkID, SourceRootID: c.SourceRootID, SourceLocationID: c.SourceLocationID, MediaVariantID: c.MediaVariantID, ConfiguredPath: root.ConfiguredPath, InventoryPath: root.InventoryPath, RelativePath: c.RelativePath, SizeBytes: facts.Size, Mtime: mtime.Format(time.RFC3339Nano), SourceSHA256: facts.SourceSHA256, SourceLinks: links, Borrowers: borrowers}
 	return snapshot, nil
 }
 

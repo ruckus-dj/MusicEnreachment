@@ -36,7 +36,7 @@ type MatchingInput struct {
 	MetadataWinner       *uuid.UUID
 	ProbeWinner          *uuid.UUID
 	ProbeResult          []byte
-	SourceSHA256         []byte
+	SourceSHA256         *domain.MediaVariantID
 	Fingerprint          *string
 	FingerprintWinner    *uuid.UUID
 	Diagnostics          []IncomingGroupingDiagnostic
@@ -269,7 +269,7 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 					FileID: file.VariantID, CaptureAnalysisID: file.CaptureAnalysisID, CaptureIdentity: file.CaptureIdentity,
 					MetadataWinner: cloneUUID(capture.MetadataWinner), ProbeWinner: cloneUUID(capture.ProbeWinner),
 					ProbeResult:  append([]byte(nil), capture.ProbeResult...),
-					SourceSHA256: append([]byte(nil), capture.SourceSHA256...), Fingerprint: cloneString(capture.Fingerprint),
+					SourceSHA256: capture.SourceSHA256, Fingerprint: cloneString(capture.Fingerprint),
 					FingerprintWinner:    cloneUUID(capture.FingerprintWinner),
 					Diagnostics:          append([]IncomingGroupingDiagnostic(nil), mbidDiagnostics...),
 					SourceReleaseMBIDs:   append([]string(nil), matchingSourceMBIDList(fields["release_mbid"])...),
@@ -322,7 +322,7 @@ func matchingCaptureForFile(captures []persistence.IncomingGroupingCapture, id u
 			selected = &copy
 			continue
 		}
-		if !bytes.Equal(selected.ProbeResult, capture.ProbeResult) || !bytes.Equal(selected.SourceSHA256, capture.SourceSHA256) ||
+		if !bytes.Equal(selected.ProbeResult, capture.ProbeResult) || !selected.SourceSHA256.Equal(capture.SourceSHA256) ||
 			!reflect.DeepEqual(selected.MetadataWinner, capture.MetadataWinner) || !reflect.DeepEqual(selected.ProbeWinner, capture.ProbeWinner) ||
 			!reflect.DeepEqual(selected.CaptureAnalysisID, capture.CaptureAnalysisID) {
 			return persistence.IncomingGroupingCapture{}, fmt.Errorf("incoming variant has conflicting saved matching evidence")

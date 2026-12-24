@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -120,17 +121,23 @@ func hasAcoustIDResponse(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, key
 }
 
 func AcoustIDRequestIdentityForCapture(capture IncomingGroupingCapture) (AcoustIDLookupRequestIdentity, error) {
-	if capture.FingerprintResultID == nil || capture.FingerprintWinner == nil || capture.Fingerprint == nil || capture.FingerprintAlgorithmNamespace == nil || capture.FingerprintAlgorithmID == nil || capture.FingerprintVersion == nil || capture.FingerprintParserVersion == nil || capture.FingerprintDuration == nil {
+	variant := capture.Variant()
+	var fingerprint *domain.Fingerprint
+	if variant != nil {
+		fingerprint = variant.Fingerprint
+	} else {
+		fingerprint = capture.selectedFingerprint()
+	}
+	if capture.FingerprintResultID == nil || capture.FingerprintWinner == nil || fingerprint == nil {
 		return AcoustIDLookupRequestIdentity{}, fmt.Errorf("captured AcoustID fingerprint provenance is incomplete")
 	}
 	identity := AcoustIDLookupRequestIdentity{
-		WinnerFingerprint:  *capture.Fingerprint,
-		AlgorithmNamespace: *capture.FingerprintAlgorithmNamespace, AlgorithmID: int(*capture.FingerprintAlgorithmID),
-		FPCalcVersion: *capture.FingerprintVersion, ParserContractVersion: *capture.FingerprintParserVersion,
-		SavedReportedDuration: *capture.FingerprintDuration,
+		WinnerFingerprint: fingerprint.Value, AlgorithmNamespace: fingerprint.AlgorithmNamespace,
+		AlgorithmID: int(fingerprint.AlgorithmID), FPCalcVersion: fingerprint.FPCalcVersion,
+		ParserContractVersion: fingerprint.ParserContractVersion, SavedReportedDuration: fingerprint.ReportedDuration,
 	}
-	if len(capture.SourceSHA256) != 0 {
-		identity.SHA256 = hex.EncodeToString(capture.SourceSHA256)
+	if variant != nil {
+		identity.SHA256 = variant.ID.String()
 	}
 	return identity, nil
 }

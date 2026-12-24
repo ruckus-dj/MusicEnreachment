@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -39,11 +40,11 @@ const technicalResultFixture = `{
 }`
 
 func analysisLocation(rootID uuid.UUID, relativePath string, mtime time.Time) persistence.SourceLocation {
-	return persistence.SourceLocation{
+	return persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: rootID, RelativePath: relativePath, SizeBytes: 2048,
 		Mtime: mtime.Truncate(time.Microsecond), LastSeenScanGeneration: 1,
 		ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 }
 
 func decodeSourceLocationDetail(t *testing.T, response *httptest.ResponseRecorder) api.SourceLocationDetailResponse {
@@ -63,13 +64,14 @@ func TestSourceLocationDetailReportsIdentityAvailabilityAndActiveOperation(t *te
 	root := fixture.seedAnalysisRoot(t, nil)
 	mtime := time.Date(2026, time.September, 2, 8, 30, 0, 123000000, time.UTC)
 	location := analysisLocation(root.ID, "disc/track.flac", mtime)
-	prior := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion,
-		FFProbeVersion: "6.1.1", FFProbeJSON: json.RawMessage(technicalResultFixture),
-		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: mtime, AppliedOperationID: uuid.New(),
+	prior := &persistence.MediaProbeResult{
+		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
+		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: new(mtime), AppliedOperationID: new(uuid.New()),
 	}
-	fixture.repository.variants[prior.ID] = prior
-	location.MediaVariantID = &prior.ID
+	canonicalID := uuid.New()
+	fixture.repository.variants[canonicalID] = prior
+	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}
 	active := &persistence.Operation{
 		ID: uuid.New(), Kind: service.SourceAnalysisOperationKind, State: "queued", Stage: service.SourceAnalysisStageQueued,
@@ -93,10 +95,10 @@ func TestSourceLocationDetailReportsIdentityAvailabilityAndActiveOperation(t *te
 		detail.Root.SafeError != nil || detail.Root.InventoryPath == nil {
 		t.Fatalf("detail root availability = %+v", detail.Root)
 	}
-	if detail.MediaVariantID == nil || *detail.MediaVariantID != prior.ID || detail.Result == nil || detail.AnalysisState != "analyzed" {
+	if detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != prior.ID || detail.Result == nil || detail.AnalysisState != "analyzed" {
 		t.Fatalf("detail with a prior result and active analysis = %+v", detail)
 	}
-	if detail.Result.FFProbeVersion != prior.FFProbeVersion || detail.Result.AppliedOperationID != prior.AppliedOperationID {
+	if detail.Result.FFProbeVersion != *prior.FFProbeVersion || detail.Result.AppliedOperationID != *prior.AppliedOperationID {
 		t.Fatalf("prior analysis result = %+v", detail.Result)
 	}
 	if detail.ActiveAnalysisOperationID == nil || *detail.ActiveAnalysisOperationID != active.ID {
@@ -124,13 +126,14 @@ func TestSourceLocationDetailPresentsTypedStoredResult(t *testing.T) {
 	location := analysisLocation(root.ID, "disc/track.flac", time.Now().UTC())
 	inspectedAt := time.Date(2026, time.September, 2, 9, 0, 0, 0, time.UTC)
 	applied := uuid.New()
-	variant := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion,
-		FFProbeVersion: "6.1.1", FFProbeJSON: json.RawMessage(technicalResultFixture),
-		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: inspectedAt, AppliedOperationID: applied,
+	variant := &persistence.MediaProbeResult{
+		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
+		ObservedTags: json.RawMessage(`{"TITLE":["Song"]}`), InspectedAt: new(inspectedAt), AppliedOperationID: new(applied),
 	}
-	fixture.repository.variants[variant.ID] = variant
-	location.MediaVariantID = &variant.ID
+	canonicalID := uuid.New()
+	fixture.repository.variants[canonicalID] = variant
+	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}
 
 	response := sourceRequest(t, fixture.handler, http.MethodGet, "/sources/"+root.ID.String()+"/locations/"+location.ID.String(), "")
@@ -138,7 +141,7 @@ func TestSourceLocationDetailPresentsTypedStoredResult(t *testing.T) {
 		t.Fatalf("detail status=%d: %s", response.Code, response.Body.String())
 	}
 	detail := decodeSourceLocationDetail(t, response)
-	if detail.AnalysisState != "analyzed" || detail.MediaVariantID == nil || *detail.MediaVariantID != variant.ID || detail.Result == nil {
+	if detail.AnalysisState != "analyzed" || detail.MediaVariantID == nil || *detail.MediaVariantID != canonicalID || detail.SelectedProbeVariantID == nil || *detail.SelectedProbeVariantID != variant.ID || detail.Result == nil {
 		t.Fatalf("analyzed detail = %+v", detail)
 	}
 	result := detail.Result
@@ -236,13 +239,14 @@ func TestListSourceLocationsCarriesOnlyResultAvailability(t *testing.T) {
 	fixture := newSourceAnalysisAPIFixture(t, supportedSourcePlatform(), true)
 	root := fixture.seedAnalysisRoot(t, nil)
 	location := analysisLocation(root.ID, "disc/track.flac", time.Now().UTC())
-	variant := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: persistence.SourceAnalysisPolicyVersion,
-		FFProbeVersion: "6.1.1", FFProbeJSON: json.RawMessage(technicalResultFixture),
-		ObservedTags: json.RawMessage(`{}`), InspectedAt: time.Now().UTC(), AppliedOperationID: uuid.New(),
+	variant := &persistence.MediaProbeResult{
+		ID: uuid.New(), SizeBytes: location.SizeBytes, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		FFProbeVersion: new("6.1.1"), FFProbeJSON: json.RawMessage(technicalResultFixture),
+		ObservedTags: json.RawMessage(`{}`), InspectedAt: new(time.Now().UTC()), AppliedOperationID: new(uuid.New()),
 	}
-	fixture.repository.variants[variant.ID] = variant
-	location.MediaVariantID = &variant.ID
+	canonicalID := uuid.New()
+	fixture.repository.variants[canonicalID] = variant
+	location.MediaVariantID = &canonicalID
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{location}
 
 	response := sourceRequest(t, fixture.handler, http.MethodGet, "/sources/"+root.ID.String()+"/locations", "")
@@ -251,7 +255,7 @@ func TestListSourceLocationsCarriesOnlyResultAvailability(t *testing.T) {
 	}
 	page := decodeSourceLocations(t, response)
 	if len(page.Locations) != 1 || !page.Locations[0].HasResult || page.Locations[0].MediaVariantID == nil ||
-		*page.Locations[0].MediaVariantID != variant.ID {
+		*page.Locations[0].MediaVariantID != canonicalID {
 		t.Fatalf("listed location = %+v", page.Locations)
 	}
 	body := response.Body.String()

@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -25,7 +26,7 @@ func TestToolsMoveFinishingWakesPendingRootsAtomically(t *testing.T) {
 	scan := publishTestScan(t, ctx, db, root.ID)
 	finishPublishTestScan(t, ctx, db, scan)
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
-	location := SourceLocation{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "audio.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio}
+	location := SourceLocation{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "audio.flac", SizeBytes: 10, Mtime: stamp, LastSeenScanGeneration: 1, ProbeStatus: SourceProbeStatusAudio}}
 	if _, err := db.NewInsert().Model(&location).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

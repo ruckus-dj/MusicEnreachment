@@ -177,16 +177,15 @@ func lockMatchingSourceEvidence(ctx context.Context, tx bun.Tx, readScope func()
 
 func lockMatchingDeliveryAnalysisResults(ctx context.Context, tx bun.Tx, workIDs, variantIDs []uuid.UUID, writeLinks bool) error {
 	var variants []uuid.UUID
-	// Lock canonical digest/probe rows before fingerprint and metadata. Use
+	// Lock variants before probe, fingerprint and metadata. Use
 	// digest order as in prepared scans, then ID for digest-less variants. A
 	// variant row is also the lock on the entire set of its track_source links,
 	// including when no link exists yet.
 	sql := `SELECT id FROM media_variant WHERE id IN (
 		SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id IN (?)
-		UNION SELECT success_probe_variant_id FROM source_analysis_step WHERE work_id IN (?)
 		UNION SELECT media_variant_id FROM source_work_variant_identity WHERE work_id IN (?)
 	)`
-	args := []any{bun.List(workIDs), bun.List(workIDs), bun.List(workIDs)}
+	args := []any{bun.List(workIDs), bun.List(workIDs)}
 	if len(variantIDs) != 0 {
 		sql += ` OR id IN (?)`
 		args = append(args, bun.List(variantIDs))
@@ -201,6 +200,11 @@ func lockMatchingDeliveryAnalysisResults(ctx context.Context, tx bun.Tx, workIDs
 		return fmt.Errorf("lock matching delivery variants: %w", err)
 	}
 	var ids []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM media_probe_result WHERE id IN (
+		SELECT success_probe_result_id FROM source_analysis_step WHERE work_id IN (?)
+	) ORDER BY id FOR SHARE`, bun.List(workIDs)).Scan(ctx, &ids); err != nil {
+		return fmt.Errorf("lock matching delivery probes: %w", err)
+	}
 	if err := tx.NewRaw(`SELECT id FROM media_fingerprint_result WHERE id IN (
 		SELECT success_fingerprint_result_id FROM source_analysis_step WHERE work_id IN (?)
 	) ORDER BY id FOR SHARE`, bun.List(workIDs)).Scan(ctx, &ids); err != nil {

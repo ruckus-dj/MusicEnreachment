@@ -23,7 +23,7 @@ func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublication
 		CASE WHEN ? THEN (
 			SELECT jsonb_build_array(h.hold_uuid,r.status,r.configured_path,r.inventory_path,
 				l.relative_path,l.size_bytes,l.mtime,l.media_variant_id,
-				w.current_location_id,w.invalidated_at,i.media_variant_id,s.state,s.success_probe_variant_id,
+				w.current_location_id,w.invalidated_at,i.media_variant_id,s.state,s.success_probe_result_id,
 				a.id,a.selected,a.compatible,a.decision_method)
 			FROM publication_source_hold h
 			JOIN source_root r ON r.id=h.source_root_id

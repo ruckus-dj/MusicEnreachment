@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -57,7 +58,9 @@ type IncomingGroupingMemberLocation struct {
 // technical payloads are retained for later consumers; grouping itself uses only
 // captured tags and current inventory identity.
 type IncomingGroupingCapture struct {
-	WorkID            uuid.UUID
+	// WorkID falls back to the physical location until analysis is scheduled.
+	WorkID uuid.UUID
+	// VariantID is a storage key only. It stays empty for provisional members.
 	VariantID         uuid.UUID
 	MediaVariantID    *uuid.UUID
 	CaptureAnalysisID *uuid.UUID
@@ -80,7 +83,7 @@ type IncomingGroupingCapture struct {
 	ProbeVersion                  *string
 	ProbePolicy                   *int
 	ProbeInspectedAt              *time.Time
-	SourceSHA256                  []byte
+	SourceSHA256                  *domain.MediaVariantID
 	MetadataWinner                *uuid.UUID
 	MetadataObservedAt            *time.Time
 	MetadataProvenance            json.RawMessage
@@ -106,6 +109,33 @@ type IncomingGroupingCapture struct {
 	// Audio captures are never classified here; consumers combine it with the
 	// normal Ready capture requirement.
 	NonAudioAnalysisSettled bool `bun:"non_audio_analysis_settled" json:"-"`
+}
+
+// Variant projects confirmed content only. A path or work without a digest
+// can block folder readiness but cannot be used for identification.
+func (capture IncomingGroupingCapture) Variant() *domain.MediaVariant {
+	if capture.SourceSHA256 == nil {
+		return nil
+	}
+	return &domain.MediaVariant{
+		ID: *capture.SourceSHA256, SizeBytes: capture.SizeBytes,
+		Fingerprint: capture.selectedFingerprint(),
+	}
+}
+
+func (capture IncomingGroupingCapture) selectedFingerprint() *domain.Fingerprint {
+	if !capture.HasLocalFingerprint() || capture.FingerprintDuration == nil || capture.FingerprintVersion == nil ||
+		capture.FingerprintAlgorithmNamespace == nil || capture.FingerprintAlgorithmID == nil || capture.FingerprintParserVersion == nil {
+		return nil
+	}
+	return &domain.Fingerprint{
+		Value:                 *capture.Fingerprint,
+		ReportedDuration:      *capture.FingerprintDuration,
+		FPCalcVersion:         *capture.FingerprintVersion,
+		AlgorithmNamespace:    *capture.FingerprintAlgorithmNamespace,
+		AlgorithmID:           *capture.FingerprintAlgorithmID,
+		ParserContractVersion: *capture.FingerprintParserVersion,
+	}
 }
 
 type IncomingMatchingReconcileGroup struct {
@@ -177,7 +207,7 @@ func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, loca
 			FROM incoming_group_location_execution location
 			JOIN source_analysis_step step ON step.work_id=location.work_id
 			WHERE step.state='succeeded' AND (
-				step.success_probe_variant_id=?::uuid OR
+				step.success_probe_result_id=?::uuid OR
 				step.success_fingerprint_result_id=?::uuid OR
 				step.success_metadata_result_id=?::uuid)`
 		args = append(args, shared.probe, shared.fingerprint, shared.metadata)
@@ -332,9 +362,9 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 }
 
 func currentIncomingGroupingWitness(location IncomingGroupingMemberLocation, capture IncomingGroupingCapture) bool {
-	provisional := capture.VariantID == capture.WorkID || capture.VariantID == capture.LocationID
+	provisional := capture.VariantID == uuid.Nil
 	ready := capture.Ready && capture.CaptureAnalysisID != nil
-	sameMember := capture.VariantID == location.VariantID ||
+	sameMember := !provisional && capture.VariantID == location.VariantID ||
 		(provisional && !ready && capture.MediaVariantID != nil && *capture.MediaVariantID == location.VariantID)
 	return sameMember && !capture.RootStale &&
 		location.LocationID == capture.LocationID && location.RootID == capture.RootID && location.WorkID == capture.WorkID &&
@@ -352,7 +382,7 @@ func loadIncomingGroupingCaptures(ctx context.Context, database bun.IDB) ([]Inco
 func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.IDB, locationIDs []uuid.UUID) ([]IncomingGroupingCapture, error) {
 	captures := make([]IncomingGroupingCapture, 0)
 	query := `
-		SELECT COALESCE(sha.success_sha_variant_id, work.id, location.id) AS variant_id,
+		SELECT sha.success_sha_variant_id AS variant_id,
 			COALESCE(association.media_variant_id, work_identity.media_variant_id) AS media_variant_id,
 			association.media_variant_id IS NOT NULL AS linked,
 			COALESCE(work.id, location.id) AS work_id, metadata.success_metadata_result_id AS capture_analysis_id,
@@ -363,9 +393,9 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 			metadata_result.observed_tags AS tags, metadata_result.tag_encoding AS tag_encoding,
 			metadata_result.winning_result_id AS metadata_winner,
 			metadata_result.observed_at AS metadata_observed_at, metadata_result.provenance AS metadata_provenance,
-			COALESCE(probe_variant.ffprobe_json, '{}'::jsonb) AS probe_result,
-			probe_variant.id AS probe_winner, probe_variant.ffprobe_version AS probe_version,
-			probe_variant.analysis_policy_version AS probe_policy, probe_variant.inspected_at AS probe_inspected_at,
+			COALESCE(probe_result.ffprobe_json, '{}'::jsonb) AS probe_result,
+			probe_result.id AS probe_winner, probe_result.ffprobe_version AS probe_version,
+			probe_result.analysis_policy_version AS probe_policy, probe_result.inspected_at AS probe_inspected_at,
 			sha_variant.source_sha256,
 			fingerprint_result.fingerprint,
 			fingerprint_result.id AS fingerprint_result_id,
@@ -385,7 +415,7 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 					AND NOT (
 						(analysis_step.state='succeeded' AND CASE analysis_step.step
 							WHEN 'sha256' THEN analysis_step.success_sha_variant_id IS NOT NULL
-							WHEN 'probe' THEN analysis_step.success_probe_variant_id IS NOT NULL
+							WHEN 'probe' THEN probe_result.id IS NOT NULL
 							WHEN 'fingerprint' THEN analysis_step.success_fingerprint_result_id IS NOT NULL
 							ELSE false
 						END)
@@ -396,7 +426,7 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 					)), false) AS ready,
 			COALESCE(location.probe_status='no_audio'
 				AND work.id IS NOT NULL
-				AND probe.state='succeeded' AND probe.success_probe_variant_id IS NOT NULL
+				AND probe.state='succeeded' AND probe_result.id IS NOT NULL
 				AND NOT EXISTS (SELECT 1 FROM source_analysis_step blocking_step
 					WHERE blocking_step.work_id=work.id
 					AND blocking_step.state IN ('pending','queued','running','failed')), false) AS non_audio_analysis_settled
@@ -416,8 +446,9 @@ func loadIncomingGroupingCapturesForLocations(ctx context.Context, database bun.
 			SELECT link.media_variant_id FROM track_source link
 			WHERE link.media_variant_id=location.media_variant_id LIMIT 1
 		) association ON true
-		LEFT JOIN media_variant probe_variant ON probe_variant.id=probe.success_probe_variant_id
 		LEFT JOIN media_variant sha_variant ON sha_variant.id=sha.success_sha_variant_id
+		LEFT JOIN media_probe_result probe_result ON probe_result.id=probe.success_probe_result_id
+			AND probe_result.source_sha256=sha_variant.source_sha256 AND probe_result.size_bytes=sha_variant.size_bytes
 		LEFT JOIN media_fingerprint_result fingerprint_result ON fingerprint_result.id=fingerprint.success_fingerprint_result_id
 		`
 	args := make([]any, 0, 1)

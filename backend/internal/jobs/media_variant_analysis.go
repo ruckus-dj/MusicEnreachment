@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -17,7 +18,7 @@ func variantClaim(fence persistence.SourceAnalysisArtifactFence, step persistenc
 
 // Select cached results after ownership changes and before starting any reader.
 // Fingerprints survive tool upgrades. Only an explicit rerun bypasses them.
-func reuseVariantStep(ctx context.Context, repo analysisWorkerRepository, claim persistence.SourceStepClaim, attempt int, digest [32]byte, snapshot persistence.SourceAnalysisOperationSnapshot, rerun bool) (bool, error) {
+func reuseVariantStep(ctx context.Context, repo analysisWorkerRepository, claim persistence.SourceStepClaim, attempt int, digest domain.MediaVariantID, snapshot persistence.SourceAnalysisOperationSnapshot, rerun bool) (bool, error) {
 	switch claim.Step {
 	case persistence.SourceStepMetadata:
 		return repo.ReuseSourceMetadata(ctx, claim, attempt)

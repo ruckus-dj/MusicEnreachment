@@ -23,18 +23,13 @@ func runRecoverInterruptedNormalizedSourceAnalysisReturnsOnlyOwnedUnfinishedStep
 	location := insertAnalysisLocation(t, ctx, database, root.ID, "a/recovery.flac", 1024, probeMtime())
 	establishInventory(t, ctx, database, root)
 
-	probeID := uuid.New()
-	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant
-		(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-		VALUES (?,?,?,?::jsonb,?,?,?, ?,1)`, probeID, location.SizeBytes, "ffprobe version 7.1.2", `{"format":{"format_name":"flac"}}`, persistence.SourceAnalysisPolicyVersion, `{}`, time.Now().UTC(), uuid.New()); err != nil {
-		t.Fatalf("insert successful result: %v", err)
-	}
+	probeID := insertProbeRow(t, ctx, database, location.SizeBytes, uuid.New(), nil)
 	priorFailure := "previous fingerprint failure"
 	work := normalizedWork(t, ctx, repository, root, location)
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state) VALUES (?,'sha256','pending')`, work.ID); err != nil {
 		t.Fatalf("insert pending SHA step: %v", err)
 	}
-	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state,success_probe_variant_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, work.ID, probeID); err != nil {
+	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, work.ID, probeID); err != nil {
 		t.Fatalf("insert successful probe step: %v", err)
 	}
 	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step (work_id,step,state,safe_error) VALUES (?,'fingerprint','failed',?)`, work.ID, priorFailure); err != nil {
@@ -93,7 +88,7 @@ func runRecoverInterruptedNormalizedSourceAnalysisReturnsOnlyOwnedUnfinishedStep
 		t.Fatalf("interrupted step was not returned to pending without its fence: %+v", sha)
 	}
 	probe := byName[string(persistence.SourceStepProbe)]
-	if probe.State != "succeeded" || probe.SuccessProbeVariantID == nil || *probe.SuccessProbeVariantID != probeID {
+	if probe.State != "succeeded" || probe.SuccessProbeResultID == nil || *probe.SuccessProbeResultID != probeID {
 		t.Fatalf("successful result selection changed: %+v", probe)
 	}
 	fingerprint := byName[string(persistence.SourceStepFingerprint)]

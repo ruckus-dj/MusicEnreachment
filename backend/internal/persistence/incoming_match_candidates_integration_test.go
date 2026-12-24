@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -94,8 +95,8 @@ type incomingMatchFixture struct {
 	workA, workB          uuid.UUID
 	provider, source      uuid.UUID
 	releaseID, trackID    uuid.UUID
-	sourceSHA256A         []byte
-	sourceSHA256B         []byte
+	sourceSHA256A         *domain.MediaVariantID
+	sourceSHA256B         *domain.MediaVariantID
 	groupingEpoch         int64
 	groupsRevision        string
 	acceptedProjectionRev string
@@ -193,7 +194,7 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	}
 	for _, capture := range captures {
 		byWork[capture.WorkID] = capture
-		if !capture.Ready || len(capture.SourceSHA256) != sha256.Size || capture.VariantID == capture.WorkID {
+		if !capture.Ready || capture.SourceSHA256 == nil || capture.VariantID == capture.WorkID {
 			t.Fatalf("analysis fixture for work %s is not ready: %+v", capture.WorkID, capture)
 		}
 	}
@@ -336,8 +337,8 @@ func (f *incomingMatchFixture) evaluation(candidates []persistence.IncomingMatch
 		},
 		Groups: []persistence.IncomingMatchGroupEvaluation{{GroupID: f.group.ID, GroupRevision: f.group.Revision,
 			Members: []persistence.IncomingMatchMemberFence{
-				{FileMemberID: f.memberA, WorkID: f.workA, SourceSHA256: append([]byte(nil), f.sourceSHA256A...)},
-				{FileMemberID: f.memberB, WorkID: f.workB, SourceSHA256: append([]byte(nil), f.sourceSHA256B...)},
+				{FileMemberID: f.memberA, WorkID: f.workA, SourceSHA256: f.sourceSHA256A},
+				{FileMemberID: f.memberB, WorkID: f.workB, SourceSHA256: f.sourceSHA256B},
 			},
 			Candidates: candidates,
 			Evidence:   f.evaluationEvidence(),
@@ -956,10 +957,9 @@ func seedMatchingAudio(t *testing.T, db *bun.DB, workID uuid.UUID) {
 	t.Helper()
 	fp := uuid.New()
 	if _, err := db.ExecContext(t.Context(), `WITH probe AS (
-		UPDATE media_variant SET ffprobe_version='fixture', analysis_policy_version=1,
-			ffprobe_json='{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}',
-			audio_stream_count=1, inspected_at=now(), observed_tags='{}'
-		WHERE id=(SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256')
+		INSERT INTO media_probe_result(id,size_bytes,source_sha256,ffprobe_version,analysis_policy_version,ffprobe_json,audio_stream_count,inspected_at,observed_tags)
+		SELECT ?,size_bytes,source_sha256,'fixture',1,'{"format":{"duration":"180"},"streams":[{"codec_type":"audio"}]}',1,now(),'{}'
+		FROM media_variant WHERE id=(SELECT success_sha_variant_id FROM source_analysis_step WHERE work_id=? AND step='sha256')
 		RETURNING id,source_sha256
 	), fingerprint AS (
 		INSERT INTO media_fingerprint_result(id,fpcalc_version,version_banner,algorithm_namespace,
@@ -967,9 +967,9 @@ func seedMatchingAudio(t *testing.T, db *bun.DB, workID uuid.UUID) {
 		SELECT ?, '1.4.0','fpcalc version 1.4.0','chromaprint',1,'fixture',180,now(),1,source_sha256,? FROM probe
 		RETURNING id
 	)
-	INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_variant_id,success_fingerprint_result_id)
+	INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_probe_result_id,success_fingerprint_result_id)
 	VALUES (?,'probe','succeeded','executed',(SELECT id FROM probe),NULL),
-	       (?,'fingerprint','succeeded','executed',NULL,(SELECT id FROM fingerprint))`, workID, fp, fp, workID, workID); err != nil {
+	       (?,'fingerprint','succeeded','executed',NULL,(SELECT id FROM fingerprint))`, uuid.New(), workID, fp, fp, workID, workID); err != nil {
 		t.Fatal(err)
 	}
 }

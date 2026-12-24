@@ -22,7 +22,7 @@ type SourceLocationDetailSnapshot struct {
 	Fingerprint              *SourceFingerprintResult
 	Metadata                 *SourceMetadataResult
 	MatchingEligible         bool
-	Variant                  *MediaVariant
+	Variant                  *MediaProbeResult
 	ActiveOperationID        *uuid.UUID
 	ActiveFPCalcInstallation *ToolInstallation
 	StagedArtifact           *SourceLocationStagedArtifact
@@ -60,7 +60,7 @@ func (repository *SourceInventoryRepository) ReadSourceLocationDetail(ctx contex
 			}
 			return fmt.Errorf("read source location detail location: %w", err)
 		}
-		var selectedVariantID *uuid.UUID
+		var selectedProbeID *uuid.UUID
 		var work *SourceAnalysisWork
 		var steps []SourceAnalysisStep
 		var shaVariant *SourceMediaVariant
@@ -84,8 +84,8 @@ func (repository *SourceInventoryRepository) ReadSourceLocationDetail(ctx contex
 			for _, step := range steps {
 				stepByName[step.Step] = step
 			}
-			if step, ok := stepByName[string(SourceStepProbe)]; ok && step.SuccessProbeVariantID != nil {
-				selectedVariantID = step.SuccessProbeVariantID
+			if step, ok := stepByName[string(SourceStepProbe)]; ok && step.SuccessProbeResultID != nil {
+				selectedProbeID = step.SuccessProbeResultID
 			}
 			if step, ok := stepByName[string(SourceStepSHA256)]; ok && step.State == "succeeded" && step.SuccessSHAVariantID != nil {
 				shaVariant = new(SourceMediaVariant)
@@ -105,34 +105,17 @@ func (repository *SourceInventoryRepository) ReadSourceLocationDetail(ctx contex
 					return fmt.Errorf("read source location detail selected metadata result: %w", err)
 				}
 			}
-			if selectedVariantID != nil && fingerprint != nil {
-				probeVariant := new(SourceMediaVariant)
-				if err := tx.NewSelect().Model(probeVariant).Column("audio_stream_count").Where("id = ?", *selectedVariantID).Scan(ctx); err != nil {
-					return fmt.Errorf("read source location detail probe stream count: %w", err)
-				}
-				matchingEligible = probeVariant.AudioStreamCount != nil && *probeVariant.AudioStreamCount == 1
-			}
 		} else if err != sql.ErrNoRows {
 			return fmt.Errorf("read source location detail current work: %w", err)
 		}
-		// The location link is the current result only when there is no matching
-		// analysis work. An existing work item without a successful probe must
-		// not inherit a canonical result from another selection.
-		if selectedVariantID == nil && work == nil {
-			selectedVariantID = location.MediaVariantID
-		}
-		var variant *MediaVariant
-		if selectedVariantID != nil {
-			variant = new(MediaVariant)
-			if err := tx.NewRaw(`SELECT id, size_bytes, analysis_policy_version, ffprobe_version, ffprobe_json,
-					observed_tags, inspected_at, applied_operation_id, created_at
-					FROM media_variant WHERE id = ? AND ffprobe_version IS NOT NULL /* source_location_detail_variant */`, *selectedVariantID).Scan(ctx, variant); err != nil {
-				if err == sql.ErrNoRows {
-					variant = nil
-				} else {
-					return fmt.Errorf("read source location detail variant: %w", err)
-				}
+		// A location identifies content. Only the work selects an observation.
+		var variant *MediaProbeResult
+		if selectedProbeID != nil {
+			variant = new(MediaProbeResult)
+			if err := tx.NewRaw(`SELECT * FROM media_probe_result WHERE id = ? /* source_location_detail_variant */`, *selectedProbeID).Scan(ctx, variant); err != nil {
+				return fmt.Errorf("read source location detail probe: %w", err)
 			}
+			matchingEligible = fingerprint != nil && variant.AudioStreamCount != nil && *variant.AudioStreamCount == 1
 		}
 		var activeOperation struct {
 			ID            uuid.UUID       `bun:"id,type:uuid"`

@@ -19,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -389,7 +390,7 @@ func TestSourceRootReadReportsAvailabilityAndStaleInventory(t *testing.T) {
 		InventoryPath: &previousPath, ScanGeneration: 7, LastSuccessfulScanAt: &lastSuccess,
 	}
 	fixture.seedRoot(t, root, []persistence.SourceLocation{
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusAudio},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusAudio}},
 	})
 
 	response := sourceRequest(t, fixture.handler, http.MethodGet, "/sources", "")
@@ -482,7 +483,7 @@ func TestDeleteSourceRootRequiresConfirmationAndKeepsSourceFiles(t *testing.T) {
 	}
 	root := fixture.createRoot(t, "Music", source)
 	fixture.repository.locations[root.ID] = []persistence.SourceLocation{
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "track.flac", ProbeStatus: persistence.SourceProbeStatusAudio},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "track.flac", ProbeStatus: persistence.SourceProbeStatusAudio}},
 	}
 	deleteBody := func(confirmedPath string, count int) string {
 		return fmt.Sprintf(`{"confirmed_path":%q,"confirmed_location_count":%d}`, confirmedPath, count)
@@ -543,7 +544,7 @@ func TestDiagnosticPlatformBlocksRootMutationsAndScan(t *testing.T) {
 		ProcessingMode: "in_place", Status: persistence.SourceRootStatusAvailable,
 	}
 	fixture.seedRoot(t, root, []persistence.SourceLocation{
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusAudio},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusAudio}},
 	})
 
 	// Reading the roots stays available so the operator can inspect the mismatch.
@@ -600,10 +601,10 @@ func TestListSourceLocationsPaginatesThePublishedInventory(t *testing.T) {
 	for index := range 5 {
 		path := fmt.Sprintf("disc-%d.flac", index)
 		expected = append(expected, path)
-		locations = append(locations, persistence.SourceLocation{
+		locations = append(locations, persistence.SourceLocation{SourceFile: domain.SourceFile{
 			ID: uuid.New(), SourceRootID: root.ID, RelativePath: path,
 			SizeBytes: int64(100 + index), Mtime: mtime, ProbeStatus: persistence.SourceProbeStatusAudio,
-		})
+		}})
 	}
 	fixture.seedRoot(t, root, locations)
 	// The candidates of a scan that has not been applied must never be served.
@@ -657,7 +658,7 @@ func TestListSourceLocationsValidatesItsInputs(t *testing.T) {
 		ProcessingMode: "in_place", Status: persistence.SourceRootStatusAvailable,
 	}
 	fixture.seedRoot(t, root, []persistence.SourceLocation{
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusNoAudio},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "a.flac", ProbeStatus: persistence.SourceProbeStatusNoAudio}},
 	})
 
 	for _, test := range []struct {
@@ -771,8 +772,8 @@ func TestFailedScanKeepsPublishedInventoryVisible(t *testing.T) {
 		ScanGeneration: 3, LastSuccessfulScanAt: &lastSuccess,
 	}
 	fixture.seedRoot(t, root, []persistence.SourceLocation{
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "kept.flac", ProbeStatus: persistence.SourceProbeStatusAudio},
-		{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "broken.flac", ProbeStatus: persistence.SourceProbeStatusProbeError, SafeError: sourceStringPointer("ffprobe could not confirm an audio stream")},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "kept.flac", ProbeStatus: persistence.SourceProbeStatusAudio}},
+		{SourceFile: domain.SourceFile{ID: uuid.New(), SourceRootID: root.ID, RelativePath: "broken.flac", ProbeStatus: persistence.SourceProbeStatusProbeError, SafeError: sourceStringPointer("ffprobe could not confirm an audio stream")}},
 	})
 	failed := uuid.New()
 	fixture.operations.operations[failed] = &persistence.Operation{

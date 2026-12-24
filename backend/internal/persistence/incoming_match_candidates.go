@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -37,7 +38,7 @@ var ErrMatchingTargetNeedsRefresh = errors.New("automatic matching target needs 
 type IncomingMatchMemberFence struct {
 	FileMemberID uuid.UUID
 	WorkID       uuid.UUID
-	SourceSHA256 []byte
+	SourceSHA256 *domain.MediaVariantID
 }
 
 type IncomingMatchPosition struct {
@@ -662,7 +663,7 @@ func validateIncomingMatchEvaluationStructure(evaluation IncomingMatchEvaluation
 		seenGroups[group.GroupID] = true
 		members := make(map[uuid.UUID]bool, len(group.Members))
 		for _, member := range group.Members {
-			if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || members[member.FileMemberID] || len(member.SourceSHA256) != 0 && len(member.SourceSHA256) != 32 {
+			if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || members[member.FileMemberID] {
 				return fmt.Errorf("replace incoming matches: member fence is invalid")
 			}
 			members[member.FileMemberID] = true
@@ -807,7 +808,7 @@ func validateCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation Incom
 			captures := byVariant[member.FileMemberID]
 			matched := false
 			for _, capture := range captures {
-				if capture.Ready && capture.WorkID == member.WorkID && equalOptionalBytes(capture.SourceSHA256, member.SourceSHA256) {
+				if capture.Ready && capture.WorkID == member.WorkID && capture.SourceSHA256.Equal(member.SourceSHA256) {
 					matched = true
 					break
 				}
@@ -859,7 +860,7 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 	for _, member := range expected.Members {
 		matched := false
 		for _, capture := range byVariant[member.FileMemberID] {
-			if capture.Ready && capture.WorkID == member.WorkID && equalOptionalBytes(capture.SourceSHA256, member.SourceSHA256) {
+			if capture.Ready && capture.WorkID == member.WorkID && capture.SourceSHA256.Equal(member.SourceSHA256) {
 				matched = true
 				break
 			}
@@ -867,7 +868,7 @@ func validateActiveCurrentMatchGroups(ctx context.Context, tx bun.Tx, evaluation
 		if !matched {
 			return matchConflict("active_member_work", slog.String("group_id", expected.GroupID.String()),
 				slog.String("member_id", member.FileMemberID.String()), slog.String("expected_work_id", member.WorkID.String()),
-				slog.String("expected_source_sha256", hex.EncodeToString(member.SourceSHA256)),
+				slog.String("expected_source_sha256", hex.EncodeToString(member.SourceSHA256.Bytes())),
 				slog.Int("observed_capture_count", len(byVariant[member.FileMemberID])))
 		}
 	}
@@ -920,13 +921,6 @@ func loadCurrentMatchWitnessCaptures(ctx context.Context, tx bun.Tx, groups []In
 		byVariant[location.VariantID] = append(byVariant[location.VariantID], capture)
 	}
 	return byVariant, nil
-}
-
-func equalOptionalBytes(left, right []byte) bool {
-	if len(left) == 0 || len(right) == 0 {
-		return len(left) == 0 && len(right) == 0
-	}
-	return string(left) == string(right)
 }
 
 func lockAndValidateMatchProvider(ctx context.Context, tx bun.Tx, evaluation IncomingMatchEvaluation) error {
@@ -1172,7 +1166,7 @@ func equalOptionalString(a, b *string) bool {
 
 func copyIncomingMatchMembers(ctx context.Context, tx bun.Tx, group IncomingMatchGroupEvaluation) error {
 	for _, member := range group.Members {
-		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member(group_id, file_member_id, work_id, source_sha256) VALUES (?, ?, ?, ?)`, group.GroupID, member.FileMemberID, member.WorkID, nullableBytes(member.SourceSHA256)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_member(group_id, file_member_id, work_id, source_sha256) VALUES (?, ?, ?, ?)`, group.GroupID, member.FileMemberID, member.WorkID, member.SourceSHA256).Exec(ctx); err != nil {
 			return fmt.Errorf("replace incoming matches: copy member fence: %w", err)
 		}
 		if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation_location

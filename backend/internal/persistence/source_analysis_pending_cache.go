@@ -24,11 +24,11 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 	rootID uuid.UUID,
 	workID uuid.UUID,
 	step SourceStepName,
-	variantOrFingerprintID uuid.UUID,
+	resultID uuid.UUID,
 	probeVersion string,
 	platform settings.Platform,
 ) (bool, error) {
-	if rootID == uuid.Nil || workID == uuid.Nil || variantOrFingerprintID == uuid.Nil ||
+	if rootID == uuid.Nil || workID == uuid.Nil || resultID == uuid.Nil ||
 		(step != SourceStepProbe && step != SourceStepFingerprint) {
 		return false, fmt.Errorf("reuse pending source analysis cache: valid root, work, cache result and step are required")
 	}
@@ -135,6 +135,7 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 		}
 
 		var update *bun.UpdateQuery
+		var audioStreamCount int
 		switch step {
 		case SourceStepProbe:
 			selections, err := configuredSourceAnalysisTools(ctx, tx, sourceAnalysisToolRequirements{
@@ -147,8 +148,8 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				return ErrPendingSourceProbeVersionChanged
 			}
 			activeVersion := selections[0].VersionBanner
-			cached := new(SourceMediaVariant)
-			if err := tx.NewSelect().Model(cached).Where("id=?", variantOrFingerprintID).Scan(ctx); err != nil {
+			cached := new(MediaProbeResult)
+			if err := tx.NewSelect().Model(cached).Where("id=? AND source_sha256=?", resultID, digest).Scan(ctx); err != nil {
 				if err == sql.ErrNoRows {
 					return nil
 				}
@@ -164,20 +165,18 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				SELECT 1 FROM media_probe_cache WHERE source_sha256=?
 				AND ffprobe_version_sha256=sha256(convert_to(?, 'UTF8')) AND ffprobe_version=?
 				AND analysis_policy_version=? AND result_id=?
-			)`, digest, activeVersion, activeVersion, SourceAnalysisPolicyVersion, variantOrFingerprintID).Scan(ctx, &associated); err != nil {
+			)`, digest, activeVersion, activeVersion, SourceAnalysisPolicyVersion, resultID).Scan(ctx, &associated); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: verify probe cache association: %w", err)
 			}
 			if !associated || cached.SizeBytes != work.SizeBytes {
 				return nil
 			}
-			if cached.AudioStreamCount == nil {
-				return nil
-			}
+			audioStreamCount = *cached.AudioStreamCount
 			update = tx.NewUpdate().Table("source_analysis_step").Set("state='succeeded'").
-				Set("success_probe_variant_id=?", variantOrFingerprintID).Set("success_reuse_origin='sha256'")
+				Set("success_probe_result_id=?", resultID).Set("success_reuse_origin='sha256'")
 		case SourceStepFingerprint:
 			cached := new(SourceFingerprintResult)
-			if err := tx.NewSelect().Model(cached).Where("id=? AND source_sha256=?", variantOrFingerprintID, digest).Scan(ctx); err != nil {
+			if err := tx.NewSelect().Model(cached).Where("id=? AND source_sha256=?", resultID, digest).Scan(ctx); err != nil {
 				if err == sql.ErrNoRows {
 					return nil
 				}
@@ -188,11 +187,12 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 				return nil
 			}
 			update = tx.NewUpdate().Table("source_analysis_step").Set("state='succeeded'").
-				Set("success_fingerprint_result_id=?", variantOrFingerprintID).Set("success_reuse_origin='sha256'")
+				Set("success_fingerprint_result_id=?", resultID).Set("success_reuse_origin='sha256'")
 		}
-		result, err := update.Set("safe_error=NULL").Set("skip_reason=NULL").Set("execution_operation_id=NULL").
+		update.Set("safe_error=NULL").Set("skip_reason=NULL").Set("execution_operation_id=NULL").
 			Set("execution_operation_attempt=NULL").Set("execution_job_id=NULL").Set("updated_at=now()").
-			Where("work_id=? AND step=? AND state='pending'", workID, step).Exec(ctx)
+			Where("work_id=? AND step=? AND state='pending'", workID, step)
+		result, err := artistSearchUpdate(ctx, tx, artistSearchWorkChildMutation, update)
 		if err != nil {
 			return fmt.Errorf("reuse pending source analysis cache: select cached result: %w", err)
 		}
@@ -202,10 +202,6 @@ func (repository *SourceInventoryRepository) ReusePendingSourceAnalysisCache(
 		}
 		reused = count == 1
 		if reused && step == SourceStepProbe {
-			var audioStreamCount int
-			if err := tx.NewRaw(`SELECT audio_stream_count FROM media_variant WHERE id=?`, variantOrFingerprintID).Scan(ctx, &audioStreamCount); err != nil {
-				return fmt.Errorf("reuse pending source analysis cache: read cached probe status: %w", err)
-			}
 			if err := updateSourceLocationProbeStatus(ctx, tx, location.ID, audioStreamCount); err != nil {
 				return fmt.Errorf("reuse pending source analysis cache: persist location probe status: %w", err)
 			}

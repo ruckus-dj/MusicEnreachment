@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -79,14 +78,8 @@ func TestSourceAnalysisSameIDRetryWithPostgreSQL(t *testing.T) {
 			ctx := context.Background()
 			fixture := normalizedWorkOperationWithDatabase(t, database, mustFixturePath(t, t.TempDir()), true,
 				[]persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}, {Step: persistence.SourceStepProbe, State: "pending"}})
-			variantID := uuid.New()
-			if _, err := database.NewRaw(`INSERT INTO media_variant
-				(id,size_bytes,ffprobe_version,ffprobe_json,analysis_policy_version,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-				VALUES (?,?,?,?::jsonb,?,?,?, ?,1)`, variantID, fixture.location.SizeBytes, "ffprobe version 7.1.2",
-				`{"format":{"format_name":"flac"}}`, persistence.SourceAnalysisPolicyVersion, `{}`, time.Now().UTC(), uuid.New()).Exec(ctx); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := database.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, variantID, fixture.work.ID).Exec(ctx); err != nil {
+			probeID := insertProbeRow(t, ctx, database, fixture.location.SizeBytes, uuid.New(), nil)
+			if _, err := database.NewRaw(`UPDATE source_analysis_step SET state='succeeded',success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`, probeID, fixture.work.ID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
 			original := fixture.batchOperation(t)
@@ -133,7 +126,7 @@ func TestSourceAnalysisSameIDRetryWithPostgreSQL(t *testing.T) {
 			if err := database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='sha256' AND state='queued' AND execution_operation_id=? AND execution_operation_attempt=? AND execution_job_id=?`, fixture.work.ID, original.ID, retried.Attempt, delivery.JobID).Scan(ctx, &count); err != nil || count != 1 {
 				t.Fatalf("retried step count = %d, err = %v", count, err)
 			}
-			if err := database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='probe' AND state='succeeded' AND success_probe_variant_id=?`, fixture.work.ID, variantID).Scan(ctx, &count); err != nil || count != 1 {
+			if err := database.NewRaw(`SELECT count(*) FROM source_analysis_step WHERE work_id=? AND step='probe' AND state='succeeded' AND success_probe_result_id=?`, fixture.work.ID, probeID).Scan(ctx, &count); err != nil || count != 1 {
 				t.Fatalf("successful sibling count = %d, err = %v", count, err)
 			}
 		})

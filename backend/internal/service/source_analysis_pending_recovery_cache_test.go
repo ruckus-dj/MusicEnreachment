@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -24,18 +25,18 @@ type pendingRecoveryCacheRepositoryFixture struct {
 	steps          map[uuid.UUID][]persistence.SourceAnalysisStep
 	details        map[uuid.UUID]*persistence.SourceLocationDetailSnapshot
 	fingerprint    *persistence.SourceFingerprintResult
-	probe          *persistence.SourceMediaVariant
+	probe          *persistence.MediaProbeResult
 	probeChanged   bool
 	missingInstall uuid.UUID
 	probeLookups   []pendingProbeLookup
-	fpLookups      [][sha256.Size]byte
+	fpLookups      []domain.MediaVariantID
 	failures       []persistence.SourceAnalysisStepSelection
 	reused         []persistence.SourceAnalysisStepSelection
 	fpVersions     []string
 }
 
 type pendingProbeLookup struct {
-	digest  [sha256.Size]byte
+	digest  domain.MediaVariantID
 	version string
 	policy  int
 }
@@ -141,7 +142,7 @@ func (repository *pendingRecoveryCacheRepositoryFixture) GetInstallation(_ conte
 	return repository.installation, nil
 }
 
-func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceProbe(_ context.Context, digest [sha256.Size]byte, version string, policy int) (*persistence.SourceMediaVariant, bool, error) {
+func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceProbe(_ context.Context, digest domain.MediaVariantID, version string, policy int) (*persistence.MediaProbeResult, bool, error) {
 	repository.probeLookups = append(repository.probeLookups, pendingProbeLookup{digest: digest, version: version, policy: policy})
 	cached := repository.probe
 	if cached != nil && *cached.FFProbeVersion == version && *cached.AnalysisPolicyVersion == policy {
@@ -150,7 +151,7 @@ func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceProbe(_ con
 	return nil, false, nil
 }
 
-func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceFingerprint(_ context.Context, digest [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+func (repository *pendingRecoveryCacheRepositoryFixture) LookupSourceFingerprint(_ context.Context, digest domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 	repository.fpLookups = append(repository.fpLookups, digest)
 	return repository.fingerprint, repository.fingerprint != nil, nil
 }
@@ -291,8 +292,8 @@ func testRetainedRecoveryCache(t *testing.T, probeCache string, activeProbe, pro
 		fingerprint:    &persistence.SourceFingerprintResult{ID: uuid.New(), FPCalcVersion: "1.4.0"},
 		missingInstall: toolFP.InstallationID,
 		probeChanged:   probeChanged,
-		probe: &persistence.SourceMediaVariant{
-			ID: uuid.New(), FFProbeVersion: &probeCache, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
+		probe: &persistence.MediaProbeResult{
+			ID: uuid.New(), SourceSHA256: rawSHA[:], FFProbeVersion: &probeCache, AnalysisPolicyVersion: new(persistence.SourceAnalysisPolicyVersion),
 		},
 	}
 	for index, entry := range []struct {

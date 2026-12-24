@@ -160,9 +160,11 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	if err != nil || locationAfterHash.MediaVariantID == nil || *locationAfterHash.MediaVariantID != canonical.ID {
 		t.Fatalf("location after hash promotion = %+v, %v; want canonical variant %s", locationAfterHash, err, canonical.ID)
 	}
-	storedCanonical, err := repository.GetSourceMediaVariant(ctx, canonical.ID)
-	if err != nil || storedCanonical.FFProbeVersion == nil || *storedCanonical.FFProbeVersion != probe.FFProbeVersion || storedCanonical.AppliedOperationID == nil || *storedCanonical.AppliedOperationID != operation.ID {
-		t.Fatalf("canonical promoted probe provenance = %+v, %v", storedCanonical, err)
+	storedProbe, err := repository.GetMediaProbeResult(ctx, probeResult.ID)
+	if err != nil || probeResult.ID == canonical.ID || string(storedProbe.SourceSHA256) != string(lookupDigest[:]) ||
+		storedProbe.FFProbeVersion == nil || *storedProbe.FFProbeVersion != probe.FFProbeVersion ||
+		storedProbe.AppliedOperationID == nil || *storedProbe.AppliedOperationID != operation.ID {
+		t.Fatalf("selected probe provenance = %+v, %v", storedProbe, err)
 	}
 	// A digest has one stable current row. A successful calculation promotes its
 	// contents in place while every step continues to reference that identity.
@@ -221,7 +223,7 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
         AND NOT EXISTS(SELECT 1 FROM source_analysis_work_execution WHERE operation_id=? AND work_id=?)`, operation.ID, operation.ID, work.ID).Scan(ctx, &retired); err != nil || !retired {
 		t.Fatalf("unreferenced analysis execution or operation retained: %v", err)
 	}
-	if _, err := database.ExecContext(ctx, `UPDATE media_variant SET applied_operation_id=NULL, sha256_applied_operation_id=NULL WHERE id IN (?,?)`, probeResult.ID, canonical.ID); err != nil {
+	if _, err := database.ExecContext(ctx, `WITH cleared AS (UPDATE media_probe_result SET applied_operation_id=NULL WHERE id=?) UPDATE media_variant SET sha256_applied_operation_id=NULL WHERE id=?`, probeResult.ID, canonical.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := database.ExecContext(ctx, `UPDATE media_fingerprint_result SET applied_operation_id=NULL WHERE id=?`, winner.ID); err != nil {
@@ -438,7 +440,7 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 	digest := sha256.Sum256([]byte("probe-cache-sha-first"))
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	var audio persistence.PublicationAudioInput
-	var first uuid.UUID
+	var first, canonicalID uuid.UUID
 	// Each owner settles before the next observation. The oldest observation arrives last.
 	for i, file := range copies {
 		location := insertAnalysisLocation(t, ctx, database, root.ID, file.path, 4096, probeMtime())
@@ -455,6 +457,11 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if i == 0 {
+			canonicalID = variant.ID
+		} else if variant.ID != canonicalID {
+			t.Fatal("copies produced multiple variants")
 		}
 		if i == 1 {
 			metadata, err := repository.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
@@ -507,6 +514,10 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 			t.Fatal(err)
 		}
 	}
+	var observations int
+	if err := database.NewRaw(`SELECT count(*) FROM media_probe_result WHERE source_sha256=?`, digest[:]).Scan(ctx, &observations); err != nil || observations != len(copies) {
+		t.Fatalf("observations = %d, %v, want %d", observations, err, len(copies))
+	}
 	before, after := persistence.PublicationCapturesAcrossRootRemoval(t, database, audio, digest, int64(len(copies)))
 	length := int64(180000)
 	position := catalogdb.MatchingReleaseTrack{ID: uuid.New(), RecordingProviderKey: "track", RecordingTitle: "Track", ReleaseLengthMS: &length}
@@ -522,8 +533,8 @@ func runSourceProbeCacheRegistersWhenSHACompletesFirst(t *testing.T, database *b
 		t.Logf("probe %v confidence %.10f", capture.ProbeWinner, *value)
 		return *value
 	}
-	if live, rewrite := score(before), score(after); live != rewrite {
-		t.Errorf("confidence changed after removal: %v -> %v", live, rewrite)
+	if live, rewrite := score(before), score(after); live != 1 || rewrite != 1 {
+		t.Errorf("confidence before and after removal: %v -> %v, want 1 for both", live, rewrite)
 	}
 }
 
@@ -770,11 +781,8 @@ func runFailedAnalysisStepRetryRetainsPriorSelection(t *testing.T, database *bun
 
 			selectedID := uuid.New()
 			if step == persistence.SourceStepProbe {
-				seedSuccessfulSHA(t, database, work)
-				if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count)
-					VALUES(?,?,1,'7.1.2','{"format":{"format_name":"flac"}}'::jsonb,'{}'::jsonb,now(),?,1)`, selectedID, location.SizeBytes, uuid.New()); err != nil {
-					t.Fatalf("insert prior probe selection: %v", err)
-				}
+				variantID := seedSuccessfulSHA(t, database, work)
+				selectedID = insertProbeRow(t, ctx, database, location.SizeBytes, uuid.New(), &variantID)
 			} else {
 				digest := make([]byte, 32)
 				digest[0] = 0x37
@@ -783,7 +791,7 @@ func runFailedAnalysisStepRetryRetainsPriorSelection(t *testing.T, database *bun
 					t.Fatalf("insert prior SHA selection: %v", err)
 				}
 			}
-			column := "success_probe_variant_id"
+			column := "success_probe_result_id"
 			if step == persistence.SourceStepSHA256 {
 				column = "success_sha_variant_id"
 			}

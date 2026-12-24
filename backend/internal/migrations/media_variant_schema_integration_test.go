@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -73,31 +74,31 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		}
 	})
 
+	t.Run("media_variant_id_bytea", func(t *testing.T) {
+		want := domain.MediaVariantID{0: 1, 31: 255}
+		var row, empty struct{ SourceSHA256 *domain.MediaVariantID }
+		if err := database.NewRaw("SELECT ?::bytea AS source_sha256", want).Scan(ctx, &row); err != nil || row.SourceSHA256 == nil || *row.SourceSHA256 != want {
+			t.Fatalf("bytea round trip = %v, %v, want %v", row.SourceSHA256, err, want)
+		}
+		if err := database.NewRaw("SELECT NULL::bytea AS source_sha256").Scan(ctx, &empty); err != nil || empty.SourceSHA256 != nil {
+			t.Fatalf("NULL digest = %v, %v, want nil", empty.SourceSHA256, err)
+		}
+	})
 	t.Run("media_variant_value_checks", func(t *testing.T) {
 		operationID := newTerminalAnalysisOperation(t, ctx, database, newVariantRoot(t, ctx, database, "/srv/variant-values"))
 		valid := newVariant(t, ctx, database, 0, operationID)
 		if valid == uuid.Nil {
 			t.Fatal("a variant with size 0 was not stored")
 		}
-		requireViolation(t, tryVariant(t, ctx, database, -1, operationID),
-			"media_variant_size_not_negative")
-		requireViolation(t, tryVariantPolicyVersion(t, ctx, database, 0, operationID),
-			"media_variant_analysis_policy_version_positive")
-		requireViolation(t, tryVariantVersion(t, ctx, database, ""),
-			"media_variant_ffprobe_version_not_empty")
-		if err := tryVariantSHAOnly(t, ctx, database); err != nil {
-			t.Fatalf("insert SHA-only variant without probe provenance: %v", err)
-		}
-		var nullableProbeRows int
-		if err := database.NewRaw(`SELECT count(*) FROM media_variant WHERE ffprobe_version IS NULL AND ffprobe_json IS NULL AND analysis_policy_version IS NULL AND observed_tags IS NULL AND inspected_at IS NULL AND applied_operation_id IS NULL`).Scan(ctx, &nullableProbeRows); err != nil {
-			t.Fatalf("count null-probe variants: %v", err)
-		}
-		if nullableProbeRows != 1 {
-			t.Fatalf("null-probe variants = %d, want 1", nullableProbeRows)
-		}
-		_, err := database.ExecContext(ctx, `INSERT INTO media_variant (id, size_bytes, ffprobe_version) VALUES (?, 128, '7.1')`, uuid.New())
-		if err == nil || !strings.Contains(err.Error(), "media_variant_probe_group_all_or_none") {
-			t.Fatalf("partial probe provenance error = %v, want media_variant_probe_group_all_or_none violation", err)
+		requireViolation(t, execError(ctx, database, "INSERT INTO media_variant(id,size_bytes) VALUES (?,-1)", uuid.New()), "media_variant_size_not_negative")
+		const insertProbe = `INSERT INTO media_probe_result(id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at) VALUES (?,?,?,?,'{}','{}',now())`
+		requireViolation(t, execError(ctx, database, insertProbe, uuid.New(), -1, 1, "7.1"), "media_probe_result_size_not_negative")
+		requireViolation(t, execError(ctx, database, insertProbe, uuid.New(), 128, 0, "7.1"), "media_probe_result_analysis_policy_version_positive")
+		requireViolation(t, execError(ctx, database, insertProbe, uuid.New(), 128, 1, ""), "media_probe_result_ffprobe_version_not_empty")
+		err := execError(ctx, database, insertProbe, uuid.New(), 128, 1, nil)
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23502" || pgErr.ColumnName != "ffprobe_version" {
+			t.Fatalf("missing probe version: %v", err)
 		}
 	})
 
@@ -224,6 +225,15 @@ func TestSourceMediaVariantSchemaWithPostgreSQL(t *testing.T) {
 		}
 		requireViolation(t, execError(ctx, database, "DELETE FROM media_variant WHERE id = ?", variantID),
 			"source_analysis_step_success_sha_variant_id_fkey")
+		probeID := uuid.New()
+		if _, err := database.ExecContext(ctx, `INSERT INTO media_probe_result(id,source_sha256,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at)
+			SELECT ?,source_sha256,size_bytes,1,'7.1','{}','{}',now() FROM media_variant WHERE id=?`, probeID, variantID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, workID, probeID); err != nil {
+			t.Fatal(err)
+		}
+		requireViolation(t, execError(ctx, database, "DELETE FROM media_probe_result WHERE id=?", probeID), "source_analysis_step_success_probe_result_id_fkey")
 	})
 
 	t.Run("location_link_refuses_deletion", func(t *testing.T) {
@@ -387,10 +397,10 @@ func newVariantRoot(t *testing.T, ctx context.Context, database *bun.DB, path st
 
 func newVariantLocation(t *testing.T, ctx context.Context, database *bun.DB, rootID uuid.UUID, relativePath string) uuid.UUID {
 	t.Helper()
-	location := &persistence.SourceLocation{
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: rootID, RelativePath: relativePath, SizeBytes: 1024,
 		Mtime: time.Now().UTC().Truncate(time.Microsecond), LastSeenScanGeneration: 1, ProbeStatus: "audio",
-	}
+	}}
 	if _, err := database.NewInsert().Model(location).Exec(ctx); err != nil {
 		t.Fatalf("insert source location %s: %v", relativePath, err)
 	}
@@ -423,56 +433,11 @@ func newTerminalAnalysisOperation(t *testing.T, ctx context.Context, database *b
 
 func newVariant(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) uuid.UUID {
 	t.Helper()
-	variant := &persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: sizeBytes, AnalysisPolicyVersion: 1, FFProbeVersion: "7.1",
-		FFProbeJSON: json.RawMessage(`{}`), ObservedTags: json.RawMessage(`{}`),
-		InspectedAt: time.Now().UTC(), AppliedOperationID: appliedOperationID,
+	id := uuid.New()
+	if _, err := database.ExecContext(ctx, `INSERT INTO media_variant(id,size_bytes,source_sha256,sha256_calculated_at,sha256_algorithm,sha256_applied_operation_id) VALUES(?,?,sha256(?::bytea),now(),'SHA-256',?)`, id, sizeBytes, id[:], appliedOperationID); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := database.NewInsert().Model(variant).Exec(ctx); err != nil {
-		t.Fatalf("insert media variant: %v", err)
-	}
-	return variant.ID
-}
-
-func tryVariant(t *testing.T, ctx context.Context, database *bun.DB, sizeBytes int64, appliedOperationID uuid.UUID) error {
-	t.Helper()
-	_, err := database.NewInsert().Model(&persistence.MediaVariant{
-		ID: uuid.New(), SizeBytes: sizeBytes, AnalysisPolicyVersion: 1, FFProbeVersion: "7.1",
-		FFProbeJSON: json.RawMessage(`{}`), ObservedTags: json.RawMessage(`{}`),
-		InspectedAt: time.Now().UTC(), AppliedOperationID: appliedOperationID,
-	}).Exec(ctx)
-	return err
-}
-
-func tryVariantPolicyVersion(t *testing.T, ctx context.Context, database *bun.DB, version int, appliedOperationID uuid.UUID) error {
-	t.Helper()
-	return execError(ctx, database,
-		`INSERT INTO media_variant (id, size_bytes, analysis_policy_version, ffprobe_version, ffprobe_json, observed_tags, inspected_at, applied_operation_id)
-		 VALUES (?, 128, ?, '7.1', '{}'::jsonb, '{}'::jsonb, now(), ?)`,
-		uuid.New(), version, appliedOperationID)
-}
-
-func tryVariantVersion(t *testing.T, ctx context.Context, database *bun.DB, version string) error {
-	t.Helper()
-	return execError(ctx, database,
-		`INSERT INTO media_variant (id, size_bytes, analysis_policy_version, ffprobe_version, ffprobe_json, observed_tags, inspected_at, applied_operation_id)
-		 VALUES (?, 128, 1, ?, '{}'::jsonb, '{}'::jsonb, now(), ?)`,
-		uuid.New(), version, uuid.New())
-}
-
-// tryVariantSHAOnly inserts the valid non-probe half of the single provenance
-// model: the whole SHA-256 group is populated while the entire probe group stays
-// NULL. media_variant_probe_group_all_or_none accepts it because every probe
-// column is NULL, unlike the partial probe group below that names ffprobe_version
-// but no applied_operation_id.
-func tryVariantSHAOnly(t *testing.T, ctx context.Context, database *bun.DB) error {
-	t.Helper()
-	digest := make([]byte, 32)
-	digest[0] = 0x1b
-	return execError(ctx, database,
-		`INSERT INTO media_variant (id, size_bytes, source_sha256, sha256_calculated_at, sha256_algorithm, sha256_applied_operation_id)
-		 VALUES (?, 128, ?, now(), 'SHA-256', ?)`,
-		uuid.New(), digest, uuid.New())
+	return id
 }
 
 func insertOperation(t *testing.T, ctx context.Context, database *bun.DB, operation *persistence.Operation) uuid.UUID {

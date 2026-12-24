@@ -85,7 +85,7 @@ func (evaluator *MatchingEvaluationService) prepareManualReleaseReview(
 	}
 	evidenceKeys := make(map[uuid.UUID][]string, len(members))
 	for _, member := range members {
-		if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil || (len(member.SourceSHA256) != 0 && len(member.SourceSHA256) != sha256.Size) {
+		if member.FileMemberID == uuid.Nil || member.WorkID == uuid.Nil {
 			return prepared, fmt.Errorf("%w: manual matching captured member fence is invalid", errManualReviewUnprovable)
 		}
 		evidenceKeys[member.FileMemberID] = []string{snapshot.CacheKey}

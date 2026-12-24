@@ -166,48 +166,40 @@ func TestSourceRootRetainsUnassignedAnalysisWithPostgreSQL(t *testing.T) {
 		metadataID, oldWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	probeID := insertMediaVariantRow(t, ctx, db, oldLocation.SizeBytes, uuid.New())
+	probeID := insertProbeRow(t, ctx, db, oldLocation.SizeBytes, uuid.New(), nil)
 	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
-		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
+		success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
 		probeID, oldWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	partial := insertMediaVariantRow(t, ctx, db, otherLocation.SizeBytes, uuid.New())
-	linkLocationVariant(t, ctx, db, otherLocation.ID, partial)
+	partial := insertProbeRow(t, ctx, db, otherLocation.SizeBytes, uuid.New(), nil)
 	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',
-		success_probe_variant_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
+		success_probe_result_id=?,success_reuse_origin='executed' WHERE work_id=? AND step='probe'`,
 		partial, otherWork.ID); err != nil {
 		t.Fatal(err)
 	}
-	variantID := insertAssociationCleanupVariant(t, ctx, db, false)
-	if _, err := db.ExecContext(ctx, `INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`,
-		oldWork.ID, variantID); err != nil {
-		t.Fatal(err)
-	}
-	linkLocationVariant(t, ctx, db, oldLocation.ID, variantID)
-
-	// The second work shares the fingerprint. Neither work nor any result ID
-	// should be needed to read the detached variant after either deletion.
+	// Both works retain their observations and share the fingerprint.
 	for _, rootID := range []uuid.UUID{root.ID, foreign.ID} {
 		if err := deleteInventoryRoot(ctx, inventory, rootID); err != nil {
 			t.Fatal(err)
 		}
 		var artist, fingerprint, probeVersion string
 		if err := db.NewRaw(`SELECT metadata.observed_tags->'ARTIST'->>0, fingerprint.fingerprint, probe.ffprobe_version
-			FROM media_variant variant
-			JOIN media_metadata_result metadata ON metadata.id=variant.retained_metadata_result_id
-			JOIN media_fingerprint_result fingerprint ON fingerprint.id=variant.retained_fingerprint_result_id
-			JOIN media_variant probe ON probe.id=variant.retained_probe_variant_id
-			WHERE variant.id=? AND variant.source_sha256 IS NULL`, variantID).
+			FROM source_retained_analysis retained
+			JOIN media_metadata_result metadata ON metadata.id=retained.metadata_result_id
+			JOIN media_fingerprint_result fingerprint ON fingerprint.id=retained.fingerprint_result_id
+			JOIN media_probe_result probe ON probe.id=retained.probe_result_id
+			WHERE retained.work_id=? AND probe.id=? AND probe.source_sha256 IS NULL
+			AND NOT EXISTS (SELECT 1 FROM media_variant)`, oldWork.ID, probeID).
 			Scan(ctx, &artist, &fingerprint, &probeVersion); err != nil {
-			t.Fatalf("read variant %s after deleting root %s: %v", variantID, rootID, err)
+			t.Fatalf("read retained work %s after deleting root %s: %v", oldWork.ID, rootID, err)
 		}
 		if artist != "original" || fingerprint != "111,222" || probeVersion != "7.1" {
 			t.Fatalf("retained artist=%q fingerprint=%q probe version=%q", artist, fingerprint, probeVersion)
 		}
 	}
 	var retained uuid.UUID
-	if err := db.NewRaw(`SELECT retained_fingerprint_result_id FROM media_variant WHERE id=?`, partial).Scan(ctx, &retained); err != nil || retained != fingerprintID {
+	if err := db.NewRaw(`SELECT fingerprint_result_id FROM source_retained_analysis WHERE work_id=? AND probe_result_id=?`, otherWork.ID, partial).Scan(ctx, &retained); err != nil || retained != fingerprintID {
 		t.Fatalf("partial analysis before readiness: fingerprint=%s, err=%v", retained, err)
 	}
 }

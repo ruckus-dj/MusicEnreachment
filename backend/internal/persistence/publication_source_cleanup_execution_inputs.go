@@ -378,7 +378,7 @@ func cleanupSnapshotIdentityKey(s publicationSourceCleanupSnapshot) string {
 }
 
 func cleanupSnapshotEqual(a, b publicationSourceCleanupSnapshot) bool {
-	if a.Version != b.Version || a.WorkID != b.WorkID || a.SourceRootID != b.SourceRootID || a.SourceLocationID != b.SourceLocationID || a.MediaVariantID != b.MediaVariantID || a.ConfiguredPath != b.ConfiguredPath || a.InventoryPath != b.InventoryPath || a.RelativePath != b.RelativePath {
+	if a.Version != b.Version || a.WorkID != b.WorkID || a.SourceRootID != b.SourceRootID || a.SourceLocationID != b.SourceLocationID || a.MediaVariantID != b.MediaVariantID || !a.SourceSHA256.Equal(b.SourceSHA256) || a.ConfiguredPath != b.ConfiguredPath || a.InventoryPath != b.InventoryPath || a.RelativePath != b.RelativePath {
 		return false
 	}
 	at, errA := time.Parse(time.RFC3339Nano, a.Mtime)

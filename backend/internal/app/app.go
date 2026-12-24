@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
@@ -135,11 +135,11 @@ func (repository analysisWorkerRepository) GetInstallation(ctx context.Context, 
 	return repository.SourceInventoryRepository.GetInstallation(ctx, id)
 }
 
-func (repository analysisWorkerRepository) LookupSourceProbe(ctx context.Context, digest [sha256.Size]byte, version string, policy int) (*persistence.SourceMediaVariant, bool, error) {
+func (repository analysisWorkerRepository) LookupSourceProbe(ctx context.Context, digest domain.MediaVariantID, version string, policy int) (*persistence.MediaProbeResult, bool, error) {
 	return repository.SourceInventoryRepository.LookupSourceProbe(ctx, digest, version, policy)
 }
 
-func (repository analysisWorkerRepository) LookupSourceFingerprint(ctx context.Context, digest [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+func (repository analysisWorkerRepository) LookupSourceFingerprint(ctx context.Context, digest domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 	return repository.SourceInventoryRepository.LookupSourceFingerprint(ctx, digest)
 }
 

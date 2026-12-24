@@ -15,6 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -101,11 +102,11 @@ func TestSourceRootsHTTPAgainstPostgreSQL(t *testing.T) {
 	}
 	expected := []string{"disc/a.flac", "disc/b.flac", "disc/c.flac"}
 	for index, path := range expected {
-		if _, err := database.NewInsert().Model(&persistence.SourceLocation{
+		if _, err := database.NewInsert().Model(&persistence.SourceLocation{SourceFile: domain.SourceFile{
 			ID: uuid.New(), SourceRootID: root.ID, RelativePath: path, SizeBytes: int64(128 + index),
 			Mtime: time.Now().UTC(), LastSeenScanGeneration: 1,
 			ProbeStatus: persistence.SourceProbeStatusAudio,
-		}).Exec(ctx); err != nil {
+		}}).Exec(ctx); err != nil {
 			t.Fatalf("store the location %q: %v", path, err)
 		}
 	}
@@ -248,10 +249,10 @@ func TestDiagnosticPlatformRootMutationsAgainstPostgreSQL(t *testing.T) {
 		t.Fatalf("create source root status=%d: %s", response.Code, response.Body.String())
 	}
 	root := decodeSourceRoot(t, response)
-	location := &persistence.SourceLocation{
+	location := &persistence.SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: root.ID, RelativePath: "disc/track.flac", SizeBytes: 64,
 		Mtime: time.Now().UTC(), LastSeenScanGeneration: 1, ProbeStatus: persistence.SourceProbeStatusAudio,
-	}
+	}}
 	if _, err := database.NewInsert().Model(location).Exec(ctx); err != nil {
 		t.Fatalf("store a source location: %v", err)
 	}

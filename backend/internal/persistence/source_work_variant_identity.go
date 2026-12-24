@@ -30,7 +30,7 @@ func ensureReadySourceWorkVariant(ctx context.Context, tx bun.IDB, work SourceAn
 			AND NOT (
 				(step.state='succeeded' AND CASE step.step
 					WHEN 'sha256' THEN step.success_sha_variant_id IS NOT NULL
-					WHEN 'probe' THEN step.success_probe_variant_id IS NOT NULL
+					WHEN 'probe' THEN step.success_probe_result_id IS NOT NULL
 					WHEN 'fingerprint' THEN step.success_fingerprint_result_id IS NOT NULL
 					ELSE false
 				END)
@@ -115,23 +115,19 @@ func deleteSourceWorkVariantIdentities(ctx context.Context, tx bun.IDB, workIDs 
 	if len(workIDs) == 0 {
 		return nil
 	}
-	// Digestless anchors have no canonical cache. Keep the last successful
-	// selections even when a later attempt failed or was interrupted.
-	// Before readiness the probe itself is the digestless variant.
-	if _, err := artistSearchWrite(tx, artistSearchVariantMutation, `UPDATE media_variant AS variant
-		SET retained_probe_variant_id=NULLIF(probe.success_probe_variant_id, variant.id),
-			retained_metadata_result_id=metadata.success_metadata_result_id,
-			retained_fingerprint_result_id=fingerprint.success_fingerprint_result_id
+	// Retain the last selected evidence even after failed retries. Unhashed
+	// work has no canonical identity and must not manufacture a variant.
+	if _, err := tx.NewRaw(`INSERT INTO source_retained_analysis(work_id,probe_result_id,metadata_result_id,fingerprint_result_id)
+		SELECT w.id,probe.success_probe_result_id,metadata.success_metadata_result_id,fingerprint.success_fingerprint_result_id
 		FROM source_analysis_work w
-		LEFT JOIN source_work_variant_identity AS identity ON identity.work_id=w.id
 		LEFT JOIN source_analysis_step probe ON probe.work_id=w.id AND probe.step='probe'
 		LEFT JOIN source_analysis_step metadata ON metadata.work_id=w.id AND metadata.step='metadata'
 		LEFT JOIN source_analysis_step fingerprint ON fingerprint.work_id=w.id AND fingerprint.step='fingerprint'
 		LEFT JOIN source_analysis_step sha ON sha.work_id=w.id AND sha.step='sha256'
 		WHERE w.id IN (?) AND sha.success_sha_variant_id IS NULL
-		AND variant.id=COALESCE(identity.media_variant_id, probe.success_probe_variant_id) AND variant.source_sha256 IS NULL`,
-		bun.List(workIDs)).Exec(ctx); err != nil {
-		return fmt.Errorf("retain analysis for detached source variant: %w", err)
+		  AND num_nonnulls(probe.success_probe_result_id,metadata.success_metadata_result_id,fingerprint.success_fingerprint_result_id)>0
+		ON CONFLICT (work_id) DO NOTHING`, bun.List(workIDs)).Exec(ctx); err != nil {
+		return fmt.Errorf("retain detached partial analysis: %w", err)
 	}
 	if err := notifySourceWorkVariantIdentityChanges(ctx, tx, workIDs); err != nil {
 		return err

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -91,15 +92,15 @@ func (fingerprinter *preparerFingerprinter) Fingerprint(ctx context.Context, pat
 }
 
 type preparerCache struct {
-	probeLookup       func(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error)
-	fingerprintLookup func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error)
+	probeLookup       func(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error)
+	fingerprintLookup func(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error)
 	probeCalls        atomic.Int32
 	fingerprintCalls  atomic.Int32
 	mu                sync.Mutex
-	digest            [sha256.Size]byte
+	digest            domain.MediaVariantID
 }
 
-func (cache *preparerCache) LookupSourceProbe(ctx context.Context, digest [sha256.Size]byte, version string, policy int) (*persistence.SourceMediaVariant, bool, error) {
+func (cache *preparerCache) LookupSourceProbe(ctx context.Context, digest domain.MediaVariantID, version string, policy int) (*persistence.MediaProbeResult, bool, error) {
 	cache.probeCalls.Add(1)
 	cache.mu.Lock()
 	cache.digest = digest
@@ -109,7 +110,7 @@ func (cache *preparerCache) LookupSourceProbe(ctx context.Context, digest [sha25
 	}
 	return cache.probeLookup(ctx, digest, version, policy)
 }
-func (cache *preparerCache) LookupSourceFingerprint(ctx context.Context, digest [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+func (cache *preparerCache) LookupSourceFingerprint(ctx context.Context, digest domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 	cache.fingerprintCalls.Add(1)
 	cache.mu.Lock()
 	cache.digest = digest
@@ -120,7 +121,7 @@ func (cache *preparerCache) LookupSourceFingerprint(ctx context.Context, digest 
 	return cache.fingerprintLookup(ctx, digest)
 }
 
-func (cache *preparerCache) lastDigest() [sha256.Size]byte {
+func (cache *preparerCache) lastDigest() domain.MediaVariantID {
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	return cache.digest
@@ -142,7 +143,7 @@ func preparerConfig() SourceAnalysisPreparerConfig {
 		AnalysisPolicy:   3,
 		FPCalcExecutable: "/managed/fpcalc",
 		FPCalcVersion:    tools.FPCalcVersion{Version: "1.2.3", Banner: "fpcalc version 1.2.3"},
-		ProbeResult: persistence.SourceMediaVariant{
+		ProbeResult: persistence.MediaProbeResult{
 			ID: uuid.New(), SizeBytes: 5, ObservedTags: []byte(`{"ARTIST":["artist"]}`),
 			InspectedAt: ptr(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)), AppliedOperationID: ptr(uuid.New()),
 		},
@@ -244,12 +245,12 @@ func TestSourceAnalysisPreparerDoesNotStartRunnersBeforeIndependentCacheLookups(
 	fingerprintLookupStarted := make(chan struct{})
 	releaseProbeLookup := make(chan struct{})
 	releaseFingerprintLookup := make(chan struct{})
-	cache.probeLookup = func(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
+	cache.probeLookup = func(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error) {
 		close(probeLookupStarted)
 		<-releaseProbeLookup
 		return nil, false, nil
 	}
-	cache.fingerprintLookup = func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+	cache.fingerprintLookup = func(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 		close(fingerprintLookupStarted)
 		<-releaseFingerprintLookup
 		return nil, false, nil
@@ -377,7 +378,7 @@ func TestSourceAnalysisPreparerHashFailureBlocksCacheAndRunners(t *testing.T) {
 	}}
 	config.FingerprinterFactory = func(string) (SourceAnalysisFingerprinter, error) { return fingerprinter, nil }
 	preparer := NewSourceAnalysisPreparer(config)
-	existing := sha256.Sum256([]byte("stale"))
+	existing := domain.MediaVariantID(sha256.Sum256([]byte("stale")))
 	result := preparer.Prepare(context.Background(), SourceAnalysisPrepareRequest{
 		File: file, ServerPath: "/server/no-audio.flac", ExistingSHA256: &existing,
 		Targets: SourceAnalysisTargetSHA256 | SourceAnalysisTargetProbe | SourceAnalysisTargetFingerprint,
@@ -392,9 +393,9 @@ func TestSourceAnalysisPreparerHashFailureBlocksCacheAndRunners(t *testing.T) {
 
 func TestSourceAnalysisPreparerIndependentCacheHitsPreserveProvenanceAndSuppressExecutors(t *testing.T) {
 	file := preparerTestFile(t, "audio")
-	digest := sha256.Sum256([]byte("audio"))
+	digest := domain.MediaVariantID(sha256.Sum256([]byte("audio")))
 	streamCount := 2
-	probeResult := &persistence.SourceMediaVariant{
+	probeResult := &persistence.MediaProbeResult{SourceSHA256: digest[:],
 		ID: uuid.New(), FFProbeVersion: ptr("ffprobe 8.0 verified banner"), AnalysisPolicyVersion: ptr(3),
 		FFProbeJSON:  []byte(`{"streams":[{"codec_type":"audio"},{"codec_type":"audio"}]}`),
 		ObservedTags: []byte(`{"TITLE":["preserved"]}`), AudioStreamCount: &streamCount,
@@ -406,13 +407,13 @@ func TestSourceAnalysisPreparerIndependentCacheHitsPreserveProvenanceAndSuppress
 		CalculatedAt: time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC), AppliedOperationID: uuid.New(), ParserContractVersion: 9,
 	}
 	cache := &preparerCache{
-		probeLookup: func(_ context.Context, got [sha256.Size]byte, version string, policy int) (*persistence.SourceMediaVariant, bool, error) {
+		probeLookup: func(_ context.Context, got domain.MediaVariantID, version string, policy int) (*persistence.MediaProbeResult, bool, error) {
 			if got != digest || version != "ffprobe 8.0 verified banner" || policy != 3 {
 				t.Errorf("wrong probe key: digest=%x version=%q policy=%d", got, version, policy)
 			}
 			return probeResult, true, nil
 		},
-		fingerprintLookup: func(_ context.Context, got [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+		fingerprintLookup: func(_ context.Context, got domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 			if got != digest {
 				t.Errorf("wrong fingerprint key: digest=%x", got)
 			}
@@ -446,13 +447,13 @@ func TestSourceAnalysisPreparerTargetMasksAndFingerprintCacheBypass(t *testing.T
 	config := preparerConfig()
 	cache := &preparerCache{}
 	config.Cache = cache
-	existing := sha256.Sum256([]byte("previous"))
+	existing := domain.MediaVariantID(sha256.Sum256([]byte("previous")))
 	priorFingerprint := config.FingerprintResult
 	priorFingerprint.SourceSHA256 = existing[:]
 	priorFingerprint.FPCalcVersion = "1.2.2"
 	priorFingerprint.Fingerprint = "previous-result"
 	priorFingerprint.VersionBanner = "fpcalc version 1.2.2"
-	cache.fingerprintLookup = func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+	cache.fingerprintLookup = func(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 		return &priorFingerprint, true, nil
 	}
 	var probeCalls, fingerprintCalls atomic.Int32
@@ -499,18 +500,18 @@ func TestSourceAnalysisPreparerCacheHitsAreIndependent(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			file := preparerTestFile(t, "audio")
-			digest := sha256.Sum256([]byte("existing"))
+			digest := domain.MediaVariantID(sha256.Sum256([]byte("existing")))
 			streams := 1
-			probeResult := &persistence.SourceMediaVariant{
+			probeResult := &persistence.MediaProbeResult{SourceSHA256: digest[:],
 				AudioStreamCount: &streams, FFProbeVersion: ptr("ffprobe 8.0 verified banner"), AnalysisPolicyVersion: ptr(3),
 				FFProbeJSON: []byte(`{"streams":[{"codec_type":"audio"}]}`),
 			}
 			fingerprintResult := &persistence.SourceFingerprintResult{SourceSHA256: digest[:], FPCalcVersion: "1.2.3", VersionBanner: "fpcalc cached", AlgorithmNamespace: "chromaprint", Fingerprint: "cached"}
 			cache := &preparerCache{
-				probeLookup: func(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
+				probeLookup: func(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error) {
 					return probeResult, test.probeHit, nil
 				},
-				fingerprintLookup: func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+				fingerprintLookup: func(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 					return fingerprintResult, test.fingerprintHit, nil
 				},
 			}
@@ -551,9 +552,9 @@ func TestSourceAnalysisPreparerCacheHitsAreIndependent(t *testing.T) {
 
 func TestSourceAnalysisPreparerCacheLookupFailureIsStepLocal(t *testing.T) {
 	file := preparerTestFile(t, "audio")
-	digest := sha256.Sum256([]byte("existing"))
+	digest := domain.MediaVariantID(sha256.Sum256([]byte("existing")))
 	cache := &preparerCache{
-		probeLookup: func(context.Context, [sha256.Size]byte, string, int) (*persistence.SourceMediaVariant, bool, error) {
+		probeLookup: func(context.Context, domain.MediaVariantID, string, int) (*persistence.MediaProbeResult, bool, error) {
 			return nil, false, testSQLStateError("55P03")
 		},
 	}
@@ -633,14 +634,14 @@ func TestSourceAnalysisPreparerDoesNotVerifyToolVersion(t *testing.T) {
 
 	t.Run("cache hit keeps cached provenance", func(t *testing.T) {
 		file := preparerTestFile(t, "audio")
-		digest := sha256.Sum256([]byte("audio"))
+		digest := domain.MediaVariantID(sha256.Sum256([]byte("audio")))
 		cached := &persistence.SourceFingerprintResult{
 			ID: uuid.New(), SourceSHA256: digest[:], FPCalcVersion: "1.2.2", VersionBanner: "fpcalc version 1.2.2",
 			AlgorithmNamespace: "chromaprint", Fingerprint: "cached",
 		}
 		config := preparerConfig()
 		config.Cache = &preparerCache{
-			fingerprintLookup: func(context.Context, [sha256.Size]byte) (*persistence.SourceFingerprintResult, bool, error) {
+			fingerprintLookup: func(context.Context, domain.MediaVariantID) (*persistence.SourceFingerprintResult, bool, error) {
 				return cached, true, nil
 			},
 		}

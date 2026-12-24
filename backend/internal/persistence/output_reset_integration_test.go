@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -164,10 +165,10 @@ func TestOutputResetRejectsWorkDirectoryChangeWithRetainedAnalysisOperation(t *t
 		last_successful_scan_at=now() WHERE id=?`, root.ID).Exec(ctx); err != nil {
 		t.Fatalf("establish source inventory: %v", err)
 	}
-	location := &SourceLocation{
+	location := &SourceLocation{SourceFile: domain.SourceFile{
 		ID: uuid.New(), SourceRootID: root.ID, RelativePath: "track.flac", SizeBytes: 128,
 		Mtime: time.Now().UTC().Truncate(time.Microsecond), LastSeenScanGeneration: 1, ProbeStatus: "not_analyzed",
-	}
+	}}
 	if _, err := database.NewInsert().Model(location).Exec(ctx); err != nil {
 		t.Fatalf("create source location: %v", err)
 	}

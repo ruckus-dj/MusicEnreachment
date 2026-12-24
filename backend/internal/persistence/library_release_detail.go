@@ -109,7 +109,7 @@ type LibrarySourceLocationDetail struct {
 	RootInventoryPath  string
 	// Observation is the successful probe result of the fresh work item that
 	// currently binds this exact inventory location. A canonical identity
-	// variant is not a substitute: only success_probe_variant_id proves the
+	// variant is not a substitute: only success_probe_result_id proves the
 	// selected source's audio facts.
 	Observation json.RawMessage `bun:"observation_json"`
 }

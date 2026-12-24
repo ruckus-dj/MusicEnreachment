@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -106,7 +107,7 @@ func TestIncomingCapturesCoalesceSameSHAMetadataButRetainTechnicalPerLocation(t 
 		WorkID: workOne, VariantID: variantID, CaptureAnalysisID: &metadataID,
 		RootID: rootID, LocationID: uuid.New(), ConfiguredPath: "/music", InventoryPath: "/music",
 		RelativePath: "a.flac", SizeBytes: 100, Mtime: time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC),
-		Tags: []byte(`{"ALBUM":["A"]}`), ProbeResult: []byte(`{"duration":120}`), SourceSHA256: []byte("digest"),
+		Tags: []byte(`{"ALBUM":["A"]}`), ProbeResult: []byte(`{"duration":120}`), SourceSHA256: &domain.MediaVariantID{1},
 		MetadataWinner: &metadataWinner, MetadataObservedAt: timePointer(time.Date(2026, 10, 9, 11, 0, 0, 0, time.UTC)),
 		MetadataProvenance: []byte(`{"reader":"one"}`), Ready: true,
 	}
@@ -171,11 +172,16 @@ func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
 		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
 		CaptureAnalysisID: &analysis, RelativePath: "album/a.flac", Tags: []byte(`{}`), Ready: true,
 	}
-	pending := persistence.IncomingGroupingCapture{RootID: root, VariantID: uuid.New(), LocationID: uuid.New(), RelativePath: "album/b.flac"}
+	pending := persistence.IncomingGroupingCapture{RootID: root, LocationID: uuid.New(), RelativePath: "album/b.flac"}
 	snapshot, err := buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)
 	if err != nil || len(snapshot.Groups) != 0 {
 		t.Fatalf("group appeared before folder analysis: %+v err=%v", snapshot.Groups, err)
 	}
+	if pending.Variant() != nil {
+		t.Fatal("unanalysed path has a content identity")
+	}
+	pending.VariantID = uuid.New()
+	pending.SourceSHA256 = &domain.MediaVariantID{1}
 	pending.WorkID, pending.CaptureAnalysisID, pending.Tags, pending.Ready = uuid.New(), uuidPointer(uuid.New()), []byte(`{}`), true
 	snapshot, err = buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)
 	if err != nil || len(snapshot.Groups) != 1 || len(snapshot.Groups[0].Members) != 2 {
@@ -188,16 +194,16 @@ func TestAutomaticGroupsDoNotBridgeFoldersThroughDuplicateVariant(t *testing.T) 
 	base := persistence.IncomingGroupingCapture{
 		WorkID: uuid.New(), VariantID: uuid.New(), RootID: root, LocationID: uuid.New(),
 		CaptureAnalysisID: &analysis, RelativePath: "a/shared.flac", Tags: []byte(`{}`),
-		SourceSHA256: []byte("same-digest"), Ready: true,
+		SourceSHA256: &domain.MediaVariantID{2}, Ready: true,
 	}
 	duplicate := base
 	duplicate.WorkID, duplicate.LocationID, duplicate.RelativePath = uuid.New(), uuid.New(), "b/shared.flac"
 	a := base
 	a.WorkID, a.VariantID, a.LocationID, a.RelativePath = uuid.New(), uuid.New(), uuid.New(), "a/other.flac"
-	a.SourceSHA256 = []byte("a-digest")
+	a.SourceSHA256 = &domain.MediaVariantID{3}
 	b := a
 	b.WorkID, b.VariantID, b.LocationID, b.RelativePath = uuid.New(), uuid.New(), uuid.New(), "b/other.flac"
-	b.SourceSHA256 = []byte("b-digest")
+	b.SourceSHA256 = &domain.MediaVariantID{4}
 	check := func(captures []persistence.IncomingGroupingCapture) []persistence.IncomingGroupingGroup {
 		t.Helper()
 		groups, err := computeIncomingGroups(captures, nil)

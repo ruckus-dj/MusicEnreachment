@@ -17,7 +17,7 @@ import (
 //
 // The observation join deliberately does not require an available root: an
 // offline root keeps its stored analysis. A canonical identity variant is not a
-// substitute for success_probe_variant_id, and a publication is never used.
+// substitute for success_probe_result_id, and a publication is never used.
 func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, observationVariantIDs []uuid.UUID) (map[uuid.UUID][]LibrarySourceLocationDetail, error) {
 	result := make(map[uuid.UUID][]LibrarySourceLocationDetail)
 	if len(variantIDs) == 0 {
@@ -32,6 +32,7 @@ func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, obs
 		root.configured_path AS root_configured_path,root.inventory_path AS root_inventory_path,
 		observation.ffprobe_json AS observation_json
 		FROM source_location location JOIN source_root root ON root.id=location.source_root_id
+		JOIN media_variant variant ON variant.id=location.media_variant_id
 		LEFT JOIN source_analysis_work work ON work.current_location_id=location.id
 			AND work.location_id=location.id AND work.invalidated_at IS NULL
 			AND work.source_root_id=location.source_root_id
@@ -42,8 +43,9 @@ func readLibrarySourceLocations(ctx context.Context, tx bun.IDB, variantIDs, obs
 			AND location.probe_status='audio'
 			AND location.media_variant_id IN (?)
 		LEFT JOIN source_analysis_step probe ON probe.work_id=work.id AND probe.step='probe'
-			AND probe.state='succeeded' AND probe.success_probe_variant_id IS NOT NULL
-		LEFT JOIN media_variant observation ON observation.id=probe.success_probe_variant_id
+			AND probe.state='succeeded' AND probe.success_probe_result_id IS NOT NULL
+		LEFT JOIN media_probe_result observation ON observation.id=probe.success_probe_result_id
+			AND observation.source_sha256 IS NOT DISTINCT FROM variant.source_sha256
 			AND observation.size_bytes=work.size_bytes
 			AND observation.analysis_policy_version IS NOT NULL
 			AND observation.ffprobe_version IS NOT NULL

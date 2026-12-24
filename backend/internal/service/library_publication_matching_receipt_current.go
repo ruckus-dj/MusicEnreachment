@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -195,7 +196,7 @@ func (service *LibraryPublications) admitCurrentAudioUpgradeFromMatchingReceipt(
 		ExpectedAuthority:    *plan.Authority,
 		CurrentClaimID:       plan.CurrentClaimID,
 		OutputRoot:           plan.OutputRoot,
-		SourceSHA256:         plan.SourceSHA256,
+		SourceSHA256:         plan.SourceSHA256.Bytes(),
 	}, service.river)
 }
 
@@ -223,7 +224,7 @@ type matchingReceiptAudioUpgradePlan struct {
 	Frozen             persistence.PublicationInputs
 	OutputRoot         string
 	Tools              []persistence.SourceAnalysisToolSelection
-	SourceSHA256       []byte
+	SourceSHA256       *domain.MediaVariantID
 	AudioStatus        string
 	QualityStatus      string
 	ComparisonReason   string
@@ -280,7 +281,12 @@ func (*LibraryPublications) buildMatchingReceiptAudioUpgradePlan(ctx context.Con
 		return plan, nil
 	}
 	plan.Source, plan.Choice = source, choiceValue
-	plan.SourceSHA256 = append([]byte(nil), source.CanonicalSourceSHA256...)
+	if len(source.CanonicalSourceSHA256) > 0 {
+		plan.SourceSHA256 = new(domain.MediaVariantID)
+		if err := plan.SourceSHA256.Scan(source.CanonicalSourceSHA256); err != nil {
+			return nil, err
+		}
+	}
 	format := publication.AudioPublicationFormat(runtimeSettings.PublicationFormat)
 	plan.AudioStatus, plan.QualityStatus, plan.ComparisonReason = matchingReceiptAudioUpgradeQuality(current, source, format)
 	if plan.QualityStatus != "replace" {
@@ -489,7 +495,7 @@ func matchingReceiptAudioUpgradeDigest(plan *matchingReceiptAudioUpgradePlan) st
 		Receipt            persistence.MatchingReceiptPublicationSource `json:"receipt"`
 		ReceiptVariantID   uuid.UUID                                    `json:"receipt_variant_id"`
 		SourceAssociation  uuid.UUID                                    `json:"source_association_id"`
-		SourceSHA256       []byte                                       `json:"source_sha256"`
+		SourceSHA256       *domain.MediaVariantID                       `json:"source_sha256"`
 		SourceQuality      persistence.PersistedAudioFacts              `json:"source_quality"`
 		Choice             FirstPublicationSourceChoice                 `json:"choice"`
 		Authority          any                                          `json:"authority"`

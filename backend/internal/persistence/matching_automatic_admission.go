@@ -538,12 +538,12 @@ func loadAutomaticArtistAnalysisInputs(ctx context.Context, tx bun.Tx, captures 
 		State                   string          `bun:"state"`
 		InputSnapshot           json.RawMessage `bun:"input_snapshot"`
 		SuccessSHAVariantID     *uuid.UUID      `bun:"success_sha_variant_id"`
-		SuccessProbeVariantID   *uuid.UUID      `bun:"success_probe_variant_id"`
+		SuccessProbeResultID    *uuid.UUID      `bun:"success_probe_result_id"`
 		SuccessFingerprintID    *uuid.UUID      `bun:"success_fingerprint_result_id"`
 		SuccessMetadataResultID *uuid.UUID      `bun:"success_metadata_result_id"`
 	}
 	var rows []analysisStep
-	if err := tx.NewRaw(`SELECT work_id,step,state,input_snapshot,success_sha_variant_id,success_probe_variant_id,success_fingerprint_result_id,success_metadata_result_id
+	if err := tx.NewRaw(`SELECT work_id,step,state,input_snapshot,success_sha_variant_id,success_probe_result_id,success_fingerprint_result_id,success_metadata_result_id
 		FROM source_analysis_step WHERE work_id IN (?) ORDER BY work_id,step`, bun.List(workIDs)).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("capture automatic artist analysis inputs: %w", err)
 	}
@@ -596,7 +596,7 @@ func automaticArtistAnalysisResultReference(row struct {
 	State                   string          `bun:"state"`
 	InputSnapshot           json.RawMessage `bun:"input_snapshot"`
 	SuccessSHAVariantID     *uuid.UUID      `bun:"success_sha_variant_id"`
-	SuccessProbeVariantID   *uuid.UUID      `bun:"success_probe_variant_id"`
+	SuccessProbeResultID    *uuid.UUID      `bun:"success_probe_result_id"`
 	SuccessFingerprintID    *uuid.UUID      `bun:"success_fingerprint_result_id"`
 	SuccessMetadataResultID *uuid.UUID      `bun:"success_metadata_result_id"`
 }, step string) *uuid.UUID {
@@ -604,7 +604,7 @@ func automaticArtistAnalysisResultReference(row struct {
 	case "metadata":
 		return row.SuccessMetadataResultID
 	case "probe":
-		return row.SuccessProbeVariantID
+		return row.SuccessProbeResultID
 	case "fingerprint":
 		return row.SuccessFingerprintID
 	case "sha256":
