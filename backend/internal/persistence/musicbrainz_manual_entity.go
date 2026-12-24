@@ -242,7 +242,7 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 		if err := bindingidentity.ProvisionEntity(ctx, tx, intent.Kind, intent.Source.ProviderID, state.TargetProviderID); err != nil {
 			return err
 		}
-		query := bindingidentity.MoveProvisionedSQL(intent.Kind, ", method='manual', policy_version=NULL",
+		query := bindingidentity.MoveProvisionedSQL(intent.Kind, ", method='manual', decision_origin=NULL",
 			fmt.Sprintf(`provider_id=? AND %s=? AND %s=?`, providerColumn, localColumn))
 		n, err := writeCatalogBinding(ctx, tx, intent.Kind, query, state.TargetProviderID, intent.Source.ProviderID, state.OldProviderID, intent.LocalID)
 		if err != nil {

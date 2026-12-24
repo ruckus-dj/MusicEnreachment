@@ -90,7 +90,7 @@ type LibraryTrackSourceDetail struct {
 	Selected       bool
 	Compatible     bool
 	DecisionMethod string
-	PolicyVersion  *string
+	DecisionOrigin *string
 	Metadata       json.RawMessage
 	Locations      []LibrarySourceLocationDetail
 }
@@ -339,7 +339,7 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 			TrackID uuid.UUID `bun:"track_id"`
 			LibraryTrackSourceDetail
 		}
-		if err := tx.NewRaw(`SELECT track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata
+		if err := tx.NewRaw(`SELECT track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata
 			FROM track_source WHERE track_id IN (?) ORDER BY track_id,media_variant_id`, bun.List(trackIDs)).Scan(ctx, &sources); err != nil {
 			return fmt.Errorf("read library release track sources: %w", err)
 		}

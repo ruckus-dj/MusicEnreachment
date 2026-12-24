@@ -459,7 +459,7 @@ func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, provi
 	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", providerID, state.TargetProviderID); err != nil {
 		return err
 	}
-	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", ", method='manual', policy_version=NULL",
+	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", ", method='manual', decision_origin=NULL",
 		`provider_id=? AND provider_release_id=? AND local_release_id=?`),
 		state.TargetProviderID, providerID, state.OldProviderID, state.LocalID)
 	if err != nil {

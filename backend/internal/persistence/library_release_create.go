@@ -214,7 +214,7 @@ func (repository *LibraryRepository) CreateStandaloneRelease(ctx context.Context
 					if err := rejectCleanupOwnedSourceVariant(ctx, tx, source.MediaVariantID); err != nil {
 						return fmt.Errorf("attach standalone release source: %w", err)
 					}
-					if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb,?)`, uuid.New(), trackID, source.MediaVariantID, source.MetadataResultID).Exec(ctx); err != nil {
+					if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'manual',NULL,'{}'::jsonb,?)`, uuid.New(), trackID, source.MediaVariantID, source.MetadataResultID).Exec(ctx); err != nil {
 						return fmt.Errorf("attach standalone release source: %w", err)
 					}
 				}

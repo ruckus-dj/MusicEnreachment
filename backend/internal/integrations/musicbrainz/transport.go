@@ -811,6 +811,11 @@ func NewGovernedHTTPClient(gate *PublicRateGate) *http.Client {
 	return newGovernedHTTPClient(gate, nil)
 }
 
+// SelfHostedHTTPLimit caps concurrent requests across all self-hosted clients.
+func SelfHostedHTTPLimit(backgroundJobs int) int {
+	return min(backgroundJobs, 4)
+}
+
 // NewGovernedHTTPClientWithSelfHostedPool constructs the shared public
 // transport while also applying pool admission to non-public request hosts.
 // Public MusicBrainz hosts keep using gate exclusively, so the self-hosted

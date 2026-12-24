@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -258,7 +259,7 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 	assertCompilationSearch("numbers only in filenames")
 	captures := flattenReconcileCaptures(*group)
 	members := persistence.MatchingMembersFromCaptures(captures)
-	if query, err := matchingLocalRecheckArtistQuery(members); err != nil || query != "" {
+	if query, err := mbcatalog.ArtistQuery(members); err != nil || query != "" {
 		t.Fatalf("unexpected Local artist query %q: %v", query, err)
 	}
 	for _, member := range members {

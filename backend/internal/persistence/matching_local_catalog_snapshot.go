@@ -27,43 +27,6 @@ const matchingLocalSelectionMaximumReleases = 10
 // writer. Retry the evidence fence instead of treating its evidence as stale.
 var ErrMatchingLocalCatalogLocked = errors.New("matching local catalog evidence is locked")
 
-// MatchingLocalSelectionHeader is the cheap first-read shape of one Local
-// release. It contains no recording hydration: PositionCount is the number of
-// present release positions, not a tracklist.
-type MatchingLocalSelectionHeader struct {
-	ProviderID     uuid.UUID                         `json:"provider_id"`
-	ReleaseID      uuid.UUID                         `json:"release_id"`
-	ProviderKey    string                            `json:"provider_key"`
-	Title          string                            `json:"title"`
-	Credits        []catalogdb.MatchingReleaseCredit `json:"credits"`
-	ReleaseDate    string                            `json:"release_date,omitempty"`
-	Disambiguation string                            `json:"disambiguation,omitempty"`
-	CatalogNumbers []string                          `json:"catalog_numbers"`
-	PositionCount  int                               `json:"position_count"`
-}
-
-// MatchingLocalSelectionCatalog is a consistent header-only read of the Local
-// catalog. Digest covers the complete header evidence set for later apply
-// validation.
-type MatchingLocalSelectionCatalog struct {
-	Headers []MatchingLocalSelectionHeader `json:"headers"`
-	Digest  string                         `json:"digest"`
-}
-
-// MatchingLocalSelectionSnapshot is the normalized two-stage matching view of
-// explicitly selected Local releases. Releases use zero-based medium/position
-// ordinals, matching catalogdb.MatchingRelease.
-type MatchingLocalSelectionSnapshot struct {
-	Releases []catalogdb.MatchingRelease `json:"releases"`
-	Digest   string                      `json:"digest"`
-}
-
-// MatchingLocalSelection is the evidence from one catalog snapshot.
-type MatchingLocalSelection struct {
-	HeaderDigest string
-	Layouts      MatchingLocalSelectionSnapshot
-}
-
 // MatchingLocalCatalogRepository is a narrow read-only Local selection adapter.
 // It never writes, enqueues work, or reads source tags.
 type MatchingLocalCatalogRepository struct{ db *bun.DB }
@@ -94,12 +57,12 @@ type matchingLocalSelectionCreditRow struct {
 // from the same read-only snapshot. selectReleases must do in-memory ranking only.
 func (repository *MatchingLocalCatalogRepository) ReadMatchingLocalSelection(
 	ctx context.Context,
-	selectReleases func([]MatchingLocalSelectionHeader) ([]uuid.UUID, error),
-) (MatchingLocalSelection, error) {
+	selectReleases func([]catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error),
+) (catalogdb.MatchingLocalSelection, error) {
 	if repository == nil || repository.db == nil || selectReleases == nil {
-		return MatchingLocalSelection{}, errors.New("matching local catalog snapshot is unavailable")
+		return catalogdb.MatchingLocalSelection{}, errors.New("matching local catalog snapshot is unavailable")
 	}
-	var result MatchingLocalSelection
+	var result catalogdb.MatchingLocalSelection
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		catalog, err := readMatchingLocalSelectionHeadersTx(ctx, tx)
 		if err != nil {
@@ -121,12 +84,12 @@ func (repository *MatchingLocalCatalogRepository) ReadMatchingLocalSelection(
 		return err
 	})
 	if err != nil {
-		return MatchingLocalSelection{}, err
+		return catalogdb.MatchingLocalSelection{}, err
 	}
 	return result, nil
 }
 
-func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (MatchingLocalSelectionCatalog, error) {
+func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (catalogdb.MatchingLocalSelectionCatalog, error) {
 	rows := make([]matchingLocalSelectionHeaderRow, 0)
 	if err := tx.NewRaw(`SELECT r.id, r.provider_id, r.provider_key, r.title, r.metadata::text AS metadata,
 		(SELECT count(*) FROM provider_release_track t
@@ -134,7 +97,7 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 		FROM provider_release r
 		WHERE r.provider_id=?
 		ORDER BY r.id`, localProviderID).Scan(ctx, &rows); err != nil {
-		return MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: %w", err)
+		return catalogdb.MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: %w", err)
 	}
 	credits := make([]matchingLocalSelectionCreditRow, 0)
 	if len(rows) != 0 {
@@ -145,7 +108,7 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 			JOIN provider_artist a ON a.id=c.artist_id
 			WHERE c.provider_id=? AND c.present
 			ORDER BY c.release_id, c.position`, localProviderID).Scan(ctx, &credits); err != nil {
-			return MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection credits: %w", err)
+			return catalogdb.MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection credits: %w", err)
 		}
 	}
 	creditsByRelease := make(map[uuid.UUID][]catalogdb.MatchingReleaseCredit, len(rows))
@@ -157,20 +120,20 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 			NameJoinPhrase:    row.NameJoinPhrase,
 		})
 	}
-	headers := make([]MatchingLocalSelectionHeader, 0, len(rows))
+	headers := make([]catalogdb.MatchingLocalSelectionHeader, 0, len(rows))
 	for _, row := range rows {
 		if row.ProviderKey == "" {
-			return MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: release %s has no provider key", row.ID)
+			return catalogdb.MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: release %s has no provider key", row.ID)
 		}
 		releaseDate, catalogNumbers, disambiguation, err := matchingLocalSelectionEdition(row.Metadata)
 		if err != nil {
-			return MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: %w", err)
+			return catalogdb.MatchingLocalSelectionCatalog{}, fmt.Errorf("list matching local selection headers: %w", err)
 		}
 		headerCredits := creditsByRelease[row.ID]
 		if headerCredits == nil {
 			headerCredits = []catalogdb.MatchingReleaseCredit{}
 		}
-		headers = append(headers, MatchingLocalSelectionHeader{
+		headers = append(headers, catalogdb.MatchingLocalSelectionHeader{
 			ProviderID:     row.ProviderID,
 			ReleaseID:      row.ID,
 			ProviderKey:    row.ProviderKey,
@@ -187,40 +150,40 @@ func readMatchingLocalSelectionHeadersTx(ctx context.Context, tx bun.Tx) (Matchi
 	})
 	digest, err := matchingLocalSelectionDigest(headers)
 	if err != nil {
-		return MatchingLocalSelectionCatalog{}, fmt.Errorf("digest matching local selection headers: %w", err)
+		return catalogdb.MatchingLocalSelectionCatalog{}, fmt.Errorf("digest matching local selection headers: %w", err)
 	}
-	return MatchingLocalSelectionCatalog{Headers: headers, Digest: digest}, nil
+	return catalogdb.MatchingLocalSelectionCatalog{Headers: headers, Digest: digest}, nil
 }
 
-func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []uuid.UUID) (MatchingLocalSelectionSnapshot, error) {
+func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []uuid.UUID) (catalogdb.MatchingLocalSelectionSnapshot, error) {
 	graph, err := loadMatchingProviderReleases(ctx, tx, ids, false)
 	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
+		return catalogdb.MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
 	}
 	localReleases := make([]MatchingLocalRelease, 0, len(ids))
 	releases := make([]catalogdb.MatchingRelease, 0, len(ids))
 	for _, id := range ids {
 		local := graph.releases[id]
 		if local == nil {
-			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s is unavailable", id)
+			return catalogdb.MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s is unavailable", id)
 		}
 		if graph.releaseKeys[id] == "" {
-			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s has no provider key", id)
+			return catalogdb.MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: release %s has no provider key", id)
 		}
 		for _, credit := range local.Artists {
 			if credit.ProviderArtistID == uuid.Nil {
-				return MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
+				return catalogdb.MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
 			}
 		}
 		for _, track := range local.Tracks {
 			if track.RecordingID == uuid.Nil {
-				return MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
+				return catalogdb.MatchingLocalSelectionSnapshot{}, errors.New("matching local selection related identity is invalid")
 			}
 		}
 		localReleases = append(localReleases, *local)
 		release, err := matchingLocalSelectionLayout(*local, graph.releaseKeys[id], graph.artistKeys, graph.recordingKeys)
 		if err != nil {
-			return MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
+			return catalogdb.MatchingLocalSelectionSnapshot{}, fmt.Errorf("hydrate matching local selection: %w", err)
 		}
 		releases = append(releases, release)
 	}
@@ -235,9 +198,9 @@ func readMatchingLocalSelectionSnapshotTx(ctx context.Context, tx bun.Tx, ids []
 		Graph   []MatchingLocalRelease
 	}{releases, localReleases})
 	if err != nil {
-		return MatchingLocalSelectionSnapshot{}, fmt.Errorf("digest matching local selection layouts: %w", err)
+		return catalogdb.MatchingLocalSelectionSnapshot{}, fmt.Errorf("digest matching local selection layouts: %w", err)
 	}
-	return MatchingLocalSelectionSnapshot{Releases: releases, Digest: digest}, nil
+	return catalogdb.MatchingLocalSelectionSnapshot{Releases: releases, Digest: digest}, nil
 }
 
 // ValidateMatchingLocalLayoutEvidenceTx re-reads the complete Local header set

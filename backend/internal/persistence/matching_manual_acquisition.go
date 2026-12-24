@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/uptrace/bun"
 )
 
@@ -19,7 +18,6 @@ import (
 // inferred from artist search results or matching scores.
 type ManualMatchingRunPlan struct {
 	GroupingEpoch int64           `json:"grouping_epoch"`
-	PolicyVersion string          `json:"policy_version"`
 	Plan          json.RawMessage `json:"plan"`
 	GroupContext  json.RawMessage `json:"group_context"`
 	SourceContext json.RawMessage `json:"source_context"`
@@ -40,7 +38,7 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 ) (*Operation, error) {
 	if client == nil || requestID == uuid.Nil || groupID == uuid.Nil || selectedReleaseMBID == uuid.Nil ||
 		expectedGroupRevision == "" || expectedEvaluationRevision != nil && *expectedEvaluationRevision == "" || plan.GroupingEpoch < 0 ||
-		!matchingpolicy.Supported(plan.PolicyVersion) || !jsonObject(plan.Plan) || !jsonObject(plan.GroupContext) || !jsonObject(plan.SourceContext) {
+		!jsonObject(plan.Plan) || !jsonObject(plan.GroupContext) || !jsonObject(plan.SourceContext) {
 		return nil, errors.New("manual matching admission is incomplete")
 	}
 	operation := child.Operation
@@ -97,11 +95,10 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 		Evaluation    *string         `json:"evaluation_revision"`
 		ReleaseMBID   uuid.UUID       `json:"selected_release_mbid"`
 		GroupingEpoch int64           `json:"grouping_epoch"`
-		PolicyVersion string          `json:"policy_version"`
 		Plan          json.RawMessage `json:"plan"`
 		GroupContext  json.RawMessage `json:"group_context"`
 		SourceContext json.RawMessage `json:"source_context"`
-	}{requestID, groupID, expectedGroupRevision, expectedEvaluationRevision, selectedReleaseMBID, plan.GroupingEpoch, plan.PolicyVersion, plan.Plan, plan.GroupContext, plan.SourceContext})
+	}{requestID, groupID, expectedGroupRevision, expectedEvaluationRevision, selectedReleaseMBID, plan.GroupingEpoch, plan.Plan, plan.GroupContext, plan.SourceContext})
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +168,7 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 			return err
 		}
 		if expectedEvaluationRevision != nil &&
-			(evaluation.GroupingEpoch != plan.GroupingEpoch || evaluation.PolicyVersion != plan.PolicyVersion) {
+			evaluation.GroupingEpoch != plan.GroupingEpoch {
 			return ErrIncomingMatchConflict
 		}
 		var fence IncomingMatchProviderFence
@@ -241,7 +238,7 @@ func (repository *SetupManagerRepository) AdmitManualReleaseMatchingRun(
 		if err := repository.createOperationAndEnqueueTx(ctx, tx, parent, client, MatchingEvaluationWakeArgs{OperationID: parentID}, nil); err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state) VALUES(?,?,?,?,?::jsonb,?,?,?,?,?,'waiting_provider')`, parentID, parentID, "manual:"+requestID.String(), digest[:], string(fullPlan), grouping.Revision, grouping.Revision, fence.ProviderSourceID, fence.ConfigurationIdentity, plan.PolicyVersion).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state) VALUES(?,?,?,?,?::jsonb,?,?,?,?,'waiting_provider')`, parentID, parentID, "manual:"+requestID.String(), digest[:], string(fullPlan), grouping.Revision, grouping.Revision, fence.ProviderSourceID, fence.ConfigurationIdentity).Exec(ctx); err != nil {
 			return fmt.Errorf("manual matching admission: create run: %w", err)
 		}
 		intent, err := json.Marshal(map[string]any{"schema_version": 1, "mode": "manual_review", "request_id": requestID, "group_id": groupID, "group_revision": expectedGroupRevision, "evaluation_revision": expectedEvaluationRevision, "selected_release_mbid": selectedReleaseMBID, "plan_digest": fmt.Sprintf("%x", digest[:]), "lookup_operation_id": operation.ID, "lookup_cache_key": *operation.ProviderCacheKey, "source_id": fence.ProviderSourceID, "provider_id": fence.ProviderID, "configuration_identity": fence.ConfigurationIdentity, "original_members": captured})
@@ -336,7 +333,7 @@ func validateManualAdmissionCurrentState(ctx context.Context, tx bun.Tx, groupID
 
 func readManualAdmissionEvaluation(ctx context.Context, tx bun.Tx, groupID uuid.UUID, fence incomingActiveGroupFence, expectedRevision *string) (IncomingMatchEvaluationHeader, error) {
 	var evaluation IncomingMatchEvaluationHeader
-	err := tx.NewRaw(`SELECT group_id,evaluation_revision,group_revision,grouping_epoch,policy_version,provider_id,
+	err := tx.NewRaw(`SELECT group_id,evaluation_revision,group_revision,grouping_epoch,provider_id,
 		provider_source_id,provider_configuration_identity,provider_endpoint,provider_fences,matching_authority_mode
 		FROM incoming_match_evaluation WHERE group_id=? FOR SHARE`, groupID).Scan(ctx, &evaluation)
 	if errors.Is(err, sql.ErrNoRows) && expectedRevision == nil {

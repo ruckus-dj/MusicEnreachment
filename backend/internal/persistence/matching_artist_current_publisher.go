@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -53,7 +52,7 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 	if err != nil {
 		return false, fmt.Errorf("publish current artist calculation: %w", err)
 	}
-	if outcome.GroupID != start.GroupID || outcome.PolicyVersion != matchingpolicy.CurrentVersion {
+	if outcome.GroupID != start.GroupID {
 		return false, errors.New("publish current artist calculation: mismatched outcome identity")
 	}
 	if err := rejectManualOnlyMatchingEvaluation(result.Evidence); err != nil {
@@ -125,13 +124,14 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		if err != nil {
 			return err
 		}
+		live.Witness.Recovery = result.RecoveryVersion != 0
 		witness, err := json.Marshal(live.Witness)
 		if err != nil {
 			return fmt.Errorf("publish current artist calculation: encode witness: %w", err)
 		}
 		publication := currentMatchingPublication{
 			kind: MatchingArtistCurrentResultKind, order: start.Order, live: live, members: members,
-			evidence: result.Evidence, policy: outcome.PolicyVersion, artistWitness: witness,
+			evidence: result.Evidence, artistWitness: witness,
 			admitApply:   !reviewOnly && outcome.Outcome == "unique",
 			recordingUse: []currentMatchingRecordingUse{{phase: MatchingAcquisitionArtistRecordingHydration, ids: slices.Sorted(maps.Keys(live.RecordingIDs))}},
 		}
@@ -328,7 +328,6 @@ type currentMatchingPublication struct {
 	live            CurrentArtistCalculationInput
 	members         map[uuid.UUID]IncomingGroupingCapture
 	evidence        json.RawMessage
-	policy          string
 	artistWitness   json.RawMessage
 	fallbackWitness json.RawMessage
 	admitApply      bool
@@ -391,11 +390,11 @@ func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUI
 	// Legacy fence columns intentionally use their NULL defaults. The old
 	// non-null revision columns are retained only for header compatibility.
 	if _, err := tx.NewRaw(`INSERT INTO incoming_match_evaluation
-		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,policy_version,
+		(group_id,evaluation_revision,evaluation_evidence,group_revision,groups_revision,grouping_epoch,
 		provider_source_id,provider_id,provider_configuration_identity,provider_namespace,provider_endpoint,
 		matching_authority_mode,matching_authority_revision,fence_version,target_run_id,result_kind,calc_order,current_artist_input,current_fallback_input)
-		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,?,'automatic',?,3,?,?,?,?::jsonb,?::jsonb)`,
-		groupID, revision, string(evidence), input.GroupRevision, input.Witness.ActiveGroupRevision, input.GroupingEpoch, publication.policy,
+		VALUES (?,?,?::jsonb,?,?,?,?,?,?,?,?,'automatic',?,3,?,?,?,?::jsonb,?::jsonb)`,
+		groupID, revision, string(evidence), input.GroupRevision, input.Witness.ActiveGroupRevision, input.GroupingEpoch,
 		source.ID, source.ProviderID, source.ConfigurationIdentity, source.Namespace, source.Endpoint,
 		input.AuthorityRevision, runID, publication.kind, publication.order, nullableJSON(publication.artistWitness), nullableJSON(publication.fallbackWitness)).Exec(ctx); err != nil {
 		return fmt.Errorf("publish current artist calculation: insert result header: %w", err)

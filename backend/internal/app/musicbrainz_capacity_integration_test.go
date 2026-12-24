@@ -5,6 +5,7 @@ package app
 import (
 	"testing"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -26,7 +27,7 @@ func TestRestoredMusicBrainzCapacityCompositionPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("build default self-hosted concurrency=%d", initial.MusicBrainzSelfHostedConcurrency)
-	// Save a different value first, then four, so restoration is not just
+	// Save a different value first, then eight, so restoration is not just
 	// accidentally observing the default when no value was stored.
 	changed := initial
 	changed.MusicBrainzSelfHostedConcurrency = 2
@@ -34,7 +35,7 @@ func TestRestoredMusicBrainzCapacityCompositionPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	saved := changed
-	saved.MusicBrainzSelfHostedConcurrency = 4
+	saved.MusicBrainzSelfHostedConcurrency = 8
 	if err := writer.UpdateBackgroundLoadSettings(ctx, saved, changed); err != nil {
 		t.Fatal(err)
 	}
@@ -51,8 +52,8 @@ func TestRestoredMusicBrainzCapacityCompositionPostgreSQL(t *testing.T) {
 	if target.Mode != "self-hosted" || target.BaseURL != "http://musicbrainz.internal:5000" {
 		t.Fatalf("restored target = %+v", target)
 	}
-	if load.MusicBrainzSelfHostedConcurrency != 4 {
-		t.Fatalf("restored self-hosted concurrency = %d, want 4", load.MusicBrainzSelfHostedConcurrency)
+	if load.MusicBrainzSelfHostedConcurrency != 8 {
+		t.Fatalf("restored self-hosted concurrency = %d, want 8", load.MusicBrainzSelfHostedConcurrency)
 	}
 	selfHosted := usesSelfHostedMusicBrainz(target.Mode, target.BaseURL)
 	if !selfHosted {
@@ -70,15 +71,15 @@ func TestRestoredMusicBrainzCapacityCompositionPostgreSQL(t *testing.T) {
 	for _, queue := range limits.PipelineQueueLimits() {
 		if queue.Name == persistence.MusicBrainzFetchQueue {
 			found = true
-			if queue.Limit != 4 {
-				t.Fatalf("MusicBrainz queue limit = %d, want 4", queue.Limit)
+			if queue.Limit != 8 {
+				t.Fatalf("MusicBrainz queue limit = %d, want 8", queue.Limit)
 			}
 		}
 	}
 	if !found {
 		t.Fatal("MusicBrainz queue missing from effective limits")
 	}
-	pool := providerpool.New(load.MusicBrainzSelfHostedConcurrency, 0)
+	pool := providerpool.New(musicbrainz.SelfHostedHTTPLimit(load.MusicBrainzSelfHostedConcurrency), 0)
 	busy, limit, waiting := pool.Usage()
 	if busy != 0 || limit != 4 || waiting != 0 {
 		t.Fatalf("provider pool busy=%d limit=%d waiting=%d, want 0/4/0", busy, limit, waiting)

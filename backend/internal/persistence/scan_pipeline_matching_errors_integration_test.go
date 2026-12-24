@@ -109,8 +109,8 @@ func TestScanPipelineMatchingErrorsCountProviderFailureOnce(t *testing.T) {
 					CASE WHEN ?='failed' THEN 'evaluation did not complete' END)`,
 					id, state, stage, created, state, parentFinished, state)
 				exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state,fence_version)
-					VALUES(?,?,?,?, '{"mode":"automatic"}',1,1,?,'test','test',?,2)`, id, id, id.String(), make([]byte, 32), source, state)
+					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version)
+					VALUES(?,?,?,?, '{"mode":"automatic"}',1,1,?,'test',?,2)`, id, id, id.String(), make([]byte, 32), source, state)
 				exec(`INSERT INTO scan_pipeline_match_admission(group_id,generation,run_id,acknowledged_at)
 					VALUES(?,?,?,clock_timestamp())`, group, generation, id)
 				return id

@@ -121,7 +121,7 @@ type manualSourceState struct {
 	DecisionMethod string    `json:"decision_method"`
 	Selected       bool      `json:"selected"`
 	Compatible     bool      `json:"compatible"`
-	PolicyVersion  *string   `json:"policy_version,omitempty"`
+	DecisionOrigin *string   `json:"decision_origin,omitempty"`
 }
 
 // PreviewMatchingManual reads the full persisted evaluation scope and current
@@ -328,7 +328,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	for _, member := range currentMembers {
 		state.currentMembers[member.FileMemberID] = member
 	}
-	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, PolicyVersion: state.header.PolicyVersion, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
+	evaluation := IncomingMatchEvaluation{ExpectedGroupsRevision: state.header.GroupsRevision, ExpectedGroupingEpoch: state.header.GroupingEpoch, Provider: state.fence, Groups: []IncomingMatchGroupEvaluation{group}}
 	if state.header.FenceVersion == 2 {
 		if state.header.TargetRunID == uuid.Nil || len(state.header.TargetCapture) == 0 || len(state.header.TargetCaptureDigest) != sha256.Size {
 			return result, state, ErrIncomingMatchConflict
@@ -645,7 +645,7 @@ func readManualCurrentState(ctx context.Context, tx bun.Tx, providerID, releaseI
 	}
 	for _, m := range members {
 		var rows []manualSourceState
-		if err := tx.NewRaw(`SELECT media_variant_id AS member_id,track_id,decision_method,selected,compatible,policy_version FROM track_source WHERE media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?) ORDER BY track_id`, m.WorkID).Scan(ctx, &rows); err != nil {
+		if err := tx.NewRaw(`SELECT media_variant_id AS member_id,track_id,decision_method,selected,compatible,decision_origin FROM track_source WHERE media_variant_id IN (SELECT media_variant_id FROM source_work_variant_identity WHERE work_id=?) ORDER BY track_id`, m.WorkID).Scan(ctx, &rows); err != nil {
 			return state, err
 		}
 		state.Sources = append(state.Sources, rows...)

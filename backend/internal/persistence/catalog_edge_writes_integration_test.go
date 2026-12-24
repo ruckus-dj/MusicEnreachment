@@ -207,9 +207,9 @@ func TestCatalogEdgeRevisionWriters(t *testing.T) {
 	exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method) VALUES (?,?,?,'manual')`, uuid.New(), track, variant)
 	exec(`UPDATE track_source SET selected=true WHERE track_id=?`, track)
 	write(releasePositionMutation, `UPDATE release_track SET medium=1, position=2, metadata='{"test":true}' WHERE id=?`, position)
-	write(bindingEdgeMutation("track"), `UPDATE provider_local_track SET local_track_id=local_track_id, method='automatic',policy_version='1'`)
-	write(bindingEdgeMutation("recording"), `UPDATE provider_local_recording SET method='automatic',policy_version='1'`)
-	write(bindingEdgeMutation("release"), `UPDATE provider_local_release SET method='automatic',policy_version='1'`)
+	write(bindingEdgeMutation("track"), `UPDATE provider_local_track SET local_track_id=local_track_id, method='automatic',decision_origin='matching'`)
+	write(bindingEdgeMutation("recording"), `UPDATE provider_local_recording SET method='automatic',decision_origin='matching'`)
+	write(bindingEdgeMutation("release"), `UPDATE provider_local_release SET method='automatic',decision_origin='matching'`)
 	write(providerTrackMutation, `UPDATE provider_release_track SET release_id=release_id, position=1, metadata='{"test":true}' WHERE id=?`, providerTrack)
 	assertChanged()
 

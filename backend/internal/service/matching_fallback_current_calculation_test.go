@@ -79,6 +79,8 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 			stage.Fact.Result.ReleaseIDs = append(stage.Fact.Result.ReleaseIDs, release.ProviderKey)
 			stage.Projection.Releases = append(stage.Projection.Releases, release)
 		}
+		stage.Witness.StageIndex = index
+		stage.Witness.RankedReleaseIDs = stage.Shortlist
 		return stage
 	}
 	baseInput := persistence.CurrentFallbackCalculationInput{
@@ -135,6 +137,22 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		if err != nil || terminal.Witness.Completion != "full_edition" || len(terminal.Witness.ScoredStages) != len(input.Stages) ||
 			terminal.Witness.SelectedStageIndex == nil || *terminal.Witness.SelectedStageIndex != 1 {
 			t.Fatalf("incorrect terminal fallback witness: %+v, %v", terminal.Witness, err)
+		}
+		// The stored winner is unchanged, but a competitor from the first
+		// stage now has exact coverage. Rebuild from the witness alone.
+		competitor := partial
+		competitor.Tracks = competitor.Tracks[:1]
+		input.Target.GroupID = uuid.New()
+		input.Target.Projection.Releases = append([]catalogdb.MatchingRelease{competitor, early}, crowded...)
+		raw, err := RecalculateMatchingApply(t.Context(), input.Target, persistence.IncomingMatchEvaluationHeader{
+			ResultKind: persistence.MatchingFallbackCurrentResultKind, CurrentFallbackInput: &terminal.Witness,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh, err := DecodeMatchingDecision(raw)
+		if err != nil || fresh.SelectedRelease == nil || fresh.SelectedRelease.ProviderReleaseID != competitor.ID {
+			t.Fatalf("apply missed the changed competitor: %+v, %v", fresh, err)
 		}
 	})
 

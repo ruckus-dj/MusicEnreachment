@@ -12,7 +12,7 @@ export type LibraryPositionSource = {
   authority?: {
     decision: string;
     compatible: boolean;
-    policy: string;
+    decisionOrigin: string;
     locations: readonly {
       id: string;
       path: string;
@@ -30,7 +30,7 @@ const copy = {
     variant: "Variant",
     decision: "Decision",
     compatibility: "Compatibility",
-    policy: "Policy",
+    decisionOrigin: "Decision origin",
     locations: "Locations",
     selected: "Selected",
     alternative: "Alternative",
@@ -54,7 +54,7 @@ const copy = {
     variant: "Вариант",
     decision: "Решение",
     compatibility: "Совместимость",
-    policy: "Политика",
+    decisionOrigin: "Происхождение решения",
     locations: "Расположения",
     selected: "Выбран",
     alternative: "Альтернатива",
@@ -102,7 +102,7 @@ export function LibraryPositionSourcesView({
               [
                 text.decision,
                 text.compatibility,
-                text.policy,
+                text.decisionOrigin,
                 text.locations,
               ].map((label) => (
                 <th key={label} scope="col" className={cell}>
@@ -166,7 +166,7 @@ export function LibraryPositionSourcesView({
                         : text.unspecified}
                     </td>
                     <td className={cell}>
-                      {evidence?.policy || text.unspecified}
+                      {evidence?.decisionOrigin || text.unspecified}
                     </td>
                     <td className={cell}>
                       {evidence?.locations.length ? (

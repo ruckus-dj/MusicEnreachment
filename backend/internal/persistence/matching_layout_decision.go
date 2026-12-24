@@ -9,7 +9,6 @@ import (
 	"math"
 	"sort"
 	"strconv"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -19,10 +18,6 @@ import (
 // result. A stored decision is written once and is never reinterpreted under a
 // different version.
 const MatchingLayoutDecisionSchemaVersion = 1
-
-// MatchingLayoutPolicyVersion identifies whole-layout selection, distinct from
-// the underlying text scorer's version.
-const MatchingLayoutPolicyVersion = "matching-layout-v2"
 
 // MatchingLayoutDecisionStatus is the explicit result of whole-layout selection.
 // It mirrors the service status without importing the service package.
@@ -41,7 +36,7 @@ type MatchingLayoutDecisionAssignment struct {
 }
 
 // MatchingLayoutDecision is the compact, write-once identity of one whole-layout
-// result. It retains only the policy identity, the exact selected provider
+// result. It retains only the pair threshold, the exact selected provider
 // release, and ordered per-file provider track IDs. Source paths, tags,
 // fingerprints, raw provider payloads, pair scores, and freshness evidence
 // belong to the surrounding T05 attempt, not to this decision.
@@ -51,7 +46,6 @@ type MatchingLayoutDecisionAssignment struct {
 // are therefore valid and are never treated as proof of an invalid decision.
 type MatchingLayoutDecision struct {
 	SchemaVersion     int                                `json:"schema_version"`
-	PolicyVersion     string                             `json:"policy_version"`
 	PairThreshold     string                             `json:"pair_threshold"`
 	Status            MatchingLayoutDecisionStatus       `json:"status"`
 	ProviderReleaseID *uuid.UUID                         `json:"provider_release_id,omitempty"`
@@ -75,30 +69,21 @@ func CanonicalMatchingLayoutThreshold(value float64) (string, error) {
 
 // Validate compares the decision with independently authorized inputs.
 //
-// expectedPolicyVersion and expectedPairThreshold must come from their own
-// authority, not from the decision. readyMemberIDs are the distinct variant
-// identities of the ready captures. candidateReleases is the accepted provider
-// projection scope for the shortlist; only release and track identities are
-// read from it.
+// expectedPairThreshold must come from settings. readyMemberIDs are the
+// distinct variant identities of the ready captures. candidateReleases
+// supplies the accepted release and track identities for the shortlist.
 //
 // Validation checks identity, scope, and completeness. It never scores pairs,
 // applies the threshold to a score, or repeats the selection rule. In
 // particular, duplicate provider track IDs across assignments are allowed
 // because the solver can reuse a position for files at distinct locations.
 func (decision MatchingLayoutDecision) Validate(
-	expectedPolicyVersion string,
 	expectedPairThreshold float64,
 	readyMemberIDs []uuid.UUID,
 	candidateReleases []catalogdb.MatchingRelease,
 ) error {
 	if err := decision.validate(); err != nil {
 		return err
-	}
-	if strings.TrimSpace(expectedPolicyVersion) == "" {
-		return errors.New("matching layout decision expected policy version is required")
-	}
-	if decision.PolicyVersion != expectedPolicyVersion {
-		return fmt.Errorf("matching layout decision policy version %q does not match expected %q", decision.PolicyVersion, expectedPolicyVersion)
 	}
 	expectedThreshold, err := CanonicalMatchingLayoutThreshold(expectedPairThreshold)
 	if err != nil {
@@ -178,9 +163,6 @@ func (decision MatchingLayoutDecision) Digest() (string, error) {
 func (decision MatchingLayoutDecision) validate() error {
 	if decision.SchemaVersion != MatchingLayoutDecisionSchemaVersion {
 		return fmt.Errorf("unsupported matching layout decision schema version %d", decision.SchemaVersion)
-	}
-	if strings.TrimSpace(decision.PolicyVersion) == "" {
-		return errors.New("matching layout decision policy version is required")
 	}
 	if err := matchingLayoutDecisionThreshold(decision.PairThreshold); err != nil {
 		return err

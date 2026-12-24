@@ -490,8 +490,8 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	publication := currentMatchingPublication{
-		kind: "artist_current_v1", order: 1, policy: "policy", evidence: json.RawMessage(`{}`),
-		artistWitness: json.RawMessage(`{"release_ids":[],"active_group_revision":"group-1",
+		kind: "artist_current_v1", order: 1, evidence: json.RawMessage(`{}`),
+		artistWitness: json.RawMessage(`{"recovery":false,"release_ids":[],"active_group_revision":"group-1",
 			"target_sha256":"0000000000000000000000000000000000000000000000000000000000000000",
 			"effective_graph_sha256":"0000000000000000000000000000000000000000000000000000000000000000"}`),
 		live: CurrentArtistCalculationInput{
@@ -859,8 +859,8 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 		if err := insertLocalCatalogOwner(ctx, tx, "local_track", trackID, `INSERT INTO local_track(id,title) VALUES (?,?)`, trackID, "Track"); err != nil {
 			return err
 		}
-		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata)
-			VALUES (?,?,?,false,true,'automatic','policy-1','{}'::jsonb)`, linkID, trackID, variantID).Exec(ctx); err != nil {
+		if _, err := trackSourceWrite(tx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata)
+			VALUES (?,?,?,false,true,'automatic','matching','{}'::jsonb)`, linkID, trackID, variantID).Exec(ctx); err != nil {
 			return err
 		}
 		return insertIncomingGroupingGroup(ctx, tx, IncomingGroupingGroup{
@@ -876,7 +876,7 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
-	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', policy_version=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
+	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', decision_origin=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	listener.expect(t, libraryListChange(), incomingGroupChange(groupID))

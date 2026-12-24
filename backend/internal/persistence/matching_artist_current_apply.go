@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
@@ -29,32 +30,22 @@ func currentApplyCheck(check string, err error) error {
 // applyArtistCurrentEvaluationTx materializes the decision against the facts
 // at apply time, not the values or provider evidence observed by calculation.
 // The caller holds the output admission and exact source mutation fences.
-func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, observed IncomingMatchEvaluationHeader) error {
-	selected, _, err := currentAutomaticApplyDecision(observed)
-	if err != nil {
-		return currentApplyCheck("apply_decision", err)
-	}
-	input, err := readCurrentArtistCalculationInputTx(ctx, tx, observed.GroupID, []string{selected.SelectedRelease.ProviderReleaseKey})
-	switch {
-	case errors.Is(err, ErrMatchingCanonicalGraphUnavailable), errors.Is(err, ErrMatchingRecordingCardsUnavailable),
-		errors.Is(err, ErrMatchingTargetNeedsRefresh), errors.Is(err, ErrIncomingMatchingTargetInactive):
-		return currentApplyCheck("apply_live_inputs", fmt.Errorf("read current artist apply inputs: %w: %w", ErrIncomingMatchConflict, err))
-	case err != nil:
-		return currentApplyCheck("apply_live_inputs", err)
-	}
-
-	header, err := lockCurrentArtistEvaluationHeader(ctx, tx, observed.GroupID, observed.EvaluationRevision)
-	if err != nil {
-		return currentApplyCheck("apply_locked_evaluation_revision", err)
-	}
+func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput) error {
 	decision, fullEdition, err := currentAutomaticApplyDecision(header)
 	if err != nil {
 		return currentApplyCheck("apply_locked_decision", err)
 	}
-	if header.ResultKind != observed.ResultKind || *decision.SelectedRelease != *selected.SelectedRelease || header.TargetRunID != observed.TargetRunID ||
-		header.ProviderID != input.Projection.Source.ProviderID ||
-		len(input.Projection.Releases) != 1 || len(input.Materializations) != 1 {
+	index := slices.IndexFunc(input.Projection.Releases, func(release catalogdb.MatchingRelease) bool {
+		return release.ProviderKey == decision.SelectedRelease.ProviderReleaseKey
+	})
+	if index < 0 || header.ProviderID != input.Projection.Source.ProviderID || len(input.Projection.Releases) != len(input.Materializations) {
 		return matchConflict("apply_selected_release")
+	}
+	input.Projection.Releases = input.Projection.Releases[index : index+1]
+	input.Materializations = input.Materializations[index : index+1]
+	input.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(input)
+	if err != nil {
+		return err
 	}
 	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, fullEdition, input.Projection.Releases[0]) {
 		return matchConflict("apply_fallback_tracklist")
@@ -68,7 +59,7 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 		return currentApplyCheck("apply_assignment_plan", err)
 	}
 	bindings := make(matchingBindingChanges)
-	positions, err := materializeCurrentArtistApply(ctx, tx, repository.riverInserter, plan, header.PolicyVersion, input.Witness.EffectiveGraphSHA256, bindings)
+	positions, err := materializeCurrentArtistApply(ctx, tx, repository.riverInserter, plan, DecisionOriginMatching, input.Witness.EffectiveGraphSHA256, bindings)
 	if err != nil {
 		return currentApplyCheck("apply_catalog_materialization", err)
 	}
@@ -126,7 +117,7 @@ func currentAutomaticApplyDecision(header IncomingMatchEvaluationHeader) (persis
 		return decision, false, fmt.Errorf("read current artist decision: %w: %w", ErrIncomingMatchConflict, err)
 	}
 	if _, inScope := slices.BinarySearch(header.CurrentArtistInput.ReleaseIDs, decision.SelectedRelease.ProviderReleaseKey); !inScope ||
-		decision.GroupID != header.GroupID || decision.PolicyVersion != header.PolicyVersion {
+		decision.GroupID != header.GroupID {
 		return decision, false, ErrIncomingMatchConflict
 	}
 	return decision, false, nil
@@ -244,9 +235,9 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []uui
 	return plan, nil
 }
 
-func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverInserter, plan currentArtistApplyPlan, policy, projectionRevision string, bindings matchingBindingChanges) ([]uuid.UUID, error) {
+func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverInserter, plan currentArtistApplyPlan, origin, projectionRevision string, bindings matchingBindingChanges) ([]uuid.UUID, error) {
 	source, release := plan.source, plan.release
-	authority := materializationAuthority{method: "automatic", policyVersion: &policy, bindings: bindings}
+	authority := materializationAuthority{method: "automatic", decisionOrigin: &origin, bindings: bindings}
 	writeTitle := func(table string, id uuid.UUID, key string, provenance *FrozenFieldSource) error {
 		field := "title"
 		value := FrozenFieldSource{Field: field, ProviderKey: key}
@@ -257,7 +248,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 	}
 	writeCredits := func(created bool, id uuid.UUID, relation string, credits []FrozenArtistCredit) error {
 		if created {
-			return materializeProjectedMatchingCredits(ctx, tx, source.ID, source.ProviderID, id, relation, credits, policy, projectionRevision, bindings)
+			return materializeProjectedMatchingCredits(ctx, tx, source.ID, source.ProviderID, id, relation, credits, origin, projectionRevision, bindings)
 		}
 		keys := make([]string, 0, len(credits))
 		for _, credit := range credits {
@@ -305,7 +296,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 	trackIDs := make([]uuid.UUID, 0, len(plan.assignments))
 	for _, assignment := range plan.assignments {
 		track := assignment.track
-		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, resolved[assignment.recordingID], track.RecordingTitle, policy, bindings)
+		localRecording, recordingCreated, err := ensureAutomaticLocalRecording(ctx, tx, source.ProviderID, resolved[assignment.recordingID], track.RecordingTitle, origin, bindings)
 		if err != nil {
 			return nil, err
 		}
@@ -354,7 +345,7 @@ func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverI
 		variants := slices.SortedFunc(maps.Keys(assignment.sources), func(a, b uuid.UUID) int { return bytes.Compare(a[:], b[:]) })
 		for _, variant := range variants {
 			resultID := assignment.sources[variant]
-			if err := attachAutomaticTrackSource(ctx, tx, localTrack, variant, policy, &resultID); err != nil {
+			if err := attachAutomaticTrackSource(ctx, tx, localTrack, variant, origin, &resultID); err != nil {
 				return nil, currentApplyCheck("apply_track_source", err)
 			}
 		}

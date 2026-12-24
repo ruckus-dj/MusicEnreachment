@@ -487,7 +487,7 @@ func testAudioUpgradeRealMultiImageCurrentPostgreSQL(t *testing.T, changedExtens
 			if _, err := db.ExecContext(ctx, `INSERT INTO source_analysis_step(work_id,step,state,success_metadata_result_id,success_reuse_origin) VALUES (?,'metadata','succeeded',?,'executed')`, higherWorkID, metadataResultID); err != nil {
 				t.Fatalf("record successful higher-source metadata analysis: %v", err)
 			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'automatic','policy-v1','{}'::jsonb,?)`, uuid.New(), fixtureTrackID, higherVariantID, metadataResultID); err != nil {
+			if _, err := db.ExecContext(ctx, `INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata,source_metadata_result_id) VALUES (?,?,?,false,true,'automatic','matching','{}'::jsonb,?)`, uuid.New(), fixtureTrackID, higherVariantID, metadataResultID); err != nil {
 				t.Fatalf("associate higher-quality source: %v", err)
 			}
 

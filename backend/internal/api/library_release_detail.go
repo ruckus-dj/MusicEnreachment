@@ -141,7 +141,7 @@ type LibraryTrackSourceResponse struct {
 	Selected       bool                            `json:"selected"`
 	Compatible     bool                            `json:"compatible"`
 	DecisionMethod string                          `json:"decision_method"`
-	PolicyVersion  *string                         `json:"policy_version,omitempty"`
+	DecisionOrigin *string                         `json:"decision_origin,omitempty"`
 	Metadata       json.RawMessage                 `json:"metadata"`
 	Locations      []LibrarySourceLocationResponse `json:"locations"`
 }
@@ -286,7 +286,7 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 			}
 			item.Sources = append(item.Sources, LibraryTrackSourceResponse{
 				MediaVariantID: source.MediaVariantID, Selected: source.Selected, Compatible: source.Compatible,
-				DecisionMethod: source.DecisionMethod, PolicyVersion: source.PolicyVersion, Metadata: source.Metadata, Locations: locations,
+				DecisionMethod: source.DecisionMethod, DecisionOrigin: source.DecisionOrigin, Metadata: source.Metadata, Locations: locations,
 			})
 		}
 		response.Tracks = append(response.Tracks, item)

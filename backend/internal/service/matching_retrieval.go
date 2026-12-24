@@ -7,22 +7,13 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
-// matchingRetrievalCandidate is the neutral catalog material used before full
-// release hydration. It deliberately carries no recording or duration evidence.
-type MatchingRetrievalCandidate struct {
-	ID             string
-	Title          string
-	Disambiguation string
-	Date           string
-	ArtistCredit   string
-	ArtistCredits  []string
-	CatalogNumbers []string
-}
+type MatchingRetrievalCandidate = domain.MatchingRetrievalCandidate
 
 type matchingRetrievalRank struct {
 	ReleaseID    string
@@ -70,12 +61,12 @@ func matchingRetrievalSourceFiles(captured []persistence.MatchingAcquisitionCapt
 // matchingRetrievalRankFor evaluates one candidate against the complete group
 // evidence. It is shared by the runtime shortlist and the pure experiment.
 func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate MatchingRetrievalCandidate) (matchingRetrievalRank, error) {
-	id, err := canonicalMBID(candidate.ID)
+	parsed, err := uuid.Parse(strings.TrimSpace(candidate.ID))
 	if err != nil {
 		return matchingRetrievalRank{}, fmt.Errorf("matching retrieval candidate id is invalid")
 	}
 	rank := matchingRetrievalRank{
-		ReleaseID: id, Score: new(big.Rat),
+		ReleaseID: parsed.String(), Score: new(big.Rat),
 	}
 	artistValues := candidate.ArtistCredits
 	if len(artistValues) == 0 && strings.TrimSpace(candidate.ArtistCredit) != "" {

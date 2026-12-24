@@ -49,7 +49,7 @@ func TestFrozenArtistCreditsKeepEditionAliasesInEitherOrder(t *testing.T) {
 						return err
 					}
 					return materializeProjectedMatchingCredits(ctx, tx, sourceID, providerID,
-						releases[index], "release_artist", credits, "test-policy", "test-revision")
+						releases[index], "release_artist", credits, "matching", "test-revision")
 				})
 				if err != nil {
 					t.Fatal(err)

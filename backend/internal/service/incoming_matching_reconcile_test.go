@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -231,7 +232,7 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 	if len(admission.groups) != 1 || len(requests.acked) != 1 || requests.acked[0].GroupID != groupID || requests.acked[0].RequestedGeneration != 7 {
 		t.Fatalf("admissions=%v acknowledgements=%#v", admission.groups, requests.acked)
 	}
-	localQuery, err := matchingLocalRecheckArtistQuery(persistence.MatchingMembersFromCaptures(captures))
+	localQuery, err := mbcatalog.ArtistQuery(persistence.MatchingMembersFromCaptures(captures))
 	if err != nil || len(provider.queries) != 1 || provider.queries[0] != localQuery ||
 		localQuery != `(artist:"Corrected" OR artist:"corrected")` {
 		t.Fatalf("provider queries=%v; Local recheck=%q, %v", provider.queries, localQuery, err)

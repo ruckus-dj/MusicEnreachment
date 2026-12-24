@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -50,7 +51,7 @@ func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) 
 		t.Fatalf("shortlist = %v, want %v", ranked, expected)
 	}
 
-	local, err := RecoveryLocalHeader(id(1), json.RawMessage(`{
+	local, err := mbcatalog.RecoveryLocalHeader(id(1), json.RawMessage(`{
 		"title":"Album","track-count":99,"normalized_tracks":[{},{}]
 	}`))
 	if err != nil || local.PositionCount == nil || *local.PositionCount != 2 {
@@ -64,7 +65,7 @@ func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) 
 				candidate.ID, *candidate.PositionCount)),
 		})
 	}
-	direct, err := RecoveryReleaseHeaders(directInput)
+	direct, err := mbcatalog.RecoveryReleaseHeaders(directInput)
 	if err != nil || len(direct) != len(directInput) {
 		t.Fatalf("release headers were truncated before ranking: %d, %v", len(direct), err)
 	}
@@ -76,13 +77,13 @@ func TestRankMatchingReleaseShortlistUsesKnownCountBeforeStableID(t *testing.T) 
 	page := musicbrainz.SearchResult{
 		Raw: json.RawMessage(fmt.Sprintf(`{"count":1,"offset":0,"recordings":[%s]}`, recording)),
 	}
-	nested, err := RecoveryRecordingHeaders(page)
+	nested, err := mbcatalog.RecoveryRecordingHeaders(page)
 	if err != nil || len(nested) != 2 || nested[1].ID != id(100) ||
 		nested[1].Title != "Album" || nested[1].PositionCount != nil {
 		t.Fatalf("recording search did not preserve distinct partial release headers: %+v, %v", nested, err)
 	}
 	page.Raw = json.RawMessage(`{"count":11,"offset":0,"recordings":[` + strings.Repeat(recording+",", 10) + recording + `]}`)
-	if _, err := RecoveryRecordingHeaders(page); err == nil {
+	if _, err := mbcatalog.RecoveryRecordingHeaders(page); err == nil {
 		t.Fatal("recording search accepted more than ten hits")
 	}
 	ranked, err = RankRecoveryCandidates(captured, nested, direct, []MatchingReleaseHeader{local})

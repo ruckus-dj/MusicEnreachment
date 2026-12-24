@@ -10,7 +10,6 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 	"github.com/uptrace/bun"
 )
 
@@ -66,7 +65,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 	if err != nil {
 		return false, fmt.Errorf("publish current fallback calculation: %w", err)
 	}
-	if outcome.GroupID != start.Target.GroupID || outcome.PolicyVersion != matchingpolicy.CurrentVersion {
+	if outcome.GroupID != start.Target.GroupID {
 		return false, errors.New("publish current fallback calculation: mismatched outcome identity")
 	}
 	var disposition struct {
@@ -132,7 +131,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		}
 		publication := currentMatchingPublication{
 			kind: MatchingFallbackCurrentResultKind, order: start.Order, live: live.Target, members: members,
-			evidence: result.Evidence, policy: outcome.PolicyVersion, fallbackWitness: encoded,
+			evidence: result.Evidence, fallbackWitness: encoded,
 			admitApply: !reviewOnly && outcome.Outcome == "unique",
 		}
 		for _, stage := range live.Stages {

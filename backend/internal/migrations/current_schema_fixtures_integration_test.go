@@ -34,9 +34,9 @@ func insertMatchingCurrentSchemaScope(t *testing.T, ctx context.Context, databas
 	}
 	if _, err := database.NewRaw(`INSERT INTO matching_run(
 			id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,
-			provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?, '{}'::jsonb,0,0,?,?,?,'succeeded')`, runID, runID, "current-schema-"+runID.String(),
-		make([]byte, 32), sourceID, configurationIdentity, "current-schema-test-policy").Exec(ctx); err != nil {
+			provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?, '{}'::jsonb,0,0,?,?,'succeeded')`, runID, runID, "current-schema-"+runID.String(),
+		make([]byte, 32), sourceID, configurationIdentity).Exec(ctx); err != nil {
 		t.Fatalf("create current-schema matching run: %v", err)
 	}
 	if _, err := database.NewRaw(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase,revision)

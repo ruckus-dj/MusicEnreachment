@@ -1507,7 +1507,7 @@ func (r *Registry) GetMusicBrainzProviderSettings(ctx context.Context) (bool, fl
 	return throttle, delay, nil
 }
 
-// GetMusicBrainzSelfHostedConcurrency returns the saved request capacity.
+// GetMusicBrainzSelfHostedConcurrency returns the saved background job limit.
 func (r *Registry) GetMusicBrainzSelfHostedConcurrency(ctx context.Context) (int, error) {
 	value, _, err := readSetting(ctx, r.store, musicBrainzSelfHostedConcurrencySetting)
 	return value, err

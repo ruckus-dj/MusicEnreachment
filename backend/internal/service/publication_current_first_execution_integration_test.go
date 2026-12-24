@@ -49,7 +49,7 @@ func (fixture *t11FirstPublication) enableCurrentFirstExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	var association uuid.UUID
-	if err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='fixture'
+	if err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching'
 		WHERE track_id=? AND media_variant_id=? RETURNING id`, fixture.trackID, fixture.variantID).Scan(fixture.ctx, &association); err != nil {
 		t.Fatal(err)
 	}
@@ -396,10 +396,10 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 				{`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 					VALUES (?,?,'fixture',1)`, []any{runID, groupID}},
 				{`INSERT INTO incoming_match_evaluation(group_id,group_revision,groups_revision,grouping_epoch,
-					policy_version,provider_source_id,provider_id,provider_configuration_identity,evaluation_revision,
+					provider_source_id,provider_id,provider_configuration_identity,evaluation_revision,
 					target_run_id,fence_version,result_kind,calc_order,current_artist_input)
-					VALUES (?,'fixture','fixture',0,'fixture',?,?,'fixture','fixture',?,3,?,1,jsonb_build_object(
-						'release_ids','[]'::jsonb,'active_group_revision','fixture','target_sha256',repeat('0',64),
+					VALUES (?,'fixture','fixture',0,?,?,'fixture','fixture',?,3,?,1,jsonb_build_object(
+						'recovery',false,'release_ids','[]'::jsonb,'active_group_revision','fixture','target_sha256',repeat('0',64),
 						'effective_graph_sha256',repeat('0',64)))`, []any{groupID, uuid.New(), uuid.New(), runID, persistence.MatchingArtistCurrentResultKind}},
 				{`INSERT INTO matching_apply_request(apply_operation_id,group_id,parent_run_id,evaluation_revision,schema_version)
 					VALUES (?,?,?,'fixture',?)`, []any{scope.Album.ApplyOperationID, groupID, runID, persistence.CurrentArtistApplySchemaVersion}},

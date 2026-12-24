@@ -1374,7 +1374,7 @@ func readFirstPublicationSources(ctx context.Context, tx bun.IDB, trackID uuid.U
 	// Capture every persisted association as an admission witness, including
 	// associations which are not eligible to become source candidates.
 	var associations []PublicationSourceAssociation
-	if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,source_metadata_result_id,selected,compatible,decision_method,policy_version,metadata,updated_at
+	if err := tx.NewRaw(`SELECT id,track_id,media_variant_id,source_metadata_result_id,selected,compatible,decision_method,decision_origin,metadata,updated_at
 		FROM track_source WHERE track_id=? ORDER BY id ASC`, trackID).Scan(ctx, &associations); err != nil && err != sql.ErrNoRows {
 		return fmt.Errorf("read first publication source associations: %w", err)
 	}

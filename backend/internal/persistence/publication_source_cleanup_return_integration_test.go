@@ -71,7 +71,7 @@ func TestReturnInterruptedPublicationSourceCleanupPostgreSQL(t *testing.T) {
 	t.Run("completed prefix is not repeated", func(t *testing.T) {
 		ctx := t.Context()
 		fixture, repo, variantID := publicationSourceCleanupReadyFixture(t)
-		if _, err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',policy_version='cleanup-remove-v1' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
+		if _, err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
 		var work SourceAnalysisWork

@@ -256,9 +256,9 @@ func insertForeignArtistSearchEdge(t *testing.T, ctx context.Context, db *bun.DB
 	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot)
 		VALUES (?, 'matching_evaluation_v1', 'queued', 'queued', '{}'::jsonb);
 		INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
 		SELECT ?,?,?,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,
-			provider_configuration_identity,policy_version,'waiting_provider' FROM matching_run WHERE id=?;
+			provider_configuration_identity,'waiting_provider' FROM matching_run WHERE id=?;
 		INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
 		id, id, id, id.String(), runID, id, childID, key); err != nil {
 		t.Fatal(err)
@@ -320,8 +320,8 @@ func insertMandatoryArtistSearchParent(t *testing.T, ctx context.Context, db *bu
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,jsonb_build_object('intent','automatic_artist_acquisition','mode','automatic','query_descriptor',?::jsonb),0,0,?,?,'test','waiting_provider')`,
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,jsonb_build_object('intent','automatic_artist_acquisition','mode','automatic','query_descriptor',?::jsonb),0,0,?,?,'waiting_provider')`,
 		parent, parent, parent.String(), make([]byte, 32), string(op.InputSnapshot), *op.ProviderSourceID, *op.ProviderConfigurationIdentity); err != nil {
 		t.Fatal(err)
 	}

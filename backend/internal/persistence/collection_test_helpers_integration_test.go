@@ -7,10 +7,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
@@ -24,7 +24,7 @@ type collectionTestProviderIdentityLink struct {
 	ProviderEntityID uuid.UUID
 	LocalEntityID    uuid.UUID
 	Method           string
-	PolicyVersion    *string
+	DecisionOrigin   *string
 }
 
 type collectionTestTrackSourceDecision struct {
@@ -34,7 +34,7 @@ type collectionTestTrackSourceDecision struct {
 	Selected               bool
 	Compatible             bool
 	Method                 string
-	PolicyVersion          *string
+	DecisionOrigin         *string
 	Metadata               json.RawMessage
 	SourceMetadataResultID *uuid.UUID
 }
@@ -57,7 +57,7 @@ func (repository *collectionTestRepository) upsertTrackSourceDecision(ctx contex
 	if decision.ID == uuid.Nil {
 		decision.ID = uuid.New()
 	}
-	if err := validateCollectionTestDecision(decision.Method, decision.PolicyVersion); err != nil {
+	if err := validateCollectionTestDecision(decision.Method, decision.DecisionOrigin); err != nil {
 		return fmt.Errorf("upsert track source: %w", err)
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
@@ -79,15 +79,15 @@ func (repository *collectionTestRepository) upsertTrackSourceDecision(ctx contex
 		}
 		now := time.Now().UTC()
 		if err == nil {
-			_, err = tx.NewRaw(`UPDATE track_source SET selected=?,compatible=?,decision_method=?,policy_version=?,metadata=?::jsonb,
+			_, err = tx.NewRaw(`UPDATE track_source SET selected=?,compatible=?,decision_method=?,decision_origin=?,metadata=?::jsonb,
 				source_metadata_result_id=?,updated_at=? WHERE id=?`,
-				decision.Selected, decision.Compatible, decision.Method, decision.PolicyVersion, string(metadata),
+				decision.Selected, decision.Compatible, decision.Method, decision.DecisionOrigin, string(metadata),
 				decision.SourceMetadataResultID, now, existing.ID).Exec(ctx)
 		} else {
-			_, err = tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,metadata,source_metadata_result_id,created_at,updated_at)
+			_, err = tx.NewRaw(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,metadata,source_metadata_result_id,created_at,updated_at)
 				VALUES (?,?,?,?,?,?,?,?::jsonb,?,?,?)`,
 				decision.ID, decision.TrackID, decision.MediaVariantID, decision.Selected, decision.Compatible,
-				decision.Method, decision.PolicyVersion, string(metadata), decision.SourceMetadataResultID, now, now).Exec(ctx)
+				decision.Method, decision.DecisionOrigin, string(metadata), decision.SourceMetadataResultID, now, now).Exec(ctx)
 		}
 		if err != nil {
 			return fmt.Errorf("upsert track source: write decision: %w", err)
@@ -139,7 +139,7 @@ func (repository *collectionTestRepository) upsertProviderIdentityLink(ctx conte
 	if link.ProviderID == uuid.Nil || link.ProviderEntityID == uuid.Nil || link.LocalEntityID == uuid.Nil {
 		return fmt.Errorf("upsert provider identity link: provider and entity IDs are required")
 	}
-	if err := validateCollectionTestDecision(link.Method, link.PolicyVersion); err != nil {
+	if err := validateCollectionTestDecision(link.Method, link.DecisionOrigin); err != nil {
 		return fmt.Errorf("upsert provider identity link: %w", err)
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
@@ -153,10 +153,10 @@ func (repository *collectionTestRepository) upsertProviderIdentityLink(ctx conte
 			return fmt.Errorf("upsert provider identity link: automatic decision cannot replace manual decision")
 		}
 		write := bindingidentity.InsertSQL(entityKind, `VALUES (?,?,?,?,?)`, fmt.Sprintf(`ON CONFLICT (provider_id,%s)
-			DO UPDATE SET %s=EXCLUDED.%s,method=EXCLUDED.method,policy_version=EXCLUDED.policy_version
+			DO UPDATE SET %s=EXCLUDED.%s,method=EXCLUDED.method,decision_origin=EXCLUDED.decision_origin
 			WHERE %s.method <> 'manual' OR EXCLUDED.method = 'manual'`,
 			providerColumn, localColumn, localColumn, table))
-		result, err := tx.ExecContext(ctx, write, link.ProviderID, link.ProviderEntityID, link.LocalEntityID, link.Method, link.PolicyVersion)
+		result, err := tx.ExecContext(ctx, write, link.ProviderID, link.ProviderEntityID, link.LocalEntityID, link.Method, link.DecisionOrigin)
 		if err != nil {
 			return fmt.Errorf("upsert provider identity link: write decision: %w", err)
 		}
@@ -184,17 +184,15 @@ func collectionTestProviderLinkTable(entityKind string) (table, providerColumn, 
 	}
 }
 
-func validateCollectionTestDecision(method string, policyVersion *string) error {
+func validateCollectionTestDecision(method string, decisionOrigin *string) error {
 	switch method {
 	case "manual":
-		if policyVersion != nil {
-			return fmt.Errorf("manual decision must not have a policy version")
+		if decisionOrigin != nil {
+			return fmt.Errorf("manual decision must not have an origin")
 		}
 	case "automatic":
-		// The policy version is an opaque algorithm token owned by the caller;
-		// the fixture only requires that an automatic decision carries one.
-		if policyVersion == nil || strings.TrimSpace(*policyVersion) == "" {
-			return fmt.Errorf("automatic decision requires a non-blank policy version")
+		if decisionOrigin == nil || (*decisionOrigin != persistence.DecisionOriginMatching && *decisionOrigin != persistence.DecisionOriginLocalFallback) {
+			return fmt.Errorf("automatic decision requires a valid origin")
 		}
 	default:
 		return fmt.Errorf("method must be manual or automatic")

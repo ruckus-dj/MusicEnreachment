@@ -1,26 +1,25 @@
-package service
+package catalog
 
 import (
 	"context"
 	"errors"
 	"fmt"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-func (service *ProviderFetchService) recoveryParticipantCatalog(
+func (service *Catalog) recoveryParticipantCatalog(
 	ctx context.Context,
-	scope *matchingLocalRecheckProviderScope,
+	scope *Scope,
 	members []persistence.MatchingAcquisitionCapturedMember,
 	artistID string,
 ) ([]MatchingReleaseHeader, *persistence.MatchingCanonicalDependencies, error) {
 	if scope == nil {
-		return nil, nil, errMatchingLocalRecheckProviderChanged
+		return nil, nil, ErrSourceChanged
 	}
-	artistID, err := canonicalMBID(artistID)
-	if err != nil || !validProviderMBID(artistID) {
-		return nil, nil, fmt.Errorf("%w: accepted top artist has an invalid identity", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+	artistID, err := CanonicalMBID(artistID)
+	if err != nil || !ValidMBID(artistID) {
+		return nil, nil, fmt.Errorf("%w: accepted top artist has an invalid identity", ErrIncomplete)
 	}
 	artistData, fits, err := service.matchingCatalogArtistFit(ctx, scope, members, artistID)
 	if err != nil {
@@ -35,22 +34,22 @@ func (service *ProviderFetchService) recoveryParticipantCatalog(
 		ConfigurationIdentity: scope.Source.ConfigurationIdentity,
 		ArtistMBID:            artistID,
 	}
-	catalog, err := service.EnsureArtistDiscographySnapshotForSource(ctx, key)
+	catalog, err := service.Transport.Discography(ctx, key, service.force)
 	if err != nil {
 		if errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, ErrInvalidArtistDiscographyEvidence) {
-			return nil, nil, fmt.Errorf("%w: %w", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+			return nil, nil, fmt.Errorf("%w: %w", ErrIncomplete, err)
 		}
 		return nil, nil, fmt.Errorf("ensure MusicBrainz artist catalog: %w", err)
 	}
 	if catalog == nil || catalog.Key != key {
-		return nil, nil, fmt.Errorf("%w: artist catalog source changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		return nil, nil, fmt.Errorf("%w: artist catalog source changed", ErrIncomplete)
 	}
-	headers, err := matchingDiscographyHeaders(catalog)
+	headers, err := DiscographyHeaders(catalog)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	data, err := service.ReadCanonicalMatchingData(
+	data, err := service.Cache.ReadCanonicalMatchingData(
 		ctx,
 		artistData.Dependencies.Scope,
 		[]persistence.MatchingCanonicalKey{{Kind: "artist", MBID: artistID}},
@@ -61,21 +60,21 @@ func (service *ProviderFetchService) recoveryParticipantCatalog(
 	}
 	artistRefs := data.Dependencies.Entities
 	if len(artistRefs) != 1 || artistRefs[0] != artistData.Entities[0].Ref {
-		return nil, nil, fmt.Errorf("%w: participant artist changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		return nil, nil, fmt.Errorf("%w: participant artist changed", ErrIncomplete)
 	}
 	discographyRefs := data.Dependencies.Discographies
 	expectedRef := persistence.MatchingCanonicalDiscographyRef{
 		ArtistMBID: artistID, ContentRevision: catalog.ContentRevision,
 	}
 	if len(discographyRefs) != 1 || discographyRefs[0] != expectedRef {
-		return nil, nil, fmt.Errorf("%w: participant artist catalog changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
+		return nil, nil, fmt.Errorf("%w: participant artist catalog changed", ErrIncomplete)
 	}
 	return headers, &data.Dependencies, nil
 }
 
-func (service *ProviderFetchService) matchingCatalogArtistFit(
+func (service *Catalog) matchingCatalogArtistFit(
 	ctx context.Context,
-	scope *matchingLocalRecheckProviderScope,
+	scope *Scope,
 	members []persistence.MatchingAcquisitionCapturedMember,
 	artistID string,
 ) (persistence.MatchingCanonicalData, bool, error) {
@@ -84,40 +83,30 @@ func (service *ProviderFetchService) matchingCatalogArtistFit(
 		ConfigurationIdentity: scope.Source.ConfigurationIdentity,
 	}
 	keys := []persistence.MatchingCanonicalKey{{Kind: "artist", MBID: artistID}}
-	artistData, err := service.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
+	artistData, err := service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
 	if err != nil {
 		return persistence.MatchingCanonicalData{}, false, err
 	}
-	if len(artistData.Missing) != 0 {
-		_, err = fetchProviderResponseForConfig(
-			service, ctx, scope.Config, scope.Source, "artist-lookup:"+artistID,
-			func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
-				lookup, err := provider.LookupArtist(ctx, artistID)
-				if err != nil {
-					return lookup, persistence.ProviderGraph{}, nil, "", err
-				}
-				graph, err := NormalizeMusicBrainzArtistLookup(lookup)
-				return lookup, graph, lookup.Raw, "", err
-			},
-		)
+	if service.force || len(artistData.Missing) != 0 {
+		_, err = service.Transport.Lookup(ctx, scope, "artist", artistID, service.force)
 		if err != nil {
 			return persistence.MatchingCanonicalData{}, false, fmt.Errorf("look up MusicBrainz artist: %w", err)
 		}
-		artistData, err = service.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
+		artistData, err = service.Cache.ReadCanonicalMatchingData(ctx, canonicalScope, keys, nil)
 		if err != nil {
 			return persistence.MatchingCanonicalData{}, false, err
 		}
 	}
 	if len(artistData.Missing) != 0 || len(artistData.Entities) != 1 {
-		return persistence.MatchingCanonicalData{}, false, ErrMatchingLocalRecheckMusicBrainzIncomplete
+		return persistence.MatchingCanonicalData{}, false, ErrIncomplete
 	}
-	name, err := matchingCanonicalArtistName(artistData.Entities[0])
+	name, err := ArtistName(artistData.Entities[0])
 	if err != nil {
-		return persistence.MatchingCanonicalData{}, false, fmt.Errorf("%w: %v", ErrMatchingLocalRecheckMusicBrainzIncomplete, err)
+		return persistence.MatchingCanonicalData{}, false, fmt.Errorf("%w: %v", ErrIncomplete, err)
 	}
-	fit, available, err := MatchingArtistFit(members, name)
+	fit, available, err := persistence.MatchingCapturedArtistFit(members, name)
 	if err != nil {
 		return persistence.MatchingCanonicalData{}, false, fmt.Errorf("score MusicBrainz artist fit: %w", err)
 	}
-	return artistData, available && fit >= matchingLocalRecheckArtistFitMinimum, nil
+	return artistData, available && fit >= ArtistFitMinimum, nil
 }

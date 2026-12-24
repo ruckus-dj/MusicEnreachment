@@ -290,7 +290,7 @@ func seedAutomaticAlbumDiagnosticGrant(ctx context.Context, tx bun.Tx, row autom
 	}
 	_, err := tx.NewRaw(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
 		VALUES (?,?,?,?,?::jsonb,jsonb_build_object(
-			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":"0.7"}'::jsonb,
 			'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb))`,
 		row.ApplyOperationID, row.Delivery, row.OutputEpoch, row.ReleaseID, string(mustJSON(scope))).Exec(ctx)
 	return err
@@ -342,7 +342,7 @@ func TestAutomaticAlbumDispatchReplayDoesNotLockPlanningInputsPostgreSQL(t *test
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
 		VALUES (?,?,?,?,?::jsonb,jsonb_build_object(
-			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":"0.7"}'::jsonb,
 			'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb))`,
 		request.ApplyOperationID, request.Delivery, epoch, releaseID, scope); err != nil {
 		t.Fatal(err)

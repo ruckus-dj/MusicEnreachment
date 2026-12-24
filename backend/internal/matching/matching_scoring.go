@@ -5,13 +5,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/matchingpolicy"
 )
-
-// MatchingPolicyVersion identifies the scoring behavior used to produce a
-// confidence. It is deliberately independent of persistence and provider IO.
-const MatchingPolicyVersion = matchingpolicy.CurrentVersion
 
 type MatchingProfile string
 
@@ -115,12 +109,11 @@ type MatchingEvidence struct {
 }
 
 type MatchingScore struct {
-	Profile       MatchingProfile
-	PolicyVersion string
-	Confidence    float64
-	TotalWeight   int
-	Factors       []MatchingFactor
-	Evidence      MatchingEvidence
+	Profile     MatchingProfile
+	Confidence  float64
+	TotalWeight int
+	Factors     []MatchingFactor
+	Evidence    MatchingEvidence
 }
 
 // ScoreMatchingFactors calculates an available-only weighted average and
@@ -132,7 +125,7 @@ func ScoreMatchingFactors(profile MatchingProfile, factors []MatchingFactor, evi
 		return MatchingScore{}, err
 	}
 	result := MatchingScore{
-		Profile: profile, PolicyVersion: MatchingPolicyVersion,
+		Profile: profile,
 		Factors: append([]MatchingFactor(nil), factors...), Evidence: evidence,
 	}
 	for index := range result.Factors {

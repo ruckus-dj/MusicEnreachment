@@ -28,7 +28,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		})
 	}
 
-	emptySelection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+	emptySelection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
 		if len(headers) != 0 {
 			t.Errorf("expected empty local catalog, got %d headers", len(headers))
 		}
@@ -86,7 +86,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	}
 
 	releaseIDs := []uuid.UUID{releaseID}
-	selection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
+	selection, err := repository.ReadMatchingLocalSelection(ctx, func(headers []catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) {
 		if len(headers) != 1 || headers[0].ReleaseID != releaseID || headers[0].Title != "Release" {
 			t.Errorf("unexpected local headers: %+v", headers)
 		}
@@ -191,9 +191,9 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	const insertTrack = `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number,metadata)
 		VALUES (?,?,?,?,?,?,?,?::jsonb)`
 	exec(insertTrack, uuid.New(), localProviderID, phantomID, sharedID, 0, 0, "1", "{}")
-	read := func(ids ...uuid.UUID) MatchingLocalSelection {
+	read := func(ids ...uuid.UUID) catalogdb.MatchingLocalSelection {
 		t.Helper()
-		got, err := repository.ReadMatchingLocalSelection(ctx, func([]MatchingLocalSelectionHeader) ([]uuid.UUID, error) { return ids, nil })
+		got, err := repository.ReadMatchingLocalSelection(ctx, func([]catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) { return ids, nil })
 		if err != nil || len(got.Layouts.Releases) != len(ids) {
 			t.Fatalf("selection=%+v err=%v", got, err)
 		}

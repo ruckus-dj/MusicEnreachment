@@ -15,7 +15,7 @@ import (
 type matchingApplyWorkerRepository interface {
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
-	ApplyMatchingOperation(context.Context, uuid.UUID, int64, int64) (bool, error)
+	ApplyMatchingOperation(context.Context, uuid.UUID, int64, int64, persistence.MatchingApplyCalculator) (bool, error)
 	ReleaseMatchingApplyDelivery(context.Context, uuid.UUID, int, int64, int64) error
 }
 
@@ -48,7 +48,7 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 	if err := json.Unmarshal(operation.InputSnapshot, &discriminator); err != nil {
 		return fmt.Errorf("matching apply worker received an invalid snapshot: %w", err)
 	}
-	if discriminator.SchemaVersion != 2 && discriminator.SchemaVersion != persistence.CurrentArtistApplySchemaVersion {
+	if discriminator.SchemaVersion != persistence.CurrentArtistApplySchemaVersion {
 		return fmt.Errorf("matching apply worker received an unsupported snapshot schema")
 	}
 	epoch, claimed, err := worker.repository.ClaimProviderOperationDelivery(ctx, operation.ID, operation.Attempt, int64(job.ID))
@@ -59,7 +59,13 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 		// A refused claim can also be stale. It does not confirm contention.
 		return river.JobSnooze(time.Second)
 	}
-	changed, err := worker.repository.ApplyMatchingOperation(ctx, operation.ID, int64(job.ID), epoch)
+	changed, err := worker.repository.ApplyMatchingOperation(
+		ctx,
+		operation.ID,
+		int64(job.ID),
+		epoch,
+		service.RecalculateMatchingApply,
+	)
 	if err != nil {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()

@@ -27,7 +27,7 @@ func (stub *reconcileOutageFallbackStub) CurrentMatchingMusicBrainzOutageFallbac
 	return uuid.Nil, nil
 }
 
-func (stub *reconcileOutageFallbackStub) CaptureMatchingLayoutTarget(context.Context, uuid.UUID, string) (persistence.MatchingLayoutTarget, error) {
+func (stub *reconcileOutageFallbackStub) CaptureMatchingLayoutTarget(context.Context, uuid.UUID) (persistence.MatchingLayoutTarget, error) {
 	return stub.target, nil
 }
 

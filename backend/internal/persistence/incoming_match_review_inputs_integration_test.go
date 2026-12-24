@@ -127,9 +127,9 @@ func TestMatchingReviewUsesCurrentArtistArtifactWithoutCachePostgreSQL(t *testin
 		t.Fatal(err)
 	}
 	exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-		VALUES (?,?,?,?,'{}',?,?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
-		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion)
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}',?,?,?,?,'succeeded')`, runID, runID, runID.String(), make([]byte, 32),
+		fixture.groupingEpoch, fixture.groupingEpoch, fixture.source, evaluation.Provider.ConfigurationIdentity)
 	input := persistence.CurrentArtistInputV1{
 		ReleaseIDs: fixture.releaseKeys[:1], ActiveGroupRevision: fixture.group.Revision,
 		// Deliberately unrelated to current values; old digests are not display gates.

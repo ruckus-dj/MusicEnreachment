@@ -121,7 +121,7 @@ func bindRecheckPositionToMusicBrainz(t *testing.T, ctx context.Context, db *bun
 			{testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), track, localTrack},
 			{testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), recording, localRecording},
 		} {
-			if _, err := tx.NewRaw(binding.query, provider, binding.id, binding.local, persistence.MatchingLayoutPolicyVersion).Exec(ctx); err != nil {
+			if _, err := tx.NewRaw(binding.query, provider, binding.id, binding.local, persistence.DecisionOriginLocalFallback).Exec(ctx); err != nil {
 				return err
 			}
 		}

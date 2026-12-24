@@ -1,0 +1,52 @@
+//go:build integration
+
+package persistence
+
+import (
+	"context"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// Exercise the current delivery's materialization and savepoint without
+// creating a River delivery and receipt for every change to live inputs.
+func (repository *SetupManagerRepository) MaterializeCurrentArtistOperationForTest(ctx context.Context, runID, groupID uuid.UUID, mode, revision string) (string, error) {
+	intent := currentArtistApplyIntent{
+		SchemaVersion: CurrentArtistApplySchemaVersion, ApplyOperationID: uuid.New(),
+		ParentRunID: runID, GroupID: groupID, Mode: mode, EvaluationRevision: revision,
+	}
+	var outcome string
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockMatchingApplySources(ctx, tx, groupID, revision); err != nil {
+			return err
+		}
+		header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
+		if err != nil {
+			return err
+		}
+		decision, _, err := currentAutomaticApplyDecision(header)
+		if err != nil || header.EvaluationRevision != revision || header.TargetRunID != runID || header.ResultKind != mode {
+			outcome = "review_required"
+			return nil
+		}
+		input, err := readCurrentArtistCalculationInputTx(ctx, tx, groupID, []string{decision.SelectedRelease.ProviderReleaseKey})
+		if applyInputsUnavailable(err) {
+			outcome = "review_required"
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		header, err = lockCurrentArtistEvaluationHeader(ctx, tx, groupID, revision)
+		if err != nil {
+			return err
+		}
+		outcome, err = repository.materializeCurrentArtistOperationTx(ctx, tx, intent, header, input)
+		return err
+	})
+	return outcome, err
+}

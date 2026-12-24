@@ -89,14 +89,13 @@ func (repository *SetupManagerRepository) GetMatchingRunFence(ctx context.Contex
 	if plan.SchemaVersion == 5 {
 		var immutable struct {
 			Intent              string          `json:"intent"`
-			PolicyVersion       string          `json:"policy_version"`
 			TargetCaptureDigest string          `json:"target_capture_digest"`
 			FallbackQueryPlan   json.RawMessage `json:"fallback_query_plan"`
 		}
 		immutableJSON, immutableErr := canonicalMatchingJSON(row.Plan)
 		intentPlan, intentErr := policy.CanonicalFallbackQueryPlan(intent.FallbackQueryPlan)
 		if immutableErr != nil || json.Unmarshal(immutableJSON, &immutable) != nil || intentErr != nil ||
-			immutable.Intent != "automatic_fallback_acquisition" || immutable.PolicyVersion != intent.PolicyVersion ||
+			immutable.Intent != "automatic_fallback_acquisition" ||
 			immutable.TargetCaptureDigest != intent.TargetCaptureDigest || len(immutable.FallbackQueryPlan) == 0 {
 			return invalidPlan("fallback plan binding is invalid")
 		}
@@ -210,12 +209,11 @@ func checkMatchingRunFence(ctx context.Context, tx bun.Tx, runID uuid.UUID, fenc
 		Mode                   string          `json:"mode"`
 		TargetCaptureDigest    string          `json:"target_capture_digest"`
 		MetadataCaptureDigest  string          `json:"metadata_capture_digest"`
-		PolicyVersion          string          `json:"policy_version"`
 		ArtistQueryPlanVersion int             `json:"artist_query_plan_version"`
 		QueryDescriptor        json.RawMessage `json:"query_descriptor"`
 		FallbackQueryPlan      json.RawMessage `json:"fallback_query_plan"`
 	}
-	if json.Unmarshal(run.Plan, &plan) != nil || plan.Mode != "automatic" || plan.TargetCaptureDigest == "" || plan.PolicyVersion == "" {
+	if json.Unmarshal(run.Plan, &plan) != nil || plan.Mode != "automatic" || plan.TargetCaptureDigest == "" {
 		return fmt.Errorf("validate matching target fence: version-2 plan is invalid")
 	}
 	switch {

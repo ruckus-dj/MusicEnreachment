@@ -147,7 +147,7 @@ func TestCalculateIncomingMatchingLayoutStage(t *testing.T) {
 			tagEvidence = append(tagEvidence, map[string]any{"location_id": capture.LocationID, "tag_encoding": nil})
 		}
 		target, err := json.Marshal(map[string]any{
-			"schema_version": 1, "policy_version": MatchingLayoutPolicyVersion,
+			"schema_version": 1,
 			"pair_threshold": "0.5", "captures": tagEvidence,
 			"target": map[string]any{
 				"schema_version": 2, "group_id": groupID, "group_revision": "r1", "members": members,
@@ -343,7 +343,7 @@ func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 		Grouping: IncomingGroupingSnapshot{Epoch: 1, Groups: []IncomingGroup{group}, Files: groupingFiles},
 	}
 	stage := MatchingLayoutStage{
-		PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: .5,
+		PairThreshold: .5,
 		Decision: MatchingLayoutSelection{
 			Status: MatchingLayoutSelectionSelected, ReleaseID: "album", FullEdition: true,
 			Choices: map[string]string{
@@ -414,8 +414,8 @@ func TestRenderMatchingGroupResultAuthorizesProvenLeftoverSubset(t *testing.T) {
 
 	t.Run("maxed full edition keeps the all-member fence", func(t *testing.T) {
 		maxedStage := MatchingLayoutStage{
-			PolicyVersion: MatchingLayoutPolicyVersion, PairThreshold: .5,
-			Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: "maxed", FullEdition: true},
+			PairThreshold: .5,
+			Decision:      MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: "maxed", FullEdition: true},
 			Assignments: []MatchingLayoutAssignment{
 				{FileMemberID: files[0], ProviderTrackID: maxed.Tracks[0].ID},
 				{FileMemberID: files[1], ProviderTrackID: maxed.Tracks[1].ID},

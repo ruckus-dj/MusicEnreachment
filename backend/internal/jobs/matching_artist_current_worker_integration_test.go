@@ -24,7 +24,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -306,8 +305,13 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: parentID},
 		Provider: persistence.MatchingProviderRequest{Operation: artistSearch, Args: service.ProviderFetchOperationArgs{OperationID: artistSearch.ID}},
 		GroupID:  group.ID, ExpectedGroupRevision: group.Revision, GroupingEpoch: groupingEpoch,
-		PolicyVersion: matching.MatchingPolicyVersion, ArtistQueryPlanVersion: 1, QueryDescriptor: queryDescriptor,
+		ArtistQueryPlanVersion: 1, QueryDescriptor: queryDescriptor,
 		EventID: event.ID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: eventEpoch,
+	}
+	// As in reconciliation, bind admission to the coalesced request. The
+	// delivery may arrive while this same generation still awaits its ack.
+	if err := database.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, group.ID).Scan(ctx, &request.RequestGeneration); err != nil {
+		t.Fatal(err)
 	}
 	admitted, err := repository.AdmitAutomaticArtistMatchingRun(ctx, client, request)
 	if err != nil {
@@ -653,7 +657,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	}
 	if options.headerRetry != "" {
 		last := wave.Lookups[len(wave.Lookups)-1]
-		failHeader := func(id uuid.UUID) {
+		failHeader := func(id uuid.UUID, outage bool) {
 			t.Helper()
 			op, err := repository.GetOperation(ctx, id)
 			if err != nil || op.RiverJobID == nil {
@@ -663,11 +667,17 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			if err != nil || !claimed {
 				t.Fatalf("claim header operation %s: claimed=%t err=%v", id, claimed, err)
 			}
-			if err := operations.FailForProviderDelivery(ctx, op, epoch, persistence.MusicBrainzUnavailableStage, "Provider is unavailable.", deliverydiagnostic.NewOutcome("provider_unavailable", 0)); err != nil {
+			// A malformed response can be retried on the same generation. An
+			// outage instead requests Local fallback and supersedes that retry.
+			stage, message, reason := "provider_fetch_failed", "Invalid response.", "invalid_response"
+			if outage {
+				stage, message, reason = persistence.MusicBrainzUnavailableStage, "Provider is unavailable.", "provider_unavailable"
+			}
+			if err := operations.FailForProviderDelivery(ctx, op, epoch, stage, message, deliverydiagnostic.NewOutcome(reason, 0)); err != nil {
 				t.Fatal(err)
 			}
 		}
-		failHeader(last.RequestID)
+		failHeader(last.RequestID, false)
 		failedJobID := nextWake()
 		runMatchingDelivery(failedJobID)
 		failed, err := repository.GetOperation(ctx, parentID)
@@ -724,7 +734,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		startRequests := providerRequests.Load()
 		switch options.headerRetry {
 		case "exhausted":
-			failHeader(retryLookup.RequestID)
+			failHeader(retryLookup.RequestID, true)
 		case "cached", "retried_child":
 			runProviderDelivery(retryLookup.RequestID, "provider_cache_reused")
 			if got := providerRequests.Load() - startRequests; got != 0 {
@@ -752,6 +762,18 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				WHERE op.id=? AND op.state='failed' AND dep.parent_failure_at=op.finished_at
 				AND dep.terminal_outcome='failed'`, parentID).Scan(ctx, &active); err != nil || active != 1 {
 				t.Fatalf("exhausted retry did not retain one active attributed failure: count=%d err=%v", active, err)
+			}
+			pending, err := inventory.ReadPendingCurrentRequests(ctx)
+			if err != nil || len(pending) != 1 || pending[0].GroupID != group.ID || pending[0].RequestedGeneration != request.RequestGeneration+1 {
+				t.Fatalf("expected one new request after outage: %+v, %v", pending, err)
+			}
+			var wake bool
+			if err := database.NewRaw(`SELECT EXISTS(SELECT 1 FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending')`).Scan(ctx, &wake); err != nil || !wake {
+				t.Fatalf("missing current reconciliation event after outage: %v", err)
+			}
+			outage, err := persistence.NewIncomingMatchCandidateRepository(database).CurrentMatchingMusicBrainzOutageFallback(ctx, group.ID, pending[0].RequestedGeneration)
+			if err != nil || outage != parentID {
+				t.Fatalf("outage after retry did not request Local fallback: %v, %v", outage, err)
 			}
 			return
 		}
@@ -1071,7 +1093,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	}
 	wantOutcome := "applied"
 	if options.supersededApply {
-		wantOutcome = "review_required"
+		wantOutcome = "stale"
 	}
 	var outcome string
 	if err := database.NewRaw(`SELECT outcome FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?`,

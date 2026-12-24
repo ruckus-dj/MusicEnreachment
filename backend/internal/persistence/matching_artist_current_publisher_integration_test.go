@@ -18,7 +18,6 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -70,15 +69,15 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		}
 		return versions
 	}
-	control := func(kind string) persistence.MatchingControl {
+	control := func(kind string, want int) persistence.MatchingControl {
 		t.Helper()
 		before := queue()
 		first, err := persistence.ReadMatchingControl(ctx, db)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n := first.Count(kind); n != 1 {
-			t.Fatalf("control: expected one %s observation, got %d", kind, n)
+		if n := first.Count(kind); n != want {
+			t.Fatalf("control: expected %d %s observations, got %d", want, kind, n)
 		}
 		if first.Count("failed_lookup") != 3 || (kind != "incomplete" && first.Count("incomplete") != 0) {
 			t.Fatal("control conflated historical lookup failures with missing cards")
@@ -129,15 +128,16 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id)
 			VALUES (?,'matching_evaluation_v1','running','running','{}',1,?)`, d.runID, d.jobID)
 		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,
 			state,execution_epoch,current_river_job_id,active_river_job_id,active_river_attempt,active_execution_epoch)
-			VALUES (?,?,?,?,jsonb_build_object('mode',?::text),?,?,?,?,?,'running',1,?,?,1,1)`,
+			VALUES (?,?,?,?,jsonb_build_object('mode',?::text),?,?,?,?,'running',1,?,?,1,1)`,
 			d.runID, d.runID, d.runID.String(), make([]byte, 32), mode, fixture.groupingEpoch, fixture.groupingEpoch,
-			fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion, d.jobID, d.jobID)
+			fixture.source, evaluation.Provider.ConfigurationIdentity, d.jobID, d.jobID)
 		exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 			VALUES (?,?,'superseded admission capture',?)`, d.runID, fixture.group.ID, generation)
 		exec(`INSERT INTO incoming_matching_generation(group_id,high_water,current_run_id)
-			VALUES (?,?,?) ON CONFLICT(group_id) DO UPDATE SET high_water=EXCLUDED.high_water,current_run_id=EXCLUDED.current_run_id`,
+			VALUES (?,?,?) ON CONFLICT(group_id) DO UPDATE SET high_water=EXCLUDED.high_water,current_run_id=EXCLUDED.current_run_id,
+			reconciled_generation=incoming_matching_generation.requested_generation`,
 			fixture.group.ID, generation, d.runID)
 		exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, d.runID, d.jobID)
 		return d
@@ -151,11 +151,19 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		return start
 	}
 	claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
-	uniqueResult := persistence.CurrentArtistCalculationResult{
-		GroupID: fixture.group.ID, ReleaseIDs: fixture.releaseKeys[:1], MemberIDs: []uuid.UUID{fixture.memberA, fixture.memberB},
-		Evidence: matchingApplyEvidence(t, fixture, fixture.trackID),
+	var result persistence.CurrentArtistCalculationResult
+	calculateUnique := func(start persistence.CurrentArtistCalculationStart) persistence.CurrentArtistCalculationResult {
+		t.Helper()
+		calculated, err := service.CalculateCurrentArtistResult(ctx, start.CurrentArtistCalculationInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := service.DecodeMatchingDecision(calculated.Evidence)
+		if err != nil || decision.Outcome != service.MatchingDecisionOutcomeUnique || len(decision.Assignments) != 2 {
+			t.Fatalf("expected two unique positions: %+v, %v", decision, err)
+		}
+		return calculated
 	}
-	result := uniqueResult
 	publish := func(d delivery, start persistence.CurrentArtistCalculationStart, claim persistence.MatchingDeliveryClaim, wantChange bool, wantErr error) {
 		t.Helper()
 		change, err := setup.PublishCurrentArtistCalculationForDelivery(ctx, d.runID, 1, d.jobID, claim, start, result)
@@ -276,7 +284,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	publish(old, olderStart, claim, true, nil)
 	oldRevision := assertCommitted(old, olderStart)
 	assertScanFailures(2)
-	control("score_rejected")
+	control("score_rejected", 1)
 	var used, independent, truthful bool
 	if err := db.NewRaw(`SELECT current_calculation_recording_used,
 		NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id IN (?,?) AND current_calculation_recording_used),
@@ -306,6 +314,35 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	publish(newer, staleTarget, claim, false, persistence.ErrCurrentArtistCalculationInputsChanged)
 	assertCommitted(old, olderStart)
 	exec(`UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["Fixture Album"]}'::jsonb`)
+
+	// Two distinct release positions share a recording. Match each file
+	// by its track metadata even when the recording title changes.
+	lookup := json.RawMessage(`{"id":"` + fixture.releaseKeys[0] + `","title":"Fixture Album",
+		"artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],
+		"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[
+			{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":1,"title":"Fixture Track","number":"1","recording":{"id":"` + usedRecording + `","title":"Embedded"}},
+			{"id":"cccccccc-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":2,"title":"Second Position","number":"2","recording":{"id":"` + usedRecording + `","title":"Embedded"}}]}]}`)
+	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: lookup}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(db)
+	ticket, err := cache.BeginRefresh(ctx, fixture.source, "release-lookup:"+fixture.releaseKeys[0], evaluation.Provider.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: lookup, Graph: graph}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE media_metadata_result m SET observed_tags=m.observed_tags ||
+		'{"ALBUMARTIST":["Fixture Artist"],"DISCNUMBER":["1"]}'::jsonb ||
+		CASE WHEN step.work_id=? THEN '{"TITLE":["Fixture Track"],"TRACKNUMBER":["1"]}'::jsonb
+			ELSE '{"TITLE":["Second Position"],"TRACKNUMBER":["2"]}'::jsonb END
+		FROM source_analysis_step step WHERE step.success_metadata_result_id=m.id AND step.work_id IN (?,?)`,
+		fixture.workA, fixture.workA, fixture.workB)
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.8')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+	setRecording("C", 4)
 	newerStart = read()
 	newest := newDelivery("automatic")
 	newestStart := read()
@@ -319,7 +356,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 		live.Witness.EffectiveGraphSHA256 != newestStart.Witness.EffectiveGraphSHA256 {
 		t.Fatalf("expected only presentation revision to change: before=%+v live=%+v", newestStart.Witness, live.Witness)
 	}
-	result = uniqueResult
+	result = calculateUnique(newestStart)
 	for _, invalid := range []persistence.CurrentArtistCalculationResult{
 		{GroupID: result.GroupID, MemberIDs: result.MemberIDs, Evidence: result.Evidence},
 		{GroupID: result.GroupID, ReleaseIDs: result.ReleaseIDs, MemberIDs: []uuid.UUID{fixture.memberA, fixture.memberA}, Evidence: result.Evidence},
@@ -341,7 +378,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	lostGraph := newDelivery("automatic")
 	lostGraphStart := read()
 	exec(`DELETE FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='recording'`, fixture.source)
-	control("incomplete")
+	control("incomplete", 1)
 	publish(newer, newerStart, claim, false, persistence.ErrIncomingMatchConflict)
 	publish(lostGraph, lostGraphStart, claim, false, persistence.ErrCurrentArtistCalculationInputsChanged)
 	setRecording("C", 5)
@@ -355,6 +392,10 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	publish(automatic, manualStart, claim, false, persistence.ErrIncomingMatchConflict)
 	publish(newest, newestStart, claim, false, nil)
 	assertCommitted(newest, newestStart)
+
+	// Model an existing review receipt before its evaluation is replaced.
+	exec(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome)
+		SELECT apply_operation_id,group_id,'review_required' FROM matching_apply_request WHERE parent_run_id=?`, newest.runID)
 
 	// A genuinely evaluated empty shortlist still saves every active member.
 	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, fixture.group.ID)
@@ -372,68 +413,59 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	}
 	publish(automatic, empty, claim, true, nil)
 	assertCommitted(automatic, empty)
-	control("no_candidate")
+	control("no_candidate", 1)
+	var replaced int
+	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
+		if row.Unavailable == "evaluation_replaced" {
+			replaced++
+		}
+	}); err != nil || replaced != 1 {
+		t.Fatalf("superseded review should not use the latest evaluation: replaced=%d err=%v", replaced, err)
+	}
+	// Leave the queued child unprocessed for the real worker.
+	exec(`DELETE FROM matching_apply_receipt WHERE apply_operation_id IN
+		(SELECT apply_operation_id FROM matching_apply_request WHERE parent_run_id=?)`, newest.runID)
 
-	// Complete the currently selected edition before the real apply worker
-	// starts. The old child remains queued, but no longer owns this result.
-	const recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-	lookup := json.RawMessage(`{"id":"` + fixture.releaseKeys[0] + `","title":"Fixture Album",
-		"artist-credit":[{"name":"Fixture Artist","artist":{"id":"cccccccc-cccc-4ccc-8ccc-cccccccccccc","name":"Fixture Artist"}}],
-		"media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[
-			{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":1,"title":"Fixture Track","number":"1","recording":{"id":"` + recording + `","title":"Embedded"}},
-			{"id":"cccccccc-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":2,"title":"Second Position","number":"2","recording":{"id":"` + recording + `","title":"Embedded"}}]}]}`)
-	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: lookup}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	ticket, err := cache.BeginRefresh(ctx, fixture.source, "release-lookup:"+fixture.releaseKeys[0], evaluation.Provider.ConfigurationIdentity)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: lookup, Graph: graph}); err != nil {
-		t.Fatal(err)
-	}
-	setRecording("C", 6)
+	drift := newDelivery("automatic")
+	driftStart := read()
+	result = calculateUnique(driftStart)
+	publish(drift, driftStart, claim, true, nil)
+	assertCommitted(drift, driftStart)
+	checkArtistApplyThresholdDrift(t, db, setup, drift.runID, fixture.group.ID)
+
+	// Admit the requested recalculation under the new threshold.
 	last := newDelivery("automatic")
 	lastStart := read()
-	decision := service.MatchingEvaluationDecision{
-		Version: 1, GroupID: fixture.group.ID, PolicyVersion: evaluation.PolicyVersion, Outcome: service.MatchingDecisionOutcomeUnique,
-		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: fixture.releaseKeys[0]},
-		Assignments: []service.MatchingDecisionAssignment{
-			{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1},
-			{FileMemberID: fixture.memberB, ProviderTrackID: lastStart.Projection.Releases[0].Tracks[1].ID, Medium: 1, Position: 2},
-		},
-	}
-	result = uniqueResult
-	result.Evidence, err = json.Marshal(map[string]any{"evaluation_decision": decision})
-	if err != nil {
-		t.Fatal(err)
-	}
+	result = calculateUnique(lastStart)
 	publish(last, lastStart, claim, true, nil)
 	publish(last, lastStart, claim, false, nil)
 	assertCommitted(last, lastStart)
 	// Model an unresolved receipt on the exact current evaluation. Reading
 	// it must not settle the real queued child or materialize its sources.
-	selected := control("selected")
+	selected := control("selected", 1)
 	saved, _ := mustIncomingMatchResult(t, ctx, results, fixture.group.ID)
 	if selected.Count("file") != 2 || selected.Count("group") != 1 || selected.Count("grouping") != 1 || selected.Count("evaluated_member") != 2 {
 		t.Fatal("control omitted the two-file group")
 	}
 	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
-	if selected.Equal(control("selected")) {
+	if selected.Equal(control("selected", 1)) {
 		t.Fatal("control missed grouping readiness change")
 	}
 	exec(`UPDATE incoming_grouping_state SET needs_refresh=NOT needs_refresh WHERE singleton`)
 	// The same recording appears twice. Swapping the files must be visible
 	// even though every count and the selected edition stay the same.
-	decision.Assignments[0].FileMemberID, decision.Assignments[1].FileMemberID = fixture.memberB, fixture.memberA
+	decision, err := service.DecodeMatchingDecision(saved.EvaluationEvidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := &decision.Assignments[0], &decision.Assignments[1]
+	first.FileMemberID, second.FileMemberID = second.FileMemberID, first.FileMemberID
 	swapped, err := json.Marshal(decision)
 	if err != nil {
 		t.Fatal(err)
 	}
 	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{evaluation_decision}',?::jsonb) WHERE group_id=?`, string(swapped), fixture.group.ID)
-	if selected.Equal(control("selected")) {
+	if selected.Equal(control("selected", 1)) {
 		t.Fatal("control missed swapped positions")
 	}
 	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(saved.EvaluationEvidence), fixture.group.ID)
@@ -453,7 +485,8 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	if err != nil || !commit.done || commit.err != nil || !during.Equal(selected) {
 		t.Fatalf("inconsistent control during receipt commit: read=%v committed=%t err=%v", err, commit.done, commit.err)
 	}
-	if selected.Equal(control("write_rejected")) {
+	// The stale threshold receipt and the newly committed review both count.
+	if selected.Equal(control("write_rejected", 2)) {
 		t.Fatal("next snapshot missed committed receipt")
 	}
 	checkReview := func(changed bool) {
@@ -482,17 +515,9 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	exec(`UPDATE matching_run SET state='waiting_provider' WHERE id=?`, last.runID)
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
 	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID, fixture.provider, fixture.releaseID)
-	applied := control("applied")
+	applied := control("applied", 1)
 	if applied.Count("assignment") != 2 || applied.Count("local_recording") != 1 || applied.Count("local_release") != 1 || applied.Count("local_position") != 2 {
 		t.Fatal("control lost applied identities")
-	}
-	var replaced int
-	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
-		if row.Unavailable == "evaluation_replaced" {
-			replaced++
-		}
-	}); err != nil || replaced != 1 {
-		t.Fatalf("superseded review should not use the latest evaluation: replaced=%d err=%v", replaced, err)
 	}
 	parent, err := setup.GetOperation(ctx, last.runID)
 	if err != nil || parent.State != "running" || parent.Stage != "waiting_provider" {
@@ -548,7 +573,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 		t.Fatal(err)
 	}
 	defer func() { _ = winner.Rollback() }()
-	local, err := persistence.CreateConcurrentMatchingRelease(ctx, winner, provider, release, matching.MatchingPolicyVersion)
+	local, err := persistence.CreateConcurrentMatchingRelease(ctx, winner, provider, release, persistence.DecisionOriginMatching)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -596,7 +621,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 		}
 	}
 	for _, child := range children {
-		want, wantAlbums := "review_required", 0
+		want, wantAlbums := "stale", 0
 		if child.ParentID == currentRun {
 			want, wantAlbums = "applied", 1
 		}
@@ -608,7 +633,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 			child.ID).Scan(ctx, &outcome, &albums); err != nil || outcome != want || albums != wantAlbums {
 			t.Fatalf("child settlement: outcome=%q album edges=%d err=%v, want %q/%d", outcome, albums, err, want, wantAlbums)
 		}
-		if changed, err := setup.ApplyMatchingOperation(ctx, child.ID, child.JobID, 1); err != nil || changed {
+		if changed, err := setup.ApplyMatchingOperation(ctx, child.ID, child.JobID, 1, service.RecalculateMatchingApply); err != nil || changed {
 			t.Fatalf("apply replay: changed=%v err=%v", changed, err)
 		}
 		if child.ParentID == currentRun {
@@ -640,5 +665,62 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 	var title string
 	if err := db.NewRaw(`SELECT title FROM local_recording`).Scan(ctx, &title); err != nil || title != "D before apply" {
 		t.Fatalf("expected live recording title rather than calculated title: %q, %v", title, err)
+	}
+}
+
+func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, runID, groupID uuid.UUID) {
+	t.Helper()
+	ctx := t.Context()
+	var id uuid.UUID
+	var jobID, before int64
+	var attempt int
+	if err := db.NewRaw(`SELECT o.id,o.river_job_id,o.attempt,g.requested_generation
+		FROM matching_apply_request r JOIN operation o ON o.id=r.apply_operation_id
+		JOIN incoming_matching_generation g ON g.group_id=r.group_id
+		WHERE r.parent_run_id=? AND r.group_id=? AND g.requested_generation=g.reconciled_generation`,
+		runID, groupID).Scan(ctx, &id, &jobID, &attempt, &before); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, jobID); err != nil {
+		t.Fatal(err)
+	}
+	epoch, claimed, err := setup.ClaimProviderOperationDelivery(ctx, id, attempt, jobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim apply: claimed=%v err=%v", claimed, err)
+	}
+	calls := 0
+	calculate := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
+		calls++
+		evidence, err := service.RecalculateMatchingApply(ctx, input, header)
+		if err != nil {
+			return nil, err
+		}
+		saved, err := service.DecodeMatchingDecision(header.EvaluationEvidence)
+		if err != nil {
+			return nil, err
+		}
+		fresh, err := service.DecodeMatchingDecision(evidence)
+		if err != nil || !reflect.DeepEqual(saved, fresh) || input.PairThreshold != 0.8 {
+			t.Fatalf("unexpected decision before threshold change: saved=%+v fresh=%+v threshold=%v err=%v", saved, fresh, input.PairThreshold, err)
+		}
+		_, err = db.ExecContext(ctx, `UPDATE app_setting SET setting_value='0.7' WHERE setting_name='matching_pair_threshold'`)
+		return evidence, err
+	}
+	for _, wantChange := range []bool{true, false} {
+		changed, err := setup.ApplyMatchingOperation(ctx, id, jobID, epoch, calculate)
+		if err != nil || changed != wantChange || calls != 1 {
+			t.Fatalf("threshold drift: changed=%v want=%v calculations=%d err=%v", changed, wantChange, calls, err)
+		}
+		var outcome string
+		var requested, reconciled int64
+		var linked bool
+		if err := db.NewRaw(`SELECT r.outcome,g.requested_generation,g.reconciled_generation,EXISTS(SELECT 1 FROM track_source)
+			FROM matching_apply_receipt r JOIN incoming_matching_generation g USING(group_id)
+			WHERE r.apply_operation_id=? AND r.group_id=?`, id, groupID).Scan(ctx, &outcome, &requested, &reconciled, &linked); err != nil {
+			t.Fatal(err)
+		}
+		if outcome != "stale" || requested != before+1 || reconciled != before || linked {
+			t.Fatalf("threshold drift: outcome=%q requested=%d reconciled=%d before=%d linked=%v", outcome, requested, reconciled, before, linked)
+		}
 	}
 }

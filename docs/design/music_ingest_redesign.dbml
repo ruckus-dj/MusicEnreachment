@@ -424,7 +424,7 @@ Table collection_artist_provider_link {
   provider_id uuid [not null]
   provider_artist_id uuid [not null]
   decision_method match_decision_method [not null]
-  decision_policy_version integer [note: 'Обязательно для automatic; NULL для manual']
+  decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
   sync_mode collection_sync_mode
   sync_enabled boolean [not null, default: false]
   last_catalog_sync_at timestamptz
@@ -440,7 +440,7 @@ Table collection_release_provider_link {
   provider_id uuid [not null]
   provider_release_id uuid [not null]
   decision_method match_decision_method [not null]
-  decision_policy_version integer [note: 'Обязательно для automatic; NULL для manual']
+  decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
 
   indexes {
     (collection_release_id, provider_id) [pk]
@@ -453,7 +453,7 @@ Table collection_recording_provider_link {
   provider_id uuid [not null]
   provider_recording_id uuid [not null]
   decision_method match_decision_method [not null]
-  decision_policy_version integer [note: 'Обязательно для automatic; NULL для manual']
+  decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
 
   indexes {
     (collection_recording_id, provider_id) [pk]
@@ -466,7 +466,7 @@ Table collection_track_provider_link {
   provider_id uuid [not null]
   provider_release_track_id uuid [not null]
   decision_method match_decision_method [not null]
-  decision_policy_version integer [note: 'Обязательно для automatic; NULL для manual']
+  decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
 
   indexes {
     (collection_track_id, provider_id) [pk]
@@ -479,7 +479,7 @@ Table track_source {
   collection_track_id uuid [not null]
   media_variant_id uuid [not null, note: 'Один локальный media variant может быть назначен нескольким позициям треков в разных или одном релизе']
   decision_method match_decision_method [not null]
-  decision_policy_version integer [note: 'Обязательно для automatic; NULL для manual']
+  decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
   segment_kind source_segment_kind [not null, default: 'full_file']
   segment_start_ms bigint
   segment_end_ms bigint

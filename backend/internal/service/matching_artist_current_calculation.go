@@ -7,7 +7,6 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -16,6 +15,9 @@ import (
 // the incoming two-pass selector. It supplies no cache or acquisition receipts
 // as search evidence and returns no legacy publication fences.
 func CalculateCurrentArtistResult(ctx context.Context, input persistence.CurrentArtistCalculationInput) (persistence.CurrentArtistCalculationResult, error) {
+	if input.Witness.Recovery {
+		return CalculateArtistDeliveryResult(ctx, input, policy.RecoveryPlanVersion)
+	}
 	return CalculateArtistDeliveryResult(ctx, input, 0)
 }
 
@@ -71,7 +73,7 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		core.Outcome = MatchingDecisionOutcomeTie
 	}
 	decision := MatchingEvaluationDecision{
-		Version: matchingDecisionVersion, GroupID: input.GroupID, PolicyVersion: matching.MatchingPolicyVersion,
+		Version: matchingDecisionVersion, GroupID: input.GroupID,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
 	}
 	if layout.ProviderReleaseID != nil {

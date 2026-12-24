@@ -104,11 +104,11 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 				exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id)
 					VALUES (?,'matching_evaluation_v1','queued','queued','{}',1,?)`, runID, jobID)
 				exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,
+					grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,
 					state,execution_epoch,current_river_job_id)
-					VALUES (?,?,?,?,'{"mode":"automatic"}',?,?,?,?,?,'queued',1,?)`,
+					VALUES (?,?,?,?,'{"mode":"automatic"}',?,?,?,?,'queued',1,?)`,
 					runID, runID, runID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.groupingEpoch,
-					fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion, jobID)
+					fixture.source, evaluation.Provider.ConfigurationIdentity, jobID)
 				exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 					VALUES (?,?,'not a current input',1)`, runID, fixture.group.ID)
 				exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, runID, jobID)
@@ -353,11 +353,11 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id)
 				VALUES (?,'matching_evaluation_v1','running','running','{}',1,?)`, runID, hydrationID)
 			exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-				grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,
+				grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,
 				state,execution_epoch,current_river_job_id,active_river_job_id,active_river_attempt,active_execution_epoch)
-				VALUES (?,?,?,?,'{"mode":"automatic"}',?,?,?,?,?,'running',1,?,?,1,1)`,
+				VALUES (?,?,?,?,'{"mode":"automatic"}',?,?,?,?,'running',1,?,?,1,1)`,
 				runID, runID, runID.String(), make([]byte, 32), fixture.groupingEpoch, fixture.groupingEpoch,
-				fixture.source, evaluation.Provider.ConfigurationIdentity, evaluation.PolicyVersion, hydrationID, hydrationID)
+				fixture.source, evaluation.Provider.ConfigurationIdentity, hydrationID, hydrationID)
 			exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 				VALUES (?,?,'not a current input',1)`, runID, fixture.group.ID)
 			exec(`INSERT INTO incoming_matching_generation(group_id,high_water,current_run_id)

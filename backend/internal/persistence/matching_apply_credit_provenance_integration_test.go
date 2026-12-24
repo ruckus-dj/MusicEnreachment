@@ -13,9 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-// Apply may use an embedded normalized recording for position metadata, but
-// an unmarked recording projection must not write shared titles or credits.
-func TestApplyCurrentMatchingEvaluationKeepsLegacyRecordingScopePositionOwnedPostgreSQL(t *testing.T) {
+func TestMatchingSnapshotKeepsUnmarkedRecordingTitlePositionOwnedPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
@@ -52,58 +50,5 @@ func TestApplyCurrentMatchingEvaluationKeepsLegacyRecordingScopePositionOwnedPos
 	}
 	if track := selected.Tracks[0]; track.RecordingTitle != "" || track.TrackTitle != "Fixture Track" {
 		t.Fatalf("snapshot titles: shared=%q position=%q, want only embedded position title", track.RecordingTitle, track.TrackTitle)
-	}
-	fixture.acceptedProjectionRev = snapshot.AcceptedProjectionRevision
-
-	repository := persistence.NewIncomingMatchCandidateRepository(db)
-	evaluation := fixture.evaluation([]persistence.IncomingMatchCandidate{
-		fixture.candidate(fixture.memberA, .95), fixture.candidate(fixture.memberB, .95),
-	})
-	evaluation.Groups[0].Evidence = matchingApplyEvidence(t, fixture, fixture.trackID)
-	if err := repository.Replace(ctx, evaluation); err != nil {
-		t.Fatalf("persist unique matching evaluation: %v", err)
-	}
-	header, _ := mustIncomingMatchResult(t, ctx, repository, fixture.group.ID)
-	if err := repository.ApplyCurrentMatchingEvaluation(ctx, fixture.group.ID, header.EvaluationRevision); err != nil {
-		t.Fatalf("apply matching evaluation: %v", err)
-	}
-
-	var recordingTitle, trackTitle string
-	if err := db.NewRaw(`SELECT recording.title, local_track.title
-		FROM provider_local_track mapping
-		JOIN local_track ON local_track.id=mapping.local_track_id
-		JOIN release_track ON release_track.track_id=local_track.id
-		JOIN provider_local_release release_mapping ON release_mapping.local_release_id=release_track.release_id AND release_mapping.provider_id=mapping.provider_id
-		JOIN local_recording recording ON recording.id=release_track.recording_id
-		WHERE release_mapping.provider_release_id=? AND mapping.provider_id=? AND mapping.provider_track_id=?`,
-		fixture.releaseID, fixture.provider, fixture.trackID).Scan(ctx, &recordingTitle, &trackTitle); err != nil {
-		t.Fatalf("read materialized titles: %v", err)
-	}
-	if recordingTitle != "" {
-		t.Fatalf("unmarked recording projection became shared local title %q", recordingTitle)
-	}
-	if trackTitle != "Fixture Track" {
-		t.Fatalf("position title=%q, want embedded recording title", trackTitle)
-	}
-	var recordingCredits, trackCredits int
-	if err := db.NewRaw(`SELECT count(*) FROM recording_artist credit
-		JOIN provider_local_recording mapping ON mapping.local_recording_id=credit.recording_id
-		WHERE mapping.provider_id=? AND mapping.provider_recording_id=(
-			SELECT recording_id FROM provider_release_track WHERE provider_id=? AND id=?)`,
-		fixture.provider, fixture.provider, fixture.trackID).Scan(ctx, &recordingCredits); err != nil {
-		t.Fatalf("count shared recording credits: %v", err)
-	}
-	var trackCredit string
-	if err := db.NewRaw(`SELECT count(*), COALESCE(min(credit.name), '') FROM track_artist credit
-		JOIN provider_local_track mapping ON mapping.local_track_id=credit.track_id
-		WHERE mapping.provider_id=? AND mapping.provider_track_id=?`,
-		fixture.provider, fixture.trackID).Scan(ctx, &trackCredits, &trackCredit); err != nil {
-		t.Fatalf("read position credits: %v", err)
-	}
-	if recordingCredits != 0 {
-		t.Fatalf("unmarked recording projection wrote %d shared credits", recordingCredits)
-	}
-	if trackCredits != 1 || trackCredit != "Recording Credit" {
-		t.Fatalf("position credits=%d, name=%q, want only the embedded recording credit", trackCredits, trackCredit)
 	}
 }

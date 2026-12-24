@@ -47,8 +47,8 @@ func TestMatchingDiscographyBatchReceiptPostgreSQL(t *testing.T) {
 		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot)
 			VALUES (?,'matching_evaluation_v1','running','waiting_provider','{}')`, parent)
 		exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
-			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,policy_version,state)
-			VALUES (?,?,?,?,'{"intent":"automatic_artist_acquisition","mode":"automatic"}',1,1,?,'current','test','waiting_provider')`,
+			grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+			VALUES (?,?,?,?,'{"intent":"automatic_artist_acquisition","mode":"automatic"}',1,1,?,'current','waiting_provider')`,
 			parent, parent, parent.String(), make([]byte, 32), source)
 		exec(`INSERT INTO matching_acquisition(run_id,intent_version,intent,intent_digest,current_phase)
 			VALUES (?,2,'{"layout_target":{}}',?,'admitted')`, parent, make([]byte, 32))

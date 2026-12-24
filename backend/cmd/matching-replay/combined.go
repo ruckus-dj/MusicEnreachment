@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -114,7 +115,7 @@ func (p *liveProbe) recordingHeaders(
 ) ([]service.MatchingReleaseHeader, error) {
 	var headers []service.MatchingReleaseHeader
 	for _, candidate := range plan.Candidates {
-		header, err := service.RecoveryLocalHeader(candidate.ReleaseID, input.ReleaseFields[candidate.ReleaseID])
+		header, err := mbcatalog.RecoveryLocalHeader(candidate.ReleaseID, input.ReleaseFields[candidate.ReleaseID])
 		if err != nil {
 			return nil, err
 		}
@@ -131,7 +132,7 @@ func (p *liveProbe) recordingHeaders(
 			return nil, musicbrainz.ErrInvalidResponse
 		}
 		p.truncated = page.Count > len(page.Items)
-		found, err := service.RecoveryRecordingHeaders(page)
+		found, err := mbcatalog.RecoveryRecordingHeaders(page)
 		if err != nil {
 			return nil, err
 		}

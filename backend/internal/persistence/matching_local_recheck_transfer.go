@@ -22,8 +22,7 @@ const (
 	// incumbent automatic layout. The layout reused it; the recheck does not own
 	// the row and must not delete it.
 	MatchingLocalRecheckRetainedReused MatchingLocalRecheckTransferRetention = "reused"
-	// MatchingLocalRecheckRetainedForeign marks an automatic row whose policy is
-	// not the incumbent whole-layout policy. It is a foreign decision.
+	// MatchingLocalRecheckRetainedForeign marks an automatic row created outside Local fallback.
 	MatchingLocalRecheckRetainedForeign MatchingLocalRecheckTransferRetention = "foreign"
 	// MatchingLocalRecheckRetainedSamePosition marks an association whose exact
 	// library position already carries a proven MusicBrainz binding. The Local
@@ -55,7 +54,7 @@ type MatchingLocalRecheckTransferMusicBrainzBinding struct {
 	LocalReleaseID    uuid.UUID `json:"local_release_id"`
 	LocalTrackID      uuid.UUID `json:"local_track_id"`
 	Method            string    `json:"method"`
-	PolicyVersion     *string   `json:"policy_version,omitempty"`
+	DecisionOrigin    *string   `json:"decision_origin,omitempty"`
 	Medium            int       `json:"medium"`
 	Position          int       `json:"position"`
 }
@@ -125,7 +124,7 @@ type matchingLocalRecheckIncumbentAssociation struct {
 	Selected               bool       `bun:"selected"`
 	Compatible             bool       `bun:"compatible"`
 	DecisionMethod         string     `bun:"decision_method"`
-	PolicyVersion          *string    `bun:"policy_version"`
+	DecisionOrigin         *string    `bun:"decision_origin"`
 	SourceMetadataResultID *uuid.UUID `bun:"source_metadata_result_id"`
 }
 
@@ -148,7 +147,7 @@ type matchingLocalRecheckIncumbentAssociation struct {
 //
 // The helper only inserts destination track_source rows and deletes the exact
 // owned automatic Local rows. It never deletes reused rows, rows owned by
-// another policy, rows selected by publication, rows held by publication, rows
+// another origin, rows selected by publication, rows held by publication, rows
 // witnessed by another live recheck, provider bindings, or Local catalog
 // entities. A selected owned row is preserved as a publication barrier; this
 // helper never sets selected=true on a destination row.
@@ -257,7 +256,7 @@ func validateMatchingLocalRecheckTransfer(
 ) ([]matchingLocalRecheckTransferGroup, error) {
 	if incumbent.Version != 1 || incumbent.LocalApplyOperationID == uuid.Nil ||
 		incumbent.ProviderReleaseID == uuid.Nil || incumbent.LocalReleaseID == uuid.Nil ||
-		incumbent.PolicyVersion != MatchingLayoutPolicyVersion || len(incumbent.Sources) == 0 {
+		len(incumbent.Sources) == 0 {
 		return nil, errors.New("transfer Local recheck sources: incumbent is incomplete")
 	}
 	if len(destinations) == 0 {
@@ -464,7 +463,7 @@ func matchingLocalRecheckTransferGroupTx(
 	}
 
 	var association matchingLocalRecheckIncumbentAssociation
-	err := tx.NewRaw(`SELECT track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id
+	err := tx.NewRaw(`SELECT track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id
 		FROM track_source WHERE id=? FOR UPDATE`, source.TrackSourceID).Scan(ctx, &association)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, false, fmt.Errorf("transfer Local recheck sources: owned association is missing: %w", ErrIncomingMatchConflict)
@@ -493,10 +492,10 @@ func matchingLocalRecheckTransferGroupTx(
 		return result, false, nil
 	}
 	result.Owned = true
-	if association.PolicyVersion == nil {
-		return result, false, fmt.Errorf("transfer Local recheck sources: owned automatic association has no policy: %w", ErrIncomingMatchConflict)
+	if association.DecisionOrigin == nil {
+		return result, false, fmt.Errorf("transfer Local recheck sources: owned automatic association has no origin: %w", ErrIncomingMatchConflict)
 	}
-	if *association.PolicyVersion != MatchingLayoutPolicyVersion {
+	if *association.DecisionOrigin != DecisionOriginLocalFallback {
 		result.Retained = true
 		result.Retention = MatchingLocalRecheckRetainedForeign
 		return result, false, nil
@@ -577,8 +576,8 @@ func matchingLocalRecheckTransferGroupTx(
 
 	affected, err := deleteTrackSources(ctx, tx, `DELETE FROM track_source
 		WHERE id=? AND track_id=? AND media_variant_id=? AND decision_method='automatic'
-		AND policy_version=? AND selected IS FALSE AND compatible IS TRUE`,
-		source.TrackSourceID, source.LocalTrackID, source.MediaVariantID, MatchingLayoutPolicyVersion)
+		AND decision_origin=? AND selected IS FALSE AND compatible IS TRUE`,
+		source.TrackSourceID, source.LocalTrackID, source.MediaVariantID, DecisionOriginLocalFallback)
 	if err != nil {
 		return result, false, fmt.Errorf("transfer Local recheck sources: delete owned association: %w", err)
 	}
@@ -677,10 +676,10 @@ func validateMatchingRecheckTransferBindings(ctx context.Context, tx bun.Tx, inc
 			proven[id] = position
 		}
 		actual, expected := position.binding, association.DestinationBinding
-		if !sameOptionalString(actual.PolicyVersion, expected.PolicyVersion) {
+		if !sameOptionalString(actual.DecisionOrigin, expected.DecisionOrigin) {
 			return ErrIncomingMatchConflict
 		}
-		actual.PolicyVersion = expected.PolicyVersion
+		actual.DecisionOrigin = expected.DecisionOrigin
 		if actual != expected {
 			return ErrIncomingMatchConflict
 		}
@@ -726,12 +725,12 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 		ProviderTrackID   uuid.UUID `bun:"provider_track_id"`
 		LocalTrackID      uuid.UUID `bun:"local_track_id"`
 		Method            string    `bun:"method"`
-		PolicyVersion     *string   `bun:"policy_version"`
+		DecisionOrigin    *string   `bun:"decision_origin"`
 		Medium            int       `bun:"medium"`
 		Position          int       `bun:"position"`
 	}, 0, 1)
 	err = tx.NewRaw(`SELECT binding.provider_id, track.release_id AS provider_release_id, track.track_id AS provider_track_id,
-			binding.local_track_id, binding.method, binding.policy_version, track.medium, track.position
+			binding.local_track_id, binding.method, binding.decision_origin, track.medium, track.position
 		FROM provider_local_release release_binding
 		JOIN provider ON provider.id=release_binding.provider_id AND provider.code='musicbrainz'
 		JOIN provider_local_track binding
@@ -755,11 +754,11 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 	if row.LocalTrackID != result.LocalTrackID || row.Medium != result.Medium || row.Position != result.Position {
 		return result, fmt.Errorf("transfer Local recheck sources: destination MusicBrainz binding is inconsistent: %w", ErrIncomingMatchConflict)
 	}
-	if row.Method == "manual" && row.PolicyVersion != nil {
-		return result, fmt.Errorf("transfer Local recheck sources: manual MusicBrainz binding carries a policy: %w", ErrIncomingMatchConflict)
+	if row.Method == "manual" && row.DecisionOrigin != nil {
+		return result, fmt.Errorf("transfer Local recheck sources: manual MusicBrainz binding carries an origin: %w", ErrIncomingMatchConflict)
 	}
-	if row.Method == "automatic" && (row.PolicyVersion == nil || *row.PolicyVersion != MatchingLayoutPolicyVersion) {
-		return result, fmt.Errorf("transfer Local recheck sources: automatic MusicBrainz binding policy changed: %w", ErrIncomingMatchConflict)
+	if row.Method == "automatic" && (row.DecisionOrigin == nil || *row.DecisionOrigin != DecisionOriginLocalFallback) {
+		return result, fmt.Errorf("transfer Local recheck sources: automatic MusicBrainz binding origin changed: %w", ErrIncomingMatchConflict)
 	}
 	if row.Method != "manual" && row.Method != "automatic" {
 		return result, fmt.Errorf("transfer Local recheck sources: MusicBrainz binding method is invalid: %w", ErrIncomingMatchConflict)
@@ -772,7 +771,7 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 		LocalReleaseID:    result.LocalReleaseID,
 		LocalTrackID:      result.LocalTrackID,
 		Method:            row.Method,
-		PolicyVersion:     row.PolicyVersion,
+		DecisionOrigin:    row.DecisionOrigin,
 		Medium:            row.Medium,
 		Position:          row.Position,
 	}
@@ -816,9 +815,9 @@ func matchingLocalRecheckEnsureDestinationAssociationTx(
 		ID             uuid.UUID `bun:"id"`
 		Compatible     bool      `bun:"compatible"`
 		DecisionMethod string    `bun:"decision_method"`
-		PolicyVersion  *string   `bun:"policy_version"`
+		DecisionOrigin *string   `bun:"decision_origin"`
 	}, 0, 1)
-	if err := tx.NewRaw(`SELECT id,compatible,decision_method,policy_version
+	if err := tx.NewRaw(`SELECT id,compatible,decision_method,decision_origin
 		FROM track_source WHERE track_id=? AND media_variant_id=? ORDER BY id FOR UPDATE`,
 		destinationLocalTrackID, source.MediaVariantID).Scan(ctx, &existing); err != nil {
 		return uuid.Nil, false, fmt.Errorf("transfer Local recheck sources: read destination association: %w", err)
@@ -832,7 +831,7 @@ func matchingLocalRecheckEnsureDestinationAssociationTx(
 			return uuid.Nil, false, fmt.Errorf("transfer Local recheck sources: destination association is manual: %w", ErrMatchingManualProtection)
 		}
 		if row.DecisionMethod != "automatic" || !row.Compatible ||
-			row.PolicyVersion == nil || *row.PolicyVersion != MatchingLayoutPolicyVersion {
+			row.DecisionOrigin == nil || *row.DecisionOrigin != DecisionOriginLocalFallback {
 			return uuid.Nil, false, fmt.Errorf("transfer Local recheck sources: destination association is foreign: %w", ErrIncomingMatchConflict)
 		}
 		return row.ID, false, nil
@@ -844,9 +843,9 @@ func matchingLocalRecheckEnsureDestinationAssociationTx(
 		metadataResultID = source.TrackSourceMetadata
 	}
 	if _, err := trackSourceWrite(tx, `INSERT INTO track_source
-		(id,track_id,media_variant_id,selected,compatible,decision_method,policy_version,source_metadata_result_id)
+		(id,track_id,media_variant_id,selected,compatible,decision_method,decision_origin,source_metadata_result_id)
 		VALUES (?,?,?,false,true,'automatic',?,?)`,
-		destinationID, destinationLocalTrackID, source.MediaVariantID, MatchingLayoutPolicyVersion, metadataResultID).Exec(ctx); err != nil {
+		destinationID, destinationLocalTrackID, source.MediaVariantID, DecisionOriginLocalFallback, metadataResultID).Exec(ctx); err != nil {
 		return uuid.Nil, false, fmt.Errorf("transfer Local recheck sources: create destination association: %w", err)
 	}
 	return destinationID, true, nil

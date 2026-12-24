@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -17,17 +18,8 @@ type IncomingMatchingReconcilePlan struct {
 
 const TypedFallbackQueryPlanVersion = policy.TypedFallbackQueryPlanVersion
 
-type TypedFallbackQueryPlan struct {
-	SchemaVersion int                       `json:"schema_version"`
-	Stages        []TypedFallbackQueryStage `json:"stages"`
-}
-
-type TypedFallbackQueryStage struct {
-	Kind   string `json:"kind"`
-	Query  string `json:"query"`
-	Offset int    `json:"offset"`
-	Limit  int    `json:"limit"`
-}
+type TypedFallbackQueryPlan = policy.TypedFallbackQueryPlan
+type TypedFallbackQueryStage = policy.TypedFallbackQueryStage
 
 type IncomingMatchingFallbackTarget struct {
 	GroupID       uuid.UUID              `json:"group_id"`
@@ -58,7 +50,7 @@ func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcil
 		if err != nil {
 			return IncomingMatchingReconcilePlan{}, err
 		}
-		query := policy.PlanArtistQuery(tagSets)
+		_, query := mbcatalog.Plan(tagSets)
 		if query == "" {
 			plan.DeferredGroupIDs = append(plan.DeferredGroupIDs, group.Group.ID)
 			continue
@@ -82,11 +74,11 @@ func PlanIncomingMatchingFallbacks(snapshot persistence.IncomingMatchingReconcil
 		if err != nil {
 			return nil, err
 		}
-		fallbackPlan, artistBearing := policy.PlanFallbackQueries(tagSets)
-		if artistBearing {
+		fallbackPlan, artistQuery := mbcatalog.Plan(tagSets)
+		if artistQuery != "" {
 			continue
 		}
-		plans = append(plans, IncomingMatchingFallbackTarget{GroupID: group.Group.ID, GroupRevision: group.Group.Revision, Plan: TypedFallbackQueryPlan{SchemaVersion: fallbackPlan.SchemaVersion, Stages: convertFallbackStages(fallbackPlan.Stages)}})
+		plans = append(plans, IncomingMatchingFallbackTarget{GroupID: group.Group.ID, GroupRevision: group.Group.Revision, Plan: fallbackPlan})
 	}
 	return plans, nil
 }
@@ -99,14 +91,6 @@ func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) 
 		captures = append(captures, group.MemberCaptures[member]...)
 	}
 	return captures
-}
-
-func convertFallbackStages(stages []policy.TypedFallbackQueryStage) []TypedFallbackQueryStage {
-	converted := make([]TypedFallbackQueryStage, len(stages))
-	for index, stage := range stages {
-		converted[index] = TypedFallbackQueryStage{Kind: stage.Kind, Query: stage.Query, Offset: stage.Offset, Limit: stage.Limit}
-	}
-	return converted
 }
 
 func reconcileGroupTagSets(group persistence.IncomingMatchingReconcileGroup) ([]map[string][]string, error) {

@@ -130,9 +130,9 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			applied, recheck := uuid.New(), uuid.New()
 			input.Audio.MatchingRecheckID = &recheck
 			exec(`UPDATE track_publication_attempt SET current_first_scope=NULL,frozen_inputs=?::jsonb WHERE operation_id=?`, encode(input), operationID)
-			exec(`UPDATE track_source SET decision_method='automatic',policy_version=?
+			exec(`UPDATE track_source SET decision_method='automatic',decision_origin=?
 				WHERE media_variant_id=? AND track_id=(SELECT track_id FROM release_track WHERE id=?)`,
-				persistence.MatchingLayoutPolicyVersion, input.Audio.MediaVariantID, attempt.PositionID)
+				persistence.DecisionOriginLocalFallback, input.Audio.MediaVariantID, attempt.PositionID)
 			track, release, artist, position, generation := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
 			exec(`WITH release AS (INSERT INTO local_release(id,title) VALUES (?,'Old release') RETURNING id),
 				artist AS (INSERT INTO local_artist(id,name) VALUES (?,'Artist') RETURNING id)
@@ -146,8 +146,8 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 				ON CONFLICT (release_id,medium) DO NOTHING
 			) SELECT 1 FROM fixture_position`, position, release, track)
 			association := uuid.New()
-			exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,policy_version,compatible,selected,metadata)
-				VALUES (?,?,?,'automatic',?,true,true,'{}')`, association, track, input.Audio.MediaVariantID, persistence.MatchingLayoutPolicyVersion)
+			exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method,decision_origin,compatible,selected,metadata)
+				VALUES (?,?,?,'automatic',?,true,true,'{}')`, association, track, input.Audio.MediaVariantID, persistence.DecisionOriginLocalFallback)
 			destination := filepath.Join(output, filepath.FromSlash(target))
 			predecessorPath := target
 			if !samePath {
@@ -462,7 +462,7 @@ func testMatchingRecheckNativeInstall(t *testing.T, samePath, legacyAmbiguousPer
 			if samePath {
 				// A user protected the predecessor association after rename.
 				// The old bytes cannot be restored by refusing settlement.
-				exec(`UPDATE track_source SET decision_method='manual',policy_version=NULL WHERE id=?`, association)
+				exec(`UPDATE track_source SET decision_method='manual',decision_origin=NULL WHERE id=?`, association)
 			}
 			exec(`DROP TRIGGER reject_matching_install ON track_publication`)
 			delivery++

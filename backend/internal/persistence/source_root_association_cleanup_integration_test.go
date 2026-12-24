@@ -28,15 +28,15 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "sha.flac", shaVariant)
 	insertAssociationCleanupLocation(t, ctx, database, root.ID, "digestless.flac", digestlessVariant)
 
-	automaticPolicy := "association-cleanup-test"
+	automaticOrigin := persistence.DecisionOriginMatching
 	for _, association := range []struct {
 		variant  uuid.UUID
 		method   string
 		selectIt bool
-		policy   *string
+		origin   *string
 	}{
 		{variant: shaVariant, method: "manual", selectIt: true},
-		{variant: digestlessVariant, method: "automatic", policy: &automaticPolicy},
+		{variant: digestlessVariant, method: "automatic", origin: &automaticOrigin},
 	} {
 		trackID := uuid.New()
 		if _, err := database.ExecContext(ctx, `INSERT INTO local_track(id,title) VALUES (?, 'Root deletion association')`, trackID); err != nil {
@@ -44,7 +44,7 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 		}
 		if err := collections.upsertTrackSourceDecision(ctx, collectionTestTrackSourceDecision{
 			TrackID: trackID, MediaVariantID: association.variant, Method: association.method,
-			Selected: association.selectIt, Compatible: true, PolicyVersion: association.policy, Metadata: json.RawMessage(`{}`),
+			Selected: association.selectIt, Compatible: true, DecisionOrigin: association.origin, Metadata: json.RawMessage(`{}`),
 		}); err != nil {
 			t.Fatalf("insert %s track association: %v", association.method, err)
 		}
@@ -61,8 +61,8 @@ func TestDeleteSourceRootPreservesManualAndAutomaticAssociationsWithPostgreSQL(t
 	var manual, automatic bool
 	if err := database.NewRaw(`SELECT
 		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND selected AND decision_method='manual'),
-		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND NOT selected AND decision_method='automatic' AND policy_version=?)`,
-		shaVariant, digestlessVariant, automaticPolicy).Scan(ctx, &manual, &automatic); err != nil || !manual || !automatic {
+		EXISTS(SELECT FROM track_source WHERE media_variant_id=? AND NOT selected AND decision_method='automatic' AND decision_origin=?)`,
+		shaVariant, digestlessVariant, automaticOrigin).Scan(ctx, &manual, &automatic); err != nil || !manual || !automatic {
 		t.Fatalf("retained manual=%v automatic=%v, %v", manual, automatic, err)
 	}
 }

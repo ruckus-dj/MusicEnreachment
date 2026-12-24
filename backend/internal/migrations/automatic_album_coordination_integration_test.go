@@ -29,7 +29,7 @@ func TestAutomaticAlbumCoordinationConstraints(t *testing.T) {
 		VALUES (?,'matching_evaluation_v1','succeeded','local_fallback_applied','{}',now())`, apply)
 	exec(`INSERT INTO publication_automatic_album(apply_operation_id,album_delivery,output_epoch,release_id,scope,local_layout)
 		VALUES (?,?,?,?,?::jsonb,jsonb_build_object(
-			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":0.7,"policy_version":"test"}'::jsonb,
+			'layout_target','{"schema_version":1,"target":{},"captures":[],"grouping_revision":0,"pair_threshold":"0.7"}'::jsonb,
 			'catalog_digest',repeat('0',64),'sources','[{}]'::jsonb))`, apply, delivery, uuid.New(), uuid.New(), scope)
 
 	exec(`INSERT INTO publication_automatic_album_cover_demand

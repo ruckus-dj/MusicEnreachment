@@ -80,7 +80,7 @@ function release() {
         selected: true,
         compatible: true,
         decision_method: "manual",
-        policy_version: null,
+        decision_origin: null,
         metadata: {},
         locations: [
           {
