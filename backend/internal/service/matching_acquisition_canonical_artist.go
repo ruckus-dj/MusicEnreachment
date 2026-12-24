@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,12 +8,9 @@ import (
 	"sort"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
-
-type matchingCanonicalDataReader interface {
-	ReadCanonicalMatchingData(context.Context, persistence.MatchingCanonicalScope, []persistence.MatchingCanonicalKey, []string) (persistence.MatchingCanonicalData, error)
-}
 
 func (service *ProviderFetchService) ReadCanonicalMatchingData(ctx context.Context, scope persistence.MatchingCanonicalScope, keys []persistence.MatchingCanonicalKey, artists []string) (persistence.MatchingCanonicalData, error) {
 	if service.cache == nil {
@@ -33,26 +29,18 @@ type matchingRequiredRecordingCardsReader interface {
 	ReadMatchingRequiredRecordingCards(context.Context, persistence.MatchingCanonicalScope, []string) (persistence.MatchingCanonicalDependencies, []string, error)
 }
 
-type matchingArtistReleaseReceipt struct {
-	RequestID  uuid.UUID `json:"request_id"`
-	CacheKey   string    `json:"cache_key"`
-	PayloadSHA string    `json:"payload_sha256"`
-}
-
 func (acquisition *MatchingAcquisitionService) startArtistRecordingHydration(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot,
 	runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim,
-	output persistence.MatchingArtistHydrationOutput, provenance []matchingArtistReleaseReceipt, missing []string,
+	output persistence.MatchingArtistHydrationOutput, provenance []mbcatalog.ReleaseReceipt, missing []string,
 ) (bool, bool, error) {
 	children := make([]persistence.MatchingProviderRequest, 0, len(missing))
 	lookups := make([]persistence.MatchingRecordingLookup, 0, len(missing))
-	for _, id := range missing {
-		child, err := acquisition.providers.PrepareOperation(ctx, "recording_lookup", id, 0, 0, false)
-		if err != nil {
-			return false, true, err
-		}
-		if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "recording-lookup:"+id {
-			return false, true, fmt.Errorf("prepared recording lookup has an invalid cache scope")
-		}
+	operations, err := mbcatalog.PrepareHydration(ctx, acquisition.providers, nil, missing)
+	if err != nil {
+		return false, true, err
+	}
+	for i, child := range operations {
+		id := missing[i]
 		children = append(children, persistence.MatchingProviderRequest{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}})
 		lookups = append(lookups, persistence.MatchingRecordingLookup{RecordingID: id, RequestID: child.ID})
 	}
@@ -81,98 +69,12 @@ type artistHeaderWave struct {
 	Lookups         []artistHeaderLookup                        `json:"lookups"`
 }
 
-// Selected receipts retain the full projection; header-only receipts cannot
-// authorize release hydration even if they refer to the same cache key.
-func canonicalSelectedReleaseDependencies(id string, receipt *persistence.MatchingArtistResponse) (*persistence.MatchingCanonicalDependencies, error) {
-	if receipt == nil || receipt.Kind != "provider_release_lookup" || receipt.CacheKey != "release-lookup:"+id ||
-		receipt.Role != "" || receipt.Canonical != nil || receipt.Projection == nil || receipt.Projection.CanonicalDependencies == nil {
-		return nil, fmt.Errorf("selected canonical release receipt is invalid")
-	}
-	projection := receipt.Projection
-	deps, err := projection.SelectedReleaseDependencies(id)
-	if err != nil {
-		return nil, err
-	}
-	if projection.Source.ID != deps.Scope.ProviderSourceID || projection.Source.ConfigurationIdentity != deps.Scope.ConfigurationIdentity ||
-		len(projection.Releases) != 1 || projection.Releases[0].ProviderKey != id || !projection.Releases[0].Complete {
-		return nil, fmt.Errorf("selected canonical release projection is invalid")
-	}
-	cached := projection.Responses[receipt.CacheKey]
-	if cached == nil || (cached.Revision == nil) != (receipt.Revision == nil) ||
-		(cached.Revision != nil && *cached.Revision != *receipt.Revision) {
-		return nil, fmt.Errorf("selected canonical release response is invalid")
-	}
-	actual, err := canonicalFallbackJSON(receipt.Payload)
-	if err != nil {
-		return nil, fmt.Errorf("selected canonical release response is invalid")
-	}
-	saved, err := canonicalFallbackJSON(cached.Payload)
-	if err != nil || !bytes.Equal(actual, saved) {
-		return nil, fmt.Errorf("selected canonical release response differs from projection")
-	}
-	return deps, nil
-}
-
 func (acquisition *MatchingAcquisitionService) canonicalArtistSnapshot(ctx context.Context, catalog *persistence.ArtistDiscographySnapshot, artistRef persistence.MatchingCanonicalEntityRef) (persistence.MatchingCanonicalData, error) {
-	reader, ok := acquisition.providers.(matchingCanonicalDataReader)
+	reader, ok := acquisition.providers.(mbcatalog.CanonicalReader)
 	if !ok {
 		return persistence.MatchingCanonicalData{}, fmt.Errorf("matching canonical data reader is unavailable")
 	}
-	scope := persistence.MatchingCanonicalScope{ProviderSourceID: catalog.Key.ProviderSourceID, ConfigurationIdentity: catalog.Key.ConfigurationIdentity}
-	keys := make([]persistence.MatchingCanonicalKey, 0, len(catalog.ReleaseKeys)+1)
-	keys = append(keys, persistence.MatchingCanonicalKey{Kind: "artist", MBID: catalog.Key.ArtistMBID})
-	for _, id := range catalog.ReleaseKeys {
-		keys = append(keys, persistence.MatchingCanonicalKey{Kind: "release", MBID: id})
-	}
-	data, err := reader.ReadCanonicalMatchingData(ctx, scope, keys, []string{catalog.Key.ArtistMBID})
-	if err != nil {
-		return data, err
-	}
-	if data.Dependencies.Scope != scope || data.Dependencies.SchemaVersion != persistence.MatchingCanonicalDependenciesSchemaVersion ||
-		len(data.MissingDiscographies) != 0 || len(data.Discographies) != 1 || len(data.Dependencies.Discographies) != 1 {
-		return data, fmt.Errorf("canonical artist discography is unavailable")
-	}
-	current := data.Discographies[0]
-	expectedRef := persistence.MatchingCanonicalDiscographyRef{ArtistMBID: catalog.Key.ArtistMBID, ContentRevision: catalog.ContentRevision}
-	if current.Key != catalog.Key || current.ContentRevision != catalog.ContentRevision || current.LastVerifiedAt.IsZero() ||
-		data.Dependencies.Discographies[0] != expectedRef {
-		return data, fmt.Errorf("canonical artist discography changed")
-	}
-	left, right := slices.Clone(current.ReleaseKeys), slices.Clone(catalog.ReleaseKeys)
-	sort.Strings(left)
-	sort.Strings(right)
-	if !slices.Equal(left, right) {
-		return data, fmt.Errorf("canonical artist discography membership changed")
-	}
-	foundArtist := false
-	for _, entity := range data.Entities {
-		if entity.Ref.Kind == "artist" {
-			if entity.Ref != artistRef || foundArtist {
-				return data, fmt.Errorf("canonical artist changed")
-			}
-			foundArtist = true
-		}
-	}
-	if !foundArtist {
-		return data, fmt.Errorf("canonical artist is unavailable")
-	}
-	if len(data.Dependencies.Entities) != len(data.Entities) {
-		return data, fmt.Errorf("canonical entity references are incomplete")
-	}
-	refs := make(map[persistence.MatchingCanonicalEntityRef]bool, len(data.Dependencies.Entities))
-	for _, ref := range data.Dependencies.Entities {
-		if ref.Absent || ref.ContentRevision <= 0 || refs[ref] {
-			return data, fmt.Errorf("canonical entity reference is invalid")
-		}
-		refs[ref] = true
-	}
-	for _, entity := range data.Entities {
-		if !refs[entity.Ref] {
-			return data, fmt.Errorf("canonical entity reference differs from snapshot")
-		}
-		delete(refs, entity.Ref)
-	}
-	return data, nil
+	return mbcatalog.ArtistSnapshot(ctx, reader, catalog, artistRef)
 }
 
 func (acquisition *MatchingAcquisitionService) startArtistReleaseHeaders(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim, catalog *persistence.ArtistDiscographySnapshot, artistRef persistence.MatchingCanonicalEntityRef, requestID uuid.UUID, cacheKey string, payload []byte) (bool, bool, error) {
@@ -300,24 +202,11 @@ func (acquisition *MatchingAcquisitionService) advanceArtistReleaseHeaders(ctx c
 	if _, err := persistence.MergeMatchingCanonicalDependencies(headerDeps...); err != nil {
 		return false, true, fmt.Errorf("canonical artist headers changed: %w: %w", ErrMatchingAcquisitionReceiptMissing, err)
 	}
-	releases := make([]persistence.MatchingCanonicalEntity, 0, len(catalog.ReleaseKeys))
-	for _, entity := range data.Entities {
-		if entity.Ref.Kind == "release" {
-			releases = append(releases, entity)
-		}
-	}
-	headers, err := matchingCanonicalReleaseHeaders(releases)
-	if err != nil {
-		return false, true, err
-	}
-	if err := validateMatchingSearchHeaderKeys(catalog.ReleaseKeys, headers); err != nil {
-		return false, true, err
-	}
 	capture, err := acquisition.artistRetrievalCapture(ctx, snapshot, runID)
 	if err != nil {
 		return false, true, err
 	}
-	ranked, err := RankMatchingReleaseShortlist(capture, headers)
+	ranked, err := mbcatalog.RankDiscography(RankMatchingReleaseShortlist, capture, catalog.ReleaseKeys, data.Entities)
 	if err != nil {
 		return false, true, err
 	}
@@ -325,14 +214,12 @@ func (acquisition *MatchingAcquisitionService) advanceArtistReleaseHeaders(ctx c
 	sort.Strings(sorted)
 	children := make([]persistence.MatchingProviderRequest, 0, len(sorted))
 	lookups := make([]artistHeaderLookup, 0, len(sorted))
-	for _, id := range sorted {
-		child, err := acquisition.providers.PrepareOperation(ctx, "release_lookup", id, 0, 0, false)
-		if err != nil {
-			return false, true, err
-		}
-		if child == nil || child.ID == uuid.Nil || child.ProviderCacheKey == nil || *child.ProviderCacheKey != "release-lookup:"+id {
-			return false, true, fmt.Errorf("prepared release lookup has an invalid cache scope")
-		}
+	operations, err := mbcatalog.PrepareHydration(ctx, acquisition.providers, sorted, nil)
+	if err != nil {
+		return false, true, err
+	}
+	for i, child := range operations {
+		id := sorted[i]
 		children = append(children, persistence.MatchingProviderRequest{Operation: child, Args: ProviderFetchOperationArgs{OperationID: child.ID}})
 		lookups = append(lookups, artistHeaderLookup{ReleaseID: id, RequestID: child.ID, CacheKey: *child.ProviderCacheKey})
 	}

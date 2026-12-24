@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -14,11 +15,11 @@ func TestMatchingDiscographyHeadersPreservesBrowseRankingEvidence(t *testing.T) 
 	const id = "12345678-1234-1234-1234-123456789abc"
 	count := 12
 	raw := []byte(`{"id":"12345678-1234-1234-1234-123456789abc","title":"Album","disambiguation":"Deluxe","date":"2001-02-03","track-count":12,"artist-credit":[{"name":"First","joinphrase":" & "},{"name":"Second"}],"label-info":[{"catalog-number":"ABC"},{"catalog-number":""}]}`)
-	var release musicBrainzMatchingReleaseHeader
+	var release mbcatalog.ReleaseHeader
 	if err := json.Unmarshal(raw, &release); err != nil {
 		t.Fatal(err)
 	}
-	want, err := release.shortlistHeader()
+	want, err := release.ShortlistHeader()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +31,7 @@ func TestMatchingDiscographyHeadersPreservesBrowseRankingEvidence(t *testing.T) 
 			CatalogNumbers: []string{"ABC", ""},
 		}},
 	}
-	got, err := matchingDiscographyHeaders(catalog)
+	got, err := mbcatalog.DiscographyHeaders(catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +43,7 @@ func TestMatchingDiscographyHeadersPreservesBrowseRankingEvidence(t *testing.T) 
 func TestMatchingDiscographyHeadersRankPerFolder(t *testing.T) {
 	first := "12345678-1234-1234-1234-123456789abc"
 	second := "12345678-1234-1234-1234-123456789abd"
-	headers, err := matchingDiscographyHeaders(&persistence.ArtistDiscographySnapshot{
+	headers, err := mbcatalog.DiscographyHeaders(&persistence.ArtistDiscographySnapshot{
 		ReleaseKeys: []string{first, second},
 		ReleaseHints: []persistence.ArtistDiscographyReleaseHint{
 			{ReleaseID: first, Title: "First Album"},
@@ -89,7 +90,7 @@ func TestMatchingDiscographyHeadersRejectsIncompleteMembership(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := matchingDiscographyHeaders(&persistence.ArtistDiscographySnapshot{ReleaseKeys: tt.keys, ReleaseHints: tt.hints})
+			_, err := mbcatalog.DiscographyHeaders(&persistence.ArtistDiscographySnapshot{ReleaseKeys: tt.keys, ReleaseHints: tt.hints})
 			if !errors.Is(err, ErrMatchingLocalRecheckMusicBrainzIncomplete) {
 				t.Fatalf("error = %v, want incomplete", err)
 			}

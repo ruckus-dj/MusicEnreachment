@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -26,7 +27,7 @@ type editionAudit struct {
 
 func auditEdition(input persistence.RecoveryDiagnosticInput, release catalogdb.MatchingRelease, assignments []service.MatchingLayoutAssignment, edges []service.MatchingInput) (editionAudit, error) {
 	a := editionAudit{make(map[uuid.UUID]string), make(map[string]int)}
-	header, err := service.RecoveryLocalHeader(release.ProviderKey, release.Fields)
+	header, err := mbcatalog.RecoveryLocalHeader(release.ProviderKey, release.Fields)
 	if err != nil {
 		return editionAudit{}, err
 	}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -26,43 +27,6 @@ const (
 	matchingLocalRecheckFailureOutage     = "outage"
 	matchingLocalRecheckFailureIncomplete = "incomplete"
 )
-
-// MatchingLocalRecheckTargetWitness freezes the mutable comparison inputs that
-// are not part of the recheck row's due version. The incumbent snapshot itself
-// is write-once for a given row. A settlement whose witness no longer matches
-// leaves the obligation due for the next dispatch.
-type MatchingLocalRecheckTargetWitness struct {
-	Threshold     string `json:"threshold"`
-	LocalDigest   string `json:"local_digest"`
-	CaptureDigest string `json:"capture_digest"`
-}
-
-// MatchingLocalRecheckRetrievalResult is the bounded, accepted evidence handed
-// from the provider queue to the matching-local-recheck queue. The full provider
-// graph is never serialized: canonical lookup keys reconstruct it without HTTP,
-// while run-owned search scores preserve discovery inputs for scoring.
-type MatchingLocalRecheckRetrievalResult struct {
-	Recovery                     *recoveryDiscovery                                    `json:"recovery,omitempty"`
-	AlbumFirst                   []localAlbumFirstReceipt                              `json:"album_first,omitempty"`
-	Owner                        *MatchingLocalRecheckContinuationOwner                `json:"owner,omitempty"`
-	CanonicalDependencies        *persistence.MatchingCanonicalDependencies            `json:"canonical_dependencies,omitempty"`
-	CanonicalScoringDependencies *persistence.MatchingCanonicalDependencies            `json:"canonical_scoring_dependencies,omitempty"`
-	Evidence                     []persistence.MatchingProviderLayoutEvidence          `json:"evidence,omitempty"`
-	Shortlist                    []string                                              `json:"shortlist,omitempty"`
-	CacheKeys                    []string                                              `json:"cache_keys,omitempty"`
-	SearchKeys                   map[uuid.UUID]MatchingSearchKeys                      `json:"search_keys,omitempty"`
-	SearchScores                 map[string]map[string]persistence.MatchingSearchScore `json:"search_scores"`
-	NoResult                     bool                                                  `json:"no_result,omitempty"`
-	Reason                       string                                                `json:"reason,omitempty"`
-}
-
-// MatchingLocalRecheckContinuationOwner binds discovery to the exact target
-// whose provider retrieval produced it, including a definitive empty result.
-type MatchingLocalRecheckContinuationOwner struct {
-	RecheckID uuid.UUID                         `json:"recheck_id"`
-	Due       time.Time                         `json:"due"`
-	Target    MatchingLocalRecheckTargetWitness `json:"target"`
-}
 
 // matchingLocalRecheckRepository is the persistence boundary for the independent
 // due recheck. Settlement revalidates the exact target, the accepted provider
@@ -128,7 +92,7 @@ type matchingLocalRecheckPublicationPreparer interface {
 type matchingLocalRecheckMusicBrainzRetriever interface {
 	ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error)
 	RetrieveMatchingLocalRecheckMusicBrainzAtSource(context.Context, []persistence.IncomingGroupingCapture, float64, persistence.AutomaticFallbackProviderSource) (MatchingLocalRecheckMusicBrainzRetrieval, error)
-	ResumeMatchingLocalRecheckMusicBrainz(context.Context, persistence.AutomaticFallbackProviderSource, MatchingLocalRecheckRetrievalResult) (MatchingLocalRecheckMusicBrainzRetrieval, error)
+	ResumeMatchingLocalRecheckMusicBrainz(context.Context, persistence.AutomaticFallbackProviderSource, []persistence.IncomingGroupingCapture, MatchingLocalRecheckRetrievalResult) (MatchingLocalRecheckMusicBrainzRetrieval, error)
 }
 
 // MatchingLocalRecheckService advances due Local matching rechecks. The
@@ -214,7 +178,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, errMatchingLocalRecheckProviderChanged) {
+		if errors.Is(err, mbcatalog.ErrSourceChanged) {
 			return nil // The next dispatch captures the new configuration.
 		}
 		failure := matchingLocalRecheckFailureOutage
@@ -281,20 +245,14 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 	} else {
 		err = validateLocalRecheckContinuationOwner(target, result.Owner)
 	}
-	if err == nil && result.Recovery != nil {
-		err = validateRecoveryTarget(target.Captures, result.Recovery)
-	}
-	if err == nil && len(result.AlbumFirst) != 0 {
-		err = validateLocalAlbumFirstTarget(target.Captures, result.AlbumFirst)
-	}
 	if err == nil {
-		retrieval, err = service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, result)
+		retrieval, err = service.retriever.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, target.Captures, result)
 	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if errors.Is(err, errMatchingLocalRecheckProviderChanged) {
+		if errors.Is(err, mbcatalog.ErrSourceChanged) {
 			return nil // The next dispatch captures the new configuration.
 		}
 		delay := matchingLocalRecheckOutageDelay
@@ -308,7 +266,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 
 func validateLocalRecheckContinuationOwner(target *persistence.MatchingLocalRecheckTarget, owner *MatchingLocalRecheckContinuationOwner) error {
 	if owner == nil || owner.RecheckID == uuid.Nil || owner.RecheckID != target.ID ||
-		owner.Due.IsZero() || !owner.Due.Equal(target.Next) || !owner.Target.matches(target) {
+		owner.Due.IsZero() || !owner.Due.Equal(target.Next) || !owner.Target.Matches(target) {
 		return fmt.Errorf("%w: discovery continuation owner is missing or changed", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	}
 	return nil
@@ -487,17 +445,6 @@ func matchingLocalRecheckWitness(target persistence.MatchingLocalRecheckTarget) 
 		return MatchingLocalRecheckTargetWitness{}, err
 	}
 	return MatchingLocalRecheckTargetWitness{Threshold: threshold, LocalDigest: target.LocalDigest, CaptureDigest: target.CaptureDigest}, nil
-}
-
-// matches reports whether the comparison inputs still equal the witness that
-// produced the retrieved shortlist. A mismatch leaves the obligation untouched.
-func (witness MatchingLocalRecheckTargetWitness) matches(target *persistence.MatchingLocalRecheckTarget) bool {
-	if target == nil {
-		return false
-	}
-	threshold, err := persistence.CanonicalMatchingLayoutThreshold(target.Threshold)
-	return err == nil && witness.Threshold == threshold && witness.LocalDigest == target.LocalDigest &&
-		witness.CaptureDigest == target.CaptureDigest
 }
 
 func matchingLocalRecheckRetrievalResult(retrieval MatchingLocalRecheckMusicBrainzRetrieval) MatchingLocalRecheckRetrievalResult {

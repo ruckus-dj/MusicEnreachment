@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
@@ -18,12 +19,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
-// MatchingSearchKeys identify the exact cached search responses associated with
-// one source file. Scores are never borrowed from another file or candidate.
-type MatchingSearchKeys struct {
-	Release   string `json:"release"`
-	Recording string `json:"recording"`
-}
+type MatchingSearchKeys = mbcatalog.SearchKeys
 
 // MatchingAcoustIDKey scopes a fingerprint result to the exact candidate
 // recording that the provider matched.

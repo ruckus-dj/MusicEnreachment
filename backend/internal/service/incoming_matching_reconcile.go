@@ -4,12 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 var ErrIncomingMatchingReconciliationDeferred = errors.New("incoming matching reconciliation deferred")
@@ -84,20 +83,12 @@ func (service *IncomingMatchingReconciliation) admitFallback(ctx context.Context
 	if err != nil {
 		return fmt.Errorf("resolve fallback provider source: %w", err)
 	}
-	plan := policy.TypedFallbackQueryPlan{SchemaVersion: target.Plan.SchemaVersion, Stages: make([]policy.TypedFallbackQueryStage, len(target.Plan.Stages))}
-	for i, stage := range target.Plan.Stages {
-		plan.Stages[i] = policy.TypedFallbackQueryStage{Kind: stage.Kind, Query: stage.Query, Offset: stage.Offset, Limit: stage.Limit}
-	}
+	plan := target.Plan
 	var provider persistence.MatchingProviderRequest
 	stage := "waiting_policy"
 	if len(plan.Stages) > 0 {
 		first := plan.Stages[0]
-		providerKind, _, supported := policy.ProviderKindForFallbackStage(first.Kind)
-		if !supported {
-			return fmt.Errorf("unsupported fallback query stage %q", first.Kind)
-		}
-		kind := strings.TrimPrefix(providerKind, "provider_")
-		operation, err := service.providers.PrepareOperation(ctx, kind, first.Query, first.Offset, first.Limit, false)
+		operation, err := mbcatalog.PrepareStage(ctx, service.providers, first)
 		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
 			return ErrIncomingMatchingReconciliationDeferred
 		}

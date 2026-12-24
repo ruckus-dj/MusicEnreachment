@@ -189,6 +189,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	const releaseMBID = "44444444-4444-4444-8444-444444444444"
 	var healthy atomic.Bool
 	var initialOutageRequests atomic.Int64
+	var recordingLookups atomic.Int64
 	var recheckPhase atomic.Bool
 	recheckEntered := make(chan struct{})
 	var recheckEnteredOnce sync.Once
@@ -233,6 +234,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[],"relations":[]}`, artistMBID)
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
+		case "/ws/2/recording/66666666-6666-4666-8666-666666666666":
+			recordingLookups.Add(1)
+			_, _ = fmt.Fprintf(w, `{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"releases":[]}`, artistMBID)
 		case "/ws/2/release/" + releaseMBID:
 			relations := ""
 			if !recheckPhase.Load() {
@@ -668,6 +672,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		verifyMatchingLocalRecheckHandoffRedelivery(t, ctx, fixture, runner, publications, client, recheckID, server.Config.Handler)
 	default:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
+	}
+	if mode == localRecheckProviderHealthy && recordingLookups.Load() != 1 {
+		t.Fatalf("cold recheck fetched %d direct recording cards, want one", recordingLookups.Load())
 	}
 	if scenario == "same position" && mode == localRecheckProviderHealthy {
 		response, err := fetch.CachedResponse(ctx, "release-lookup:"+releaseMBID)

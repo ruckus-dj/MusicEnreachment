@@ -6,19 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 const matchingCatalogPageSize = 100
 
-var ErrInvalidMatchingAcquisitionResponse = errors.New("invalid accepted matching acquisition response")
+var ErrInvalidMatchingAcquisitionResponse = mbcatalog.ErrInvalidResponse
 
 // ErrMatchingAcquisitionProviderFailed fences the parent matching run when a
 // provider child registered to it settled with a terminal failure. The parent
@@ -177,129 +177,13 @@ func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Conte
 	return acquisition.advanceCatalogPage(ctx, snapshot, runID, attempt, riverJobID, claim)
 }
 
-// fallbackSearchReleaseKeys validates the search envelope and returns every
-// distinct release identity, not merely the number of recording hits.
-func fallbackSearchReleaseKeys(kind string, payload json.RawMessage) ([]string, error) {
-	if len(payload) == 0 {
-		return nil, fmt.Errorf("payload is missing")
-	}
-	var envelope struct {
-		Count      *int `json:"count"`
-		Offset     *int `json:"offset"`
-		Recordings *[]struct {
-			ID       string `json:"id"`
-			Releases *[]struct {
-				ID string `json:"id"`
-			} `json:"releases"`
-		} `json:"recordings"`
-		Releases *[]struct {
-			ID string `json:"id"`
-		} `json:"releases"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil || envelope.Count == nil || envelope.Offset == nil || *envelope.Count < 0 || *envelope.Offset != 0 {
-		return nil, fmt.Errorf("search envelope is malformed")
-	}
-	ids := make(map[string]struct{})
-	add := func(value string) error {
-		id, err := canonicalMBID(value)
-		if err != nil {
-			return fmt.Errorf("search result contains an invalid MBID")
-		}
-		ids[id] = struct{}{}
-		return nil
-	}
-	switch kind {
-	case "provider_release_search":
-		if envelope.Releases == nil || len(*envelope.Releases) > 10 || *envelope.Count < len(*envelope.Releases) {
-			return nil, fmt.Errorf("release search result list is invalid")
-		}
-		for _, hit := range *envelope.Releases {
-			if err := add(hit.ID); err != nil {
-				return nil, err
-			}
-		}
-	case "provider_recording_search":
-		if envelope.Recordings == nil || len(*envelope.Recordings) > 10 || *envelope.Count < len(*envelope.Recordings) {
-			return nil, fmt.Errorf("recording search result list is invalid")
-		}
-		for _, hit := range *envelope.Recordings {
-			if _, err := canonicalMBID(hit.ID); err != nil {
-				return nil, fmt.Errorf("recording result identity is invalid")
-			}
-			if hit.Releases == nil {
-				return nil, fmt.Errorf("recording release list is missing")
-			}
-			for _, release := range *hit.Releases {
-				if err := add(release.ID); err != nil {
-					return nil, err
-				}
-			}
-		}
-	default:
-		return nil, fmt.Errorf("unsupported search operation")
-	}
-	result := make([]string, 0, len(ids))
-	for id := range ids {
-		result = append(result, id)
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
 func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx context.Context, snapshot persistence.MatchingAcquisitionSnapshot, runID uuid.UUID, attempt int, riverJobID int64, claim persistence.MatchingDeliveryClaim) (bool, bool, error) {
-	var phaseInput struct {
-		ReleaseIDs            []string                                   `json:"release_ids"`
-		CanonicalMode         string                                     `json:"canonical_mode"`
-		CanonicalDependencies *persistence.MatchingCanonicalDependencies `json:"canonical_dependencies"`
-		RankedReleaseIDs      []string                                   `json:"ranked_release_ids"`
+	provider := mbcatalog.Catalog{Artist: &mbcatalog.ArtistHydration{Input: snapshot.Input, Output: snapshot.Output, RunID: runID, Read: acquisition.acceptedArtistResponse}}
+	candidates, err := runCatalog(ctx, provider, snapshot.Intent.CapturedMembers, domain.CacheOnly)
+	if err != nil {
+		return false, true, err
 	}
-	var phaseOutput persistence.MatchingArtistHydrationOutput
-	if json.Unmarshal(snapshot.Input, &phaseInput) != nil || json.Unmarshal(snapshot.Output, &phaseOutput) != nil {
-		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
-	}
-	if phaseInput.CanonicalMode != "canonical_artist_v1" || phaseOutput.CanonicalMode != phaseInput.CanonicalMode ||
-		phaseInput.CanonicalDependencies == nil || len(phaseInput.ReleaseIDs) != 0 ||
-		phaseOutput.RecordingLookups != nil {
-		return false, true, fmt.Errorf("unsupported or invalid canonical release hydration manifest")
-	}
-	phaseInput.ReleaseIDs = append([]string(nil), phaseInput.RankedReleaseIDs...)
-	sort.Strings(phaseInput.ReleaseIDs)
-	if len(phaseInput.ReleaseIDs) == 0 || len(phaseInput.ReleaseIDs) > 10 || len(phaseInput.ReleaseIDs) != len(phaseOutput.Lookups) {
-		return false, true, fmt.Errorf("saved matching release hydration manifest is invalid")
-	}
-	releases := make([]catalogdb.MatchingRelease, 0, len(phaseOutput.Lookups))
-	provenance := make([]matchingArtistReleaseReceipt, 0, len(phaseOutput.Lookups))
-	for index, lookup := range phaseOutput.Lookups {
-		id, err := canonicalMBID(lookup.ReleaseID)
-		if err != nil || id == uuid.Nil.String() || id != lookup.ReleaseID || id != phaseInput.ReleaseIDs[index] ||
-			(index > 0 && phaseInput.ReleaseIDs[index-1] == id) || lookup.RequestID == uuid.Nil || lookup.CacheKey != "release-lookup:"+id {
-			return false, true, fmt.Errorf("saved matching release lookup descriptor is invalid")
-		}
-		response, err := acquisition.acceptedArtistResponse(ctx, runID, lookup.RequestID, "provider_release_lookup", lookup.CacheKey)
-		if err != nil {
-			return false, true, err
-		}
-		if err := musicbrainz.ValidateLookupPayload("release", id, response.Payload); err != nil {
-			return false, true, fmt.Errorf("accepted selected release response is malformed: %w", ErrInvalidMatchingAcquisitionResponse)
-		}
-		if _, err := canonicalSelectedReleaseDependencies(id, response); err != nil {
-			return false, true, err
-		}
-		found := false
-		for _, ref := range phaseInput.CanonicalDependencies.Entities {
-			if ref.Kind == "release" && ref.MBID == id && !ref.Absent && ref.ContentRevision > 0 {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false, true, fmt.Errorf("canonical release header reference is missing")
-		}
-		releases = append(releases, response.Projection.Releases[0])
-		payloadDigest := sha256.Sum256(response.Payload)
-		provenance = append(provenance, matchingArtistReleaseReceipt{RequestID: lookup.RequestID, CacheKey: lookup.CacheKey, PayloadSHA: fmt.Sprintf("%x", payloadDigest[:])})
-	}
-	required, err := persistence.MatchingRequiredRecordingIDs(releases)
+	required, err := persistence.MatchingRequiredRecordingIDs(candidates.Snapshot.Releases)
 	if err != nil {
 		return false, true, fmt.Errorf("selected release recording identities are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
@@ -307,11 +191,11 @@ func (acquisition *MatchingAcquisitionService) hydrateArtistRecordings(ctx conte
 	if !ok {
 		return false, true, fmt.Errorf("matching artist recording cards reader is unavailable")
 	}
-	_, missing, err := reader.ReadMatchingRequiredRecordingCards(ctx, phaseInput.CanonicalDependencies.Scope, required)
+	_, missing, err := reader.ReadMatchingRequiredRecordingCards(ctx, candidates.CanonicalDependencies.Scope, required)
 	if err != nil {
 		return false, true, err
 	}
-	return acquisition.startArtistRecordingHydration(ctx, snapshot, runID, attempt, riverJobID, claim, phaseOutput, provenance, missing)
+	return acquisition.startArtistRecordingHydration(ctx, snapshot, runID, attempt, riverJobID, claim, candidates.Hydration, candidates.Receipts, missing)
 }
 
 // acceptedArtistResponse reads one immutable accepted response by its durable
@@ -355,19 +239,11 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 	if err != nil {
 		return false, true, err
 	}
-	var page struct {
-		Artists *[]json.RawMessage `json:"artists"`
+	artistID, err := mbcatalog.TopArtist(response.Payload)
+	if err != nil {
+		return false, true, fmt.Errorf("%w: %w", ErrInvalidMatchingAcquisitionResponse, err)
 	}
-	if err := json.Unmarshal(response.Payload, &page); err != nil {
-		return false, true, fmt.Errorf("accepted artist search payload is invalid: %w: %v", ErrInvalidMatchingAcquisitionResponse, err)
-	}
-	if page.Artists == nil {
-		return false, true, fmt.Errorf("accepted artist search payload is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
-	}
-	if len(*page.Artists) == 0 {
-		if !policy.EmptyInitialArtistPage(response.Payload) {
-			return false, true, fmt.Errorf("%w: inconsistent empty artist search page", ErrInvalidMatchingAcquisitionResponse)
-		}
+	if artistID == "" {
 		input := json.RawMessage(initial.Input)
 		output, _ := json.Marshal(map[string]string{"state": "waiting_policy", "reason": "artist_search_no_results"})
 		phase := acquisitionPhase(snapshot.Revision+1, "waiting_policy", input, output, initial.OperationID, initial.CacheKey, response.Payload)
@@ -376,16 +252,6 @@ func (acquisition *MatchingAcquisitionService) startArtistBrowse(ctx context.Con
 	}
 	if recoveryVersion != 0 {
 		return false, true, ErrMatchingAcquisitionReceiptMissing
-	}
-	var top struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal((*page.Artists)[0], &top); err != nil {
-		return false, true, fmt.Errorf("accepted artist search top result is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
-	}
-	artistID, err := canonicalMBID(top.ID)
-	if err != nil {
-		return false, true, fmt.Errorf("accepted artist search top result is invalid: %w: %v", ErrInvalidMatchingAcquisitionResponse, err)
 	}
 	child, err := acquisition.providers.PrepareOperation(ctx, "artist_lookup", artistID, 0, 0, false)
 	if err != nil {
@@ -412,7 +278,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 	if err := json.Unmarshal(snapshot.Output, &cursor); err != nil {
 		return false, true, fmt.Errorf("decode artist card cursor: %w", err)
 	}
-	id, err := canonicalMBID(cursor.ArtistMBID)
+	id, err := mbcatalog.CanonicalMBID(cursor.ArtistMBID)
 	if err != nil || id != cursor.ArtistMBID || cursor.CanonicalMode != "canonical_artist_v1" || cursor.RequestID == uuid.Nil || cursor.CacheKey != "artist-lookup:"+id {
 		return false, true, fmt.Errorf("artist card cursor is invalid")
 	}
@@ -443,7 +309,7 @@ func (acquisition *MatchingAcquisitionService) advanceArtistCard(ctx context.Con
 	if err != nil {
 		return false, true, err
 	}
-	if !available || fit < 0.70 {
+	if !available || fit < mbcatalog.ArtistFitMinimum {
 		output, _ := json.Marshal(map[string]string{"state": "waiting_policy", "reason": "artist_not_fit"})
 		changed, err := acquisition.repository.ParkMatchingAcquisitionForDelivery(ctx, runID, attempt, riverJobID, claim, snapshot.Revision,
 			acquisitionPhase(snapshot.Revision+1, "waiting_policy", snapshot.Input, output, cursor.RequestID, cursor.CacheKey, response.Payload))
@@ -497,20 +363,20 @@ func (acquisition *MatchingAcquisitionService) artistRetrievalCapture(ctx contex
 
 func parseMatchingDiscography(payload []byte, artistID string) (*persistence.ArtistDiscographySnapshot, map[string]MatchingRetrievalCandidate, error) {
 	var catalog persistence.ArtistDiscographySnapshot
-	canonical, err := canonicalMBID(artistID)
+	canonical, err := mbcatalog.CanonicalMBID(artistID)
 	if err != nil || canonical != artistID || json.Unmarshal(payload, &catalog) != nil ||
 		catalog.Key.ArtistMBID != artistID || catalog.Key.ProviderSourceID == uuid.Nil ||
 		catalog.Key.ConfigurationIdentity == "" || catalog.ContentRevision <= 0 || catalog.LastVerifiedAt.IsZero() ||
 		catalog.ReleaseKeys == nil || catalog.ReleaseHints == nil || len(catalog.ReleaseKeys) != len(catalog.ReleaseHints) {
 		return nil, nil, fmt.Errorf("accepted artist discography is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
-	headers, err := matchingDiscographyHeaders(&catalog)
+	headers, err := mbcatalog.DiscographyHeaders(&catalog)
 	if err != nil {
 		return nil, nil, fmt.Errorf("accepted artist discography hints are invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 	}
 	candidates := make(map[string]MatchingRetrievalCandidate, len(headers))
 	for i, header := range headers {
-		id, err := canonicalMBID(catalog.ReleaseKeys[i])
+		id, err := mbcatalog.CanonicalMBID(catalog.ReleaseKeys[i])
 		if err != nil || id != catalog.ReleaseKeys[i] || catalog.ReleaseHints[i].ReleaseID != id {
 			return nil, nil, fmt.Errorf("accepted artist discography membership is invalid: %w", ErrInvalidMatchingAcquisitionResponse)
 		}
@@ -585,16 +451,8 @@ func acquisitionPhase(revision int64, phase string, input, output []byte, reques
 	return persistence.MatchingAcquisitionPhase{Revision: revision, Phase: phase, Input: input, Output: output, ResponseProvenance: provenance}
 }
 
-func canonicalMBID(value string) (string, error) {
-	parsed, err := uuid.Parse(strings.TrimSpace(value))
-	if err != nil {
-		return "", err
-	}
-	return strings.ToLower(parsed.String()), nil
-}
-
 func canonicalArtistCursor(artist string, offset int) error {
-	if _, err := canonicalMBID(artist); err != nil || offset < 0 {
+	if _, err := mbcatalog.CanonicalMBID(artist); err != nil || offset < 0 {
 		return fmt.Errorf("invalid artist cursor")
 	}
 	return nil

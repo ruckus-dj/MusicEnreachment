@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -25,7 +26,7 @@ var ErrMusicBrainzMetadataCooling = errors.New("MusicBrainz metadata refresh is 
 
 // ErrInvalidArtistDiscographyEvidence identifies a structurally incomplete
 // browse, as distinct from transport and configuration failures.
-var ErrInvalidArtistDiscographyEvidence = errors.New("invalid artist discography evidence")
+var ErrInvalidArtistDiscographyEvidence = mbcatalog.ErrInvalidArtistDiscographyEvidence
 var errArtistDiscographyYield = errors.New("artist discography yielded to pending provider work")
 
 // ProviderFetchService performs only caller-requested MusicBrainz network
@@ -1169,9 +1170,9 @@ func (service *ProviderFetchService) EnsureArtistDiscographySnapshot(ctx context
 	return service.ensureArtistDiscographySnapshot(ctx, artistMBID, true)
 }
 
-// EnsureArtistDiscographySnapshotForSource refuses to follow a configuration
+// ensureCatalogDiscography refuses to follow a configuration
 // change after the caller has pinned its provider source.
-func (service *ProviderFetchService) EnsureArtistDiscographySnapshotForSource(ctx context.Context, key persistence.ArtistDiscographyKey) (*persistence.ArtistDiscographySnapshot, error) {
+func (service *ProviderFetchService) ensureCatalogDiscography(ctx context.Context, key persistence.ArtistDiscographyKey, force bool) (*persistence.ArtistDiscographySnapshot, error) {
 	config, err := service.registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
@@ -1190,7 +1191,10 @@ func (service *ProviderFetchService) EnsureArtistDiscographySnapshotForSource(ct
 	if !validProviderMBID(artistID) {
 		return nil, errors.New("invalid MusicBrainz artist id")
 	}
-	return service.ensureArtistDiscographySnapshotForConfig(ctx, config, source, artistID, true)
+	if !force {
+		return service.ensureArtistDiscographySnapshotForConfig(ctx, config, source, artistID, true)
+	}
+	return service.readDiscographySnapshot(ctx, config, source, artistID, true, true)
 }
 
 func (service *ProviderFetchService) ensureArtistDiscographySnapshot(ctx context.Context, artistMBID string, wait bool) (*persistence.ArtistDiscographySnapshot, error) {
@@ -1213,12 +1217,20 @@ func (service *ProviderFetchService) ensureArtistDiscographySnapshot(ctx context
 }
 
 func (service *ProviderFetchService) ensureArtistDiscographySnapshotForConfig(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, wait bool) (*persistence.ArtistDiscographySnapshot, error) {
+	return service.readDiscographySnapshot(ctx, config, source, artistID, wait, false)
+}
+
+func (service *ProviderFetchService) readDiscographySnapshot(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, wait bool, force bool) (*persistence.ArtistDiscographySnapshot, error) {
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artistID}
 	deadline := time.NewTimer(30 * time.Second)
 	defer deadline.Stop()
 	var err error
 	for {
-		err = service.ensureArtistDiscographyForConfig(ctx, config, source, artistID, nil)
+		if force {
+			err = service.loadDiscography(ctx, config, source, artistID, nil, false, true)
+		} else {
+			err = service.ensureArtistDiscographyForConfig(ctx, config, source, artistID, nil)
+		}
 		if !errors.Is(err, persistence.ErrArtistDiscographyBusy) || !wait {
 			break
 		}
@@ -1253,12 +1265,18 @@ func (service *ProviderFetchService) ensureArtistDiscographyForConfig(ctx contex
 }
 
 func (service *ProviderFetchService) ensureArtistDiscographyForConfigTTL(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, owner *persistence.ArtistDiscographyOwner, ttlRefresh bool) error {
+	return service.loadDiscography(ctx, config, source, artistID, owner, ttlRefresh, false)
+}
+
+func (service *ProviderFetchService) loadDiscography(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, owner *persistence.ArtistDiscographyOwner, ttlRefresh bool, force bool) error {
 	if owner == nil {
 		owner = &persistence.ArtistDiscographyOwner{Inline: uuid.New()}
 	}
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artistID}
 	var verifiedAfter time.Time
-	if ttlRefresh {
+	if force {
+		verifiedAfter = service.now().Add(time.Nanosecond)
+	} else if ttlRefresh {
 		hours, err := service.registry.GetMusicBrainzMetadataTTLHours(ctx)
 		if err != nil {
 			return err
@@ -1831,8 +1849,5 @@ func isDiscoveryKey(key string) bool {
 }
 
 func musicBrainzEndpoint(config settings.MusicBrainzConfig) string {
-	if config.Mode == "self-hosted" {
-		return persistence.NormalizeMusicBrainzEndpoint(musicbrainz.APIEndpoint(config.BaseURL))
-	}
-	return musicbrainz.OfficialEndpoint
+	return mbcatalog.Endpoint(config)
 }

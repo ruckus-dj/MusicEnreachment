@@ -6,6 +6,9 @@ import (
 	"strings"
 	"testing"
 
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
@@ -38,18 +41,28 @@ func TestFallbackSearchReleaseKeysExpandsReleaseUnion(t *testing.T) {
 	if !ok || kind != "provider_recording_search" {
 		t.Fatalf("ISRC recovery planned %q instead of a recording search", kind)
 	}
-	ids, err := fallbackSearchReleaseKeys(kind, payload)
+	ids, err := persistence.FallbackSearchReleaseIDs(kind, payload)
 	if err != nil {
-		t.Fatalf("fallbackSearchReleaseKeys() error = %v", err)
+		t.Fatalf("persistence.FallbackSearchReleaseIDs() error = %v", err)
 	}
 	if len(ids) != 12 {
 		t.Fatalf("got %d distinct release IDs, want 12: %v", len(ids), ids)
+	}
+	headers, err := mbcatalog.RecoveryRecordingHeaders(musicbrainz.SearchResult{Raw: payload})
+	if err != nil || len(headers) != len(ids) {
+		t.Fatalf("recovery expanded %d of %d releases: %v", len(headers), len(ids), err)
+	}
+	for i, id := range ids {
+		want := fmt.Sprintf("22222222-2222-4222-8222-22222222%04x", 0x10+i)
+		if id != want || headers[i].ID != want {
+			t.Fatalf("release %d: fallback %q, recovery %q, want %q", i, id, headers[i].ID, want)
+		}
 	}
 }
 
 func TestFallbackSearchReleaseKeysRejectsMalformedRecordingMBID(t *testing.T) {
 	payload := json.RawMessage(`{"count":1,"offset":0,"recordings":[{"id":"not-a-uuid","releases":[]}]}`)
-	if _, err := fallbackSearchReleaseKeys("provider_recording_search", payload); err == nil {
-		t.Fatal("fallbackSearchReleaseKeys() accepted malformed recording MBID")
+	if _, err := persistence.FallbackSearchReleaseIDs("provider_recording_search", payload); err == nil {
+		t.Fatal("persistence.FallbackSearchReleaseIDs() accepted malformed recording MBID")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -117,7 +118,7 @@ func (p *liveProbe) albums(stage policy.RecoveryStage) ([]service.MatchingReleas
 			if outcome == policy.RecoveryEmpty {
 				p.stats.VariantHits++
 			}
-			return service.RecoveryReleaseHeaders(page.Items)
+			return mbcatalog.RecoveryReleaseHeaders(page.Items)
 		}
 		if outcome == policy.RecoveryEmpty {
 			return nil, nil

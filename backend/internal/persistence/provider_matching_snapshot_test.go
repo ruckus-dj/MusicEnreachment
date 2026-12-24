@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -9,6 +10,23 @@ import (
 )
 
 func TestAcceptedProjectionRevisionIgnoresMutableResponseCacheMetadata(t *testing.T) {
+	t.Run("search scores distinguish zero from missing", func(t *testing.T) {
+		scores, err := cachedMatchingSearchScores([]byte(`{"recordings":[{"id":"a","score":0},{"id":"b"},{"id":"c","score":91}]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]MatchingSearchScore{
+			"a": {Value: 0, Present: true},
+			"b": {},
+			"c": {Value: 91, Present: true},
+		}
+		if !reflect.DeepEqual(scores, want) {
+			t.Fatalf("scores = %#v, want %#v", scores, want)
+		}
+		if _, err := cachedMatchingSearchScores([]byte(`{"recordings":[{"id":"a","score":101}]}`)); err == nil {
+			t.Fatal("expected invalid score to fail")
+		}
+	})
 	revision := "response-revision"
 	fetchedAt := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	base := &ProviderCachedResponse{
