@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -112,6 +113,8 @@ type firstPublicationLinkedProviderArtist struct {
 	ID            uuid.UUID
 	MBID          *string
 	LocalArtistID *uuid.UUID
+	localMetadata json.RawMessage
+	localRevision int64
 	Genres        []librarymetadata.GenreReference
 }
 
@@ -600,6 +603,27 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 			field := librarymetadata.FieldValue{State: librarymetadata.StateValue, Value: localProvider.Release, Authority: librarymetadata.AuthorityAutomatic, Provenance: librarymetadata.Provenance{Kind: librarymetadata.ProvenanceProvider}}
 			return setFirstPublicationGenres(result, localProvider.Release, librarymetadata.ScopeRelease, &field, false)
 		}
+		// Include missing owners in freshness checks, but apply their edits in credit order.
+		for i := range localProvider.Artists {
+			credit := &localProvider.Artists[i]
+			if credit.LocalArtistID == nil || slices.ContainsFunc(result.GenreArtists, func(artist FirstPublicationGenreArtist) bool {
+				return artist.ArtistID == *credit.LocalArtistID
+			}) {
+				continue
+			}
+			envelope, err := decodeFirstPublicationEnvelopeValue(credit.localMetadata, librarymetadata.ScopeArtist)
+			if err != nil {
+				return err
+			}
+			owner := FirstPublicationGenreArtist{
+				ArtistID: *credit.LocalArtistID, CreditPosition: i,
+				MetadataRevision: credit.localRevision, Metadata: envelope.ForPublication(),
+			}
+			result.GenreArtists = append(result.GenreArtists, owner)
+			if owner.MetadataRevision > 0 {
+				result.ArtistMetadataRevisions[owner.ArtistID.String()] = owner.MetadataRevision
+			}
+		}
 		result.GenreArtistDigest, err = firstPublicationGenreArtistDigest(result.GenreArtists)
 		if err != nil {
 			return fmt.Errorf("digest first publication recording artist genres: %w", err)
@@ -809,10 +833,14 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 			ProviderKey   string          `bun:"provider_key"`
 			Metadata      json.RawMessage `bun:"metadata,type:jsonb"`
 			LocalArtistID *uuid.UUID      `bun:"local_artist_id,type:uuid"`
+			LocalMetadata json.RawMessage `bun:"local_metadata,type:jsonb"`
+			LocalRevision int64           `bun:"local_revision"`
 		}
-		query := `SELECT a.id,a.provider_id,a.provider_key,a.metadata,b.local_artist_id
+		query := `SELECT a.id,a.provider_id,a.provider_key,a.metadata,b.local_artist_id,
+				l.metadata AS local_metadata,l.metadata_revision AS local_revision
 			FROM provider_artist a
 			LEFT JOIN provider_local_artist b ON b.provider_id=a.provider_id AND b.provider_artist_id=a.id
+			LEFT JOIN local_artist l ON l.id=b.local_artist_id
 			WHERE a.id=?`
 		if err := tx.NewRaw(query, artistID).Scan(ctx, &artist); err != nil {
 			return nil, nil, fmt.Errorf("read linked recording artist: %w", err)
@@ -837,7 +865,10 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 		if err != nil {
 			return nil, nil, fmt.Errorf("read linked recording artist genres: %w", err)
 		}
-		linkedArtist := firstPublicationLinkedProviderArtist{ID: artist.ID, LocalArtistID: artist.LocalArtistID, Genres: artistGenres}
+		linkedArtist := firstPublicationLinkedProviderArtist{
+			ID: artist.ID, LocalArtistID: artist.LocalArtistID, Genres: artistGenres,
+			localMetadata: artist.LocalMetadata, localRevision: artist.LocalRevision,
+		}
 		if artistProviderCode == "musicbrainz" {
 			if mbid, parseErr := uuid.Parse(artist.ProviderKey); parseErr == nil && mbid != uuid.Nil {
 				value := mbid.String()
@@ -900,19 +931,12 @@ func firstPublicationProviderMetadataGenres(metadata json.RawMessage) ([]library
 }
 
 func firstPublicationLinkedProviderArtistGenreUnion(artists []FirstPublicationGenreArtist, providerArtists []firstPublicationLinkedProviderArtist) ([]librarymetadata.GenreReference, bool, error) {
-	genresByLocalArtistID := make(map[uuid.UUID][]librarymetadata.GenreReference, len(providerArtists))
-	genresByMBID := make(map[string][]librarymetadata.GenreReference, len(providerArtists))
-	for _, artist := range providerArtists {
-		if artist.LocalArtistID != nil {
-			genresByLocalArtistID[*artist.LocalArtistID] = artist.Genres
-		}
-		if artist.MBID != nil {
-			genresByMBID[strings.ToLower(*artist.MBID)] = artist.Genres
-		}
+	owners := make(map[uuid.UUID]librarymetadata.FieldValue, len(artists))
+	for _, artist := range artists {
+		owners[artist.ArtistID] = artist.Metadata.Desired["genre"]
 	}
 	var genres []librarymetadata.GenreReference
 	seenGenres := make(map[string]struct{})
-	seenProviderArtists := make(map[uuid.UUID]struct{})
 	appendGenres := func(values []librarymetadata.GenreReference) {
 		for _, genre := range values {
 			id, err := uuid.Parse(genre.ID)
@@ -928,50 +952,43 @@ func firstPublicationLinkedProviderArtistGenreUnion(artists []FirstPublicationGe
 		}
 	}
 	explicitEmpty := false
-	for _, artist := range artists {
-		var providerGenres []librarymetadata.GenreReference
-		matched := false
-		if values, exists := genresByLocalArtistID[artist.ArtistID]; exists {
-			providerGenres = values
-			matched = true
-			for _, providerArtist := range providerArtists {
-				if providerArtist.LocalArtistID != nil && *providerArtist.LocalArtistID == artist.ArtistID {
-					seenProviderArtists[providerArtist.ID] = struct{}{}
-				}
-			}
-		}
-		if !matched && artist.MBID != nil {
-			key := strings.ToLower(*artist.MBID)
-			if values, exists := genresByMBID[key]; exists {
-				providerGenres = values
-				matched = true
-				for _, providerArtist := range providerArtists {
-					if providerArtist.MBID != nil && strings.EqualFold(*providerArtist.MBID, key) {
-						seenProviderArtists[providerArtist.ID] = struct{}{}
-					}
-				}
-			}
-		}
-		field, exists := artist.Metadata.Desired["genre"]
-		if exists && field.State == librarymetadata.StateExplicitEmpty {
+	appendArtist := func(field librarymetadata.FieldValue, providerGenres []librarymetadata.GenreReference) error {
+		switch field.State {
+		case librarymetadata.StateExplicitEmpty:
 			explicitEmpty = true
-			continue
-		}
-		if exists && field.State == librarymetadata.StateValue {
+			return nil
+		case librarymetadata.StateValue:
 			localGenres, err := genreReferencesFromField(field)
 			if err != nil {
-				return nil, false, err
+				return err
 			}
 			if len(localGenres) != 0 {
-				appendGenres(localGenres)
-				continue
+				providerGenres = localGenres
 			}
 		}
 		appendGenres(providerGenres)
+		return nil
 	}
-	for _, artist := range providerArtists {
-		if _, seen := seenProviderArtists[artist.ID]; !seen {
-			appendGenres(artist.Genres)
+	// Follow the accepted credit order, then retain edits from materialized-only artists.
+	for _, credit := range providerArtists {
+		var field librarymetadata.FieldValue
+		if credit.LocalArtistID != nil {
+			field = owners[*credit.LocalArtistID]
+		}
+		if err := appendArtist(field, credit.Genres); err != nil {
+			return nil, false, err
+		}
+	}
+	for _, credit := range providerArtists {
+		if credit.LocalArtistID != nil {
+			delete(owners, *credit.LocalArtistID)
+		}
+	}
+	for _, artist := range artists {
+		if field, ok := owners[artist.ArtistID]; ok {
+			if err := appendArtist(field, nil); err != nil {
+				return nil, false, err
+			}
 		}
 	}
 	return genres, explicitEmpty && len(genres) == 0, nil

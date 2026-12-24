@@ -818,7 +818,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 		recordingID, fixture.source).Scan(ctx, &registryTitle, &acceptedTitle); err != nil || registryTitle != "Other source" || acceptedTitle != "Fixture Track" {
 		t.Fatalf("registry title=%q, configured source title=%q, err=%v", registryTitle, acceptedTitle, err)
 	}
-	checkPreview := func(name, title string, genres ...string) {
+	checkPreview := func(name, title string, genres ...string) service.FirstPublicationPreview {
 		t.Helper()
 		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
 		if err != nil {
@@ -839,23 +839,66 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 			if len(got["TITLE"]) != 0 || !strings.Contains(strings.Join(plan.Blockers, " "), "desired tags are incomplete") {
 				t.Errorf("unconfirmed TITLE=%q, blockers=%v", got["TITLE"], plan.Blockers)
 			}
-			return
+			return plan
 		}
 		if !slices.Equal(got["TITLE"], []string{title}) || !slices.Equal(got["GENRE"], genres) {
 			t.Errorf("%s: TITLE=%q GENRE=%q, want %q %q, blockers=%v", name, got["TITLE"], got["GENRE"], title, genres, plan.Blockers)
 		}
+		return plan
 	}
 	checkPreview("position override", titleOverride, "Artist Genre")
 
-	edit, err := library.ReadMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, owner)
-	if err != nil {
-		t.Fatal(err)
+	setGenre := func(id uuid.UUID, name string) {
+		t.Helper()
+		edit, err := library.ReadMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		field := librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+		if name != "" {
+			genres := []librarymetadata.GenreReference{{ID: uuid.NewString(), SourceName: name, Name: name}}
+			field = librarymetadata.ManualFieldValue(librarymetadata.StateValue, genres, true)
+		}
+		edit.Envelope.Desired["genre"] = field
+		if _, err := library.UpdateMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, id, edit.Revision, edit.Envelope, nil); err != nil {
+			t.Fatal(err)
+		}
 	}
-	edit.Envelope.Desired["genre"] = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
-	if _, err := library.UpdateMetadata(ctx, librarymetadata.ScopeArtist, uuid.Nil, owner, edit.Revision, edit.Envelope, nil); err != nil {
-		t.Fatal(err)
-	}
+	setGenre(owner, "")
 	checkPreview("artist clear", titleOverride)
+
+	// Only the materialized credit changes. The accepted credit still binds to owner.
+	replacement := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?, 'Replacement')`, replacement); err != nil {
+		t.Fatal(err)
+	}
+	replaceCredit := func(from, to uuid.UUID) {
+		t.Helper()
+		var changed uuid.UUID
+		if err := db.NewRaw(`UPDATE recording_artist SET artist_id=? WHERE artist_id=?
+			AND recording_id=(SELECT recording_id FROM release_track WHERE id=?) RETURNING artist_id`,
+			to, from, positionID).Scan(ctx, &changed); err != nil || changed != to {
+			t.Fatalf("replace recording artist: %v, %v", changed, err)
+		}
+	}
+	replaceCredit(owner, replacement)
+	checkPreview("accepted artist clear", titleOverride)
+	setGenre(owner, "Manual Genre")
+	before := checkPreview("accepted artist override", titleOverride, "Manual Genre")
+	var revision int64
+	if err := db.NewRaw(`UPDATE local_artist SET metadata_revision=metadata_revision+1 WHERE id=? RETURNING metadata_revision`, owner).Scan(ctx, &revision); err != nil {
+		t.Fatal(err)
+	}
+	after := checkPreview("accepted artist revision", titleOverride, "Manual Genre")
+	artistKey := "artist:" + owner.String()
+	if before.MetadataRevisions[artistKey] != revision-1 || after.MetadataRevisions[artistKey] != revision || before.ContextDigest == after.ContextDigest {
+		t.Errorf("accepted artist revision %d -> %d, want %d -> %d and a stale preview",
+			before.MetadataRevisions[artistKey], after.MetadataRevisions[artistKey], revision-1, revision)
+	}
+	setGenre(owner, "")
+	setGenre(replacement, "Other Genre")
+	checkPreview("artist clear preserves other genres", titleOverride, "Other Genre")
+	replaceCredit(replacement, owner)
 
 	updated.Tracks[1].TitleOverride = nil
 	if _, err := catalog.Update(ctx, "release", created.ID, service.LocalProviderItem{Title: updated.Title, ReleaseGroupTitle: updated.ReleaseGroupTitle, Credits: updated.Credits, Tracks: updated.Tracks}); err != nil {
@@ -872,7 +915,7 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	checkPreview("unconfirmed title", "")
 
-	edit, err = library.ReadMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID)
+	edit, err := library.ReadMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID)
 	if err != nil {
 		t.Fatal(err)
 	}
