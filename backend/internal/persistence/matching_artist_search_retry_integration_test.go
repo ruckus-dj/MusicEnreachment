@@ -14,6 +14,7 @@ import (
 
 func TestExplicitMatchingRetryReopensMandatoryArtistSearchPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, tt := range []struct {
 		name          string
 		attemptTagged bool
@@ -22,15 +23,14 @@ func TestExplicitMatchingRetryReopensMandatoryArtistSearchPostgreSQL(t *testing.
 		{name: "attempt-tagged receipt", attemptTagged: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assertMatchingRetryRetainsMandatoryArtistReceipt(t, tt.attemptTagged)
+			assertMatchingRetryRetainsMandatoryArtistReceipt(t, next(t), tt.attemptTagged)
 		})
 	}
 }
 
-func assertMatchingRetryRetainsMandatoryArtistReceipt(t *testing.T, attemptTaggedReceipt bool) {
+func assertMatchingRetryRetainsMandatoryArtistReceipt(t *testing.T, run pendingAutomaticArtistDelivery, attemptTaggedReceipt bool) {
 	t.Helper()
-	run, oldFence := failMandatoryArtistSearchForRetry(t, attemptTaggedReceipt)
+	oldFence := failMandatoryArtistSearchForRetry(t, run, attemptTaggedReceipt)
 	parentID := run.admission.OriginalRunID
 	childID := run.operation.ID
 	oldReceipt := readArtistSearchRetryReceipt(t, run, childID)
@@ -137,27 +137,45 @@ func assertMatchingRetryRetainsMandatoryArtistReceipt(t *testing.T, attemptTagge
 
 func TestExplicitMatchingRetryRefusesChangedMandatoryArtistSearchAuthorityPostgreSQL(t *testing.T) {
 	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	failMandatoryArtistSearchForRetry(t, run, false)
+	failed := readArtistSearchRetryState(t, run)
 	for _, tt := range []struct {
 		name   string
 		change func(*testing.T, pendingAutomaticArtistDelivery)
 	}{
 		{name: "configuration", change: func(t *testing.T, run pendingAutomaticArtistDelivery) {
 			run.exec(t, `UPDATE app_setting SET setting_value='changed' WHERE setting_name='musicbrainz_config_identity'`)
+			t.Cleanup(func() {
+				run.exec(t, `UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`,
+					*run.operation.ProviderConfigurationIdentity)
+			})
 		}},
 		{name: "failed edge witness", change: func(t *testing.T, run pendingAutomaticArtistDelivery) {
 			run.exec(t, `UPDATE matching_provider_dependency SET parent_failure_at=NULL WHERE parent_run_id=?`, run.admission.OriginalRunID)
+			t.Cleanup(func() {
+				run.exec(t, `UPDATE matching_provider_dependency d SET parent_failure_at=o.finished_at
+					FROM operation o WHERE d.parent_run_id=o.id AND o.id=?`, run.admission.OriginalRunID)
+			})
 		}},
 		{name: "frozen child input", change: func(t *testing.T, run pendingAutomaticArtistDelivery) {
 			run.exec(t, `UPDATE operation SET input_snapshot=jsonb_set(input_snapshot,'{query}','"Changed"'::jsonb) WHERE id=?`,
 				run.operation.ID)
+			t.Cleanup(func() {
+				run.exec(t, `UPDATE operation SET input_snapshot=?::jsonb WHERE id=?`, string(run.operation.InputSnapshot), run.operation.ID)
+			})
 		}},
 		{name: "requested generation", change: func(t *testing.T, run pendingAutomaticArtistDelivery) {
 			run.exec(t, `UPDATE incoming_matching_generation SET requested_generation=requested_generation+1 WHERE group_id=?`, run.source.group.ID)
+			t.Cleanup(func() {
+				run.exec(t, `UPDATE incoming_matching_generation SET requested_generation=requested_generation-1 WHERE group_id=?`, run.source.group.ID)
+			})
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			run, _ := failMandatoryArtistSearchForRetry(t, false)
+			if readArtistSearchRetryState(t, run) != failed {
+				t.Fatal("previous refusal changed the failed search")
+			}
 			tt.change(t, run)
 			before := readArtistSearchRetryState(t, run)
 			if _, err := retryFailedMandatoryArtistSearch(run); !errors.Is(err, persistence.ErrMandatoryArtistSearchStale) {
@@ -168,10 +186,14 @@ func TestExplicitMatchingRetryRefusesChangedMandatoryArtistSearchAuthorityPostgr
 			}
 		})
 	}
+	if _, err := retryFailedMandatoryArtistSearch(run); err != nil {
+		t.Fatalf("restored authority must allow retry: %v", err)
+	}
 }
 
 func TestExplicitMatchingRetryAcceptsFreshReceiptAndWakesParentPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, tt := range []struct {
 		name          string
 		attemptTagged bool
@@ -180,15 +202,14 @@ func TestExplicitMatchingRetryAcceptsFreshReceiptAndWakesParentPostgreSQL(t *tes
 		{name: "replace attempt-tagged receipt", attemptTagged: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assertMatchingRetryReplacesOlderReceipt(t, tt.attemptTagged)
+			assertMatchingRetryReplacesOlderReceipt(t, next(t), tt.attemptTagged)
 		})
 	}
 }
 
-func assertMatchingRetryReplacesOlderReceipt(t *testing.T, attemptTaggedReceipt bool) {
+func assertMatchingRetryReplacesOlderReceipt(t *testing.T, run pendingAutomaticArtistDelivery, attemptTaggedReceipt bool) {
 	t.Helper()
-	run, oldFence := failMandatoryArtistSearchForRetry(t, attemptTaggedReceipt)
+	oldFence := failMandatoryArtistSearchForRetry(t, run, attemptTaggedReceipt)
 	oldReceipt := readArtistSearchRetryReceipt(t, run, oldFence.OperationID)
 	parent, err := retryFailedMandatoryArtistSearch(run)
 	if err != nil {
@@ -265,9 +286,8 @@ func retryFailedMandatoryArtistSearch(run pendingAutomaticArtistDelivery) (*pers
 		persistence.MatchingEvaluationWakeArgs{OperationID: parentID}, nil)
 }
 
-func failMandatoryArtistSearchForRetry(t *testing.T, attemptTaggedReceipt bool) (pendingAutomaticArtistDelivery, persistence.ProviderDeliveryFence) {
+func failMandatoryArtistSearchForRetry(t *testing.T, run pendingAutomaticArtistDelivery, attemptTaggedReceipt bool) persistence.ProviderDeliveryFence {
 	t.Helper()
-	run := prepareMandatoryArtistSearchBudget(t)
 	fence := run.fence
 	for count := 1; count <= persistence.MandatoryArtistSearchMaxAttempts; count++ {
 		if used, err := run.cache.ReserveMandatoryArtistSearchAttempt(run.ctx, fence); err != nil || used != count {
@@ -319,7 +339,7 @@ func failMandatoryArtistSearchForRetry(t *testing.T, attemptTaggedReceipt bool) 
 		t.Fatalf("attribute exact dependency failure to parent: changed=%v err=%v", changed, err)
 	}
 	run.exec(t, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, run.jobID)
-	return run, fence
+	return fence
 }
 
 func assertMandatoryArtistRetryOwnership(t *testing.T, run pendingAutomaticArtistDelivery, childID uuid.UUID, wakes int) {

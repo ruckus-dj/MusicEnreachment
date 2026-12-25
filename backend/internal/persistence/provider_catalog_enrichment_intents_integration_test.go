@@ -98,9 +98,22 @@ func (client *discographyArtistCardInsertCounter) InsertTx(ctx context.Context, 
 }
 
 func TestEnqueueArtistCardForDiscographyOwnerRevisionPostgreSQL(t *testing.T) {
-	for _, race := range []string{"equal", "completion", "intent advanced", "predecessor retired", "source deleted", "owner replaced"} {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	provider := uuid.New()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','current')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider); err != nil {
+		t.Fatal(err)
+	}
+	riverClient, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Dispatch scans a whole source. Give each race its own namespace and
+	// run the only successful enqueue last to keep global leak checks exact.
+	for _, race := range []string{"completion", "intent advanced", "predecessor retired", "source deleted", "owner replaced", "equal"} {
 		t.Run(race, func(t *testing.T) {
-			db := testpostgres.OpenMigratedWithRiver(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			exec := func(query string, args ...any) {
@@ -109,11 +122,10 @@ func TestEnqueueArtistCardForDiscographyOwnerRevisionPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			provider, source, artist, release, op := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
-			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_config_identity','current')`)
-			exec(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, provider)
+			source, artist, release, op := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+			namespace := "musicbrainz-" + source.String()
 			exec(`INSERT INTO provider_source(id,provider_id,namespace,endpoint,configuration_identity)
-				VALUES (?,?,'musicbrainz','https://musicbrainz.test','current')`, source, provider)
+				VALUES (?,?,?,'https://musicbrainz.test','current')`, source, provider, namespace)
 			exec(`INSERT INTO provider_artist_discography
 				(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
 				VALUES (?,?,'current',?,1,now(),jsonb_build_array(?::text),jsonb_build_array(jsonb_build_object('release_id',?::text)),1,now())`,
@@ -136,10 +148,6 @@ func TestEnqueueArtistCardForDiscographyOwnerRevisionPostgreSQL(t *testing.T) {
 				owner = ArtistDiscographyOwner{Operation: &ProviderDeliveryFence{OperationID: op, Attempt: 1, RiverJobID: job, ExecutionEpoch: 7}}
 			}
 			args := MusicBrainzArtistCardArgs{SourceID: source, ConfigurationIdentity: "current", ArtistMBID: artist.String()}
-			riverClient, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
-			if err != nil {
-				t.Fatal(err)
-			}
 			client := &discographyArtistCardInsertCounter{RiverInserter: riverClient}
 			hook := &discographyCASRaceHook{target: "INSERT INTO PROVIDER_MUSICBRAINZ_ENRICHMENT"}
 			switch race {
@@ -173,7 +181,7 @@ func TestEnqueueArtistCardForDiscographyOwnerRevisionPostgreSQL(t *testing.T) {
 						return err
 					}
 					_, err := NewProviderCacheRepository(db).DispatchMusicBrainzEnrichmentPage(ctx, riverClient, ProviderSource{
-						ID: source, ProviderID: provider, Namespace: "musicbrainz", Endpoint: "https://musicbrainz.test", ConfigurationIdentity: "current",
+						ID: source, ProviderID: provider, Namespace: namespace, Endpoint: "https://musicbrainz.test", ConfigurationIdentity: "current",
 					}, 1)
 					return err
 				}
@@ -193,7 +201,7 @@ func TestEnqueueArtistCardForDiscographyOwnerRevisionPostgreSQL(t *testing.T) {
 			if hook.change != nil {
 				repo = NewProviderCacheRepository(db.WithQueryHook(hook))
 			}
-			err = repo.EnqueueArtistCardForDiscographyOwner(ctx, client, args, owner)
+			err := repo.EnqueueArtistCardForDiscographyOwner(ctx, client, args, owner)
 			if hook.change != nil && (!hook.fired || hook.err != nil) {
 				t.Fatalf("competing write fired=%v, error=%v", hook.fired, hook.err)
 			}

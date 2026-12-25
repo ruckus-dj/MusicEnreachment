@@ -114,7 +114,7 @@ func TestSourceRepublishAdmissionSharesEpochButFencesItsPositionPostgreSQL(t *te
 		t.Fatalf("read unrelated delivery: live=%t, err=%v", live != nil, err)
 	}
 
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	admitCtx, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
 	operation, err := fixture.repo.AdmitSourceRepublishRetainingSelection(admitCtx, republish.admission, client)

@@ -327,7 +327,7 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatalf("preview with retained first attempt: %v", err)
 	}
 	confirmation.PreviewDigest = digest
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	injected := errors.New("injected edition artwork enqueue failure")
 	repo.WithArtistPhotoJobs(failAfterArtistPhotoInsert{RiverInserter: client, err: injected})
 	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, injected) {

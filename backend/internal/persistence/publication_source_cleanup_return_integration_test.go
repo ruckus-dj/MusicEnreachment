@@ -13,8 +13,9 @@ import (
 
 func TestReturnInterruptedPublicationSourceCleanupPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	t.Run("before execution starts", func(t *testing.T) {
-		fixture, repo, _ := publicationSourceCleanupReadyFixture(t)
+		fixture, repo, _ := publicationSourceCleanupReadyFixtureWithDatabase(t, db, uuid.NewString())
 		guard, operationID := admitAndClaimSourceCleanup(t, t.Context(), fixture, repo)
 		if returned, err := repo.ReturnPublicationSourceCleanupDelivery(t.Context(), guard, nil); err != nil || !returned {
 			t.Fatalf("return before start = %t, %v", returned, err)
@@ -28,28 +29,8 @@ func TestReturnInterruptedPublicationSourceCleanupPostgreSQL(t *testing.T) {
 			t.Fatalf("claim after return = %q, %v", outcome, err)
 		}
 	})
-	t.Run("start SQL acknowledgement failed before native callback", func(t *testing.T) {
-		ctx, fixture, repo, guard, _, itemID, _ := setupStartedCleanupRemoval(t)
-		if _, err := fixture.db.ExecContext(ctx, `CREATE FUNCTION fail_cleanup_native_start() RETURNS trigger LANGUAGE plpgsql AS $$
-			BEGIN IF NEW.mutation_started_at IS NOT NULL THEN RAISE serialization_failure; END IF; RETURN NEW; END $$;
-			CREATE CONSTRAINT TRIGGER fail_cleanup_native_start AFTER UPDATE ON source_cleanup_item
-			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_cleanup_native_start()`); err != nil {
-			t.Fatal(err)
-		}
-		outcome, proof, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
-			t.Error("native callback ran without an acknowledged start")
-			return PublicationSourceCleanupNativeUnresolved, nil
-		})
-		if outcome != PublicationSourceCleanupRemovalBlocked || proof == nil || !proof.startUnacknowledged ||
-			deliverydiagnostic.SQLStateOf(err) != "40001" {
-			t.Fatalf("start failure = %q, proof=%+v, %v", outcome, proof, err)
-		}
-		if returned, err := repo.ReturnPublicationSourceCleanupDelivery(ctx, guard, proof); err != nil || !returned {
-			t.Fatalf("return after unacknowledged start = %t, %v", returned, err)
-		}
-	})
 	t.Run("cancel after durable start but before native callback", func(t *testing.T) {
-		ctx, fixture, repo, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
+		ctx, fixture, repo, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 		hook := &retryAfterStartHook{afterStart: cancel}
@@ -70,7 +51,7 @@ func TestReturnInterruptedPublicationSourceCleanupPostgreSQL(t *testing.T) {
 	})
 	t.Run("completed prefix is not repeated", func(t *testing.T) {
 		ctx := t.Context()
-		fixture, repo, variantID := publicationSourceCleanupReadyFixture(t)
+		fixture, repo, variantID := publicationSourceCleanupReadyFixtureWithDatabase(t, db, uuid.NewString())
 		if _, err := fixture.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -134,6 +115,26 @@ func TestReturnInterruptedPublicationSourceCleanupPostgreSQL(t *testing.T) {
 		var completions int
 		if err := fixture.db.NewRaw(`SELECT count(*) FROM source_cleanup_completion`).Scan(ctx, &completions); err != nil || completions != 2 {
 			t.Fatalf("completed receipts = %d, %v; want both", completions, err)
+		}
+	})
+	t.Run("start SQL acknowledgement failed before native callback", func(t *testing.T) {
+		ctx, fixture, repo, guard, _, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
+		if _, err := fixture.db.ExecContext(ctx, `CREATE FUNCTION fail_cleanup_native_start() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN IF NEW.mutation_started_at IS NOT NULL THEN RAISE serialization_failure; END IF; RETURN NEW; END $$;
+			CREATE CONSTRAINT TRIGGER fail_cleanup_native_start AFTER UPDATE ON source_cleanup_item
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_cleanup_native_start()`); err != nil {
+			t.Fatal(err)
+		}
+		outcome, proof, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
+			t.Error("native callback ran without an acknowledged start")
+			return PublicationSourceCleanupNativeUnresolved, nil
+		})
+		if outcome != PublicationSourceCleanupRemovalBlocked || proof == nil || !proof.startUnacknowledged ||
+			deliverydiagnostic.SQLStateOf(err) != "40001" {
+			t.Fatalf("start failure = %q, proof=%+v, %v", outcome, proof, err)
+		}
+		if returned, err := repo.ReturnPublicationSourceCleanupDelivery(ctx, guard, proof); err != nil || !returned {
+			t.Fatalf("return after unacknowledged start = %t, %v", returned, err)
 		}
 	})
 }

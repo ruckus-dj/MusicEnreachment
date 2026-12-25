@@ -12,9 +12,10 @@ import (
 
 func TestRecoverTerminalPublicationSourceCleanupExecutionsPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, terminal := range []string{"discarded", "cancelled", "completed", "missing"} {
 		t.Run(terminal, func(t *testing.T) {
-			ctx, fixture, repo, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
+			ctx, fixture, repo, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 			if _, err := fixture.db.NewRaw(`UPDATE river_job SET queue=? WHERE id=?`, MaintenanceQueue, guard.RiverJobID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}

@@ -74,6 +74,8 @@ func (h *mandatoryBudgetWriteHook) BeforeQuery(ctx context.Context, event *bun.Q
 func (*mandatoryBudgetWriteHook) AfterQuery(context.Context, *bun.QueryEvent) {}
 
 func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
+	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	const owner = `SELECT parent_run_id FROM matching_provider_dependency WHERE request_id=?`
 	for name, query := range map[string]string{
 		"disabled": "",
@@ -85,8 +87,7 @@ func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
 	} {
 		for _, rollback := range []bool{false, true} {
 			t.Run(name+map[bool]string{true: "/rollback", false: "/commit"}[rollback], func(t *testing.T) {
-				t.Parallel()
-				run := prepareMandatoryArtistSearchBudget(t)
+				run := next(t)
 				hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, rollback: rollback, authority: query, disable: name == "disabled",
 					match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_ATTEMPTS="}
 				count, err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence)
@@ -108,6 +109,8 @@ func TestMandatoryArtistSearchAuthorityDuringDebitPostgreSQL(t *testing.T) {
 }
 
 func TestMandatoryArtistSearchChildWriteEpochRacePostgreSQL(t *testing.T) {
+	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, action := range []string{"claim", "charge", "defer"} {
 		for _, rollback := range []bool{false, true} {
 			name := action + "/commit"
@@ -115,7 +118,7 @@ func TestMandatoryArtistSearchChildWriteEpochRacePostgreSQL(t *testing.T) {
 				name = action + "/rollback"
 			}
 			t.Run(name, func(t *testing.T) {
-				run := prepareMandatoryArtistSearchBudget(t)
+				run := next(t)
 				fence := run.fence
 				if action == "claim" {
 					run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=NULL WHERE id=?`, fence.OperationID)
@@ -175,28 +178,28 @@ func TestMandatoryArtistSearchChildWriteEpochRacePostgreSQL(t *testing.T) {
 			})
 		}
 	}
-}
-
-func TestMandatoryArtistSearchCompetingSameEpochChargePostgreSQL(t *testing.T) {
-	run := prepareMandatoryArtistSearchBudget(t)
-	hook := &mandatoryBudgetWriteHook{
-		db: run.db, fence: run.fence, charge: true,
-		match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_ATTEMPTS=MANDATORY_ARTIST_SEARCH_ATTEMPTS+1",
-	}
-	count, err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence)
-	if hook.hits != 1 || hook.err != nil {
-		t.Fatalf("competing charge: hits=%d err=%v", hook.hits, hook.err)
-	}
-	if count != 0 || !errors.Is(err, persistence.ErrMandatoryArtistSearchAlreadyReserved) {
-		t.Fatalf("duplicate charge: count=%d err=%v", count, err)
-	}
-	assertMandatoryArtistSearchBudget(t, run, run.fence, 1, nil)
+	// The worker checks snoozing. Here the losing repository call must
+	// distinguish an already charged epoch from a stale one.
+	t.Run("charge/same epoch", func(t *testing.T) {
+		run := next(t)
+		hook := &mandatoryBudgetWriteHook{
+			db: run.db, fence: run.fence, charge: true,
+			match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_ATTEMPTS=MANDATORY_ARTIST_SEARCH_ATTEMPTS+1",
+		}
+		count, err := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook)).ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence)
+		if hook.hits != 1 || hook.err != nil || count != 0 || !errors.Is(err, persistence.ErrMandatoryArtistSearchAlreadyReserved) {
+			t.Fatalf("duplicate charge: hits=%d writer=%v count=%d err=%v", hook.hits, hook.err, count, err)
+		}
+		assertMandatoryArtistSearchBudget(t, run, run.fence, 1, nil)
+	})
 }
 
 func TestMandatoryArtistSearchExpiredBeforeWritePostgreSQL(t *testing.T) {
+	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
 	for _, action := range []string{"charge", "defer"} {
 		t.Run(action, func(t *testing.T) {
-			run := prepareMandatoryArtistSearchBudget(t)
+			run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=clock_timestamp() WHERE id=?`, run.fence.OperationID)
 			hook := &mandatoryBudgetWriteHook{db: run.db, fence: run.fence, expire: true,
 				match: "UPDATE OPERATION SET MANDATORY_ARTIST_SEARCH_"}
 			repo := persistence.NewProviderCacheRepository(run.db.WithQueryHook(hook))

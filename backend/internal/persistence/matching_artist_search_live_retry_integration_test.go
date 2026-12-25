@@ -21,10 +21,10 @@ import (
 
 func TestMandatoryArtistSearchRetriesParentDispatchPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, step := range []string{"claim", "reserve", "capture", "settle", "authority ABA", "authority ABA between attempts"} {
 		t.Run(step, func(t *testing.T) {
-			t.Parallel()
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			run.exec(t, `UPDATE river_job SET state='running', attempt=1 WHERE id=?`, run.jobID)
 			switch step {
 			case "claim":
@@ -126,10 +126,10 @@ func TestMandatoryArtistSearchRetriesParentDispatchPostgreSQL(t *testing.T) {
 
 func TestMandatoryArtistSearchClaimDuringCurrentRequestReconciliationPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, change := range []string{"acknowledgment", "displacement", "displacement ABA"} {
 		t.Run(change, func(t *testing.T) {
-			t.Parallel()
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			ctx, cancel := context.WithTimeout(run.ctx, 10*time.Second)
 			defer cancel()
 			groupID := run.source.group.ID

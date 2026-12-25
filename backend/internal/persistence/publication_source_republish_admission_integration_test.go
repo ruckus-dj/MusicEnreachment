@@ -54,7 +54,6 @@ func TestSourceRepublishRetainingAdmissionTypedCapabilityPostgreSQL(t *testing.T
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	fixture := newFirstAdmissionFixture(t, ctx, db)
 	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','mka') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
 		t.Fatal(err)
@@ -62,7 +61,7 @@ func TestSourceRepublishRetainingAdmissionTypedCapabilityPostgreSQL(t *testing.T
 	repository := fixture.repo
 	first := seedSourceRepublishAdmissionFixture(t, fixture, "source-republish-typed")
 	repo := first.admission.PublicationAdmission
-	if _, err := repository.AdmitPublication(ctx, repo, newSourceRepublishRiverClient(t, ctx, db)); !errors.Is(err, ErrPublicationAdmissionConflict) {
+	if _, err := repository.AdmitPublication(ctx, repo, openPublicationRiver(t, db)); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("generic admission of identical v4 payload = %v, want typed-capability conflict", err)
 	}
 	assertNoAdmissionArtifacts(t, ctx, db, repo, nil)
@@ -70,7 +69,7 @@ func TestSourceRepublishRetainingAdmissionTypedCapabilityPostgreSQL(t *testing.T
 
 	alias := seedSourceRepublishAdmissionFixture(t, fixture, "source-republish-alias")
 	alias.admission.Prepare = sourceRepublishAdmissionPlanner(t, fixture.selections[0].InstallationID, new(int), true)
-	if _, err := repository.AdmitSourceRepublishRetainingSelection(ctx, alias.admission, newSourceRepublishRiverClient(t, ctx, db)); !errors.Is(err, ErrPublicationAdmissionConflict) {
+	if _, err := repository.AdmitSourceRepublishRetainingSelection(ctx, alias.admission, openPublicationRiver(t, db)); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("typed retain admission of a destination aliasing the CURRENT claim = %v, want conflict", err)
 	}
 	assertNoAdmissionArtifacts(t, ctx, db, alias.request, nil)
@@ -78,7 +77,7 @@ func TestSourceRepublishRetainingAdmissionTypedCapabilityPostgreSQL(t *testing.T
 
 	callbackCalls := 0
 	first.admission.Prepare = sourceRepublishAdmissionPlanner(t, fixture.selections[0].InstallationID, &callbackCalls, false)
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	operationID, err := repository.AdmitSourceRepublishRetainingSelection(ctx, first.admission, client)
 	if err != nil {
 		t.Fatalf("typed source-republish admission: %v", err)
@@ -105,7 +104,7 @@ func TestSourceRepublishRetainingAdmissionTypedCapabilityPostgreSQL(t *testing.T
 	}
 }
 
-func newSourceRepublishRiverClient(t *testing.T, ctx context.Context, db *bun.DB) *river.Client[*sql.Tx] {
+func openPublicationRiver(t *testing.T, db *bun.DB) *river.Client[*sql.Tx] {
 	t.Helper()
 	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 	if err != nil {

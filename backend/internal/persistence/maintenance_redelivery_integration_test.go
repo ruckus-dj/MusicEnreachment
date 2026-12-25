@@ -16,7 +16,7 @@ func TestMissingSourceCleanupDeliveryRetainsExactAuthorityPostgreSQL(t *testing.
 	t.Parallel()
 	ctx := t.Context()
 	f, repo, _ := publicationSourceCleanupReadyFixture(t)
-	client := newSourceRepublishRiverClient(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	admitted, err := repo.AdmitPublicationSourceCleanup(ctx, PublicationSourceCleanupAdmission{
 		PositionID: f.guard.ExpectedPositionID, ExpectedEpoch: f.guard.Epoch, ExpectedGeneration: f.guard.CandidateGeneration,
 	}, client)

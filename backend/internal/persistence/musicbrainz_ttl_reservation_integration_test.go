@@ -16,16 +16,15 @@ import (
 
 func TestMusicBrainzReservationConcurrentAcceptancePostgreSQL(t *testing.T) {
 	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, acceptFirst := range []bool{true, false} {
 		name := "reservation commits before acceptance"
 		if acceptFirst {
 			name = "acceptance commits before reservation"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
-			repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 			mbid := uuid.NewString()
 			key := "artist-lookup:" + mbid
 			payload := json.RawMessage(`{"id":"` + mbid + `","name":"Artist","sort-name":"Artist"}`)

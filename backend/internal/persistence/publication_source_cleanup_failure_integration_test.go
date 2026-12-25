@@ -19,6 +19,7 @@ import (
 
 func TestPublicationSourceCleanupFailureCommitsDiagnosticWithOperationPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	for _, tt := range []struct {
 		name, stage string
 		native      PublicationSourceCleanupNativeOutcome
@@ -45,7 +46,7 @@ func TestPublicationSourceCleanupFailureCommitsDiagnosticWithOperationPostgreSQL
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, fixture, repo, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
+			ctx, fixture, repo, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 			fail := repo.FailUnstartedPublicationSourceCleanupDelivery
 			if tt.native != "" {
 				outcome, proof, err := repo.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
@@ -120,7 +121,7 @@ func TestPublicationSourceCleanupFailureCommitsDiagnosticWithOperationPostgreSQL
 				t.Fatalf("failed commit = %v, %v", changed, err)
 			}
 			assertUncommitted()
-			if _, err := fixture.db.ExecContext(ctx, `DROP TRIGGER reject_cleanup_diagnostic ON operation_delivery_diagnostic`); err != nil {
+			if _, err := fixture.db.ExecContext(ctx, `DROP TRIGGER reject_cleanup_diagnostic ON operation_delivery_diagnostic; DROP FUNCTION reject_cleanup_diagnostic()`); err != nil {
 				t.Fatal(err)
 			}
 

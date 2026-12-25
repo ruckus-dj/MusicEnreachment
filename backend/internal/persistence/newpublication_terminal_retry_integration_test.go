@@ -4,7 +4,6 @@ package persistence
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 	"sync"
@@ -12,23 +11,9 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
-
-// openPublicationRetryRiver returns an insert-only client backed by the real
-// river_job table, so retry admission is proven against actual River inserts.
-func openPublicationRetryRiver(t *testing.T, ctx context.Context, database *bun.DB) *river.Client[*sql.Tx] {
-	t.Helper()
-	initializeRiver(t, ctx, database)
-	client, err := river.NewClient(riverdatabasesql.New(database.DB), &river.Config{})
-	if err != nil {
-		t.Fatalf("create publish retry River client: %v", err)
-	}
-	return client
-}
 
 func TestRetryFailedPublicationRollsBackRiverRearm(t *testing.T) {
 	t.Parallel()
@@ -48,7 +33,7 @@ func TestRetryFailedPublicationRollsBackRiverRearm(t *testing.T) {
 		FOR EACH ROW EXECUTE FUNCTION reject_retry_hold_transfer()`); err != nil {
 		t.Fatal(err)
 	}
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	_, err := repository.RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, client)
 	if err == nil || !strings.Contains(err.Error(), "injected post-rearm failure") {
 		t.Fatalf("retry error = %v, want failed hold transfer after River rearm", err)
@@ -135,7 +120,7 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 	if _, err := f.db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='fixture failure',finished_at=now() WHERE id=?`, f.guard.OperationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	start := make(chan struct{})
 	var wait sync.WaitGroup
 	wait.Add(2)
@@ -168,11 +153,11 @@ func TestConcurrentRetryFailedPublicationHasOneWinner(t *testing.T) {
 		t.Fatalf("concurrent retry outcomes = successes:%d failures:%d jobs:%d", succeeded, failed, enqueued)
 	}
 	retried, err := repository.GetOperation(ctx, f.guard.OperationID)
-	if err != nil || retried.RiverJobID == nil {
+	if err != nil || retried.RiverJobID == nil || retried.Attempt != f.guard.ApplicationAttempt+1 {
 		t.Fatalf("read retry operation = %+v, %v", retried, err)
 	}
 	job, err := client.JobGet(ctx, *retried.RiverJobID)
-	if err != nil || job.ID != f.guard.RiverJobID || job.Kind != (publication.TrackArgs{}).Kind() || job.Queue != publication.PreparationQueue {
+	if err != nil || job.ID != f.guard.RiverJobID || job.Kind != (publication.TrackArgs{}).Kind() || job.Queue != publication.PreparationQueue || job.State != "available" {
 		t.Fatalf("retry River job = %+v, %v; want original track on preparation queue", job, err)
 	}
 }
@@ -198,7 +183,7 @@ func TestPublicationRetryDoesNotWaitForPositionMetadataWriter(t *testing.T) {
 		f.guard.ExpectedPositionID); err != nil {
 		t.Fatal(err)
 	}
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	retryCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	got, err := NewSetupManagerRepository(f.db).RetryPublicationOperationAndEnqueue(retryCtx, f.guard.OperationID, client)
@@ -215,7 +200,6 @@ func TestPublicationRetryRegisteredDeliveryShapes(t *testing.T) {
 		lyrics                  bool
 		wantErr, handoff        bool
 	}{
-		{name: "track preparation", kind: "publish_track_v1", queue: publication.PreparationQueue, args: "valid", lyrics: true},
 		{name: "asset preparation", kind: "prepare_publication_assets_v1", queue: publication.AssetsQueue, args: "valid"},
 		{name: "committed assets handoff", kind: "prepare_publication_assets_v1", queue: publication.AssetsQueue, args: "valid", lyrics: true, handoff: true},
 		{name: "wrong queue", kind: "prepare_publication_assets_v1", queue: publication.Queue, args: "valid", wantErr: true},
@@ -241,7 +225,7 @@ func TestPublicationRetryRegisteredDeliveryShapes(t *testing.T) {
 			if _, err := f.db.NewRaw(`UPDATE operation SET state='failed',stage='failed',safe_error='fixture failure',finished_at=now() WHERE id=?`, f.guard.OperationID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
-			client := openPublicationRetryRiver(t, ctx, f.db)
+			client := openPublicationRiver(t, f.db)
 			got, err := NewSetupManagerRepository(f.db).RetryPublicationOperationAndEnqueue(ctx, f.guard.OperationID, client)
 			if tc.wantErr {
 				if err == nil {

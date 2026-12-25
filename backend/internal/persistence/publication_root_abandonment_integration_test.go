@@ -412,7 +412,7 @@ func TestInterruptedSourceRepublishAcquiresStickyRecoveryClaimAndPreservesLegacy
 	if err := f.db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsBefore); err != nil {
 		t.Fatal(err)
 	}
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET attempt=? WHERE id=?`, secondRecovery.RiverAttempt+1, secondRecovery.RiverJobID); err != nil {
 		t.Fatal(err)
 	}

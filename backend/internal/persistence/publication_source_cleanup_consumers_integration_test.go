@@ -107,20 +107,9 @@ func TestPublicationSourceCleanupRejectsTerminalAnalysisWithLiveDeliveryPostgreS
 	if consumer, err := cleanupSourceConsumerExists(ctx, f.db, workID); err != nil || consumer {
 		t.Fatalf("quiescent analysis history blocked cleanup: %t,%v", consumer, err)
 	}
-	if admitted, err := repo.AdmitPublicationSourceCleanup(ctx, request, &publicationSourceCleanupTestInserter{}); err != nil || admitted.OperationID == uuid.Nil {
-		t.Fatalf("cleanup after analysis delivery completed=%+v,%v", admitted, err)
-	}
-}
-
-func TestPublicationSourceCleanupExecutionRejectsOlderLiveAnalysisJobPostgreSQL(t *testing.T) {
-	t.Parallel()
-	ctx := context.Background()
-	f, repo, variantID := publicationSourceCleanupReadyFixture(t)
+	// Once the delivery is quiescent the same source can be claimed. A
+	// replacement job must not hide an older live delivery during execution.
 	guard, _ := admitAndClaimSourceCleanup(t, ctx, f, repo)
-	var workID uuid.UUID
-	if err := f.db.NewRaw(`SELECT work_id FROM source_work_variant_identity WHERE media_variant_id=?`, variantID).Scan(ctx, &workID); err != nil {
-		t.Fatal(err)
-	}
 	validate := func() bool {
 		t.Helper()
 		valid := false

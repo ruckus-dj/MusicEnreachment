@@ -70,7 +70,47 @@ func TestValidateLibraryArtistPhotoProviderAttribution(t *testing.T) {
 			if err == nil && normalized.Provider == "" {
 				t.Fatal("normalized provider is empty")
 			}
+			if test.wantErr {
+				assertInvalidArtistPhotoSave(t, test.record)
+			}
 		})
+	}
+}
+
+func TestSaveLibraryArtistPhotoRejectsInvalidInputBeforeStorage(t *testing.T) {
+	commons := artistPhotoProviderRecord("",
+		"https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Photo.png/330px-Photo.png",
+		"https://commons.wikimedia.org/wiki/File:Photo.png", "CC BY-SA 4.0")
+	const page = "https://music.apple.com/us/artist/mira/123"
+	apple := artistPhotoProviderRecord(LibraryArtistPhotoProviderAppleMusic, page, page, "")
+	license := "https://creativecommons.org/licenses/by/4.0/"
+	for _, test := range []struct {
+		name   string
+		base   LibraryArtistPhotoRecord
+		change func(*LibraryArtistPhotoRecord)
+	}{
+		{"unverified image URL", commons, func(r *LibraryArtistPhotoRecord) { r.ImageURL = "https://example.invalid/photo.png" }},
+		{"unverified source URL", commons, func(r *LibraryArtistPhotoRecord) { r.SourceURL = "https://example.invalid/photo" }},
+		{"unsupported MIME", commons, func(r *LibraryArtistPhotoRecord) { r.MIME = "text/html" }},
+		{"oversized dimensions", commons, func(r *LibraryArtistPhotoRecord) { r.Width = MaxLibraryArtistPhotoDimension + 1 }},
+		{"empty image", commons, func(r *LibraryArtistPhotoRecord) { r.Data = nil }},
+		{"blank license", commons, func(r *LibraryArtistPhotoRecord) { r.License = " " }},
+		{"license URL on Apple Music", apple, func(r *LibraryArtistPhotoRecord) { r.LicenseURL = &license }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			record := test.base
+			test.change(&record)
+			assertInvalidArtistPhotoSave(t, record)
+		})
+	}
+}
+
+func assertInvalidArtistPhotoSave(t *testing.T, record LibraryArtistPhotoRecord) {
+	t.Helper()
+	// Invalid records must fail before the repository needs a connection.
+	var repository LibraryRepository
+	if err := repository.SaveLibraryArtistPhoto(t.Context(), record); err == nil {
+		t.Fatal("save accepted invalid photo")
 	}
 }
 

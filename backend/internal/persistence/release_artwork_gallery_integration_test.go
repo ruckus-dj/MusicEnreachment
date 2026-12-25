@@ -420,20 +420,22 @@ func TestReleaseArtworkGalleryRetrySelectionPostgreSQL(t *testing.T) {
 
 func TestReleaseArtworkGalleryRetryParksForExactOwnerPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	client := openPublicationRiver(t, db)
 	for _, scenario := range []struct {
 		name        string
 		selected    bool
 		moveBinding bool
 		disableCAA  bool
 	}{
-		{name: "CAA disabled before selection", disableCAA: true},
 		{name: "source detached before selection"},
 		{name: "source detached after selection", selected: true},
 		{name: "owner relinked after selection while another release has the edition", selected: true, moveBinding: true},
+		// Only this case changes the database-wide provider policy.
+		{name: "CAA disabled before selection", disableCAA: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
-			t.Parallel()
-			f := newReleaseArtworkContinuationFixture(t)
+			f := seedReleaseArtworkContinuation(t, db, client)
 			ctx := t.Context()
 			local, originalBinding := f.bindGalleryRelease(f.mbid, true)
 			ordinary := f.start(f.job())

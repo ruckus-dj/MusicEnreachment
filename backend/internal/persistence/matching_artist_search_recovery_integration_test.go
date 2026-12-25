@@ -96,9 +96,10 @@ func TestMandatoryArtistSearchStartupReplacesOnlyMissingDeliveryPostgreSQL(t *te
 
 func TestMandatoryArtistSearchStartupDoesNotReplaceExhaustedOrStaleDeliveryPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, name := range []string{"exhausted", "changed configuration", "superseded target"} {
 		t.Run(name, func(t *testing.T) {
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			switch name {
 			case "exhausted":
 				run.exec(t, `UPDATE operation SET mandatory_artist_search_attempts=?,
@@ -127,9 +128,10 @@ func TestMandatoryArtistSearchStartupDoesNotReplaceExhaustedOrStaleDeliveryPostg
 
 func TestMandatoryArtistSearchRecoverySettlesAcceptedEmptyResponsePostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, name := range []string{"completed", "cancelled", "discarded", "runtime missing", "startup missing"} {
 		t.Run(name, func(t *testing.T) {
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			payload := captureMandatoryEmptySearchForRecovery(t, run, persistence.MandatoryArtistSearchMaxAttempts)
 			// A later epoch may have started before the job disappeared. The
 			// receipt is owned by the application attempt, not the epoch.
@@ -192,6 +194,10 @@ func TestMandatoryArtistSearchRuntimeMissingDoesNotReplayEarlierAttemptPostgreSQ
 
 func TestMandatoryArtistSearchTerminalRequiresExactRiverRowPostgreSQL(t *testing.T) {
 	t.Parallel()
+	run := prepareMandatoryArtistSearchBudget(t)
+	jobID := run.fence.RiverJobID
+	run.exec(t, `UPDATE river_job SET state='cancelled', finalized_at=now() WHERE id=?`, jobID)
+	run.repository.SetRiverInserter(run.client)
 	for _, test := range []struct {
 		name, mutation string
 	}{
@@ -201,11 +207,12 @@ func TestMandatoryArtistSearchTerminalRequiresExactRiverRowPostgreSQL(t *testing
 		{"foreign operation", `UPDATE river_job SET args='{"operation_id":"00000000-0000-0000-0000-000000000001"}' WHERE id=?`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			run := prepareMandatoryArtistSearchBudget(t)
-			jobID := run.fence.RiverJobID
-			run.exec(t, `UPDATE river_job SET state='cancelled', finalized_at=now() WHERE id=?`, jobID)
+			t.Cleanup(func() {
+				run.exec(t, `UPDATE river_job SET kind='provider_fetch_v1',queue=?,
+					args=jsonb_build_object('operation_id',?::text) WHERE id=?`,
+					persistence.MusicBrainzFetchQueue, run.fence.OperationID, jobID)
+			})
 			run.exec(t, test.mutation, jobID)
-			run.repository.SetRiverInserter(run.client)
 			if err := run.repository.RecoverMandatoryMatchingProviderDeliveries(run.ctx, run.client); err != nil {
 				t.Fatal(err)
 			}
@@ -267,10 +274,16 @@ func TestMandatoryArtistSearchTerminalWakeRollbackPostgreSQL(t *testing.T) {
 
 func TestMandatoryArtistSearchFailureSettlesOnlyFrozenDependencyPostgreSQL(t *testing.T) {
 	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, delivery := range []string{"live", "generic live", "cancelled", "missing"} {
 		for _, authority := range []string{"current", "stale", "mismatched key"} {
+			// A refused live failure below already exercises cancellation
+			// and both recovery passes for each non-current authority.
+			if delivery == "cancelled" && authority != "current" {
+				continue
+			}
 			t.Run(delivery+"/"+authority, func(t *testing.T) {
-				run := prepareMandatoryArtistSearchBudget(t)
+				run := next(t)
 				fence := run.fence
 				otherRun := uuid.New()
 				run.exec(t, `INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt)

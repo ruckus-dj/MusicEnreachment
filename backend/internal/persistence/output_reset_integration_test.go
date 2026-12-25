@@ -33,7 +33,6 @@ func TestRunOutputResetRequestJournalsAndCommitsAtomically(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
-	initializeRiver(t, ctx, database)
 	settings := NewSettingsRepository(database)
 	if err := settings.Set(ctx, "output_directory", nativeTestPath(t, "/music/output-old")); err != nil {
 		t.Fatal(err)
@@ -93,7 +92,6 @@ func TestOutputResetValidatesCompleteProposedRuntimeRootTuple(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
-	initializeRiver(t, ctx, database)
 	settings := NewSettingsRepository(database)
 	oldSettings := map[string]string{
 		"tools_directory":  nativeTestPath(t, "/music/old-tools"),
@@ -143,7 +141,6 @@ func TestOutputResetRejectsWorkDirectoryChangeWithRetainedAnalysisOperation(t *t
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
-	initializeRiver(t, ctx, database)
 	settings := NewSettingsRepository(database)
 	oldOutput := nativeTestPath(t, "/music/output-old")
 	oldWork := nativeTestPath(t, "/music/old-work")
@@ -222,7 +219,6 @@ func TestOutputResetFailureBlocksAdmissionsUntilRecovery(t *testing.T) {
 	t.Parallel()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
-	initializeRiver(t, ctx, database)
 	settings := NewSettingsRepository(database)
 	if err := settings.Set(ctx, "output_directory", nativeTestPath(t, "/music/output-old")); err != nil {
 		t.Fatal(err)

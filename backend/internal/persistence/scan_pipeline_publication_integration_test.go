@@ -598,7 +598,7 @@ func TestScanPipelineParkedPublicationResumesOrRequiresOperator(t *testing.T) {
 				if err := repository.MarkPublicationDeliveryReturned(ctx, fixture.guard); err != nil {
 					t.Fatal(err)
 				}
-				client := openPublicationRetryRiver(t, ctx, fixture.db)
+				client := openPublicationRiver(t, fixture.db)
 				retried, err := repository.RetryPublicationOperationAndEnqueue(ctx, fixture.guard.OperationID, client)
 				if err != nil || retried == nil || retried.RiverJobID == nil {
 					t.Fatalf("retry retained publication: %+v, %v", retried, err)

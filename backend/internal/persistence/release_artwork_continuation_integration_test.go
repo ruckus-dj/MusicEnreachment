@@ -61,6 +61,8 @@ func TestReleaseArtworkContinuationRoundRobinPostgreSQL(t *testing.T) {
 
 func TestReleaseArtworkContinuationRecoveryPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigratedWithRiver(t)
+	client := openPublicationRiver(t, db)
 	for _, tt := range []struct {
 		name        string
 		disposition string
@@ -73,8 +75,7 @@ func TestReleaseArtworkContinuationRecoveryPostgreSQL(t *testing.T) {
 		{name: "fresh admission wins before recovery scan", disposition: "missing", replace: true, admission: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			f := newReleaseArtworkContinuationFixture(t)
+			f := seedReleaseArtworkContinuation(t, db, client)
 			ctx := t.Context()
 			first := f.start(f.job())
 			f.initialize(first, "11", "22")
@@ -390,8 +391,12 @@ type releaseArtworkContinuationFixture struct {
 func newReleaseArtworkContinuationFixture(t *testing.T) releaseArtworkContinuationFixture {
 	t.Helper()
 	db := testpostgres.OpenMigratedWithRiver(t)
+	return seedReleaseArtworkContinuation(t, db, openPublicationRiver(t, db))
+}
+
+func seedReleaseArtworkContinuation(t *testing.T, db *bun.DB, client RiverInserter) releaseArtworkContinuationFixture {
+	t.Helper()
 	id := uuid.New()
-	client := newSourceRepublishRiverClient(t, t.Context(), db)
 	f := releaseArtworkContinuationFixture{t: t, db: db, repo: NewLibraryRepository(db), client: client, release: id, mbid: id.String()}
 	if err := f.repo.EnqueueReleaseArtwork(t.Context(), client, LibraryEditionArtworkArgs{ReleaseMBID: f.mbid}, ReleaseArtworkInsertOpts(4)); err != nil {
 		t.Fatal(err)

@@ -12,8 +12,9 @@ import (
 
 func TestFailUnstartedPublicationSourceCleanupDeliveryRequiresExactZeroFrontierPostgreSQL(t *testing.T) {
 	t.Parallel()
+	db := openPublicationExecutionDB(t)
 	t.Run("running claimed exact claim with permission enabled and changed source facts", func(t *testing.T) {
-		ctx, fixture, repository, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
+		ctx, fixture, repository, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 		if _, err := fixture.db.ExecContext(ctx, `UPDATE source_location SET size_bytes=size_bytes+1 WHERE id=(SELECT (source_snapshot->>'source_location_id')::uuid FROM source_cleanup_item WHERE id=?)`, itemID); err != nil {
 			t.Fatal(err)
 		}
@@ -49,7 +50,7 @@ func TestFailUnstartedPublicationSourceCleanupDeliveryRequiresExactZeroFrontierP
 	})
 
 	t.Run("started mutation frontier retained", func(t *testing.T) {
-		ctx, fixture, repository, guard, operationID, itemID, _ := setupStartedCleanupRemoval(t)
+		ctx, fixture, repository, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 		if outcome, _, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 			return PublicationSourceCleanupNativeUnresolved, context.Canceled
 		}); err == nil || outcome != PublicationSourceCleanupRemovalBlocked {

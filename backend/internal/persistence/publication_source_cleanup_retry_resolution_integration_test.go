@@ -118,8 +118,7 @@ func TestPublicationSourceCleanupRetryResolutionLifecyclePostgreSQL(t *testing.T
 		{"same revision rewrite", retryReplacementSameRevisionScenario},
 		{"wrong resolution claim", retryReplacementWrongResolutionClaimScenario},
 		{"incomplete frontier", retryReplacementIncompleteFrontierScenario},
-		{"enqueue rollback", retryReplacementEnqueueFailureScenario},
-		{"concurrent replacement", retryReplacementConcurrentScenario},
+		{"concurrent replacement after enqueue rollback", retryReplacementConcurrentScenario},
 	})
 }
 

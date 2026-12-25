@@ -145,7 +145,7 @@ func TestMatchingRecheckSamePathRetirementScopesOverlapPostgreSQL(t *testing.T) 
 	movedRecheck := seedMatchingRecheckBatch(t, first.db, movedSource)
 	seedMatchingRecheckReceipt(t, moved, movedRecheck, movedOld, movedClaim, false)
 	repository := NewSetupManagerRepository(first.db)
-	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
+	repository.SetRiverInserter(openPublicationRiver(t, first.db))
 	// Exercise the legacy exact-receipt settlement and callback lock scopes.
 	// Fresh matching installs use the ordinary Begin/Finish permit instead.
 	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, moved.guard, movedResult.Observation.RelativePath, movedResult.Observation.PayloadSHA256); err != nil {
@@ -455,7 +455,7 @@ func TestMatchingRecheckMixedReceiptsEnqueueOnLastSamePathPostgreSQL(t *testing.
 	seedMatchingRecheckReceipt(t, moved, recheck, movedOld, movedClaim, false)
 	seedMatchingRecheckReceipt(t, same, recheck, sameOld, sameClaim, true)
 	repository := NewSetupManagerRepository(moved.db)
-	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, moved.db))
+	repository.SetRiverInserter(openPublicationRiver(t, moved.db))
 	settle := func(tx bun.Tx, fixture publicationExecutionFixture) error {
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, &TrackPublicationAttempt{OperationID: fixture.guard.OperationID})
 		if err != nil {
@@ -502,7 +502,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	seedMatchingRecheckReceipt(t, first, recheck, firstOld, firstClaim, false)
 	seedMatchingRecheckReceipt(t, second, recheck, secondOld, secondClaim, false)
 	repository := NewSetupManagerRepository(first.db)
-	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
+	repository.SetRiverInserter(openPublicationRiver(t, first.db))
 	// Exercise legacy exact-receipt settlement feeding the batch finalizer;
 	// this is not a fresh native install or a permit admission test.
 	settleLegacy := func(f publicationExecutionFixture, result PublicationResult) {
@@ -575,7 +575,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if err := repository.RecordMatchingRecheckMoveCandidate(ctx, second.guard, secondResult.Observation.RelativePath, secondResult.Observation.PayloadSHA256); err != nil {
 		t.Fatal(err)
 	}
-	failing := &sourceRepublishFailAfterRiverInsert{RiverInserter: newSourceRepublishRiverClient(t, ctx, first.db)}
+	failing := &sourceRepublishFailAfterRiverInsert{RiverInserter: openPublicationRiver(t, first.db)}
 	repository.SetRiverInserter(failing)
 	if committed, err := repository.CommitPublicationResult(ctx, second.guard, secondResult); err == nil || committed {
 		t.Fatalf("failed enqueue committed receipt: committed=%v err=%v", committed, err)
@@ -584,7 +584,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if err := first.db.NewRaw(`SELECT committed_at IS NOT NULL FROM matching_local_recheck_publication WHERE operation_id=?`, second.guard.OperationID).Scan(ctx, &receiptCommitted); err != nil || receiptCommitted || countFinalizeJobs() != 0 {
 		t.Fatalf("failed enqueue did not roll back receipt and job: committed=%v err=%v", receiptCommitted, err)
 	}
-	repository.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, first.db))
+	repository.SetRiverInserter(openPublicationRiver(t, first.db))
 	settleLegacy(second, secondResult)
 	if countFinalizeJobs() != 1 {
 		t.Fatal("complete receipt set did not enqueue exact finalization")

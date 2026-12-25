@@ -68,14 +68,13 @@ func TestProviderCacheConcurrentIdenticalReceipt(t *testing.T) {
 // Exercise the conditional writes themselves so the remaining graph readers
 // cannot serialize this race before either statement reaches the reservation.
 func TestMusicBrainzFirstOutcomeWriteOrder(t *testing.T) {
+	t.Parallel()
+	db, repo, source := openMusicBrainzMergeMatrix(t)
 	for _, issueFirst := range []bool{false, true} {
 		for _, commit := range []bool{false, true} {
 			t.Run(fmt.Sprintf("issueFirst=%t/commit=%t", issueFirst, commit), func(t *testing.T) {
-				t.Parallel()
-				db := testpostgres.OpenMigrated(t)
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 				defer cancel()
-				repo, source := seedMusicBrainzMergeSource(t, ctx, db)
 				ticket, err := repo.BeginRefresh(ctx, source.ID, "artist-lookup:"+uuid.NewString(), source.ConfigurationIdentity)
 				if err != nil {
 					t.Fatal(err)

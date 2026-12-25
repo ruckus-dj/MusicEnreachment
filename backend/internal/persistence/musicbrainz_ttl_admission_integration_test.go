@@ -18,7 +18,6 @@ func TestMusicBrainzTTLAdmissionRollbackAndBindingPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	provider := Provider{ID: uuid.New(), Code: "musicbrainz"}
 	cache := NewProviderCacheRepository(db)
 	if err := cache.CreateProvider(ctx, &provider); err != nil {

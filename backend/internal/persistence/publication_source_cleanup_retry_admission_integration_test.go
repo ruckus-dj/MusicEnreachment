@@ -22,14 +22,9 @@ func TestPublicationSourceCleanupRetryScenariosPostgreSQL(t *testing.T) {
 		name string
 		run  func(*testing.T, *bun.DB)
 	}{
-		{"admission binds evidence", testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturnedEvidencePostgreSQL},
-		{"admission rolls back actual River insert", testAdmitPublicationSourceCleanupExplicitRetryRollsBackActualRiverInsertErrorPostgreSQL},
-		{"retry delivery acquires and replays", testClaimPublicationSourceCleanupExplicitRetryDeliveryAcquiresAndReplaysPostgreSQL},
-		{"retry delivery concurrent claim", testClaimPublicationSourceCleanupExplicitRetryDeliveryConcurrentPostgreSQL},
+		{"admission rollback, binding and advisory state", testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturnedEvidencePostgreSQL},
+		{"retry delivery fences, rollback, concurrent claim and replay", testClaimPublicationSourceCleanupExplicitRetryDeliveryAcquiresAndReplaysPostgreSQL},
 		{"retry delivery fences same-attempt redelivery", testCleanupRetrySameAttemptRedeliveryPostgreSQL},
-		{"retry delivery rejects stale bindings", testClaimPublicationSourceCleanupExplicitRetryDeliveryRejectsStaleBindingsPostgreSQL},
-		{"retry delivery commit rollback", testClaimPublicationSourceCleanupExplicitRetryDeliveryCommitFailureRollsBackPostgreSQL},
-		{"retry advisory state", testReadPublicationSourceCleanupExplicitRetryStatePostgreSQL},
 		{"removal concurrent callback", testRemovePublicationSourceCleanupItemConcurrentSingleCallbackPostgreSQL},
 		{"removal uncertain commit", testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPostgreSQL},
 		{"removal permission frontier", testRemovePublicationSourceCleanupItemRechecksPermissionAfterFrontierPostgreSQL},
@@ -40,12 +35,12 @@ func TestPublicationSourceCleanupRetryScenariosPostgreSQL(t *testing.T) {
 
 func failedPublicationSourceCleanupForRetry(t *testing.T) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID) {
 	t.Helper()
-	return failedPublicationSourceCleanupForRetryWithDatabase(t, nil, "")
+	return failedPublicationSourceCleanupForRetryWithDatabase(t, openPublicationExecutionDB(t), "")
 }
 
 func failedPublicationSourceCleanupForRetryWithDatabase(t *testing.T, db *bun.DB, scope string) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID) {
 	t.Helper()
-	ctx, fixture, repository, guard, operationID, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
+	ctx, fixture, repository, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, scope)
 	removeErr := errors.New("unlink result is uncertain")
 	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		return PublicationSourceCleanupNativeUnresolved, removeErr
@@ -82,7 +77,7 @@ func preservePublicationRemoveSourcesSetting(t *testing.T, db *bun.DB) {
 func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturnedEvidencePostgreSQL(t *testing.T, db *bun.DB) {
 	scope := uuid.NewString()
 	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, fixture, repository, guard, originalOperationID, _, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
+	ctx, fixture, repository, guard, originalOperationID, itemID := setupStartedCleanupRemoval(t, db, scope)
 	assertBlocked := func(name string) {
 		t.Helper()
 		before := cleanupRetryRetainedEvidence(t, ctx, fixture, originalOperationID)
@@ -101,7 +96,6 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	// The executing claim independently blocks admission before native completion
 	// or owner return is recorded.
 	assertBlocked("claim still executing")
-	itemID := mustCleanupItemID(t, ctx, fixture, originalOperationID)
 	uncertain := errors.New("uncertain native result")
 	if outcome, proof, err := repository.RemovePublicationSourceCleanupItem(ctx, guard, itemID, func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
 		return PublicationSourceCleanupNativeUnresolved, uncertain
@@ -176,6 +170,8 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	if err := fixture.db.NewRaw(`SELECT j.state FROM river_job j JOIN operation o ON o.river_job_id=j.id WHERE o.id=?`, originalOperationID).Scan(ctx, &riverState); err != nil || riverState != "running" {
 		t.Fatalf("original River job state=%q err=%v; want retained running row", riverState, err)
 	}
+	assertRetryAdmissionRollback(t, ctx, fixture, repository, originalOperationID)
+	assertRetryStateBeforeAdmission(t, ctx, repository, originalOperationID)
 	inserter := new(publicationSourceCleanupTestInserter)
 	result, err := repository.AdmitPublicationSourceCleanupExplicitRetry(ctx, originalOperationID, inserter)
 	if err != nil || result.OperationID == uuid.Nil || len(result.Blockers) != 0 {
@@ -184,6 +180,7 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	if got := cleanupRetryRetainedEvidence(t, ctx, fixture, originalOperationID); got != before {
 		t.Fatalf("admission rewrote retained original evidence:\nbefore %s\nafter  %s", before, got)
 	}
+	assertQueuedRetryState(t, ctx, fixture, repository, originalOperationID, result.OperationID)
 	var kind string
 	var argsOnlyOperationID bool
 	if err := fixture.db.NewRaw(`SELECT kind,args::jsonb=jsonb_build_object('operation_id',?) FROM river_job WHERE id=(SELECT river_job_id FROM operation WHERE id=?)`, result.OperationID, result.OperationID).Scan(ctx, &kind, &argsOnlyOperationID); err != nil {
@@ -209,13 +206,11 @@ func testAdmitPublicationSourceCleanupExplicitRetryRejectsThenBindsOwnerReturned
 	}
 }
 
-func testAdmitPublicationSourceCleanupExplicitRetryRollsBackActualRiverInsertErrorPostgreSQL(t *testing.T, db *bun.DB) {
-	scope := uuid.NewString()
-	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, fixture, repository, _, originalOperationID := failedPublicationSourceCleanupForRetryWithDatabase(t, db, scope)
+func assertRetryAdmissionRollback(t *testing.T, ctx context.Context, fixture publicationExecutionFixture, repository *SetupManagerRepository, originalOperationID uuid.UUID) {
+	t.Helper()
 	inserter := &publicationSourceCleanupTestInserter{err: errors.New("injected after actual River insert")}
 	result, err := repository.AdmitPublicationSourceCleanupExplicitRetry(ctx, originalOperationID, inserter)
-	if err == nil || result.OperationID != uuid.Nil || inserter.args == nil {
+	if !errors.Is(err, inserter.err) || result.OperationID != uuid.Nil || inserter.args == nil {
 		t.Fatalf("injected actual River insert failure = %+v,%v args=%#v", result, err, inserter.args)
 	}
 	raw, err := json.Marshal(inserter.args)

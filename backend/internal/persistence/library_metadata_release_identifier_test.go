@@ -3,7 +3,26 @@ package persistence
 import (
 	"encoding/json"
 	"testing"
+
+	"github.com/google/uuid"
 )
+
+func TestAcceptedReleaseIdentifierRejectsMalformedEvidence(t *testing.T) {
+	for _, raw := range []string{
+		`{}`, `{"fetch_order":1}`, `{"authority":4}`, `{"authority":4,"fetch_order":null}`,
+		`{"authority":-1,"fetch_order":11}`, `{"authority":1.5,"fetch_order":1}`, `{"authority":1,"fetch_order":1.5}`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			accepted := acceptedProviderReleaseFields{
+				fields:   map[string]json.RawMessage{"asin": json.RawMessage(`"B001234567"`)},
+				evidence: map[string]json.RawMessage{"asin": json.RawMessage(raw)},
+			}
+			if _, err := accepted.identifierBaseline(uuid.Nil); err == nil {
+				t.Fatal("accepted malformed ASIN evidence")
+			}
+		})
+	}
+}
 
 func TestAcceptedReleaseIdentifierStrings(t *testing.T) {
 	tests := []struct {

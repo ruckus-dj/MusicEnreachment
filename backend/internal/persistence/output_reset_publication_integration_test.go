@@ -23,7 +23,6 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := context.Background()
-	initializeRiver(t, ctx, db)
 	oldRoot, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -102,7 +101,7 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *oldCleanup.RiverJobID); err != nil {
 		t.Fatal(err)
 	}
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	repository.SetRiverInserter(client)
 	if changed, err := repository.RestoreMissingMaintenanceDelivery(ctx, oldCleanup); err != nil || !changed {
 		var retained, oldJob bool
@@ -148,7 +147,7 @@ func TestOutputResetClearsOnlyPublicationNamespaceStatePostgreSQL(t *testing.T) 
 		t.Fatal(err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		job, err := newSourceRepublishRiverClient(t, ctx, db).InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: publish}, nil)
+		job, err := openPublicationRiver(t, db).InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: publish}, nil)
 		if err != nil {
 			return err
 		}

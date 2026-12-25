@@ -55,27 +55,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	inserter := new(publicationSourceCleanupTestInserter)
-	request := PublicationSourceCleanupAdmission{PositionID: f.guard.ExpectedPositionID, ExpectedEpoch: f.guard.Epoch, ExpectedGeneration: f.guard.CandidateGeneration}
-	admitted, err := repo.AdmitPublicationSourceCleanup(ctx, request, inserter)
-	if err != nil || admitted.OperationID == uuid.Nil {
-		t.Fatalf("admit cleanup = %+v, %v", admitted, err)
-	}
-	args, err := json.Marshal(inserter.args)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var jobID int64
-	if err := f.db.NewRaw(`SELECT river_job_id FROM operation WHERE id=?`, admitted.OperationID).Scan(ctx, &jobID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,args=?::jsonb WHERE id=?`, string(args), jobID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	guard := PublicationSourceCleanupDeliveryGuard{OperationID: admitted.OperationID, ApplicationAttempt: 1, RiverJobID: jobID, RiverAttempt: 1, ClaimUUID: uuid.New(), BootUUID: uuid.New(), DeliveryToken: "cleanup-validation", Epoch: f.guard.Epoch, PositionID: request.PositionID}
-	if got, err := repo.ClaimPublicationSourceCleanupDelivery(ctx, guard); err != nil || got != PublicationDeliveryAcquired {
-		t.Fatalf("claim = %q, %v", got, err)
-	}
+	guard, operationID := admitAndClaimReadySourceCleanup(t, ctx, f, repo)
 	validate := func() bool {
 		t.Helper()
 		valid := false
@@ -100,14 +80,14 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		'items',(SELECT COALESCE(jsonb_agg(to_jsonb(i) ORDER BY id),'[]') FROM source_cleanup_item i WHERE operation_id=?),
 		'owners',(SELECT COALESCE(jsonb_agg(to_jsonb(o) ORDER BY item_id),'[]') FROM source_cleanup_owner o WHERE operation_id=?),
 		'claims',(SELECT COALESCE(jsonb_agg(to_jsonb(c) ORDER BY application_attempt),'[]') FROM publication_execution_claim c WHERE operation_id=?))::text`
-	if err := f.db.NewRaw(evidence, admitted.OperationID, admitted.OperationID, admitted.OperationID, admitted.OperationID).Scan(ctx, &before); err != nil {
+	if err := f.db.NewRaw(evidence, operationID, operationID, operationID, operationID).Scan(ctx, &before); err != nil {
 		t.Fatal(err)
 	}
 	if !validate() {
 		t.Fatal("repeated validation blocked an unchanged delivery")
 	}
 	var after string
-	if err := f.db.NewRaw(evidence, admitted.OperationID, admitted.OperationID, admitted.OperationID, admitted.OperationID).Scan(ctx, &after); err != nil {
+	if err := f.db.NewRaw(evidence, operationID, operationID, operationID, operationID).Scan(ctx, &after); err != nil {
 		t.Fatal(err)
 	}
 	if after != before {
@@ -118,17 +98,17 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		name, query string
 		argument    any
 	}{
-		{"source digest", `UPDATE source_cleanup_item SET source_snapshot=jsonb_set(source_snapshot,'{media_variant_id}',to_jsonb(repeat('ab',32))) WHERE operation_id=?`, admitted.OperationID},
-		{"source size", `UPDATE source_location SET size_bytes=size_bytes+1 WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
-		{"source mtime", `UPDATE source_location SET mtime=mtime+interval '1 microsecond' WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
-		{"source root unavailable", `UPDATE source_root SET status='unavailable',safe_error='source unavailable' WHERE id IN (SELECT source_root_id FROM source_cleanup_owner WHERE operation_id=?)`, admitted.OperationID},
+		{"source digest", `UPDATE source_cleanup_item SET source_snapshot=jsonb_set(source_snapshot,'{media_variant_id}',to_jsonb(repeat('ab',32))) WHERE operation_id=?`, operationID},
+		{"source size", `UPDATE source_location SET size_bytes=size_bytes+1 WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, operationID},
+		{"source mtime", `UPDATE source_location SET mtime=mtime+interval '1 microsecond' WHERE id IN (SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=?)`, operationID},
+		{"source root unavailable", `UPDATE source_root SET status='unavailable',safe_error='source unavailable' WHERE id IN (SELECT source_root_id FROM source_cleanup_owner WHERE operation_id=?)`, operationID},
 		{"link selection", `UPDATE track_source SET selected=NOT selected WHERE media_variant_id=?`, variantID},
 		{"link revision", `UPDATE track_source SET updated_at=updated_at+interval '1 microsecond' WHERE media_variant_id=?`, variantID},
 		{"link origin", `UPDATE track_source SET decision_origin='local_fallback' WHERE media_variant_id=?`, variantID},
 		{"link removal", `DELETE FROM track_source WHERE media_variant_id=?`, variantID},
-		{"borrower validation", `UPDATE track_publication SET validated_at=validated_at+interval '1 microsecond' WHERE position_id=?`, request.PositionID},
-		{"owner root mismatch", `UPDATE source_cleanup_owner SET source_root_id='11111111-1111-4111-8111-111111111111' WHERE operation_id=?`, admitted.OperationID},
-		{"retained operation source work hold", `INSERT INTO operation_source_work_hold(operation_id,work_id) SELECT ?,work_id FROM source_cleanup_owner WHERE operation_id=?`, []any{f.guard.OperationID, admitted.OperationID}},
+		{"borrower validation", `UPDATE track_publication SET validated_at=validated_at+interval '1 microsecond' WHERE position_id=?`, guard.PositionID},
+		{"owner root mismatch", `UPDATE source_cleanup_owner SET source_root_id='11111111-1111-4111-8111-111111111111' WHERE operation_id=?`, operationID},
+		{"retained operation source work hold", `INSERT INTO operation_source_work_hold(operation_id,work_id) SELECT ?,work_id FROM source_cleanup_owner WHERE operation_id=?`, []any{f.guard.OperationID, operationID}},
 		{"output epoch", `UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, uuid.New()},
 	} {
 		t.Run(mutation.name, func(t *testing.T) {
@@ -160,13 +140,13 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	// job, queued operation, frozen attempt, and source-hold grant all exist in
 	// this database. The cleanup publisher's own attempt was consumed above.
 	var baselineHolds int
-	if err := f.db.NewRaw(`SELECT count(*) FROM publication_source_hold WHERE source_location_id=(SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=? LIMIT 1)`, admitted.OperationID).Scan(ctx, &baselineHolds); err != nil {
+	if err := f.db.NewRaw(`SELECT count(*) FROM publication_source_hold WHERE source_location_id=(SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=? LIMIT 1)`, operationID).Scan(ctx, &baselineHolds); err != nil {
 		t.Fatal(err)
 	}
 	if baselineHolds != 0 {
 		t.Fatalf("baseline foreign publication holds = %d, want 0", baselineHolds)
 	}
-	err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		var rootID uuid.UUID
 		var locationID uuid.UUID
 		var workID uuid.UUID
@@ -176,7 +156,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		var mtime time.Time
 		if err := tx.NewRaw(`SELECT o.source_root_id,o.source_location_id,o.work_id,l.media_variant_id,r.configured_path,r.inventory_path,l.relative_path,l.size_bytes,l.mtime
 			FROM source_cleanup_owner o JOIN source_location l ON l.id=o.source_location_id JOIN source_root r ON r.id=o.source_root_id
-			WHERE o.operation_id=? LIMIT 1`, admitted.OperationID).
+			WHERE o.operation_id=? LIMIT 1`, operationID).
 			Scan(ctx, &rootID, &locationID, &workID, &variant, &configuredPath, &inventoryPath, &relativePath, &size, &mtime); err != nil {
 			return err
 		}
@@ -296,7 +276,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		t.Fatalf("validate foreign publication hold: %v", err)
 	}
 	var restoredHolds int
-	if err := f.db.NewRaw(`SELECT count(*) FROM publication_source_hold WHERE source_location_id=(SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=? LIMIT 1)`, admitted.OperationID).Scan(ctx, &restoredHolds); err != nil {
+	if err := f.db.NewRaw(`SELECT count(*) FROM publication_source_hold WHERE source_location_id=(SELECT source_location_id FROM source_cleanup_owner WHERE operation_id=? LIMIT 1)`, operationID).Scan(ctx, &restoredHolds); err != nil {
 		t.Fatal(err)
 	}
 	if restoredHolds != baselineHolds {
@@ -308,7 +288,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	// A Local recheck protects the exact work/location tuple while the automatic
 	// assignment is rechecked. It must veto execution and block a distinct
 	// current borrower even though that borrower's own publication is valid.
-	recheckID := insertMatchingLocalRecheckSourceProtection(t, ctx, f.db, admitted.OperationID, false)
+	recheckID := insertMatchingLocalRecheckSourceProtection(t, ctx, f.db, operationID, false)
 	if validate() {
 		t.Fatal("claimed cleanup delivery validated under a Local recheck source veto")
 	}
@@ -321,7 +301,7 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		INSERT INTO release_medium(release_id,medium)
 		SELECT DISTINCT release_id, medium FROM fixture_position
 		ON CONFLICT (release_id,medium) DO NOTHING
-	) SELECT 1 FROM fixture_position`, borrowerPositionID, request.PositionID).Exec(ctx); err != nil {
+	) SELECT 1 FROM fixture_position`, borrowerPositionID, guard.PositionID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.NewRaw(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at) VALUES ((SELECT source_sha256 FROM fixture_probe),(SELECT id FROM fixture_probe),?,?,?,'borrower.flac','{}','{}','{}','{}',1,now())`, borrowerPositionID, f.guard.Epoch, borrowerGeneration).Exec(ctx); err != nil {
@@ -349,22 +329,22 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 	}
 	// A stale worker attempt and a stale retained claim must each block without
 	// modifying the remaining execution state.
-	if _, err := f.db.NewRaw(`UPDATE river_job SET attempt=2 WHERE id=?`, jobID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE river_job SET attempt=2 WHERE id=?`, guard.RiverJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if validate() {
 		t.Fatal("stale River attempt validated")
 	}
-	if _, err := f.db.NewRaw(`UPDATE river_job SET attempt=1 WHERE id=?`, jobID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE river_job SET attempt=1 WHERE id=?`, guard.RiverJobID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.NewRaw(`UPDATE publication_execution_claim SET delivery_token='stale' WHERE operation_id=?`, admitted.OperationID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE publication_execution_claim SET delivery_token='stale' WHERE operation_id=?`, operationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if validate() {
 		t.Fatal("stale delivery token validated")
 	}
-	if _, err := f.db.NewRaw(`UPDATE publication_execution_claim SET delivery_token=? WHERE operation_id=?`, guard.DeliveryToken, admitted.OperationID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`UPDATE publication_execution_claim SET delivery_token=? WHERE operation_id=?`, guard.DeliveryToken, operationID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if !validate() {
@@ -383,10 +363,10 @@ func TestValidatePublicationSourceCleanupExecutionInputsPostgreSQL(t *testing.T)
 		t.Fatalf("start cleanup after restoring inputs = %v, %v", started, err)
 	}
 	var itemID uuid.UUID
-	if err := f.db.NewRaw(`SELECT id FROM source_cleanup_item WHERE operation_id=?`, admitted.OperationID).Scan(ctx, &itemID); err != nil {
+	if err := f.db.NewRaw(`SELECT id FROM source_cleanup_item WHERE operation_id=?`, operationID).Scan(ctx, &itemID); err != nil {
 		t.Fatal(err)
 	}
-	assertMatchingLocalRecheckBlocksCleanupRemoval(t, ctx, f, repo, guard, admitted.OperationID, itemID)
+	assertMatchingLocalRecheckBlocksCleanupRemoval(t, ctx, f, repo, guard, operationID, itemID)
 }
 
 func TestStartPublicationSourceCleanupExecutionConcurrentSingleWinnerPostgreSQL(t *testing.T) {

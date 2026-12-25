@@ -557,8 +557,8 @@ func replacementRollbackSnapshot(t *testing.T, f retryResolutionFixture) map[str
 	return snapshot
 }
 
-func retryReplacementEnqueueFailureScenario(t *testing.T, db *bun.DB, scope string) {
-	f := returnFailedRetryForReplacementWithDatabase(t, db, scope)
+func assertReplacementEnqueueRollback(t *testing.T, f retryResolutionFixture) {
+	t.Helper()
 	before := replacementRollbackSnapshot(t, f)
 	sentinel := errors.New("insert job then fail replacement")
 	inserter := &publicationSourceCleanupTestInserter{err: sentinel}
@@ -579,6 +579,7 @@ func retryReplacementEnqueueFailureScenario(t *testing.T, db *bun.DB, scope stri
 
 func retryReplacementConcurrentScenario(t *testing.T, db *bun.DB, scope string) {
 	f := returnFailedRetryForReplacementWithDatabase(t, db, scope)
+	assertReplacementEnqueueRollback(t, f)
 	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
 	defer cancel()
 	type outcome struct {

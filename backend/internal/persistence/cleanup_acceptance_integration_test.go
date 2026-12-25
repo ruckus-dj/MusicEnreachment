@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -257,14 +256,6 @@ func resumeCleanupReservationForTest(ctx context.Context, tx bun.Tx, artifactID 
 		return err
 	}
 	return ResumeSourceAnalysisArtifactCleanupTx(ctx, tx, []uuid.UUID{workID}, client)
-}
-
-func initializeRiver(t *testing.T, _ context.Context, db *bun.DB) {
-	t.Helper()
-	driver := riverdatabasesql.New(db.DB)
-	if _, err := river.NewClient(driver, &river.Config{}); err != nil {
-		t.Fatalf("create River client: %v", err)
-	}
 }
 
 func insertCleanupAcceptanceArtifactAtRoot(t *testing.T, ctx context.Context, db *bun.DB, state, rootPath string) uuid.UUID {

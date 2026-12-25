@@ -58,6 +58,13 @@ func TestValidateLibraryArtistPhotoOriginal(t *testing.T) {
 				t.Fatalf("validateLibraryArtistPhotoOriginal = (%q, %v), want (%q, %v)",
 					mime, has, test.wantMIME, test.wantHas)
 			}
+			if test.wantErr {
+				record := artistPhotoProviderRecord("",
+					"https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Photo.png/330px-Photo.png",
+					"https://commons.wikimedia.org/wiki/File:Photo.png", "CC BY-SA 4.0")
+				record.OriginalData, record.OriginalMIME = test.data, test.mime
+				assertInvalidArtistPhotoSave(t, record)
+			}
 		})
 	}
 }

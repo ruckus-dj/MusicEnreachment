@@ -6,5 +6,5 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	os.Exit(Run(m))
+	os.Exit(RunWithReuse(m))
 }

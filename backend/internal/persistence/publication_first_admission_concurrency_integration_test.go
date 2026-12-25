@@ -55,7 +55,6 @@ func TestFirstPublicationNamespacePlanningRacePostgreSQL(t *testing.T) {
 
 func testPausedFirstAdmission(t *testing.T, scenario string) {
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, t.Context(), db)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	repo := NewSetupManagerRepository(db)

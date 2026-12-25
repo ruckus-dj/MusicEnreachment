@@ -31,7 +31,7 @@ func testPublicationCleanupHoldRelease(t *testing.T, mode string) {
 	ctx := context.Background()
 	f := preparePublicationResultFixture(t)
 	repo := NewSetupManagerRepository(f.db)
-	repo.SetRiverInserter(newSourceRepublishRiverClient(t, ctx, f.db))
+	repo.SetRiverInserter(openPublicationRiver(t, f.db))
 	_, _, variant, _ := pubSourceProtectionHoldWithFixture(t, f)
 	if _, err := f.db.NewRaw(`INSERT INTO source_work_variant_identity(work_id,media_variant_id)
 		SELECT work_id,media_variant_id FROM publication_source_hold WHERE operation_id=?`, f.guard.OperationID).Exec(ctx); err != nil {

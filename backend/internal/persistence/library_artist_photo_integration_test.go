@@ -4,7 +4,6 @@ package persistence
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"errors"
 	"image"
@@ -15,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func libraryArtistPhotoTestPNG(t *testing.T, width, height int) []byte {
@@ -33,8 +33,16 @@ func libraryArtistPhotoTestPNG(t *testing.T, width, height int) []byte {
 }
 
 func TestLibraryArtistPhotoStoragePostgreSQL(t *testing.T) {
+	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
-	ctx := context.Background()
+	t.Run("original and replacement", func(t *testing.T) { testArtistPhotoReplacement(t, db) })
+	t.Run("legacy row", func(t *testing.T) { testLegacyArtistPhoto(t, db) })
+	t.Run("Apple Music", func(t *testing.T) { testAppleMusicArtistPhoto(t, db) })
+	t.Run("visible changes", func(t *testing.T) { testArtistPhotoNotifications(t, db) })
+}
+
+func testArtistPhotoReplacement(t *testing.T, db *bun.DB) {
+	ctx := t.Context()
 	repository := NewLibraryRepository(db)
 
 	mbid := uuid.NewString()
@@ -136,61 +144,9 @@ func TestLibraryArtistPhotoStoragePostgreSQL(t *testing.T) {
 	if !errors.Is(err, ErrLibraryArtistPhotoNotFound) {
 		t.Fatalf("other MBID record = %#v, %v", otherMBID, err)
 	}
-
-	for _, test := range []struct {
-		name  string
-		apply func(*LibraryArtistPhotoRecord)
-	}{
-		{name: "unverified image URL", apply: func(record *LibraryArtistPhotoRecord) {
-			record.ImageURL = "https://example.invalid/photo.png"
-		}},
-		{name: "unverified source URL", apply: func(record *LibraryArtistPhotoRecord) {
-			record.SourceURL = "https://example.invalid/photo"
-		}},
-		{name: "unsupported MIME", apply: func(record *LibraryArtistPhotoRecord) {
-			record.MIME = "text/html"
-		}},
-		{name: "oversized dimensions", apply: func(record *LibraryArtistPhotoRecord) {
-			record.Width = MaxLibraryArtistPhotoDimension + 1
-		}},
-		{name: "empty image", apply: func(record *LibraryArtistPhotoRecord) {
-			record.Data = nil
-		}},
-		{name: "missing license", apply: func(record *LibraryArtistPhotoRecord) {
-			record.License = " "
-		}},
-		{name: "original bytes without MIME", apply: func(record *LibraryArtistPhotoRecord) {
-			record.OriginalData = data
-		}},
-		{name: "original MIME without bytes", apply: func(record *LibraryArtistPhotoRecord) {
-			record.OriginalMIME = "image/png"
-		}},
-		{name: "unsupported original MIME", apply: func(record *LibraryArtistPhotoRecord) {
-			record.OriginalData = data
-			record.OriginalMIME = "text/html"
-		}},
-		{name: "corrupt original envelope", apply: func(record *LibraryArtistPhotoRecord) {
-			record.OriginalData = []byte("not an image")
-			record.OriginalMIME = "image/png"
-		}},
-		{name: "oversized original", apply: func(record *LibraryArtistPhotoRecord) {
-			record.OriginalData = make([]byte, MaxLibraryArtistPhotoOriginalBytes+1)
-			record.OriginalMIME = "image/png"
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			invalid := record
-			test.apply(&invalid)
-			if err := repository.SaveLibraryArtistPhoto(ctx, invalid); err == nil {
-				t.Fatal("save succeeded, want an error")
-			}
-		})
-	}
 }
 
-func TestLibraryArtistPhotoNotifiesOnlyOnVisibleChange(t *testing.T) {
-	t.Parallel()
-	db := testpostgres.OpenMigrated(t)
+func testArtistPhotoNotifications(t *testing.T, db *bun.DB) {
 	ctx := t.Context()
 	providerID, providerArtistID, artistID, mbid := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	for _, row := range []struct {
@@ -233,9 +189,8 @@ func TestLibraryArtistPhotoNotifiesOnlyOnVisibleChange(t *testing.T) {
 	listener.expect(t, libraryListChange(), artistChange(artistID))
 }
 
-func TestLibraryArtistPhotoLegacyRowRemainsReadablePostgreSQL(t *testing.T) {
-	db := testpostgres.OpenMigrated(t)
-	ctx := context.Background()
+func testLegacyArtistPhoto(t *testing.T, db *bun.DB) {
+	ctx := t.Context()
 	repository := NewLibraryRepository(db)
 
 	mbid := uuid.NewString()

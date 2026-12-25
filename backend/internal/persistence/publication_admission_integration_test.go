@@ -58,7 +58,6 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	positions := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 	release, tracks := uuid.New(), []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {

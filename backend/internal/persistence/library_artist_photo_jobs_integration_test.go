@@ -18,7 +18,7 @@ func TestNewLibraryReleaseAdmitsArtistPhotoAtomicallyPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	artistID, unboundID, artistMBID, providerArtistID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	var providerID uuid.UUID
 	if err := db.NewRaw(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')

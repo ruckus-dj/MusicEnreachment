@@ -18,6 +18,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestRecoverTerminalPublicationJobPostgreSQL(t *testing.T) {
@@ -143,23 +144,45 @@ func TestRecoverTerminalPublicationsCatchupPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	first := newPublicationExecutionFixture(t)
 	repo := NewSetupManagerRepository(first.db)
-	fixtures := []publicationExecutionFixture{first}
-	for i := 0; i < 101; i++ {
-		fixtures = append(fixtures, newPublicationExecutionFixtureWithDatabase(t, first.db, uuid.NewString()))
+	// Cross the 100-row page boundary with distinct positions, attempts and
+	// deliveries. Recovery does not need a different catalog or audio probe
+	// for each position.
+	var ids []uuid.UUID
+	if err := first.db.NewRaw(`WITH positions AS (
+		INSERT INTO release_track(release_id,track_id,position)
+		SELECT release_id,track_id,n FROM release_track CROSS JOIN generate_series(1,101) n
+		WHERE id=? RETURNING id
+	), owners AS (
+		SELECT id AS position_id,gen_random_uuid() AS operation_id FROM positions
+	), jobs AS (
+		INSERT INTO river_job(kind,args,queue,state,attempt,finalized_at)
+		SELECT 'publish_track_v1',jsonb_build_object('operation_id',operation_id),
+			'publication','cancelled',1,now() FROM owners RETURNING id,args
+	), operations AS (
+		INSERT INTO operation(id,kind,state,stage,input_snapshot,attempt,river_job_id)
+		SELECT operation_id,'publish_track_v1','queued','queued',
+			jsonb_set(input_snapshot,'{position_id}',to_jsonb(position_id)),1,j.id
+		FROM owners JOIN jobs j ON j.args->>'operation_id'=operation_id::text
+		CROSS JOIN operation o WHERE o.id=? RETURNING id
+	)
+	INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,
+		intent_kind,phase,frozen_inputs,namespace_manifest,prepared_lyrics)
+	SELECT o.id,p.position_id,a.epoch,gen_random_uuid(),a.intent_kind,a.phase,
+		a.frozen_inputs,a.namespace_manifest,a.prepared_lyrics
+	FROM operations o JOIN owners p ON p.operation_id=o.id
+	CROSS JOIN track_publication_attempt a WHERE a.operation_id=? RETURNING operation_id`,
+		first.guard.ExpectedPositionID, first.guard.OperationID, first.guard.OperationID).Scan(ctx, &ids); err != nil || len(ids) != 101 {
+		t.Fatalf("seed catchup page: %d attempts, %v", len(ids), err)
 	}
-	for _, f := range fixtures {
-		if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, f.guard.RiverJobID); err != nil {
-			t.Fatal(err)
-		}
-	}
+	setPublicationJobTerminal(t, first, "cancelled")
+	ids = append(ids, first.guard.OperationID)
 	if err := repo.RecoverTerminalPublications(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, f := range fixtures {
-		op, err := repo.GetOperation(ctx, f.guard.OperationID)
-		if err != nil || op.State != "failed" {
-			t.Fatalf("operation %s = %+v, %v; want failed", f.guard.OperationID, op, err)
-		}
+	var failed int
+	if err := first.db.NewRaw(`SELECT count(*) FROM operation WHERE id IN (?) AND state='failed'`,
+		bun.In(ids)).Scan(ctx, &failed); err != nil || failed != len(ids) {
+		t.Fatalf("catchup failed %d of %d operations: %v", failed, len(ids), err)
 	}
 }
 
@@ -192,7 +215,7 @@ func TestRecoverTerminalPublicationsIsolatesRestoreFailurePostgreSQL(t *testing.
 	setPublicationJobTerminal(t, completed, "completed")
 
 	repo := NewSetupManagerRepository(first.db)
-	client := openPublicationRetryRiver(t, ctx, first.db)
+	client := openPublicationRiver(t, first.db)
 	transient := errors.New("injected insert failure")
 	repo.SetRiverInserter(failAfterRestoringPublicationJob{RiverInserter: client, err: transient})
 	if err := repo.RecoverTerminalPublications(ctx); !errors.Is(err, transient) {
@@ -233,7 +256,7 @@ func TestRecoverCompletedPublicationKeepsBusinessOutcomePostgreSQL(t *testing.T)
 	ctx := t.Context()
 	completed := preparePublicationResultFixture(t)
 	repo := NewSetupManagerRepository(completed.db)
-	client := openPublicationRetryRiver(t, ctx, completed.db)
+	client := openPublicationRiver(t, completed.db)
 	repo.SetRiverInserter(client)
 	if ok, err := repo.CommitPublicationResult(ctx, completed.guard, publicationResultForFixture(completed)); err != nil || !ok {
 		t.Fatalf("commit publication = %t, %v", ok, err)
@@ -294,7 +317,7 @@ func TestRecoverTerminalPublicationRearmsEachNativePermitAtMostOncePostgreSQL(t 
 			f := newPublicationExecutionFixture(t)
 			pubSourceProtectionHoldWithFixture(t, f)
 			repo := NewSetupManagerRepository(f.db)
-			repo.SetRiverInserter(openPublicationRetryRiver(t, ctx, f.db))
+			repo.SetRiverInserter(openPublicationRiver(t, f.db))
 			if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
 				t.Fatalf("claim = %s, %v", outcome, err)
 			}
@@ -349,7 +372,7 @@ func TestRecoverMissingRefusedPublicationDoesNotRearmPostgreSQL(t *testing.T) {
 	execTerminalPublicationFixture(t, f, `UPDATE track_publication_attempt SET prepared_lyrics=?::jsonb WHERE operation_id=?`,
 		string(mustPublicationJSON(PublicationPreparedLyrics{Source: "none"})), f.guard.OperationID)
 	repo := NewSetupManagerRepository(f.db)
-	repo.SetRiverInserter(openPublicationRetryRiver(t, ctx, f.db))
+	repo.SetRiverInserter(openPublicationRiver(t, f.db))
 	if outcome, err := repo.ClaimPublicationDelivery(ctx, f.guard); err != nil || outcome != PublicationDeliveryAcquired {
 		t.Fatalf("claim = %s, %v", outcome, err)
 	}

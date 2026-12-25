@@ -126,20 +126,18 @@ func TestTrackEditionRevisionConstraints(t *testing.T) {
 
 func TestTrackEditionRevisionRejectsSnapshotBeforeWait(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	t.Run("release track row", func(t *testing.T) {
-		t.Parallel()
-		testTrackEditionWait(t, `UPDATE release_track SET position=3 WHERE track_id=?`)
+		testTrackEditionWait(t, db, `UPDATE release_track SET position=3 WHERE track_id=?`)
 	})
 	t.Run("guard row", func(t *testing.T) {
-		t.Parallel()
-		testTrackEditionWait(t, `INSERT INTO release_track(release_id,track_id,position)
+		testTrackEditionWait(t, db, `INSERT INTO release_track(release_id,track_id,position)
 			SELECT release_id,track_id,3 FROM release_track WHERE track_id=?`)
 	})
 }
 
-func testTrackEditionWait(t *testing.T, contenderSQL string) {
+func testTrackEditionWait(t *testing.T, db *bun.DB, contenderSQL string) {
 	t.Helper()
-	db := testpostgres.OpenMigrated(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	track, release := uuid.New(), uuid.New()

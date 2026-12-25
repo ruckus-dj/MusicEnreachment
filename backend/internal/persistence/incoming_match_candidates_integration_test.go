@@ -4,7 +4,6 @@ package persistence_test
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -111,7 +110,6 @@ func newIncomingMatchFixture(t *testing.T, ctx context.Context, db *bun.DB, conf
 
 func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun.DB, paths []string, configureRelease ...func(json.RawMessage) json.RawMessage) *incomingMatchFixture {
 	t.Helper()
-	workDirectory := stagedFixtureWorkDirectory(t, ctx, db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	root := createInventoryRoot(t, ctx, inventory, "/srv/incoming-match-candidates")
 	root.ProcessingMode = service.SourceProcessingModeStaged
@@ -122,61 +120,28 @@ func newIncomingMatchFixtureWithPaths(t *testing.T, ctx context.Context, db *bun
 	var works []*persistence.SourceAnalysisWork
 	for _, path := range paths {
 		location := insertAnalysisLocation(t, ctx, db, root.ID, path, 4096, probeMtime())
-		work := normalizedWork(t, ctx, inventory, root, location,
-			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"},
-			persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"},
-		)
-		operation := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil, true)
-		if err := inventory.CreateNormalizedSourceAnalysisOperationAndEnqueue(ctx, operation, openScanEnqueueRiver(t, db), service.SourceAnalysisJobArgs{OperationID: operation.ID}, nil); err != nil {
-			t.Fatalf("admit source analysis: %v", err)
-		}
-		delivery := persistence.SourceAnalysisOperationDelivery{Attempt: operation.Attempt, JobID: *operation.RiverJobID}
-		started, _, mode, err := inventory.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "darwin", "arm64")
-		if err != nil {
-			t.Fatalf("start source analysis: %v", err)
-		}
-		if started.State != "running" || mode != service.SourceProcessingModeStaged {
-			t.Fatalf("source analysis delivery = state %q mode %q", started.State, mode)
-		}
-		attempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
-			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
-			JobID: *operation.RiverJobID, Step: persistence.SourceStepMetadata,
-		})
-		if err != nil {
-			t.Fatalf("claim metadata analysis step: %v", err)
-		}
-		fence := persistence.SourceAnalysisArtifactFence{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID}
-		artifactRepository := persistence.NewSourceAnalysisArtifactRepository(db)
-		artifactID := uuid.New()
-		if _, err := artifactRepository.Acquire(ctx, artifactID, fence, workDirectory); err != nil {
-			t.Fatalf("acquire staged metadata artifact: %v", err)
-		}
-		if _, err := artifactRepository.MarkReady(ctx, artifactID, fence, stagedFixtureVersion(location.SizeBytes)); err != nil {
-			t.Fatalf("mark staged metadata artifact ready: %v", err)
-		}
-		hashAttempt, err := inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
-			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: delivery.JobID, Step: persistence.SourceStepSHA256,
-		})
-		if err != nil {
+		// The folder refresh test covers staged analysis through settlement.
+		// Matching starts with its persisted results and reconciliation event.
+		work := normalizedWork(t, ctx, inventory, root, location)
+		variant := seedSuccessfulSHA(t, db, work)
+		metadataID := uuid.New()
+		var analysisID uuid.UUID
+		if err := db.NewRaw(`SELECT sha256_applied_operation_id FROM media_variant WHERE source_sha256=?`, variant).Scan(ctx, &analysisID); err != nil {
 			t.Fatal(err)
 		}
-		digest := sha256.Sum256(work.ID[:])
-		if _, err := inventory.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
-			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: delivery.JobID,
-			StepAttempt: hashAttempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256",
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := inventory.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
-			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt,
-			JobID: *operation.RiverJobID, StepAttempt: attempt,
-			ObservedTags: json.RawMessage(`{"ARTIST":["Fixture Artist"],"ALBUM":["Fixture Album"]}`),
-			Provenance:   json.RawMessage(`{"source":"integration-test"}`), ObservedAt: time.Now().UTC(),
-		}); err != nil {
-			t.Fatalf("apply current metadata capture: %v", err)
-		}
-		if err := inventory.SettleNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "succeeded", "complete", ""); err != nil {
-			t.Fatalf("settle completed metadata analysis: %v", err)
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at)
+				VALUES (?,'analyze_source','succeeded','complete','{}',now());
+			INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?);
+			INSERT INTO media_metadata_result(id,source_sha256,observed_tags,provenance,observed_at,winning_result_id,applied_operation_id)
+				VALUES (?,?,'{"ARTIST":["Fixture Artist"],"ALBUM":["Fixture Album"]}','{"source":"integration-test"}',now(),?,?);
+			INSERT INTO source_analysis_step(work_id,step,state,success_reuse_origin,success_metadata_result_id)
+				VALUES (?,'metadata','succeeded','executed',?);
+			UPDATE source_analysis_step SET step_attempt=1,last_operation_id=? WHERE work_id=?;
+			INSERT INTO incoming_matching_reconcile_event(id,source_operation_id,source_attempt,reason)
+				VALUES (?, ?, 1, 'analysis_success')`, analysisID, work.ID, variant,
+			metadataID, variant, metadataID, analysisID, work.ID, metadataID, analysisID, work.ID, uuid.New(), analysisID); err != nil {
+			t.Fatalf("seed analysed matching source: %v", err)
 		}
 		seedMatchingAudio(t, db, work.ID)
 		works = append(works, work)

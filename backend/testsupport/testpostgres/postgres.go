@@ -51,6 +51,10 @@ var process struct {
 	clusterPIDReady bool
 	adminURL        string
 	adminDB         *bun.DB
+	recycle         bool
+	roles           string
+	appPool         fixturePool
+	riverPool       fixturePool
 	template        string
 	riverTemplate   string
 	resources       []string
@@ -142,34 +146,52 @@ func openTemplate(t *testing.T, withRiver bool) *bun.DB {
 	t.Cleanup(func() { span.log(t) })
 	admin := adminDatabase(t)
 	template := migratedTemplate(t, admin, withRiver)
-	name := resourcePrefix + strings.ReplaceAll(uuid.NewString(), "-", "")
-	createDatabaseForFixture(t, admin, name, template, span)
-	process.createdTest.Add(1)
-	recordFamily(t.Name())
-	poolStart := time.Now()
-	database, err := openPool(databaseURL(t, name))
-	if err != nil {
-		span.record("pool_open_ping", time.Since(poolStart), err)
-		t.Fatalf("open migrated PostgreSQL database: %v", err)
+	pool := &process.appPool
+	if withRiver {
+		pool = &process.riverPool
 	}
-	if err := database.PingContext(context.Background()); err != nil {
-		closeStart := time.Now()
-		closeErr := database.Close()
-		span.record("pool_close", time.Since(closeStart), closeErr)
-		span.record("pool_open_ping", time.Since(poolStart), err)
-		t.Fatalf("connect to migrated PostgreSQL database: %v", err)
+	recycle := process.recycle && process.ownedDisposable
+	var database *bun.DB
+	var name string
+	if recycle {
+		name = resourcePrefix + strings.ReplaceAll(uuid.NewString(), "-", "")
+		database = pool.acquire(t, admin, name, template, span)
 	}
-	span.record("pool_open_ping", time.Since(poolStart), nil)
-	ownedDisposable := process.ownedDisposable
-	t.Cleanup(func() {
-		if err := releaseFixtureDatabase(name, span, ownedDisposable); err != nil {
-			t.Errorf("drop isolated PostgreSQL database %s: %v", name, err)
+	if database == nil {
+		// A rejected clone may already have been renamed. Never issue its URL.
+		name = resourcePrefix + strings.ReplaceAll(uuid.NewString(), "-", "")
+		createDatabaseForFixture(t, admin, name, template, span)
+		process.createdTest.Add(1)
+		poolStart := time.Now()
+		var err error
+		database, err = openPool(databaseURL(t, name))
+		if err == nil {
+			err = database.PingContext(context.Background())
 		}
-	})
+		span.record("pool_open_ping", time.Since(poolStart), err)
+		if err != nil {
+			if database != nil {
+				_ = database.Close()
+			}
+			t.Fatalf("connect to migrated PostgreSQL database: %v", err)
+		}
+	}
+	recordFamily(t.Name())
 	t.Cleanup(func() {
 		start := time.Now()
 		err := database.Close()
 		span.record("pool_close", time.Since(start), err)
+		if recycle {
+			if err != nil {
+				t.Errorf("close migrated PostgreSQL database: %v", err)
+			} else {
+				pool.put(name)
+			}
+			return
+		}
+		if err := releaseFixtureDatabase(name, span, process.ownedDisposable); err != nil {
+			t.Errorf("drop isolated PostgreSQL database %s: %v", name, err)
+		}
 	})
 	return database
 }
@@ -230,6 +252,9 @@ func Run(m *testing.M) int {
 		time.Duration(process.createNanos.Load()).Round(time.Millisecond),
 		time.Duration(process.dropNanos.Load()).Round(time.Millisecond),
 		process.createdTemplate.Load(), process.dropAttempts.Load())
+	if process.recycle {
+		fmt.Fprintf(os.Stderr, " reused=%d retired=%d", reused.Load(), retired.Load())
+	}
 	if process.clusterReclaimed.Load() > 0 {
 		fmt.Fprintf(os.Stderr, " cluster_reclaimed=%d cluster_path=%s", process.clusterReclaimed.Load(), process.clusterWorkDir)
 	}
@@ -291,12 +316,19 @@ func adminDatabase(t *testing.T) *bun.DB {
 		process.adminURL = os.Getenv("TEST_DATABASE_URL")
 		if process.adminURL == "" {
 			// These clusters are disposable; crash durability is not under test.
-			config := postgres.DefaultConfig().Version(postgres.V18).Port(0).StartParameters(map[string]string{
+			params := map[string]string{
 				"fsync": "off", "full_page_writes": "off", "synchronous_commit": "off",
 				"wal_level": "minimal", "max_wal_senders": "0",
 				// Parallel fixtures can each hold locks for the entire baseline.
 				"max_locks_per_transaction": "512",
-			})
+			}
+			if process.recycle {
+				// Avoid background ANALYZE changing fixture catalogs during checkout.
+				params["autovacuum"] = "off"
+				params["jit"] = "off"
+				params["track_counts"] = "off"
+			}
+			config := postgres.DefaultConfig().Version(postgres.V18).Port(0).StartParameters(params)
 			config = config.Hooks(postgres.Hooks{Ready: []postgres.Hook{
 				func(_ context.Context, info postgres.InstanceInfo) (func(context.Context) error, error) {
 					process.clusterWorkDir = info.WorkDir
@@ -346,6 +378,13 @@ func adminDatabase(t *testing.T) *bun.DB {
 			process.serverErr = fmt.Errorf("connect to PostgreSQL admin endpoint: %w", err)
 			return
 		}
+		if process.recycle && process.ownedDisposable {
+			if err := process.adminDB.DB.QueryRowContext(context.Background(), roleVersions).Scan(&process.roles); err != nil {
+				process.serverErr = fmt.Errorf("snapshot PostgreSQL roles: %w", err)
+				return
+			}
+			AddCleanup(func() error { return checkRoles(context.Background(), process.adminDB) })
+		}
 		if process.ownedDisposable && runtime.GOOS == "darwin" {
 			var err error
 			process.cloneEnabled, process.cloneDiagnostic, err = initializeCloneStrategy(process.adminDB, process.clusterWorkDir)
@@ -365,6 +404,11 @@ func adminDatabase(t *testing.T) *bun.DB {
 	})
 	if process.serverErr != nil {
 		t.Fatalf("initialize PostgreSQL integration server: %v", process.serverErr)
+	}
+	if process.recycle && process.ownedDisposable {
+		if err := checkRoles(t.Context(), process.adminDB); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return process.adminDB
 }
@@ -412,6 +456,15 @@ func migratedTemplate(t *testing.T, admin *bun.DB, withRiver bool) string {
 		}
 		if _, err := river.NewClient(driver, &river.Config{}); err != nil {
 			t.Fatalf("verify River template client: %v", err)
+		}
+	}
+	if process.recycle && process.ownedDisposable {
+		pool := &process.appPool
+		if withRiver {
+			pool = &process.riverPool
+		}
+		if err := pool.prepare(templateDB); err != nil {
+			t.Fatalf("prepare reusable PostgreSQL template: %v", err)
 		}
 	}
 	if err := templateDB.Close(); err != nil {

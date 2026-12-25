@@ -22,49 +22,46 @@ import (
 func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testing.T) {
 	t.Parallel()
 
-	t.Run("settles proved absence as manual review", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); err != nil {
-			t.Fatalf("settle manual fallback: %v", err)
-		}
-		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
-	})
-
-	t.Run("rejects a changed layout target", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
-		if _, err := run.db.NewRaw(`UPDATE incoming_group_member SET ready=NOT ready
-			WHERE group_id=? AND variant_id=(SELECT variant_id FROM incoming_group_member WHERE group_id=? ORDER BY variant_id LIMIT 1)`,
-			settlement.GroupID, settlement.GroupID).Exec(run.ctx); err != nil {
-			t.Fatalf("change a captured target member: %v", err)
-		}
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			t.Fatalf("stale layout settlement error = %v, want %v", err, persistence.ErrIncomingMatchConflict)
+	run, settlement := prepareAutomaticLocalFallbackSettlement(t)
+	candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
+	restore := func(t *testing.T, query string, args ...any) {
+		t.Helper()
+		t.Cleanup(func() {
+			if _, err := run.db.NewRaw(query, args...).Exec(run.ctx); err != nil {
+				t.Fatalf("restore fallback evidence: %v", err)
+			}
+		})
+	}
+	reject := func(t *testing.T, want error) {
+		t.Helper()
+		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, want) {
+			t.Fatalf("settlement error = %v, want %v", err, want)
 		}
 		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
+	}
+
+	t.Run("rejects a changed layout target", func(t *testing.T) {
+		const toggle = `UPDATE incoming_group_member SET ready=NOT ready
+			WHERE group_id=? AND variant_id=(SELECT variant_id FROM incoming_group_member WHERE group_id=? ORDER BY variant_id LIMIT 1)`
+		if _, err := run.db.NewRaw(toggle, settlement.GroupID, settlement.GroupID).Exec(run.ctx); err != nil {
+			t.Fatalf("change a captured target member: %v", err)
+		}
+		restore(t, toggle, settlement.GroupID, settlement.GroupID)
+		reject(t, persistence.ErrIncomingMatchConflict)
 	})
 
 	t.Run("rejects a later request generation", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
 		if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{settlement.GroupID})
 		}); err != nil {
 			t.Fatalf("request later reconciliation generation: %v", err)
 		}
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			t.Fatalf("later generation settlement error = %v, want %v", err, persistence.ErrIncomingMatchConflict)
-		}
-		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
+		restore(t, `UPDATE incoming_matching_generation SET requested_generation=? WHERE group_id=?`,
+			settlement.ObservedRequestGeneration, settlement.GroupID)
+		reject(t, persistence.ErrIncomingMatchConflict)
 	})
 
 	t.Run("rejects a new active unready member", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
 		var rootID uuid.UUID
 		var configured, inventory, relative string
 		var sizeBytes int64
@@ -78,22 +75,17 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 			settlement.GroupID, newVariant).Exec(run.ctx); err != nil {
 			t.Fatalf("insert new active unready member: %v", err)
 		}
+		restore(t, `DELETE FROM incoming_group_member WHERE group_id=? AND variant_id=?`, settlement.GroupID, newVariant)
 		if _, err := run.db.NewRaw(`INSERT INTO incoming_group_member_location(
 			group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
 			VALUES(?,?,?,?,?,?,?,?,now())`,
 			settlement.GroupID, newVariant, rootID, uuid.New(), configured, inventory, relative, sizeBytes).Exec(run.ctx); err != nil {
 			t.Fatalf("insert new active unready member location: %v", err)
 		}
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			t.Fatalf("changed membership settlement error = %v, want %v", err, persistence.ErrIncomingMatchConflict)
-		}
-		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
+		reject(t, persistence.ErrIncomingMatchConflict)
 	})
 
 	t.Run("defers Local catalog lock contention", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
 		blocker, err := run.db.BeginTx(run.ctx, nil)
 		if err != nil {
 			t.Fatalf("begin Local catalog writer transaction: %v", err)
@@ -104,26 +96,26 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		if _, err := blocker.ExecContext(lockCtx, `SELECT id FROM provider WHERE code='local' FOR UPDATE`); err != nil {
 			t.Fatalf("hold Local catalog writer lock: %v", err)
 		}
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
-			t.Fatalf("contended settlement error = %v, want %v", err, persistence.ErrMatchingLocalCatalogLocked)
-		}
-		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
+		reject(t, persistence.ErrMatchingLocalCatalogLocked)
 	})
 
 	t.Run("rejects changed Local catalog evidence", func(t *testing.T) {
-		t.Parallel()
-		run, settlement := prepareAutomaticLocalFallbackSettlement(t)
 		phantomID := uuid.New()
 		if _, err := run.db.NewRaw(`INSERT INTO provider_release(id,provider_id,provider_key,title)
 			SELECT ?, id, ?, 'Phantom' FROM provider WHERE code='local'`, phantomID, phantomID.String()).Exec(run.ctx); err != nil {
 			t.Fatalf("insert competing Local release: %v", err)
 		}
-		candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
-		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			t.Fatalf("stale catalog settlement error = %v, want %v", err, persistence.ErrIncomingMatchConflict)
+		restore(t, `DELETE FROM provider_release WHERE id=?`, phantomID)
+		reject(t, persistence.ErrIncomingMatchConflict)
+	})
+
+	// Only this case consumes the generation. It also proves that the
+	// preceding refusals left the original settlement usable.
+	t.Run("settles proved absence as manual review", func(t *testing.T) {
+		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); err != nil {
+			t.Fatalf("settle manual fallback: %v", err)
 		}
-		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
+		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
 	})
 }
 

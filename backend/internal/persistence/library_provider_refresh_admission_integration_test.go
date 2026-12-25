@@ -47,7 +47,6 @@ func TestLibraryProviderRefreshAdmissionBindsAndEnqueuesAtomicallyPostgreSQL(t *
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	identity := "cfg-library-refresh"
 	if _, err := db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_config_identity',?)`, identity).Exec(ctx); err != nil {
 		t.Fatal(err)

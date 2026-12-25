@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
-	"github.com/uptrace/bun"
 )
 
 func TestIncomingMatchEvaluationCASDistinguishesNeverAndEmptyAndSerializesWriters(t *testing.T) {
@@ -88,53 +87,46 @@ func TestIncomingMatchEvaluationRejectsChangedSavedLocationWitness(t *testing.T)
 }
 
 func TestIncomingMatchEvaluationRejectsStaleLookupAndUnownedDiscoveryPostgreSQL(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		mutate func(context.Context, *testing.T, *bun.DB, *incomingMatchFixture, *persistence.IncomingMatchEvaluation)
-	}{
-		{
-			name: "lookup revision changed",
-			mutate: func(ctx context.Context, t *testing.T, db *bun.DB, fixture *incomingMatchFixture, evaluation *persistence.IncomingMatchEvaluation) {
-				t.Helper()
-				if _, err := db.ExecContext(ctx, `UPDATE provider_response_cache SET revision='changed'
-					WHERE provider_source_id=? AND cache_key=?`, fixture.source, evaluation.Provider.CacheKey); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
-		{
-			name: "lookup payload changed without revision change",
-			mutate: func(ctx context.Context, t *testing.T, db *bun.DB, fixture *incomingMatchFixture, evaluation *persistence.IncomingMatchEvaluation) {
-				t.Helper()
-				if _, err := db.ExecContext(ctx, `UPDATE provider_response_cache SET payload=jsonb_set(payload, '{title}', '"changed"')
-					WHERE provider_source_id=? AND cache_key=?`, fixture.source, evaluation.Provider.CacheKey); err != nil {
-					t.Fatal(err)
-				}
-			},
-		},
-		{
-			name: "legacy unowned discovery requires replan",
-			mutate: func(_ context.Context, _ *testing.T, _ *bun.DB, fixture *incomingMatchFixture, evaluation *persistence.IncomingMatchEvaluation) {
-				evaluation.Provider.CacheRevisions = map[string]*string{fixture.cacheKey: nil}
-				evaluation.Provider.CacheKey = fixture.cacheKey
-				evaluation.Provider.CacheRevision = nil
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			db := testpostgres.OpenMigratedWithRiver(t)
-			ctx := context.Background()
-			fixture := newIncomingMatchFixture(t, ctx, db)
-			evaluation := fixture.evaluation(nil)
-			test.mutate(ctx, t, db, fixture, &evaluation)
-			repository := persistence.NewIncomingMatchCandidateRepository(db)
-			if err := repository.ReplaceIfCurrent(ctx, evaluation, map[uuid.UUID]*string{fixture.group.ID: nil}); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-				t.Fatalf("publish stale or unowned evidence = %v, want conflict", err)
-			}
-			header, _, err := repository.Get(ctx, fixture.group.ID)
-			if err != nil || header != nil {
-				t.Fatalf("rejected evaluation published header=%#v, err=%v", header, err)
-			}
-		})
+	db := testpostgres.OpenMigratedWithRiver(t)
+	ctx := t.Context()
+	fixture := newIncomingMatchFixture(t, ctx, db)
+	repository := persistence.NewIncomingMatchCandidateRepository(db)
+	assertConflict := func(t *testing.T, evaluation persistence.IncomingMatchEvaluation) {
+		t.Helper()
+		if err := repository.ReplaceIfCurrent(ctx, evaluation, map[uuid.UUID]*string{fixture.group.ID: nil}); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("publish stale or unowned evidence = %v, want conflict", err)
+		}
+		header, _, err := repository.Get(ctx, fixture.group.ID)
+		if err != nil || header != nil {
+			t.Fatalf("rejected evaluation published header=%#v, err=%v", header, err)
+		}
 	}
+	t.Run("legacy unowned discovery requires replan", func(t *testing.T) {
+		evaluation := fixture.evaluation(nil)
+		evaluation.Provider.CacheRevisions = map[string]*string{fixture.cacheKey: nil}
+		evaluation.Provider.CacheKey = fixture.cacheKey
+		evaluation.Provider.CacheRevision = nil
+		assertConflict(t, evaluation)
+	})
+	t.Run("lookup revision changed", func(t *testing.T) {
+		evaluation := fixture.evaluation(nil)
+		setRevision := func(revision *string) {
+			t.Helper()
+			if _, err := db.ExecContext(ctx, `UPDATE provider_response_cache SET revision=?
+				WHERE provider_source_id=? AND cache_key=?`, revision, fixture.source, evaluation.Provider.CacheKey); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { setRevision(evaluation.Provider.CacheRevision) })
+		setRevision(new("changed"))
+		assertConflict(t, evaluation)
+	})
+	t.Run("lookup payload changed without revision change", func(t *testing.T) {
+		evaluation := fixture.evaluation(nil)
+		if _, err := db.ExecContext(ctx, `UPDATE provider_response_cache SET payload=jsonb_set(payload, '{title}', '"changed"')
+			WHERE provider_source_id=? AND cache_key=?`, fixture.source, evaluation.Provider.CacheKey); err != nil {
+			t.Fatal(err)
+		}
+		assertConflict(t, evaluation)
+	})
 }

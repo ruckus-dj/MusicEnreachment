@@ -43,9 +43,11 @@ func testClaimPublicationSourceCleanupExplicitRetryDeliveryAcquiresAndReplaysPos
 	preservePublicationRemoveSourcesSetting(t, db)
 	ctx, fixture, repository, originalID, guard := admittedRunningCleanupRetryWithDatabase(t, db, scope)
 	before := cleanupRetryRetainedEvidence(t, ctx, fixture, originalID)
-	if outcome, err := repository.ClaimPublicationSourceCleanupExplicitRetryDelivery(ctx, guard); err != nil || outcome != PublicationDeliveryAcquired {
-		t.Fatalf("claim retry delivery=%s,%v", outcome, err)
-	}
+	assertStaleRetryClaimsRejected(t, ctx, fixture, repository, originalID, guard)
+	t.Run("rollback", func(t *testing.T) {
+		assertRetryClaimRollback(t, ctx, fixture, repository, originalID, guard)
+	})
+	assertConcurrentRetryClaim(t, ctx, repository, guard)
 	if got := cleanupRetryRetainedEvidence(t, ctx, fixture, originalID); got != before {
 		t.Fatalf("claim rewrote original evidence:\nbefore %s\nafter  %s", before, got)
 	}
@@ -79,10 +81,8 @@ func testClaimPublicationSourceCleanupExplicitRetryDeliveryAcquiresAndReplaysPos
 	}
 }
 
-func testClaimPublicationSourceCleanupExplicitRetryDeliveryConcurrentPostgreSQL(t *testing.T, db *bun.DB) {
-	scope := uuid.NewString()
-	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, _, repository, _, guard := admittedRunningCleanupRetryWithDatabase(t, db, scope)
+func assertConcurrentRetryClaim(t *testing.T, ctx context.Context, repository *SetupManagerRepository, guard PublicationSourceCleanupDeliveryGuard) {
+	t.Helper()
 	type result struct {
 		outcome PublicationDeliveryClaimOutcome
 		err     error
@@ -179,10 +179,8 @@ func testCleanupRetrySameAttemptRedeliveryPostgreSQL(t *testing.T, db *bun.DB) {
 	}
 }
 
-func testClaimPublicationSourceCleanupExplicitRetryDeliveryRejectsStaleBindingsPostgreSQL(t *testing.T, db *bun.DB) {
-	scope := uuid.NewString()
-	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, fixture, repository, originalID, guard := admittedRunningCleanupRetryWithDatabase(t, db, scope)
+func assertStaleRetryClaimsRejected(t *testing.T, ctx context.Context, fixture publicationExecutionFixture, repository *SetupManagerRepository, originalID uuid.UUID, guard PublicationSourceCleanupDeliveryGuard) {
+	t.Helper()
 	before := cleanupRetryRetainedEvidence(t, ctx, fixture, originalID)
 	assertRejected := func(name string, stale PublicationSourceCleanupDeliveryGuard) {
 		t.Helper()
@@ -254,15 +252,10 @@ func testClaimPublicationSourceCleanupExplicitRetryDeliveryRejectsStaleBindingsP
 	} else if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		t.Fatalf("restore source fact affected %d rows: %v", rows, err)
 	}
-	if outcome, err := repository.ClaimPublicationSourceCleanupExplicitRetryDelivery(ctx, guard); err != nil || outcome != PublicationDeliveryAcquired {
-		t.Fatalf("claim restored valid baseline=%s,%v", outcome, err)
-	}
 }
 
-func testClaimPublicationSourceCleanupExplicitRetryDeliveryCommitFailureRollsBackPostgreSQL(t *testing.T, db *bun.DB) {
-	scope := uuid.NewString()
-	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, fixture, repository, originalID, guard := admittedRunningCleanupRetryWithDatabase(t, db, scope)
+func assertRetryClaimRollback(t *testing.T, ctx context.Context, fixture publicationExecutionFixture, repository *SetupManagerRepository, originalID uuid.UUID, guard PublicationSourceCleanupDeliveryGuard) {
+	t.Helper()
 	before := cleanupRetryRetainedEvidence(t, ctx, fixture, originalID)
 	t.Cleanup(func() {
 		_, _ = fixture.db.ExecContext(ctx, `DROP TRIGGER IF EXISTS reject_retry_start_commit ON operation; DROP FUNCTION IF EXISTS reject_retry_start_commit()`)

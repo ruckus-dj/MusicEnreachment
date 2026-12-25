@@ -108,10 +108,11 @@ func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *test
 }
 
 func TestMandatoryArtistSearchRejectsForeignAndOlderReceiptsPostgreSQL(t *testing.T) {
+	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, name := range []string{"foreign operation", "older attempt", "unattributed legacy"} {
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			ctx := run.ctx
 			payload := json.RawMessage(`{"count":0,"offset":0,"created":"2025-01-01T00:00:00Z","artists":[]}`)
 			receiptID := run.operation.ID
@@ -183,10 +184,11 @@ func acceptedMandatorySearchFixture(run pendingAutomaticArtistDelivery, payload 
 }
 
 func TestMandatoryDiscoveryConcurrentChildReplacementPostgreSQL(t *testing.T) {
+	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
 	for _, rollback := range []bool{false, true} {
 		t.Run(fmt.Sprintf("rollback=%t", rollback), func(t *testing.T) {
-			t.Parallel()
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(run.ctx, run.fence); err != nil {
 				t.Fatal(err)
 			}
@@ -207,10 +209,12 @@ func TestMandatoryDiscoveryConcurrentChildReplacementPostgreSQL(t *testing.T) {
 }
 
 func TestMandatoryDiscoveryConcurrentReceiptWinnerPostgreSQL(t *testing.T) {
-	for _, scenario := range []string{"terminal commit", "terminal rollback", "incompatible receipt", "compatible receipt"} {
+	t.Parallel()
+	next := mandatoryArtistSearchCases(t)
+	// Only the rollback winner publishes a graph. Run it last.
+	for _, scenario := range []string{"terminal commit", "incompatible receipt", "compatible receipt", "terminal rollback"} {
 		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
-			run := prepareMandatoryArtistSearchBudget(t)
+			run := next(t)
 			ctx, db := run.ctx, run.db
 			if _, err := run.cache.ReserveMandatoryArtistSearchAttempt(ctx, run.fence); err != nil {
 				t.Fatal(err)
@@ -262,7 +266,13 @@ func TestMandatoryDiscoveryConcurrentReceiptWinnerPostgreSQL(t *testing.T) {
 			raceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- run.cache.ApplySuccessfulDiscovery(raceCtx, response) }()
+			go func() {
+				defer close(done)
+				done <- run.cache.ApplySuccessfulDiscovery(raceCtx, response)
+			}()
+			// Deferred cancellation and rollback release a blocked writer even
+			// on Fatal. Wait before the next case restores the shared rows.
+			t.Cleanup(func() { <-done })
 			deadline := time.Now().Add(5 * time.Second)
 			for {
 				var blocked bool

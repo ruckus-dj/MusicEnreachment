@@ -121,9 +121,26 @@ export function consumeJSONLines(stream, onLine) {
 	});
 }
 
+const persistencePackage = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
+const integrationTag = "-tags=integration";
+
+// Use exactly Go's tagged package discovery. If enumeration fails (including
+// malformed packages), let the ordinary ./... invocation report diagnostics.
+function schedule(options, list) {
+	const result = list("go", ["list", integrationTag, "./..."], {
+		...options, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+	});
+	if (result.error || result.status !== 0) return [["./..."]];
+	const packages = result.stdout.trim().split(/\r?\n/);
+	const remaining = packages.filter((pkg) => pkg !== persistencePackage);
+	if (!remaining.length || remaining.length + 1 !== packages.length) return [["./..."]];
+	return [[persistencePackage], remaining];
+}
+
 export async function runGoTests({
 	root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
 	spawnProcess = spawn,
+	list = spawnSync,
 	signals = process,
 	stdout = process.stdout,
 	stderr = process.stderr,
@@ -132,31 +149,80 @@ export async function runGoTests({
 	cacheBudgetBytes = defaultCacheBudgetBytes,
 	prepareCache = prepareGoCache,
 } = {}) {
+	const started = process.hrtime.bigint();
 	const gocache = prepareCache({ budgetBytes: cacheBudgetBytes }).dir;
 	const outputDir = path.resolve(root, "build/test-results");
 	await mkdir(outputDir, { recursive: true });
 	const jsonPath = path.join(outputDir, "go.jsonl");
 	const stderrPath = path.join(outputDir, "go.stderr.txt");
-	const raw = createWriteStream(jsonPath);
-	const errors = createWriteStream(stderrPath);
 	const aggregator = createAggregator();
-	const started = process.hrtime.bigint();
+	const options = {
+		cwd: path.join(root, "backend"),
+		env: { ...process.env, GOCACHE: gocache },
+	};
+	const batches = schedule(options, list);
+	let failure;
+	let interrupted;
+	for (const [index, packages] of batches.entries()) {
+		const result = await runBatch({
+			packages, options, spawnProcess, signals, aggregator,
+			jsonPath, stderrPath, append: index > 0,
+		});
+		if (result.error || result.signal) {
+			interrupted = result;
+			break;
+		}
+		// A test failure must not prevent coverage of the remaining packages.
+		if (result.code !== 0) failure ??= result.code ?? 1;
+	}
+	// A single build can exceed the budget, even when starting from an empty cache.
+	// Keep test diagnostics and cancellation authoritative if cleanup also fails.
+	let cleanupError;
+	try {
+		prepareCache({ budgetBytes: cacheBudgetBytes, env: { ...process.env, GOCACHE: gocache } });
+	} catch (error) {
+		cleanupError = error;
+		stderr.write(`Go cache cleanup failed: ${error.message}\n`);
+	}
+	const wallSeconds = Number(process.hrtime.bigint() - started) / 1e9;
+	const summary = aggregator.summary(wallSeconds);
+	await writeFile(
+		path.join(outputDir, "go-summary.json"),
+		`${JSON.stringify(summary, null, 2)}\n`,
+	);
+	if (interrupted || failure) {
+		await replay(jsonPath, stdout);
+		await replay(stderrPath, stderr);
+		if (interrupted?.error) throw interrupted.error;
+		if (interrupted?.signal) propagateSignal(interrupted.signal);
+		else setExitCode(failure);
+	} else if (cleanupError) {
+		throw cleanupError;
+	}
+	return summary;
+}
+
+async function runBatch({
+	packages, options, spawnProcess, signals, aggregator, jsonPath, stderrPath, append,
+}) {
+	const flags = append ? "a" : "w";
+	const raw = createWriteStream(jsonPath, { flags });
+	const errors = createWriteStream(stderrPath, { flags });
 	const child = spawnProcess(
 		"go",
 		[
 			"test",
 			"-json",
-			"-tags=integration",
+			integrationTag,
 			"-count=1",
 			"-p",
 			"8",
 			"-parallel",
 			"8",
-			"./...",
+			...packages,
 		],
 		{
-			cwd: path.join(root, "backend"),
-			env: { ...process.env, GOCACHE: gocache },
+			...options,
 			stdio: ["inherit", "pipe", "pipe"],
 		},
 	);
@@ -208,35 +274,12 @@ export async function runGoTests({
 	);
 	for (const [signal, handler] of handlers) signals.off(signal, handler);
 	const streamResults = await Promise.allSettled([parseDone, rawDone, stderrDone]);
-	const wallSeconds = Number(process.hrtime.bigint() - started) / 1e9;
-	const summary = aggregator.summary(wallSeconds);
-	await writeFile(
-		path.join(outputDir, "go-summary.json"),
-		`${JSON.stringify(summary, null, 2)}\n`,
-	);
-	// A single build can exceed the budget, even when starting from an empty cache.
-	// Keep test diagnostics and cancellation authoritative if cleanup also fails.
-	let cleanupError;
-	try {
-		prepareCache({ budgetBytes: cacheBudgetBytes, env: { ...process.env, GOCACHE: gocache } });
-	} catch (error) {
-		cleanupError = error;
-		stderr.write(`Go cache cleanup failed: ${error.message}\n`);
-	}
-	if (spawnError) throw spawnError;
-	if (captureFailure) throw captureFailure;
 	const streamFailure = streamResults.find((result) => result.status === "rejected");
-	if (streamFailure) throw streamFailure.reason;
-	if (requestedSignal || exit.code !== 0 || exit.signal) {
-		await replay(jsonPath, stdout);
-		await replay(stderrPath, stderr);
-		if (requestedSignal) propagateSignal(requestedSignal);
-		else if (exit.signal) propagateSignal(exit.signal);
-		else setExitCode(exit.code ?? 1);
-	} else if (cleanupError) {
-		throw cleanupError;
-	}
-	return summary;
+	return {
+		code: exit.code,
+		signal: requestedSignal ?? exit.signal,
+		error: spawnError ?? captureFailure ?? streamFailure?.reason,
+	};
 }
 
 async function replay(filename, destination) {

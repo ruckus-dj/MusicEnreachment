@@ -283,6 +283,14 @@ func (publisher driftingCurrentArtistPublisher) PublishCurrentArtistCalculationF
 }
 
 func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
+	t.Parallel()
+	shared := testpostgres.OpenMigratedWithRiver(t)
+	fixture := newIncomingMatchFixture(t, t.Context(), shared)
+	if _, err := shared.ExecContext(t.Context(), `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
 	tests := []struct {
 		name        string
 		empty       bool
@@ -304,10 +312,9 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
-			db := testpostgres.OpenMigratedWithRiver(t)
-			fixture := newIncomingMatchFixture(t, ctx, db)
+			hook := &currentArtistWakeGenerationHook{}
+			db := shared.WithQueryHook(hook)
 			repository := persistence.NewSetupManagerRepository(db)
 			client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 			if err != nil {
@@ -322,9 +329,6 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			exec(`INSERT INTO app_setting(setting_name,setting_value)
-				VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
-				ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 			const recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 			writeCard := func(title string, fetchOrder int) {
 				t.Helper()
@@ -344,6 +348,18 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			}
 			removeCard()
 			runID := uuid.New()
+			// Recovery scans all runs. Retire this case's deliveries and
+			// result before reusing the captured source and group.
+			defer func() {
+				exec(`DELETE FROM incoming_match_evaluation WHERE group_id=?;
+					DELETE FROM scan_pipeline_match_review WHERE run_id=?;
+					DELETE FROM scan_pipeline_operation_end WHERE operation_id=?;
+					DELETE FROM matching_apply_request WHERE parent_run_id=?;
+					DELETE FROM matching_run WHERE id=?;
+					DELETE FROM operation WHERE id=?;
+					DELETE FROM river_job WHERE args->>'operation_id'=?`,
+					fixture.group.ID, runID, runID, runID, runID, runID, runID.String())
+			}()
 			var hydrationID int64
 			if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt)
 				VALUES ('matching_evaluation_v1',?,jsonb_build_object('operation_id',?::text),'running',1) RETURNING id`,
@@ -362,7 +378,8 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			exec(`INSERT INTO matching_run_target(run_id,group_id,captured_group_revision,target_generation)
 				VALUES (?,?,'not a current input',1)`, runID, fixture.group.ID)
 			exec(`INSERT INTO incoming_matching_generation(group_id,high_water,current_run_id)
-				VALUES (?,1,?) ON CONFLICT(group_id) DO UPDATE SET high_water=1,current_run_id=EXCLUDED.current_run_id`,
+				VALUES (?,1,?) ON CONFLICT(group_id) DO UPDATE SET high_water=1,current_run_id=EXCLUDED.current_run_id,
+					committed_current_artist_order=0`,
 				fixture.group.ID, runID)
 			exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) VALUES (?,?,1)`, runID, hydrationID)
 			releases := fixture.releaseKeys[:1]
@@ -480,8 +497,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 						WHERE id=? RETURNING pg_backend_pid()`, runID).Scan(ctx, &pid); err != nil {
 						t.Fatal(err)
 					}
-					hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: extra, enabled: true, mutation: "observe"}
-					db.AddQueryHook(hook)
+					*hook = currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: extra, enabled: true, mutation: "observe"}
 					bounded, cancel := context.WithTimeout(ctx, 10*time.Second)
 					defer cancel()
 					done := make(chan error, 1)
@@ -537,8 +553,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
 					t.Fatal(err)
 				}
-				hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: wakeID, mutation: tt.race, enabled: true}
-				db.AddQueryHook(hook)
+				*hook = currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: wakeID, mutation: tt.race, enabled: true}
 				wakeJob := &river.Job[service.MatchingEvaluationOperationArgs]{
 					JobRow: &rivertype.JobRow{ID: wakeID, Attempt: 1},
 					Args:   service.MatchingEvaluationOperationArgs{OperationID: runID},
@@ -693,8 +708,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					if tt.failedState == "cancelled" {
 						// A new provider wake cannot invalidate a terminal
 						// recovery decision that reads no live inputs.
-						hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, enabled: true}
-						db.AddQueryHook(hook)
+						*hook = currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, enabled: true}
 						err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID)
 						hook.enabled = false
 						op, readErr := repository.GetOperation(ctx, runID)
@@ -703,8 +717,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 						}
 					}
 					if tt.failedState == "discarded" {
-						hook := &currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, mutation: "recovery cursor", enabled: true}
-						db.AddQueryHook(hook)
+						*hook = currentArtistWakeGenerationHook{db: db.DB, runID: runID, jobID: jobID, mutation: "recovery cursor", enabled: true}
 						err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID)
 						hook.enabled = false
 						if err != nil || hook.err != nil || hook.seen != 1 {

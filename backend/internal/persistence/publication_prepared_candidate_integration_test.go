@@ -20,7 +20,6 @@ import (
 func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 	base := newFirstAdmissionFixture(t, ctx, db)
 	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_format','mka') ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
 		t.Fatal(err)
@@ -28,7 +27,7 @@ func TestPreparedAudioUpgradeHandoffPostgreSQL(t *testing.T) {
 	source := base.variantID.String()
 	fixture := seedSourceRepublishAdmissionFixture(t, base, "prepared-upgrade")
 	fixture.admission.Prepare = sourceRepublishAdmissionPlanner(t, base.selections[0].InstallationID, new(int), false)
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	operation, err := base.repo.AdmitSourceRepublishRetainingSelection(ctx, fixture.admission, client)
 	if err != nil {
 		t.Fatal(err)

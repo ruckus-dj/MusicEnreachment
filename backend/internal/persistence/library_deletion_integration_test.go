@@ -41,7 +41,6 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	repository := NewSetupManagerRepository(db)
-	initializeRiver(t, ctx, db)
 	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 	if err != nil {
 		t.Fatalf("create real River client: %v", err)

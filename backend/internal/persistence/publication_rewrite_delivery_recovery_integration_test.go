@@ -36,7 +36,7 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
 			f, repository, input, _ := prepareManualLyricsCommitFixtureWithDatabase(t, db, uuid.NewString())
-			client := openPublicationRetryRiver(t, ctx, f.db)
+			client := openPublicationRiver(t, f.db)
 			exec := func(query string, args ...any) {
 				t.Helper()
 				if _, err := f.db.ExecContext(ctx, query, args...); err != nil {
@@ -137,7 +137,7 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 func TestMissingRewriteRestoreRollsBackOnOperationChangePostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	f, repository, _, _ := prepareManualLyricsCommitFixture(t)
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := f.db.ExecContext(ctx, query, args...); err != nil {

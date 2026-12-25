@@ -17,13 +17,13 @@ import (
 // The merge's final compare-and-swap is already uncommitted when the layout
 // writer starts. The writer must retain the statement's original snapshot.
 func TestTrackEditionRevisionReverseOrdering(t *testing.T) {
+	db := testpostgres.OpenMigrated(t)
 	for _, commitWinner := range []bool{true, false} {
 		name := "rollback"
 		if commitWinner {
 			name = "commit"
 		}
 		t.Run(name, func(t *testing.T) {
-			db := testpostgres.OpenMigrated(t)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			release, track, other, position, otherPosition := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()

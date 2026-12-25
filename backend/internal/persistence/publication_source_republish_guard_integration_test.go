@@ -195,7 +195,6 @@ func TestCommitSourceRepublishResultSuccessAndLateRollbackPostgreSQL(t *testing.
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 
 	// Prove the valid result baseline before exercising SQL rollback.
 	f, repository, input, observation, baselineAuthority := prepareSourceRepublishResultFixture(t, db, "source-republish-success-"+uuid.NewString())
@@ -517,7 +516,6 @@ func TestCommitSourceRepublishOptionalResultBridgesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, ctx, db)
 
 	// A selected manual value whose read-back falls back remains pending while
 	// CURRENT receives a truthful warning summary and no applied receipt.

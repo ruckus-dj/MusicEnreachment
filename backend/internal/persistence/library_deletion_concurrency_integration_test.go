@@ -25,7 +25,6 @@ func TestLibraryDeletionSettlementLocksExactDependenciesPostgreSQL(t *testing.T)
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	initializeRiver(t, ctx, db)
 	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
 	if err != nil {
 		t.Fatal(err)

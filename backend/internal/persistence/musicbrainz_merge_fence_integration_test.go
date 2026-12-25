@@ -615,7 +615,7 @@ func TestMusicBrainzRecordingMergeWithRetainedFirstAttemptPostgreSQL(t *testing.
 		t.Fatal(err)
 	}
 	operation, candidate := uuid.New(), uuid.New()
-	client := newSourceRepublishRiverClient(t, ctx, db)
+	client := openPublicationRiver(t, db)
 	var jobID int64
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		job, err := client.InsertTx(ctx, tx.Tx, publication.TrackArgs{OperationID: operation}, nil)

@@ -49,7 +49,7 @@ func TestPublicationRetryRequiresExactQuiescentWriter(t *testing.T) {
 			if changed, err := repo.FailTerminalPublication(ctx, candidate); !changed || err != nil {
 				t.Fatalf("terminal = %t, %v", changed, err)
 			}
-			client := openPublicationRetryRiver(t, ctx, f.db)
+			client := openPublicationRiver(t, f.db)
 			assertDenied := func() {
 				t.Helper()
 				if got, err := repo.RetryPublicationOperationAndEnqueue(ctx, guard.OperationID, client); got != nil || err == nil {
@@ -176,7 +176,7 @@ func testOrdinaryPublicationRetryQuiescence(t *testing.T, missing bool) {
 	if changed, err := repo.FailTerminalPublication(ctx, candidate); !changed || err != nil {
 		t.Fatalf("terminal = %t, %v", changed, err)
 	}
-	client := openPublicationRetryRiver(t, ctx, f.db)
+	client := openPublicationRiver(t, f.db)
 	assertDenied := func(state string) {
 		t.Helper()
 		if got, err := repo.RetryPublicationOperationAndEnqueue(ctx, guard.OperationID, client); got != nil || !errors.Is(err, ErrOrdinaryPublicationInstallPending) {

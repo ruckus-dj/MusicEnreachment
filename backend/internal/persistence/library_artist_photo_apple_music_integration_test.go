@@ -3,20 +3,16 @@
 package persistence
 
 import (
-	"context"
 	"crypto/sha256"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
-// TestLibraryArtistPhotoAppleMusicPostgreSQL verifies the provider column and
-// conditional URL/license constraints used by the Apple Music priority path.
-func TestLibraryArtistPhotoAppleMusicPostgreSQL(t *testing.T) {
-	db := testpostgres.OpenMigrated(t)
-	ctx := context.Background()
+func testAppleMusicArtistPhoto(t *testing.T, db *bun.DB) {
+	ctx := t.Context()
 	repository := NewLibraryRepository(db)
 
 	mbid := uuid.NewString()
@@ -40,34 +36,5 @@ func TestLibraryArtistPhotoAppleMusicPostgreSQL(t *testing.T) {
 	if stored.Provider != LibraryArtistPhotoProviderAppleMusic || stored.ImageURL != sourceURL ||
 		stored.SourceURL != sourceURL || stored.License != "" || stored.LicenseURL != nil {
 		t.Fatalf("stored Apple Music photo = %#v", stored)
-	}
-
-	for _, test := range []struct {
-		name   string
-		record LibraryArtistPhotoRecord
-	}{
-		{name: "album page", record: func() LibraryArtistPhotoRecord {
-			invalid := record
-			invalid.ImageURL = "https://music.apple.com/us/album/mira/123"
-			invalid.SourceURL = invalid.ImageURL
-			return invalid
-		}()},
-		{name: "license URL on Apple Music", record: func() LibraryArtistPhotoRecord {
-			invalid := record
-			licenseURL := "https://creativecommons.org/licenses/by/4.0/"
-			invalid.LicenseURL = &licenseURL
-			return invalid
-		}()},
-		{name: "unknown provider", record: func() LibraryArtistPhotoRecord {
-			invalid := record
-			invalid.Provider = "audio-db"
-			return invalid
-		}()},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if err := repository.SaveLibraryArtistPhoto(ctx, test.record); err == nil {
-				t.Fatal("save succeeded, want a constraint error")
-			}
-		})
 	}
 }

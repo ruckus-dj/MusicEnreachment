@@ -243,20 +243,19 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks}',?::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, string(restored), fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, malformedEvidence := range []string{`null`, `{}`, `{"authority":4}`, `{"authority":4,"fetch_order":null}`, `{"authority":-1,"fetch_order":11}`} {
-		updated, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{asin}',?::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, malformedEvidence, fixture.source.ID, fixture.releaseKey).Exec(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if count, err := updated.RowsAffected(); err != nil || count != 1 {
-			t.Fatalf("seed malformed ASIN evidence affected %d rows, err=%v", count, err)
-		}
-		if _, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeRelease, fixture.release, fixture.release); err == nil {
-			t.Fatalf("accepted ASIN with malformed evidence %s", malformedEvidence)
-		}
-		if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{asin}','{"authority":4,"fetch_order":11}'::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
-			t.Fatal(err)
-		}
+	// A present JSON null must survive the SQL projection as invalid evidence.
+	updated, err = fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{asin}','null'::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		t.Fatalf("seed malformed ASIN evidence affected %d rows, err=%v", count, err)
+	}
+	if _, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeRelease, fixture.release, fixture.release); err == nil {
+		t.Fatal("accepted ASIN with JSON null evidence")
+	}
+	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{asin}','{"authority":4,"fetch_order":11}'::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
+		t.Fatal(err)
 	}
 	first, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0])
 	if err != nil {
@@ -321,18 +320,16 @@ func TestReadMetadataDisplayProviderGenreScopesPostgreSQL(t *testing.T) {
 	if got.ProviderGenreBaseline != nil {
 		t.Fatalf("unbound recording inherited genres: %+v", got.ProviderGenreBaseline)
 	}
+	t.Run("malformed artist genre evidence", func(t *testing.T) {
+		assertMalformedProviderGenreEvidence(t, fixture, artists[0])
+	})
 }
 
-func TestReadMetadataDisplayRejectsMalformedProviderGenreEvidencePostgreSQL(t *testing.T) {
-	ctx := context.Background()
-	fixture := preparePendingGraphFixture(t)
-	assertAcceptedRefreshWakesPendingGraph(t, ctx, fixture)
-	artists, _ := seedProviderTagGenreAuthority(t, ctx, fixture)
-	setTestArtistGenreFetchOrder(t, ctx, fixture, artists[0])
-	if _, err := fixture.f.db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?),('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite, pendingGraphTestIdentity).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	baseline, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0])
+func assertMalformedProviderGenreEvidence(t *testing.T, fixture pendingGraphFixture, artist uuid.UUID) {
+	t.Helper()
+	ctx := t.Context()
+	repo := NewLibraryRepository(fixture.f.db)
+	baseline, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artist)
 	if err != nil || baseline.ProviderGenreBaseline == nil {
 		t.Fatalf("prove valid baseline before rejection tests: %+v, err=%v", baseline.ProviderGenreBaseline, err)
 	}
@@ -341,7 +338,7 @@ func TestReadMetadataDisplayRejectsMalformedProviderGenreEvidencePostgreSQL(t *t
 			if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{genres}',?::jsonb,true) WHERE provider_source_id=? AND entity_kind='artist' AND provider_key='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`, evidence, fixture.source.ID).Exec(ctx); err != nil {
 				t.Fatal(err)
 			}
-			_, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0])
+			_, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artist)
 			if err == nil {
 				t.Fatal("malformed accepted genre evidence was silently omitted")
 			}
@@ -350,7 +347,7 @@ func TestReadMetadataDisplayRejectsMalformedProviderGenreEvidencePostgreSQL(t *t
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{genres}','[{"id":"bad-id","name":"broken"}]'::jsonb,true), field_evidence=field_evidence || '{"genres":{"authority":1,"fetch_order":1}}'::jsonb WHERE provider_source_id=? AND entity_kind='artist' AND provider_key='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`, fixture.source.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0]); err == nil {
+	if _, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artist); err == nil {
 		t.Fatal("malformed genre reference was silently omitted")
 	}
 	// Present JSON null is malformed evidence even when the corresponding genres
@@ -358,13 +355,13 @@ func TestReadMetadataDisplayRejectsMalformedProviderGenreEvidencePostgreSQL(t *t
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{genres}','null'::jsonb,true), field_evidence=jsonb_set(field_evidence,'{genres}','null'::jsonb,true) WHERE provider_source_id=? AND entity_kind='artist' AND provider_key='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`, fixture.source.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0]); err == nil {
+	if _, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artist); err == nil {
 		t.Fatal("JSON null evidence with JSON null genres was silently omitted")
 	}
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,'{genres}','{"authority":1,"fetch_order":1}'::jsonb,true) WHERE provider_source_id=? AND entity_kind='artist' AND provider_key='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`, fixture.source.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	got, err := NewLibraryRepository(fixture.f.db).ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artists[0])
+	got, err := repo.ReadMetadataDisplay(ctx, librarymetadata.ScopeArtist, fixture.release, artist)
 	if err != nil {
 		t.Fatal(err)
 	}

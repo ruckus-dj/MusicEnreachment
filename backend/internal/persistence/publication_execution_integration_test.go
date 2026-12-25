@@ -28,9 +28,7 @@ func newPublicationExecutionFixture(t *testing.T) publicationExecutionFixture {
 
 func openPublicationExecutionDB(t *testing.T) *bun.DB {
 	t.Helper()
-	db := testpostgres.OpenMigratedWithRiver(t)
-	initializeRiver(t, t.Context(), db)
-	return db
+	return testpostgres.OpenMigratedWithRiver(t)
 }
 
 // newPublicationExecutionFixtureWithDatabase reuses a migrated database and

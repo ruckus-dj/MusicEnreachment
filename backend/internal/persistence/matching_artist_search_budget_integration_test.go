@@ -207,10 +207,6 @@ func TestMandatoryArtistSearchBudgetRetainsCountAndDeadlinePostgreSQL(t *testing
 func prepareMandatoryArtistSearchBudget(t *testing.T) pendingAutomaticArtistDelivery {
 	t.Helper()
 	run := preparePendingAutomaticArtistDelivery(t, func(ctx context.Context, db *bun.DB, fixture *incomingMatchFixture) {
-		// Exercise real admission and delivery without any legacy revision trigger.
-		if _, err := db.ExecContext(ctx, `DROP FUNCTION IF EXISTS invalidate_artist_search() CASCADE`); err != nil {
-			t.Fatal(err)
-		}
 		identity := uuid.NewString()
 		if _, err := db.NewRaw(`UPDATE provider_source SET configuration_identity=? WHERE id=?;
 			UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`,
@@ -222,6 +218,76 @@ func prepareMandatoryArtistSearchBudget(t *testing.T) pendingAutomaticArtistDeli
 		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
 	return run
+}
+
+// The writers and recovery scans need separate committed transactions. Keep
+// the source analysis and real admission once per matrix, then restore just
+// the search and its River deliveries between sequential cases. Each parent
+// owns a private database. The River sequence keeps advancing across retries.
+func mandatoryArtistSearchCases(t *testing.T) func(*testing.T) pendingAutomaticArtistDelivery {
+	t.Helper()
+	run := prepareMandatoryArtistSearchBudget(t)
+	run.exec(t, `CREATE TABLE saved_artist_search AS SELECT
+		ARRAY(SELECT o FROM operation o WHERE kind IN ('matching_evaluation_v1','provider_artist_search')) AS operations,
+		ARRAY(SELECT j FROM river_job j WHERE id IN (?,?)) AS jobs,
+		(SELECT max(id) FROM river_job) AS last_job,
+		ARRAY(SELECT r FROM matching_run r) AS runs,
+		ARRAY(SELECT g FROM incoming_matching_generation g) AS generations,
+		ARRAY(SELECT a FROM scan_pipeline_match_admission a) AS admissions,
+		ARRAY(SELECT e FROM incoming_matching_reconcile_event e) AS events,
+		ARRAY(SELECT t FROM matching_run_target t) AS targets,
+		ARRAY(SELECT a FROM matching_acquisition a) AS acquisitions,
+		ARRAY(SELECT p FROM matching_acquisition_phase p) AS phases,
+		ARRAY(SELECT d FROM matching_delivery d) AS deliveries,
+		ARRAY(SELECT d FROM matching_provider_dependency d) AS dependencies,
+		ARRAY(SELECT r FROM artist_search_revision r) AS revisions,
+		ARRAY(SELECT c FROM provider_response_cache c WHERE provider_source_id=? AND cache_key=?) AS responses`,
+		run.jobID, run.fence.RiverJobID, run.source.source, *run.operation.ProviderCacheKey)
+	t.Cleanup(func() { run.exec(t, `DROP TABLE saved_artist_search`) })
+	first := true
+	return func(t *testing.T) pendingAutomaticArtistDelivery {
+		t.Helper()
+		if !first {
+			// Deleting the run cascades to its targets, acquisition, deliveries,
+			// dependencies and revision. Restore the generation after the run.
+			run.exec(t, `DELETE FROM scan_pipeline_match_admission;
+				DELETE FROM incoming_matching_reconcile_event;
+				DELETE FROM incoming_matching_generation;
+				DELETE FROM matching_run;
+				DELETE FROM scan_pipeline_operation_end WHERE operation_id IN (SELECT id FROM operation
+					WHERE kind IN ('matching_evaluation_v1','provider_artist_search'));
+				DELETE FROM operation WHERE kind IN ('matching_evaluation_v1','provider_artist_search');
+				DELETE FROM river_job WHERE id IN (?,?) OR id > (SELECT last_job FROM saved_artist_search);
+				DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?;
+				DELETE FROM catalog_policy WHERE code='musicbrainz';
+				UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity';
+				UPDATE provider_source SET endpoint=? WHERE id=?;
+				INSERT INTO river_job OVERRIDING SYSTEM VALUE SELECT j.* FROM saved_artist_search s, unnest(s.jobs) j;
+				INSERT INTO operation SELECT o.* FROM saved_artist_search s, unnest(s.operations) o;
+				INSERT INTO matching_run SELECT r.* FROM saved_artist_search s, unnest(s.runs) r;
+				INSERT INTO incoming_matching_generation SELECT g.* FROM saved_artist_search s, unnest(s.generations) g;
+				INSERT INTO scan_pipeline_match_admission SELECT a.* FROM saved_artist_search s, unnest(s.admissions) a;
+				INSERT INTO incoming_matching_reconcile_event SELECT e.* FROM saved_artist_search s, unnest(s.events) e;
+				INSERT INTO matching_run_target SELECT t.* FROM saved_artist_search s, unnest(s.targets) t;
+				INSERT INTO matching_acquisition SELECT a.* FROM saved_artist_search s, unnest(s.acquisitions) a;
+				INSERT INTO matching_acquisition_phase SELECT p.* FROM saved_artist_search s, unnest(s.phases) p;
+				INSERT INTO matching_delivery SELECT d.* FROM saved_artist_search s, unnest(s.deliveries) d;
+				INSERT INTO matching_provider_dependency SELECT d.* FROM saved_artist_search s, unnest(s.dependencies) d;
+				INSERT INTO artist_search_revision SELECT r.* FROM saved_artist_search s, unnest(s.revisions) r;
+				INSERT INTO provider_response_cache SELECT c.* FROM saved_artist_search s, unnest(s.responses) c`,
+				run.jobID, run.fence.RiverJobID, run.source.source, *run.operation.ProviderCacheKey,
+				*run.operation.ProviderConfigurationIdentity, run.operation.ProviderEndpoint, run.source.source)
+		}
+		first = false
+		// A case can replace the inserter or attach a query hook.
+		delivery := *run.automaticArtistReviewDelivery
+		delivery.repository = persistence.NewSetupManagerRepository(run.db)
+		delivery.cache = persistence.NewProviderCacheRepository(run.db)
+		child := *run.operation
+		current := run
+		current.automaticArtistReviewDelivery, current.operation = &delivery, &child
+		return current
+	}
 }
 
 func assertMandatoryArtistSearchBudget(t *testing.T, run pendingAutomaticArtistDelivery, fence persistence.ProviderDeliveryFence, count int, retryAt *time.Time) {

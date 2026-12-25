@@ -49,13 +49,14 @@ func TestSourceScanReplayPreservesUnassignedVariantsWithPostgreSQL(t *testing.T)
 
 func TestSourcePathLossDuringConcurrentAttachmentPostgreSQL(t *testing.T) {
 	t.Parallel()
-	for _, action := range []string{"scan", "delete root"} {
+	db := testpostgres.OpenMigratedWithRiver(t)
+	inventory := persistence.NewSourceInventoryRepository(db)
+	for _, action := range []string{"delete root", "scan"} {
 		t.Run(action, func(t *testing.T) {
 			ctx := t.Context()
-			db := testpostgres.OpenMigratedWithRiver(t)
-			inventory := persistence.NewSourceInventoryRepository(db)
-			root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-independent-root")
-			foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-independent-root")
+			suffix := uuid.NewString()
+			root := createInventoryRoot(t, ctx, inventory, "/srv/pruned-"+suffix)
+			foreign := createInventoryRoot(t, ctx, inventory, "/srv/foreign-"+suffix)
 			variant := insertAssociationCleanupVariant(t, ctx, db)
 			location := insertAnalysisLocation(t, ctx, db, root.ID, "gone.flac", 123, probeMtime())
 			linkLocationVariant(t, ctx, db, location.ID, variant)

@@ -16,6 +16,7 @@ import (
 
 func TestCoverArtOriginalRequestFiveMissesAndLastSuccess(t *testing.T) {
 	t.Parallel()
+	db := testpostgres.OpenMigrated(t)
 	for _, tt := range []struct {
 		name        string
 		disposition persistence.CoverArtOriginalRequestDisposition
@@ -27,7 +28,7 @@ func TestCoverArtOriginalRequestFiveMissesAndLastSuccess(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			f := newOriginalProgressFixture(t)
+			f := seedOriginalProgress(t, db)
 			for range 4 {
 				f.finish(persistence.CoverArtOriginalRequestConsumed)
 			}
@@ -249,7 +250,11 @@ type originalProgressFixture struct {
 
 func newOriginalProgressFixture(t *testing.T) originalProgressFixture {
 	t.Helper()
-	db := testpostgres.OpenMigrated(t)
+	return seedOriginalProgress(t, testpostgres.OpenMigrated(t))
+}
+
+func seedOriginalProgress(t *testing.T, db *bun.DB) originalProgressFixture {
+	t.Helper()
 	return originalProgressFixture{
 		t: t, db: db, repo: persistence.NewLibraryRepository(db), release: uuid.New(), id: "42",
 	}

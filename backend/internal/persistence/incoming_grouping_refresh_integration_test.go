@@ -59,8 +59,9 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		delivery := persistence.SourceAnalysisOperationDelivery{Attempt: operation.Attempt, JobID: *operation.RiverJobID}
-		if _, _, _, err := inventory.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "darwin", "arm64"); err != nil {
-			t.Fatal(err)
+		started, _, mode, err := inventory.StartNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "darwin", "arm64")
+		if err != nil || started == nil || started.State != "running" || mode != service.SourceProcessingModeStaged {
+			t.Fatalf("start staged analysis: operation=%+v mode=%q err=%v", started, mode, err)
 		}
 		claim := func(step persistence.SourceStepName) int {
 			t.Helper()
@@ -71,6 +72,12 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			return attempt
+		}
+		// Metadata may already be claimed when staging starts, or be
+		// claimed after SHA has established the content identity.
+		var metadataAttempt int
+		if location.ID == locationA.ID {
+			metadataAttempt = claim(persistence.SourceStepMetadata)
 		}
 		fence := persistence.SourceAnalysisArtifactFence{WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID}
 		artifacts := persistence.NewSourceAnalysisArtifactRepository(db)
@@ -89,9 +96,12 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+		if location.ID != locationA.ID {
+			metadataAttempt = claim(persistence.SourceStepMetadata)
+		}
 		if _, err := inventory.ApplySourceMetadata(ctx, persistence.SourceMetadataApply{
 			WorkID: work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: *operation.RiverJobID,
-			StepAttempt:  claim(persistence.SourceStepMetadata),
+			StepAttempt:  metadataAttempt,
 			ObservedTags: json.RawMessage(`{"ARTIST":["Artist"],"ALBUM":["Album"],"DATE":["2000"],"MUSICBRAINZ_ALBUMID":["123e4567-e89b-12d3-a456-426614174000"]}`),
 			Provenance:   json.RawMessage(`{"source":"test"}`), ObservedAt: tagsObservedAt,
 		}); err != nil {
@@ -99,6 +109,12 @@ func TestIncomingGroupingRefreshPreservesFolderGroupsPostgreSQL(t *testing.T) {
 		}
 		if err := inventory.SettleNormalizedSourceAnalysisDelivery(ctx, operation.ID, delivery, "succeeded", "complete", ""); err != nil {
 			t.Fatal(err)
+		}
+		var queued bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM incoming_matching_reconcile_event
+			WHERE source_operation_id=? AND source_attempt=? AND reason='analysis_success')`,
+			operation.ID, delivery.Attempt).Scan(ctx, &queued); err != nil || !queued {
+			t.Fatalf("analysis reconciliation event queued=%t, %v", queued, err)
 		}
 		return work.ID
 	}

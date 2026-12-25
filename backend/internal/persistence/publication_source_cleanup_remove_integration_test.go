@@ -13,7 +13,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
-	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -99,7 +98,7 @@ func TestPublicationSourceCleanupRequiresExactStampedDeliveryPostgreSQL(t *testi
 func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	ctx, f, repo, guard, operationID, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, uuid.NewString())
+	ctx, f, repo, guard, operationID, itemID := setupStartedCleanupRemoval(t, db, uuid.NewString())
 	other, _, variant := publicationSourceCleanupReadyFixtureWithDatabase(t, db, uuid.NewString())
 	// Use different locations, works, and variants on the same root. An
 	// unlink must not reserve its root or the output epoch exclusively.
@@ -231,22 +230,10 @@ func TestPublicationSourceCleanupConcurrentUnrelatedAndSameSourcePostgreSQL(t *t
 	assertCleanupRemovalRetained(t, runCtx, f, operationID)
 }
 
-func setupStartedCleanupRemoval(t *testing.T) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID, uuid.UUID, PublicationSourceCleanupRemovalRequest) {
-	t.Helper()
-	return setupStartedCleanupRemovalWithDatabase(t, nil, "")
-}
-
-func setupStartedCleanupRemovalWithDatabase(t *testing.T, db *bun.DB, scope string) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID, uuid.UUID, PublicationSourceCleanupRemovalRequest) {
+func setupStartedCleanupRemoval(t *testing.T, db *bun.DB, scope string) (context.Context, publicationExecutionFixture, *SetupManagerRepository, PublicationSourceCleanupDeliveryGuard, uuid.UUID, uuid.UUID) {
 	t.Helper()
 	ctx := context.Background()
-	var f publicationExecutionFixture
-	var repo *SetupManagerRepository
-	var variantID domain.MediaVariantID
-	if db == nil {
-		f, repo, variantID = publicationSourceCleanupReadyFixture(t)
-	} else {
-		f, repo, variantID = publicationSourceCleanupReadyFixtureWithDatabase(t, db, scope)
-	}
+	f, repo, variantID := publicationSourceCleanupReadyFixtureWithDatabase(t, db, scope)
 	if _, err := f.db.NewRaw(`UPDATE track_source SET decision_method='automatic',decision_origin='matching' WHERE media_variant_id=?`, variantID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -267,23 +254,18 @@ func setupStartedCleanupRemovalWithDatabase(t *testing.T, db *bun.DB, scope stri
 		t.Fatalf("start cleanup = %v, %v", started, err)
 	}
 	var itemID uuid.UUID
-	if err := f.db.NewRaw(`SELECT id FROM source_cleanup_item WHERE operation_id=?`, operationID).Scan(ctx, &itemID); err != nil {
-		t.Fatal(err)
-	}
 	var snapshot []byte
-	if err := f.db.NewRaw(`SELECT source_snapshot FROM source_cleanup_item WHERE id=?`, itemID).Scan(ctx, &snapshot); err != nil {
+	if err := db.NewRaw(`SELECT id,source_snapshot FROM source_cleanup_item WHERE operation_id=?`, operationID).Scan(ctx, &itemID, &snapshot); err != nil {
 		t.Fatal(err)
 	}
 	var frozen publicationSourceCleanupSnapshot
 	if err := decodeStrictJSON(snapshot, &frozen); err != nil {
 		t.Fatal(err)
 	}
-	mtime, err := time.Parse(time.RFC3339Nano, frozen.Mtime)
-	if err != nil {
+	if _, err := time.Parse(time.RFC3339Nano, frozen.Mtime); err != nil {
 		t.Fatal(err)
 	}
-	request := PublicationSourceCleanupRemovalRequest{ConfiguredRootPath: frozen.ConfiguredPath, RelativePath: frozen.RelativePath, SizeBytes: frozen.SizeBytes, MTime: mtime}
-	return ctx, f, repo, guard, operationID, itemID, request
+	return ctx, f, repo, guard, operationID, itemID
 }
 
 func successfulPublicationSourceCleanupRemoval(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
@@ -293,7 +275,7 @@ func successfulPublicationSourceCleanupRemoval(context.Context, PublicationSourc
 func testRemovePublicationSourceCleanupItemConcurrentSingleCallbackPostgreSQL(t *testing.T, db *bun.DB) {
 	scope := uuid.NewString()
 	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, _, repo, guard, _, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
+	ctx, _, repo, guard, _, itemID := setupStartedCleanupRemoval(t, db, scope)
 	var calls atomic.Int32
 	entered, release := make(chan struct{}), make(chan struct{})
 	remove := func(context.Context, PublicationSourceCleanupRemovalRequest) (PublicationSourceCleanupNativeOutcome, error) {
@@ -344,7 +326,7 @@ func testRemovePublicationSourceCleanupItemConcurrentSingleCallbackPostgreSQL(t 
 func testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPostgreSQL(t *testing.T, db *bun.DB) {
 	scope := uuid.NewString()
 	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, f, repo, guard, _, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
+	ctx, f, repo, guard, _, itemID := setupStartedCleanupRemoval(t, db, scope)
 	t.Cleanup(func() {
 		_, _ = f.db.ExecContext(ctx, `DROP TRIGGER IF EXISTS fail_cleanup_completion_commit ON source_cleanup_item; DROP FUNCTION IF EXISTS fail_cleanup_completion_commit()`)
 	})
@@ -389,7 +371,7 @@ func testRemovePublicationSourceCleanupItemDeferredCommitFailureDoesNotRetryPost
 func testRemovePublicationSourceCleanupItemRechecksPermissionAfterFrontierPostgreSQL(t *testing.T, db *bun.DB) {
 	scope := uuid.NewString()
 	preservePublicationRemoveSourcesSetting(t, db)
-	ctx, f, repo, guard, _, itemID, _ := setupStartedCleanupRemovalWithDatabase(t, db, scope)
+	ctx, f, repo, guard, _, itemID := setupStartedCleanupRemoval(t, db, scope)
 	t.Cleanup(func() {
 		_, _ = f.db.ExecContext(ctx, `DROP TRIGGER IF EXISTS disable_cleanup_after_frontier ON source_cleanup_item; DROP FUNCTION IF EXISTS disable_cleanup_after_frontier()`)
 	})
