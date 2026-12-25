@@ -69,18 +69,19 @@ type PublicationLyricsLookupStart struct {
 
 // ReadPublicationLyricsPreviewContext captures the retained-source facts and
 // provider enablement together, without retaining a transaction during HTTP.
-func (repository *SetupManagerRepository) ReadPublicationLyricsPreviewContext(ctx context.Context, releaseID, positionID uuid.UUID) (*LibraryFirstPublicationContext, bool, error) {
+func (repository *SetupManagerRepository) ReadPublicationLyricsPreviewContext(ctx context.Context, releaseID, positionID uuid.UUID) (*LibraryFirstPublicationContext, bool, string, error) {
 	var snapshot *LibraryFirstPublicationContext
 	var enabled bool
+	var mode string
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, positionID, &snapshot); err != nil {
 			return err
 		}
 		var err error
-		enabled, err = readPublicationLyricsProviderEnabled(ctx, tx)
+		enabled, mode, err = readPublicationLyricsPolicy(ctx, tx)
 		return err
 	})
-	return snapshot, enabled, err
+	return snapshot, enabled, mode, err
 }
 
 func (start PublicationLyricsLookupStart) Validate() error {
@@ -244,6 +245,9 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 	if repository == nil || repository.db == nil || operationID == uuid.Nil || jobID <= 0 || riverAttempt <= 0 {
 		return false, errors.New("complete publication lyrics lookup: invalid identity")
 	}
+	if prepared.WarningCode != "" && prepared.WarningCode != "lyrics_instrumental" {
+		return false, errors.New("failed lyrics lookup cannot be marked ready")
+	}
 	if err := prepared.Validate(); err != nil {
 		return false, fmt.Errorf("complete publication lyrics lookup: %w", err)
 	}
@@ -259,9 +263,9 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 			return err
 		}
 		updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
-			SET state='ready', operation_id=NULL, source=?, lyrics=?, sha256=?, warning_code='', safe_error='', updated_at=now()
+			SET state='ready', operation_id=NULL, source=?, lyrics=?, sha256=?, warning_code=?, safe_error='', updated_at=now()
 			WHERE operation_id=? AND state IN ('queued','running')`,
-			prepared.Source, prepared.Lyrics, prepared.SHA256, operationID)
+			prepared.Source, prepared.Lyrics, prepared.SHA256, prepared.WarningCode, operationID)
 		if err := checkPublicationLyricsLookupWrite("save result", updated, err); err != nil {
 			return err
 		}
@@ -425,11 +429,11 @@ func validatePublicationLyricsLookupRow(row *PublicationLyricsLookup) error {
 	case PublicationLyricsLookupQueued, PublicationLyricsLookupRunning:
 		return nil
 	case PublicationLyricsLookupReady:
-		prepared := PublicationPreparedLyrics{Source: row.Source, Lyrics: row.Lyrics, SHA256: row.SHA256}
+		prepared := row.Prepared()
 		if err := prepared.Validate(); err != nil {
 			return fmt.Errorf("publication lyrics lookup row result is invalid: %w", err)
 		}
-		if row.WarningCode != "" || row.SafeError != "" {
+		if row.WarningCode != "" && row.WarningCode != "lyrics_instrumental" || row.SafeError != "" {
 			return errors.New("ready publication lyrics lookup row carries failure state")
 		}
 		return nil
@@ -446,7 +450,7 @@ func validatePublicationLyricsLookupRow(row *PublicationLyricsLookup) error {
 // PublicationLyricsLookupPrepared converts a ready row to the shared bounded
 // receipt shape.
 func (row *PublicationLyricsLookup) Prepared() PublicationPreparedLyrics {
-	return PublicationPreparedLyrics{Source: row.Source, Lyrics: row.Lyrics, SHA256: row.SHA256, WarningCode: row.WarningCode}
+	return PublicationPreparedLyrics{Mode: row.Lookup.Mode, Source: row.Source, Lyrics: row.Lyrics, SHA256: row.SHA256, WarningCode: row.WarningCode}
 }
 
 func mustPublicationLyricsLookupSnapshot(key string) json.RawMessage {

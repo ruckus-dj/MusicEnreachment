@@ -79,7 +79,7 @@ func TestObservePublicationAssetsAbsentAndExactLyrics(t *testing.T) {
 func TestObservePublicationAssetsRejectsInvalidLyricsAndCover(t *testing.T) {
 	for name, tags := range map[string]map[string][]string{
 		"invalid UTF-8": {"LYRICS": {string([]byte{0xff})}},
-		"unsynced":      {"LYRICS": {"just words"}},
+		"malformed":     {"LYRICS": {"[00:70]bad timestamp"}},
 		"multiple":      {"LYRICS": {"[00:01.00]one", "[00:02.00]two"}},
 	} {
 		t.Run(name, func(t *testing.T) {

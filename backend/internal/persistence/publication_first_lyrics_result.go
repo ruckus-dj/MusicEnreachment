@@ -33,32 +33,57 @@ func (AutomaticAlbumFirstLyricsArgs) InsertOpts() river.InsertOpts {
 // PublicationFirstLyricsResult is the provider's definitive answer for a
 // publication position. It is not a cache of earlier queries.
 type PublicationFirstLyricsResult struct {
+	PlainLyrics  *string              `bun:"plain_lyrics"`
+	PlainSHA256  []byte               `bun:"plain_sha256"`
 	Outcome      lrclib.LookupOutcome `bun:"outcome"`
 	Lyrics       *string              `bun:"lyrics"`
 	LyricsSHA256 []byte               `bun:"lyrics_sha256"`
 }
 
-func (result PublicationFirstLyricsResult) Prepared() (PublicationPreparedLyrics, error) {
+// Prepared selects from the one immutable answer at publication time. A
+// preference change never turns a plain-only match into a synced lyric.
+func (result PublicationFirstLyricsResult) Prepared(mode string) (PublicationPreparedLyrics, error) {
+	empty := PublicationPreparedLyrics{Source: "none"}
+	var synced, plain PublicationPreparedLyrics
 	switch result.Outcome {
 	case lrclib.LookupFound:
 		if result.Lyrics == nil {
-			return PublicationPreparedLyrics{}, errors.New("found first lyrics result has no synced text")
+			return empty, errors.New("found first lyrics result has no synced text")
 		}
-		prepared := PublicationPreparedLyrics{
+		synced = PublicationPreparedLyrics{
 			Source: "lrclib", Lyrics: *result.Lyrics, SHA256: hex.EncodeToString(result.LyricsSHA256),
 		}
-		if err := prepared.Validate(); err != nil {
-			return PublicationPreparedLyrics{}, err
+		if err := synced.Validate(); err != nil {
+			return empty, err
 		}
-		return prepared, nil
 	case lrclib.LookupNotFound, lrclib.LookupNoSyncedLyrics, lrclib.LookupInstrumental:
 		if result.Lyrics != nil || len(result.LyricsSHA256) != 0 {
-			return PublicationPreparedLyrics{}, errors.New("absent first lyrics result contains synced text evidence")
+			return empty, errors.New("absent first lyrics result contains synced text evidence")
 		}
-		return PublicationPreparedLyrics{Source: "none"}, nil
+		if result.Outcome == lrclib.LookupInstrumental {
+			empty.WarningCode = "lyrics_instrumental"
+		}
 	default:
-		return PublicationPreparedLyrics{}, errors.New("first lyrics lookup has no definitive outcome")
+		return empty, errors.New("first lyrics lookup has no definitive outcome")
 	}
+	if result.PlainLyrics != nil || len(result.PlainSHA256) != 0 {
+		if result.PlainLyrics == nil || result.Outcome != lrclib.LookupFound && result.Outcome != lrclib.LookupNoSyncedLyrics {
+			return empty, errors.New("unexpected plain text in first lyrics result")
+		}
+		plain = PublicationPreparedLyrics{
+			Source: "lrclib", Mode: "plain", Lyrics: *result.PlainLyrics, SHA256: hex.EncodeToString(result.PlainSHA256),
+		}
+		if err := plain.Validate(); err != nil {
+			return empty, err
+		}
+	}
+	if synced.Lyrics != "" && lrclib.AllowedFormat(mode, "lrc") {
+		return synced, nil
+	}
+	if plain.Lyrics != "" && lrclib.AllowedFormat(mode, "plain") {
+		return plain, nil
+	}
+	return empty, nil
 }
 
 func (repository *SetupManagerRepository) ReadPublicationFirstLyricsResult(ctx context.Context, positionID uuid.UUID) (*PublicationFirstLyricsResult, error) {
@@ -70,7 +95,7 @@ func readPublicationFirstLyricsResult(ctx context.Context, db bun.IDB, positionI
 		return nil, errors.New("read first publication lyrics: missing position")
 	}
 	var result PublicationFirstLyricsResult
-	err := db.NewRaw(`SELECT outcome, lyrics, lyrics_sha256 FROM publication_first_lyrics_result
+	err := db.NewRaw(`SELECT outcome, lyrics, lyrics_sha256, plain_lyrics, plain_sha256 FROM publication_first_lyrics_result
 		WHERE position_id=?`, positionID).Scan(ctx, &result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -107,22 +132,25 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 		witness.SourceMetadata.MetadataResultID == uuid.Nil {
 		return errors.New("save first publication lyrics: invalid inputs")
 	}
-	if _, err := result.Prepared(); err != nil {
+	if _, err := result.Prepared("any"); err != nil {
 		return fmt.Errorf("save first publication lyrics: %w", err)
 	}
 	tags, err := json.Marshal(witness.SourceMetadata.Tags)
 	if err != nil {
 		return fmt.Errorf("save first publication lyrics: encode source tags: %w", err)
 	}
-	var digest any
+	var digest, plainDigest any
+	if result.PlainSHA256 != nil {
+		plainDigest = result.PlainSHA256
+	}
 	if result.LyricsSHA256 != nil {
 		digest = result.LyricsSHA256
 	}
 	err = repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// Check the sampled input versions at the insert. A provider result is
 		// a fallback fact, not authority to replace later manual metadata.
-		insert, err := tx.NewRaw(`INSERT INTO publication_first_lyrics_result(position_id,outcome,lyrics,lyrics_sha256)
-			SELECT position.id,?,?,?
+		insert, err := tx.NewRaw(`INSERT INTO publication_first_lyrics_result(position_id,outcome,lyrics,lyrics_sha256,plain_lyrics,plain_sha256)
+			SELECT position.id,?,?,?,?,?
 			FROM release_track position
 			JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=?
 			JOIN track_source source ON source.id=? AND source.track_id=position.track_id
@@ -146,7 +174,7 @@ func (repository *SetupManagerRepository) SavePublicationFirstLyricsResult(
 								AND (p.done OR p.album_delivery=album.album_delivery))
 				)
 			ON CONFLICT (position_id) DO NOTHING`,
-			result.Outcome, result.Lyrics, digest, witness.OutputEpoch, witness.AssociationID,
+			result.Outcome, result.Lyrics, digest, result.PlainLyrics, plainDigest, witness.OutputEpoch, witness.AssociationID,
 			args.PositionID, witness.ReleaseID, witness.MetadataRevision, witness.MediaVariantID, witness.DecisionMethod,
 			witness.SourceMetadata.MetadataResultID, witness.SourceMetadata.WinningResultID, string(tags), args.ApplyOperationID).Exec(ctx)
 		if err != nil {

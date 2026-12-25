@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -38,7 +39,7 @@ func currentFirstLyricsLookupKey(request persistence.PublicationAutoAlbumRequest
 		if err != nil {
 			return "", automaticAlbumDecisionAt(request, snapshot.Library.PositionID, err)
 		}
-		_, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled)
+		_, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled, runtime.LyricsMode)
 		if err != nil {
 			return "", automaticAlbumDecisionAt(request, snapshot.Library.PositionID, err)
 		}
@@ -73,9 +74,9 @@ func (service *PublicationAssetPreparer) ExhaustAutomaticAlbumFirstLyrics(ctx co
 // reads the definitive provider result for the position. A nonempty key with
 // ready=false is an unmet lookup, not a no-lyrics answer.
 func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
-	ctx context.Context, snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool,
+	ctx context.Context, snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool, mode string,
 ) (lyrics persistence.PublicationPreparedLyrics, key string, ready bool, err error) {
-	lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, selected, enabled)
+	lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, selected, enabled, mode)
 	if lookup == nil {
 		return lyrics, "", ready, err
 	}
@@ -88,7 +89,7 @@ func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 	if err != nil || result == nil {
 		return lyrics, key, false, err
 	}
-	lyrics, err = result.Prepared()
+	lyrics, err = result.Prepared(mode)
 	return lyrics, key, err == nil, err
 }
 
@@ -97,7 +98,7 @@ func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, execution persistence.AutomaticAlbumJobExecution) error {
 	repository, ok := service.repository.(firstLyricsProviderRepository)
 	planning, canPlan := service.registry.(firstPublicationFormatSettings)
-	if !ok || !canPlan || service.river == nil || service.lyrics == nil || service.lyrics.lookup == nil {
+	if !ok || !canPlan || service.river == nil || service.lyrics == nil || service.lyrics.provider.Load == nil {
 		return errors.New("automatic album first lyrics worker is unavailable")
 	}
 	// Several album deliveries can target the same position. Once its result
@@ -124,7 +125,7 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 	if lookup == nil || lookup.ExactLookupKey() != args.LookupKey {
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
-	remote, err := service.lyrics.lookup.Lookup(ctx, *lookup)
+	remote, err := service.lyrics.provider.Load(ctx, *lookup, domain.Default)
 	if err != nil {
 		return fmt.Errorf("resolve first publication lyrics: %w", err)
 	}
@@ -133,7 +134,11 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 		digest := sha256.Sum256([]byte(remote.Lyrics))
 		result.Lyrics, result.LyricsSHA256 = &remote.Lyrics, digest[:]
 	}
-	if _, err := result.Prepared(); err != nil {
+	if (remote.Outcome == lrclib.LookupFound || remote.Outcome == lrclib.LookupNoSyncedLyrics) && lrclib.LyricsFormat(remote.Track.PlainLyrics) == "plain" {
+		digest := sha256.Sum256([]byte(remote.Track.PlainLyrics))
+		result.PlainLyrics, result.PlainSHA256 = &remote.Track.PlainLyrics, digest[:]
+	}
+	if _, err := result.Prepared("any"); err != nil {
 		return fmt.Errorf("resolve first publication lyrics: %w", err)
 	}
 
@@ -192,7 +197,7 @@ func readAutomaticAlbumFirstLyricsLookup(
 		return nil, witness, nil
 	}
 	selected := firstPublicationSourceForChoice(snapshot, choice)
-	_, lookup, _, err := currentAutomaticAlbumLyrics(snapshot, selected, runtime.LRCLIBEnabled)
+	_, lookup, _, err := currentAutomaticAlbumLyrics(snapshot, selected, runtime.LRCLIBEnabled, runtime.LyricsMode)
 	if errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
 		return nil, witness, nil
 	}

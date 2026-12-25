@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -70,8 +71,8 @@ func (settings automaticLyricsRetrySettings) GetToolsDirectory(context.Context) 
 
 type automaticLyricsRetryLyricsSettings struct{ enabled bool }
 
-func (settings automaticLyricsRetryLyricsSettings) GetLRCLIBEnabled(context.Context) (bool, error) {
-	return settings.enabled, nil
+func (settings automaticLyricsRetryLyricsSettings) GetMediaPolicy(context.Context) (domain.MediaPolicy, error) {
+	return fixtureLyricsPolicy(settings.enabled), nil
 }
 
 type automaticLyricsRetryLookup struct {

@@ -213,7 +213,7 @@ func (service *LibraryPublications) previewFirstCapturedWithReceipt(ctx context.
 				}
 			}
 		}
-		plan, planErr := planFirstPublicationLyrics(ctx, selected, initialLyricsAuthorityInput(contextSnapshot), runtimeSettings.LRCLIBEnabled, contextSnapshot.Library.Current, "", nil)
+		plan, planErr := planFirstPublicationLyrics(ctx, selected, initialLyricsAuthorityInput(contextSnapshot), runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode, contextSnapshot.Library.Current, "", nil)
 		if planErr != nil {
 			return FirstPublicationPreview{}, planErr
 		}

@@ -9,7 +9,7 @@ import (
 var publicationPlanningKeys = []string{
 	appsettings.ToolsDirectoryKey, appsettings.OutputDirectoryKey, appsettings.OutputCaseSensitiveKey,
 	appsettings.OutputUnicodeNormalizationKey, appsettings.PublicationFormatKey, appsettings.PublicationPathTemplateKey,
-	appsettings.PublicationAutoCompleteAlbumsKey, appsettings.LRCLIBEnabledKey, appsettings.ActiveFFmpegInstallationKey,
+	appsettings.PublicationAutoCompleteAlbumsKey, appsettings.LRCLIBEnabledKey, appsettings.MediaPolicyKey, appsettings.ActiveFFmpegInstallationKey,
 	appsettings.ActiveFPCalcInstallationKey, appsettings.MatchingPairThresholdKey,
 }
 

@@ -264,21 +264,18 @@ func TestMalformedResponsesDoNotExposeBody(t *testing.T) {
 	}
 }
 
-func TestSearchReturnsCandidatesWithoutSelectingAndIsExplicit(t *testing.T) {
+func TestLookupPlainOnlyUsesOneExactRequest(t *testing.T) {
 	requests := 0
 	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		requests++
-		if r.URL.Path != "/api/search" || r.URL.Query().Get("artist_name") != "Artist" || r.URL.Query().Get("track_name") != "Track" {
-			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
+		if r.URL.Path != "/api/get" || r.URL.Query().Get("artist_name") != "Artist" || r.URL.Query().Get("track_name") != "Track" {
+			t.Errorf("unexpected request %s", r.URL)
 		}
-		_, _ = io.WriteString(w, `[{"id":1,"trackName":"first"},{"id":2,"trackName":"second"}]`)
+		_, _ = io.WriteString(w, `{"id":42,"trackName":"Track","artistName":"Artist","duration":123,"plainLyrics":"first line\nsecond line"}`)
 	})
-	tracks, err := client.Search(context.Background(), SearchQuery{Artist: "Artist", Title: "Track"})
-	if err != nil || len(tracks) != 2 || tracks[0].ID != 1 || tracks[1].ID != 2 {
-		t.Fatalf("tracks=%#v err=%v", tracks, err)
-	}
-	if requests != 1 {
-		t.Fatalf("requests = %d", requests)
+	reply, err := client.Lookup(t.Context(), Metadata{Artist: "Artist", Title: "Track", Duration: 123})
+	if err != nil || requests != 1 || reply.Outcome != LookupNoSyncedLyrics || reply.Track.PlainLyrics != "first line\nsecond line" {
+		t.Fatalf("requests=%d result=%+v err=%v", requests, reply, err)
 	}
 }
 

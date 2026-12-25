@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -111,7 +112,47 @@ type UpdateMusicBrainzOutput struct {
 	ConfigurationIdentity string `header:"X-MusicBrainz-Configuration-Identity"`
 }
 
+type MediaPolicyInput struct {
+	Body domain.MediaPolicy
+}
+
+type MediaPolicyOutput struct {
+	Body domain.MediaPolicy
+}
+
 func registerSettings(api huma.API, setup *service.SetupService) {
+	huma.Register(api, huma.Operation{
+		OperationID: "get-media-policy", Method: http.MethodGet, Path: "/settings/media-providers",
+		Summary: "Read lyrics, cover and artist image provider settings", Tags: []string{"Settings"},
+	}, func(ctx context.Context, _ *struct{}) (*MediaPolicyOutput, error) {
+		if err := requireSetupComplete(ctx, setup); err != nil {
+			return nil, err
+		}
+		policy, err := setup.GetMediaPolicy(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("Media provider settings could not be read")
+		}
+		return &MediaPolicyOutput{Body: policy}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "update-media-policy", Method: http.MethodPut, Path: "/settings/media-providers",
+		Summary: "Set lyrics, cover and artist image provider settings", Tags: []string{"Settings"},
+	}, func(ctx context.Context, input *MediaPolicyInput) (*struct{}, error) {
+		if err := requireSetupComplete(ctx, setup); err != nil {
+			return nil, err
+		}
+		if err := requireSupportedPlatform(setup); err != nil {
+			return nil, err
+		}
+		if err := setup.SetMediaPolicy(ctx, input.Body); err != nil {
+			if errors.Is(err, settings.ErrMediaPolicy) {
+				return nil, huma.Error422UnprocessableEntity("Invalid media provider settings")
+			}
+			return nil, huma.Error500InternalServerError("Media provider settings could not be saved")
+		}
+		return nil, nil
+	})
+
 	huma.Register(api, huma.Operation{OperationID: "set-github-token", Method: http.MethodPut, Path: "/settings/github/token", Summary: "Set GitHub token", Tags: []string{"Settings"}}, func(ctx context.Context, input *SetGitHubTokenInput) (*struct{}, error) {
 		if setup == nil {
 			return nil, huma.Error503ServiceUnavailable("settings service is unavailable")

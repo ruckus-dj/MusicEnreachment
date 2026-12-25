@@ -73,7 +73,7 @@ func (service *LibraryPublications) SettleAutomaticAlbumManualDecision(ctx conte
 			if err != nil {
 				return automaticAlbumManualReason(err), nil
 			}
-			_, _, _, err = currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled)
+			_, _, _, err = currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled, runtime.LyricsMode)
 			return automaticAlbumManualReason(err), nil
 		}, service.river)
 }

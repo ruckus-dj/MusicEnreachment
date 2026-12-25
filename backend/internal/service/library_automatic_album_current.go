@@ -82,7 +82,7 @@ type automaticAlbumCurrentRepository interface {
 }
 
 func currentAutomaticAlbumLyrics(
-	snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool,
+	snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool, mode string,
 ) (persistence.PublicationPreparedLyrics, *lrclib.Metadata, bool, error) {
 	empty := persistence.PublicationPreparedLyrics{Source: "none"}
 	if selected == nil || !slices.ContainsFunc(snapshot.SourceAssociations, func(association persistence.PublicationSourceAssociation) bool {
@@ -111,9 +111,9 @@ func currentAutomaticAlbumLyrics(
 	if selected.Input.AnalysedMetadata == nil {
 		return empty, nil, false, fmt.Errorf("%w: analyze the source for saved lyrics metadata", ErrAutomaticAlbumCurrentManualLyricsRequired)
 	}
-	lyrics, warning := firstPublicationSourceSyncedLyrics(selected.Input.AnalysedMetadata.Tags)
+	lyrics, warning := sourceLyricsForMode(selected.Input.AnalysedMetadata.Tags, mode)
 	if warning != "" {
-		return empty, nil, false, fmt.Errorf("%w: the source contains conflicting synced lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		return empty, nil, false, fmt.Errorf("%w: the source contains conflicting lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
 	}
 	if lyrics == "" {
 		if !enabled {
@@ -125,9 +125,9 @@ func currentAutomaticAlbumLyrics(
 		}
 		return empty, &lookup, false, nil
 	}
-	prepared := persistence.PublicationPreparedLyrics{Source: "source", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)}
+	prepared := persistence.PublicationPreparedLyrics{Mode: mode, Source: "source", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)}
 	if prepared.Validate() != nil {
-		return empty, nil, false, fmt.Errorf("%w: invalid saved synced lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		return empty, nil, false, fmt.Errorf("%w: invalid saved lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
 	}
 	return prepared, nil, true, nil
 }

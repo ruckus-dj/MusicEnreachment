@@ -134,6 +134,7 @@ import type {
   MatchingRecheckAbandonmentPreview,
   MatchingReturnAutomaticBody,
   MatchingReview,
+  MediaPolicy,
   MetadataEditionPin,
   MetadataEditionSettings,
   MovePreflightBody,
@@ -14328,6 +14329,247 @@ export const useUpdateLrclibSetting = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getUpdateLrclibSettingMutationOptions(options), queryClient);
+    }
+
+export type getMediaPolicyResponse200 = {
+  data: MediaPolicy
+  status: 200
+}
+
+export type getMediaPolicyResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getMediaPolicyResponseSuccess = (getMediaPolicyResponse200) & {
+  headers: Headers;
+};
+export type getMediaPolicyResponseError = (getMediaPolicyResponseDefault) & {
+  headers: Headers;
+};
+
+export type getMediaPolicyResponse = (getMediaPolicyResponseSuccess | getMediaPolicyResponseError)
+
+export const getGetMediaPolicyUrl = () => {
+
+
+
+
+  return `/api/settings/media-providers`
+}
+
+/**
+ * @summary Read lyrics, cover and artist image provider settings
+ */
+export const getMediaPolicy = async ( options?: RequestInit): Promise<getMediaPolicyResponse> => {
+
+  const res = await fetch(getGetMediaPolicyUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getMediaPolicyResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getMediaPolicyResponse
+}
+
+
+
+
+
+export const getGetMediaPolicyQueryKey = () => {
+    return [
+    `/api/settings/media-providers`
+    ] as const;
+    }
+
+
+export const getGetMediaPolicyQueryOptions = <TData = Awaited<ReturnType<typeof getMediaPolicy>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetMediaPolicyQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getMediaPolicy>>> = ({ signal }) => getMediaPolicy({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetMediaPolicyQueryResult = NonNullable<Awaited<ReturnType<typeof getMediaPolicy>>>
+export type GetMediaPolicyQueryError = ErrorModel
+
+
+export function useGetMediaPolicy<TData = Awaited<ReturnType<typeof getMediaPolicy>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMediaPolicy>>,
+          TError,
+          Awaited<ReturnType<typeof getMediaPolicy>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMediaPolicy<TData = Awaited<ReturnType<typeof getMediaPolicy>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMediaPolicy>>,
+          TError,
+          Awaited<ReturnType<typeof getMediaPolicy>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMediaPolicy<TData = Awaited<ReturnType<typeof getMediaPolicy>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read lyrics, cover and artist image provider settings
+ */
+
+export function useGetMediaPolicy<TData = Awaited<ReturnType<typeof getMediaPolicy>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMediaPolicy>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetMediaPolicyQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type updateMediaPolicyResponse204 = {
+  data: void
+  status: 204
+}
+
+export type updateMediaPolicyResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 204>
+}
+
+export type updateMediaPolicyResponseSuccess = (updateMediaPolicyResponse204) & {
+  headers: Headers;
+};
+export type updateMediaPolicyResponseError = (updateMediaPolicyResponseDefault) & {
+  headers: Headers;
+};
+
+export type updateMediaPolicyResponse = (updateMediaPolicyResponseSuccess | updateMediaPolicyResponseError)
+
+export const getUpdateMediaPolicyUrl = () => {
+
+
+
+
+  return `/api/settings/media-providers`
+}
+
+/**
+ * @summary Set lyrics, cover and artist image provider settings
+ */
+export const updateMediaPolicy = async (mediaPolicy: NonReadonly<MediaPolicy>, options?: RequestInit): Promise<updateMediaPolicyResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUpdateMediaPolicyUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(mediaPolicy)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updateMediaPolicyResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as updateMediaPolicyResponse
+}
+
+
+
+
+
+export const getUpdateMediaPolicyMutationKey = () => ['updateMediaPolicy'] as const;
+
+export const getUpdateMediaPolicyMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateMediaPolicy>>, TError,UpdateMediaPolicyMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof updateMediaPolicy>>, TError,UpdateMediaPolicyMutationVariables, TContext> => {
+
+const mutationKey = getUpdateMediaPolicyMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateMediaPolicy>>, UpdateMediaPolicyMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  updateMediaPolicy(data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateMediaPolicyMutationResult = NonNullable<Awaited<ReturnType<typeof updateMediaPolicy>>>
+    export type UpdateMediaPolicyMutationBody = NonReadonly<MediaPolicy>
+    export type UpdateMediaPolicyMutationError = ErrorModel
+    export type UpdateMediaPolicyMutationVariables = {data: NonReadonly<MediaPolicy>}
+
+    /**
+ * @summary Set lyrics, cover and artist image provider settings
+ */
+export const useUpdateMediaPolicy = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateMediaPolicy>>, TError,UpdateMediaPolicyMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateMediaPolicy>>,
+        TError,
+        UpdateMediaPolicyMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateMediaPolicyMutationOptions(options), queryClient);
     }
 
 export type updateMusicbrainzSettingsResponse204 = {

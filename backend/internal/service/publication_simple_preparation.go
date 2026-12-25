@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -138,7 +139,7 @@ func (preparation PublicationSimplePreparation) PrepareSourceRepublish(
 		rebuiltWithoutLyrics = true
 		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
 	} else if republish.Lyrics.State == "value" {
-		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: republish.Lyrics.SHA256, Format: "lrc"}
+		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: republish.Lyrics.SHA256, Format: lrclib.LyricsFormat(republish.Lyrics.Text)}
 	} else {
 		prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
 	}
@@ -179,9 +180,9 @@ func (preparation PublicationSimplePreparation) PrepareSourceRepublish(
 	}
 	if republish.Lyrics.State == "value" {
 		switch {
-		case assets.Lyrics.State == persistence.PublicationAssetEmbedded && assets.Lyrics.SHA256 == republish.Lyrics.SHA256 && assets.Lyrics.Format == "lrc":
+		case assets.Lyrics.State == persistence.PublicationAssetEmbedded && assets.Lyrics.SHA256 == republish.Lyrics.SHA256 && assets.Lyrics.Format == lrclib.LyricsFormat(republish.Lyrics.Text):
 			receipt.LyricsOutcome = persistence.PublicationSourceRepublishLyricsExactRoundTrip
-			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: republish.Lyrics.SHA256, Format: "lrc"}
+			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: republish.Lyrics.SHA256, Format: lrclib.LyricsFormat(republish.Lyrics.Text)}
 		case assets.Lyrics.State == persistence.PublicationAssetAbsent && rebuiltWithoutLyrics:
 			receipt.LyricsOutcome = persistence.PublicationSourceRepublishLyricsRebuiltWithoutLyrics
 			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
@@ -309,6 +310,11 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if err := receipt.Validate(); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("publication lyrics preflight receipt is invalid: %w", err)
 		}
+		if receipt.Source != "manual" && receipt.Lyrics != "" &&
+			(input.InitialLyrics != nil && protectedLyrics(input.InitialLyrics.Desired) ||
+				input.AutomaticLyricsRetry != nil && protectedLyrics(input.AutomaticLyricsRetry.Desired)) {
+			return PublicationSimplePreparationResult{}, errors.New("automatic lyrics conflict with protected lyrics authority")
+		}
 		if receipt.Source == "manual" {
 			if input.InitialLyrics == nil {
 				return PublicationSimplePreparationResult{}, errors.New("manual first publication lyrics require frozen first publication authority")
@@ -417,7 +423,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		deleteTag(tags, "LYRICS")
 		if acquisition.Source != "none" {
 			tags["LYRICS"] = []string{acquisition.Lyrics}
-			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: acquisition.SHA256, Format: "lrc"}
+			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: acquisition.SHA256, Format: lrclib.LyricsFormat(acquisition.Lyrics)}
 		} else {
 			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
 		}
@@ -441,7 +447,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		outcome := persistence.PublicationAutomaticLyricsRetryNoResult
 		if resolved.Lyrics != "" {
 			tags["LYRICS"] = []string{resolved.Lyrics}
-			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: resolved.SHA256, Format: "lrc"}
+			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: resolved.SHA256, Format: lrclib.LyricsFormat(resolved.Lyrics)}
 			outcome = persistence.PublicationOptionalLyricsExactRoundTrip
 		} else {
 			delete(tags, "LYRICS")

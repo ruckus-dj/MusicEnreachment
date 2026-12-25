@@ -148,7 +148,6 @@ func (service *LibraryPublications) WithLyricsResolver(resolver *PublicationLyri
 func NewLibraryPublications(repository *persistence.SetupManagerRepository, runtime *settings.Registry, client persistence.RiverInserter, platform tools.Platform) *LibraryPublications {
 	service := newLibraryPublications(repository, runtime, client, platform)
 	service.resolveNamespace = finalizeFirstPublicationNamespace
-	service.lyrics = NewDefaultPublicationLyricsResolver(runtime)
 	return service
 }
 

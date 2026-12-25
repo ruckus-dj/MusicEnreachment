@@ -35,6 +35,11 @@ func TestPublicationLyricsLookupKeyBindsExactIntent(t *testing.T) {
 	}
 
 	changed := lookup
+	changed.Mode = "plain"
+	if other, err := publicationLyricsLookupKey(releaseID, positionID, current, selected, changed); err != nil || other == first {
+		t.Fatalf("lyrics mode did not change the key: %q, %v", other, err)
+	}
+	changed = lookup
 	changed.Track = "Other"
 	if other, err := publicationLyricsLookupKey(releaseID, positionID, current, selected, changed); err != nil || other == first {
 		t.Fatalf("lookup field change did not change the key: %q, %v", other, err)

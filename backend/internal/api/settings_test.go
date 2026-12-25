@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -239,5 +241,38 @@ func TestSettingsIgnoreStoredSHAFlag(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodPut, "/settings/sha256", strings.NewReader(`{"enabled":true}`)))
 	if response.Code != http.StatusNotFound || store["sha256_enabled"] != "false" {
 		t.Errorf("removed setting write status=%d, want 404 and unchanged store", response.Code)
+	}
+}
+
+func TestMediaPolicyHTTP(t *testing.T) {
+	store := apiSettingsStore{}
+	registry := settings.New(store, nil)
+	if err := registry.CompleteSetup(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	handler := api.HandlerWithSetup(service.NewSetup(store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil))
+	request := func(method, path, body string, want int) string {
+		t.Helper()
+		req := httptest.NewRequest(method, "/settings"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != want {
+			t.Fatalf("%s %s: %d %s", method, path, response.Code, response.Body.String())
+		}
+		return response.Body.String()
+	}
+	const route = "/media-providers"
+	request(http.MethodPut, route, `{"lyrics":[],"covers":["caa"],"artist_images":["wikimedia"],"lyrics_mode":"plain","refresh_hours":{"lrclib":48,"apple_music":24,"caa":72,"wikimedia":48}}`, http.StatusNoContent)
+	if !strings.Contains(request(http.MethodGet, "", "", http.StatusOK), `"lrclib_enabled":false`) {
+		t.Fatal("existing settings do not reflect LRCLIB disable")
+	}
+	request(http.MethodPut, "/lrclib", `{"enabled":true}`, http.StatusNoContent)
+	var policy domain.MediaPolicy
+	if err := json.Unmarshal([]byte(request(http.MethodGet, route, "", http.StatusOK)), &policy); err != nil {
+		t.Fatal(err)
+	}
+	if len(policy.Lyrics) != 1 || policy.Lyrics[0] != "lrclib" || policy.LyricsMode != "plain" || len(policy.Covers) != 1 || policy.Covers[0] != "caa" || policy.RefreshHours["caa"] != 72 || len(policy.ArtistImages) != 1 || policy.ArtistImages[0] != "wikimedia" {
+		t.Fatalf("existing PUT changed media policy: %+v", policy)
 	}
 }

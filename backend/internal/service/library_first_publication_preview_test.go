@@ -291,7 +291,7 @@ func (runtime firstPreviewSettings) ReadPublicationPlanningSettings(context.Cont
 		PublicationFormat: runtime.format, PublicationPathTemplate: runtime.template,
 		OutputDirectory: runtime.output, OutputCaseSensitive: &runtime.caseSensitive,
 		OutputUnicodeNormalization: runtime.unicode, ActiveFFmpegInstallation: runtime.ffmpeg,
-		ActiveFPCalcInstallation: runtime.fpcalc,
+		ActiveFPCalcInstallation: runtime.fpcalc, LyricsMode: "synced",
 	}, nil
 }
 

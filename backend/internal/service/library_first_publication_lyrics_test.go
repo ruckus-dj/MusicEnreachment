@@ -28,7 +28,7 @@ func TestFirstPublicationLyricsPlanIsLocalOnly(t *testing.T) {
 		{name: "manual invalid value", field: librarymetadata.ManualFieldValue(librarymetadata.StateValue, "not synced lyrics", true), state: "unprocessable", warning: "lyrics_manual_value_invalid"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			plan, err := planFirstPublicationLyrics(context.Background(), selected, &persistence.PublicationInitialLyricsInput{Desired: &tc.field}, true, nil, "", nil)
+			plan, err := planFirstPublicationLyrics(context.Background(), selected, &persistence.PublicationInitialLyricsInput{Desired: &tc.field}, true, "plain", nil, "", nil)
 			if err != nil || plan.State != tc.state || plan.Lyrics != tc.text || plan.Origin != "manual" || plan.WarningCode != tc.warning {
 				t.Fatalf("manual plan = %#v, %v", plan, err)
 			}
@@ -38,17 +38,17 @@ func TestFirstPublicationLyricsPlanIsLocalOnly(t *testing.T) {
 	selected.AnalysedMetadata = &persistence.PublicationAnalysedMetadata{Tags: map[string][]string{"ARTIST": {"A"}, "TITLE": {"T"}, "ALBUM": {"B"}, "LYRICS": {exact}}}
 	selected.AnalysedMetadata.DurationSeconds = func() *float64 { value := 123.456789; return &value }()
 	current := &persistence.LibraryPublicationCurrent{Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{"lyrics": {exact}}}}
-	plan, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "", nil)
+	plan, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "", nil)
 	if err != nil || plan.Lyrics != exact || plan.CurrentStatus != "matches" {
 		t.Fatalf("selected source/current exact comparison = %#v, %v", plan, err)
 	}
 	current.Metadata.Tags["lyrics"] = []string{exact + " "}
-	plan, err = planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "", nil)
+	plan, err = planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "", nil)
 	if err != nil || plan.CurrentStatus != "differs" {
 		t.Fatalf("byte-different CURRENT comparison = %#v, %v", plan, err)
 	}
 	current.Metadata.Tags["lyrics"] = []string{}
-	plan, err = planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "", nil)
+	plan, err = planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "", nil)
 	if err != nil || plan.CurrentStatus != "unavailable" {
 		t.Fatalf("legacy present-empty CURRENT comparison = %#v, %v", plan, err)
 	}
@@ -62,7 +62,7 @@ func TestFirstPublicationLyricsPlanDefersProviderLookupWithoutNetwork(t *testing
 			Tags: map[string][]string{"ARTIST": {"A"}, "TITLE": {"T"}, "ALBUM": {"B"}}, DurationSeconds: &duration,
 		},
 	}
-	plan, err := planFirstPublicationLyrics(context.Background(), withoutLyrics, nil, true, nil, "lookup-key", nil)
+	plan, err := planFirstPublicationLyrics(context.Background(), withoutLyrics, nil, true, "synced", nil, "lookup-key", nil)
 	if err != nil || plan.State != firstPublicationLyricsStatePending || plan.WarningCode != firstPublicationLyricsWarningPending {
 		t.Fatalf("pending plan = %#v, %v", plan, err)
 	}
@@ -70,7 +70,7 @@ func TestFirstPublicationLyricsPlanDefersProviderLookupWithoutNetwork(t *testing
 		t.Fatalf("pending plan authority/comparison = %#v", plan)
 	}
 
-	disabled, err := planFirstPublicationLyrics(context.Background(), withoutLyrics, nil, false, nil, "", nil)
+	disabled, err := planFirstPublicationLyrics(context.Background(), withoutLyrics, nil, false, "synced", nil, "", nil)
 	if err != nil || disabled.State != "absent" || disabled.Origin != "none" {
 		t.Fatalf("disabled plan = %#v, %v", disabled, err)
 	}
@@ -81,7 +81,7 @@ func TestFirstPublicationLyricsPlanDefersProviderLookupWithoutNetwork(t *testing
 			Tags: map[string][]string{"ARTIST": {"A"}},
 		},
 	}
-	unknown, err := planFirstPublicationLyrics(context.Background(), incomplete, nil, true, nil, "lookup-key", nil)
+	unknown, err := planFirstPublicationLyrics(context.Background(), incomplete, nil, true, "synced", nil, "lookup-key", nil)
 	if err != nil || unknown.State != "unknown" || unknown.WarningCode != "lyrics_lookup_metadata_incomplete" {
 		t.Fatalf("incomplete lookup plan = %#v, %v", unknown, err)
 	}
@@ -107,7 +107,7 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 			Status: "present", SourceLocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID,
 		},
 	}
-	tied, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "lookup-key", nil)
+	tied, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "lookup-key", nil)
 	if err != nil || tied.State != "value" || tied.Origin != firstPublicationLyricsOriginCurrent || tied.Lyrics != saved {
 		t.Fatalf("tied CURRENT lyrics = %#v, %v", tied, err)
 	}
@@ -116,7 +116,7 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 	}
 
 	current.SourceAuthority.MediaVariantID[0] ^= 1
-	pending, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "lookup-key", nil)
+	pending, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "lookup-key", nil)
 	if err != nil || pending.State != firstPublicationLyricsStatePending {
 		t.Fatalf("untied CURRENT lyrics must require exact lookup: %#v, %v", pending, err)
 	}
@@ -125,12 +125,12 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 		LookupKey: "lookup-key", State: persistence.PublicationLyricsLookupReady,
 		Source: "lrclib", Lyrics: saved, SHA256: lyricsSHA256(saved),
 	}
-	resolved, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "lookup-key", prepared)
+	resolved, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "lookup-key", prepared)
 	if err != nil || resolved.State != "value" || resolved.Origin != "lrclib" || resolved.Lyrics != saved || resolved.CurrentStatus != "matches" {
 		t.Fatalf("resolved CURRENT lyrics = %#v, %v", resolved, err)
 	}
 
-	otherKey, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, current, "other-key", prepared)
+	otherKey, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "other-key", prepared)
 	if err != nil || otherKey.State != firstPublicationLyricsStatePending {
 		t.Fatalf("result for another key was reused: %#v, %v", otherKey, err)
 	}
@@ -138,7 +138,7 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 	absent := &persistence.PublicationLyricsLookup{
 		LookupKey: "lookup-key", State: persistence.PublicationLyricsLookupReady, Source: "none",
 	}
-	absentPlan, err := planFirstPublicationLyrics(context.Background(), selected, nil, true,
+	absentPlan, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced",
 		&persistence.LibraryPublicationCurrent{Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{}}}, "lookup-key", absent)
 	if err != nil || absentPlan.State != "absent" || absentPlan.CurrentStatus != "matches" {
 		t.Fatalf("resolved absence plan = %#v, %v", absentPlan, err)
@@ -157,12 +157,12 @@ func TestFirstPublicationLyricsPlanPreservesSavedCurrentWhenProviderCannotRun(t 
 			State: persistence.PublicationAssetEmbedded, SHA256: lyricsSHA256(saved), Format: "lrc",
 		}},
 	}
-	plan, err := planFirstPublicationLyrics(context.Background(), selected, nil, false, current, "", nil)
+	plan, err := planFirstPublicationLyrics(context.Background(), selected, nil, false, "synced", current, "", nil)
 	if err != nil || plan.State != "value" || plan.Origin != firstPublicationLyricsOriginCurrent || plan.Lyrics != saved {
 		t.Fatalf("preserved CURRENT lyrics with disabled lookup = %#v, %v", plan, err)
 	}
 	current.Assets.Lyrics = persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
-	invalid, err := planFirstPublicationLyrics(context.Background(), selected, nil, false, current, "", nil)
+	invalid, err := planFirstPublicationLyrics(context.Background(), selected, nil, false, "synced", current, "", nil)
 	if err != nil || invalid.State != "unknown" || invalid.WarningCode != firstPublicationLyricsWarningCurrentInvalid {
 		t.Fatalf("CURRENT lyrics without exact asset evidence = %#v, %v", invalid, err)
 	}

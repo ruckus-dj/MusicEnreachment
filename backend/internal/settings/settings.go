@@ -216,6 +216,7 @@ type RuntimeSettings struct {
 	MusicBrainzBasicAuthConfigured    bool
 	MusicBrainzVerifiedAt             *time.Time
 	LRCLIBEnabled                     bool
+	LyricsMode                        string
 	LogLevel                          string
 	ActiveFFmpegInstallation          string
 	ActiveFPCalcInstallation          string
@@ -1209,12 +1210,6 @@ func (r *Registry) SetMusicBrainzVerified(ctx context.Context, config MusicBrain
 	return r.store.Set(ctx, MusicBrainzVerifiedAtKey, verifiedAt)
 }
 
-// GetLRCLIBEnabled returns whether LRCLIB integration is enabled.
-func (r *Registry) GetLRCLIBEnabled(ctx context.Context) (bool, error) {
-	value, _, err := readSetting(ctx, r.store, lrclibSetting)
-	return value, err
-}
-
 // GetSourceFileConcurrency returns the maximum number of files processed at once.
 func (r *Registry) GetSourceFileConcurrency(ctx context.Context) (int, error) {
 	value, _, err := readSetting(ctx, r.store, sourceFileConcurrencySetting)
@@ -1307,7 +1302,7 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
-	lrclib, err := parseSnapshotSetting(values, lrclibSetting)
+	lrclib, lyricsMode, err := ParseLyricsPolicy(values)
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
@@ -1380,6 +1375,7 @@ func parseRuntimeSettingsValues(snapshot RuntimeSettingsValues) (RuntimeSettings
 		MusicBrainzBasicAuthConfigured:    snapshot.MusicBrainzBasicAuthConfigured,
 		MusicBrainzVerifiedAt:             musicBrainz.VerifiedAt,
 		LRCLIBEnabled:                     lrclib,
+		LyricsMode:                        lyricsMode,
 		LogLevel:                          logLevel,
 		ActiveFFmpegInstallation:          ffmpeg,
 		ActiveFPCalcInstallation:          fpcalc,
@@ -1447,14 +1443,14 @@ func ParsePublicationPlanningValues(values map[string]string) (RuntimeSettings, 
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
-	lrclib, err := parseSnapshotSetting(values, lrclibSetting)
+	lrclib, lyricsMode, err := ParseLyricsPolicy(values)
 	if err != nil {
 		return RuntimeSettings{}, err
 	}
 	return RuntimeSettings{
 		ToolsDirectory: toolsRoot, OutputDirectory: output, PublicationFormat: format, PublicationPathTemplate: template,
 		OutputCaseSensitive: caseSensitive, OutputUnicodeNormalization: unicodeNormalization,
-		ActiveFFmpegInstallation: ffmpeg.String(), ActiveFPCalcInstallation: fpcalc.String(), LRCLIBEnabled: lrclib,
+		ActiveFFmpegInstallation: ffmpeg.String(), ActiveFPCalcInstallation: fpcalc.String(), LRCLIBEnabled: lrclib, LyricsMode: lyricsMode,
 	}, nil
 }
 

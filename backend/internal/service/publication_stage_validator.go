@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -368,7 +369,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 		lyrics := input.SourceRepublish.Lyrics
 		if lyrics.State == "value" {
 			readbackLyrics := capture.Tags["LYRICS"]
-			if assets.Lyrics.State == persistence.PublicationAssetEmbedded && (assets.Lyrics.SHA256 != lyrics.SHA256 || assets.Lyrics.Format != "lrc" || len(readbackLyrics) != 1 || readbackLyrics[0] != lyrics.Text) {
+			if assets.Lyrics.State == persistence.PublicationAssetEmbedded && (assets.Lyrics.SHA256 != lyrics.SHA256 || assets.Lyrics.Format != lrclib.LyricsFormat(lyrics.Text) || len(readbackLyrics) != 1 || readbackLyrics[0] != lyrics.Text) {
 				return PublicationStageObservation{}, publicationStageMismatch("source-republish lyrics do not match frozen text")
 			}
 			if assets.Lyrics.State != persistence.PublicationAssetEmbedded && assets.Lyrics.State != persistence.PublicationAssetAbsent {

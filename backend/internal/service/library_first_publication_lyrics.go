@@ -27,7 +27,7 @@ const (
 	// value without inventing a new acquisition provenance.
 	firstPublicationLyricsOriginCurrent = "current"
 	// firstPublicationLyricsWarningCurrentInvalid reports saved CURRENT lyrics
-	// that cannot be carried forward as exact synced LRC.
+	// that cannot be carried forward as eligible text.
 	firstPublicationLyricsWarningCurrentInvalid = "lyrics_current_value_invalid"
 )
 
@@ -54,7 +54,7 @@ func planFirstPublicationLyrics(
 	ctx context.Context,
 	selected *persistence.FirstPublicationSource,
 	authority *persistence.PublicationInitialLyricsInput,
-	enabled bool,
+	enabled bool, mode string,
 	current *persistence.LibraryPublicationCurrent,
 	lookupKey string,
 	prepared *persistence.PublicationLyricsLookup,
@@ -96,6 +96,8 @@ func planFirstPublicationLyrics(
 		(authority.Desired.Authority == librarymetadata.AuthorityManual || authority.Desired.Provenance.Kind == librarymetadata.ProvenanceManual)
 	if manualProtected {
 		applyFirstPublicationManualLyrics(&plan, authority.Desired)
+	} else if authority != nil && protectedLyrics(authority.Desired) {
+		plan.State = "absent"
 	} else if selected == nil || selectedMetadata == nil {
 		plan.State, plan.WarningCode = "unknown", "lyrics_source_metadata_unavailable"
 	} else {
@@ -109,9 +111,9 @@ func planFirstPublicationLyrics(
 		if selectedMetadata.DurationSeconds != nil {
 			lookupMetadata.Duration = *selectedMetadata.DurationSeconds
 		}
-		sourceLyrics, sourceWarning := firstPublicationSourceSyncedLyrics(selectedMetadata.Tags)
-		savedLyrics, saved := firstPublicationCurrentSyncedLyrics(current)
-		savedUsable := saved && firstPublicationCurrentLyricsAssetMatches(current, savedLyrics)
+		sourceLyrics, sourceWarning := sourceLyricsForMode(selectedMetadata.Tags, mode)
+		savedLyrics, _ := lrclib.SourceLyrics(plan.CurrentLyricsFields, mode)
+		savedUsable := savedLyrics != "" && firstPublicationCurrentLyricsAssetMatches(current, savedLyrics)
 		tied := savedUsable && firstPublicationCurrentLyricsTiedToSource(current, selected, savedLyrics)
 		providerReason := firstPublicationLyricsProviderReason(enabled, lookupMetadata)
 		switch {
@@ -122,7 +124,7 @@ func planFirstPublicationLyrics(
 		case tied:
 			plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "value", firstPublicationLyricsOriginCurrent, savedLyrics, lyricsSHA256(savedLyrics)
 		case enabled && providerReason == "":
-			if !applyPreparedPublicationLyrics(&plan, prepared, lookupKey) {
+			if !applyPreparedPublicationLyrics(&plan, prepared, lookupKey, mode) {
 				plan.State, plan.Origin, plan.WarningCode = firstPublicationLyricsStatePending, "lrclib", firstPublicationLyricsWarningPending
 			}
 		case savedUsable:
@@ -159,10 +161,11 @@ func planFirstPublicationLyrics(
 		Duration                                   *float64
 		Lookup                                     lrclib.Metadata
 		LookupKey                                  string
+		Mode                                       string
 		LookupPerformed                            bool
 		Enabled                                    bool
-		State, Origin, Lyrics, SHA256              string
-	}{"first-publication-lyrics:v1", authoritySnapshot, selectedAssociation, metadataResultID, winningResultID, metadataTags, duration, lookupMetadata, lookupKey, false, enabled, plan.State, plan.Origin, plan.Lyrics, plan.SHA256})
+		State, Origin, Lyrics, SHA256, Warning     string
+	}{"first-publication-lyrics:v1", authoritySnapshot, selectedAssociation, metadataResultID, winningResultID, metadataTags, duration, lookupMetadata, lookupKey, mode, false, enabled, plan.State, plan.Origin, plan.Lyrics, plan.SHA256, plan.WarningCode})
 	if err != nil {
 		return FirstPublicationLyricsPlan{}, err
 	}
@@ -197,56 +200,12 @@ func applyFirstPublicationManualLyrics(plan *FirstPublicationLyricsPlan, field *
 	plan.State, plan.Lyrics, plan.SHA256 = "value", lyrics, lyricsSHA256(lyrics)
 }
 
-// firstPublicationSourceSyncedLyrics returns the single exact synced value
-// carried by the selected source, or an ambiguity warning.
-func firstPublicationSourceSyncedLyrics(tags map[string][]string) (string, string) {
-	versions := make(map[string]struct{})
-	for key, values := range tags {
-		if !strings.EqualFold(strings.TrimSpace(key), "LYRICS") {
-			continue
-		}
-		for _, value := range values {
-			lyrics, err := lrclib.ValidateSyncedLyrics(value)
-			if err == nil && lyrics != "" {
-				versions[lyrics] = struct{}{}
-			}
-		}
-	}
-	if len(versions) > 1 {
+func sourceLyricsForMode(tags map[string][]string, mode string) (string, string) {
+	text, ambiguous := lrclib.SourceLyrics(tags, mode)
+	if ambiguous {
 		return "", "lyrics_source_selection_required"
 	}
-	for lyrics := range versions {
-		return lyrics, ""
-	}
-	return "", ""
-}
-
-// firstPublicationCurrentSyncedLyrics returns exactly one valid synced value
-// already published as CURRENT. Invalid, absent, or ambiguous values are not
-// silently carried forward.
-func firstPublicationCurrentSyncedLyrics(current *persistence.LibraryPublicationCurrent) (string, bool) {
-	if current == nil {
-		return "", false
-	}
-	versions := make(map[string]struct{})
-	for key, values := range current.Metadata.Tags {
-		if !strings.EqualFold(strings.TrimSpace(key), "LYRICS") {
-			continue
-		}
-		for _, value := range values {
-			lyrics, err := lrclib.ValidateSyncedLyrics(value)
-			if err == nil && lyrics != "" {
-				versions[lyrics] = struct{}{}
-			}
-		}
-	}
-	if len(versions) != 1 {
-		return "", false
-	}
-	for lyrics := range versions {
-		return lyrics, true
-	}
-	return "", false
+	return text, ""
 }
 
 // firstPublicationCurrentLyricsAssetMatches requires the published asset
@@ -293,15 +252,15 @@ func firstPublicationLyricsProviderReason(enabled bool, lookup lrclib.Metadata) 
 	return ""
 }
 
-func applyPreparedPublicationLyrics(plan *FirstPublicationLyricsPlan, prepared *persistence.PublicationLyricsLookup, lookupKey string) bool {
+func applyPreparedPublicationLyrics(plan *FirstPublicationLyricsPlan, prepared *persistence.PublicationLyricsLookup, lookupKey, mode string) bool {
 	if prepared == nil || prepared.State != persistence.PublicationLyricsLookupReady || lookupKey == "" || prepared.LookupKey != lookupKey {
 		return false
 	}
 	receipt := prepared.Prepared()
-	if err := receipt.Validate(); err != nil {
+	if err := receipt.Validate(); err != nil || receipt.Lyrics != "" && !lrclib.AllowedFormat(mode, lrclib.LyricsFormat(receipt.Lyrics)) {
 		return false
 	}
-	plan.WarningCode = ""
+	plan.WarningCode = receipt.WarningCode
 	if receipt.Source == "none" {
 		plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "absent", "none", "", ""
 		return true

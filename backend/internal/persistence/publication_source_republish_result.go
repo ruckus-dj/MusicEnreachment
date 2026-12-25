@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -162,7 +163,7 @@ func validateSourceRepublishTagsAndAssets(tags map[string][]string, assets Publi
 			switch assets.Lyrics.State {
 			case PublicationAssetEmbedded:
 				wantTags["LYRICS"] = []string{republish.Lyrics.Text}
-				if assets.Lyrics.SHA256 != republish.Lyrics.SHA256 || assets.Lyrics.Format != "lrc" {
+				if assets.Lyrics.SHA256 != republish.Lyrics.SHA256 || assets.Lyrics.Format != lrclib.LyricsFormat(republish.Lyrics.Text) {
 					return errors.New("source-republish observed lyrics do not match selected exact value")
 				}
 			case PublicationAssetAbsent:
@@ -171,7 +172,7 @@ func validateSourceRepublishTagsAndAssets(tags map[string][]string, assets Publi
 			}
 		case PublicationSourceRepublishLyricsExactRoundTrip:
 			wantTags["LYRICS"] = []string{republish.Lyrics.Text}
-			if assets.Lyrics.State != PublicationAssetEmbedded || assets.Lyrics.SHA256 != republish.Lyrics.SHA256 || assets.Lyrics.Format != "lrc" {
+			if assets.Lyrics.State != PublicationAssetEmbedded || assets.Lyrics.SHA256 != republish.Lyrics.SHA256 || assets.Lyrics.Format != lrclib.LyricsFormat(republish.Lyrics.Text) {
 				return errors.New("source-republish selected lyrics were not embedded exactly")
 			}
 		case PublicationSourceRepublishLyricsRebuiltWithoutLyrics:
@@ -229,7 +230,7 @@ func publicationTagIsLyrics(key string) bool {
 }
 
 func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, generation uuid.UUID, actual PublicationLyricsOutcome, outcome PublicationSourceRepublishLyricsOutcome) (*PublicationInitialLyricsProjection, error) {
-	if input == nil || input.Lyrics.State != "value" || input.Lyrics.Origin == "none" {
+	if input == nil || !input.Lyrics.Instrumental && (input.Lyrics.State != "value" || input.Lyrics.Origin == "none") {
 		return nil, nil
 	}
 	if outcome == PublicationSourceRepublishLyricsObservedAfterInterruption {
@@ -257,6 +258,10 @@ func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, gen
 		return projection, nil
 	}
 	projectionOutcome := PublicationOptionalLyricsExactRoundTrip
+	resolution := ""
+	if input.Lyrics.Instrumental {
+		projectionOutcome, resolution = PublicationInitialLyricsNotRequested, "lyrics_instrumental"
+	}
 	warning := ""
 	if outcome == PublicationSourceRepublishLyricsRebuiltWithoutLyrics {
 		projectionOutcome = PublicationOptionalLyricsRebuiltWithoutLyrics
@@ -264,7 +269,8 @@ func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, gen
 	}
 	projection := &PublicationInitialLyricsProjection{
 		Version: PublicationInitialLyricsVersion, Generation: generation, Source: input.Lyrics.Origin,
-		SHA256: input.Lyrics.SHA256, Outcome: string(projectionOutcome), OutcomeWarningCode: warning,
+		ResolutionWarningCode: resolution,
+		SHA256:                input.Lyrics.SHA256, Outcome: string(projectionOutcome), OutcomeWarningCode: warning,
 		AuthorityMetadataRevision: input.LyricsAuthority.ExpectedMetadataRevision,
 		AuthorityState:            string(librarymetadata.StateAbsent), Authority: string(librarymetadata.AuthorityAutomatic),
 		AuthorityProvenance: string(librarymetadata.ProvenanceSourceMetadata),

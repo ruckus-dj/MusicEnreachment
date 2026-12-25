@@ -1,5 +1,19 @@
 -- Baseline for fresh installations. River owns its schema independently.
 
+CREATE TABLE public.media_provider_cache (
+    category text NOT NULL,
+    provider_code text NOT NULL,
+    digest text NOT NULL,
+    request bytea NOT NULL,
+    response bytea NOT NULL,
+    checked_at timestamptz NOT NULL,
+    retry_after timestamptz,
+    PRIMARY KEY (category, provider_code, digest)
+);
+
+CREATE INDEX media_provider_cache_due ON public.media_provider_cache
+    (category, provider_code, checked_at, digest);
+
 --
 -- Name: app_setting; Type: TABLE; Schema: public; Owner: -
 --
@@ -2311,6 +2325,12 @@ CREATE TABLE public.publication_first_lyrics_result (
     outcome text NOT NULL,
     lyrics text,
     lyrics_sha256 bytea,
+    plain_lyrics text,
+    plain_sha256 bytea,
+    CONSTRAINT publication_first_lyrics_result_plain_check CHECK (
+        (plain_lyrics IS NULL AND plain_sha256 IS NULL) OR
+        (outcome IN ('found','no_synced_lyrics') AND plain_lyrics IS NOT NULL AND plain_lyrics <> ''
+            AND plain_sha256 IS NOT NULL AND octet_length(plain_sha256) = 32)),
     CONSTRAINT publication_first_lyrics_result_outcome_check CHECK ((((outcome = 'found'::text) AND (lyrics IS NOT NULL) AND (lyrics <> ''::text) AND (lyrics_sha256 IS NOT NULL) AND (octet_length(lyrics_sha256) = 32)) OR ((outcome = ANY (ARRAY['not_found'::text, 'no_synced_lyrics'::text, 'instrumental'::text])) AND (lyrics IS NULL) AND (lyrics_sha256 IS NULL))))
 );
 

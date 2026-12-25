@@ -177,11 +177,12 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	resolution, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: sourceTags,
 		Metadata:           publicationLyricsLookupMetadata(metadata),
+		LyricsMode:         metadata.Mode,
 	}, metadata.Enabled)
 	if err != nil {
 		return fmt.Errorf("resolve publication lyrics lookup: %w", err)
 	}
-	if resolution.WarningCode != "" {
+	if resolution.WarningCode != "" && resolution.WarningCode != "lyrics_instrumental" {
 		if publicationLyricsLookupRetryable(resolution.WarningCode) {
 			return fmt.Errorf("publication lyrics lookup warning: %s", resolution.WarningCode)
 		}
@@ -192,6 +193,7 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	}
 	prepared := persistence.PublicationPreparedLyrics{
 		Source: resolution.Source, Lyrics: resolution.Lyrics, SHA256: resolution.SHA256,
+		Mode: metadata.Mode, WarningCode: resolution.WarningCode,
 	}
 	if err := prepared.Validate(); err != nil {
 		return fmt.Errorf("validate publication lyrics lookup result: %w", err)
@@ -213,18 +215,21 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 // new preview, not a reinterpretation of the old delivery.
 func (service *LibraryPublications) currentPublicationLyricsPreviewInput(ctx context.Context, lookup *persistence.PublicationLyricsLookup) (persistence.PublicationRepublishLyricsLookup, map[string][]string, error) {
 	contexts, canRead := service.repository.(interface {
-		ReadPublicationLyricsPreviewContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, bool, error)
+		ReadPublicationLyricsPreviewContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, bool, string, error)
 	})
 	if !canRead {
 		return persistence.PublicationRepublishLyricsLookup{}, nil, errors.New("publication lyrics current inputs are unavailable")
 	}
-	snapshot, enabled, err := contexts.ReadPublicationLyricsPreviewContext(ctx, lookup.ReleaseID, lookup.PositionID)
+	snapshot, enabled, mode, err := contexts.ReadPublicationLyricsPreviewContext(ctx, lookup.ReleaseID, lookup.PositionID)
 	if err != nil {
 		return persistence.PublicationRepublishLyricsLookup{}, nil, err
 	}
 	if snapshot == nil || snapshot.Library == nil || snapshot.Library.Current == nil ||
 		snapshot.Library.Current.Record.Generation != lookup.CurrentGeneration ||
 		snapshot.Library.Current.Record.Epoch != snapshot.Library.ActiveEpoch {
+		return persistence.PublicationRepublishLyricsLookup{}, nil, persistence.ErrPublicationAdmissionConflict
+	}
+	if protectedLyrics(initialLyricsAuthorityInput(snapshot).Desired) {
 		return persistence.PublicationRepublishLyricsLookup{}, nil, persistence.ErrPublicationAdmissionConflict
 	}
 	current := snapshot.Library.Current
@@ -238,7 +243,7 @@ func (service *LibraryPublications) currentPublicationLyricsPreviewInput(ctx con
 			selected.Selection.MediaVariantID != current.SourceAuthority.MediaVariantID {
 			continue
 		}
-		metadata := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, enabled)
+		metadata := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, enabled, mode)
 		key, err := publicationLyricsLookupKey(lookup.ReleaseID, lookup.PositionID, current, selected, metadata)
 		if err != nil {
 			return persistence.PublicationRepublishLyricsLookup{}, nil, err

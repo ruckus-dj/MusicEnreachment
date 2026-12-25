@@ -16,7 +16,7 @@ func resolveInitialPublicationLyricsWithSetting(
 	authority persistence.PublicationInitialLyricsInput,
 	preparedSourceTags map[string][]string,
 	lookupMetadata lrclib.Metadata,
-	enabled *bool,
+	enabled bool, mode string,
 ) (persistence.PublicationInitialLyricsAcquisitionRecord, error) {
 	record := persistence.PublicationInitialLyricsAcquisitionRecord{
 		Version:   persistence.PublicationInitialLyricsVersion,
@@ -25,13 +25,14 @@ func resolveInitialPublicationLyricsWithSetting(
 	}
 
 	field := authority.Desired
-	if field != nil && field.State != librarymetadata.StateAbsent && (field.Authority == librarymetadata.AuthorityManual || field.State == librarymetadata.StateExplicitEmpty) {
+	if protectedLyrics(field) {
 		return record, nil
 	}
 
-	resolution, err := resolver.resolve(ctx, PublicationLyricsResolutionRequest{
+	resolution, err := resolver.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: cloneTagMap(preparedSourceTags),
 		Metadata:           lookupMetadata,
+		LyricsMode:         mode,
 	}, enabled)
 	if err != nil {
 		return persistence.PublicationInitialLyricsAcquisitionRecord{}, err
@@ -41,4 +42,9 @@ func resolveInitialPublicationLyricsWithSetting(
 	record.SHA256 = resolution.SHA256
 	record.WarningCode = resolution.WarningCode
 	return record, nil
+}
+
+func protectedLyrics(field *librarymetadata.FieldValue) bool {
+	return field != nil && (field.Provenance.Kind == librarymetadata.ProvenanceManual ||
+		field.Authority == librarymetadata.AuthorityManual || field.State == librarymetadata.StateExplicitEmpty)
 }

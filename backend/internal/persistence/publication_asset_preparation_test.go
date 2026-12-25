@@ -39,3 +39,26 @@ func TestPublicationPreparedLyricsValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstLyricsSelectsExactStoredVariant(t *testing.T) {
+	synced, plain := "[00:01]line", "line\r\n"
+	a, b := sha256.Sum256([]byte(synced)), sha256.Sum256([]byte(plain))
+	result := PublicationFirstLyricsResult{Outcome: "found", Lyrics: &synced, LyricsSHA256: a[:], PlainLyrics: &plain, PlainSHA256: b[:]}
+	for mode, want := range map[string]string{"synced": synced, "any": synced, "plain": plain} {
+		got, err := result.Prepared(mode)
+		if err != nil || got.Lyrics != want {
+			t.Fatalf("%s: %+v, %v", mode, got, err)
+		}
+	}
+	result.Outcome, result.Lyrics, result.LyricsSHA256 = "no_synced_lyrics", nil, nil
+	if got, err := result.Prepared("synced"); err != nil || got.Source != "none" {
+		t.Fatalf("plain leaked into synced publication: %+v, %v", got, err)
+	}
+	if got, err := result.Prepared("any"); err != nil || got.Lyrics != plain {
+		t.Fatalf("lost plain fallback: %+v, %v", got, err)
+	}
+	result.PlainSHA256 = a[:]
+	if _, err := result.Prepared("plain"); err == nil {
+		t.Fatal("accepted wrong plain digest")
+	}
+}

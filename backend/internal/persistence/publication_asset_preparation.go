@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"strconv"
 	"time"
 	"unicode/utf8"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
 
@@ -36,9 +36,10 @@ var ErrPublicationAssetPreparationConflict = errors.New("publication asset prepa
 var ErrPublicationAssetInputsChanged = errors.New("publication asset inputs changed")
 
 // PublicationPreparedLyrics is the frozen optional-lyrics acquisition receipt.
-// Source "none" settles absence; another source carries exact valid synced LRC
+// Source "none" settles absence; another source carries exact text
 // and the digest of those exact bytes.
 type PublicationPreparedLyrics struct {
+	Mode        string `json:"mode,omitempty"`
 	Source      string `json:"source"`
 	Lyrics      string `json:"lyrics"`
 	SHA256      string `json:"sha256"`
@@ -68,9 +69,9 @@ func (prepared PublicationPreparedLyrics) Validate() error {
 	if prepared.Lyrics == "" || len(prepared.Lyrics) > maxPublicationPreparedLyricsBytes || !utf8.ValidString(prepared.Lyrics) {
 		return errors.New("prepared lyrics must be bounded valid UTF-8")
 	}
-	validated, err := lrclib.ValidateSyncedLyrics(prepared.Lyrics)
-	if err != nil || validated == "" || validated != prepared.Lyrics {
-		return errors.New("prepared lyrics must be exact valid synced LRC")
+	format := lrclib.LyricsFormat(prepared.Lyrics)
+	if prepared.Source == "manual" && format != "lrc" || prepared.Source != "manual" && !lrclib.AllowedFormat(prepared.Mode, format) {
+		return errors.New("prepared lyrics must be exact text")
 	}
 	if !validSHA256(prepared.SHA256) {
 		return errors.New("prepared lyrics require a canonical SHA-256 digest")
@@ -94,6 +95,7 @@ type PublicationAssetCurrentInput struct {
 	InitialLyrics *PublicationInitialLyricsInput
 	Metadata      *PublicationAnalysedMetadata
 	LRCLIBEnabled bool
+	LyricsMode    string
 }
 
 // PublicationFirstLyricsInputDigest binds a preflight result to its effective
@@ -204,11 +206,11 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	if epoch == nil || *epoch != attempt.Epoch || !sameOptionalUUID(generation, attempt.ExpectedGeneration) {
 		return current, ErrPublicationAssetPreparationConflict
 	}
-	enabled, err := readPublicationLyricsProviderEnabled(ctx, tx)
+	enabled, mode, err := readPublicationLyricsPolicy(ctx, tx)
 	if err != nil {
 		return current, err
 	}
-	current.LRCLIBEnabled = enabled
+	current.LRCLIBEnabled, current.LyricsMode = enabled, mode
 	desired, ok := decodePublicationLyricsAuthority(raw)
 	if !ok {
 		return current, ErrPublicationAssetPreparationConflict
@@ -274,16 +276,16 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	return current, nil
 }
 
-func readPublicationLyricsProviderEnabled(ctx context.Context, tx bun.Tx) (bool, error) {
-	var providerEnabled string
-	if err := tx.NewRaw(`SELECT COALESCE((SELECT setting_value FROM app_setting WHERE setting_name='lrclib_enabled'),'true')`).Scan(ctx, &providerEnabled); err != nil {
-		return false, fmt.Errorf("read lyrics provider setting: %w", err)
+func readPublicationLyricsPolicy(ctx context.Context, tx bun.Tx) (bool, string, error) {
+	var rows []AppSetting
+	if err := tx.NewSelect().Model(&rows).Where("setting_name IN (?, ?)", settings.MediaPolicyKey, settings.LRCLIBEnabledKey).Scan(ctx); err != nil {
+		return false, "", fmt.Errorf("read lyrics policy: %w", err)
 	}
-	enabled, err := strconv.ParseBool(providerEnabled)
-	if err != nil {
-		return false, errors.New("invalid lyrics provider setting")
+	values := make(map[string]string, len(rows))
+	for _, row := range rows {
+		values[row.Name] = row.Value
 	}
-	return enabled, nil
+	return settings.ParseLyricsPolicy(values)
 }
 
 // CommitPublicationAssetPreparation freezes prepared lyrics and atomically
@@ -333,7 +335,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
 		}
-		if !reflect.DeepEqual(observed, current) {
+		if !reflect.DeepEqual(observed, current) || prepared.Source != "manual" && prepared.Lyrics != "" && !lrclib.AllowedFormat(current.LyricsMode, lrclib.LyricsFormat(prepared.Lyrics)) {
 			return ErrPublicationAssetInputsChanged
 		}
 		if input.InitialLyrics != nil {

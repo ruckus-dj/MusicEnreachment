@@ -29,6 +29,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
+	"github.com/ruckus/MusicEnreachment/backend/internal/mediacache"
 	"github.com/ruckus/MusicEnreachment/backend/internal/migrations"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
@@ -284,6 +285,7 @@ func Run(ctx context.Context, config Config) error {
 	)
 	localProviderCatalog := service.NewLocalProviderCatalog(catalogStore, persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
+	mediaCache := mediacache.New(providerCache, registry.GetMediaPolicy)
 	appleMusic := applemusic.NewClient(nil)
 	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFetch, newLibraryArtistPhotoResolver(appleMusic))
 	libraryRecordingSearch := service.NewLibraryRecordingSearch(providerFetch, setupManagerRepository, libraryRepository)
@@ -306,11 +308,6 @@ func Run(ctx context.Context, config Config) error {
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
 	libraryReleaseCoverGallery := service.NewReleaseCoverGallery(libraryRepository, riverSlot)
 	lyricsTransport := lrclib.NewPublicTransport(nil)
-	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
-	if err != nil {
-		return fmt.Errorf("create LRCLIB client: %w", err)
-	}
-	publicationLyricsResolver := service.NewPublicationLyricsResolver(registry, lyricsClient)
 	// Background preparation waits its turn through server-directed cooldowns
 	// without turning the wait into a missing lyric. The shared transport
 	// restarts the network deadline after admission.
@@ -318,6 +315,12 @@ func Run(ctx context.Context, config Config) error {
 	if err != nil {
 		return fmt.Errorf("create LRCLIB preparation client: %w", err)
 	}
+	preparationResolver := service.NewCachedPublicationLyricsResolver(registry, preparationLyrics, mediaCache)
+	lyricsClient, err := lrclib.NewClient(&http.Client{Transport: lyricsTransport, Timeout: 10 * time.Second})
+	if err != nil {
+		return fmt.Errorf("create LRCLIB client: %w", err)
+	}
+	publicationLyricsResolver := service.NewCachedPublicationLyricsResolver(registry, lyricsClient, mediaCache)
 	libraryPublications := service.NewLibraryPublications(setupManagerRepository, registry, riverSlot, tools.Platform{
 		GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH,
 	}).WithPublicationCoordinator(publicationCoordinator).
@@ -362,7 +365,7 @@ func Run(ctx context.Context, config Config) error {
 	).WithPreparedCandidateInserter(riverSlot)
 	publicationWorker := jobs.NewPublicationWorker(publicationExecutor, operationService)
 	publicationAssets := service.NewPublicationAssetPreparer(
-		setupManagerRepository, riverSlot, service.NewPublicationLyricsResolver(registry, preparationLyrics), registry,
+		setupManagerRepository, riverSlot, preparationResolver, registry,
 		tools.Platform{GOOS: platform.Platform.GOOS, GOARCH: platform.Platform.GOARCH}, publicationCommands,
 	)
 	publicationAssetWorker := jobs.NewPublicationAssetWorker(publicationAssets, operationService)
@@ -630,6 +633,15 @@ func Run(ctx context.Context, config Config) error {
 				return err
 			}, "artifact_cleanup_failed")
 		})
+	}()
+	mediaDone := make(chan struct{})
+	defer func() {
+		stopHandoff()
+		<-mediaDone
+	}()
+	go func() {
+		defer close(mediaDone)
+		mediaCache.Run(handoffContext, logger)
 	}()
 	enrichmentDispatcher := service.NewProviderEnrichmentDispatcher(registry, persistence.NewProviderCacheRepository(db), riverSlot)
 	enrichmentDone := make(chan struct{})

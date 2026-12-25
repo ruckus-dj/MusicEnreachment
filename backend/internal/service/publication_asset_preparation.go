@@ -58,12 +58,12 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 	case capture.Current.InitialLyrics != nil:
 		audio := persistence.PublicationInputs{Audio: &persistence.PublicationAudioInput{AnalysedMetadata: capture.Current.Metadata}}
 		acquisition, err := resolveInitialPublicationLyricsWithSetting(ctx, service.lyrics, *capture.Current.InitialLyrics,
-			initialLyricsCapture(audio).Tags, initialLyricsLookupMetadataFromFrozen(audio), &capture.Current.LRCLIBEnabled)
+			initialLyricsCapture(audio).Tags, initialLyricsLookupMetadataFromFrozen(audio), capture.Current.LRCLIBEnabled, capture.Current.LyricsMode)
 		if err != nil {
 			return fmt.Errorf("prepare initial publication lyrics: %w", err)
 		}
 		result = persistence.PublicationPreparedLyrics{
-			Source: acquisition.Source, Lyrics: acquisition.Lyrics,
+			Mode: capture.Current.LyricsMode, Source: acquisition.Source, Lyrics: acquisition.Lyrics,
 			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode,
 		}
 	case input.AutomaticLyricsRetry != nil:

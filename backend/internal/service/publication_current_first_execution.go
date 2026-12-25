@@ -89,7 +89,7 @@ func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(&track, selected, runtime.LRCLIBEnabled)
+	lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(&track, selected, runtime.LRCLIBEnabled, runtime.LyricsMode)
 	if errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
 		return nil, nil
 	}
@@ -103,7 +103,7 @@ func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Conte
 		if err != nil || result == nil {
 			return nil, err
 		}
-		lyrics, err = result.Prepared()
+		lyrics, err = result.Prepared(runtime.LyricsMode)
 		if err != nil {
 			return nil, err
 		}
@@ -175,7 +175,7 @@ func (executor *PublicationExecutor) planExplicitFirstExecution(ctx context.Cont
 		return nil, err
 	}
 	authority := initialLyricsAuthorityInput(snapshot.Context)
-	lyrics, lookupKey, ready, err := planExplicitFirstLyrics(ctx, authority, audio, sourceTags, runtime.LRCLIBEnabled, intent, readLyrics)
+	lyrics, lookupKey, ready, err := planExplicitFirstLyrics(ctx, authority, audio, sourceTags, runtime.LRCLIBEnabled, runtime.LyricsMode, intent, readLyrics)
 	if err != nil || !ready {
 		return nil, err
 	}
@@ -190,7 +190,7 @@ func (executor *PublicationExecutor) planExplicitFirstExecution(ctx context.Cont
 	}, nil
 }
 
-func planExplicitFirstLyrics(ctx context.Context, authority *persistence.PublicationInitialLyricsInput, audio *persistence.PublicationAudioInput, sourceTags map[string][]string, enabled bool, intent persistence.CurrentFirstPublicationIntent, readLyrics persistence.CurrentFirstLyricsReader) (persistence.PublicationPreparedLyrics, string, bool, error) {
+func planExplicitFirstLyrics(ctx context.Context, authority *persistence.PublicationInitialLyricsInput, audio *persistence.PublicationAudioInput, sourceTags map[string][]string, enabled bool, mode string, intent persistence.CurrentFirstPublicationIntent, readLyrics persistence.CurrentFirstLyricsReader) (persistence.PublicationPreparedLyrics, string, bool, error) {
 	empty := persistence.PublicationPreparedLyrics{Source: "none"}
 	if field := authority.Desired; field != nil {
 		if field.Authority == librarymetadata.AuthorityManual || field.Provenance.Kind == librarymetadata.ProvenanceManual {
@@ -212,18 +212,17 @@ func planExplicitFirstLyrics(ctx context.Context, authority *persistence.Publica
 	lookup := initialLyricsLookupMetadataFromFrozen(persistence.PublicationInputs{Audio: audio})
 	if !enabled || lookup.Duration <= 0 {
 		// With provider access disabled this computes only the source-tag result.
-		off := false
-		result, err := (*PublicationLyricsResolver)(nil).resolve(ctx, PublicationLyricsResolutionRequest{
-			SelectedSourceTags: sourceTags, Metadata: lookup,
-		}, &off)
+		result, err := (*PublicationLyricsResolver)(nil).ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
+			SelectedSourceTags: sourceTags, Metadata: lookup, LyricsMode: mode,
+		}, false)
 		if enabled && result.Source == "none" && result.WarningCode == "" {
 			result.WarningCode = "lyrics_lookup_metadata_incomplete"
 		}
-		return persistence.PublicationPreparedLyrics{Source: result.Source, Lyrics: result.Lyrics, SHA256: result.SHA256, WarningCode: result.WarningCode}, "", err == nil, err
+		return persistence.PublicationPreparedLyrics{Mode: mode, Source: result.Source, Lyrics: result.Lyrics, SHA256: result.SHA256, WarningCode: result.WarningCode}, "", err == nil, err
 	}
-	if text, warning := firstPublicationSourceSyncedLyrics(sourceTags); text != "" || warning != "" {
+	if text, warning := sourceLyricsForMode(sourceTags, mode); text != "" || warning != "" {
 		if text != "" {
-			return persistence.PublicationPreparedLyrics{Source: "source", Lyrics: text, SHA256: lyricsSHA256(text)}, "", true, nil
+			return persistence.PublicationPreparedLyrics{Mode: mode, Source: "source", Lyrics: text, SHA256: lyricsSHA256(text)}, "", true, nil
 		}
 		empty.WarningCode = "lyrics_source_selection_required"
 		return empty, "", true, nil
@@ -234,11 +233,11 @@ func planExplicitFirstLyrics(ctx context.Context, authority *persistence.Publica
 		return empty, "", false, err
 	}
 	if result != nil {
-		prepared, err := result.Prepared()
+		prepared, err := result.Prepared(mode)
 		return prepared, key, err == nil, err
 	}
 	binding := persistence.PublicationFirstLyricsInputDigest(persistence.PublicationAssetCurrentInput{
-		InitialLyrics: authority, Metadata: audio.AnalysedMetadata, LRCLIBEnabled: enabled,
+		InitialLyrics: authority, Metadata: audio.AnalysedMetadata, LRCLIBEnabled: enabled, LyricsMode: mode,
 	})
 	if intent.PreparedLyrics != nil && intent.PreparedLyrics.InputDigest == binding &&
 		(intent.PreparedLyrics.Source == "lrclib" || intent.PreparedLyrics.Source == "none") {

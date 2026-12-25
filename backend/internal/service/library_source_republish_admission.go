@@ -210,7 +210,7 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 	if lyricsAuthority != nil {
 		lyricsAuthorityValue = *lyricsAuthority
 	}
-	lookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled)
+	lookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
 	current := snapshot.Library.Current
 	frozenInputs := prepared.FrozenInputs
 	basePlanningDigest := prepared.BasePlanningDigest
@@ -305,7 +305,7 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 			!reflect.DeepEqual(cloneDesiredPublicationTags(transactionTags.Tags), input.DesiredTags) {
 			return nil, persistence.ErrPublicationAdmissionConflict
 		}
-		if !sameRepublishLyricsLookup(lookup, transactionSource.Input.AnalysedMetadata, transactionSettings.LRCLIBEnabled) ||
+		if !sameRepublishLyricsLookup(lookup, transactionSource.Input.AnalysedMetadata, transactionSettings.LRCLIBEnabled, transactionSettings.LyricsMode) ||
 			!sameRepublishLyricsAuthority(transactionContext, input.SourceRepublish.LyricsAuthority) {
 			return nil, persistence.ErrPublicationAdmissionConflict
 		}
@@ -590,7 +590,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		return retainedSourceRepublishPreparation{}, err
 	}
 	lyricsAuthority := initialLyricsAuthorityInput(snapshot)
-	lyricsLookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled)
+	lyricsLookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
 	lyricsLookupKey := ""
 	if lyricsLookup.Enabled {
 		lyricsLookupKey, err = publicationLyricsLookupKey(releaseID, positionID, current, selected, lyricsLookup)
@@ -602,7 +602,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("read retained source-republish lyrics lookup: %w", err)
 	}
-	lyricsPlan, err := planFirstPublicationLyrics(ctx, selected, lyricsAuthority, runtimeSettings.LRCLIBEnabled, current, lyricsLookupKey, preparedLyrics)
+	lyricsPlan, err := planFirstPublicationLyrics(ctx, selected, lyricsAuthority, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode, current, lyricsLookupKey, preparedLyrics)
 	if err != nil {
 		return retainedSourceRepublishPreparation{}, fmt.Errorf("plan retained source-republish lyrics: %w", err)
 	}
@@ -681,7 +681,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		AudioFacts: current.Audio.Facts, Assets: assets.Clone(), Tags: cloneDesiredPublicationTags(capture.Tags),
 		ArtworkInventory: audioUpgradeArtworkWitnesses(artwork.ArtworkInventory()),
 	}
-	lyrics := persistence.PublicationRepublishLyrics{State: "absent", Origin: "none"}
+	lyrics := persistence.PublicationRepublishLyrics{State: "absent", Origin: "none", Instrumental: lyricsPlan.WarningCode == "lyrics_instrumental"}
 	if lyricsPlan.State == "value" {
 		lyrics = persistence.PublicationRepublishLyrics{State: "value", Origin: lyricsPlan.Origin, Text: lyricsPlan.Lyrics, SHA256: lyricsPlan.SHA256}
 	}
@@ -747,8 +747,8 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	}, nil
 }
 
-func publicationRepublishLyricsLookup(metadata *persistence.PublicationAnalysedMetadata, enabled bool) persistence.PublicationRepublishLyricsLookup {
-	lookup := persistence.PublicationRepublishLyricsLookup{Enabled: enabled}
+func publicationRepublishLyricsLookup(metadata *persistence.PublicationAnalysedMetadata, enabled bool, mode string) persistence.PublicationRepublishLyricsLookup {
+	lookup := persistence.PublicationRepublishLyricsLookup{Enabled: enabled, Mode: mode}
 	if metadata == nil {
 		return lookup
 	}
@@ -809,8 +809,8 @@ func sameRepublishLyricsAuthority(snapshot *persistence.LibraryFirstPublicationC
 	return actual != nil && reflect.DeepEqual(*actual, expected)
 }
 
-func sameRepublishLyricsLookup(expected persistence.PublicationRepublishLyricsLookup, metadata *persistence.PublicationAnalysedMetadata, enabled bool) bool {
-	return reflect.DeepEqual(expected, publicationRepublishLyricsLookup(metadata, enabled))
+func sameRepublishLyricsLookup(expected persistence.PublicationRepublishLyricsLookup, metadata *persistence.PublicationAnalysedMetadata, enabled bool, mode string) bool {
+	return reflect.DeepEqual(expected, publicationRepublishLyricsLookup(metadata, enabled, mode))
 }
 
 func sourceRepublishSingleTag(tags map[string][]string, key string) string {

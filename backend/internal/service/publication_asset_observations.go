@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -47,7 +48,7 @@ func ObservePublicationAssets(capture metadata.Capture) (persistence.Publication
 	if len(lyrics) == 1 && lyrics[0] != "" {
 		digest := sha256.Sum256([]byte(lyrics[0]))
 		outcomes.Lyrics = persistence.PublicationLyricsOutcome{
-			State: persistence.PublicationAssetEmbedded, SHA256: hex.EncodeToString(digest[:]), Format: "lrc",
+			State: persistence.PublicationAssetEmbedded, SHA256: hex.EncodeToString(digest[:]), Format: lrclib.LyricsFormat(lyrics[0]),
 		}
 	}
 	if err := outcomes.ValidateAgainstMetadata(capture.Tags, nil); err != nil {

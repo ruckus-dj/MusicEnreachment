@@ -792,18 +792,9 @@ func TestLRCLIBEnabledDefaultsToTrue(t *testing.T) {
 	registry := settings.New(store, nil)
 	ctx := context.Background()
 
-	enabled, err := registry.GetLRCLIBEnabled(ctx)
-	if err != nil || !enabled {
-		t.Fatalf("default LRCLIB enabled: %v, %v; want true, nil", enabled, err)
-	}
-
-	if err := registry.SetLRCLIBEnabled(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-
-	enabled, err = registry.GetLRCLIBEnabled(ctx)
-	if err != nil || enabled {
-		t.Fatalf("disabled LRCLIB: %v, %v; want false, nil", enabled, err)
+	policy, err := registry.GetMediaPolicy(ctx)
+	if err != nil || len(policy.Lyrics) != 1 || policy.Lyrics[0] != "lrclib" {
+		t.Fatalf("default lyrics providers: %v, %v", policy.Lyrics, err)
 	}
 }
 

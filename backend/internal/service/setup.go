@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -784,4 +785,12 @@ func (s *SetupService) Complete(ctx context.Context, identity string) error {
 		return fmt.Errorf("output filesystem semantics changed")
 	}
 	return s.registry.CompleteSetupIfCurrent(ctx, s.platform.Platform, state.Runtime, config)
+}
+
+func (s *SetupService) GetMediaPolicy(ctx context.Context) (domain.MediaPolicy, error) {
+	return s.registry.GetMediaPolicy(ctx)
+}
+
+func (s *SetupService) SetMediaPolicy(ctx context.Context, policy domain.MediaPolicy) error {
+	return s.registry.SetMediaPolicy(ctx, policy)
 }

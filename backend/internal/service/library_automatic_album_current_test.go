@@ -149,7 +149,7 @@ func TestCurrentAutomaticAlbumLyricsNeedsProofOfAbsence(t *testing.T) {
 			snapshot := &persistence.LibraryFirstPublicationContext{
 				SourceAssociations: []persistence.PublicationSourceAssociation{{ID: associationID, DecisionMethod: "automatic", Compatible: true}},
 			}
-			lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, &source, scenario.enabled)
+			lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, &source, scenario.enabled, "synced")
 			if scenario.wantReview {
 				if ready || lookup != nil || !errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
 					t.Fatalf("unknown lyrics state became a fact or a lookup: ready=%t lookup=%v err=%v", ready, lookup, err)

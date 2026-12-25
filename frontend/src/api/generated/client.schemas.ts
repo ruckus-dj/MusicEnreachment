@@ -2928,6 +2928,34 @@ export interface MatchingReview {
   releases: MatchingReviewRelease[] | null;
 }
 
+export type MediaPolicyLyricsMode = typeof MediaPolicyLyricsMode[keyof typeof MediaPolicyLyricsMode];
+
+
+export const MediaPolicyLyricsMode = {
+  synced: 'synced',
+  plain: 'plain',
+  any: 'any',
+} as const;
+
+/**
+ * Hours between successful checks for each provider, including disabled ones. Range 1 to 2562047.
+ */
+export type MediaPolicyRefreshHours = {[key: string]: number};
+
+export interface MediaPolicy {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** Enabled artist image providers in order. Supported codes are apple_music and wikimedia. */
+  artist_images: string[];
+  /** Enabled cover providers in order. Supported codes are apple_music and caa. */
+  covers: string[];
+  /** Enabled lyrics providers in order. Supported code is lrclib. */
+  lyrics: string[];
+  lyrics_mode: MediaPolicyLyricsMode;
+  /** Hours between successful checks for each provider, including disabled ones. Range 1 to 2562047. */
+  refresh_hours: MediaPolicyRefreshHours;
+}
+
 export interface MetadataEditionPin {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;

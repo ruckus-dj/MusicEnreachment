@@ -131,8 +131,8 @@ func (outcome PublicationLyricsOutcome) Validate() error {
 			return errors.New("absent lyrics outcome must not contain asset data")
 		}
 	case PublicationAssetEmbedded:
-		if !publicationSHA256(outcome.SHA256) || outcome.Format != "lrc" {
-			return errors.New("embedded lyrics require a valid digest and lrc format")
+		if !publicationSHA256(outcome.SHA256) || (outcome.Format != "lrc" && outcome.Format != "plain") {
+			return errors.New("embedded lyrics require a valid digest and known format")
 		}
 	default:
 		return fmt.Errorf("unsupported publication asset state %q", outcome.State)
@@ -165,9 +165,8 @@ func (outcomes PublicationAssetOutcomes) ValidateAgainstMetadata(tags map[string
 	if !utf8.ValidString(lyrics[0]) {
 		return errors.New("embedded lyrics are not valid UTF-8")
 	}
-	syncedLyrics, err := lrclib.ValidateSyncedLyrics(lyrics[0])
-	if err != nil || syncedLyrics == "" {
-		return errors.New("embedded lyrics are not valid synced LRC")
+	if lrclib.LyricsFormat(lyrics[0]) != outcomes.Lyrics.Format {
+		return errors.New("embedded lyrics do not match the declared format")
 	}
 	digest := sha256.Sum256([]byte(lyrics[0]))
 	if hex.EncodeToString(digest[:]) != outcomes.Lyrics.SHA256 {

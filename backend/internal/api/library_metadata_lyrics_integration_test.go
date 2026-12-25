@@ -168,6 +168,10 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
 		{"GET", album, "", 200, `"disabled":true`},
 		{"PUT", album, pin, 204, ""},
+		// The media settings transaction must leave both catalog_policy and
+		// the album pin in metadata_edition intact.
+		{"PUT", "/settings/media-providers", `{"lyrics":["lrclib"],"lyrics_mode":"synced","covers":["caa","apple_music"],"artist_images":["apple_music","wikimedia"],"refresh_hours":{"lrclib":168,"apple_music":168,"caa":168,"wikimedia":168}}`, 204, ""},
+		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
 		{"GET", position, "", 200, `"album_pin":"` + editionID.String() + `"`},
 		{"PUT", position, pin, 409, ""},
 		{"DELETE", album, "", 204, ""},

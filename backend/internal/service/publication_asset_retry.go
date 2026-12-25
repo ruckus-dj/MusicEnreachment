@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -134,12 +135,16 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration)
 	resolved, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: lookupTags, Metadata: lookupMetadata,
+		LyricsMode: capture.Current.LyricsMode, CatalogMode: domain.ForceRefresh,
 	}, capture.Current.LRCLIBEnabled)
 	if err != nil {
 		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
 	}
+	if publicationLyricsLookupRetryable(resolved.WarningCode) {
+		return zero, errors.New("automatic lyrics retry lookup failed")
+	}
 	prepared := persistence.PublicationPreparedLyrics{
-		Source: resolved.Source, Lyrics: resolved.Lyrics,
+		Mode: capture.Current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
 		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode,
 	}
 	if err := prepared.Validate(); err != nil {

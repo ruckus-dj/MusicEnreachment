@@ -156,7 +156,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			}
 			coverContext = snapshot
 		}
-		_, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, source, runtime.LRCLIBEnabled)
+		_, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, source, runtime.LRCLIBEnabled, runtime.LyricsMode)
 		if err != nil {
 			return automaticAlbumDecisionAt(request, position.PositionID, err)
 		}

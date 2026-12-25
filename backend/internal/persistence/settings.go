@@ -38,7 +38,7 @@ func (r *SettingsRepository) GetPublicationPlanningValues(ctx context.Context) (
 	if err := r.db.NewSelect().Model(&rows).Where("setting_name IN (?)", bun.List([]string{
 		"tools_directory", "output_directory", "output_case_sensitive", "output_unicode_normalization",
 		"publication_format", "publication_path_template", "active_ffmpeg_installation_id", "active_fpcalc_installation_id",
-		"lrclib_enabled",
+		appsettings.LRCLIBEnabledKey, appsettings.MediaPolicyKey,
 	})).Scan(ctx); err != nil {
 		return nil, fmt.Errorf("read publication planning settings: %w", err)
 	}
@@ -570,7 +570,7 @@ func (r *SettingsRepository) GetRuntimeSettingsValues(ctx context.Context) (apps
 				appsettings.PublicationPathTemplateKey, appsettings.PublicationRemoveSourcesKey, appsettings.PublicationAutoCompleteAlbumsKey,
 				appsettings.MusicBrainzModeKey, appsettings.MusicBrainzBaseURLKey, appsettings.MusicBrainzConfigIdentityKey, appsettings.MusicBrainzVerifiedAtKey,
 				appsettings.MusicBrainzSelfHostedThrottleKey, appsettings.MusicBrainzSelfHostedDelayKey, appsettings.MusicBrainzMetadataTTLHoursKey,
-				appsettings.LRCLIBEnabledKey, appsettings.LogLevelKey, appsettings.ActiveFFmpegInstallationKey, appsettings.ActiveFPCalcInstallationKey,
+				appsettings.LRCLIBEnabledKey, appsettings.MediaPolicyKey, appsettings.LogLevelKey, appsettings.ActiveFFmpegInstallationKey, appsettings.ActiveFPCalcInstallationKey,
 				appsettings.SourceFileConcurrencyKey, appsettings.MatchingPairThresholdKey, appsettings.AcoustIDApplicationKey, appsettings.GitHubTokenKey,
 				appsettings.AcoustIDApplicationKeyVerifiedKey,
 				appsettings.MusicBrainzBasicAuthUsernameKey, appsettings.MusicBrainzBasicAuthPasswordKey,
@@ -1541,4 +1541,16 @@ func (r *SettingsRepository) CompleteSetupIfCurrent(ctx context.Context, expecte
 		}
 		return nil
 	})
+}
+
+func (r *SettingsRepository) GetMediaSettings(ctx context.Context) (map[string]string, error) {
+	var rows []AppSetting
+	if err := r.db.NewSelect().Model(&rows).Where("setting_name IN (?, ?)", appsettings.MediaPolicyKey, appsettings.LRCLIBEnabledKey).Scan(ctx); err != nil {
+		return nil, err
+	}
+	values := make(map[string]string, len(rows))
+	for _, row := range rows {
+		values[row.Name] = row.Value
+	}
+	return values, nil
 }

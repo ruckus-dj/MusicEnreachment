@@ -290,7 +290,7 @@ func (input PublicationInputs) Validate() error {
 			if err := envelope.Validate(); err != nil {
 				return fmt.Errorf("invalid automatic lyrics retry authority: %w", err)
 			}
-			if retry.Desired.State != librarymetadata.StateAbsent && (retry.Desired.Authority == librarymetadata.AuthorityManual || retry.Desired.State == librarymetadata.StateExplicitEmpty) {
+			if retry.Desired.Authority == librarymetadata.AuthorityManual || retry.Desired.Provenance.Kind == librarymetadata.ProvenanceManual || retry.Desired.State == librarymetadata.StateExplicitEmpty {
 				return errors.New("automatic lyrics retry conflicts with protected manual lyrics authority")
 			}
 		}

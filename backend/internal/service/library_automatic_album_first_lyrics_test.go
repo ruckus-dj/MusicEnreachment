@@ -228,10 +228,16 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 		t.Fatalf("exact absence was not sufficient for position delivery: %+v", fixture)
 	}
 	positionArgs := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: args.ApplyOperationID, Delivery: args.Delivery, PositionID: position}
+	// The transactional recheck must reject an exact query with a stale mode.
+	base.settings[settings.MediaPolicyKey] = `{"lyrics_mode":"plain"}`
+	if err := publications.AdmitAutomaticAlbumPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1}); err != nil || fixture.admissionWrites != 0 || fixture.redispatched != 1 {
+		t.Fatalf("stale mode admitted: writes=%d redispatched=%d err=%v", fixture.admissionWrites, fixture.redispatched, err)
+	}
+	delete(base.settings, settings.MediaPolicyKey)
 	if err := publications.AdmitAutomaticAlbumPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1}); err != nil || fixture.admissionWrites != 1 {
 		t.Fatalf("position did not consume current lyrics fact: %+v, %v", fixture, err)
 	}
-	if got := fixture.lastFirst.AutomaticAlbumPosition.Lyrics; got.Source != "none" || got.Lyrics != "" {
+	if got := fixture.lastFirst.AutomaticAlbumPosition.Lyrics; got.Source != "none" || got.Lyrics != "" || got.WarningCode != "lyrics_instrumental" {
 		t.Fatalf("position consumed old query's lyrics: %+v", got)
 	}
 	snapshot.SourceAssociations[0].DecisionMethod = "manual"

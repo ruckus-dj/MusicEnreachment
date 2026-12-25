@@ -19,7 +19,10 @@ const advanceReleasedOwnersSQL = `INSERT INTO publication_owner_revision AS r(po
 // Compare the destination settings (including absent keys) and cover receipt
 // in the slot write. Catalog projections instead leave independent demand.
 const audioPlanningWitnessSQL = `jsonb_build_array(
-	(SELECT jsonb_object_agg(setting_name,setting_value) FROM app_setting WHERE setting_name IN (?)),
+	(SELECT jsonb_object_agg(setting_name,setting_value) FROM app_setting
+		WHERE setting_name IN (?) AND setting_name NOT IN ('media_provider_policy','lrclib_enabled')),
+	COALESCE((SELECT setting_value::jsonb->>'lyrics_mode' FROM app_setting WHERE setting_name='media_provider_policy'),'synced'),
+	COALESCE((SELECT setting_value::boolean FROM app_setting WHERE setting_name='lrclib_enabled'),true),
 	(SELECT jsonb_build_array(revision,mode,selected_generation,selected_mime,selected_sha256,selected_size,
 		pending_generation,acquisition_owner) FROM release_publication_cover WHERE release_id=?))`
 

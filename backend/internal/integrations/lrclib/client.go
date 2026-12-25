@@ -24,8 +24,7 @@ const (
 	UserAgent        = "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnreachment)"
 )
 
-// Client makes explicit LRCLIB lookup and search requests. It never retries or
-// falls back from a lookup to search.
+// Client requests exact LRCLIB matches without retries or search fallback.
 type Client struct {
 	httpClient *http.Client
 	endpoint   string
@@ -56,8 +55,7 @@ func (metadata Metadata) lookupValues() url.Values {
 	}
 }
 
-// Track is one LRCLIB result. Lyrics is populated only from valid synced lyrics;
-// plain lyrics are intentionally never exposed as publishable text.
+// Track preserves both variants of the same LRCLIB record.
 type Track struct {
 	ID           int64   `json:"id"`
 	TrackName    string  `json:"trackName"`
@@ -94,16 +92,6 @@ type LookupResult struct {
 	Track   Track
 }
 
-// SearchQuery contains only fields explicitly supplied for a user-directed
-// search. Search results retain upstream ordering; the client chooses none.
-type SearchQuery struct {
-	Query    string
-	Artist   string
-	Title    string
-	Album    string
-	Duration int
-}
-
 // RequestError describes a failed request without retaining provider response
 // text, which may contain lyrics or other sensitive payload.
 type RequestError struct {
@@ -135,8 +123,7 @@ func NewClientWithEndpoint(httpClient *http.Client, endpoint string) (*Client, e
 	return &Client{httpClient: httpClient, endpoint: strings.TrimRight(endpoint, "/")}, nil
 }
 
-// Lookup requests one exact metadata match. A 404 or a result without synced
-// lyrics is a normal absence, not an invitation to search for another version.
+// Lookup requests one exact match. LookupNoSyncedLyrics can still carry plain text.
 func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, error) {
 	if math.IsNaN(metadata.Duration) || math.IsInf(metadata.Duration, 0) {
 		return LookupResult{}, errors.New("invalid lrclib duration")
@@ -145,7 +132,7 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 		Track
 		Synced json.RawMessage `json:"syncedLyrics"`
 	}
-	found, err := c.get(ctx, "/api/get", metadata.lookupValues(), &reply, true)
+	found, err := c.get(ctx, metadata.lookupValues(), &reply)
 	if err != nil {
 		return LookupResult{}, err
 	}
@@ -159,7 +146,7 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 		}
 	}
 	lyrics, err := usableSyncedLyrics(track.SyncedLyrics)
-	if err != nil {
+	if err != nil || lyrics != "" && LyricsFormat(lyrics) != "lrc" {
 		return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib synced lyrics"}
 	}
 	if track.Instrumental {
@@ -168,8 +155,14 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 		}
 		return LookupResult{Outcome: LookupInstrumental, Track: track}, nil
 	}
+	if strings.TrimSpace(track.PlainLyrics) != "" && LyricsFormat(track.PlainLyrics) != "plain" {
+		if lyrics == "" {
+			return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib plain lyrics"}
+		}
+		track.PlainLyrics = ""
+	}
 	if lyrics == "" {
-		if !track.identified() || reply.Synced == nil {
+		if !track.identified() || reply.Synced == nil && strings.TrimSpace(track.PlainLyrics) == "" {
 			return LookupResult{}, provideractivity.ResponseFailure{Code: "invalid_response", Message: "invalid lrclib response"}
 		}
 		return LookupResult{Outcome: LookupNoSyncedLyrics, Track: track}, nil
@@ -177,31 +170,8 @@ func (c *Client) Lookup(ctx context.Context, metadata Metadata) (LookupResult, e
 	return LookupResult{Outcome: LookupFound, Found: true, Lyrics: lyrics, Track: track}, nil
 }
 
-// Search returns provider candidates without selecting a winner.
-func (c *Client) Search(ctx context.Context, query SearchQuery) ([]Track, error) {
-	values := make(url.Values)
-	if query.Query != "" {
-		values.Set("q", query.Query)
-	}
-	if query.Artist != "" {
-		values.Set("artist_name", query.Artist)
-	}
-	if query.Title != "" {
-		values.Set("track_name", query.Title)
-	}
-	if query.Album != "" {
-		values.Set("album_name", query.Album)
-	}
-	if query.Duration != 0 {
-		values.Set("duration", strconv.Itoa(query.Duration))
-	}
-	var tracks []Track
-	_, err := c.get(ctx, "/api/search", values, &tracks, false)
-	return tracks, err
-}
-
-func (c *Client) get(ctx context.Context, path string, values url.Values, target any, lookup bool) (bool, error) {
-	requestURL := c.endpoint + path + "?" + values.Encode()
+func (c *Client) get(ctx context.Context, values url.Values, target any) (bool, error) {
+	requestURL := c.endpoint + "/api/get?" + values.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -222,7 +192,7 @@ func (c *Client) get(ctx context.Context, path string, values url.Values, target
 		return false, provideractivity.ResponseFailure{Code: "network_error", Message: "lrclib request failed"}
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if lookup && resp.StatusCode == http.StatusNotFound {
+	if resp.StatusCode == http.StatusNotFound {
 		return false, nil
 	}
 	if resp.StatusCode != http.StatusOK {

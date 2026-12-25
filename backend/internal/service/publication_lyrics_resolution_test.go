@@ -8,6 +8,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 )
@@ -19,12 +20,12 @@ type publicationLyricsSettingsFixture struct {
 	cancel  context.CancelFunc
 }
 
-func (settings *publicationLyricsSettingsFixture) GetLRCLIBEnabled(context.Context) (bool, error) {
+func (settings *publicationLyricsSettingsFixture) GetMediaPolicy(context.Context) (domain.MediaPolicy, error) {
 	settings.reads++
 	if settings.cancel != nil {
 		settings.cancel()
 	}
-	return settings.enabled, settings.err
+	return fixtureLyricsPolicy(settings.enabled), settings.err
 }
 
 type publicationLyricsLookupFixture struct {
@@ -52,7 +53,7 @@ func TestPublicationLyricsResolverPrefersExactSelectedSourceBytes(t *testing.T) 
 	if err != nil || result.Source != "source" || result.Lyrics != lyrics || result.SHA256 != hex.EncodeToString(wantHash[:]) || result.WarningCode != "" {
 		t.Fatalf("selected source resolution = %+v, %v", result, err)
 	}
-	if len(lookup.metadata) != 0 || settings.reads != 0 {
+	if len(lookup.metadata) != 0 || settings.reads != 1 {
 		t.Fatal("source lyrics unexpectedly consulted LRCLIB")
 	}
 }
@@ -105,7 +106,7 @@ func TestPublicationLyricsResolverReportsOptionalFailuresWithoutInventingText(t 
 		{name: "provider failure", settings: publicationLyricsSettingsFixture{enabled: true}, lookup: publicationLyricsLookupFixture{err: errors.New("provider response must not leak")}, metadata: metadata, warning: "lyrics_lookup_failed"},
 		{name: "invalid synced result", settings: publicationLyricsSettingsFixture{enabled: true}, lookup: publicationLyricsLookupFixture{result: lrclib.LookupResult{Found: true, Lyrics: "plain text"}}, metadata: metadata, warning: "lyrics_lookup_invalid_synced_text"},
 		{name: "normal absence", settings: publicationLyricsSettingsFixture{enabled: true}, metadata: metadata},
-		{name: "instrumental", settings: publicationLyricsSettingsFixture{enabled: true}, lookup: publicationLyricsLookupFixture{result: lrclib.LookupResult{Found: true, Lyrics: "[00:01]Text", Track: lrclib.Track{Instrumental: true}}}, metadata: metadata},
+		{name: "instrumental", warning: "lyrics_instrumental", settings: publicationLyricsSettingsFixture{enabled: true}, lookup: publicationLyricsLookupFixture{result: lrclib.LookupResult{Found: true, Lyrics: "[00:01]Text", Track: lrclib.Track{Instrumental: true}}}, metadata: metadata},
 		{name: "missing duration", settings: publicationLyricsSettingsFixture{enabled: true}, metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album"}, warning: "lyrics_lookup_metadata_incomplete"},
 		{name: "NaN duration", settings: publicationLyricsSettingsFixture{enabled: true}, metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: math.NaN()}, warning: "lyrics_lookup_metadata_incomplete"},
 		{name: "infinite duration", settings: publicationLyricsSettingsFixture{enabled: true}, metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: math.Inf(1)}, warning: "lyrics_lookup_metadata_incomplete"},
@@ -178,4 +179,12 @@ func TestPublicationLyricsResolverStopsIfSettingsReadIsCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || len(lookup.metadata) != 0 || result.WarningCode != "" {
 		t.Fatalf("settings cancellation became optional absence: %+v, %v", result, err)
 	}
+}
+
+func fixtureLyricsPolicy(enabled bool) domain.MediaPolicy {
+	policy := domain.MediaPolicy{LyricsMode: "synced"}
+	if enabled {
+		policy.Lyrics = []string{"lrclib"}
+	}
+	return policy
 }
