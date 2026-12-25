@@ -132,7 +132,7 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 	if err != nil {
 		return zero, fmt.Errorf("read current publication metadata: %w", err)
 	}
-	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration)
+	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration, capture.Current.LyricsMatch)
 	resolved, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
 		SelectedSourceTags: lookupTags, Metadata: lookupMetadata,
 		LyricsMode: capture.Current.LyricsMode, CatalogMode: domain.ForceRefresh,

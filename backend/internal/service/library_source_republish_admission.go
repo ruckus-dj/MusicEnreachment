@@ -210,7 +210,7 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 	if lyricsAuthority != nil {
 		lyricsAuthorityValue = *lyricsAuthority
 	}
-	lookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
+	lookup := publicationRepublishLyricsLookup(&selected.Input, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
 	current := snapshot.Library.Current
 	frozenInputs := prepared.FrozenInputs
 	basePlanningDigest := prepared.BasePlanningDigest
@@ -305,7 +305,7 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 			!reflect.DeepEqual(cloneDesiredPublicationTags(transactionTags.Tags), input.DesiredTags) {
 			return nil, persistence.ErrPublicationAdmissionConflict
 		}
-		if !sameRepublishLyricsLookup(lookup, transactionSource.Input.AnalysedMetadata, transactionSettings.LRCLIBEnabled, transactionSettings.LyricsMode) ||
+		if !sameRepublishLyricsLookup(lookup, &transactionSource.Input, transactionSettings.LRCLIBEnabled, transactionSettings.LyricsMode) ||
 			!sameRepublishLyricsAuthority(transactionContext, input.SourceRepublish.LyricsAuthority) {
 			return nil, persistence.ErrPublicationAdmissionConflict
 		}
@@ -590,7 +590,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		return retainedSourceRepublishPreparation{}, err
 	}
 	lyricsAuthority := initialLyricsAuthorityInput(snapshot)
-	lyricsLookup := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
+	lyricsLookup := publicationRepublishLyricsLookup(&selected.Input, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
 	lyricsLookupKey := ""
 	if lyricsLookup.Enabled {
 		lyricsLookupKey, err = publicationLyricsLookupKey(releaseID, positionID, current, selected, lyricsLookup)
@@ -681,10 +681,7 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		AudioFacts: current.Audio.Facts, Assets: assets.Clone(), Tags: cloneDesiredPublicationTags(capture.Tags),
 		ArtworkInventory: audioUpgradeArtworkWitnesses(artwork.ArtworkInventory()),
 	}
-	lyrics := persistence.PublicationRepublishLyrics{State: "absent", Origin: "none", Instrumental: lyricsPlan.WarningCode == "lyrics_instrumental"}
-	if lyricsPlan.State == "value" {
-		lyrics = persistence.PublicationRepublishLyrics{State: "value", Origin: lyricsPlan.Origin, Text: lyricsPlan.Lyrics, SHA256: lyricsPlan.SHA256}
-	}
+	lyrics := publicationRepublishLyrics(lyricsPlan)
 	lyricsAuthorityValue := persistence.PublicationInitialLyricsInput{}
 	if lyricsAuthority != nil {
 		lyricsAuthorityValue = *lyricsAuthority
@@ -747,19 +744,34 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 	}, nil
 }
 
-func publicationRepublishLyricsLookup(metadata *persistence.PublicationAnalysedMetadata, enabled bool, mode string) persistence.PublicationRepublishLyricsLookup {
-	lookup := persistence.PublicationRepublishLyricsLookup{Enabled: enabled, Mode: mode}
-	if metadata == nil {
+func publicationRepublishLyrics(plan FirstPublicationLyricsPlan) persistence.PublicationRepublishLyrics {
+	lyrics := persistence.PublicationRepublishLyrics{State: "absent", Origin: "none"}
+	// A pending preview has no completed acquisition to persist.
+	if plan.State == firstPublicationLyricsStatePending {
+		return lyrics
+	}
+	lyrics.WarningCode = plan.WarningCode
+	if plan.State == "value" {
+		lyrics.State, lyrics.Origin, lyrics.Text, lyrics.SHA256 = plan.State, plan.Origin, plan.Lyrics, plan.SHA256
+	}
+	return lyrics
+}
+
+func publicationRepublishLyricsLookup(audio *persistence.PublicationAudioInput, enabled bool, mode string) persistence.PublicationRepublishLyricsLookup {
+	lookup := persistence.PublicationRepublishLyricsLookup{Mode: mode}
+	if !enabled || audio == nil || audio.AnalysedMetadata == nil {
 		return lookup
 	}
-	lookup.MetadataResultID, lookup.WinningResultID = metadata.MetadataResultID, metadata.WinningResultID
-	lookup.Artist = sourceRepublishSingleTag(metadata.Tags, "ARTIST")
-	lookup.Album = sourceRepublishSingleTag(metadata.Tags, "ALBUM")
-	lookup.Track = sourceRepublishSingleTag(metadata.Tags, "TITLE")
-	if metadata.DurationSeconds != nil {
-		duration := *metadata.DurationSeconds
-		lookup.DurationSeconds = &duration
+	match := audio.LyricsLookupMetadata()
+	if firstPublicationLyricsProviderReason(enabled, match) != "" {
+		return lookup
 	}
+	lookup.Enabled = true
+	lookup.MetadataResultID = audio.AnalysedMetadata.MetadataResultID
+	lookup.WinningResultID = audio.AnalysedMetadata.WinningResultID
+	lookup.Artist, lookup.Track, lookup.Album = match.Artist, match.Title, match.Album
+	lookup.FallbackArtist = match.FallbackArtist
+	lookup.DurationSeconds = &match.Duration
 	return lookup
 }
 
@@ -809,13 +821,6 @@ func sameRepublishLyricsAuthority(snapshot *persistence.LibraryFirstPublicationC
 	return actual != nil && reflect.DeepEqual(*actual, expected)
 }
 
-func sameRepublishLyricsLookup(expected persistence.PublicationRepublishLyricsLookup, metadata *persistence.PublicationAnalysedMetadata, enabled bool, mode string) bool {
-	return reflect.DeepEqual(expected, publicationRepublishLyricsLookup(metadata, enabled, mode))
-}
-
-func sourceRepublishSingleTag(tags map[string][]string, key string) string {
-	if len(tags[key]) != 1 {
-		return ""
-	}
-	return tags[key][0]
+func sameRepublishLyricsLookup(expected persistence.PublicationRepublishLyricsLookup, audio *persistence.PublicationAudioInput, enabled bool, mode string) bool {
+	return reflect.DeepEqual(expected, publicationRepublishLyricsLookup(audio, enabled, mode))
 }

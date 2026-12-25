@@ -158,8 +158,7 @@ func deliveryDomainReason(err error) string {
 		errors.Is(err, service.ErrProviderArtworkPending),
 		errors.Is(err, persistence.ErrMatchingRecheckMovedOutputPending):
 		return "dependency_pending"
-	case errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable),
-		errors.Is(err, persistence.ErrAutomaticAlbumFirstLyricsUnavailable):
+	case errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable):
 		return "provider_result_missing"
 	case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
 		return "invalid_response"

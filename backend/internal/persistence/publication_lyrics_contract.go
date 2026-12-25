@@ -52,7 +52,7 @@ func validPublicationInitialLyricsProjection(projection PublicationInitialLyrics
 
 func validInitialLyricsWarning(code string) bool {
 	switch code {
-	case "", "lyrics_instrumental", "lyrics_source_selection_required", "lyrics_settings_unavailable", "lyrics_lookup_metadata_incomplete", "lyrics_provider_unavailable", "lyrics_lookup_failed", "lyrics_lookup_invalid_synced_text":
+	case "", "lyrics_instrumental", "lyrics_source_ambiguous", "lyrics_source_metadata_unavailable", "lyrics_settings_unavailable", "lyrics_lookup_metadata_incomplete", "lyrics_provider_unavailable", "lyrics_lookup_failed", "lyrics_lookup_invalid_synced_text":
 		return true
 	default:
 		return false

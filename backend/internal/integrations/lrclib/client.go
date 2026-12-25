@@ -33,16 +33,21 @@ type Client struct {
 // Metadata identifies the exact recording to look up. Duration is in exact
 // seconds; the provider accepts fractional values.
 type Metadata struct {
-	Artist   string
-	Title    string
-	Album    string
-	Duration float64
+	FallbackArtist string `json:",omitempty"`
+	Artist         string
+	Title          string
+	Album          string
+	Duration       float64
 }
 
 // ExactLookupKey identifies the exact query as sent to the lookup endpoint.
 // It contains no local authority, delivery, or timestamp information.
 func (metadata Metadata) ExactLookupKey() string {
-	digest := sha256.Sum256([]byte("lrclib-exact-get:v1:" + metadata.lookupValues().Encode()))
+	values := metadata.lookupValues()
+	if metadata.FallbackArtist != "" {
+		values.Set("fallback_artist", metadata.FallbackArtist)
+	}
+	digest := sha256.Sum256([]byte("lrclib-exact-get:v1:" + values.Encode()))
 	return hex.EncodeToString(digest[:])
 }
 

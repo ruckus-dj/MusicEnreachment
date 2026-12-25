@@ -11,7 +11,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type firstLyricsResultReader interface {
@@ -20,37 +19,7 @@ type firstLyricsResultReader interface {
 
 type firstLyricsRequestRepository interface {
 	firstLyricsResultReader
-	EnqueueAutomaticAlbumFirstLyrics(context.Context, persistence.PublicationAutoAlbumRequest, []persistence.AutomaticAlbumFirstLyricsArgs, persistence.CurrentFirstLyricsLookupKey, persistence.RiverInserter) (bool, error)
-}
-
-func currentFirstLyricsLookupKey(request persistence.PublicationAutoAlbumRequest) persistence.CurrentFirstLyricsLookupKey {
-	return func(_ context.Context, snapshot *persistence.LibraryFirstPublicationContext, values map[string]string) (string, error) {
-		if snapshot.Library.Current != nil {
-			return "", nil
-		}
-		if snapshot.Library.ActiveAttempt != nil {
-			return "", automaticAlbumPositionBusy(snapshot.Library.ActiveAttempt.ID)
-		}
-		runtime, err := settings.ParsePublicationPlanningValues(values)
-		if err != nil {
-			return "", err
-		}
-		choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &request, snapshot.Library.PositionID)
-		if err != nil {
-			return "", automaticAlbumDecisionAt(request, snapshot.Library.PositionID, err)
-		}
-		_, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled, runtime.LyricsMode)
-		if err != nil {
-			return "", automaticAlbumDecisionAt(request, snapshot.Library.PositionID, err)
-		}
-		if lookup != nil {
-			return lookup.ExactLookupKey(), nil
-		}
-		if !ready {
-			return "", ErrAutomaticAlbumCurrentSourcePending
-		}
-		return "", nil
-	}
+	EnqueueAutomaticAlbumFirstLyrics(context.Context, persistence.PublicationAutoAlbumRequest, []persistence.AutomaticAlbumFirstLyricsArgs, persistence.RiverInserter) (bool, error)
 }
 
 type firstLyricsProviderRepository interface {
@@ -74,7 +43,7 @@ func (service *PublicationAssetPreparer) ExhaustAutomaticAlbumFirstLyrics(ctx co
 // reads the definitive provider result for the position. A nonempty key with
 // ready=false is an unmet lookup, not a no-lyrics answer.
 func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
-	ctx context.Context, snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool, mode string,
+	ctx context.Context, snapshot *persistence.LibraryFirstPublicationContext, selected *persistence.FirstPublicationSource, enabled bool, mode string, exhaustedKey string,
 ) (lyrics persistence.PublicationPreparedLyrics, key string, ready bool, err error) {
 	lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, selected, enabled, mode)
 	if lookup == nil {
@@ -86,6 +55,10 @@ func (service *LibraryPublications) resolveAutomaticAlbumCurrentLyrics(
 	}
 	key = lookup.ExactLookupKey()
 	result, err := reader.ReadPublicationFirstLyricsResult(ctx, snapshot.Library.PositionID)
+	if err == nil && result == nil && key == exhaustedKey {
+		lyrics.WarningCode = "lyrics_lookup_failed"
+		return lyrics, key, true, nil
+	}
 	if err != nil || result == nil {
 		return lyrics, key, false, err
 	}
@@ -125,7 +98,7 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 	if lookup == nil || lookup.ExactLookupKey() != args.LookupKey {
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
-	remote, err := service.lyrics.provider.Load(ctx, *lookup, domain.Default)
+	remote, err := service.lyrics.provider.Lookup(ctx, *lookup, domain.Default, domain.LyricsType(initial.LyricsMode))
 	if err != nil {
 		return fmt.Errorf("resolve first publication lyrics: %w", err)
 	}
@@ -156,7 +129,7 @@ func (service *PublicationAssetPreparer) PrepareAutomaticAlbumFirstLyrics(ctx co
 		return err
 	}
 	if currentLookup == nil || currentLookup.ExactLookupKey() != lookup.ExactLookupKey() ||
-		witness.AssociationID != initial.AssociationID || witness.MediaVariantID != initial.MediaVariantID {
+		witness.LyricsMode != initial.LyricsMode || witness.AssociationID != initial.AssociationID || witness.MediaVariantID != initial.MediaVariantID {
 		return repository.ReleaseAutomaticAlbumFirstLyrics(ctx, args, execution, service.river)
 	}
 	return repository.SavePublicationFirstLyricsResult(ctx, args, witness, result, service.river)
@@ -198,14 +171,11 @@ func readAutomaticAlbumFirstLyricsLookup(
 	}
 	selected := firstPublicationSourceForChoice(snapshot, choice)
 	_, lookup, _, err := currentAutomaticAlbumLyrics(snapshot, selected, runtime.LRCLIBEnabled, runtime.LyricsMode)
-	if errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
-		return nil, witness, nil
-	}
 	if err != nil || lookup == nil {
 		return nil, witness, err
 	}
 	witness = persistence.PublicationFirstLyricsWriteWitness{
-		ReleaseID: request.ReleaseID, OutputEpoch: request.OutputEpoch, MetadataRevision: snapshot.Metadata.Position.Revision,
+		LyricsMode: runtime.LyricsMode, ReleaseID: request.ReleaseID, OutputEpoch: request.OutputEpoch, MetadataRevision: snapshot.Metadata.Position.Revision,
 		AssociationID: selected.AssociationID, MediaVariantID: selected.Selection.MediaVariantID,
 		DecisionMethod: request.PositionSourceDecisionMethod(args.PositionID),
 		SourceMetadata: *selected.Input.AnalysedMetadata,

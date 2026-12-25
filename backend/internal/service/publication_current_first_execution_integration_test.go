@@ -93,8 +93,13 @@ func (fixture *t11FirstPublication) enableCurrentFirstExecution(t *testing.T) {
 
 func (fixture *t11FirstPublication) replaceCurrentSourceLyrics(t *testing.T, lyrics string) {
 	t.Helper()
+	fixture.replaceCurrentSourceTags(t, map[string][]string{"LYRICS": {lyrics}, "ENCODEDBY": {"Current analysis encoder"}})
+}
+
+func (fixture *t11FirstPublication) replaceCurrentSourceTags(t *testing.T, values map[string][]string) {
+	t.Helper()
 	resultID := uuid.New()
-	tags, err := json.Marshal(map[string][]string{"LYRICS": {lyrics}, "ENCODEDBY": {"Current analysis encoder"}})
+	tags, err := json.Marshal(values)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,7 +288,12 @@ func TestAutomaticFirstRestartsPrivateCandidateWithCurrentInputs(t *testing.T) {
 			t.Fatal(err)
 		}
 		first := fixture.readAttempt(t)
-		fixture.replaceCurrentSourceLyrics(t, "[00:01.00]Current album lyrics")
+		if first.CurrentFirstStart == nil || first.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]First worker read" {
+			t.Fatalf("first candidate did not bind source lyrics: %+v", first.CurrentFirstStart)
+		}
+		fixture.replaceCurrentSourceTags(t, map[string][]string{
+			"ARTIST": {"Local A", "Local B"}, "TITLE": {"Local title", "Other title"},
+		})
 		job := fixture.startInstall(t, 1)
 		if err := executor.ExecutePublicationDelivery(fixture.ctx, fixture.operationID, job, 1); err != nil {
 			t.Fatalf("stale automatic candidate did not schedule fresh preparation: %v", err)
@@ -296,7 +306,8 @@ func TestAutomaticFirstRestartsPrivateCandidateWithCurrentInputs(t *testing.T) {
 		}
 		current := fixture.readAttempt(t)
 		if current == nil || current.PreparedCandidate == nil || current.CurrentFirstStart == nil ||
-			current.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]Current album lyrics" ||
+			current.CurrentFirstStart.Lyrics.Source != "none" || current.CurrentFirstStart.Lyrics.Lyrics != "" ||
+			current.PreparedCandidate.Result.InitialLyrics == nil || current.PreparedCandidate.Result.InitialLyrics.Source != "none" ||
 			current.CandidateGeneration != first.CandidateGeneration {
 			t.Fatalf("automatic preparation did not retain the grant and use current inputs: %+v", current)
 		}

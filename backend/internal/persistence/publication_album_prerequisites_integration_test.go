@@ -371,10 +371,7 @@ func TestAutomaticAlbumDispatchReplayDoesNotLockPlanningInputsPostgreSQL(t *test
 			lookups := []AutomaticAlbumFirstLyricsArgs{{
 				ApplyOperationID: request.ApplyOperationID, Delivery: request.Delivery, PositionID: position.PositionID,
 			}}
-			_, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups,
-				func(context.Context, *LibraryFirstPublicationContext, map[string]string) (string, error) {
-					return "", errors.New("unexpected lyrics reclassification for an existing handoff")
-				}, inserter)
+			_, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, inserter)
 			return err
 		}, nil},
 		{"cover", func(ctx context.Context) error {
@@ -383,7 +380,7 @@ func TestAutomaticAlbumDispatchReplayDoesNotLockPlanningInputsPostgreSQL(t *test
 		}, nil},
 		{"manual review", func(ctx context.Context) error {
 			_, err := repo.SettleAutomaticAlbumManualReview(ctx, request, ScanPipelinePublicationManualFailure{
-				Reason: ScanPipelineAutomaticAlbumManualLyricsRequired, ReleaseID: releaseID, PositionID: position.PositionID,
+				Reason: ScanPipelineAutomaticAlbumManualSourceRequired, ReleaseID: releaseID, PositionID: position.PositionID,
 			}, func(*LibraryFirstPublicationContext, map[string]string) (ScanPipelinePublicationManualReason, error) {
 				return "", errors.New("unexpected manual reclassification for an existing handoff")
 			}, inserter)

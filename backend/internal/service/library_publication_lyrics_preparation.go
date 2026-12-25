@@ -243,7 +243,7 @@ func (service *LibraryPublications) currentPublicationLyricsPreviewInput(ctx con
 			selected.Selection.MediaVariantID != current.SourceAuthority.MediaVariantID {
 			continue
 		}
-		metadata := publicationRepublishLyricsLookup(selected.Input.AnalysedMetadata, enabled, mode)
+		metadata := publicationRepublishLyricsLookup(&selected.Input, enabled, mode)
 		key, err := publicationLyricsLookupKey(lookup.ReleaseID, lookup.PositionID, current, selected, metadata)
 		if err != nil {
 			return persistence.PublicationRepublishLyricsLookup{}, nil, err
@@ -276,7 +276,7 @@ func publicationLyricsLookupRetryable(warning string) bool {
 }
 
 func publicationLyricsLookupMetadata(lookup persistence.PublicationRepublishLyricsLookup) lrclib.Metadata {
-	metadata := lrclib.Metadata{Artist: lookup.Artist, Title: lookup.Track, Album: lookup.Album}
+	metadata := lrclib.Metadata{Artist: lookup.Artist, FallbackArtist: lookup.FallbackArtist, Title: lookup.Track, Album: lookup.Album}
 	if lookup.DurationSeconds != nil {
 		metadata.Duration = *lookup.DurationSeconds
 	}

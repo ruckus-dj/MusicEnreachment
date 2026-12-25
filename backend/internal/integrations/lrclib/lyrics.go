@@ -18,11 +18,35 @@ type Provider struct {
 }
 
 func (p Provider) FindLyrics(ctx context.Context, track domain.LyricsTrack, kind domain.LyricsType) (domain.Lyrics, error) {
-	reply, err := p.Load(ctx, Metadata{Artist: track.Artist, Title: track.Title, Album: track.Album, Duration: track.Duration}, track.Mode)
+	reply, err := p.Lookup(ctx, Metadata{Artist: track.Artist, FallbackArtist: track.FallbackArtist, Title: track.Title, Album: track.Album, Duration: track.Duration}, track.Mode, kind)
 	if err != nil {
 		return domain.Lyrics{}, err
 	}
 	return reply.Select(kind)
+}
+
+// Lookup tries the original credit only after a successful response without
+// suitable text. Each exact request has its own cache entry.
+func (p Provider) Lookup(ctx context.Context, query Metadata, mode domain.CatalogMode, kind domain.LyricsType) (LookupResult, error) {
+	fallback := query.FallbackArtist
+	query.FallbackArtist = ""
+	first, err := p.Load(ctx, query, mode)
+	if err != nil || fallback == "" || fallback == query.Artist {
+		return first, err
+	}
+	selected, err := first.Select(kind)
+	if err != nil || selected.Text != "" || selected.Instrumental {
+		return first, err
+	}
+	if err := ctx.Err(); err != nil {
+		return LookupResult{}, err
+	}
+	query.Artist = fallback
+	second, err := p.Load(ctx, query, mode)
+	if err == nil && second.Outcome == LookupNotFound {
+		return first, nil
+	}
+	return second, err
 }
 
 func (reply LookupResult) Select(kind domain.LyricsType) (domain.Lyrics, error) {

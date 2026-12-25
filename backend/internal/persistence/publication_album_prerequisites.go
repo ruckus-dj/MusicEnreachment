@@ -249,8 +249,7 @@ func closeAutomaticAlbumPositionsChecked(ctx context.Context, tx bun.Tx, row *au
 	// Legacy scan summary fields describe the completed album only. All
 	// individual blockers are already committed in the position outcomes.
 	args := append([]any{row.ApplyOperationID, row.Delivery}, proofArgs...)
-	args = append(args, failed, ScanPipelineAutomaticAlbumManualSourceRequired, ScanPipelineAutomaticAlbumManualLyricsRequired,
-		failed, ScanPipelineAutomaticAlbumLyricsUnavailable, failed)
+	args = append(args, failed, ScanPipelineAutomaticAlbumManualSourceRequired, failed)
 	var closed bool
 	err := tx.NewRaw(`WITH request AS (
 		DELETE FROM publication_automatic_album album WHERE apply_operation_id=? AND album_delivery=? AND (`+proof+`) RETURNING apply_operation_id
@@ -258,14 +257,11 @@ func closeAutomaticAlbumPositionsChecked(ctx context.Context, tx bun.Tx, row *au
 		SELECT reason,release_id,position_id FROM automatic_publication_outcome
 		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request) AND state='blocked'
 	), manual AS (
-		SELECT * FROM outcomes WHERE NOT ? AND reason IN (?,?) ORDER BY position_id LIMIT 1
-	), lyrics AS (
-		SELECT release_id FROM outcomes WHERE ? AND reason=? LIMIT 1
+		SELECT * FROM outcomes WHERE NOT ? AND reason=? ORDER BY position_id LIMIT 1
 	), summary AS (UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?,
 		manual_failure_reason=(SELECT reason FROM manual),
 		manual_failure_release_id=(SELECT release_id FROM manual),
-		manual_failure_position_id=(SELECT position_id FROM manual),
-		lyrics_failure_release_id=(SELECT release_id FROM lyrics)
+		manual_failure_position_id=(SELECT position_id FROM manual)
 		WHERE apply_operation_id IN (SELECT apply_operation_id FROM request)
 	) SELECT EXISTS (SELECT 1 FROM request)`, args...).Scan(ctx, &closed)
 	if err != nil {

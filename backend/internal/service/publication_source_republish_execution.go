@@ -92,7 +92,7 @@ func (executor *PublicationExecutor) planCurrentSourceRepublish(ctx context.Cont
 	}
 
 	lyricsAuthority := initialLyricsAuthorityInput(track)
-	lookup := publicationRepublishLyricsLookup(audio.AnalysedMetadata, runtime.LRCLIBEnabled, runtime.LyricsMode)
+	lookup := publicationRepublishLyricsLookup(audio, runtime.LRCLIBEnabled, runtime.LyricsMode)
 	var key string
 	var prepared *persistence.PublicationLyricsLookup
 	if lookup.Enabled {
@@ -140,10 +140,7 @@ func (executor *PublicationExecutor) planCurrentSourceRepublish(ctx context.Cont
 	input.DesiredTags = cloneDesiredPublicationTags(projection.Tags)
 	input.SourceRepublish.LyricsLookup = lookup
 	input.SourceRepublish.LyricsAuthority = *lyricsAuthority
-	input.SourceRepublish.Lyrics = persistence.PublicationRepublishLyrics{State: "absent", Origin: "none", Instrumental: lyrics.WarningCode == "lyrics_instrumental"}
-	if lyrics.State == "value" {
-		input.SourceRepublish.Lyrics = persistence.PublicationRepublishLyrics{State: "value", Origin: lyrics.Origin, Text: lyrics.Lyrics, SHA256: lyrics.SHA256}
-	}
+	input.SourceRepublish.Lyrics = publicationRepublishLyrics(lyrics)
 	input.SourceRepublish.Cover, err = publicationRepublishCoverInput(track.EffectiveCoverInput, cover)
 	if err != nil {
 		return nil, err

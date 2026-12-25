@@ -23,22 +23,13 @@ type automaticFirstLyricsLookup struct {
 	Exhausted   bool      `bun:"exhausted"`
 }
 
-// ErrAutomaticAlbumFirstLyricsUnavailable reports committed fan-in failure.
-// Re-publication can be handled manually; no provider absence was recorded.
-var ErrAutomaticAlbumFirstLyricsUnavailable = errors.New("automatic album lyrics unavailable; review lyrics manually or retry publication")
-
-// CurrentFirstLyricsLookupKey derives a provider key (or local resolution)
-// from a consistent snapshot. The callback never queries a provider.
-type CurrentFirstLyricsLookupKey func(context.Context, *LibraryFirstPublicationContext, map[string]string) (string, error)
-
 // EnqueueAutomaticAlbumFirstLyrics schedules exact lookup work without a
 // publication attempt or a prerequisite receipt in the album request.
-func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx context.Context, request PublicationAutoAlbumRequest, lookups []AutomaticAlbumFirstLyricsArgs, currentKey CurrentFirstLyricsLookupKey, client RiverInserter) (bool, error) {
+func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx context.Context, request PublicationAutoAlbumRequest, lookups []AutomaticAlbumFirstLyricsArgs, client RiverInserter) (bool, error) {
 	if client == nil || len(lookups) == 0 {
 		return false, errors.New("enqueue automatic album first lyrics: missing dependencies")
 	}
 	requested := false
-	settled := false
 	var grant *automaticAlbumPrerequisiteRow
 	var transitions []func(context.Context, bun.Tx) error
 	err := repository.db.RunInTx(ctx, automaticAlbumPlanningSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
@@ -63,7 +54,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 				return nil
 			}
 		}
-		var exhausted, pending bool
+		var pending bool
 		seen := make(map[uuid.UUID]string, len(lookups))
 		for _, lookup := range lookups {
 			if lookup.ApplyOperationID != request.ApplyOperationID || lookup.Delivery != request.Delivery ||
@@ -113,7 +104,6 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 					}
 				}
 				if reuse {
-					exhausted = exhausted || previous.Exhausted
 					pending = pending || !previous.Exhausted
 					continue
 				}
@@ -135,51 +125,8 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 		}
 		requested = true
 		grant = row
-		switch {
-		case !pending && exhausted:
-			var blocked []uuid.UUID
-			if currentKey != nil {
-				var err error
-				blocked, err = confirmExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, currentKey)
-				if err != nil {
-					return err
-				}
-			} else {
-				for _, lookup := range lookups {
-					position := automaticAlbumLyricsDemandAt(scope, lookup.PositionID)
-					if position != nil && position.FirstLyricsLookup != nil && position.FirstLyricsLookup.Key == lookup.LookupKey && position.FirstLyricsLookup.Exhausted {
-						blocked = append(blocked, lookup.PositionID)
-					}
-				}
-			}
-			transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
-				if currentKey != nil && len(blocked) != 0 {
-					latest, err := confirmExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, currentKey)
-					if err != nil {
-						return err
-					}
-					if !reflect.DeepEqual(latest, blocked) {
-						return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
-					}
-				}
-				if len(blocked) == 0 {
-					return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
-				}
-				if err := settleExhaustedAutomaticAlbumFirstLyrics(ctx, tx, row, scope, blocked); err != nil {
-					return err
-				}
-				for _, position := range scope {
-					if !position.consumedCurrent() {
-						return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, AutomaticAlbumFirstLyricsArgs{
-							ApplyOperationID: row.ApplyOperationID, PositionID: position.PositionID,
-						}, client)
-					}
-				}
-				settled = true
-				return nil
-			})
-		case !pending:
-			// Facts arrived after the dispatcher read its inputs. This pass
+		if !pending {
+			// Results or exhausted budgets changed after planning. This pass
 			// cannot admit them, but the next dispatch reads the results.
 			transitions = append(transitions, func(ctx context.Context, tx bun.Tx) error {
 				return wakeAutomaticAlbumFirstLyricsDispatcher(ctx, tx, lookups[0], client)
@@ -207,9 +154,6 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 				return handled, probeErr
 			}
 		}
-	}
-	if err == nil && settled {
-		return true, ErrAutomaticAlbumFirstLyricsUnavailable
 	}
 	return requested, err
 }
@@ -270,54 +214,6 @@ func (repository *SetupManagerRepository) automaticAlbumLyricsDemandOwned(ctx co
 
 func automaticAlbumPlanningSnapshotOptions() *sql.TxOptions {
 	return &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}
-}
-
-func confirmExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, currentKey CurrentFirstLyricsLookupKey) ([]uuid.UUID, error) {
-	var settings []AppSetting
-	if err := tx.NewSelect().Model(&settings).Scan(ctx); err != nil {
-		return nil, fmt.Errorf("confirm exhausted first lyrics settings: %w", err)
-	}
-	values := make(map[string]string, len(settings))
-	for _, setting := range settings {
-		values[setting.Name] = setting.Value
-	}
-	var exhausted []uuid.UUID
-	for _, position := range scope {
-		if position.consumedCurrent() {
-			continue
-		}
-		var snapshot *LibraryFirstPublicationContext
-		err := readLibraryFirstPublicationContextTx(ctx, tx, row.ReleaseID, position.PositionID, &snapshot)
-		if errors.Is(err, ErrPublicationPositionNotFound) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("confirm exhausted first lyrics position: %w", err)
-		}
-		if snapshot.Library.ActiveEpoch != row.OutputEpoch || snapshot.Library.Current != nil || snapshot.Library.ActiveAttempt != nil {
-			continue
-		}
-		key, err := currentKey(ctx, snapshot, values)
-		if err != nil {
-			return nil, err
-		}
-		if key == "" {
-			continue
-		}
-		result, err := readPublicationFirstLyricsResult(ctx, tx, position.PositionID)
-		if err != nil {
-			return nil, err
-		}
-		if result != nil {
-			continue
-		}
-		lookup := position.FirstLyricsLookup
-		if lookup == nil || lookup.Key != key || !lookup.Exhausted {
-			continue
-		}
-		exhausted = append(exhausted, position.PositionID)
-	}
-	return exhausted, nil
 }
 
 func automaticAlbumLyricsDemandAt(scope []automaticAlbumScopePosition, positionID uuid.UUID) *automaticAlbumScopePosition {
@@ -414,23 +310,6 @@ func checkAutomaticAlbumDispatchWrite(result sql.Result, err error, operation st
 		return automaticAlbumDispatchConflict(operation, errors.Join(ErrPublicationAdmissionConflict, err))
 	}
 	return nil
-}
-
-func settleExhaustedAutomaticAlbumFirstLyrics(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, scope []automaticAlbumScopePosition, blocked []uuid.UUID) error {
-	for _, positionID := range blocked {
-		position := automaticAlbumLyricsDemandAt(scope, positionID)
-		if position.consumedCurrent() {
-			continue
-		}
-		if err := insertBlockedAutomaticAlbumDispatchPosition(ctx, tx, row, positionID, position.FirstLyricsLookup); err != nil {
-			return err
-		}
-		position.Prerequisites = &automaticAlbumPrerequisites{Done: true, Failed: true}
-		if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(ScanPipelineAutomaticAlbumLyricsUnavailable), nil); err != nil {
-			return err
-		}
-	}
-	return finishAutomaticAlbumDispatchPositions(ctx, tx, row, scope)
 }
 
 // ExhaustAutomaticAlbumFirstLyrics records a terminal delivery, not a lyrics

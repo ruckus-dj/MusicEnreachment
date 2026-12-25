@@ -121,9 +121,7 @@ export interface OperationsPipelineStage {
 }
 
 export interface OperationsPipelineManualFailure {
-  reason:
-    | "automatic_album_manual_source_required"
-    | "automatic_album_manual_lyrics_required";
+  reason: "automatic_album_manual_source_required";
   positionId: string;
 }
 

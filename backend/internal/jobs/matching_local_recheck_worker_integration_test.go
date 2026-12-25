@@ -1380,7 +1380,7 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	client persistence.RiverInserter, jobID int64, album persistence.PublicationAutoAlbumRequest, artistMBID string,
 ) {
 	t.Helper()
-	verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t, ctx, fixture, client, album)
+	verifyLocalAlbumManualSourceReview(t, ctx, fixture, client, album)
 	injected := errors.New("roll back lyrics enrollment after real River insert")
 	inserter := &abortLocalAlbumAdmission{RiverInserter: client, abort: injected}
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, inserter,
@@ -1443,20 +1443,19 @@ func verifyLocalAlbumCanAdmitDuringOutage(
 	}
 }
 
-func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest) {
+func verifyLocalAlbumManualSourceReview(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, album persistence.PublicationAutoAlbumRequest) {
 	t.Helper()
 	db := fixture.database
 	pos := album.Scope[0].PositionID
 	var associationID uuid.UUID
-	var metadataID *uuid.UUID
 	var selected bool
 	var origin string
-	if err := db.NewRaw(`SELECT source.id,source.source_metadata_result_id,source.selected,source.decision_origin FROM track_source source
+	if err := db.NewRaw(`SELECT source.id,source.selected,source.decision_origin FROM track_source source
 		JOIN release_track position ON position.track_id=source.track_id WHERE position.id=? AND source.decision_method='automatic'`, pos).
-		Scan(ctx, &associationID, &metadataID, &selected, &origin); err != nil {
+		Scan(ctx, &associationID, &selected, &origin); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL WHERE id=?`, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, associationID); err != nil {
 		t.Fatal(err)
 	}
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, client,
@@ -1472,7 +1471,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		}
 		return decision
 	}
-	lyricsDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualLyricsRequired)
+	sourceDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualSourceRequired)
 	assertNoPrerequisiteWork := func() {
 		t.Helper()
 		var bare bool
@@ -1495,9 +1494,9 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 	}
 	for _, malformed := range []persistence.ScanPipelinePublicationManualFailure{
 		{Reason: "made_up", ReleaseID: album.ReleaseID, PositionID: pos},
-		{Reason: lyricsDecision.Failure.Reason, ReleaseID: album.ReleaseID, PositionID: uuid.New()},
+		{Reason: sourceDecision.Failure.Reason, ReleaseID: album.ReleaseID, PositionID: uuid.New()},
 	} {
-		forged := *lyricsDecision
+		forged := *sourceDecision
 		forged.Failure = malformed
 		if settled, err := publications.SettleAutomaticAlbumManualDecision(ctx, &forged); settled || !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 			t.Fatalf("malformed decision consumed the request: settled=%t err=%v", settled, err)
@@ -1552,13 +1551,7 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 			t.Fatal(err)
 		}
 	}
-	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, lyricsDecision, associationID, metadataID, selected, origin, oldJobID)
-	assertManualSettlement(lyricsDecision)
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, metadataID, associationID); err != nil {
-		t.Fatal(err)
-	}
-	assertReconsider(lyricsDecision) // The position now requires source review, not lyrics review.
-	sourceDecision := decisionFor(persistence.ScanPipelineAutomaticAlbumManualSourceRequired)
+	verifyOverlappingManualSettlementSeesSourceRepair(t, ctx, fixture, client, sourceDecision, associationID, selected, origin, oldJobID)
 	assertManualSettlement(sourceDecision)
 	published := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO track_publication(position_id,epoch,generation,relative_path,
@@ -1580,7 +1573,6 @@ func verifyFreshLocalAlbumDoesNotCaptureUnknownLyrics(t *testing.T, ctx context.
 		t.Fatal(err)
 	}
 	assertReconsider(sourceDecision)
-	assertReconsider(lyricsDecision)
 
 	// A successful probe with unusable media facts is different from a
 	// pending probe, even when the pending step retains that old result ID.

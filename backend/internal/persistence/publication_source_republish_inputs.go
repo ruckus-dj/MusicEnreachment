@@ -62,16 +62,17 @@ type PublicationRepublishAssociation struct {
 
 // PublicationRepublishLyrics is the exact selected lyrics value or absence.
 type PublicationRepublishLyrics struct {
-	Instrumental bool   `json:"instrumental,omitempty"`
-	State        string `json:"state"`  // value | absent
-	Origin       string `json:"origin"` // manual | source | lrclib | none
-	Text         string `json:"text,omitempty"`
-	SHA256       string `json:"sha256,omitempty"`
+	WarningCode string `json:"warning_code,omitempty"`
+	State       string `json:"state"`  // value | absent
+	Origin      string `json:"origin"` // manual | source | lrclib | none
+	Text        string `json:"text,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
 }
 
 // PublicationRepublishLyricsLookup freezes the lookup eligibility and exact
 // request fields derived from analysed source metadata.
 type PublicationRepublishLyricsLookup struct {
+	FallbackArtist   string    `json:"fallback_artist,omitempty"`
 	Mode             string    `json:"mode,omitempty"`
 	Enabled          bool      `json:"enabled"`
 	MetadataResultID uuid.UUID `json:"metadata_result_id"`
@@ -139,7 +140,8 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 	if input.Lyrics.State == "value" && input.Lyrics.Origin != "manual" && !lrclib.AllowedFormat(input.LyricsLookup.Mode, lrclib.LyricsFormat(input.Lyrics.Text)) {
 		return errors.New("lyrics format conflicts with frozen policy")
 	}
-	if (input.Lyrics.Origin == "lrclib" || input.Lyrics.Instrumental) && !input.LyricsLookup.Enabled {
+	if (input.Lyrics.Origin == "lrclib" || input.Lyrics.WarningCode == "lyrics_instrumental" ||
+		input.Lyrics.WarningCode == "lyrics_lookup_failed" || input.Lyrics.WarningCode == "lyrics_lookup_invalid_synced_text") && !input.LyricsLookup.Enabled {
 		return errors.New("LRCLIB lyrics require enabled frozen lookup provenance")
 	}
 	if input.Lyrics.Origin == "source" && (audio.AnalysedMetadata == nil || uniqueAnalysedLyrics(audio.AnalysedMetadata.Tags, input.LyricsLookup.Mode) != input.Lyrics.Text) {
@@ -159,14 +161,15 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 	}
 	if audio.AnalysedMetadata != nil {
 		metadata := audio.AnalysedMetadata
-		if input.LyricsLookup.MetadataResultID != uuid.Nil || input.LyricsLookup.WinningResultID != uuid.Nil || input.LyricsLookup.Artist != "" || input.LyricsLookup.Album != "" || input.LyricsLookup.Track != "" || input.LyricsLookup.DurationSeconds != nil {
+		lookup := audio.LyricsLookupMetadata()
+		if input.LyricsLookup.MetadataResultID != uuid.Nil || input.LyricsLookup.WinningResultID != uuid.Nil || input.LyricsLookup.Artist != "" || input.LyricsLookup.FallbackArtist != "" || input.LyricsLookup.Album != "" || input.LyricsLookup.Track != "" || input.LyricsLookup.DurationSeconds != nil {
 			if input.LyricsLookup.MetadataResultID != metadata.MetadataResultID || input.LyricsLookup.WinningResultID != metadata.WinningResultID ||
-				input.LyricsLookup.Artist != exactSingleAnalysedTag(metadata.Tags, "ARTIST") || input.LyricsLookup.Track != exactSingleAnalysedTag(metadata.Tags, "TITLE") ||
-				input.LyricsLookup.Album != exactSingleAnalysedTag(metadata.Tags, "ALBUM") || !sameOptionalFloat(input.LyricsLookup.DurationSeconds, metadata.DurationSeconds) {
+				input.LyricsLookup.Artist != lookup.Artist || input.LyricsLookup.FallbackArtist != lookup.FallbackArtist || input.LyricsLookup.Track != lookup.Title ||
+				input.LyricsLookup.Album != lookup.Album || input.LyricsLookup.DurationSeconds == nil || *input.LyricsLookup.DurationSeconds != lookup.Duration {
 				return errors.New("lyrics lookup provenance does not match frozen analysed metadata")
 			}
 		}
-	} else if input.LyricsLookup.MetadataResultID != uuid.Nil || input.LyricsLookup.WinningResultID != uuid.Nil || input.LyricsLookup.Artist != "" || input.LyricsLookup.Album != "" || input.LyricsLookup.Track != "" || input.LyricsLookup.DurationSeconds != nil {
+	} else if input.LyricsLookup.MetadataResultID != uuid.Nil || input.LyricsLookup.WinningResultID != uuid.Nil || input.LyricsLookup.Artist != "" || input.LyricsLookup.FallbackArtist != "" || input.LyricsLookup.Album != "" || input.LyricsLookup.Track != "" || input.LyricsLookup.DurationSeconds != nil {
 		return errors.New("lyrics lookup provenance requires frozen analysed metadata")
 	}
 	if input.LyricsLookup.Enabled && (input.LyricsLookup.DurationSeconds == nil || *input.LyricsLookup.DurationSeconds <= 0 || math.IsNaN(*input.LyricsLookup.DurationSeconds) || math.IsInf(*input.LyricsLookup.DurationSeconds, 0)) {
@@ -200,21 +203,20 @@ func uniqueAnalysedLyrics(tags map[string][]string, mode string) string {
 	return text
 }
 
-func sameOptionalFloat(left, right *float64) bool {
-	if left == nil || right == nil {
-		return left == nil && right == nil
-	}
-	return *left == *right
-}
-
 func (lyrics PublicationRepublishLyrics) Validate() error {
+	if !validInitialLyricsWarning(lyrics.WarningCode) {
+		return errors.New("invalid republish lyrics warning")
+	}
 	switch lyrics.State {
 	case "absent":
 		if lyrics.Text != "" || lyrics.SHA256 != "" || lyrics.Origin != "none" {
 			return errors.New("absent republish lyrics must have no text, digest, or origin")
 		}
 	case "value":
-		if lyrics.Instrumental || lyrics.Origin != "manual" && lyrics.Origin != "source" && lyrics.Origin != "lrclib" && lyrics.Origin != "current" {
+		if lyrics.WarningCode != "" && (lyrics.Origin != "current" || lyrics.WarningCode == "lyrics_instrumental") {
+			return errors.New("republish lyrics warning conflicts with selected value")
+		}
+		if lyrics.Origin != "manual" && lyrics.Origin != "source" && lyrics.Origin != "lrclib" && lyrics.Origin != "current" {
 			return errors.New("republish lyrics value has invalid origin")
 		}
 		format := lrclib.LyricsFormat(lyrics.Text)

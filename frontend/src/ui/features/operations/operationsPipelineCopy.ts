@@ -84,7 +84,6 @@ interface OperationsPipelineCopy {
   lyricsFailuresTruncated: string;
   manualFailureHistory: string;
   manualSourceRecorded: string;
-  manualLyricsRecorded: string;
   manualFailureTrack: (id: string) => string;
   manualFailuresTruncated: string;
 }
@@ -176,12 +175,10 @@ export const operationsPipelineCopy = {
     artworkFailuresTruncated: "Additional releases had cover failures.",
     lyricsUnavailable:
       "Automatic publication could not load synced lyrics from LRCLIB.",
-    lyricsNextStep:
-      "Open the release, review the affected tracks’ lyrics, then publish manually.",
+    lyricsNextStep: "You can retry the lookup when republishing the track.",
     lyricsFailuresTruncated: "Additional releases had lyrics failures.",
     manualFailureHistory: "Recorded manual decisions (not current status)",
     manualSourceRecorded: "A usable source or audio stream had to be selected.",
-    manualLyricsRecorded: "The lyrics needed review.",
     manualFailureTrack: (id) => `Track ${id}`,
     manualFailuresTruncated: "More tracks were recorded.",
   },
@@ -274,14 +271,12 @@ export const operationsPipelineCopy = {
       "Не удалось подготовить обложки и для других релизов.",
     lyricsUnavailable:
       "Не удалось загрузить синхронные тексты из LRCLIB для автоматической публикации.",
-    lyricsNextStep:
-      "Откройте релиз, проверьте тексты нужных треков и опубликуйте их вручную.",
+    lyricsNextStep: "Поиск текста можно повторить при перепубликации трека.",
     lyricsFailuresTruncated:
       "Не удалось загрузить тексты и для других релизов.",
     manualFailureHistory: "Ручные решения по журналу (не текущий статус)",
     manualSourceRecorded:
       "Требовалось выбрать пригодный исходник или аудиодорожку.",
-    manualLyricsRecorded: "Требовалось проверить текст трека.",
     manualFailureTrack: (id) => `Трек ${id}`,
     manualFailuresTruncated: "В журнале есть и другие треки.",
   },

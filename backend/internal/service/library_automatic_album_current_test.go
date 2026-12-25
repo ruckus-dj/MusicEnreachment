@@ -128,36 +128,15 @@ func (r *currentAlbumFixture) AdmitAutomaticAlbumFirstPublication(ctx context.Co
 	return uuid.New(), nil
 }
 
-func TestCurrentAutomaticAlbumLyricsNeedsProofOfAbsence(t *testing.T) {
-	for _, scenario := range []struct {
-		name       string
-		tags       map[string][]string
-		enabled    bool
-		wantReview bool
-	}{
-		{name: "unknown saved metadata is not absence", wantReview: true},
-		{name: "conflicting synced lyrics", tags: map[string][]string{"LYRICS": {"[00:01.00] a", "[00:02.00] b"}}, wantReview: true},
-		{name: "incomplete exact query", tags: map[string][]string{"TITLE": {"Title"}}, enabled: true, wantReview: true},
-		{name: "observed no synced lyrics and provider disabled", tags: map[string][]string{}},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			associationID := uuid.New()
-			source := persistence.FirstPublicationSource{AssociationID: associationID}
-			if scenario.tags != nil {
-				source.Input.AnalysedMetadata = &persistence.PublicationAnalysedMetadata{Tags: scenario.tags}
-			}
-			snapshot := &persistence.LibraryFirstPublicationContext{
-				SourceAssociations: []persistence.PublicationSourceAssociation{{ID: associationID, DecisionMethod: "automatic", Compatible: true}},
-			}
-			lyrics, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, &source, scenario.enabled, "synced")
-			if scenario.wantReview {
-				if ready || lookup != nil || !errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired) {
-					t.Fatalf("unknown lyrics state became a fact or a lookup: ready=%t lookup=%v err=%v", ready, lookup, err)
-				}
-			} else if err != nil || !ready || lookup != nil || lyrics.Source != "none" {
-				t.Fatalf("documented absence rule did not resolve: lyrics=%+v ready=%t lookup=%v err=%v", lyrics, ready, lookup, err)
-			}
-		})
+func TestCurrentAutomaticAlbumRejectsInvalidManualLyrics(t *testing.T) {
+	fixture, _ := newCurrentAlbumFirstLyricsFixture(t)
+	snapshot := fixture.snapshot
+	snapshot.Metadata.Position.Envelope.Desired = map[string]librarymetadata.FieldValue{
+		"synced_lyrics": librarymetadata.ManualFieldValue(librarymetadata.StateValue, "invalid manual text", true),
+	}
+	_, lookup, ready, err := currentAutomaticAlbumLyrics(snapshot, &snapshot.Sources[0], true, "any")
+	if err == nil || err.Error() != "invalid manual lyrics authority" || ready || lookup != nil {
+		t.Fatalf("invalid manual authority: ready=%t lookup=%v err=%v", ready, lookup, err)
 	}
 }
 
@@ -264,8 +243,8 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 			r.snapshot.Sources[0].AudioStreamCount = 2
 			r.snapshot.Sources[0].RequiresExplicitStreamSelection = true
 		}},
-		{name: "returns unknown lyrics to dispatcher for review", wantWake: 1, change: func(r *currentAlbumFixture) {
-			r.snapshot.Sources[0].Input.AnalysedMetadata = nil
+		{name: "publishes without lyrics when lookup is disabled", wantWrites: 1, wantReceipt: "none", change: func(r *currentAlbumFixture) {
+			delete(r.snapshot.Sources[0].Input.AnalysedMetadata.Tags, "LYRICS")
 		}},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
@@ -333,7 +312,10 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 				}
 				receipt := r.lastFirst.AutomaticAlbumPosition
 				wantText := "[00:01.00] at position start"
-				if scenario.wantReceipt == "manual" {
+				switch scenario.wantReceipt {
+				case "none":
+					wantText = ""
+				case "manual":
 					wantText = "[00:01.00] manual"
 				}
 				if !receipt.CurrentData || receipt.Lyrics.Source != scenario.wantReceipt || receipt.Lyrics.Lyrics != wantText {

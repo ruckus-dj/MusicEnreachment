@@ -53,16 +53,21 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if snapshotErr != nil {
 			t.Fatalf("read fixture context: %v", snapshotErr)
 		}
-		for _, source := range snapshot.Sources {
-			if !source.Selected {
-				continue
+		setDuration := func(duration string) {
+			t.Helper()
+			for _, source := range snapshot.Sources {
+				if source.Selected {
+					if _, err := db.ExecContext(ctx, `UPDATE media_probe_result
+						SET ffprobe_json = jsonb_set(ffprobe_json, '{format,duration}', to_jsonb(?::text))
+						WHERE id=?`, duration, source.Input.ProbeResultID); err != nil {
+						t.Fatalf("seed source duration: %v", err)
+					}
+					return
+				}
 			}
-			if _, err := db.ExecContext(ctx, `UPDATE media_probe_result
-				SET ffprobe_json = jsonb_set(ffprobe_json, '{format,duration}', '"1.000000"')
-				WHERE id=?`, source.Input.ProbeResultID); err != nil {
-				t.Fatalf("seed source duration: %v", err)
-			}
+			t.Fatal("missing selected source")
 		}
+		setDuration("1.000000")
 		prepared, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
 		if err != nil {
 			t.Fatalf("prepare pending lyrics republish: %v", err)
@@ -166,10 +171,7 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		workerPublications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
 			WithLyricsResolver(NewPublicationLyricsResolver(registry, remote)).
 			WithPublicationCommands(audioDeliveryTestCommands{})
-		if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
-			SET observed_tags = jsonb_set(observed_tags, '{TITLE}', '["Changed title"]')`); err != nil {
-			t.Fatal(err)
-		}
+		setDuration("2.000000")
 		if err := workerPublications.PreparePublicationLyricsDelivery(ctx, lookup.OperationID, *operation.RiverJobID, 2); err != nil {
 			t.Fatalf("settle stale lyrics preparation delivery: %v", err)
 		}
@@ -177,11 +179,13 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err != nil || staleOperation.State != "failed" || staleOperation.SafeError == nil || *staleOperation.SafeError != "lyrics_input_changed" || len(remote.metadata) != 0 {
 			t.Fatalf("stale lyrics command was not rejected before HTTP: operation=%+v requests=%d error=%v", staleOperation, len(remote.metadata), err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
-			SET observed_tags = jsonb_set(observed_tags, '{TITLE}', '["Published track"]')`); err != nil {
-			t.Fatal(err)
+		changed, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
+		if err != nil || changed.LyricsLookupKey == lookup.Key {
+			t.Fatalf("duration change did not invalidate the lookup: %v", err)
 		}
-		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
+		changedConfirmation := confirmation
+		changedConfirmation.PreviewDigest = changed.Preview.ContextDigest
+		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, changedConfirmation)
 		var replacement *PublicationLyricsPendingError
 		if !errors.As(err, &replacement) || replacement.OperationID == lookup.OperationID {
 			t.Fatalf("replace failed lyrics preparation: %v", err)
@@ -192,10 +196,15 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 			t.Fatalf("read replacement lyrics operation: %+v, %v", operation, err)
 		}
 		testPublicationLyricsFailureDiagnostic(t, ctx, db, publications, operation)
+		exhausted, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
+		if err != nil || exhausted.LyricsPlan.State != "absent" || exhausted.LyricsPlan.WarningCode != "lyrics_lookup_failed" {
+			t.Fatalf("exhausted lyrics lookup: %+v, %v", exhausted.LyricsPlan, err)
+		}
+		setDuration("1.000000")
 		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
 		replacement = nil
 		if !errors.As(err, &replacement) || replacement.OperationID == lookup.OperationID {
-			t.Fatalf("replace exhausted lyrics preparation: %v", err)
+			t.Fatalf("resume original lyrics query: %v", err)
 		}
 		lookup.OperationID = replacement.OperationID
 		operation, err = manager.GetOperation(ctx, lookup.OperationID)
@@ -235,7 +244,11 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 			terminalLookup.OperationID != lookup.OperationID || terminalLookup.SafeError != "lyrics_lookup_delivery_ended" {
 			t.Fatalf("recovered terminal lyrics lookup: %+v, %v", terminalLookup, err)
 		}
-		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
+		recovered, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
+		if err != nil || recovered.LyricsPlan.State != "absent" || recovered.LyricsPlan.WarningCode != "lyrics_lookup_failed" {
+			t.Fatalf("discarded delivery blocked audio: %+v, %v", recovered.LyricsPlan, err)
+		}
+		_, err = publications.ensurePublicationLyricsPreparation(ctx, recovered)
 		replacement = nil
 		if !errors.As(err, &replacement) || replacement.OperationID == lookup.OperationID {
 			t.Fatalf("replace recovered terminal lyrics preparation: %v", err)

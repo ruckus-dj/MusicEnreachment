@@ -30,7 +30,7 @@ it.each([
     unknownManual: "Manual decision count unknown",
     manualHistory: "Recorded manual decisions (not current status)",
     historicalTracks: ["Track position-1", "Track position-2"],
-    historicalReason: "The lyrics needed review.",
+    historicalReason: "A usable source or audio stream had to be selected.",
     next: "Next retry:",
     earliest: "Earliest known retry:",
     unknown: "Affected position count unknown",
@@ -56,7 +56,8 @@ it.each([
     unknownManual: "Число ручных решений неизвестно",
     manualHistory: "Ручные решения по журналу (не текущий статус)",
     historicalTracks: ["Трек position-1", "Трек position-2"],
-    historicalReason: "Требовалось проверить текст трека.",
+    historicalReason:
+      "Требовалось выбрать пригодный исходник или аудиодорожку.",
     next: "Следующий повтор:",
     earliest: "Самый ранний из известных повторов:",
     unknown: "Число затронутых позиций неизвестно",
@@ -117,7 +118,7 @@ it.each([
                   positionId: "position-1",
                 },
                 {
-                  reason: "automatic_album_manual_lyrics_required",
+                  reason: "automatic_album_manual_source_required",
                   positionId: "position-2",
                 },
               ],

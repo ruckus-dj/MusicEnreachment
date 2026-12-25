@@ -138,8 +138,8 @@ export const firstPublicationPreviewMessages = {
       lyrics_source_metadata_unavailable:
         "source metadata is unavailable, so planned lyrics are not established",
       lyrics_provider_unavailable: "the lyrics provider is unavailable",
-      lyrics_source_selection_required:
-        "the source has multiple synced lyrics versions; a selection is required",
+      lyrics_source_ambiguous:
+        "multiple lyrics versions in the source were skipped",
       lyrics_settings_unavailable: "lyrics lookup settings are unavailable",
       lyrics_lookup_metadata_incomplete: "lyrics lookup metadata is incomplete",
       lyrics_lookup_failed: "the lyrics lookup failed",
@@ -332,12 +332,12 @@ export const firstPublicationPreviewMessages = {
       lyrics_source_metadata_unavailable:
         "метаданные источника недоступны, поэтому планируемый текст не установлен",
       lyrics_provider_unavailable: "провайдер текста недоступен",
-      lyrics_source_selection_required:
-        "в источнике несколько версий синхронизированного текста; требуется выбор",
+      lyrics_source_ambiguous:
+        "пропущены неоднозначные варианты текста в источнике",
       lyrics_settings_unavailable: "настройки поиска текста недоступны",
       lyrics_lookup_metadata_incomplete:
         "недостаточно метаданных для поиска текста",
-      lyrics_lookup_failed: "не удалось найти текст",
+      lyrics_lookup_failed: "ошибка при поиске текста",
       lyrics_lookup_invalid_synced_text:
         "найденный синхронизированный текст не прошёл проверку",
     },

@@ -39,48 +39,16 @@ func optionalLyricsTags(mandatory map[string][]string, frozen *persistence.Publi
 	}
 }
 
-func initialLyricsCapture(input persistence.PublicationInputs) metadata.Capture {
-	capture := metadata.Capture{Tags: map[string][]string{}}
-	if input.Audio == nil || input.Audio.AnalysedMetadata == nil {
-		return capture
-	}
-	capture.Tags = cloneTagMap(input.Audio.AnalysedMetadata.Tags)
-	return capture
-}
-
-func initialLyricsLookupMetadataFromFrozen(input persistence.PublicationInputs) lrclib.Metadata {
-	if input.Audio == nil || input.Audio.AnalysedMetadata == nil {
-		return initialLyricsLookupMetadata(initialLyricsCapture(input))
-	}
-	lookup := initialLyricsLookupMetadata(initialLyricsCapture(input))
-	if duration := input.Audio.AnalysedMetadata.DurationSeconds; duration != nil {
-		lookup.Duration = *duration
-	}
-	return lookup
-}
-
-func initialLyricsLookupMetadata(capture metadata.Capture) lrclib.Metadata {
-	value := func(key string) string {
-		if len(capture.Tags[key]) != 1 {
-			return ""
-		}
-		return capture.Tags[key][0]
-	}
-	result := lrclib.Metadata{Artist: value("ARTIST"), Title: value("TITLE"), Album: value("ALBUM")}
-	if capture.Properties != nil {
-		result.Duration = capture.Properties.Length.Seconds()
-	}
-	return result
-}
-
-func automaticLyricsRetryLookupInputs(capture metadata.Capture, probedDuration float64) (map[string][]string, lrclib.Metadata) {
+func automaticLyricsRetryLookupInputs(capture metadata.Capture, probedDuration float64, match lrclib.Metadata) (map[string][]string, lrclib.Metadata) {
 	tags := cloneTagMap(capture.Tags)
 	for name := range tags {
 		if strings.EqualFold(strings.TrimSpace(name), "LYRICS") {
 			delete(tags, name)
 		}
 	}
-	lookup := initialLyricsLookupMetadata(capture)
-	lookup.Duration = probedDuration
-	return tags, lookup
+	audio := persistence.PublicationAudioInput{
+		LyricsMatch:      match,
+		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{Tags: tags, DurationSeconds: &probedDuration},
+	}
+	return tags, audio.LyricsLookupMetadata()
 }

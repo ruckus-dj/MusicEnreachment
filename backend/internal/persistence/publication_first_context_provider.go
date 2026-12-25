@@ -20,6 +20,8 @@ import (
 type firstPublicationProviderFacts struct {
 	ReleaseTitle, TrackTitle, RecordingTitle string
 	ReleaseCredits, PositionCredits          []librarymetadata.ArtistCredit
+	MusicBrainzTrackID                       uuid.UUID
+	TrackLengthMS, RecordingLengthMS         *int64
 	PositionOverride                         bool
 	LocalExternalRecording                   bool
 	ReleaseFields                            map[string]librarymetadata.FieldValue
@@ -219,6 +221,13 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		}
 		facts.CatalogNumbers = append(facts.CatalogNumbers, firstPublicationNonemptyValues(catalogNumbers)...)
 	}
+	return facts.readMusicBrainzPosition(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
+}
+
+func (facts *firstPublicationProviderFacts) readMusicBrainzPosition(
+	ctx context.Context, tx bun.IDB, accepted *acceptedProviderReleaseFields,
+	releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID,
+) (*firstPublicationProviderFacts, error) {
 	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, accepted.source, releaseID, positionID)
 	if err != nil {
 		return nil, err
@@ -234,6 +243,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		ID: edge.TrackID, Medium: edge.Medium, Position: edge.Position, RecordingProviderKey: edge.RecordingKey,
 		Authority: edge.Authority, FetchOrder: edge.FetchOrder,
 	}
+	facts.MusicBrainzTrackID = edge.TrackID
 	facts.DiscNumber = firstPublicationIntPointer(edge.Medium + 1)
 	facts.TrackNumber = acceptedPublicationTrackNumber(accepted.fields, typedEvidence, providerPosition)
 	if publicationPositionEvidence(typedEvidence, providerPosition, "media") {
@@ -263,6 +273,10 @@ func readFirstPublicationMusicBrainzProviderFacts(
 	creditData := embedded["artist-credit"]
 	if track := publicationNormalizedTrack(accepted.fields, typedEvidence, providerPosition); track != nil {
 		facts.TrackTitle = track.Title
+		facts.TrackLengthMS = track.LengthMS
+		if embedded != nil {
+			facts.RecordingLengthMS = matchingRecordingLength(track.TrackRecording)
+		}
 		if track.ArtistCredit != nil {
 			facts.PositionOverride = true
 			creditData = *track.ArtistCredit
@@ -302,6 +316,11 @@ func readFirstPublicationMusicBrainzProviderFacts(
 				}
 				if hasProviderFieldEvidence(evidence, "title") {
 					facts.RecordingTitle = jsonString(fields["title"])
+				}
+				if hasProviderFieldEvidence(evidence, "length") {
+					if length := matchingRecordingLength(record.Fields); length != nil && *length > 0 {
+						facts.RecordingLengthMS = length
+					}
 				}
 				if !facts.PositionOverride && hasProviderFieldEvidence(evidence, "artist-credit") {
 					creditData = fields["artist-credit"]

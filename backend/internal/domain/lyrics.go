@@ -13,9 +13,9 @@ const (
 // LyricsTrack freezes the effective recording, artist and release data.
 // Keep fractional seconds for providers supporting exact duration queries.
 type LyricsTrack struct {
-	Artist, Title, Album string
-	Duration             float64
-	Mode                 CatalogMode
+	Artist, FallbackArtist, Title, Album string
+	Duration                             float64
+	Mode                                 CatalogMode
 }
 
 type Lyrics struct {

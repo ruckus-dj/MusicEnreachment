@@ -62,6 +62,8 @@ type PublicationAutoAlbumSource struct {
 }
 
 type PublicationAutoAlbumRequest struct {
+	// Exhaustion belongs to this delivery and exact query. It is never a provider result.
+	ExhaustedLyrics  map[uuid.UUID]string           `bun:"-" json:"exhausted_lyrics,omitempty"`
 	ApplyOperationID uuid.UUID                      `bun:"apply_operation_id"`
 	Delivery         uuid.UUID                      `bun:"album_delivery"`
 	OutputEpoch      uuid.UUID                      `bun:"output_epoch"`
@@ -282,6 +284,25 @@ func (repository *SetupManagerRepository) ReadPublicationAutoAlbumDelivery(ctx c
 }
 
 func readPublicationAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
+	request, err := readPublicationAutoAlbumGrant(ctx, db, applyID, delivery)
+	if err != nil || request == nil {
+		return request, err
+	}
+	var exhausted []automaticFirstLyricsLookup
+	if err := db.NewRaw(`SELECT position_id,lookup_key FROM publication_automatic_album_lyrics_demand
+		WHERE apply_operation_id=? AND album_delivery=? AND exhausted`, applyID, delivery).Scan(ctx, &exhausted); err != nil {
+		return nil, err
+	}
+	if len(exhausted) > 0 {
+		request.ExhaustedLyrics = make(map[uuid.UUID]string, len(exhausted))
+		for _, lookup := range exhausted {
+			request.ExhaustedLyrics[lookup.PositionID] = lookup.Key
+		}
+	}
+	return request, nil
+}
+
+func readPublicationAutoAlbumGrant(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
 	if applyID == uuid.Nil || delivery == uuid.Nil {
 		return nil, ErrPublicationAlbumDeliveryStale
 	}

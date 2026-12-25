@@ -98,27 +98,17 @@ func TestPublicationAutoAlbumWorkerRejectsJobWithoutDelivery(t *testing.T) {
 }
 
 func TestPublicationAutoAlbumWorkerCannotSettleBareManualReason(t *testing.T) {
-	for _, scenario := range []struct {
-		name string
-		err  error
-	}{
-		{"source", service.ErrAutomaticAlbumCurrentManualSourceRequired},
-		{"lyrics", service.ErrAutomaticAlbumCurrentManualLyricsRequired},
-	} {
-		t.Run(scenario.name, func(t *testing.T) {
-			job := publicationAutoAlbumTestJob(1, 5)
-			repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-				return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: job.Args.ApplyOperationID, Delivery: job.Args.Delivery}, nil
-			}}
-			admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error { return scenario.err }}
-			var snooze *river.JobSnoozeError
-			if err := NewPublicationAutoAlbumWorker(repository, admitter).Work(t.Context(), job); !errors.As(err, &snooze) {
-				t.Fatalf("unscoped manual reason should retry without settling: %v", err)
-			}
-			if len(repository.completions) != 0 {
-				t.Fatalf("unscoped manual reason consumed the grant: %v", repository.completions)
-			}
-		})
+	job := publicationAutoAlbumTestJob(1, 5)
+	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
+		return &persistence.PublicationAutoAlbumRequest{ApplyOperationID: job.Args.ApplyOperationID, Delivery: job.Args.Delivery}, nil
+	}}
+	admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error { return service.ErrAutomaticAlbumCurrentManualSourceRequired }}
+	var snooze *river.JobSnoozeError
+	if err := NewPublicationAutoAlbumWorker(repository, admitter).Work(t.Context(), job); !errors.As(err, &snooze) {
+		t.Fatalf("unscoped manual reason should retry without settling: %v", err)
+	}
+	if len(repository.completions) != 0 {
+		t.Fatalf("unscoped manual reason consumed the grant: %v", repository.completions)
 	}
 }
 

@@ -2859,7 +2859,7 @@ END),
     CONSTRAINT scan_pipeline_album_manual_failure_check CHECK (
 CASE
     WHEN (manual_failure_reason IS NULL) THEN ((manual_failure_release_id IS NULL) AND (manual_failure_position_id IS NULL))
-    ELSE ((manual_failure_reason = ANY (ARRAY['automatic_album_manual_source_required'::text, 'automatic_album_manual_lyrics_required'::text])) AND (manual_failure_release_id IS NOT NULL) AND (manual_failure_position_id IS NOT NULL) AND (completed_at IS NOT NULL) AND (NOT failed) AND (artwork_failure_reason IS NULL) AND (lyrics_failure_release_id IS NULL))
+    ELSE ((manual_failure_reason = 'automatic_album_manual_source_required'::text) AND (manual_failure_release_id IS NOT NULL) AND (manual_failure_position_id IS NOT NULL) AND (completed_at IS NOT NULL) AND (NOT failed) AND (artwork_failure_reason IS NULL) AND (lyrics_failure_release_id IS NULL))
 END)
 );
 

@@ -82,12 +82,14 @@ func TestAutomaticLyricsRetryUsesFractionalProbeDurationAndNeverCurrentLyrics(t 
 	capture := metadata.Capture{Tags: map[string][]string{
 		"ARTIST": {"Artist"}, "TITLE": {"Title"}, "ALBUM": {"Album"}, "LYRICS": {"old current lyrics"},
 	}}
-	tags, exact := automaticLyricsRetryLookupInputs(capture, 123.456789)
+	match := lrclib.Metadata{Artist: "Z feat. A", Title: "Matched track", Album: "Matched release"}
+	tags, exact := automaticLyricsRetryLookupInputs(capture, 123.456789, match)
 	if _, present := tags["LYRICS"]; present {
 		t.Fatal("current publication lyrics leaked into retry source tags")
 	}
 	result, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{SelectedSourceTags: tags, Metadata: exact})
-	want := lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123.456789}
+	want := match
+	want.Duration = 123.456789
 	if err != nil || result.Source != "lrclib" || len(lookup.metadata) != 1 || lookup.metadata[0] != want {
 		t.Fatalf("retry lookup request = %#v, result=%#v err=%v", lookup.metadata, result, err)
 	}
@@ -125,7 +127,7 @@ func TestPublicationLyricsResolverDoesNotChooseAmbiguousSourceText(t *testing.T)
 	lookup := &publicationLyricsLookupFixture{}
 	resolver := NewPublicationLyricsResolver(&publicationLyricsSettingsFixture{enabled: true}, lookup)
 	result, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{SelectedSourceTags: map[string][]string{"LYRICS": {"[00:01]One", "[00:02]Another"}}})
-	if err != nil || result.WarningCode != "lyrics_source_selection_required" || result.Lyrics != "" || len(lookup.metadata) != 0 {
+	if err != nil || result.WarningCode != "lyrics_source_ambiguous" || result.Lyrics != "" || len(lookup.metadata) != 0 {
 		t.Fatalf("ambiguous source resolution = %+v, %v", result, err)
 	}
 }
@@ -140,18 +142,18 @@ func TestPublicationLyricsResolverPropagatesOperationCancellation(t *testing.T) 
 	}
 }
 
-func TestPublicationLyricsResolverDoesNotRequireFilledLocalMetadata(t *testing.T) {
+func TestPublicationLyricsResolverSkipsDurationOnlyLookup(t *testing.T) {
 	lookup := &publicationLyricsLookupFixture{}
 	resolver := NewPublicationLyricsResolver(&publicationLyricsSettingsFixture{enabled: true}, lookup)
 	metadata := lrclib.Metadata{Duration: 123}
 	result, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{Metadata: metadata})
-	if err != nil || result.WarningCode != "" || len(lookup.metadata) != 1 || lookup.metadata[0] != metadata {
-		t.Fatalf("explicit empty metadata was replaced or rejected: %+v, %+v, %v", result, lookup.metadata, err)
+	if err != nil || result.WarningCode != "lyrics_lookup_metadata_incomplete" || len(lookup.metadata) != 0 {
+		t.Fatalf("incomplete lookup: %+v, %+v, %v", result, lookup.metadata, err)
 	}
 }
 
 func TestPublicationLyricsResolverHandlesUnavailableDependencies(t *testing.T) {
-	metadata := lrclib.Metadata{Duration: 123}
+	metadata := lrclib.Metadata{Artist: "Artist", Title: "Title", Duration: 123}
 	for _, test := range []struct {
 		name     string
 		resolver *PublicationLyricsResolver
@@ -175,7 +177,7 @@ func TestPublicationLyricsResolverStopsIfSettingsReadIsCanceled(t *testing.T) {
 	settings := &publicationLyricsSettingsFixture{enabled: true, cancel: cancel}
 	lookup := &publicationLyricsLookupFixture{}
 	resolver := NewPublicationLyricsResolver(settings, lookup)
-	result, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{Metadata: lrclib.Metadata{Duration: 123}})
+	result, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{Metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Duration: 123}})
 	if !errors.Is(err, context.Canceled) || len(lookup.metadata) != 0 || result.WarningCode != "" {
 		t.Fatalf("settings cancellation became optional absence: %+v, %v", result, err)
 	}

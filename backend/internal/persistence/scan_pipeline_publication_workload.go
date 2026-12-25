@@ -243,7 +243,7 @@ const scanPipelinePublicationWorkloadCTEs = `
 		FROM pub_album_grants album JOIN automatic_publication_outcome outcome USING (apply_operation_id)
 		JOIN publication_namespace_state ns ON ns.singleton AND ns.output_epoch=outcome.output_epoch
 		JOIN release_track position ON position.id=outcome.position_id AND position.release_id=outcome.release_id
-		WHERE outcome.state='blocked' AND outcome.reason NOT IN ('automatic_album_manual_source_required','automatic_album_manual_lyrics_required')
+		WHERE outcome.state='blocked' AND outcome.reason<>'automatic_album_manual_source_required'
 			AND NOT EXISTS (SELECT 1 FROM track_publication current
 				WHERE current.epoch=outcome.output_epoch AND current.position_id=outcome.position_id)
 	),

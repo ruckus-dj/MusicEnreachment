@@ -93,14 +93,14 @@ func (worker *PublicationAutoAlbumWorker) Work(ctx context.Context, job *river.J
 	if errors.Is(err, service.ErrAutomaticAlbumPrerequisitesPending) {
 		return nil
 	}
-	if errors.Is(err, persistence.ErrAutomaticAlbumFirstLyricsUnavailable) || errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable) {
+	if errors.Is(err, persistence.ErrAutomaticAlbumFirstCoverUnavailable) {
 		// The dispatcher already durably settled this logical demand.
 		return river.JobCancel(err)
 	}
 	if errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending) || errors.Is(err, service.ErrAutomaticAlbumCurrentPositionBusy) {
 		return snoozeDelivery(publicationAutoAlbumTransientSnooze, err)
 	}
-	if errors.Is(err, service.ErrAutomaticAlbumCurrentManualSourceRequired) || errors.Is(err, service.ErrAutomaticAlbumCurrentManualLyricsRequired) {
+	if errors.Is(err, service.ErrAutomaticAlbumCurrentManualSourceRequired) {
 		var decision *service.AutomaticAlbumManualDecision
 		settler, ok := worker.service.(interface {
 			SettleAutomaticAlbumManualDecision(context.Context, *service.AutomaticAlbumManualDecision) (bool, error)

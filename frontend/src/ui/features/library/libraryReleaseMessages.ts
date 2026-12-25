@@ -93,7 +93,8 @@ const messages = {
     lyricsOutcomeRebuiltWithout: "publication rebuilt without lyrics",
     lyricsWarningLookup: "Lookup warning:",
     lyricsWarningPublication: "Publication warning:",
-    warningSourceSelection: "a lyrics source must be selected",
+    warningAmbiguousLyrics:
+      "multiple lyrics versions in the source were skipped",
     warningSettingsUnavailable: "lyrics lookup settings are unavailable",
     warningMetadataIncomplete: "metadata is insufficient for lyrics lookup",
     warningProviderUnavailable: "lyrics provider is unavailable",
@@ -206,7 +207,8 @@ const messages = {
     lyricsOutcomeRebuiltWithout: "публикация пересоздана без текста",
     lyricsWarningLookup: "Предупреждение поиска:",
     lyricsWarningPublication: "Предупреждение публикации:",
-    warningSourceSelection: "необходимо выбрать источник текста",
+    warningAmbiguousLyrics:
+      "пропущены неоднозначные варианты текста в источнике",
     warningSettingsUnavailable: "настройки поиска текста недоступны",
     warningMetadataIncomplete: "недостаточно метаданных для поиска текста",
     warningProviderUnavailable: "провайдер текста недоступен",

@@ -866,7 +866,7 @@ func TestSimplePreparationAutomaticLyricsUsesExactCurrentDurationAndExcludesCurr
 	current := metadata.Capture{Tags: map[string][]string{
 		"ARTIST": {"Current Artist"}, "TITLE": {"Current Title"}, "LYRICS": {"stale current lyrics"},
 	}}
-	tags, request := automaticLyricsRetryLookupInputs(current, 183.375)
+	tags, request := automaticLyricsRetryLookupInputs(current, 183.375, lrclib.Metadata{})
 	if _, exists := tags["LYRICS"]; exists {
 		t.Fatal("current lyrics were passed to automatic lookup")
 	}
@@ -896,7 +896,7 @@ func TestPublicationPlainLyricsRoundTrip(t *testing.T) {
 	resolver := NewPublicationLyricsResolver(nil, lookup)
 	for _, mode := range []string{"plain", "any", "synced"} {
 		result, err := resolver.ResolveWithEnabled(context.Background(), PublicationLyricsResolutionRequest{
-			Metadata: lrclib.Metadata{Duration: 123}, LyricsMode: mode,
+			Metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Duration: 123}, LyricsMode: mode,
 		}, true)
 		if err != nil || result.WarningCode != "" {
 			t.Fatalf("%s: %+v, %v", mode, result, err)

@@ -109,6 +109,7 @@ func readPublicationFirstLyricsResult(ctx context.Context, db bun.IDB, positionI
 // PublicationFirstLyricsWriteWitness is sampled after the provider request.
 // The write checks the position and linked source facts, not a stored query key.
 type PublicationFirstLyricsWriteWitness struct {
+	LyricsMode       string
 	ReleaseID        uuid.UUID
 	OutputEpoch      uuid.UUID
 	MetadataRevision int64

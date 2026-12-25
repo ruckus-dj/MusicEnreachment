@@ -3117,7 +3117,6 @@ export type OperationsPipelineManualFailureReason = typeof OperationsPipelineMan
 
 export const OperationsPipelineManualFailureReason = {
   automatic_album_manual_source_required: 'automatic_album_manual_source_required',
-  automatic_album_manual_lyrics_required: 'automatic_album_manual_lyrics_required',
 } as const;
 
 export interface OperationsPipelineManualFailure {

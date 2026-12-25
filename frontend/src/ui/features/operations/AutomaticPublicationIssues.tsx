@@ -13,7 +13,6 @@ const copy = {
     review: "Review publication",
     primaryArtist: "Choose the primary artist, then start publication.",
     source: "Choose an audio source, then start publication.",
-    lyrics: "Review lyrics, then start publication.",
     interrupted: "Preparation was interrupted. Open the track to try again.",
     cover:
       "The edition cover could not be loaded. Publication can use a fallback or proceed without a cover.",
@@ -29,7 +28,6 @@ const copy = {
     review: "Проверить публикацию",
     primaryArtist: "Выберите основного артиста, затем запустите публикацию.",
     source: "Выберите источник аудио, затем запустите публикацию.",
-    lyrics: "Проверьте текст, затем запустите публикацию.",
     interrupted:
       "Подготовка прервалась. Откройте трек, чтобы повторить публикацию.",
     cover:
@@ -53,8 +51,6 @@ function messageFor(issue: AutomaticPublicationIssue, locale: Locale) {
       return text.primaryArtist;
     case "automatic_album_manual_source_required":
       return text.source;
-    case "automatic_album_manual_lyrics_required":
-      return text.lyrics;
     case "automatic_publication_delivery_interrupted":
       return text.interrupted;
     default:

@@ -44,7 +44,7 @@ func (r *currentAlbumFirstLyricsFixture) ReadPublicationFirstLyricsResult(_ cont
 	return &result, nil
 }
 
-func (r *currentAlbumFirstLyricsFixture) EnqueueAutomaticAlbumFirstLyrics(_ context.Context, _ persistence.PublicationAutoAlbumRequest, lookups []persistence.AutomaticAlbumFirstLyricsArgs, _ persistence.CurrentFirstLyricsLookupKey, _ persistence.RiverInserter) (bool, error) {
+func (r *currentAlbumFirstLyricsFixture) EnqueueAutomaticAlbumFirstLyrics(_ context.Context, _ persistence.PublicationAutoAlbumRequest, lookups []persistence.AutomaticAlbumFirstLyricsArgs, _ persistence.RiverInserter) (bool, error) {
 	r.lookups = lookups
 	return true, nil
 }
@@ -84,9 +84,8 @@ func (lookup firstLyricsLookupFunc) Lookup(ctx context.Context, metadata lrclib.
 	return lookup(ctx, metadata)
 }
 
-func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
-	t.Parallel()
-	ctx := t.Context()
+func newCurrentAlbumFirstLyricsFixture(t *testing.T) (*currentAlbumFirstLyricsFixture, currentAlbumFirstLyricsSettings) {
+	t.Helper()
 	base, runtime, release, position, guard := automaticAdmissionFixture(t)
 	snapshot := base.snapshot
 	snapshot.Sources = snapshot.Sources[:1]
@@ -94,10 +93,13 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	snapshot.SourceAssociations[0].DecisionMethod = "automatic"
 	snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
 	snapshot.EffectiveCoverInput = persistence.PublicationAttemptCoverInput{ReleaseID: release, Revision: 1, Mode: "automatic", State: "absent"}
-	duration := 121.25
+	snapshot.Sources[0].Input.LyricsMatch = lrclib.Metadata{
+		Artist: "Zeta feat. Alpha & Beta", Title: "Matched track", Album: "Matched release", Duration: 121.25,
+	}
+	duration := 119.5
 	snapshot.Sources[0].Input.AnalysedMetadata = &persistence.PublicationAnalysedMetadata{
 		MetadataResultID: uuid.New(), WinningResultID: uuid.New(), DurationSeconds: &duration,
-		Tags: map[string][]string{"ARTIST": {"Artist"}, "TITLE": {"Original"}, "ALBUM": {"Album"}},
+		Tags: map[string][]string{"ARTIST": {"Local A", "Local B"}, "TITLE": {"Original", "Alias"}, "ALBUM": {"Local album"}},
 	}
 	base.settings[settings.LRCLIBEnabledKey] = "true"
 	fixture := &currentAlbumFirstLyricsFixture{currentAlbumFixture: &currentAlbumFixture{
@@ -108,8 +110,64 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 			Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: position, WorkIDs: []uuid.UUID{snapshot.Sources[0].Input.WorkID}}},
 		},
 	}, results: make(map[uuid.UUID]persistence.PublicationFirstLyricsResult)}
+	return fixture, currentAlbumFirstLyricsSettings{runtime}
+}
+
+func TestAutomaticAlbumFirstWithoutLyrics(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(*currentAlbumFirstLyricsFixture)
+		warning string
+	}{
+		{"provider miss", func(f *currentAlbumFirstLyricsFixture) {
+			f.results[f.snapshot.Library.PositionID] = persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupNotFound}
+		}, ""},
+		{"no analysis", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Sources[0].Input.AnalysedMetadata = nil
+		}, ""},
+		{"missing match", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Sources[0].Input.LyricsMatch = lrclib.Metadata{}
+		}, "lyrics_lookup_metadata_incomplete"},
+		{"ambiguous synced lyrics", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Sources[0].Input.AnalysedMetadata.Tags["LYRICS"] = []string{"[00:01]one", "[00:02]two"}
+		}, "lyrics_source_ambiguous"},
+		{"manual opt out", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Metadata.Position.Envelope.Desired = map[string]librarymetadata.FieldValue{
+				"synced_lyrics": librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false),
+			}
+		}, ""},
+		{"exhausted exact lookup", func(f *currentAlbumFirstLyricsFixture) {
+			f.request.ExhaustedLyrics = map[uuid.UUID]string{f.snapshot.Library.PositionID: f.snapshot.Sources[0].Input.LyricsMatch.ExactLookupKey()}
+		}, "lyrics_lookup_failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture, planning := newCurrentAlbumFirstLyricsFixture(t)
+			tc.change(fixture)
+			position := fixture.snapshot.Library.PositionID
+			service := newLibraryPublications(fixture, planning, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
+			if err := service.AdmitAutomaticAlbum(t.Context(), fixture.request); !errors.Is(err, ErrAutomaticAlbumPrerequisitesPending) ||
+				len(fixture.lookups) != 0 || len(fixture.dispatched) != 1 || fixture.dispatched[0] != position {
+				t.Fatalf("dispatch: positions=%v lookups=%v err=%v", fixture.dispatched, fixture.lookups, err)
+			}
+			args := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: fixture.request.ApplyOperationID, Delivery: fixture.request.Delivery, PositionID: position}
+			if err := service.AdmitAutomaticAlbumPosition(t.Context(), args, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1}); err != nil || fixture.admissionWrites != 1 {
+				t.Fatalf("position: writes=%d err=%v", fixture.admissionWrites, err)
+			}
+			got := fixture.lastFirst.AutomaticAlbumPosition.Lyrics
+			if got.Source != "none" || got.Lyrics != "" || got.SHA256 != "" || got.WarningCode != tc.warning || got.Validate() != nil {
+				t.Fatalf("unexpected lyrics receipt: %+v", got)
+			}
+		})
+	}
+}
+
+func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	fixture, planning := newCurrentAlbumFirstLyricsFixture(t)
+	snapshot := fixture.snapshot
+	position := snapshot.Library.PositionID
 	client := libraryPublicationsTestRiver{}
-	planning := currentAlbumFirstLyricsSettings{runtime}
 	publications := newLibraryPublications(fixture, planning, client, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
 	owner := uuid.New()
 	snapshot.Library.ActiveAttempt = &persistence.LibraryPublicationOperation{ID: owner}
@@ -137,13 +195,20 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	if err := failedWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); !errors.Is(err, outage) || len(fixture.results) != 0 || fixture.wakes != 0 {
 		t.Fatalf("an outage produced a result or dispatcher wake: %+v, %v", fixture, err)
 	}
-	if len(failedLookup.metadata) != 1 || failedLookup.metadata[0].Duration != duration || failedLookup.metadata[0].ExactLookupKey() != args.LookupKey {
-		t.Fatalf("lookup did not use the exact analysed query: %+v", failedLookup.metadata)
+	want := lrclib.Metadata{Artist: "Zeta feat. Alpha & Beta", Title: "Matched track", Album: "Matched release", Duration: 121.25}
+	if len(failedLookup.metadata) != 1 || failedLookup.metadata[0] != want || want.ExactLookupKey() != args.LookupKey {
+		t.Fatalf("lookup did not use the matched track query: %+v", failedLookup.metadata)
+	}
+	localTags := snapshot.Sources[0].Input.AnalysedMetadata.Tags
+	snapshot.Sources[0].Input.AnalysedMetadata.Tags = map[string][]string{
+		"ARTIST": {"Wrong artist"}, "TITLE": {"Wrong title"}, "ALBUM": {"Wrong release"},
 	}
 	failedLookup.err = nil
-	if err := failedWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); err == nil || len(fixture.results) != 0 || fixture.wakes != 0 {
-		t.Fatalf("untyped provider response produced a result or dispatcher wake: %+v, %v", fixture, err)
+	if err := failedWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); err == nil || len(fixture.results) != 0 || fixture.wakes != 0 ||
+		len(failedLookup.metadata) != 2 || failedLookup.metadata[1] != want {
+		t.Fatalf("retry with incorrect local tags: requests=%+v results=%v wakes=%d err=%v", failedLookup.metadata, fixture.results, fixture.wakes, err)
 	}
+	snapshot.Sources[0].Input.AnalysedMetadata.Tags = localTags
 	currentSources := snapshot.Sources
 	snapshot.Sources = nil
 	if err := failedWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); !errors.Is(err, ErrAutomaticAlbumCurrentSourcePending) ||
@@ -156,13 +221,14 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	snapshot.Sources = currentSources
 
 	stale := firstLyricsLookupFunc(func(_ context.Context, _ lrclib.Metadata) (lrclib.LookupResult, error) {
-		snapshot.Sources[0].Input.AnalysedMetadata.Tags["TITLE"] = []string{"Changed"}
+		snapshot.Sources[0].Input.LyricsMatch.Title = "Changed"
 		return lrclib.LookupResult{Outcome: lrclib.LookupFound, Found: true, Lyrics: "[00:01.00]old query"}, nil
 	})
 	staleWriter := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, stale), planning, tools.Platform{}, nil)
 	if err := staleWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); err != nil || len(fixture.results) != 0 || fixture.wakes != 1 {
 		t.Fatalf("superseded lookup wrote a result or failed to wake: %+v, %v", fixture, err)
 	}
+	fixture.request.ExhaustedLyrics = map[uuid.UUID]string{position: args.LookupKey}
 	dispatch()
 	next := fixture.lookups[0]
 	if next.LookupKey == args.LookupKey || len(fixture.dispatched) != 0 || fixture.admissionWrites != 0 {
@@ -229,11 +295,11 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	}
 	positionArgs := persistence.AutomaticAlbumPositionArgs{ApplyOperationID: args.ApplyOperationID, Delivery: args.Delivery, PositionID: position}
 	// The transactional recheck must reject an exact query with a stale mode.
-	base.settings[settings.MediaPolicyKey] = `{"lyrics_mode":"plain"}`
+	fixture.settings[settings.MediaPolicyKey] = `{"lyrics_mode":"plain"}`
 	if err := publications.AdmitAutomaticAlbumPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1}); err != nil || fixture.admissionWrites != 0 || fixture.redispatched != 1 {
 		t.Fatalf("stale mode admitted: writes=%d redispatched=%d err=%v", fixture.admissionWrites, fixture.redispatched, err)
 	}
-	delete(base.settings, settings.MediaPolicyKey)
+	delete(fixture.settings, settings.MediaPolicyKey)
 	if err := publications.AdmitAutomaticAlbumPosition(ctx, positionArgs, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1}); err != nil || fixture.admissionWrites != 1 {
 		t.Fatalf("position did not consume current lyrics fact: %+v, %v", fixture, err)
 	}

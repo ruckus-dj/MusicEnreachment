@@ -38,7 +38,7 @@ func TestScanPipelineCompletionRequiresAutomaticSettlement(t *testing.T) {
 		f.scan, manualGroup, f.scan, otherGroup)
 	f.exec(`INSERT INTO automatic_publication_outcome(apply_operation_id,output_epoch,release_id,position_id,state,reason)
 		VALUES (?,?,?,?,'blocked',?)`,
-		uuid.New(), f.guard.Epoch, f.release, f.positions[3], ScanPipelineAutomaticAlbumManualLyricsRequired)
+		uuid.New(), f.guard.Epoch, f.release, f.positions[3], ScanPipelineAutomaticAlbumManualSourceRequired)
 	// Optional gallery work may run on this release past automatic settlement.
 	f.job((LibraryEditionArtworkArgs{}).Kind(), LibraryReleaseCoversQueue, "running", map[string]any{
 		"release_mbid": uuid.New(), "gallery_retry_release_id": f.release,

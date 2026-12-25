@@ -99,7 +99,8 @@ const copy = {
     lyricsOutcomeRebuiltWithout: "publication rebuilt without lyrics",
     lyricsWarningLookup: "Lookup warning:",
     lyricsWarningPublication: "Publication warning:",
-    warningSourceSelection: "a lyrics source must be selected",
+    warningAmbiguousLyrics:
+      "multiple lyrics versions in the source were skipped",
     warningSettingsUnavailable: "lyrics lookup settings are unavailable",
     warningMetadataIncomplete: "metadata is insufficient for lyrics lookup",
     warningProviderUnavailable: "lyrics provider is unavailable",
@@ -171,7 +172,8 @@ const copy = {
     lyricsOutcomeRebuiltWithout: "публикация пересоздана без текста",
     lyricsWarningLookup: "Предупреждение поиска:",
     lyricsWarningPublication: "Предупреждение публикации:",
-    warningSourceSelection: "необходимо выбрать источник текста",
+    warningAmbiguousLyrics:
+      "пропущены неоднозначные варианты текста в источнике",
     warningSettingsUnavailable: "настройки поиска текста недоступны",
     warningMetadataIncomplete: "недостаточно метаданных для поиска текста",
     warningProviderUnavailable: "провайдер текста недоступен",
@@ -262,7 +264,7 @@ function lyricsOutcomeLabel(outcome: string, locale: Locale) {
 
 function lyricsWarningLabel(code: string, locale: Locale) {
   const keys: Record<string, ViewMessage> = {
-    lyrics_source_selection_required: "warningSourceSelection",
+    lyrics_source_ambiguous: "warningAmbiguousLyrics",
     lyrics_settings_unavailable: "warningSettingsUnavailable",
     lyrics_lookup_metadata_incomplete: "warningMetadataIncomplete",
     lyrics_provider_unavailable: "warningProviderUnavailable",

@@ -265,7 +265,7 @@ type OperationsPipelineLyricsFailure struct {
 }
 
 type OperationsPipelineManualFailure struct {
-	Reason     string    `json:"reason" enum:"automatic_album_manual_source_required,automatic_album_manual_lyrics_required"`
+	Reason     string    `json:"reason" enum:"automatic_album_manual_source_required"`
 	ReleaseID  uuid.UUID `json:"release_id"`
 	PositionID uuid.UUID `json:"position_id"`
 }

@@ -260,7 +260,7 @@ const scanPipelineCurrentManualSQL = `
 	),
 	publication_manual_origins(scan_operation_id,scan_attempt,output_epoch,position_id,unresolved) AS (
 		SELECT work.scan_operation_id,work.scan_attempt,outcome.output_epoch,outcome.position_id,
-			outcome.state='blocked' AND outcome.reason IN ('automatic_album_manual_source_required','automatic_album_manual_lyrics_required')
+			outcome.state='blocked' AND outcome.reason='automatic_album_manual_source_required'
 				AND EXISTS (SELECT 1 FROM release_track position WHERE position.id=outcome.position_id AND position.release_id=outcome.release_id)
 				AND NOT EXISTS (SELECT 1 FROM track_publication current
 				WHERE current.epoch=outcome.output_epoch AND current.position_id=outcome.position_id)
@@ -268,7 +268,7 @@ const scanPipelineCurrentManualSQL = `
 					WHERE successor.epoch=outcome.output_epoch AND successor.position_id=outcome.position_id
 						AND op.state IN ('queued','running'))
 		FROM work JOIN automatic_publication_outcome outcome ON outcome.apply_operation_id=work.id
-		WHERE outcome.reason IN ('automatic_album_manual_source_required','automatic_album_manual_lyrics_required')
+		WHERE outcome.reason='automatic_album_manual_source_required'
 			OR EXISTS (SELECT 1 FROM scan_pipeline_album album WHERE album.apply_operation_id=outcome.apply_operation_id
 				AND album.manual_failure_position_id=outcome.position_id)
 		UNION ALL

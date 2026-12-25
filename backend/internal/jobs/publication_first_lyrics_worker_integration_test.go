@@ -54,10 +54,10 @@ func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
 	repo := persistence.NewSetupManagerRepository(testpostgres.CheckOptimisticSQL(t, db))
 	lookups := []persistence.AutomaticAlbumFirstLyricsArgs{firstLookup, secondLookup}
 	verifyConcurrentAlbumDemand(t, ctx, client, func(ctx context.Context, inserter persistence.RiverInserter) (bool, error) {
-		return repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, inserter)
+		return repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, inserter)
 	})
 	for range 2 {
-		if enqueued, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
+		if enqueued, err := repo.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, client); err != nil || !enqueued {
 			t.Fatalf("register replay of sibling lookups: %t, %v", enqueued, err)
 		}
 	}
@@ -247,7 +247,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	lookups := []persistence.AutomaticAlbumFirstLyricsArgs{args, sibling}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, client); err != nil || !enqueued {
 		t.Fatalf("enqueue lookup: %t, %v", enqueued, err)
 	}
 	if pending, err := repository.HasAutomaticAlbumCurrentAssetDemand(ctx, applyID, delivery); err != nil || !pending {
@@ -322,7 +322,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `DELETE FROM track_publication WHERE position_id=?`, publishedID); err != nil {
 		t.Fatal(err)
 	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, client); err != nil || !enqueued {
 		t.Fatalf("recheck mixed outstanding/exhausted positions: %t, %v", enqueued, err)
 	}
 	var stillPending bool
@@ -471,7 +471,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if err := repository.SavePublicationFirstLyricsResult(ctx, late, witness, noMatch, prerequisiteFailInserter{}); err != nil {
 		t.Fatalf("late consumer's signal was not idempotent: %v", err)
 	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, nil, client); err != nil || !enqueued {
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, client); err != nil || !enqueued {
 		t.Fatalf("dispatcher did not reuse the repaired result: %t, %v", enqueued, err)
 	}
 	siblingExecution := makeRunning(sibling)
@@ -481,7 +481,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, 0, client); err != nil {
 		t.Fatal(err)
 	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, nil, client); err != nil || !enqueued {
+	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, client); err != nil || !enqueued {
 		t.Fatalf("resume missing sibling lookup: %t, %v", enqueued, err)
 	}
 	replacement := makeRunning(sibling)
@@ -520,53 +520,20 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if result := read(); result == nil || result.Outcome != lrclib.LookupNotFound {
 		t.Fatalf("a different lookup witness overwrote position result: %+v", result)
 	}
-	lockedKey := func(siblingKey string) persistence.CurrentFirstLyricsLookupKey {
-		return func(_ context.Context, snapshot *persistence.LibraryFirstPublicationContext, _ map[string]string) (string, error) {
-			if snapshot.Library.PositionID == publishedID {
-				return "", nil
-			}
-			if snapshot.Library.PositionID == siblingID {
-				return siblingKey, nil
-			}
-			return args.LookupKey, nil
-		}
-	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, lockedKey(lrclib.Metadata{Title: "Changed after dispatcher read"}.ExactLookupKey()), client); err != nil || !enqueued {
-		t.Fatalf("changed key committed a stale terminal outcome: %t, %v", enqueued, err)
-	}
-	if err := db.NewRaw(`SELECT completed_at IS NULL AND NOT failed FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).
-		Scan(ctx, &stillPending); err != nil || !stillPending {
-		t.Fatalf("terminal settlement failed to reprove the exact key: pending=%v, err=%v", stillPending, err)
-	}
-	if enqueued, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{sibling}, lockedKey(sibling.LookupKey), client); err != nil || !enqueued {
-		t.Fatalf("final lookup settlement: %t, %v", enqueued, err)
+
+	// An exhausted delivery must retain its exact warning witness without
+	// closing the position or manufacturing a definitive provider answer.
+	var exhaustedKey string
+	if err := db.NewRaw(`SELECT lookup_key FROM publication_automatic_album_lyrics_demand
+		WHERE apply_operation_id=? AND album_delivery=? AND position_id=? AND exhausted`, applyID, delivery, siblingID).
+		Scan(ctx, &exhaustedKey); err != nil || exhaustedKey != sibling.LookupKey {
+		t.Fatalf("exhausted lookup key=%q, err=%v", exhaustedKey, err)
 	}
 	outcomes, err := repository.ListRecentAutomaticPublicationOutcomes(ctx)
-	if err != nil || len(outcomes) != 1 || outcomes[0].PositionID != siblingID || outcomes[0].Reason != string(persistence.ScanPipelineAutomaticAlbumLyricsUnavailable) {
-		t.Fatalf("only the exact exhausted sibling should block: %+v, %v", outcomes, err)
-	}
-	if err := db.NewRaw(`SELECT completed_at IS NULL FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).
-		Scan(ctx, &stillPending); err != nil || !stillPending {
-		t.Fatalf("lyrics exhaustion settled unrelated ready positions: pending=%v, err=%v", stillPending, err)
-	}
-	// This fixture has no position admission worker. Close the other positions
-	// as superseded and verify that the completed scan keeps the lyric error.
-	if err := repository.SettleAutomaticAlbumPlanner(ctx, applyID, delivery, false, nil); err != nil {
-		t.Fatal(err)
-	}
-	var terminal bool
-	if err := db.NewRaw(`SELECT completed_at IS NOT NULL AND failed FROM scan_pipeline_album WHERE apply_operation_id=?`, applyID).
-		Scan(ctx, &terminal); err != nil || !terminal {
-		t.Fatalf("last unresolved exhaustion did not settle failure: terminal=%v, err=%v", terminal, err)
+	if err != nil || len(outcomes) != 0 {
+		t.Fatalf("exhausted lookup blocked publication: %+v, %v", outcomes, err)
 	}
 	if result, err := repository.ReadPublicationFirstLyricsResult(ctx, siblingID); err != nil || result != nil {
 		t.Fatalf("terminal sibling became fabricated absence: result=%+v, err=%v", result, err)
-	}
-	status, err = inventory.ReadScanPipelineStatus(ctx, scanID, 1)
-	if err != nil || status.FinishedAt == nil || status.Publication.Pending != 0 || status.Publication.TerminalErrors != 1 ||
-		len(status.LyricsFailures) != 1 || status.LyricsFailures[0] != (persistence.ScanPipelineLyricsFailure{
-		Reason: persistence.ScanPipelineAutomaticAlbumLyricsUnavailable, ReleaseID: releaseID,
-	}) || status.LyricsFailuresTruncated || len(status.ArtworkFailures) != 0 {
-		t.Fatalf("terminal lyrics failure lost exact scan attribution: %+v, %v", status, err)
 	}
 }

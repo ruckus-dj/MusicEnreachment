@@ -208,6 +208,14 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
 		return err
 	}
+	lyricsFacts := result.providerFacts
+	if result.MetadataEdition != "musicbrainz" {
+		lyricsFacts, err = readPublicationLyricsMatchFacts(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID)
+		if err != nil {
+			return err
+		}
+	}
+	lyricsMatch := lyricsFacts.lyricsMatch()
 	facts := result.providerFacts
 	var manualTitle *string
 	if result.MetadataEdition != "" {
@@ -354,6 +362,9 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	result.Metadata = rawMetadata
 	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
 		return err
+	}
+	for i := range result.Sources {
+		result.Sources[i].Input.LyricsMatch = lyricsMatch
 	}
 	*out = result
 	return nil

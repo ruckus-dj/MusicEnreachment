@@ -1099,7 +1099,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
                     position_id: "849b68e1-cb3f-4f20-8787-364a9e31edda",
                   },
                   {
-                    reason: "automatic_album_manual_lyrics_required",
+                    reason: "automatic_album_manual_source_required",
                     release_id: "b5a61a37-9cfd-4c12-9955-a4a0b69999ad",
                     position_id: "94297c19-8754-48cc-8b5a-b28e15ed6ae7",
                   },
@@ -1177,9 +1177,7 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
     ),
   ).toBeInTheDocument();
   expect(
-    pipeline.getByText(
-      "Open the release, review the affected tracks’ lyrics, then publish manually.",
-    ),
+    pipeline.getByText("You can retry the lookup when republishing the track."),
   ).toBeInTheDocument();
   expect(
     pipeline.getByRole("link", { name: "Open release b5a61a37…" }),
@@ -1191,9 +1189,10 @@ it("batches bursts into a refresh of both views, and reconciles both on reconnec
     pipeline.getByText("Additional releases had lyrics failures."),
   ).toBeInTheDocument();
   expect(
-    pipeline.getByText("A usable source or audio stream had to be selected."),
-  ).toBeInTheDocument();
-  expect(pipeline.getByText("The lyrics needed review.")).toBeInTheDocument();
+    pipeline.getAllByText(
+      "A usable source or audio stream had to be selected.",
+    ),
+  ).toHaveLength(2);
   expect(pipeline.getByText("Track 849b68e1…")).toHaveAttribute(
     "title",
     "849b68e1-cb3f-4f20-8787-364a9e31edda",

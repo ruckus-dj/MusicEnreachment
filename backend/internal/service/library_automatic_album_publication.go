@@ -156,7 +156,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 			}
 			coverContext = snapshot
 		}
-		_, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, source, runtime.LRCLIBEnabled, runtime.LyricsMode)
+		_, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, source, runtime.LRCLIBEnabled, runtime.LyricsMode, request.ExhaustedLyrics[position.PositionID])
 		if err != nil {
 			return automaticAlbumDecisionAt(request, position.PositionID, err)
 		}
@@ -199,7 +199,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbum(ctx context.Context, req
 		}
 	}
 	if len(lookups) > 0 {
-		requested, err := lyrics.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, currentFirstLyricsLookupKey(request), service.river)
+		requested, err := lyrics.EnqueueAutomaticAlbumFirstLyrics(ctx, request, lookups, service.river)
 		if err != nil {
 			return err
 		}

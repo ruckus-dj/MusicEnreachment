@@ -461,9 +461,7 @@ function StageRow({
                     {copy.manualFailureTrack(shortIdentifier(positionId))}
                   </span>
                   <span className="text-[var(--muted)]">
-                    {reason === "automatic_album_manual_source_required"
-                      ? copy.manualSourceRecorded
-                      : copy.manualLyricsRecorded}
+                    {copy.manualSourceRecorded}
                   </span>
                 </li>
               ))}

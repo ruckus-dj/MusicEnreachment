@@ -12,10 +12,7 @@ import (
 
 type ScanPipelinePublicationManualReason string
 
-const (
-	ScanPipelineAutomaticAlbumManualSourceRequired ScanPipelinePublicationManualReason = "automatic_album_manual_source_required"
-	ScanPipelineAutomaticAlbumManualLyricsRequired ScanPipelinePublicationManualReason = "automatic_album_manual_lyrics_required"
-)
+const ScanPipelineAutomaticAlbumManualSourceRequired ScanPipelinePublicationManualReason = "automatic_album_manual_source_required"
 
 type ScanPipelinePublicationManualFailure struct {
 	Reason     ScanPipelinePublicationManualReason `json:"reason"`
@@ -28,7 +25,7 @@ func (failure ScanPipelinePublicationManualFailure) valid() bool {
 }
 
 func (reason ScanPipelinePublicationManualReason) valid() bool {
-	return reason == ScanPipelineAutomaticAlbumManualSourceRequired || reason == ScanPipelineAutomaticAlbumManualLyricsRequired
+	return reason == ScanPipelineAutomaticAlbumManualSourceRequired
 }
 
 // AutomaticAlbumManualClassifier reads no provider data and makes no writes.
@@ -153,7 +150,7 @@ func (repository *SetupManagerRepository) SettleAutomaticAlbumManualReview(ctx c
 			if !reflect.DeepEqual(latest, snapshot) || !reflect.DeepEqual(latestSettings, settings) {
 				return wake(ctx, tx)
 			}
-			if err := insertBlockedAutomaticAlbumDispatchPosition(ctx, tx, row, positionID, nil); err != nil {
+			if err := insertBlockedAutomaticAlbumDispatchPosition(ctx, tx, row, positionID); err != nil {
 				return err
 			}
 			if err := recordAutomaticPositionOutcome(ctx, tx, row, positionID, automaticPositionBlocked, string(reason), nil); err != nil {
@@ -202,30 +199,17 @@ func readAutomaticAlbumManualPosition(ctx context.Context, tx bun.Tx, row *autom
 	return nil
 }
 
-func insertBlockedAutomaticAlbumDispatchPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID, lyrics *automaticFirstLyricsLookup) error {
-	var lookup automaticFirstLyricsLookup
-	if lyrics != nil {
-		lookup = *lyrics
-	}
-	failed := lyrics != nil
+func insertBlockedAutomaticAlbumDispatchPosition(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, positionID uuid.UUID) error {
 	result, err := tx.NewRaw(`INSERT INTO publication_automatic_album_position
 		(apply_operation_id,position_id,album_delivery,done,failed)
-		SELECT d.apply_operation_id,d.position_id,d.album_delivery,true,?
+		SELECT d.apply_operation_id,d.position_id,d.album_delivery,true,false
 		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
 		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
 		WHERE album.release_id=? AND album.output_epoch=? AND `+automaticAlbumDispatchPositionAvailableSQL+`
 			AND NOT EXISTS (SELECT 1 FROM track_publication WHERE position_id=d.position_id AND epoch=album.output_epoch)
 			AND NOT EXISTS (SELECT 1 FROM track_publication_attempt WHERE position_id=d.position_id AND epoch=album.output_epoch)
-			AND (NOT ? OR (
-				NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id)
-				AND EXISTS (SELECT 1 FROM publication_automatic_album_lyrics_demand lookup
-					WHERE lookup.apply_operation_id=d.apply_operation_id AND lookup.album_delivery=d.album_delivery
-					AND lookup.position_id=d.position_id AND lookup.lookup_key=? AND lookup.exhausted
-					AND COALESCE(lookup.job_id,0)=? AND COALESCE(lookup.job_delivery,?::uuid)=?::uuid)
-			))
 		ON CONFLICT (apply_operation_id,position_id) DO NOTHING`,
-		failed, row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch, failed,
-		lookup.Key, lookup.JobID, uuid.Nil, lookup.JobDelivery).Exec(ctx)
+		row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch).Exec(ctx)
 	return checkAutomaticAlbumDispatchWrite(result, err, "record blocked automatic album position")
 }
 
@@ -250,16 +234,12 @@ func finishAutomaticAlbumDispatchPositions(ctx context.Context, tx bun.Tx, row *
 		SELECT reason,release_id,position_id FROM automatic_publication_outcome
 		WHERE apply_operation_id=? AND output_epoch=? AND release_id=? AND state='blocked'
 	), manual AS (
-		SELECT * FROM outcomes WHERE NOT ? AND reason IN (?,?) ORDER BY position_id LIMIT 1
-	), lyrics AS (
-		SELECT release_id FROM outcomes WHERE ? AND reason=? LIMIT 1
+		SELECT * FROM outcomes WHERE NOT ? AND reason=? ORDER BY position_id LIMIT 1
 	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp(),failed=?,
 		manual_failure_reason=(SELECT reason FROM manual),
 		manual_failure_release_id=(SELECT release_id FROM manual),
-		manual_failure_position_id=(SELECT position_id FROM manual),
-		lyrics_failure_release_id=(SELECT release_id FROM lyrics)
+		manual_failure_position_id=(SELECT position_id FROM manual)
 	WHERE apply_operation_id=? AND completed_at IS NULL`, row.ApplyOperationID, row.OutputEpoch, row.ReleaseID,
-		failed, ScanPipelineAutomaticAlbumManualSourceRequired, ScanPipelineAutomaticAlbumManualLyricsRequired,
-		failed, ScanPipelineAutomaticAlbumLyricsUnavailable, failed, row.ApplyOperationID).Exec(ctx)
+		failed, ScanPipelineAutomaticAlbumManualSourceRequired, failed, row.ApplyOperationID).Exec(ctx)
 	return err
 }

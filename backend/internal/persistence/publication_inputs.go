@@ -103,6 +103,7 @@ type PublicationAudioInput struct {
 	AnalysisPolicyVersion int                          `json:"analysis_policy_version"`
 	FFProbeVersion        string                       `json:"ffprobe_version"`
 	AudioFacts            PersistedAudioFacts          `json:"audio_facts"`
+	LyricsMatch           lrclib.Metadata              `json:"lyrics_match,omitzero"`
 	AnalysedMetadata      *PublicationAnalysedMetadata `json:"analysed_metadata,omitempty"`
 }
 

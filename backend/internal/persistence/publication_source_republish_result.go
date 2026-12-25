@@ -230,13 +230,14 @@ func publicationTagIsLyrics(key string) bool {
 }
 
 func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, generation uuid.UUID, actual PublicationLyricsOutcome, outcome PublicationSourceRepublishLyricsOutcome) (*PublicationInitialLyricsProjection, error) {
-	if input == nil || !input.Lyrics.Instrumental && (input.Lyrics.State != "value" || input.Lyrics.Origin == "none") {
+	if input == nil || input.Lyrics.WarningCode == "" && input.Lyrics.State != "value" {
 		return nil, nil
 	}
 	if outcome == PublicationSourceRepublishLyricsObservedAfterInterruption {
 		projection := &PublicationInitialLyricsProjection{
 			Version: PublicationInitialLyricsVersion, Generation: generation, Source: "unknown",
 			Outcome:                   PublicationInitialLyricsObservedAfterInterruption,
+			ResolutionWarningCode:     input.Lyrics.WarningCode,
 			AuthorityMetadataRevision: input.LyricsAuthority.ExpectedMetadataRevision,
 			AuthorityState:            string(librarymetadata.StateAbsent), Authority: string(librarymetadata.AuthorityAutomatic),
 			AuthorityProvenance: string(librarymetadata.ProvenanceSourceMetadata),
@@ -258,9 +259,8 @@ func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, gen
 		return projection, nil
 	}
 	projectionOutcome := PublicationOptionalLyricsExactRoundTrip
-	resolution := ""
-	if input.Lyrics.Instrumental {
-		projectionOutcome, resolution = PublicationInitialLyricsNotRequested, "lyrics_instrumental"
+	if input.Lyrics.State == "absent" {
+		projectionOutcome = PublicationInitialLyricsNotRequested
 	}
 	warning := ""
 	if outcome == PublicationSourceRepublishLyricsRebuiltWithoutLyrics {
@@ -269,7 +269,7 @@ func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, gen
 	}
 	projection := &PublicationInitialLyricsProjection{
 		Version: PublicationInitialLyricsVersion, Generation: generation, Source: input.Lyrics.Origin,
-		ResolutionWarningCode: resolution,
+		ResolutionWarningCode: input.Lyrics.WarningCode,
 		SHA256:                input.Lyrics.SHA256, Outcome: string(projectionOutcome), OutcomeWarningCode: warning,
 		AuthorityMetadataRevision: input.LyricsAuthority.ExpectedMetadataRevision,
 		AuthorityState:            string(librarymetadata.StateAbsent), Authority: string(librarymetadata.AuthorityAutomatic),

@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"math"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
@@ -103,8 +102,8 @@ func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request 
 		return PublicationLyricsResolution{Source: "none"}, nil
 	}
 	metadata := request.Metadata
-	if metadata.Duration <= 0 || math.IsNaN(metadata.Duration) || math.IsInf(metadata.Duration, 0) {
-		return PublicationLyricsResolution{Source: "none", WarningCode: "lyrics_lookup_metadata_incomplete"}, nil
+	if reason := firstPublicationLyricsProviderReason(true, metadata); reason != "" {
+		return PublicationLyricsResolution{Source: "none", WarningCode: reason}, nil
 	}
 	if resolver == nil || resolver.provider.Load == nil {
 		return PublicationLyricsResolution{Source: "none", WarningCode: "lyrics_provider_unavailable"}, nil
@@ -116,7 +115,7 @@ func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request 
 		}
 	}
 	result, err := domain.FindLyrics(ctx, providers, domain.LyricsTrack{
-		Artist: metadata.Artist, Title: metadata.Title, Album: metadata.Album,
+		Artist: metadata.Artist, FallbackArtist: metadata.FallbackArtist, Title: metadata.Title, Album: metadata.Album,
 		Duration: metadata.Duration, Mode: request.CatalogMode,
 	}, domain.LyricsType(mode))
 	if ctx.Err() != nil {

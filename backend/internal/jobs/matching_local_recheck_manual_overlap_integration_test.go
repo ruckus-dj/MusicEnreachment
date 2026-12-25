@@ -18,7 +18,7 @@ import (
 func verifyOverlappingManualSettlementSeesSourceRepair(
 	t *testing.T, parent context.Context, fixture analysisDispatchFixture,
 	client persistence.RiverInserter, decision *service.AutomaticAlbumManualDecision,
-	associationID uuid.UUID, metadataID *uuid.UUID, selected bool, origin string, oldJobID int64,
+	associationID uuid.UUID, selected bool, origin string, oldJobID int64,
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
@@ -35,7 +35,7 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 		settled, err := fixture.setup.SettleAutomaticAlbumManualReview(ctx, decision.Request, decision.Failure,
 			func(snapshot *persistence.LibraryFirstPublicationContext, _ map[string]string) (persistence.ScanPipelinePublicationManualReason, error) {
 				for _, source := range snapshot.Sources {
-					if source.AssociationID != associationID || source.AnalysedMetadata != nil {
+					if source.AssociationID != associationID || !source.Selected {
 						continue
 					}
 					close(classifying)
@@ -60,8 +60,8 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 	repairCtx, stopRepair := context.WithTimeout(ctx, 5*time.Second)
 	defer stopRepair()
 	var repaired uuid.UUID
-	if err := db.NewRaw(`UPDATE track_source SET source_metadata_result_id=?,selected=true,decision_method='manual',decision_origin=NULL
-		WHERE id=? RETURNING id`, metadataID, associationID).Scan(repairCtx, &repaired); err != nil || repaired != associationID {
+	if err := db.NewRaw(`UPDATE track_source SET selected=?,decision_method='automatic',decision_origin=?
+		WHERE id=? RETURNING id`, selected, origin, associationID).Scan(repairCtx, &repaired); err != nil || repaired != associationID {
 		t.Fatalf("repair could not commit while classification was paused: %s, %v", repaired, err)
 	}
 	close(resume)
@@ -83,9 +83,9 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 		WHERE grant_row.apply_operation_id=album.apply_operation_id AND grant_row.album_delivery=?)
 	AND NOT EXISTS (SELECT 1 FROM automatic_publication_outcome outcome
 		WHERE outcome.apply_operation_id=album.apply_operation_id AND outcome.position_id=?)
-	AND EXISTS (SELECT 1 FROM track_source WHERE id=? AND source_metadata_result_id=? AND selected AND decision_method='manual')`,
+	AND EXISTS (SELECT 1 FROM track_source WHERE id=? AND selected=? AND decision_method='automatic' AND decision_origin=?)`,
 		decision.Request.ApplyOperationID, (persistence.PublicationAutoAlbumArgs{}).Kind(), decision.Request.Delivery.String(),
-		decision.Request.Delivery, decision.Failure.PositionID, associationID, metadataID).Scan(ctx, &wake); err != nil || wake == oldJobID {
+		decision.Request.Delivery, decision.Failure.PositionID, associationID, selected, origin).Scan(ctx, &wake); err != nil || wake == oldJobID {
 		t.Fatalf("repair did not preserve the grant and enqueue a fresh wake: job=%d err=%v", wake, err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE scan_pipeline_album SET job_id=? WHERE apply_operation_id=?`, oldJobID, decision.Request.ApplyOperationID); err != nil {
@@ -94,7 +94,7 @@ func verifyOverlappingManualSettlementSeesSourceRepair(
 	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, wake); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `UPDATE track_source SET source_metadata_result_id=NULL,selected=?,decision_method='automatic',decision_origin=? WHERE id=?`, selected, origin, associationID); err != nil {
+	if _, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, associationID); err != nil {
 		t.Fatal(err)
 	}
 }

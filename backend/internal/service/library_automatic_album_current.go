@@ -28,9 +28,6 @@ var (
 	// ErrAutomaticAlbumCurrentManualSourceRequired is terminal for automatic
 	// delivery, not a successful no-op.
 	ErrAutomaticAlbumCurrentManualSourceRequired = errors.New("automatic album position requires manual source selection")
-	// ErrAutomaticAlbumCurrentManualLyricsRequired means no current value,
-	// explicit absence, or exact provider query can authorize automatic FIRST.
-	ErrAutomaticAlbumCurrentManualLyricsRequired = errors.New("automatic album position requires manual lyrics review")
 )
 
 // AutomaticAlbumPositionBusy identifies the unfinished publication occupying a position.
@@ -103,33 +100,32 @@ func currentAutomaticAlbumLyrics(
 				return prepared, nil, true, nil
 			}
 		}
-		return empty, nil, false, fmt.Errorf("%w: invalid manual lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		return empty, nil, false, errors.New("invalid manual lyrics authority")
 	}
 	if field != nil && field.State == librarymetadata.StateExplicitEmpty {
 		return empty, nil, true, nil
 	}
 	if selected.Input.AnalysedMetadata == nil {
-		return empty, nil, false, fmt.Errorf("%w: analyze the source for saved lyrics metadata", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		return empty, nil, true, nil
 	}
 	lyrics, warning := sourceLyricsForMode(selected.Input.AnalysedMetadata.Tags, mode)
 	if warning != "" {
-		return empty, nil, false, fmt.Errorf("%w: the source contains conflicting lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		empty.WarningCode = warning
+		return empty, nil, true, nil
 	}
 	if lyrics == "" {
 		if !enabled {
 			return empty, nil, true, nil
 		}
-		lookup := initialLyricsLookupMetadataFromFrozen(persistence.PublicationInputs{Audio: &selected.Input})
-		if firstPublicationLyricsProviderReason(enabled, lookup) != "" {
-			return empty, nil, false, fmt.Errorf("%w: exact lookup needs an artist, title, and duration", ErrAutomaticAlbumCurrentManualLyricsRequired)
+		lookup := selected.Input.LyricsLookupMetadata()
+		if warning := firstPublicationLyricsProviderReason(enabled, lookup); warning != "" {
+			empty.WarningCode = warning
+			return empty, nil, true, nil
 		}
 		return empty, &lookup, false, nil
 	}
 	prepared := persistence.PublicationPreparedLyrics{Mode: mode, Source: "source", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)}
-	if prepared.Validate() != nil {
-		return empty, nil, false, fmt.Errorf("%w: invalid saved lyrics", ErrAutomaticAlbumCurrentManualLyricsRequired)
-	}
-	return prepared, nil, true, nil
+	return prepared, nil, true, prepared.Validate()
 }
 
 func sameCurrentAutomaticAlbumCover(left, right persistence.PublicationAttemptCoverInput) bool {

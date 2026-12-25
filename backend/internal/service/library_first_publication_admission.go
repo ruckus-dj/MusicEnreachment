@@ -283,7 +283,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 	}
 	var currentLyricsKey string
 	if currentAlbum {
-		lyrics, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, selected, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode)
+		lyrics, key, ready, err := service.resolveAutomaticAlbumCurrentLyrics(ctx, snapshot, selected, runtimeSettings.LRCLIBEnabled, runtimeSettings.LyricsMode, album.ExhaustedLyrics[positionID])
 		if err != nil {
 			return uuid.Nil, err
 		}
@@ -451,8 +451,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 					return nil, err
 				}
 				if lookup != nil && lookup.ExactLookupKey() == currentLyricsKey && transactionSettings.LyricsMode == runtimeSettings.LyricsMode {
-					// The provider fact is immutable for this key. Reprove the
-					// exact query from the locked source inputs, not a job outcome.
+					// Reprove the exact query for the result or exhausted budget.
 					lyrics, ready = preparedAlbum.position.Lyrics, true
 				}
 				if !ready {

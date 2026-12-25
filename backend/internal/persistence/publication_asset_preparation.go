@@ -94,6 +94,7 @@ type PublicationAssetPreparation struct {
 type PublicationAssetCurrentInput struct {
 	InitialLyrics *PublicationInitialLyricsInput
 	Metadata      *PublicationAnalysedMetadata
+	LyricsMatch   lrclib.Metadata
 	LRCLIBEnabled bool
 	LyricsMode    string
 }
@@ -194,10 +195,13 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	var raw []byte
 	var revision int64
 	var generation, epoch *uuid.UUID
-	if err := tx.NewRaw(`SELECT p.metadata,p.metadata_revision,c.generation,n.output_epoch
+	var releaseID uuid.UUID
+	var recordingID *uuid.UUID
+	var medium, ordinal int
+	if err := tx.NewRaw(`SELECT p.metadata,p.metadata_revision,c.generation,n.output_epoch,p.release_id,p.recording_id,p.medium,p.position
 		FROM release_track p CROSS JOIN publication_namespace_state n
 		LEFT JOIN track_publication c ON c.position_id=p.id
-		WHERE p.id=? AND n.singleton`, attempt.PositionID).Scan(ctx, &raw, &revision, &generation, &epoch); err != nil {
+		WHERE p.id=? AND n.singleton`, attempt.PositionID).Scan(ctx, &raw, &revision, &generation, &epoch, &releaseID, &recordingID, &medium, &ordinal); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return current, ErrPublicationAssetPreparationConflict
 		}
@@ -211,6 +215,16 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		return current, err
 	}
 	current.LRCLIBEnabled, current.LyricsMode = enabled, mode
+	if enabled && input.Audio != nil && attempt.CurrentFirstScope == nil {
+		// A matching move retains its admitted edition across later rebindings.
+		current.LyricsMatch = input.Audio.LyricsMatch
+	} else if enabled {
+		facts, err := readPublicationLyricsMatchFacts(ctx, tx, releaseID, attempt.PositionID, medium, ordinal, recordingID)
+		if err != nil {
+			return current, err
+		}
+		current.LyricsMatch = facts.lyricsMatch()
+	}
 	desired, ok := decodePublicationLyricsAuthority(raw)
 	if !ok {
 		return current, ErrPublicationAssetPreparationConflict

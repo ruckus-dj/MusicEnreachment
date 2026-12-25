@@ -32,14 +32,10 @@ func (decision *AutomaticAlbumManualDecision) Unwrap() error {
 }
 
 func automaticAlbumManualReason(err error) persistence.ScanPipelinePublicationManualReason {
-	switch {
-	case errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired):
+	if errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired) {
 		return persistence.ScanPipelineAutomaticAlbumManualSourceRequired
-	case errors.Is(err, ErrAutomaticAlbumCurrentManualLyricsRequired):
-		return persistence.ScanPipelineAutomaticAlbumManualLyricsRequired
-	default:
-		return ""
 	}
+	return ""
 }
 
 func automaticAlbumDecisionAt(request persistence.PublicationAutoAlbumRequest, positionID uuid.UUID, err error) error {
@@ -69,11 +65,7 @@ func (service *LibraryPublications) SettleAutomaticAlbumManualDecision(ctx conte
 			if err != nil {
 				return "", err
 			}
-			choice, err := currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &decision.Request, decision.Failure.PositionID)
-			if err != nil {
-				return automaticAlbumManualReason(err), nil
-			}
-			_, _, _, err = currentAutomaticAlbumLyrics(snapshot, firstPublicationSourceForChoice(snapshot, choice), runtime.LRCLIBEnabled, runtime.LyricsMode)
+			_, err = currentAutomaticAlbumSourceChoice(snapshot, publication.AudioPublicationFormat(runtime.PublicationFormat), &decision.Request, decision.Failure.PositionID)
 			return automaticAlbumManualReason(err), nil
 		}, service.river)
 }

@@ -193,8 +193,8 @@ func rearmCurrentFirstPosition(ctx context.Context, tx bun.Tx, scope CurrentFirs
 		var blocked []uuid.UUID
 		if err := tx.NewRaw(`SELECT position_id FROM automatic_publication_outcome
 			WHERE apply_operation_id=? AND output_epoch=? AND release_id=? AND state='blocked'
-				AND reason NOT IN (?,?)`, row.ApplyOperationID, row.OutputEpoch, row.ReleaseID,
-			ScanPipelineAutomaticAlbumManualSourceRequired, ScanPipelineAutomaticAlbumManualLyricsRequired).Scan(ctx, &blocked); err != nil {
+				AND reason<>?`, row.ApplyOperationID, row.OutputEpoch, row.ReleaseID,
+			ScanPipelineAutomaticAlbumManualSourceRequired).Scan(ctx, &blocked); err != nil {
 			return err
 		}
 		failed := make(map[uuid.UUID]bool, len(blocked))

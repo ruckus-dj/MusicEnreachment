@@ -39,9 +39,6 @@ func TestScanPipelineManualFailuresArePositionSpecificAndFrozen(t *testing.T) {
 	for i := 1; i <= 12; i++ {
 		applyID, positionID := uuid.New(), uuid.UUID{15: byte(i)}
 		reason := persistence.ScanPipelineAutomaticAlbumManualSourceRequired
-		if i%2 == 0 {
-			reason = persistence.ScanPipelineAutomaticAlbumManualLyricsRequired
-		}
 		if i == 12 {
 			positionID, reason = want[0].PositionID, want[0].Reason
 		}
