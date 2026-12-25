@@ -780,8 +780,8 @@ func pointer[T any](value T) *T { return &value }
 
 func TestLRCLIBEnabledDefaultsToTrue(t *testing.T) {
 	planningDefaults, err := settings.ParsePublicationPlanningValues(map[string]string{})
-	if err != nil || !planningDefaults.LRCLIBEnabled {
-		t.Fatalf("planning LRCLIB default: %v, %v; want true, nil", planningDefaults.LRCLIBEnabled, err)
+	if err != nil || !planningDefaults.LRCLIBEnabled || planningDefaults.LyricsMode != "any" {
+		t.Fatalf("planning defaults: enabled=%v mode=%q err=%v", planningDefaults.LRCLIBEnabled, planningDefaults.LyricsMode, err)
 	}
 	planningDisabled, err := settings.ParsePublicationPlanningValues(map[string]string{settings.LRCLIBEnabledKey: "false"})
 	if err != nil || planningDisabled.LRCLIBEnabled {
@@ -792,6 +792,10 @@ func TestLRCLIBEnabledDefaultsToTrue(t *testing.T) {
 	registry := settings.New(store, nil)
 	ctx := context.Background()
 
+	runtime, err := registry.ReadRuntimeSettings(ctx)
+	if err != nil || !runtime.LRCLIBEnabled || runtime.LyricsMode != "any" {
+		t.Fatalf("runtime defaults: enabled=%v mode=%q err=%v", runtime.LRCLIBEnabled, runtime.LyricsMode, err)
+	}
 	policy, err := registry.GetMediaPolicy(ctx)
 	if err != nil || len(policy.Lyrics) != 1 || policy.Lyrics[0] != "lrclib" {
 		t.Fatalf("default lyrics providers: %v, %v", policy.Lyrics, err)

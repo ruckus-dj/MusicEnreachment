@@ -16,7 +16,7 @@ var ErrMediaPolicy = errors.New("invalid media provider policy")
 
 func defaultMediaPolicy() domain.MediaPolicy {
 	return domain.MediaPolicy{
-		LyricsMode:   "synced",
+		LyricsMode:   domain.DefaultLyricsMode,
 		Lyrics:       []string{"lrclib"},
 		Covers:       []string{"apple_music", "caa"},
 		ArtistImages: []string{"apple_music", "wikimedia"},
@@ -121,7 +121,7 @@ func ParseLyricsPolicy(values map[string]string) (bool, string, error) {
 	if err != nil {
 		return false, "", err
 	}
-	mode := "synced"
+	mode := domain.DefaultLyricsMode
 	if raw, ok := values[MediaPolicyKey]; ok {
 		var policy struct {
 			Mode string `json:"lyrics_mode"`

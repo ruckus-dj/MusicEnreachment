@@ -54,6 +54,37 @@ func TestFirstPublicationLyricsPlanIsLocalOnly(t *testing.T) {
 	}
 }
 
+func TestFirstAndRepeatPublicationSourceLyrics(t *testing.T) {
+	const plain, synced = "line\r\n", "[00:01]line\r\n"
+	for _, tc := range []struct {
+		mode   string
+		values []string
+		want   string
+	}{
+		{"", []string{plain}, plain},
+		{"synced", []string{plain}, ""},
+		{"any", []string{plain, synced}, synced},
+	} {
+		tags := map[string][]string{"LYRICS": tc.values}
+		metadata := &persistence.PublicationAnalysedMetadata{Tags: tags}
+		audio := &persistence.PublicationAudioInput{AnalysedMetadata: metadata}
+		first, _, ready, err := planExplicitFirstLyrics(t.Context(), &persistence.PublicationInitialLyricsInput{}, audio,
+			tags, false, tc.mode, persistence.CurrentFirstPublicationIntent{}, nil)
+		if err != nil || !ready || first.Lyrics != tc.want || first.WarningCode != "" {
+			t.Fatalf("first mode %q: %+v, ready=%v, err=%v", tc.mode, first, ready, err)
+		}
+		current := &persistence.LibraryPublicationCurrent{Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{}}}
+		if first.Lyrics != "" {
+			current.Metadata.Tags["LYRICS"] = []string{first.Lyrics}
+		}
+		selected := &persistence.FirstPublicationSource{AnalysedMetadata: metadata}
+		repeat, err := planFirstPublicationLyrics(t.Context(), selected, nil, false, tc.mode, current, "", nil)
+		if err != nil || repeat.Lyrics != tc.want || repeat.CurrentStatus != "matches" {
+			t.Fatalf("republish mode %q: %+v, err=%v", tc.mode, repeat, err)
+		}
+	}
+}
+
 func TestFirstPublicationLyricsPlanDefersProviderLookupWithoutNetwork(t *testing.T) {
 	duration := 123.5
 	withoutLyrics := &persistence.FirstPublicationSource{

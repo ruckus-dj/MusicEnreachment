@@ -1,5 +1,7 @@
 package domain
 
+const DefaultLyricsMode = string(Any)
+
 // MediaPolicy lists enabled providers in priority order, independently of catalogs.
 type MediaPolicy struct {
 	LyricsMode   string         `json:"lyrics_mode" enum:"synced,plain,any"`

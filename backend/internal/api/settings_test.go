@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -263,16 +264,35 @@ func TestMediaPolicyHTTP(t *testing.T) {
 		return response.Body.String()
 	}
 	const route = "/media-providers"
+	readPolicy := func() domain.MediaPolicy {
+		t.Helper()
+		var policy domain.MediaPolicy
+		if err := json.Unmarshal([]byte(request(http.MethodGet, route, "", http.StatusOK)), &policy); err != nil {
+			t.Fatal(err)
+		}
+		return policy
+	}
+	if mode := readPolicy().LyricsMode; mode != "any" {
+		t.Fatalf("lyrics mode after setup = %q, want any", mode)
+	}
 	request(http.MethodPut, route, `{"lyrics":[],"covers":["caa"],"artist_images":["wikimedia"],"lyrics_mode":"plain","refresh_hours":{"lrclib":48,"apple_music":24,"caa":72,"wikimedia":48}}`, http.StatusNoContent)
 	if !strings.Contains(request(http.MethodGet, "", "", http.StatusOK), `"lrclib_enabled":false`) {
 		t.Fatal("existing settings do not reflect LRCLIB disable")
 	}
 	request(http.MethodPut, "/lrclib", `{"enabled":true}`, http.StatusNoContent)
-	var policy domain.MediaPolicy
-	if err := json.Unmarshal([]byte(request(http.MethodGet, route, "", http.StatusOK)), &policy); err != nil {
-		t.Fatal(err)
-	}
+	policy := readPolicy()
 	if len(policy.Lyrics) != 1 || policy.Lyrics[0] != "lrclib" || policy.LyricsMode != "plain" || len(policy.Covers) != 1 || policy.Covers[0] != "caa" || policy.RefreshHours["caa"] != 72 || len(policy.ArtistImages) != 1 || policy.ArtistImages[0] != "wikimedia" {
 		t.Fatalf("existing PUT changed media policy: %+v", policy)
+	}
+	for _, mode := range []string{"synced", "any"} {
+		policy.LyricsMode = mode
+		body, err := json.Marshal(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request(http.MethodPut, route, string(body), http.StatusNoContent)
+		if got := readPolicy(); !reflect.DeepEqual(got, policy) {
+			t.Fatalf("PUT %s: got %+v, want %+v", mode, got, policy)
+		}
 	}
 }

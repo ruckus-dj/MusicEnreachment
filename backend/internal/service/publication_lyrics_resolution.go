@@ -90,6 +90,9 @@ func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request 
 		}
 		mode, order = policy.LyricsMode, policy.Lyrics
 	}
+	if mode == "" {
+		mode = domain.DefaultLyricsMode
+	}
 	if text, warning := sourceLyricsForMode(request.SelectedSourceTags, mode); text != "" || warning != "" {
 		if warning != "" {
 			return PublicationLyricsResolution{Source: "none", WarningCode: warning}, nil
@@ -111,9 +114,6 @@ func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request 
 		if code == "lrclib" {
 			providers = append(providers, resolver.provider)
 		}
-	}
-	if mode == "" {
-		mode = "synced"
 	}
 	result, err := domain.FindLyrics(ctx, providers, domain.LyricsTrack{
 		Artist: metadata.Artist, Title: metadata.Title, Album: metadata.Album,

@@ -25,8 +25,9 @@ func TestPublicationPreparedLyricsValidation(t *testing.T) {
 		{name: "none with unsupported warning", prepared: PublicationPreparedLyrics{Source: "none", WarningCode: "cover_failed"}, wantError: true},
 		{name: "unknown source", prepared: PublicationPreparedLyrics{Source: "unknown"}, wantError: true},
 		{name: "text with warning", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: lyrics, SHA256: validDigest, WarningCode: "lyrics_lookup_failed"}, wantError: true},
-		{name: "invalid lrc", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: "plain text", SHA256: validDigest}, wantError: true},
-		{name: "no timestamp", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: "[ar:Artist]\n", SHA256: validDigest}, wantError: true},
+		{name: "default accepts plain", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: "plain text", SHA256: testAssetDigest("plain text")}},
+		{name: "synced rejects plain", prepared: PublicationPreparedLyrics{Mode: "synced", Source: "source", Lyrics: "plain text", SHA256: testAssetDigest("plain text")}, wantError: true},
+		{name: "manual requires timestamp", prepared: PublicationPreparedLyrics{Source: "manual", Lyrics: "[ar:Artist]\n", SHA256: testAssetDigest("[ar:Artist]\n")}, wantError: true},
 		{name: "digest mismatch", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: lyrics, SHA256: strings.Repeat("0", 64)}, wantError: true},
 		{name: "uppercase digest", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: lyrics, SHA256: strings.ToUpper(validDigest)}, wantError: true},
 		{name: "oversized lyrics", prepared: PublicationPreparedLyrics{Source: "source", Lyrics: "[00:01.00]" + strings.Repeat("a", maxPublicationPreparedLyricsBytes), SHA256: validDigest}, wantError: true},
@@ -49,6 +50,10 @@ func TestFirstLyricsSelectsExactStoredVariant(t *testing.T) {
 		if err != nil || got.Lyrics != want {
 			t.Fatalf("%s: %+v, %v", mode, got, err)
 		}
+	}
+	result.Lyrics, result.LyricsSHA256 = &plain, b[:]
+	if _, err := result.Prepared("any"); err == nil {
+		t.Fatal("accepted plain text in the synced field of a found result")
 	}
 	result.Outcome, result.Lyrics, result.LyricsSHA256 = "no_synced_lyrics", nil, nil
 	if got, err := result.Prepared("synced"); err != nil || got.Source != "none" {

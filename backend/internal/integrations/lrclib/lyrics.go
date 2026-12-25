@@ -70,7 +70,10 @@ func LyricsFormat(text string) string {
 }
 
 func AllowedFormat(mode, format string) bool {
-	return format == "lrc" && (mode == "" || mode == "synced" || mode == "any") ||
+	if mode == "" {
+		mode = domain.DefaultLyricsMode
+	}
+	return format == "lrc" && (mode == "synced" || mode == "any") ||
 		format == "plain" && (mode == "plain" || mode == "any")
 }
 

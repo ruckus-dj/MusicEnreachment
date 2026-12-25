@@ -13,13 +13,13 @@ func TestMediaPolicy(t *testing.T) {
 	store := &memoryStore{data: map[string]string{settings.LRCLIBEnabledKey: "false", settings.PublicationFormatKey: "mka"}}
 	r := settings.New(store, nil)
 	policy, err := r.GetMediaPolicy(ctx)
-	if err != nil || len(policy.Lyrics) != 0 || policy.LyricsMode != "synced" || policy.Covers[0] != "apple_music" || policy.ArtistImages[0] != "apple_music" {
+	if err != nil || len(policy.Lyrics) != 0 || policy.LyricsMode != "any" || policy.Covers[0] != "apple_music" || policy.ArtistImages[0] != "apple_music" {
 		t.Fatalf("defaults: %+v %v", policy, err)
 	}
 	policy.Covers = []string{"caa", "apple_music"}
 	policy.ArtistImages = []string{}
 	policy.Lyrics = []string{"lrclib"}
-	policy.LyricsMode = "any"
+	policy.LyricsMode = "synced"
 	policy.RefreshHours["caa"] = 24
 	if err := r.SetMediaPolicy(ctx, policy); err != nil {
 		t.Fatal(err)
@@ -35,7 +35,7 @@ func TestMediaPolicy(t *testing.T) {
 	if err := r.SetMediaPolicy(ctx, policy); err != nil {
 		t.Fatal(err)
 	}
-	if after, err := settings.ParsePublicationPlanningValues(store.data); err != nil || !reflect.DeepEqual(before, after) || after.LyricsMode != "any" || !after.LRCLIBEnabled {
+	if after, err := settings.ParsePublicationPlanningValues(store.data); err != nil || !reflect.DeepEqual(before, after) || after.LyricsMode != "synced" || !after.LRCLIBEnabled {
 		t.Fatalf("reordering covers changed publication inputs: %+v %v", after, err)
 	}
 	if err := r.SetLRCLIBEnabled(ctx, false); err != nil {

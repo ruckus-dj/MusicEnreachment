@@ -182,6 +182,21 @@ Baseline rollback refuses retained application state; regenerable cover
 derivatives alone do not block it. Rollback never drops River's schema/history
 or unrelated tables. Stop the server before manual rollback.
 
+### Test stand lyrics
+
+Every run on the primary test stand uses explicit `Synced`. For each clean
+run, restore settings with the application stopped. River starts before
+HTTP, so use the settings registry during restoration. Read the policy with
+`GetMediaPolicy`, change only `LyricsMode` to `"synced"`, save the full
+policy with `SetMediaPolicy` and read it back. Start the application only
+after confirming the mode and unchanged provider lists, order and intervals.
+
+After startup and setup, confirm with `GET /api/settings/media-providers`
+(200) before submitting work. To prepare a settings snapshot via HTTP,
+read the same endpoint, then `PUT` the full JSON policy there (204) with
+`lyrics_mode` set to `"synced"`. Repeat the GET and verify that `lyrics`,
+`covers`, `artist_images` and `refresh_hours` are unchanged.
+
 ## Local launch
 
 Run `task run` from the repository root to build the application and start it

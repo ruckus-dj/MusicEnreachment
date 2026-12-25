@@ -51,7 +51,7 @@ func (result PublicationFirstLyricsResult) Prepared(mode string) (PublicationPre
 			return empty, errors.New("found first lyrics result has no synced text")
 		}
 		synced = PublicationPreparedLyrics{
-			Source: "lrclib", Lyrics: *result.Lyrics, SHA256: hex.EncodeToString(result.LyricsSHA256),
+			Source: "lrclib", Mode: "synced", Lyrics: *result.Lyrics, SHA256: hex.EncodeToString(result.LyricsSHA256),
 		}
 		if err := synced.Validate(); err != nil {
 			return empty, err
