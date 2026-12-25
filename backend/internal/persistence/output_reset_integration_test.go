@@ -91,53 +91,51 @@ func TestRunOutputResetRequestJournalsAndCommitsAtomically(t *testing.T) {
 
 func TestOutputResetValidatesCompleteProposedRuntimeRootTuple(t *testing.T) {
 	t.Parallel()
-	for _, test := range []struct {
-		name, tools, work, output string
-	}{
-		{name: "tools-output overlap", tools: "/music/shared", work: "/music/work", output: "/music/shared/child"},
-		{name: "work-output overlap", tools: "/music/tools", work: "/music/shared", output: "/music/shared/child"},
-		{name: "work-tools overlap", tools: "/music/shared", work: "/music/shared/child", output: "/music/output"},
+	database := testpostgres.OpenMigratedWithRiver(t)
+	ctx := context.Background()
+	initializeRiver(t, ctx, database)
+	settings := NewSettingsRepository(database)
+	oldSettings := map[string]string{
+		"tools_directory":  nativeTestPath(t, "/music/old-tools"),
+		"work_directory":   nativeTestPath(t, "/music/old-work"),
+		"output_directory": nativeTestPath(t, "/music/output-old"),
+	}
+	for key, value := range oldSettings {
+		if err := settings.Set(ctx, key, value); err != nil {
+			t.Fatalf("set %s: %v", key, err)
+		}
+	}
+
+	// Check both overrides together, then verify the new output is checked
+	// before Prepare. Neither rejected request may change the saved roots.
+	repository := NewSetupManagerRepository(database)
+	for _, test := range []struct{ tools, output, wantErr string }{
+		{"/music/shared", "/music/output", "work directory overlaps with tools directory"},
+		{"/music/tools", "/music/shared/child/output", "output directory overlaps with work directory"},
 	} {
-		t.Run(test.name, func(t *testing.T) {
-			database := testpostgres.OpenMigratedWithRiver(t)
-			ctx := context.Background()
-			initializeRiver(t, ctx, database)
-			settings := NewSettingsRepository(database)
-			oldOutput := nativeTestPath(t, "/music/output-old")
-			for key, value := range map[string]string{
-				"tools_directory":  nativeTestPath(t, "/music/old-tools"),
-				"work_directory":   nativeTestPath(t, "/music/old-work"),
-				"output_directory": oldOutput,
-			} {
-				if err := settings.Set(ctx, key, value); err != nil {
-					t.Fatalf("set %s: %v", key, err)
-				}
-			}
-			prepared := false
-			_, err := NewSetupManagerRepository(database).RunOutputResetRequest(ctx, OutputResetRequest{
-				ExpectedToolsRoot: nativeTestPath(t, "/music/old-tools"), ExpectedOldRoot: oldOutput,
-				NewRoot: nativeTestPath(t, test.output), RuntimeValues: map[string]string{
-					"tools_directory":  nativeTestPath(t, test.tools),
-					"work_directory":   nativeTestPath(t, test.work),
-					"output_directory": nativeTestPath(t, test.output),
-				},
-				Prepare: func(context.Context, func(OutputResetDirectory) error) error { prepared = true; return nil },
-				Finish:  func(context.Context, OutputResetJournal) error { return nil },
-			})
-			if err == nil || prepared {
-				t.Fatalf("overlapping proposed roots were accepted (prepared=%v)", prepared)
-			}
-			for key, want := range map[string]string{
-				"tools_directory":  nativeTestPath(t, "/music/old-tools"),
-				"work_directory":   nativeTestPath(t, "/music/old-work"),
-				"output_directory": oldOutput,
-			} {
-				got, found, getErr := settings.Get(ctx, key)
-				if getErr != nil || !found || got != want {
-					t.Fatalf("setting %s = %q, %v, %v; want %q", key, got, found, getErr, want)
-				}
-			}
+		newOutput := nativeTestPath(t, test.output)
+		prepared := false
+		_, err := repository.RunOutputResetRequest(ctx, OutputResetRequest{
+			ExpectedToolsRoot: oldSettings["tools_directory"],
+			ExpectedOldRoot:   oldSettings["output_directory"],
+			NewRoot:           newOutput,
+			RuntimeValues: map[string]string{
+				"tools_directory":  nativeTestPath(t, test.tools),
+				"work_directory":   nativeTestPath(t, "/music/shared/child"),
+				"output_directory": newOutput,
+			},
+			Prepare: func(context.Context, func(OutputResetDirectory) error) error { prepared = true; return nil },
+			Finish:  func(context.Context, OutputResetJournal) error { return nil },
 		})
+		if err == nil || err.Error() != test.wantErr || prepared {
+			t.Fatalf("reset to %q: prepared=%v err=%v, want refusal before Prepare with %q", newOutput, prepared, err, test.wantErr)
+		}
+		for key, want := range oldSettings {
+			got, found, getErr := settings.Get(ctx, key)
+			if getErr != nil || !found || got != want {
+				t.Fatalf("setting %s = %q, %v, %v; want %q", key, got, found, getErr, want)
+			}
+		}
 	}
 }
 

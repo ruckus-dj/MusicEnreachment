@@ -492,14 +492,8 @@ func validateOutputResetRoot(ctx context.Context, queryer interface {
 	if candidate, ok := runtimeValues["output_case_sensitive"]; ok {
 		caseSensitive = candidate != "false"
 	}
-	if err := validateRuntimeRootPair(toolsRoot, newRoot, caseSensitive); err != nil {
+	if err := validateOutputResetRoots(toolsRoot, workRoot, newRoot, caseSensitive); err != nil {
 		return err
-	}
-	if workRoot != "" && persistedPathsOverlap(workRoot, toolsRoot, caseSensitive) {
-		return fmt.Errorf("work directory overlaps with tools directory")
-	}
-	if workRoot != "" && persistedPathsOverlap(workRoot, newRoot, caseSensitive) {
-		return fmt.Errorf("output directory overlaps with work directory")
 	}
 
 	rows, err := queryer.QueryContext(ctx, "SELECT configured_path FROM source_root ORDER BY id")
@@ -575,6 +569,19 @@ func validateOutputResetRoot(ctx context.Context, queryer interface {
 	}
 	if err := rows.Close(); err != nil {
 		return fmt.Errorf("read active tools root moves: %w", err)
+	}
+	return nil
+}
+
+func validateOutputResetRoots(toolsRoot, workRoot, newRoot string, caseSensitive bool) error {
+	if err := validateRuntimeRootPair(toolsRoot, newRoot, caseSensitive); err != nil {
+		return err
+	}
+	if workRoot != "" && persistedPathsOverlap(workRoot, toolsRoot, caseSensitive) {
+		return fmt.Errorf("work directory overlaps with tools directory")
+	}
+	if workRoot != "" && persistedPathsOverlap(workRoot, newRoot, caseSensitive) {
+		return fmt.Errorf("output directory overlaps with work directory")
 	}
 	return nil
 }

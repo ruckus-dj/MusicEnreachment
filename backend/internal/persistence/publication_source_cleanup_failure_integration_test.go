@@ -36,11 +36,8 @@ func TestPublicationSourceCleanupFailureCommitsDiagnosticWithOperationPostgreSQL
 			facts: deliverydiagnostic.Facts{Reason: "filesystem_error", Stage: deliverydiagnostic.StageCleaningUp,
 				Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile, OSCode: 13},
 		},
-		{
-			name: "first leaf missing", stage: "finished", native: PublicationSourceCleanupNativeMissingLeaf, nativeErr: os.ErrNotExist,
-			facts: deliverydiagnostic.Facts{Reason: "inputs_changed", Stage: deliverydiagnostic.StageCleaningUp,
-				Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile, NextStep: deliverydiagnostic.NextCheckInputs},
-		},
+		// Missing and changed leaves produce the same proof and diagnostic.
+		// The completed-prefix test exercises a missing leaf after a removal.
 		{
 			name: "first leaf changed", stage: "finished", native: PublicationSourceCleanupNativeNotRemoved, nativeErr: sourcefs.ErrSourceChanged,
 			facts: deliverydiagnostic.Facts{Reason: "inputs_changed", Stage: deliverydiagnostic.StageCleaningUp,

@@ -208,16 +208,24 @@ func (repository *SetupManagerRepository) RemovePublicationSourceCleanupItem(
 	if !invoked && errors.Is(err, errStalePublicationSourceCleanupWrite) {
 		err = nil
 	}
-	if !invoked || native == PublicationSourceCleanupNativeMissingLeaf || native == PublicationSourceCleanupNativeNotRemoved {
-		// Transfer the process-local proof to the owner-return transaction.
-		// Neither a start surviving process loss nor a transaction error after
-		// native success can be treated as a no-mutation result.
-		return blocked, &PublicationSourceCleanupNoMutationProof{guard: guard, itemID: itemID, start: start}, err
+	if proof := cleanupNoMutationProof(guard, itemID, start, invoked, native); proof != nil {
+		return blocked, proof, err
 	}
 	if err != nil || !completed {
 		return blocked, nil, err
 	}
 	return PublicationSourceCleanupRemovalCompleted, nil, nil
+}
+
+// Only the synchronous call can prove that removal never happened. A
+// transaction error after native success cannot establish that fact.
+func cleanupNoMutationProof(guard PublicationSourceCleanupDeliveryGuard, itemID uuid.UUID, start time.Time,
+	invoked bool, native PublicationSourceCleanupNativeOutcome,
+) *PublicationSourceCleanupNoMutationProof {
+	if !invoked || native == PublicationSourceCleanupNativeMissingLeaf || native == PublicationSourceCleanupNativeNotRemoved {
+		return &PublicationSourceCleanupNoMutationProof{guard: guard, itemID: itemID, start: start}
+	}
+	return nil
 }
 
 const publicationSourceCleanupItemWriteWitnessSQL = `
