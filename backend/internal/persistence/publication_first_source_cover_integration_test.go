@@ -27,6 +27,7 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 	for _, scenario := range []struct {
 		name        string
 		fallback    bool
+		reenable    bool
 		manual      bool
 		afterUpdate bool
 		conflict    error
@@ -36,6 +37,7 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 		{name: "first front evidence after update", fallback: true, afterUpdate: true, conflict: ErrPublicationAlbumArtworkChanged},
 		{name: "new ranked candidate after update", afterUpdate: true, conflict: ErrPublicationAlbumArtworkChanged},
 		{name: "successful fallback leaves missing front unmaterialized", fallback: true},
+		{name: "provider re-enabled after update", fallback: true, reenable: true, afterUpdate: true, conflict: ErrPublicationAlbumArtworkChanged},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -86,7 +88,16 @@ func TestAutomaticFirstSourceCoverOptimisticPostgreSQL(t *testing.T) {
 				decision.EditionMBID = edition
 				decision.CandidateSetSHA256 = ReleaseCoverCandidateSetSHA256(nil)
 				change = func(ctx context.Context) error {
-					return NewLibraryRepository(db).MarkCoverArtArchiveFrontAbsent(ctx, edition.String())
+					return NewLibraryRepository(db).MarkCoverArtArchiveFrontAbsent(ctx, edition.String(), []string{"apple_music", "caa"})
+				}
+				if scenario.reenable {
+					decision.ProvidersDisabled = true
+					exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('media_provider_policy','{"covers":[]}')
+						ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+					change = func(ctx context.Context) error {
+						_, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value='{"covers":["caa"]}' WHERE setting_name='media_provider_policy'`)
+						return err
+					}
 				}
 			default:
 				exec(`INSERT INTO local_track(id,title) VALUES (?,'Track')`, track)

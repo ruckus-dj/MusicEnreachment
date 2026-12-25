@@ -105,8 +105,10 @@ func enqueueLibraryReleaseArtworkTx(ctx context.Context, tx bun.Tx, client River
 	var ready bool
 	if err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM cover_art_archive_release
-		WHERE release_mbid=? AND front_status IN ('present', 'absent') AND gallery_status='complete'
-	)`, mbid).Scan(ctx, &ready); err != nil {
+		WHERE release_mbid=? AND gallery_status='complete' AND (front_status='present' OR (
+			front_status='absent' AND front_error IS NULL AND front_absence_providers @> `+enabledCoverProvidersSQL+`
+			AND front_checked_at > now() - (? * interval '1 second')))
+	)`, mbid, int64(CoverArtArchiveFrontAbsentTTL/time.Second)).Scan(ctx, &ready); err != nil {
 		return fmt.Errorf("read edition artwork readiness: %w", err)
 	}
 	if !ready {

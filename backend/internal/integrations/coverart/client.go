@@ -68,6 +68,7 @@ type Image struct {
 	Back         bool
 	Types        []string
 	Comment      string
+	OriginalURL  string
 	ThumbnailURL string
 }
 
@@ -342,14 +343,15 @@ func (c *Client) ListImages(ctx context.Context, releaseMBID string) ([]Image, e
 		// Official thumbnails are always JPEG, including for PNG originals, and
 		// are addressed by a fixed, derived path. Upstream thumbnail URLs are
 		// never fetched or returned.
-		thumbnailURL := c.endpoint + "/release/" + strings.ToLower(releaseMBID) + "/" + id + "-250.jpg"
+		originalURL := c.endpoint + "/release/" + strings.ToLower(releaseMBID) + "/" + id
 		images = append(images, Image{
 			ID:           id,
 			Front:        entry.Front,
 			Back:         entry.Back,
 			Types:        append([]string(nil), entry.Types...),
 			Comment:      entry.Comment,
-			ThumbnailURL: thumbnailURL,
+			OriginalURL:  originalURL,
+			ThumbnailURL: originalURL + "-250.jpg",
 		})
 	}
 	return images, nil

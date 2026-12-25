@@ -45,7 +45,7 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, db *bun.DB, link
 			t.Fatal(err)
 		}
 	} else if linked {
-		if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, edition.String()); err != nil {
+		if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, edition.String(), []string{"apple_music", "caa"}); err != nil {
 			t.Fatal(err)
 		}
 	} else {
@@ -80,7 +80,7 @@ func testAutomaticFirstCoverRanksLateSavedSources(t *testing.T, db *bun.DB, link
 			t.Fatalf("coverless fallback missing durable warning: %+v %v", cover, err)
 		}
 		front, err := repository.ReadCoverArtArchiveRelease(ctx, edition.String())
-		if err != nil || front.FrontStatus != persistence.CoverArtArchiveUnchecked || front.FrontAbsenceVerified || front.FrontError == nil {
+		if err != nil || front.FrontStatus != persistence.CoverArtArchiveUnchecked || len(front.FrontAbsenceProviders) != 0 || front.FrontError == nil {
 			t.Fatalf("fallback changed provider evidence: %+v %v", front, err)
 		}
 	}

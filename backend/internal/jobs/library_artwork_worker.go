@@ -23,6 +23,7 @@ type libraryArtistPhotoResolver interface {
 }
 
 type libraryArtworkEditionProvider interface {
+	RefreshFront(context.Context, string) error
 	EnsureFront(context.Context, string) error
 	EnsureGallery(context.Context, string) error
 }
@@ -149,7 +150,7 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 	if job.Args.FrontOnly {
 		frontCtx, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 		defer cancel()
-		err := worker.artwork.EnsureFront(frontCtx, releaseMBID)
+		err := worker.artwork.RefreshFront(frontCtx, releaseMBID)
 		if ctx.Err() == nil {
 			if deferred := snoozeArtworkOriginalClaim(err); deferred != nil {
 				return deferred

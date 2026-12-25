@@ -16,10 +16,12 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
+	"github.com/ruckus/MusicEnreachment/backend/internal/mediacache"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
@@ -46,9 +48,7 @@ const (
 	maxWikidataCandidates = 2
 	maxAttributionRunes   = 512
 
-	// Apple Music is preferred when the exact artist has a direct, live page
-	// relationship. The candidate cap keeps a malformed relationship set from
-	// multiplying outbound downloads.
+	// Only direct, live Apple Music relationships are eligible.
 	maxAppleMusicCandidates = 2
 	// appleMusicArtistTimeout bounds one Apple attempt inside the service's
 	// 15-second resolution budget so Commons still has time to answer.
@@ -120,21 +120,17 @@ type DownloadedImage struct {
 	MIME string
 }
 
-// AppleMusicArtistDownloader fetches the artist portrait behind an exact Apple
-// Music artist page URL. Implementations may not search by name or follow an
-// unrelated page.
-type AppleMusicArtistDownloader interface {
-	DownloadArtist(context.Context, string) (applemusic.Image, error)
-}
+var _ domain.ArtistImageProvider[[]musicbrainz.ArtistURLRelation] = (*Resolver)(nil)
 
-// Resolver resolves exact MusicBrainz artist IDs to provider photographs. It
-// performs no caching; callers own any cache or persistence layer.
+// Resolver uses only live relationships on the exact MusicBrainz artist.
 type Resolver struct {
 	client           *http.Client
 	commonsEndpoint  string
 	wikidataEndpoint string
 	testHosts        map[string]bool
-	appleMusic       AppleMusicArtistDownloader
+	appleMusic       domain.ArtistImageProvider[string]
+	findApple        func(context.Context, string, domain.CatalogMode) ([]domain.ArtistImage, error)
+	findCommons      func(context.Context, []musicbrainz.ArtistURLRelation, domain.CatalogMode) ([]domain.ArtistImage, error)
 	// appleMusicTimeout is a field so tests can shorten the bounded attempt.
 	appleMusicTimeout time.Duration
 }
@@ -146,10 +142,17 @@ func NewResolver(client *http.Client) *Resolver {
 	return newResolver(client, commonsAPIEndpoint, wikidataAPIEndpoint)
 }
 
-// WithAppleMusic enables the Apple Music priority path. A nil downloader keeps
-// the existing Wikimedia-only behavior.
-func (r *Resolver) WithAppleMusic(downloader AppleMusicArtistDownloader) *Resolver {
+// WithAppleMusic enables lookup by exact artist page.
+func (r *Resolver) WithAppleMusic(downloader domain.ArtistImageProvider[string]) *Resolver {
 	r.appleMusic = downloader
+	return r
+}
+
+func (r *Resolver) WithMediaCache(cache *mediacache.Cache) *Resolver {
+	if r.appleMusic != nil {
+		r.findApple = mediacache.Bind(cache, "artist_images", "apple_music", r.appleMusic.FindArtistImages)
+	}
+	r.findCommons = mediacache.Bind(cache, "artist_images", "wikimedia", r.FindArtistImages)
 	return r
 }
 
@@ -183,35 +186,62 @@ func newResolver(client *http.Client, commonsEndpoint, wikidataEndpoint string, 
 	return resolver
 }
 
-// Resolve returns the photo for an exact MusicBrainz artist MBID. It looks up
-// the artist's URL relationships once and delegates to ResolveRelations so a
-// failed Apple Music attempt can fall back to Commons without a second lookup.
-func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, mbid string) (*Photo, error) {
-	if provider == nil {
-		return nil, errors.New("artist photo provider is unavailable")
+// FindAppleArtistImages and FindCommonsArtistImages return metadata only.
+// Neither needs a MusicBrainz lookup, including on a cache-only miss.
+func (r *Resolver) FindAppleArtistImages(ctx context.Context, page string, mode domain.CatalogMode) ([]domain.ArtistImage, error) {
+	if r.findApple != nil {
+		return r.findApple(ctx, page, mode)
 	}
-	relations, err := provider.LookupArtistURLRelations(ctx, mbid)
-	if err != nil {
-		return nil, err
+	if mode == domain.CacheOnly {
+		return nil, mediacache.ErrMiss
 	}
-	return r.ResolveRelations(ctx, relations)
+	if r.appleMusic == nil {
+		return nil, mediacache.ErrDisabled
+	}
+	return r.appleMusic.FindArtistImages(ctx, page)
 }
 
-// ResolveRelations applies the provider precedence to already-fetched exact
-// artist URL relationships. A live direct Apple Music artist page is preferred;
-// any missing or unusable Apple result falls back to the existing Commons path.
-// It returns nil, nil when no acceptable photo exists.
-func (r *Resolver) ResolveRelations(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
-	if photo := r.appleMusicPhoto(ctx, relations); photo != nil {
-		return photo, nil
+func (r *Resolver) FindCommonsArtistImages(ctx context.Context, relations []musicbrainz.ArtistURLRelation, mode domain.CatalogMode) ([]domain.ArtistImage, error) {
+	if r.findCommons != nil {
+		return r.findCommons(ctx, relations, mode)
 	}
-	return r.wikimediaPhoto(ctx, relations)
+	if mode == domain.CacheOnly {
+		return nil, mediacache.ErrMiss
+	}
+	return r.FindArtistImages(ctx, relations)
 }
 
-func (r *Resolver) wikimediaPhoto(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
+// ResolveProvider selects one provider for a single ordered service attempt.
+func (r *Resolver) ResolveProvider(ctx context.Context, relations []musicbrainz.ArtistURLRelation, code string) (*Photo, error) {
+	switch code {
+	case "apple_music":
+		return r.appleMusicPhoto(ctx, relations)
+	case "wikimedia":
+		images, err := r.FindCommonsArtistImages(ctx, relations, domain.Default)
+		if err != nil || len(images) == 0 {
+			return nil, err
+		}
+		image := images[0]
+		url := image.ThumbnailURL
+		if url == "" {
+			url = image.OriginalURL
+		}
+		return &Photo{
+			ImageURL: url, OriginalURL: image.OriginalURL, SourceURL: image.SourceURL,
+			Author: image.Author, License: image.License, LicenseURL: image.LicenseURL,
+		}, nil
+	default:
+		return nil, errors.New("unknown artist image provider")
+	}
+}
+
+func (r *Resolver) FindArtistImages(ctx context.Context, relations []musicbrainz.ArtistURLRelation) ([]domain.ArtistImage, error) {
 	var fileTitles []string
 	wikidataID := ""
 	for _, relation := range relations {
+		if relation.Ended {
+			continue
+		}
 		switch strings.ToLower(strings.TrimSpace(relation.Type)) {
 		case "image":
 			if len(fileTitles) < maxExplicitCandidates {
@@ -227,17 +257,22 @@ func (r *Resolver) wikimediaPhoto(ctx context.Context, relations []musicbrainz.A
 			}
 		}
 	}
+	images := make([]domain.ArtistImage, 0, len(fileTitles))
 	for _, title := range fileTitles {
-		photo, err := r.commonsPhoto(ctx, title)
+		image, err := r.commonsPhoto(ctx, title)
 		if err != nil {
+			// A failed additional candidate cannot invalidate a verified portrait.
+			if len(images) != 0 && ctx.Err() == nil {
+				return images, nil
+			}
 			return nil, err
 		}
-		if photo != nil {
-			return photo, nil
+		if image != nil {
+			images = append(images, *image)
 		}
 	}
-	if wikidataID == "" {
-		return nil, nil
+	if len(images) != 0 || wikidataID == "" {
+		return images, nil
 	}
 	filenames, err := r.wikidataImageFilenames(ctx, wikidataID)
 	if err != nil {
@@ -253,46 +288,42 @@ func (r *Resolver) wikimediaPhoto(ctx context.Context, relations []musicbrainz.A
 			return nil, err
 		}
 		if photo != nil {
-			return photo, nil
+			return []domain.ArtistImage{*photo}, nil
 		}
 	}
-	return nil, nil
+	return images, nil
 }
 
-// appleMusicPhoto tries only exact, direct, live artist page relationships.
-// Ended relationships are ignored, matching the exact release artwork rule.
-// The attempt gets its own short deadline so an unresponsive Apple page cannot
-// consume the Commons fallback's share of the resolution budget. Every failure
-// is deliberately treated as absence so Wikimedia remains available.
-func (r *Resolver) appleMusicPhoto(ctx context.Context, relations []musicbrainz.ArtistURLRelation) *Photo {
+// Bound the entire Apple attempt so the next provider still has time.
+func (r *Resolver) appleMusicPhoto(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
 	if r.appleMusic == nil {
-		return nil
+		return nil, nil
 	}
-	candidates := appleMusicArtistURLs(relations)
-	if len(candidates) == 0 {
-		return nil
-	}
-	timeout := r.appleMusicTimeout
-	if timeout <= 0 {
-		timeout = appleMusicArtistTimeout
-	}
-	appleCtx, cancel := context.WithTimeout(ctx, timeout)
+	appleCtx, cancel := context.WithTimeout(ctx, r.appleMusicTimeout)
 	defer cancel()
-	for _, pageURL := range candidates {
-		image, err := r.appleMusic.DownloadArtist(appleCtx, pageURL)
+	var failure error
+	for _, pageURL := range appleMusicArtistURLs(relations) {
+		images, err := r.FindAppleArtistImages(appleCtx, pageURL, domain.Default)
 		if err != nil {
-			if appleCtx.Err() != nil {
-				return nil
+			failure = err
+			continue
+		}
+		for _, candidate := range images {
+			image, err := r.appleMusic.DownloadArtistImage(appleCtx, candidate)
+			if err != nil {
+				if !errors.Is(err, applemusic.ErrArtworkNotFound) {
+					failure = err
+				}
+				continue
 			}
-			continue
+			photo, err := appleMusicArtistPhoto(pageURL, image)
+			if err == nil {
+				return photo, nil
+			}
+			failure = err
 		}
-		photo, err := appleMusicArtistPhoto(pageURL, image)
-		if err != nil {
-			continue
-		}
-		return photo
 	}
-	return nil
+	return nil, failure
 }
 
 func appleMusicArtistURLs(relations []musicbrainz.ArtistURLRelation) []string {
@@ -362,6 +393,17 @@ func appleMusicArtistURL(raw string) (string, bool) {
 type Image struct {
 	Data []byte
 	MIME string
+}
+
+func (r *Resolver) DownloadArtistImage(ctx context.Context, image domain.ArtistImage) (domain.ImageData, error) {
+	var result Image
+	var err error
+	if image.OriginalURL != "" {
+		result, err = r.DownloadOriginal(ctx, image.OriginalURL)
+	} else {
+		result, err = r.DownloadImage(ctx, image.ThumbnailURL)
+	}
+	return domain.ImageData{Data: result.Data, MIME: result.MIME}, err
 }
 
 // MaxOriginalBytes bounds full-resolution Commons original downloads. Sixteen
@@ -519,7 +561,7 @@ func (r *Resolver) allowedOriginalURL(raw string) (*url.URL, bool) {
 	return value, true
 }
 
-func (r *Resolver) commonsPhoto(ctx context.Context, fileTitle string) (*Photo, error) {
+func (r *Resolver) commonsPhoto(ctx context.Context, fileTitle string) (*domain.ArtistImage, error) {
 	title, ok := normalizeFileTitle(fileTitle)
 	if !ok {
 		return nil, errors.New("invalid wikimedia commons file title")
@@ -554,7 +596,7 @@ func (r *Resolver) commonsPhoto(ctx context.Context, fileTitle string) (*Photo, 
 	return photoFromCommons(page.ImageInfo[0])
 }
 
-func photoFromCommons(info commonsImageInfo) (*Photo, error) {
+func photoFromCommons(info commonsImageInfo) (*domain.ArtistImage, error) {
 	mime := strings.ToLower(strings.TrimSpace(info.MIME))
 	if !rasterMIMEs[mime] {
 		return nil, nil
@@ -584,13 +626,19 @@ func photoFromCommons(info commonsImageInfo) (*Photo, error) {
 	if attributionRequired(info.ExtMetadata) && author == "" {
 		return nil, nil
 	}
-	return &Photo{
-		ImageURL:    imageURL,
-		OriginalURL: originalURL,
-		SourceURL:   sourceURL,
-		Author:      author,
-		License:     license,
-		LicenseURL:  normalizeLicenseURL(metadataString(info.ExtMetadata, "LicenseUrl")),
+	if imageURL == originalURL {
+		imageURL = ""
+	}
+	return &domain.ArtistImage{
+		Purpose: "photo",
+		Image: domain.Image{
+			OriginalURL: originalURL, ThumbnailURL: imageURL,
+			Width: info.Width, Height: info.Height, SizeBytes: info.Size, Format: strings.TrimPrefix(mime, "image/"),
+		},
+		SourceURL:  sourceURL,
+		Author:     author,
+		License:    license,
+		LicenseURL: normalizeLicenseURL(metadataString(info.ExtMetadata, "LicenseUrl")),
 	}, nil
 }
 
@@ -1101,6 +1149,7 @@ type commonsPage struct {
 }
 
 type commonsImageInfo struct {
+	Size           int64                    `json:"size"`
 	ThumbURL       string                   `json:"thumburl"`
 	URL            string                   `json:"url"`
 	DescriptionURL string                   `json:"descriptionurl"`

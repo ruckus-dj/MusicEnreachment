@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -205,15 +206,17 @@ type artistPhotoResolverFixture struct {
 	photos    []*LibraryArtistPhoto
 	errs      []error
 	calls     []string
+	codes     []string
 	active    int
 	maxActive int
 	delay     time.Duration
 	block     chan struct{}
 }
 
-func (fixture *artistPhotoResolverFixture) Resolve(ctx context.Context, _ []musicbrainz.ArtistURLRelation, mbid string) (*LibraryArtistPhoto, error) {
+func (fixture *artistPhotoResolverFixture) Resolve(ctx context.Context, _ []musicbrainz.ArtistURLRelation, mbid, code string) (*LibraryArtistPhoto, error) {
 	fixture.mu.Lock()
 	fixture.calls = append(fixture.calls, mbid)
+	fixture.codes = append(fixture.codes, code)
 	fixture.active++
 	if fixture.active > fixture.maxActive {
 		fixture.maxActive = fixture.active
@@ -1208,4 +1211,8 @@ func TestLibraryArtistPhotosImageRequiresArtistAndStoredData(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (*artistPhotoSettingsFixture) GetMediaPolicy(context.Context) (domain.MediaPolicy, error) {
+	return domain.MediaPolicy{ArtistImages: []string{"wikimedia"}}, nil
 }

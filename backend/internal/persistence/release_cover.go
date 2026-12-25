@@ -18,6 +18,7 @@ import (
 var ErrReleaseCoverConflict = errors.New("release cover authority changed")
 
 type ReleaseCover struct {
+	FallbackEdition    string `json:"-"`
 	ReleaseID          uuid.UUID
 	Revision           int64
 	Mode               string
@@ -94,12 +95,13 @@ func (repository *LibraryRepository) ReadSelectedReleaseCover(ctx context.Contex
 func readReleaseCover(ctx context.Context, database bun.IDB, releaseID uuid.UUID) (ReleaseCover, error) {
 	var result ReleaseCover
 	err := database.NewRaw(`SELECT release_id,revision,mode,selected_generation,selected_bytes,selected_mime,selected_sha256,selected_size,
-		pending_generation,pending_bytes,pending_mime,pending_sha256,pending_size,acquisition_owner,warning
+		pending_generation,pending_bytes,pending_mime,pending_sha256,pending_size,acquisition_owner,warning,
+		CASE WHEN automatic_source_cover->>'version'='2' THEN COALESCE(automatic_source_cover->>'edition_mbid','') ELSE '' END
 		FROM release_publication_cover WHERE release_id=?`, releaseID).
 		Scan(ctx, &result.ReleaseID, &result.Revision, &result.Mode, &result.SelectedGeneration, &result.SelectedBytes,
 			&result.SelectedMIME, &result.SelectedSHA256, &result.SelectedSize, &result.PendingGeneration,
 			&result.PendingBytes, &result.PendingMIME, &result.PendingSHA256, &result.PendingSize,
-			&result.AcquisitionOwner, &result.Warning)
+			&result.AcquisitionOwner, &result.Warning, &result.FallbackEdition)
 	if err == nil {
 		err = result.validate()
 	}

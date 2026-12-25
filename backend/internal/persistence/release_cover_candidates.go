@@ -27,6 +27,7 @@ type ReleaseCoverCandidate struct {
 // AutomaticSourceCoverDecision binds the selected original to the ranking
 // inputs for the exact edition. It carries no worker or admission identity.
 type AutomaticSourceCoverDecision struct {
+	ProvidersDisabled  bool      `json:"providers_disabled,omitempty"`
 	Version            int       `json:"version"`
 	EditionMBID        uuid.UUID `json:"edition_mbid"` // Nil UUID means unlinked; the witness belongs to this release row.
 	SelectedGeneration uuid.UUID `json:"selected_generation"`
@@ -34,7 +35,7 @@ type AutomaticSourceCoverDecision struct {
 	MetadataResultID   uuid.UUID `json:"metadata_result_id"`
 }
 
-// AutomaticSourceCoverProviderFallback records exhaustion, not a provider
+// AutomaticSourceCoverProviderFallback records disabled or exhausted providers, never a provider
 // answer. Version 2 also supports a witnessed empty saved-source selection.
 const AutomaticSourceCoverProviderFallback = 2
 

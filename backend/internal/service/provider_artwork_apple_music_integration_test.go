@@ -18,18 +18,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
-type releaseURLFixture func(context.Context, string) ([]musicbrainz.URLRelation, error)
-
-func (lookup releaseURLFixture) LookupReleaseURLRelations(ctx context.Context, mbid string) ([]musicbrainz.URLRelation, error) {
-	return lookup(ctx, mbid)
-}
-
-type appleMusicAlbumFixture func(context.Context, string) (applemusic.Image, error)
-
-func (download appleMusicAlbumFixture) DownloadAlbum(ctx context.Context, url string) (applemusic.Image, error) {
-	return download(ctx, url)
-}
-
 func TestProviderArtworkPrefersConfirmedAppleMusicAlbum(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigrated(t)
@@ -111,7 +99,7 @@ func TestProviderArtworkPrefersConfirmedAppleMusicAlbum(t *testing.T) {
 				if err := repository.LinkCoverArtArchiveFront(ctx, mbid, "1001", "image/png"); err != nil {
 					t.Fatal(err)
 				}
-				if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid); err != nil {
+				if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid, []string{"apple_music", "caa"}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -151,7 +139,7 @@ func TestProviderArtworkRequiresResolvedAppleCheckBeforeCachingAbsence(t *testin
 		t.Fatalf("cached legacy negative or provider outage accepted as absence: %v", err)
 	}
 	state, err := repository.ReadCoverArtArchiveRelease(ctx, mbid)
-	if err != nil || state.FrontAbsenceVerified || state.FrontError == nil {
+	if err != nil || len(state.FrontAbsenceProviders) != 0 || state.FrontError == nil {
 		t.Fatalf("unresolved provider check was certified: %+v, %v", state, err)
 	}
 	result = applemusic.ErrArtworkNotFound
@@ -159,7 +147,7 @@ func TestProviderArtworkRequiresResolvedAppleCheckBeforeCachingAbsence(t *testin
 		t.Fatal(err)
 	}
 	state, err = repository.ReadCoverArtArchiveRelease(ctx, mbid)
-	if err != nil || state.FrontStatus != persistence.CoverArtArchiveFrontAbsent || !state.FrontAbsenceVerified || state.FrontError != nil {
+	if err != nil || state.FrontStatus != persistence.CoverArtArchiveFrontAbsent || len(state.FrontAbsenceProviders) != 2 || state.FrontError != nil {
 		t.Fatalf("definitive absence not saved: %+v, %v", state, err)
 	}
 }

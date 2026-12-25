@@ -72,7 +72,7 @@ LEFT JOIN cover_art_archive_image image ON image.release_mbid=front.release_mbid
 	AND image.image_id=front.front_image_id AND image.original_mime=front.front_image_mime
 CROSS JOIN LATERAL (
 	SELECT issue.edition_id='00000000-0000-0000-0000-000000000000' OR (
-		front.front_status='` + CoverArtArchiveFrontAbsent + `' AND front.front_absence_verified AND front.front_error IS NULL
+		front.front_status='` + CoverArtArchiveFrontAbsent + `' AND front.front_absence_providers @> ` + enabledCoverProvidersSQL + ` AND front.front_error IS NULL
 		AND front.front_checked_at > now() - interval '168 hours'
 	) AS no_provider_front
 ) evidence

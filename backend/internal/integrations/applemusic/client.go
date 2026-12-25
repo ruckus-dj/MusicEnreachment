@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/providerpool"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
@@ -53,11 +54,10 @@ const (
 
 // Image is one downloaded Apple Music artwork rendition. SourceURL is the
 // final HTTPS Apple CDN URL used for the bytes, not the MusicBrainz page URL.
-type Image struct {
-	Data      []byte
-	MIME      string
-	SourceURL string
-}
+type Image = domain.ImageData
+
+var _ domain.CoverProvider[Image] = (*Client)(nil)
+var _ domain.ArtistImageProvider[string] = (*Client)(nil)
 
 // Client downloads public Apple Music artwork. It is safe for concurrent use
 // when the caller's underlying http.Client is safe for concurrent use.
@@ -79,33 +79,65 @@ func NewClient(client *http.Client) *Client {
 	return &Client{httpClient: client}
 }
 
-// DownloadAlbum downloads the square artwork for an exact album page URL.
-func (c *Client) DownloadAlbum(ctx context.Context, pageURL string) (Image, error) {
-	return c.download(ctx, pageURL, AlbumPage)
-}
-
-// DownloadArtist downloads the portrait for an exact artist page URL.
-func (c *Client) DownloadArtist(ctx context.Context, pageURL string) (Image, error) {
-	return c.download(ctx, pageURL, ArtistPage)
-}
-
-func (c *Client) download(ctx context.Context, rawURL string, want PageKind) (Image, error) {
+func (c *Client) findArtwork(ctx context.Context, rawURL string, want PageKind) (artworkCandidate, error) {
 	if err := ctx.Err(); err != nil {
-		return Image{}, err
+		return artworkCandidate{}, err
 	}
 	page, ok := ParsePageURL(rawURL)
 	if !ok || page.Kind != want {
-		return Image{}, fmt.Errorf("invalid Apple Music %s URL", want)
+		return artworkCandidate{}, fmt.Errorf("invalid Apple Music %s URL", want)
 	}
 	document, err := c.fetchPage(ctx, page)
 	if err != nil {
-		return Image{}, err
+		return artworkCandidate{}, err
 	}
-	artwork, err := artworkFromPage(document, page)
+	return artworkFromPage(document, page)
+}
+
+func (art artworkCandidate) descriptor() domain.Image {
+	image := domain.Image{OriginalURL: art.URL, Width: art.MaxWidth, Height: art.MaxHeight}
+	if source, ok := parseArtworkURL(art.URL); ok {
+		switch strings.ToLower(pathpkg.Ext(source.Path)) {
+		case ".jpg", ".jpeg":
+			image.Format = "jpeg"
+		case ".png":
+			image.Format = "png"
+		}
+	}
+	return image
+}
+
+func (c *Client) FindCovers(ctx context.Context, pageURL string) ([]domain.Cover, error) {
+	art, err := c.findArtwork(ctx, pageURL, AlbumPage)
+	if errors.Is(err, ErrArtworkNotFound) {
+		return []domain.Cover{}, nil
+	}
 	if err != nil {
-		return Image{}, err
+		return nil, err
 	}
-	return c.fetchImage(ctx, artwork)
+	return []domain.Cover{{Image: art.descriptor(), ReleaseID: pageURL, Front: true, RequiresSquare: art.RequiresSquare, Types: []string{"Front"}}}, nil
+}
+
+func (c *Client) DownloadCover(ctx context.Context, cover domain.Cover) (Image, error) {
+	return c.fetchImage(ctx, artworkCandidate{
+		URL: cover.OriginalURL, MaxWidth: cover.Width, MaxHeight: cover.Height,
+		RequiresSquare: cover.RequiresSquare,
+	})
+}
+
+func (c *Client) FindArtistImages(ctx context.Context, pageURL string) ([]domain.ArtistImage, error) {
+	art, err := c.findArtwork(ctx, pageURL, ArtistPage)
+	if errors.Is(err, ErrArtworkNotFound) {
+		return []domain.ArtistImage{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return []domain.ArtistImage{{Image: art.descriptor(), SourceURL: pageURL, Purpose: "photo"}}, nil
+}
+
+func (c *Client) DownloadArtistImage(ctx context.Context, image domain.ArtistImage) (Image, error) {
+	return c.fetchImage(ctx, artworkCandidate{URL: image.OriginalURL, MaxWidth: image.Width, MaxHeight: image.Height})
 }
 
 func (page PageKind) String() string {
@@ -244,6 +276,10 @@ func artworkFromPage(document []byte, page Page) (artworkCandidate, error) {
 		}
 		if _, ok := parseArtworkURL(rendered); !ok {
 			return artworkCandidate{}, errors.New("apple music page artwork URL is not allowlisted")
+		}
+		if strings.Contains(template.URL, "{w}") {
+			size := renditionSize(page.Kind, maxWidth, maxHeight)
+			maxWidth, maxHeight = size, size
 		}
 		return artworkCandidate{URL: rendered, MaxWidth: maxWidth, MaxHeight: maxHeight}, nil
 	}

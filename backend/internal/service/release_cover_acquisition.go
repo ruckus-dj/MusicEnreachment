@@ -134,7 +134,9 @@ func (acquisition *ReleaseCoverAcquisition) ensure(ctx context.Context, releaseI
 		}
 		return fmt.Errorf("read automatic cover authority: %w", err)
 	}
-	if cover.Mode != "automatic" {
+	// A committed coverless fallback is also a selection. A later provider
+	// discovery remains available for explicit application to this edition.
+	if cover.Mode != "automatic" || expectedMBID != "" && cover.FallbackEdition == expectedMBID {
 		return nil
 	}
 	// An existing selected image already has authority. In particular, a manual

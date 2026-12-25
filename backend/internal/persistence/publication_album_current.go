@@ -432,7 +432,8 @@ const automaticFirstCoverFrontRows = `FROM cover_art_archive_release r LEFT JOIN
 
 func readAutomaticFirstCoverFront(ctx context.Context, db bun.IDB, editionID uuid.UUID) (automaticFirstCoverFront, error) {
 	var front automaticFirstCoverFront
-	err := db.NewRaw(`SELECT r.front_status,r.front_checked_at,r.front_error,r.front_absence_verified,`+
+	err := db.NewRaw(`SELECT r.front_status,r.front_checked_at,r.front_error,
+		COALESCE(r.front_absence_providers @> `+enabledCoverProvidersSQL+`, false) AS front_absence_verified,`+
 		automaticFirstCoverFrontDigest+` AS digest `+automaticFirstCoverFrontRows, editionID).Scan(ctx, &front)
 	if errors.Is(err, sql.ErrNoRows) {
 		return automaticFirstCoverFront{}, nil

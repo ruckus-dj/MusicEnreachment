@@ -71,7 +71,7 @@ func TestLibraryEditionArtworkExplicitFrontRetryDoesNotSelectOrApply(t *testing.
 	if err := worker.Work(t.Context(), job); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(fixture.calls, []string{"front"}) {
+	if len(fixture.calls) != 0 || !reflect.DeepEqual(fixture.refresh, []string{job.Args.ReleaseMBID}) {
 		t.Fatalf("explicit front retry called %v, want only front", fixture.calls)
 	}
 }

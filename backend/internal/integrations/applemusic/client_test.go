@@ -153,7 +153,11 @@ func TestDownloadAlbumUsesTargetStructuredTemplate(t *testing.T) {
 		}
 	})})
 
-	image, err := client.DownloadAlbum(t.Context(), pageURL)
+	covers, err := client.FindCovers(t.Context(), pageURL)
+	if err != nil || len(covers) != 1 || covers[0].OriginalURL != sourceURL || imageRequests != 0 {
+		t.Fatalf("listing = %+v, downloads = %d, error = %v", covers, imageRequests, err)
+	}
+	image, err := client.DownloadCover(t.Context(), covers[0])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -797,4 +801,26 @@ func TestLiveAppleMusicArtwork(t *testing.T) {
 	if artist.MIME != "image/png" || artistConfig.Width != 2048 || artistConfig.Height != 2048 {
 		t.Fatalf("live artist = %s %dx%d", artist.MIME, artistConfig.Width, artistConfig.Height)
 	}
+}
+
+func (c *Client) DownloadAlbum(ctx context.Context, pageURL string) (Image, error) {
+	covers, err := c.FindCovers(ctx, pageURL)
+	if err != nil {
+		return Image{}, err
+	}
+	if len(covers) == 0 {
+		return Image{}, ErrArtworkNotFound
+	}
+	return c.DownloadCover(ctx, covers[0])
+}
+
+func (c *Client) DownloadArtist(ctx context.Context, pageURL string) (Image, error) {
+	images, err := c.FindArtistImages(ctx, pageURL)
+	if err != nil {
+		return Image{}, err
+	}
+	if len(images) == 0 {
+		return Image{}, ErrArtworkNotFound
+	}
+	return c.DownloadArtistImage(ctx, images[0])
 }

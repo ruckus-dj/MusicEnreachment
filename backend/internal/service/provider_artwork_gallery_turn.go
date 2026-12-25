@@ -79,6 +79,9 @@ func (service *ProviderArtwork) EnsureEditionGalleryTurn(
 	attempts EditionArtworkFrontAttempts,
 	execution persistence.ReleaseArtworkExecution,
 ) error {
+	if enabled, err := service.archiveEnabled(ctx); err != nil || !enabled {
+		return err
+	}
 	mbid, err := artworkReleaseID(mbid)
 	if err != nil {
 		return err
@@ -154,9 +157,8 @@ func (service *ProviderArtwork) EnsureEditionGalleryRetryTurn(
 	}
 	ctx, cancel := artworkOriginalWorkContext(ctx)
 	defer cancel()
-	// The repository reads the exact local owner from the immutable River
-	// args. Unlike the ordinary edition-wide path, temporary ineligibility
-	// is a wait to commit, not a reason to complete the delivery.
+	// The repository checks CAA policy and the exact local owner together.
+	// Commit the wait even when CAA is disabled so River retains the batch.
 	turn, err := store.ReadReleaseArtworkTurn(ctx, mbid, execution)
 	if err != nil {
 		return err
@@ -233,7 +235,7 @@ func (service *ProviderArtwork) downloadGalleryTurnOriginal(ctx context.Context,
 	options.ReserveOriginal = service.reserveArtworkOriginal(mbid, retryStore)
 
 	data, result, failure := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-		return service.checkArtworkOriginalReservation(client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options))
+		return service.checkArtworkOriginalReservation(downloadArchiveCover(ctx, client, mbid, imageID, destination, options))
 	})
 	if errors.Is(failure, persistence.ErrReleaseArtworkExecutionStale) ||
 		errors.Is(failure, persistence.ErrReleaseArtworkRetryIneligible) {

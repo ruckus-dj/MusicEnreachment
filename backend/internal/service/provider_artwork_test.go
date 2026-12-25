@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -401,7 +402,7 @@ func (store *providerArtworkStoreFixture) LinkCoverArtArchiveFront(ctx context.C
 	return store.SaveCoverArtArchiveFront(ctx, mbid, imageID, image.Data, *image.MIME)
 }
 
-func (store *providerArtworkStoreFixture) MarkCoverArtArchiveFrontAbsent(_ context.Context, mbid string) error {
+func (store *providerArtworkStoreFixture) MarkCoverArtArchiveFrontAbsent(_ context.Context, mbid string, providers []string) error {
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	store.markAbsentCalls = append(store.markAbsentCalls, mbid)
@@ -413,7 +414,7 @@ func (store *providerArtworkStoreFixture) MarkCoverArtArchiveFrontAbsent(_ conte
 	}
 	release := store.releaseLocked(mbid)
 	release.FrontStatus = persistence.CoverArtArchiveFrontAbsent
-	release.FrontAbsenceVerified = true
+	release.FrontAbsenceProviders = append([]string(nil), providers...)
 	release.FrontCheckedAt = &now
 	release.FrontError = nil
 	return nil
@@ -1211,6 +1212,11 @@ func TestProviderArtworkListImagesServesLocalCacheOnly(t *testing.T) {
 		if images != nil {
 			t.Fatalf("pending linked gallery returned images: %v", images)
 		}
+		service.policy = &imagePolicyFixture{policy: domain.MediaPolicy{Covers: []string{"apple_music"}}}
+		images, err = service.ListImages(ctx, mbid)
+		if err != nil || images == nil || len(images) != 0 {
+			t.Fatalf("disabled archive should return an empty local gallery: %+v, %v", images, err)
+		}
 		if calls := client.listCallCount(); calls != 0 {
 			t.Fatalf("pending ListImages queried provider %d times", calls)
 		}
@@ -1473,5 +1479,32 @@ func TestProviderArtworkGalleryFlightSharesOnlySubstantiveFailure(t *testing.T) 
 				}
 			})
 		})
+	}
+}
+
+type pausedGalleryRetryStore struct {
+	providerArtworkStore
+	providerArtworkGalleryRetryStore
+	committed bool
+}
+
+func (*pausedGalleryRetryStore) ReadReleaseArtworkTurn(context.Context, string, persistence.ReleaseArtworkExecution) (persistence.ReleaseArtworkTurn, error) {
+	return persistence.ReleaseArtworkTurn{Listed: true, WakeAfter: 30 * time.Second}, nil
+}
+
+func (store *pausedGalleryRetryStore) CommitReleaseArtworkTurn(_ context.Context, _ string, _ persistence.ReleaseArtworkExecution, imageID string) (persistence.ReleaseArtworkTurn, error) {
+	store.committed = imageID == ""
+	return persistence.ReleaseArtworkTurn{Listed: true, WakeAfter: 30 * time.Second}, nil
+}
+
+func TestDisabledArchiveKeepsAdmittedGalleryRetry(t *testing.T) {
+	store := &pausedGalleryRetryStore{}
+	client := newProviderArtworkClientFixture()
+	service := newProviderArtwork(store, client)
+	service.policy = &imagePolicyFixture{policy: domain.MediaPolicy{Covers: []string{"apple_music"}}}
+	err := service.EnsureEditionGalleryRetryTurn(t.Context(), uuid.NewString(), persistence.ReleaseArtworkExecution{JobID: 1})
+	wait, ok := err.(EditionArtworkGalleryContinuation)
+	if !ok || wait.WakeAfter <= 0 || !store.committed || client.imageCallCount()+client.listCallCount() != 0 {
+		t.Fatalf("disabled retry lost its handoff or contacted CAA: committed=%t, err=%v", store.committed, err)
 	}
 }

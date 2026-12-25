@@ -301,7 +301,7 @@ func TestCurrentAutomaticAlbumCoverUsesExactFrontPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	expectReady(false)
-	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, edition.String()); err != nil {
+	if err := library.MarkCoverArtArchiveFrontAbsent(ctx, edition.String(), []string{"apple_music", "caa"}); err != nil {
 		t.Fatal(err)
 	}
 	expectReady(true)

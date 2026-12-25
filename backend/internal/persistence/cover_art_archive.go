@@ -39,17 +39,17 @@ var ErrCoverArtArchiveImageNotFound = errors.New("cover art archive image not fo
 // contains entries from the latest fetched listing while GalleryStatus reports
 // whether that listing is fully downloaded and definitive.
 type CoverArtArchiveRelease struct {
-	ReleaseMBID          string
-	FrontStatus          string
-	FrontImageID         *string
-	FrontCheckedAt       *time.Time
-	FrontError           *string
-	FrontAbsenceVerified bool
-	GalleryStatus        string
-	GalleryListedAt      *time.Time
-	GalleryCheckedAt     *time.Time
-	GalleryError         *string
-	Images               []CoverArtArchiveImage
+	ReleaseMBID           string
+	FrontStatus           string
+	FrontImageID          *string
+	FrontCheckedAt        *time.Time
+	FrontError            *string
+	FrontAbsenceProviders []string
+	GalleryStatus         string
+	GalleryListedAt       *time.Time
+	GalleryCheckedAt      *time.Time
+	GalleryError          *string
+	Images                []CoverArtArchiveImage
 }
 
 // CoverArtArchiveImage is one image listing entry and, when read through
@@ -388,7 +388,7 @@ func writeLinkedCoverArtArchiveFront(ctx context.Context, tx bun.Tx, mbid, id, m
 		), linked AS (
 			UPDATE cover_art_archive_release r SET
 			front_status='present', front_image_id=o.image_id, front_image_mime=o.original_mime, front_data=NULL, front_mime=NULL,
-			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now()
+			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_providers=NULL, updated_at=now()
 			FROM original o WHERE r.release_mbid=o.release_mbid AND r.front_apple_music_url IS NULL
 			RETURNING 1
 		) SELECT EXISTS (SELECT 1 FROM original), (SELECT count(*) FROM linked)`, mbid, id, mime, digest).
@@ -444,27 +444,36 @@ func writeStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, d
 			front_status='present', front_image_id=NULL, front_image_mime=NULL,
 			front_data=EXCLUDED.front_data, front_mime=EXCLUDED.front_mime,
 			front_sha256=EXCLUDED.front_sha256, front_size_bytes=EXCLUDED.front_size_bytes,
-			front_checked_at=now(), front_error=NULL, front_absence_verified=false, updated_at=now(),
+			front_checked_at=now(), front_error=NULL, front_absence_providers=NULL, updated_at=now(),
 			front_apple_music_url=EXCLUDED.front_apple_music_url
 		WHERE cover_art_archive_release.front_apple_music_url IS NULL`,
 		mbid, data, mime, digest, size, appleMusicURL).Exec(ctx)
 }
 
-// MarkCoverArtArchiveFrontAbsent records a definitive provider absence. It
-// clears cached front bytes because the exact provider path answered 404.
-func (repository *LibraryRepository) MarkCoverArtArchiveFrontAbsent(ctx context.Context, releaseMBID string) error {
+// Containment is independent of priority. A newly enabled provider must
+// have answered before absence can authorize a publication.
+const enabledCoverProvidersSQL = `COALESCE(
+	(SELECT setting_value::jsonb->'covers' FROM app_setting WHERE setting_name='media_provider_policy'),
+	'["apple_music","caa"]'::jsonb)`
+
+// MarkCoverArtArchiveFrontAbsent records the providers actually checked,
+// even if settings changed while their requests were in flight.
+func (repository *LibraryRepository) MarkCoverArtArchiveFrontAbsent(ctx context.Context, releaseMBID string, providers []string) error {
+	if len(providers) == 0 {
+		return errors.New("front absence requires a checked provider")
+	}
 	mbid, err := canonicalCoverArtArchiveMBID(releaseMBID)
 	if err != nil {
 		return fmt.Errorf("mark cover art archive front absent: %w", err)
 	}
 	return repository.writeAutomaticFirstFront(ctx, mbid, func(tx bun.Tx) error {
 		_, err := tx.NewRaw(`INSERT INTO cover_art_archive_release
-		(release_mbid, front_status, front_checked_at, front_error, front_absence_verified)
-		VALUES (?, 'absent', now(), NULL, true)
+		(release_mbid, front_status, front_checked_at, front_error, front_absence_providers)
+		VALUES (?, 'absent', now(), NULL, ?::jsonb)
 		ON CONFLICT (release_mbid) DO UPDATE SET
 			front_status='absent', front_image_id=NULL, front_image_mime=NULL, front_data=NULL, front_mime=NULL,
-			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_verified=true, updated_at=now()
-			WHERE cover_art_archive_release.front_apple_music_url IS NULL`, mbid).Exec(ctx)
+			front_sha256=NULL, front_size_bytes=NULL, front_checked_at=now(), front_error=NULL, front_absence_providers=EXCLUDED.front_absence_providers, updated_at=now()
+			WHERE cover_art_archive_release.front_apple_music_url IS NULL`, mbid, string(mustJSON(providers))).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("mark cover art archive front absent: %w", err)
 		}
@@ -612,16 +621,22 @@ func (repository *LibraryRepository) ReadCoverArtArchiveRelease(ctx context.Cont
 		Images:        []CoverArtArchiveImage{},
 	}
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		err := tx.NewRaw(`SELECT front_status, front_image_id, front_checked_at, front_error, front_absence_verified,
+		var checked json.RawMessage
+		err := tx.NewRaw(`SELECT front_status, front_image_id, front_checked_at, front_error, front_absence_providers,
 			gallery_status, gallery_listed_at, gallery_checked_at, gallery_error
 			FROM cover_art_archive_release WHERE release_mbid=?`, mbid).
-			Scan(ctx, &result.FrontStatus, &result.FrontImageID, &result.FrontCheckedAt, &result.FrontError, &result.FrontAbsenceVerified,
+			Scan(ctx, &result.FrontStatus, &result.FrontImageID, &result.FrontCheckedAt, &result.FrontError, &checked,
 				&result.GalleryStatus, &result.GalleryListedAt, &result.GalleryCheckedAt, &result.GalleryError)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
+		}
+		if len(checked) != 0 {
+			if err := json.Unmarshal(checked, &result.FrontAbsenceProviders); err != nil {
+				return err
+			}
 		}
 		var rows []struct {
 			ID            string          `bun:"image_id"`
@@ -674,20 +689,20 @@ func (repository *LibraryRepository) ReadCoverArtArchiveFront(ctx context.Contex
 	err = repository.db.NewRaw(`SELECT r.front_status, r.front_image_id,
 		COALESCE(r.front_data, i.data), COALESCE(r.front_mime, i.mime),
 		COALESCE(r.front_sha256, i.sha256), COALESCE(r.front_size_bytes, i.size_bytes),
-		r.front_checked_at, r.front_error
+		r.front_checked_at, r.front_error,
+		r.front_status='present' OR COALESCE(r.front_absence_providers @> `+enabledCoverProvidersSQL+`, false)
 		FROM cover_art_archive_release r
 		LEFT JOIN cover_art_archive_image i
 			ON i.release_mbid=r.release_mbid AND i.image_id=r.front_image_id
 		WHERE r.release_mbid=?`, mbid).
 		Scan(ctx, &result.Status, &result.ImageID, &result.Data, &result.MIME, &result.SHA256,
-			&result.SizeBytes, &result.CheckedAt, &result.LastError)
+			&result.SizeBytes, &result.CheckedAt, &result.LastError, &result.Checked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, nil
 	}
 	if err != nil {
 		return CoverArtArchiveFront{}, fmt.Errorf("read cover art archive front: %w", err)
 	}
-	result.Checked = result.Status != CoverArtArchiveUnchecked
 	result.Found = result.Status == CoverArtArchiveFrontPresent
 	return result, validateCoverArtArchiveFront(result)
 }

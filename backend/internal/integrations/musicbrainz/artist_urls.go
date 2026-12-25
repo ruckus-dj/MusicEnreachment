@@ -22,18 +22,6 @@ type URLRelation struct {
 // ArtistURLRelation is one URL relationship attached to a MusicBrainz artist.
 type ArtistURLRelation = URLRelation
 
-// LookupArtistURLRelations returns the URL relationships for exactly id. It
-// uses the provider's configured endpoint and governed transport, so the
-// request shares the same public rate limit and self-hosted throttling as every
-// other provider operation.
-func (p *Provider) LookupArtistURLRelations(ctx context.Context, id string) ([]ArtistURLRelation, error) {
-	result, err := p.LookupArtist(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	return LookupURLRelations(result.Raw)
-}
-
 // LookupReleaseURLRelations returns relationships on the exact edition,
 // without expanding relationships on its release group.
 func (p *Provider) LookupReleaseURLRelations(ctx context.Context, id string) ([]URLRelation, error) {

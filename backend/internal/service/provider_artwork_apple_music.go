@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -16,16 +17,12 @@ type releaseArtworkURLReader interface {
 	LookupReleaseURLRelations(context.Context, string) ([]musicbrainz.URLRelation, error)
 }
 
-type appleMusicCoverDownloader interface {
-	DownloadAlbum(context.Context, string) (applemusic.Image, error)
-}
-
 type appleMusicFrontStore interface {
 	SaveAppleMusicReleaseFront(context.Context, string, string, []byte, string) error
 }
 
-// WithAppleMusic tries the exact edition's Apple Music artwork before CAA.
-func (service *ProviderArtwork) WithAppleMusic(releaseURLs releaseArtworkURLReader, downloader appleMusicCoverDownloader) *ProviderArtwork {
+// WithAppleMusic enables exact-edition Apple Music artwork.
+func (service *ProviderArtwork) WithAppleMusic(releaseURLs releaseArtworkURLReader, downloader domain.CoverProvider[domain.ImageData]) *ProviderArtwork {
 	service.releaseURLs = releaseURLs
 	service.appleMusic = downloader
 	return service
@@ -33,10 +30,10 @@ func (service *ProviderArtwork) WithAppleMusic(releaseURLs releaseArtworkURLRead
 
 // An unresolved check allows a real CAA front to win, but not a negative CAA
 // response to certify provider-wide absence.
-func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid string) (found bool, unresolved, writeErr error) {
+func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid string, mode domain.CatalogMode) (found bool, unresolved, writeErr error) {
 	store, ok := service.store.(appleMusicFrontStore)
 	if !ok || service.releaseURLs == nil || service.appleMusic == nil {
-		return false, nil, nil
+		return false, errors.New("cover lookup for Apple Music is unavailable"), nil
 	}
 
 	// Reserve the fallback's usual request budget even when MusicBrainz or
@@ -52,8 +49,16 @@ func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid 
 		if relation.Ended || !isAlbum {
 			continue
 		}
+		covers, err := service.FindCovers(lookupCtx, "apple_music", sourceURL, mode)
+		if err != nil {
+			unresolved = fmt.Errorf("list exact edition Apple Music artwork: %w", err)
+			continue
+		}
+		if len(covers) == 0 {
+			continue
+		}
 		data, result, err := service.download(lookupCtx, func(destination io.Writer) (coverart.Result, error) {
-			image, err := service.appleMusic.DownloadAlbum(lookupCtx, sourceURL)
+			image, err := service.appleMusic.DownloadCover(lookupCtx, covers[0])
 			if err != nil {
 				return coverart.Result{}, err
 			}

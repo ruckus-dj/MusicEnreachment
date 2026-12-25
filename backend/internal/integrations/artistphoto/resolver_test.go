@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
@@ -1420,8 +1421,12 @@ type appleMusicArtistFixture struct {
 	urls  []string
 }
 
-func (fixture *appleMusicArtistFixture) DownloadArtist(ctx context.Context, pageURL string) (applemusic.Image, error) {
-	fixture.urls = append(fixture.urls, pageURL)
+func (*appleMusicArtistFixture) FindArtistImages(_ context.Context, pageURL string) ([]domain.ArtistImage, error) {
+	return []domain.ArtistImage{{SourceURL: pageURL}}, nil
+}
+
+func (fixture *appleMusicArtistFixture) DownloadArtistImage(ctx context.Context, image domain.ArtistImage) (applemusic.Image, error) {
+	fixture.urls = append(fixture.urls, image.SourceURL)
 	if fixture.wait {
 		<-ctx.Done()
 		return applemusic.Image{}, ctx.Err()
@@ -1602,5 +1607,51 @@ func TestResolveRelationsFallsBackToCommonsWhenAppleMusicImageIsUnusable(t *test
 	}
 	if photo == nil || photo.SourceURL != testSourceURL {
 		t.Fatalf("photo = %+v, want the Commons fallback", photo)
+	}
+}
+
+// Resolve returns the photo for an exact MusicBrainz artist MBID. It looks up
+// the artist's URL relationships once and delegates to ResolveRelations so a
+// failed Apple Music attempt can fall back to Commons without a second lookup.
+func (r *Resolver) Resolve(ctx context.Context, provider *musicbrainz.Provider, mbid string) (*Photo, error) {
+	if provider == nil {
+		return nil, errors.New("artist photo provider is unavailable")
+	}
+	artist, err := provider.LookupArtist(ctx, mbid)
+	if err != nil {
+		return nil, err
+	}
+	relations, err := musicbrainz.LookupURLRelations(artist.Raw)
+	if err != nil {
+		return nil, err
+	}
+	return r.ResolveRelations(ctx, relations)
+}
+
+func (r *Resolver) ResolveRelations(ctx context.Context, relations []musicbrainz.ArtistURLRelation) (*Photo, error) {
+	if photo, _ := r.ResolveProvider(ctx, relations, "apple_music"); photo != nil {
+		return photo, nil
+	}
+	return r.ResolveProvider(ctx, relations, "wikimedia")
+}
+
+func TestCommonsKeepsFirstPortraitWhenSecondLookupFails(t *testing.T) {
+	api := newAPIStub(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("titles") == "File:Second.jpg" {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, commonsPayload(commonsFile{
+			Title: "File:Artist_photo.jpg", URL: testOriginalImageURL, Thumb: testImageURL,
+			Source: testSourceURL, MIME: "image/jpeg",
+			Metadata: map[string]any{"Artist": "Photographer", "LicenseShortName": "CC BY 4.0"},
+		}))
+	}, nil)
+	images, err := api.resolver().FindArtistImages(t.Context(), []musicbrainz.ArtistURLRelation{
+		{Type: "image", URL: testSourceURL},
+		{Type: "image", URL: "https://commons.wikimedia.org/wiki/File:Second.jpg"},
+	})
+	if err != nil || len(images) != 1 || images[0].OriginalURL != testOriginalImageURL || api.commonsCalls.Load() != 2 {
+		t.Fatalf("portraits = %+v, err = %v", images, err)
 	}
 }

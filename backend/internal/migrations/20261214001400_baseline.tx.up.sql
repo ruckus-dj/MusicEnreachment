@@ -156,7 +156,7 @@ CREATE TABLE public.cover_art_archive_release (
     front_size_bytes bigint,
     front_checked_at timestamp with time zone,
     front_error text,
-    front_absence_verified boolean DEFAULT false NOT NULL,
+    front_absence_providers jsonb CHECK (front_absence_providers IS NULL OR (front_status = 'absent' AND jsonb_typeof(front_absence_providers) = 'array' AND jsonb_array_length(front_absence_providers) > 0)),
     gallery_status text DEFAULT 'unchecked'::text NOT NULL,
     gallery_listed_at timestamp with time zone,
     gallery_checked_at timestamp with time zone,

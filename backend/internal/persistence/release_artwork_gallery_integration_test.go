@@ -424,7 +424,9 @@ func TestReleaseArtworkGalleryRetryParksForExactOwnerPostgreSQL(t *testing.T) {
 		name        string
 		selected    bool
 		moveBinding bool
+		disableCAA  bool
 	}{
+		{name: "CAA disabled before selection", disableCAA: true},
 		{name: "source detached before selection"},
 		{name: "source detached after selection", selected: true},
 		{name: "owner relinked after selection while another release has the edition", selected: true, moveBinding: true},
@@ -438,8 +440,25 @@ func TestReleaseArtworkGalleryRetryParksForExactOwnerPostgreSQL(t *testing.T) {
 			f.initialize(ordinary, "11")
 			f.exec(`INSERT INTO cover_art_original_request_budget(release_mbid,original_id,state)
 				VALUES (?,'11','exhausted')`, f.release)
-			accepted, err := f.repo.RetryReleaseArtworkGallery(ctx, f.client, local, f.mbid,
-				[]ReleaseArtworkRetryTarget{{"11", 1}})
+			targets := []ReleaseArtworkRetryTarget{{"11", 1}}
+			disable := func() {
+				f.exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('media_provider_policy','{"covers":["apple_music"]}')
+					ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+			}
+			enable := func() {
+				f.exec(`UPDATE app_setting SET setting_value='{"covers":["caa"]}' WHERE setting_name='media_provider_policy'`)
+			}
+			if scenario.disableCAA {
+				disable()
+				if gallery, err := f.repo.ReadReleaseArtworkGallery(ctx, local); err != nil || gallery.CanRetry {
+					t.Fatalf("disabled archive offered a retry: %+v, %v", gallery, err)
+				}
+				if got, err := f.repo.RetryReleaseArtworkGallery(ctx, f.client, local, f.mbid, targets); got != nil || !errors.Is(err, ErrReleaseArtworkGalleryConflict) {
+					t.Fatalf("disabled archive admitted a retry: %+v, %v", got, err)
+				}
+				enable()
+			}
+			accepted, err := f.repo.RetryReleaseArtworkGallery(ctx, f.client, local, f.mbid, targets)
 			if err != nil || !slices.Equal(accepted, []ReleaseArtworkRetryTarget{{"11", 2}}) {
 				t.Fatalf("admit exact batch: %+v, %v", accepted, err)
 			}
@@ -449,7 +468,10 @@ func TestReleaseArtworkGalleryRetryParksForExactOwnerPostgreSQL(t *testing.T) {
 				imageID = f.selectImage(batch, "11")
 			}
 			var restore func()
-			if scenario.moveBinding {
+			if scenario.disableCAA {
+				disable()
+				restore = enable
+			} else if scenario.moveBinding {
 				other, otherBinding := f.bindGalleryRelease(uuid.NewString(), true)
 				f.exec(`DELETE FROM provider_local_release WHERE local_release_id=?`, other)
 				f.exec(`UPDATE provider_local_release SET local_release_id=? WHERE local_release_id=?`, other, local)

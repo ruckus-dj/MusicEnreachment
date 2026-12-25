@@ -136,7 +136,7 @@ func (service *ProviderArtwork) acquireAutomaticFirstCover(ctx context.Context, 
 		return service.ensureSelectedCoverDerivative(ctx, releaseID)
 	}
 	if editionID == uuid.Nil {
-		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, false)
+		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, savedCoverDefault)
 	}
 	if !fallback {
 		if err := service.EnsureFront(coverart.WithFirstCoverPriority(ctx), mbid); err != nil {
@@ -147,16 +147,19 @@ func (service *ProviderArtwork) acquireAutomaticFirstCover(ctx context.Context, 
 	if err != nil {
 		return err
 	}
+	order, err := service.coverOrder(ctx)
+	if err != nil {
+		return err
+	}
 	switch front.Status {
 	case persistence.CoverArtArchiveFrontAbsent:
-		if front.Checked && front.LastError == nil && front.CheckedAt != nil && time.Now().Before(front.CheckedAt.Add(persistence.CoverArtArchiveFrontAbsentTTL)) {
-			evidence, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
-			if err != nil {
-				return err
-			}
-			if evidence.FrontAbsenceVerified {
-				return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, false)
-			}
+		evidence, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
+		if err != nil {
+			return err
+		}
+		if front.Checked && evidence.FrontStatus == persistence.CoverArtArchiveFrontAbsent &&
+			!shouldCheckProviderFront(evidence, order, time.Now()) {
+			return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, savedCoverDefault)
 		}
 	case persistence.CoverArtArchiveFrontPresent:
 		if front.MIME == nil || len(front.Data) == 0 {
@@ -164,8 +167,13 @@ func (service *ProviderArtwork) acquireAutomaticFirstCover(ctx context.Context, 
 		}
 		return service.selectAutomaticFirstProviderCover(ctx, releaseID, editionID, cover, front)
 	}
+	if len(order) == 0 {
+		// Commit readiness for this release only. The edition remains eligible
+		// for a real provider check as soon as a provider is enabled.
+		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, savedCoverProvidersDisabled)
+	}
 	if fallback {
-		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, true)
+		return service.acquireAutomaticFirstSavedCover(ctx, releaseID, editionID, cover, savedCoverRetriesExhausted)
 	}
 	return fmt.Errorf("%w: %w", ErrAutomaticFirstCoverProviderUnresolved, ErrProviderArtworkPending)
 }
@@ -188,7 +196,16 @@ func (service *ProviderArtwork) selectAutomaticFirstProviderCover(ctx context.Co
 	return writer.SelectAutomaticFirstCover(ctx, releaseID, editionID, cover.Revision, front.Data, *front.MIME)
 }
 
-func (service *ProviderArtwork) acquireAutomaticFirstSavedCover(ctx context.Context, releaseID, editionID uuid.UUID, cover persistence.ReleaseCover, fallback bool) error {
+type savedCoverReason uint8
+
+const (
+	savedCoverDefault savedCoverReason = iota
+	savedCoverRetriesExhausted
+	savedCoverProvidersDisabled
+)
+
+func (service *ProviderArtwork) acquireAutomaticFirstSavedCover(ctx context.Context, releaseID, editionID uuid.UUID, cover persistence.ReleaseCover, reason savedCoverReason) error {
+	fallback := reason != savedCoverDefault
 	store, ok := service.store.(interface {
 		ReadReleaseCoverCandidates(context.Context, uuid.UUID) (*persistence.ReleaseCoverCandidates, error)
 		SelectAutomaticFirstSourceCover(context.Context, uuid.UUID, uuid.UUID, int64, persistence.AutomaticSourceCoverDecision, []byte, string) error
@@ -229,6 +246,7 @@ func (service *ProviderArtwork) acquireAutomaticFirstSavedCover(ctx context.Cont
 	}
 	if fallback {
 		decision.Version = persistence.AutomaticSourceCoverProviderFallback
+		decision.ProvidersDisabled = reason == savedCoverProvidersDisabled
 	}
 	return store.SelectAutomaticFirstSourceCover(ctx, releaseID, editionID, cover.Revision, decision, ranked.Data, ranked.MIME)
 }

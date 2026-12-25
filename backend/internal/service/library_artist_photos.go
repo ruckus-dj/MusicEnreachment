@@ -77,7 +77,7 @@ type LibraryArtistPhotoResponse struct {
 // ArtistPhotoResolver resolves one MusicBrainz artist into a photo. A nil photo
 // with a nil error means the provider has no usable photo.
 type ArtistPhotoResolver interface {
-	Resolve(context.Context, []musicbrainz.ArtistURLRelation, string) (*LibraryArtistPhoto, error)
+	Resolve(context.Context, []musicbrainz.ArtistURLRelation, string, string) (*LibraryArtistPhoto, error)
 }
 
 // ArtistPhotoImageDownloader fetches the bounded provider thumbnail for an
@@ -109,6 +109,7 @@ type libraryArtistPhotoRepository interface {
 }
 
 type libraryArtistPhotoSettings interface {
+	imagePolicyReader
 	GetMusicBrainzConfig(context.Context) (settings.MusicBrainzConfig, error)
 }
 
@@ -424,7 +425,15 @@ func (service *LibraryArtistPhotos) resolve(ctx context.Context, config settings
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	key := config.Identity + "\x00" + mbid
+	policy, err := service.configuration.GetMediaPolicy(ctx)
+	if err != nil {
+		return libraryArtistPhotoResult{err: err}
+	}
+	order := policy.ArtistImages
+	if len(order) == 0 {
+		return libraryArtistPhotoResult{}
+	}
+	key := config.Identity + "\x00" + mbid + "\x00" + strings.Join(order, ",")
 	if result, ok := service.cache.get(key, service.now()); ok {
 		return result
 	}
@@ -454,7 +463,7 @@ func (service *LibraryArtistPhotos) resolve(ctx context.Context, config settings
 	service.cache.flights[key] = flight
 	service.cache.mu.Unlock()
 
-	result := service.load(ctx, config, mbid, key)
+	result := service.load(ctx, config, mbid, key, order)
 	service.cache.mu.Lock()
 	delete(service.cache.flights, key)
 	flight.result = result
@@ -463,7 +472,7 @@ func (service *LibraryArtistPhotos) resolve(ctx context.Context, config settings
 	return result
 }
 
-func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.MusicBrainzConfig, mbid, key string) libraryArtistPhotoResult {
+func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.MusicBrainzConfig, mbid, key string, order []string) libraryArtistPhotoResult {
 	select {
 	case service.slots <- struct{}{}:
 		defer func() { <-service.slots }()
@@ -476,42 +485,57 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 		return result
 	}
 	relations, err := service.providers.LookupArtistURLRelationsForConfig(ctx, config, mbid)
-	var photo *LibraryArtistPhoto
 	if err == nil {
-		photo, err = service.resolver.Resolve(ctx, relations, mbid)
+		var failure error
+		for i, code := range order {
+			if ctx.Err() != nil {
+				break
+			}
+			attempt := ctx
+			cancel := func() {}
+			if i+1 < len(order) {
+				if deadline, ok := ctx.Deadline(); ok {
+					attempt, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(order)-i))
+				}
+			}
+			photo, lookupErr := service.resolver.Resolve(attempt, relations, mbid, code)
+			photo = normalizedLibraryArtistPhoto(photo)
+			if lookupErr == nil {
+				lookupErr = attempt.Err()
+			}
+			if lookupErr == nil && photo != nil && (photo.ImageURL != "" || photo.OriginalURL != "") {
+				lookupErr = service.persist(attempt, config, mbid, photo)
+				if lookupErr == nil {
+					cancel()
+					photo.ProviderImage = nil
+					service.cache.put(key, photo, nil, service.now(), libraryArtistPhotoSuccessTTL)
+					return libraryArtistPhotoResult{photo: photo}
+				}
+				if errors.Is(lookupErr, errArtistPhotoSave) {
+					cancel()
+					failure = lookupErr
+					break
+				}
+			}
+			cancel()
+			failure = errors.Join(failure, lookupErr)
+		}
+		err = failure
 	}
-	now := service.now()
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		if cacheableArtistPhotoFailure(ctx) {
-			service.cache.put(key, nil, err, now, libraryArtistPhotoFailurePause)
+			service.cache.put(key, nil, err, service.now(), libraryArtistPhotoFailurePause)
 		}
 		return libraryArtistPhotoResult{err: err}
 	}
-	if errors.Is(context.Cause(ctx), context.DeadlineExceeded) {
-		timeoutErr := fmt.Errorf("resolve artist photo: %w", context.DeadlineExceeded)
-		service.cache.put(key, nil, timeoutErr, now, libraryArtistPhotoFailurePause)
-		return libraryArtistPhotoResult{err: timeoutErr}
-	}
-	if err := ctx.Err(); err != nil {
-		return libraryArtistPhotoResult{err: err}
-	}
-	if photo == nil || (strings.TrimSpace(photo.ImageURL) == "" && strings.TrimSpace(photo.OriginalURL) == "") {
-		service.cache.put(key, nil, nil, now, libraryArtistPhotoNoPhotoTTL)
-		return libraryArtistPhotoResult{}
-	}
-	normalized := normalizedLibraryArtistPhoto(photo)
-	if err := service.persist(ctx, config, mbid, normalized); err != nil {
-		if cacheableArtistPhotoFailure(ctx) {
-			service.cache.put(key, nil, err, now, libraryArtistPhotoFailurePause)
-		}
-		return libraryArtistPhotoResult{err: err}
-	}
-	// The provider bytes belong to the durable record and must not stay in the
-	// in-memory cache or in the API projection.
-	normalized.ProviderImage = nil
-	service.cache.put(key, normalized, nil, now, libraryArtistPhotoSuccessTTL)
-	return libraryArtistPhotoResult{photo: normalized}
+	service.cache.put(key, nil, nil, service.now(), libraryArtistPhotoNoPhotoTTL)
+	return libraryArtistPhotoResult{}
 }
+
+var errArtistPhotoSave = errors.New("save library artist photo")
 
 // persist records the exact original and a bounded local tile atomically with
 // the verified attribution. If only a provider thumbnail is available, it can
@@ -568,7 +592,7 @@ func (service *LibraryArtistPhotos) persist(ctx context.Context, config settings
 	record.ArtistMBID, record.Width, record.Height = artistMBID, width, height
 	record.FetchedAt = service.now()
 	if err := store.SaveLibraryArtistPhoto(ctx, record); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", errArtistPhotoSave, err)
 	}
 	photo.ImageURL = record.ImageURL
 	return nil

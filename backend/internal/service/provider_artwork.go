@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artwork"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -54,7 +55,7 @@ type providerArtworkStore interface {
 	ReadCoverArtArchiveImage(context.Context, string, string) (persistence.CoverArtArchiveImage, error)
 	SaveCoverArtArchiveFront(context.Context, string, string, []byte, string) error
 	LinkCoverArtArchiveFront(context.Context, string, string, string) error
-	MarkCoverArtArchiveFrontAbsent(context.Context, string) error
+	MarkCoverArtArchiveFrontAbsent(context.Context, string, []string) error
 	RecordCoverArtArchiveFrontError(context.Context, string, string) error
 	SaveCoverArtArchiveGalleryCandidates(context.Context, string, []persistence.CoverArtArchiveImage) error
 	SaveCoverArtArchiveImageData(context.Context, string, string, []byte, string, bool) error
@@ -81,6 +82,7 @@ type providerArtworkClient interface {
 // providerArtworkOptionsClient is the durable-progress-capable client. Narrow
 // fixtures and older fakes keep implementing providerArtworkClient only.
 type providerArtworkOptionsClient interface {
+	ListImages(context.Context, string) ([]coverart.Image, error)
 	DownloadFrontWithOptions(context.Context, string, io.Writer, coverart.Options) (coverart.Result, error)
 	DownloadImageWithOptions(context.Context, string, string, io.Writer, coverart.Options) (coverart.Result, error)
 }
@@ -114,11 +116,15 @@ type ProviderArtwork struct {
 	store       providerArtworkStore
 	originals   providerArtworkOriginalStore
 	client      providerArtworkClient
+	archive     coverart.Provider
 	acquisition *ReleaseCoverAcquisition
 	editions    releaseArtworkRequester
 	derivatives publicationCoverDerivativeEnsurer
 	releaseURLs releaseArtworkURLReader
-	appleMusic  appleMusicCoverDownloader
+	appleMusic  domain.CoverProvider[domain.ImageData]
+	policy      imagePolicyReader
+	findApple   func(context.Context, string, domain.CatalogMode) ([]domain.Cover, error)
+	findArchive func(context.Context, string, domain.CatalogMode) ([]domain.Cover, error)
 	transfers   chan struct{}
 	previews    chan struct{}
 	mu          sync.Mutex
@@ -129,6 +135,7 @@ type ProviderArtwork struct {
 
 func NewProviderArtwork(repository *persistence.LibraryRepository, client *coverart.Client, editions *ReleaseArtworkScheduler) *ProviderArtwork {
 	service := newProviderArtwork(repository, client)
+	service.archive = coverart.Provider{Client: client}
 	service.originals = repository
 	service.editions = editions
 	service.acquisition = NewReleaseCoverAcquisition(repository, NewReleaseCoverResolver(repository, service))
@@ -155,7 +162,7 @@ func (service *ProviderArtwork) WithPublicationCoverDerivatives(derivatives publ
 
 // EnsureFront stores the exact edition's original front or explicit absence.
 func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) error {
-	return service.ensureFront(ctx, mbid, nil)
+	return service.ensureFront(ctx, mbid, domain.Default, nil)
 }
 
 // EditionArtworkFrontAttempts carries proof only from the front phase of one
@@ -168,13 +175,17 @@ type EditionArtworkFrontAttempts struct {
 // phase. Waiters on another delivery's front receive no witness.
 func (service *ProviderArtwork) EnsureEditionFront(ctx context.Context, mbid string) (EditionArtworkFrontAttempts, error) {
 	var attempts EditionArtworkFrontAttempts
-	err := service.ensureFront(ctx, mbid, func(original coverart.CanonicalOriginal) {
+	err := service.ensureFront(ctx, mbid, domain.Default, func(original coverart.CanonicalOriginal) {
 		attempts.originals = append(attempts.originals, original)
 	})
 	return attempts, err
 }
 
-func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, observe func(coverart.CanonicalOriginal)) error {
+func (service *ProviderArtwork) RefreshFront(ctx context.Context, mbid string) error {
+	return service.ensureFront(ctx, mbid, domain.ForceRefresh, nil)
+}
+
+func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mode domain.CatalogMode, observe func(coverart.CanonicalOriginal)) error {
 	mbid, err := artworkReleaseID(mbid)
 	if err != nil {
 		return err
@@ -182,92 +193,112 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, ob
 	service.cleanupArtworkResumes(ctx)
 	return service.once(ctx, "front:"+mbid, func() error {
 		state, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
-		if err != nil || !shouldCheckProviderFront(state, time.Now()) {
+		if err != nil || state.FrontStatus == persistence.CoverArtArchiveFrontPresent {
 			return err
 		}
-		found, unresolved, writeErr := service.ensureAppleMusicFront(ctx, mbid)
-		if found || writeErr != nil {
-			return writeErr
-		}
-		if err := ctx.Err(); err != nil {
+		order, err := service.coverOrder(ctx)
+		if err != nil || len(order) == 0 || mode != domain.ForceRefresh && !shouldCheckProviderFront(state, order, time.Now()) {
 			return err
 		}
-		ctx, cancel := artworkOriginalWorkContext(ctx)
-		defer cancel()
-		data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
-			reuse := func(ctx context.Context, imageID, mime string) (bool, error) {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				err := service.store.LinkCoverArtArchiveFront(ctx, mbid, imageID, mime)
-				if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
-					return false, nil
-				}
-				return err == nil, err
-			}
-			return service.downloadFront(ctx, mbid, destination, reuse, observe)
-		})
-		if err == nil {
-			err = ctx.Err()
-		}
-		if err != nil {
-			if ctx.Err() == nil && result.OriginalRequest == nil && artworkOriginalAdmissionDenied(err) {
-				// Another worker can commit the front between our initial read
-				// and admission, even before a redirect proves a numbered image.
-				current, readErr := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
-				if readErr != nil {
-					return fmt.Errorf("reread cover art front cache after admission denial: %w", readErr)
-				}
-				if current.FrontStatus == persistence.CoverArtArchiveFrontPresent {
-					return nil
-				}
-			}
-			if errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy) ||
-				errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue) {
-				return err
-			}
-			if errors.Is(err, errArtworkOriginalNotApplied) {
-				return err
-			}
-			finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal), err)
-			if errors.Is(finishErr, errArtworkOriginalNotApplied) {
-				return errors.Join(err, finishErr)
-			}
-			if ctx.Err() == nil {
-				return errors.Join(err, finishErr, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "Cover Art Archive front download failed"))
-			}
-			return errors.Join(err, finishErr)
-		}
-		if !result.Found || result.Reused {
-			// A negative result or cache reuse doesn't authorize changing any
-			// checkpoint. Settle only a debit if one is still attached.
-			if err := service.finishArtworkDownloadFailure(ctx, mbid, nil, coverart.Result{OriginalRequest: result.OriginalRequest}, false, nil); err != nil {
-				return err
-			}
-			if result.Reused {
-				return nil
-			}
+		var unresolved error
+		for _, code := range order {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if unresolved != nil {
-				return errors.Join(unresolved, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "exact edition Apple Music artwork check failed"))
+			var found bool
+			var lookupErr error
+			switch code {
+			case "apple_music":
+				found, lookupErr, err = service.ensureAppleMusicFront(ctx, mbid, mode)
+			case "caa":
+				found, lookupErr, err = service.ensureArchiveFront(ctx, mbid, observe)
+			default:
+				return errors.New("unknown cover provider")
 			}
-			return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid)
+			unresolved = errors.Join(unresolved, lookupErr)
+			if err != nil || found {
+				return err
+			}
 		}
 		if err := ctx.Err(); err != nil {
-			return errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, err))
+			return err
 		}
-		return service.commitArtworkDownload(ctx, mbid, "", data, result)
+		if unresolved != nil {
+			return errors.Join(unresolved, service.store.RecordCoverArtArchiveFrontError(ctx, mbid, "provider front artwork check failed"))
+		}
+		return service.store.MarkCoverArtArchiveFrontAbsent(ctx, mbid, order)
 	})
 }
 
-func shouldCheckProviderFront(state persistence.CoverArtArchiveRelease, now time.Time) bool {
+func (service *ProviderArtwork) ensureArchiveFront(ctx context.Context, mbid string, observe func(coverart.CanonicalOriginal)) (found bool, unresolved, writeErr error) {
+	ctx, cancel := artworkOriginalWorkContext(ctx)
+	defer cancel()
+	data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
+		reuse := func(ctx context.Context, imageID, mime string) (bool, error) {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			err := service.store.LinkCoverArtArchiveFront(ctx, mbid, imageID, mime)
+			if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
+				return false, nil
+			}
+			return err == nil, err
+		}
+		return service.downloadFront(ctx, mbid, destination, reuse, observe)
+	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		if ctx.Err() == nil && result.OriginalRequest == nil && artworkOriginalAdmissionDenied(err) {
+			// Another worker can commit the front between our initial read
+			// and admission, even before a redirect proves a numbered image.
+			current, readErr := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
+			if readErr != nil {
+				return false, nil, fmt.Errorf("reread cover art front cache after admission denial: %w", readErr)
+			}
+			if current.FrontStatus == persistence.CoverArtArchiveFrontPresent {
+				return true, nil, nil
+			}
+		}
+		if errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy) ||
+			errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue) {
+			return false, nil, err
+		}
+		if errors.Is(err, errArtworkOriginalNotApplied) {
+			return false, nil, err
+		}
+		finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal), err)
+		if finishErr != nil || ctx.Err() != nil {
+			return false, nil, errors.Join(err, finishErr)
+		}
+		return false, err, nil
+	}
+	if !result.Found || result.Reused {
+		// A negative result or cache reuse doesn't authorize changing any
+		// checkpoint. Settle only a debit if one is still attached.
+		if err := service.finishArtworkDownloadFailure(ctx, mbid, nil, coverart.Result{OriginalRequest: result.OriginalRequest}, false, nil); err != nil {
+			return false, nil, err
+		}
+		return result.Reused, nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, nil, errors.Join(err, service.finishArtworkDownloadFailure(ctx, mbid, nil, result, false, err))
+	}
+	return true, nil, service.commitArtworkDownload(ctx, mbid, "", data, result)
+}
+
+func shouldCheckProviderFront(state persistence.CoverArtArchiveRelease, order []string, now time.Time) bool {
 	switch state.FrontStatus {
 	case persistence.CoverArtArchiveUnchecked:
 		return true
 	case persistence.CoverArtArchiveFrontAbsent:
-		return !state.FrontAbsenceVerified || state.FrontError != nil ||
+		for _, code := range order {
+			if !slices.Contains(state.FrontAbsenceProviders, code) {
+				return true
+			}
+		}
+		return len(state.FrontAbsenceProviders) == 0 || state.FrontError != nil ||
 			state.FrontCheckedAt == nil || !now.Before(state.FrontCheckedAt.Add(persistence.CoverArtArchiveFrontAbsentTTL))
 	default:
 		return false
@@ -283,6 +314,9 @@ func (service *ProviderArtwork) EnsureGallery(ctx context.Context, mbid string) 
 // EnsureEditionGallery defers originals already attempted by the front phase
 // of this delivery, but continues to download other gallery originals.
 func (service *ProviderArtwork) EnsureEditionGallery(ctx context.Context, mbid string, attempts EditionArtworkFrontAttempts) error {
+	if enabled, err := service.archiveEnabled(ctx); err != nil || !enabled {
+		return err
+	}
 	mbid, err := artworkReleaseID(mbid)
 	if err != nil {
 		return err
@@ -436,7 +470,7 @@ func (service *ProviderArtwork) listGalleryCandidates(ctx context.Context, mbid 
 	if err := service.takeTransfer(ctx); err != nil {
 		return nil, err
 	}
-	list, err := service.client.ListImages(ctx, mbid)
+	list, err := service.FindCovers(ctx, "caa", mbid, domain.Default)
 	<-service.transfers
 	if err != nil {
 		return nil, fmt.Errorf("read provider artwork gallery: %w", err)
@@ -471,14 +505,25 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 		if err != nil {
 			return err
 		}
-		if shouldCheckProviderFront(state, time.Now()) {
-			if service.editions == nil {
+		order, err := service.coverOrder(bounded)
+		if err != nil {
+			return err
+		}
+		if len(order) > 0 && shouldCheckProviderFront(state, order, time.Now()) {
+			cover, err := service.store.ReadReleaseCover(bounded, releaseID)
+			if err != nil {
+				return err
+			}
+			if service.editions != nil {
+				if err := service.editions.RequestEdition(bounded, mbid); err != nil {
+					return fmt.Errorf("request release artwork: %w", err)
+				}
+			} else if cover.FallbackEdition != mbid {
 				return errors.New("release artwork scheduler is unavailable")
 			}
-			if err := service.editions.RequestEdition(bounded, mbid); err != nil {
-				return fmt.Errorf("request release artwork: %w", err)
+			if cover.FallbackEdition != mbid {
+				return ErrProviderArtworkPending
 			}
-			return ErrProviderArtworkPending
 		}
 	}
 	current, stillLinked, err := service.store.ReadReleaseMusicBrainzReleaseID(bounded, releaseID)
@@ -504,7 +549,9 @@ func (service *ProviderArtwork) prepareForPublication(bounded context.Context, r
 			if cover.PendingGeneration != nil {
 				return ErrProviderArtworkPending
 			}
-			if state.FrontStatus == persistence.CoverArtArchiveFrontPresent {
+			// A later front is available for explicit application. It does not
+			// revoke a committed coverless selection for this exact edition.
+			if cover.FallbackEdition != mbid && state.FrontStatus == persistence.CoverArtArchiveFrontPresent {
 				front, err := service.store.ReadCoverArtArchiveFront(bounded, mbid)
 				if err != nil {
 					return err
@@ -534,6 +581,10 @@ func (service *ProviderArtwork) SelectEditionDefaults(ctx context.Context, relea
 	}
 	mbid, err := artworkReleaseID(releaseMBID)
 	if err != nil {
+		return err
+	}
+	order, err := service.coverOrder(ctx)
+	if err != nil || len(order) == 0 {
 		return err
 	}
 	reader, ok := service.store.(providerArtworkEditionReleaseReader)
@@ -626,6 +677,13 @@ func (service *ProviderArtwork) ListImages(ctx context.Context, mbid string) ([]
 		}}, result...)
 	}
 	if len(result) == 0 && state.GalleryStatus != persistence.CoverArtArchiveGalleryComplete {
+		enabled, err := service.archiveEnabled(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !enabled {
+			return result, nil
+		}
 		eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
 		if err != nil {
 			return nil, err
@@ -800,7 +858,7 @@ func (service *ProviderArtwork) downloadImage(
 ) (coverart.Result, error) {
 	options := service.galleryArtworkOptions(mbid, attempts)
 	if client, ok := service.client.(providerArtworkOptionsClient); ok {
-		return service.checkArtworkOriginalReservation(client.DownloadImageWithOptions(ctx, mbid, imageID, destination, options))
+		return service.checkArtworkOriginalReservation(downloadArchiveCover(ctx, client, mbid, imageID, destination, options))
 	}
 	if options.ReserveOriginal != nil {
 		return coverart.Result{}, errArtworkOriginalBudgetUnavailable

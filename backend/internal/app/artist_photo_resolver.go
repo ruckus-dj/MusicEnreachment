@@ -5,9 +5,11 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/artistphoto"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/mediacache"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -19,18 +21,14 @@ type libraryArtistPhotoResolver struct {
 }
 
 // newLibraryArtistPhotoResolver uses the shared Apple Music client so artist
-// portraits and release artwork obey the same transport. Pass nil to keep the
-// Wikimedia-only behavior.
-func newLibraryArtistPhotoResolver(appleMusic *applemusic.Client) service.ArtistPhotoResolver {
-	resolver := artistphoto.NewResolver(nil)
-	if appleMusic != nil {
-		resolver = resolver.WithAppleMusic(appleMusic)
-	}
+// portraits and release artwork obey the same transport.
+func newLibraryArtistPhotoResolver(appleMusic *applemusic.Client, cache *mediacache.Cache) service.ArtistPhotoResolver {
+	resolver := artistphoto.NewResolver(nil).WithAppleMusic(appleMusic).WithMediaCache(cache)
 	return libraryArtistPhotoResolver{resolver: resolver}
 }
 
-func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, relations []musicbrainz.ArtistURLRelation, _ string) (*service.LibraryArtistPhoto, error) {
-	photo, err := adapter.resolver.ResolveRelations(ctx, relations)
+func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, relations []musicbrainz.ArtistURLRelation, _ string, code string) (*service.LibraryArtistPhoto, error) {
+	photo, err := adapter.resolver.ResolveProvider(ctx, relations, code)
 	if err != nil || photo == nil {
 		return nil, err
 	}
@@ -51,7 +49,7 @@ func (adapter libraryArtistPhotoResolver) Resolve(ctx context.Context, relations
 }
 
 func (adapter libraryArtistPhotoResolver) DownloadImage(ctx context.Context, imageURL string) ([]byte, string, error) {
-	image, err := adapter.resolver.DownloadImage(ctx, imageURL)
+	image, err := adapter.resolver.DownloadArtistImage(ctx, domain.ArtistImage{Image: domain.Image{ThumbnailURL: imageURL}})
 	if err != nil {
 		return nil, "", err
 	}
@@ -59,7 +57,7 @@ func (adapter libraryArtistPhotoResolver) DownloadImage(ctx context.Context, ima
 }
 
 func (adapter libraryArtistPhotoResolver) DownloadOriginal(ctx context.Context, imageURL string) ([]byte, string, error) {
-	image, err := adapter.resolver.DownloadOriginal(ctx, imageURL)
+	image, err := adapter.resolver.DownloadArtistImage(ctx, domain.ArtistImage{Image: domain.Image{OriginalURL: imageURL}})
 	if errors.Is(err, artistphoto.ErrOriginalTooLarge) {
 		return nil, "", service.ErrArtistPhotoOriginalTooLarge
 	}

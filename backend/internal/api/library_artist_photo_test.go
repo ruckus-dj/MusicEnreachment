@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -65,7 +66,7 @@ type libraryArtistPhotoResolverFixture struct {
 	calls int
 }
 
-func (fixture *libraryArtistPhotoResolverFixture) Resolve(context.Context, []musicbrainz.ArtistURLRelation, string) (*service.LibraryArtistPhoto, error) {
+func (fixture *libraryArtistPhotoResolverFixture) Resolve(context.Context, []musicbrainz.ArtistURLRelation, string, string) (*service.LibraryArtistPhoto, error) {
 	fixture.calls++
 	return fixture.photo, fixture.err
 }
@@ -323,4 +324,8 @@ func TestLibraryArtistPhotoAPIImageErrors(t *testing.T) {
 	if recorder.Code != http.StatusServiceUnavailable {
 		t.Fatalf("nil service status = %d, want 503", recorder.Code)
 	}
+}
+
+func (*libraryArtistPhotoSettingsFixture) GetMediaPolicy(context.Context) (domain.MediaPolicy, error) {
+	return domain.MediaPolicy{ArtistImages: []string{"wikimedia"}}, nil
 }

@@ -132,7 +132,7 @@ func TestCoverArtArchiveCacheWithPostgreSQL(t *testing.T) {
 	if err != nil || front.Status != persistence.CoverArtArchiveFrontPresent || !bytes.Equal(front.Data, frontData) || front.LastError == nil {
 		t.Fatalf("front error erased usable bytes: %#v, %v", front, err)
 	}
-	if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid); err != nil {
+	if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid, []string{"apple_music", "caa"}); err != nil {
 		t.Fatal(err)
 	}
 	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
@@ -290,7 +290,7 @@ func TestCoverArtArchiveLinkedFrontWithPostgreSQL(t *testing.T) {
 	}
 
 	// Absence clears the pointer but leaves the verified original unlisted.
-	if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid); err != nil {
+	if err := repository.MarkCoverArtArchiveFrontAbsent(ctx, mbid, []string{"apple_music", "caa"}); err != nil {
 		t.Fatal(err)
 	}
 	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)

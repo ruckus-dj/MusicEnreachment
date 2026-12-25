@@ -41,7 +41,7 @@ func readAutomaticFirstSourceCoverDecision(ctx context.Context, db bun.IDB, rele
 	decision := wire.AutomaticSourceCoverDecision
 	if wire.EditionMBID == nil || !validSHA256(decision.CandidateSetSHA256) ||
 		decision.Version != 1 && decision.Version != AutomaticSourceCoverProviderFallback ||
-		decision.Version == 1 && decision.MetadataResultID == uuid.Nil ||
+		decision.Version == 1 && (decision.MetadataResultID == uuid.Nil || decision.ProvidersDisabled) ||
 		decision.Version == AutomaticSourceCoverProviderFallback && *wire.EditionMBID == uuid.Nil ||
 		(decision.MetadataResultID == uuid.Nil) != (decision.SelectedGeneration == uuid.Nil) {
 		return nil, nil
@@ -64,7 +64,7 @@ func automaticFirstSourceCoverMatches(decision AutomaticSourceCoverDecision, fac
 }
 
 func (write *releaseCoverMutation) guardSourceCoverFront(editionID uuid.UUID, fallback bool) {
-	const definitiveAbsence = `r.front_status=? AND r.front_absence_verified AND r.front_error IS NULL
+	const definitiveAbsence = `r.front_status=? AND r.front_absence_providers @> ` + enabledCoverProvidersSQL + ` AND r.front_error IS NULL
 		AND r.front_checked_at > statement_timestamp() - (? * interval '1 second')`
 	ttl := int64(CoverArtArchiveFrontAbsentTTL / time.Second)
 	if fallback {
@@ -92,13 +92,13 @@ func (write *releaseCoverMutation) guardCoverRankingFacts(facts []releaseCoverRa
 
 // SelectAutomaticFirstSourceCover commits the producer's ranked saved source
 // decision only if its exact candidate scope and edition binding still hold.
-// Linked editions require definitive front absence or an explicit exhausted
+// Linked editions require definitive front absence or an explicit
 // provider fallback. An empty decision clears only a witnessed automatic image.
 func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context.Context, releaseID, editionID uuid.UUID, revision int64, decision AutomaticSourceCoverDecision, data []byte, mime string) error {
 	empty := decision.MetadataResultID == uuid.Nil
 	fallback := decision.Version == AutomaticSourceCoverProviderFallback
 	if decision.EditionMBID != editionID || !validSHA256(decision.CandidateSetSHA256) ||
-		!fallback && decision.Version != 1 || fallback && editionID == uuid.Nil {
+		!fallback && (decision.Version != 1 || decision.ProvidersDisabled) || fallback && editionID == uuid.Nil {
 		return errors.New("automatic first source cover identity is incomplete")
 	}
 	if !empty {
@@ -122,6 +122,9 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 		}
 		if editionID != uuid.Nil {
 			write.guardSourceCoverFront(editionID, fallback)
+			if decision.ProvidersDisabled {
+				write.guard(ErrPublicationAlbumArtworkChanged, enabledCoverProvidersSQL+` = '[]'::jsonb`)
+			}
 			if err := write.check(ctx, revision); err != nil {
 				return err
 			}
@@ -132,7 +135,7 @@ func (repository *LibraryRepository) SelectAutomaticFirstSourceCover(ctx context
 		}
 		ownsSelection := cover.SelectedGeneration != nil && previous != nil && previous.SelectedGeneration == *cover.SelectedGeneration
 		var warning *string
-		if fallback {
+		if fallback && !decision.ProvidersDisabled {
 			text := AutomaticFirstCoverProviderWarning
 			warning = &text
 		}

@@ -287,7 +287,7 @@ func Run(ctx context.Context, config Config) error {
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
 	mediaCache := mediacache.New(providerCache, registry.GetMediaPolicy)
 	appleMusic := applemusic.NewClient(nil)
-	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFetch, newLibraryArtistPhotoResolver(appleMusic))
+	libraryArtistPhotos := service.NewLibraryArtistPhotos(libraryRepository, registry, providerFetch, newLibraryArtistPhotoResolver(appleMusic, mediaCache))
 	libraryRecordingSearch := service.NewLibraryRecordingSearch(providerFetch, setupManagerRepository, libraryRepository)
 	libraryReleaseDetails := service.NewLibraryReleaseDetails(libraryRepository)
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)
@@ -304,6 +304,7 @@ func Run(ctx context.Context, config Config) error {
 	releaseArtworkScheduler := service.NewReleaseArtworkScheduler(libraryRepository, riverSlot)
 	providerArtwork := service.NewProviderArtwork(libraryRepository, coverArtClient, releaseArtworkScheduler).
 		WithAppleMusic(providerFetch, appleMusic).
+		WithCoverPolicy(registry, mediaCache).
 		WithPublicationCoverDerivatives(coverDerivatives)
 	libraryReleaseCoverCandidates := service.NewReleaseCoverCandidates(libraryRepository, providerArtwork, libraryReleaseCovers)
 	libraryReleaseCoverGallery := service.NewReleaseCoverGallery(libraryRepository, riverSlot)

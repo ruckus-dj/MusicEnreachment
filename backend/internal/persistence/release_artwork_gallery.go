@@ -139,7 +139,7 @@ func (repository *LibraryRepository) ReadReleaseArtworkGallery(ctx context.Conte
 			gallery.State = "pending"
 		}
 		if retryable {
-			gallery.CanRetry, err = releaseArtworkGalleryHasSource(ctx, tx, releaseID, false)
+			gallery.CanRetry, err = releaseArtworkRetryEligible(ctx, tx, releaseID, false)
 		}
 		return err
 	})
@@ -149,10 +149,14 @@ func (repository *LibraryRepository) ReadReleaseArtworkGallery(ctx context.Conte
 	return gallery, nil
 }
 
-func releaseArtworkGalleryHasSource(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, lock bool) (bool, error) {
+// Share the policy predicate across the editor, admission and every retry
+// turn, including the reservation immediately before an original request.
+const galleryRetryEnabledSQL = enabledCoverProvidersSQL + ` @> '["caa"]'::jsonb`
+
+func releaseArtworkRetryEligible(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, lock bool) (bool, error) {
 	query := `SELECT 1 FROM release_track position
 		JOIN track_source association ON association.track_id=position.track_id
-		WHERE position.release_id=? LIMIT 1`
+		WHERE position.release_id=? AND ` + galleryRetryEnabledSQL + ` LIMIT 1`
 	if lock {
 		// Hold at least one exact qualifying source through admission, so it
 		// cannot concurrently be detached or moved to another release.
@@ -184,7 +188,7 @@ func lockReleaseArtworkRetryEligibility(ctx context.Context, tx bun.Tx, releaseI
 	if err != nil {
 		return err
 	}
-	eligible, err := releaseArtworkGalleryHasSource(ctx, tx, releaseID, true)
+	eligible, err := releaseArtworkRetryEligible(ctx, tx, releaseID, true)
 	if err != nil {
 		return err
 	}
@@ -234,15 +238,29 @@ func (repository *LibraryRepository) RetryReleaseArtworkGallery(ctx context.Cont
 			JOIN cover_art_archive_image i ON i.release_mbid=? AND i.image_id=target.image_id
 			WHERE b.release_mbid=i.release_mbid AND b.original_id=i.image_id
 				AND i.listed AND i.data IS NULL AND b.state='exhausted' AND b.epoch=target.epoch
+				AND `+galleryRetryEnabledSQL+`
 				AND b.epoch < ? AND (b.claim_expires_at IS NULL OR b.claim_expires_at <= clock_timestamp())
 			RETURNING i.image_id, b.epoch, i.position
 		) SELECT image_id, epoch FROM reset ORDER BY position, image_id`, string(payload), mbid, int64(math.MaxInt64)).
-			Scan(ctx, &accepted); err != nil || len(accepted) == 0 {
+			Scan(ctx, &accepted); err != nil {
 			return err
 		}
-		args := LibraryEditionArtworkArgs{ReleaseMBID: mbid, GalleryRetry: accepted, GalleryRetryReleaseID: &releaseID}
-		_, err = insertReleaseArtworkJobTx(ctx, tx, client, args, ReleaseArtworkInsertOpts(1))
-		return err
+		if len(accepted) > 0 {
+			args := LibraryEditionArtworkArgs{ReleaseMBID: mbid, GalleryRetry: accepted, GalleryRetryReleaseID: &releaseID}
+			if _, err := insertReleaseArtworkJobTx(ctx, tx, client, args, ReleaseArtworkInsertOpts(1)); err != nil {
+				return err
+			}
+		}
+		// A settings change during budget or River lock waits must roll back
+		// the new epoch and its delivery together.
+		var enabled bool
+		if err := tx.NewRaw(`SELECT `+galleryRetryEnabledSQL).Scan(ctx, &enabled); err != nil {
+			return err
+		}
+		if !enabled {
+			return ErrReleaseArtworkGalleryConflict
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("retry release artwork gallery: %w", err)

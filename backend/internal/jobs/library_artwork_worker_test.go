@@ -34,6 +34,7 @@ func (fixture *libraryArtworkPhotoFixture) ResolveBoundArtistPhoto(_ context.Con
 }
 
 type libraryArtworkProviderFixture struct {
+	refresh  []string
 	front    []string
 	gallery  []string
 	defaults []string
@@ -54,6 +55,11 @@ func (fixture *editionArtworkDeliveryFixture) EnsureEditionFront(_ context.Conte
 func (fixture *editionArtworkDeliveryFixture) EnsureEditionGallery(_ context.Context, mbid string, _ service.EditionArtworkFrontAttempts) error {
 	fixture.deliveryGallery = append(fixture.deliveryGallery, mbid)
 	return fixture.galleryErr
+}
+
+func (fixture *libraryArtworkProviderFixture) RefreshFront(_ context.Context, mbid string) error {
+	fixture.refresh = append(fixture.refresh, mbid)
+	return fixture.err
 }
 
 func (fixture *libraryArtworkProviderFixture) EnsureFront(_ context.Context, mbid string) error {
@@ -161,7 +167,7 @@ func TestLibraryEditionArtworkFrontRetryOnlyFillsCache(t *testing.T) {
 	if err := worker.Work(t.Context(), job); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(artwork.front, []string{mbid}) || len(artwork.gallery) != 0 || len(artwork.defaults) != 0 {
+	if !reflect.DeepEqual(artwork.refresh, []string{mbid}) || len(artwork.front)+len(artwork.gallery)+len(artwork.defaults) != 0 {
 		t.Fatalf("front retry changed artwork selection or gallery: %+v", artwork)
 	}
 }
