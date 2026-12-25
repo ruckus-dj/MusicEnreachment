@@ -27,22 +27,37 @@ type expenses struct {
 
 type comparisonReport struct {
 	expenses
-	ExcludedCosts                                  expenses
-	FailedReplayNanoseconds                        int64
-	Compared, NotComparable, ReplayErrors          int
-	Excluded                                       map[string]int
-	Artist, Fallback, Mixed, SplitAssignments      int
-	Applied, ApplyFailed, Published, PublishFailed int
+	ExcludedCosts                                        expenses
+	FailedReplayNanoseconds                              int64
+	Compared, NotComparable, ReplayErrors                int
+	Excluded                                             map[string]int
+	Artist, Fallback, Mixed, SplitAssignments            int
+	Applied, ApplyFailed, Published, PublishFailed       int
+	ControlFiles, Assigned, PublishKnown, PublishUnknown int
+	AssignmentFiles, PublicationFiles, IntersectionFiles int
+	PublicationExcluded                                  map[string]int
+	ControlExcluded                                      map[string]int
 
 	Modes   map[string]*modeTotals
 	Changes map[string]*changes
 	Local   []groupReview `json:",omitempty"`
 }
 
+type assignmentReview struct {
+	Selected      *assignment
+	Stage, Pass   int
+	Reason, Apply string
+}
+
 type groupReview struct {
-	Group       string
-	Excluded    string
-	Assignments map[string]map[string]assignment
+	Group               string
+	Excluded            string
+	Assignments         map[string]map[string]assignment
+	PublicationExcluded map[string]string
+	Publish             map[string]string
+	Current             map[string]publication
+	ControlExcluded     string
+	Outcomes            map[string]assignmentReview
 }
 
 func runComparison(input io.Reader, output io.Writer) int {
@@ -60,6 +75,8 @@ func compareBatch(input io.Reader, output io.Writer, local bool) int {
 		return 1
 	}
 	r := comparisonReport{Excluded: map[string]int{}, Modes: map[string]*modeTotals{}, Changes: map[string]*changes{}}
+	r.PublicationExcluded = map[string]int{}
+	r.ControlExcluded = map[string]int{}
 	for _, name := range []string{"A", "AFirstPass", "B", "C", "D", "DWithoutScore"} {
 		r.Modes[name] = new(modeTotals)
 	}
@@ -87,15 +104,24 @@ func compareBatch(input io.Reader, output io.Writer, local bool) int {
 		review := groupReview{Group: row.Control.Group}
 		trial, reason := row.prepare()
 		review.Excluded = reason
-		if review.Excluded == "" && (row.PreparedSeal == "" || row.PreparedSeal != row.preparedSeal()) {
+		// A can be observed independently when preparation is absent.
+		// A supplied freeze seal must still cover the entire row.
+		switch {
+		case reason == "invalid_control" || reason == "changed_control":
+			review.ControlExcluded = reason
+		case row.PreparedSeal != "" && row.PreparedSeal != row.preparedSeal():
+			review.ControlExcluded = "changed_experiment"
+		}
+		if review.Excluded == "" && (row.PreparedSeal == "" || review.ControlExcluded != "") {
 			review.Excluded = "changed_experiment"
 		}
 		if groups[row.Control.Group] != 1 {
-			review.Excluded = "duplicate_group"
+			review.Excluded, review.ControlExcluded = "duplicate_group", "duplicate_group"
 		} else {
 			for _, src := range row.Control.Input.Sources {
 				if files[src.ID] != 1 {
-					review.Excluded = "duplicate_file"
+					review.Excluded, review.ControlExcluded = "duplicate_file", "duplicate_file"
+					break
 				}
 			}
 		}
@@ -118,6 +144,11 @@ func compareBatch(input io.Reader, output io.Writer, local bool) int {
 			r.NotComparable++
 			r.Excluded[review.Excluded]++
 		}
+		if review.ControlExcluded == "" {
+			r.addControl(row.Control, &review)
+		} else {
+			r.ControlExcluded[review.ControlExcluded]++
+		}
 		if local {
 			r.Local = append(r.Local, review)
 		}
@@ -130,11 +161,11 @@ func compareBatch(input io.Reader, output io.Writer, local bool) int {
 
 func (row comparison) prepare() (*service.IdentificationTrial, string) {
 	c := row.Control
+	if c.Complete && (row.Seal == "" || row.Seal != digest(c)) {
+		return nil, "changed_control"
+	}
 	if !c.valid() {
 		return nil, "invalid_control"
-	}
-	if row.Seal == "" || row.Seal != digest(c) {
-		return nil, "changed_control"
 	}
 	if !row.Complete || row.Additional == nil || !row.Lookup.valid() || !row.Expansion.valid() {
 		return nil, "incomplete_search"
@@ -229,19 +260,8 @@ func (r *comparisonReport) add(row comparison, modes map[string]map[string]assig
 				modes["AFirstPass"][id] = *a.Selected
 			}
 		}
-		switch a.Apply {
-		case "done":
-			r.Applied++
-		case "failed":
-			r.ApplyFailed++
-		}
-		switch a.Publish {
-		case "done":
-			r.Published++
-		case "failed":
-			r.PublishFailed++
-		}
 	}
+	r.AssignmentFiles += len(c.A)
 	for name, selected := range modes {
 		m := r.Modes[name]
 		m.ReplayNanoseconds += elapsed[name]
@@ -281,6 +301,51 @@ func (r *comparisonReport) add(row comparison, modes map[string]map[string]assig
 					d.Position++
 				}
 			}
+		}
+	}
+}
+
+func (r *comparisonReport) addControl(c control, review *groupReview) {
+	r.ControlFiles += len(c.A)
+	review.PublicationExcluded = map[string]string{}
+	review.Publish = map[string]string{}
+	review.Current = map[string]publication{}
+	review.Outcomes = map[string]assignmentReview{}
+	for id, a := range c.A {
+		if a.Selected != nil {
+			r.Assigned++
+		}
+		// Expose the pass, stage, reason and apply outcome independently of
+		// the experiment. Keep unverified publication claims out of review.
+		review.Outcomes[id] = assignmentReview{a.Selected, a.Stage, a.Pass, a.Reason, a.Apply}
+		switch a.Apply {
+		case "done":
+			r.Applied++
+		case "failed":
+			r.ApplyFailed++
+		}
+		status, reason := c.publicationEvidence(id)
+		if status == "" {
+			r.PublishUnknown++
+		} else {
+			r.PublishKnown++
+			review.Publish[id] = status
+		}
+		switch status {
+		case "done":
+			r.Published++
+		case "failed":
+			r.PublishFailed++
+		}
+		if reason != "" {
+			review.PublicationExcluded[id] = reason
+			r.PublicationExcluded[reason]++
+			continue
+		}
+		review.Current[id] = *a.Current
+		r.PublicationFiles++
+		if review.Excluded == "" {
+			r.IntersectionFiles++
 		}
 	}
 }

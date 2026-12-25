@@ -113,7 +113,8 @@ func TestReplay(t *testing.T) {
 			row := comparison{
 				Control: control{
 					Origin: "synthetic", Group: "group", Revision: "2ebb4929", Parameters: "default", Complete: true, Execution: &cost{},
-					PositionCounts: map[string]int{edition: 1}, Versions: map[string]sourceVersion{"a": v},
+					CurrentVerified: true,
+					PositionCounts:  map[string]int{edition: 1}, Versions: map[string]sourceVersion{"a": v},
 					A: map[string]observation{"a": {
 						Selected: &pos, Stage: 1, Apply: "done", Publish: "done",
 						Current: &publication{
@@ -134,6 +135,36 @@ func TestReplay(t *testing.T) {
 			decode(fmt.Sprintf(input, "Song", `"Artist":[`+card+`],"Threshold":0.7`), in)
 			var other experimentRelease
 			decode(otherCard, &other)
+			e := captureEvidence{
+				Control: row.Control, GroupID: uuid.NewString(), RunID: uuid.NewString(),
+				Revision: uuid.NewString(), Policy: "matching-rapidfuzz-v1", Members: map[string]string{"a": uuid.NewString()},
+				BuildVerified: true, ProbesVerified: true, CardsVerified: true,
+				WithoutAcoustID: true, BeforeSplit: true, CurrentVerified: true, OutcomesVerified: true, Mixed: &row.Control.Mixed,
+			}
+			e.Control.Origin = "control"
+			e.Control.CurrentVerified = false
+			saved := captureEvaluation{
+				GroupID: e.GroupID, RunID: e.RunID, Revision: e.Revision, Policy: e.Policy,
+				Kind: "artist_current_v1", Threshold: "0.7", Artist: []string{edition},
+				Hashes: map[string]string{e.Members["a"]: ""},
+				Decision: fmt.Sprintf(`{"version":1,"group_id":"%s","policy_version":"%s","outcome":"unique",
+					"selected_release":{"provider_release_id":"%s","provider_release_key":"%s"},
+					"assignments":[{"file_member_id":"%s","provider_track_id":"%s","medium":1,"position":1}]}`,
+					e.GroupID, e.Policy, uuid.NewString(), edition, e.Members["a"], uuid.NewString()),
+			}
+			capture := func(t *testing.T, evidence captureEvidence, want map[string]string) comparison {
+				t.Helper()
+				got := prepareCapture(evidence, saved)
+				c := got.Control
+				if got.Excluded != "" || !maps.Equal(got.PublicationExcluded, want) ||
+					c.CurrentVerified != evidence.CurrentVerified || c.PublishVerified != evidence.PublishVerified ||
+					!maps.Equal(c.CurrentByFile, evidence.CurrentByFile) {
+					t.Fatalf("capture: %+v, want publication exclusions %v", got, want)
+				}
+				trial := row
+				trial.Control = c
+				return trial
+			}
 			if route == "artist" {
 				// Zero removes the single in C. Only D can then select the double.
 				// Without scoring, the single still wins on coverage.
@@ -141,21 +172,6 @@ func TestReplay(t *testing.T) {
 				row.Additional = append(row.Additional, other)
 				decode(`[{"FileID":"a","State":"ready","Candidates":[{`+recording+`,"Score":0},
 					{"ReleaseIDs":[{"Namespace":"musicbrainz","ID":"`+otherEdition+`"}]}]}]`, &row.Identification)
-				e := captureEvidence{
-					Control: row.Control, GroupID: uuid.NewString(), RunID: uuid.NewString(),
-					Revision: uuid.NewString(), Policy: "matching-rapidfuzz-v1", Members: map[string]string{"a": uuid.NewString()},
-					BuildVerified: true, ProbesVerified: true, CardsVerified: true,
-					WithoutAcoustID: true, BeforeSplit: true, CurrentVerified: true, OutcomesVerified: true, Mixed: &row.Control.Mixed,
-				}
-				saved := captureEvaluation{
-					GroupID: e.GroupID, RunID: e.RunID, Revision: e.Revision, Policy: e.Policy,
-					Kind: "artist_current_v1", Threshold: "0.7", Artist: []string{edition},
-					Hashes: map[string]string{e.Members["a"]: ""},
-					Decision: fmt.Sprintf(`{"version":1,"group_id":"%s","policy_version":"%s","outcome":"unique",
-						"selected_release":{"provider_release_id":"%s","provider_release_key":"%s"},
-						"assignments":[{"file_member_id":"%s","provider_track_id":"%s","medium":1,"position":1}]}`,
-						e.GroupID, e.Policy, uuid.NewString(), edition, e.Members["a"], uuid.NewString()),
-				}
 				missing := prepareCapture(e, saved)
 				if missing.Excluded != "missing_source_sha256" || missing.Control.Complete || missing.Control.A != nil || missing.Control.Input.Sources != nil {
 					t.Fatalf("missing SHA: %+v", missing)
@@ -180,7 +196,7 @@ func TestReplay(t *testing.T) {
 				for reason, flag := range map[string]*bool{
 					"unverified_build": &e.BuildVerified, "unverified_probe": &e.ProbesVerified,
 					"unverified_cards": &e.CardsVerified, "unverified_group": &e.BeforeSplit,
-					"unverified_outcomes": &e.OutcomesVerified, "unverified_current": &e.CurrentVerified,
+					"unverified_outcomes": &e.OutcomesVerified,
 				} {
 					*flag = false
 					got := prepareCapture(e, saved)
@@ -202,17 +218,67 @@ func TestReplay(t *testing.T) {
 				if prepareCapture(e, conflict).Excluded != "different_candidates" {
 					t.Fatal("accepted changed candidates")
 				}
-				captured := prepareCapture(e, saved)
-				if captured.Excluded != "" {
-					t.Fatal(captured.Excluded)
+				for _, decision := range []string{
+					strings.Replace(saved.Decision, `"version":1`, `"version":2,"Version":1`, 1),
+					strings.Replace(saved.Decision, `"provider_release_key":`, `"provider_release_Key":"other","provider_release_key":`, 1),
+				} {
+					duplicate := saved
+					duplicate.Decision = decision
+					if prepareCapture(e, duplicate).Excluded != "different_decision" {
+						t.Fatal("accepted duplicate decision fields")
+					}
 				}
-				row.Control = captured.Control
+				ambiguous := e
+				ambiguous.CurrentByFile = map[string]bool{"a": true}
+				if prepareCapture(ambiguous, saved).Excluded == "" {
+					t.Fatal("accepted both global and per-file CURRENT verification")
+				}
 				changed := changes{Recording: 1, Edition: 1, Position: 1}
-				checkComparison(t, row, map[string]modeTotals{
+				modes := map[string]modeTotals{
 					"A": full, "B": full, "C": {Manual: 1}, "D": full, "DWithoutScore": full,
-				}, map[string]changes{
+				}
+				diffs := map[string]changes{
 					"B>C": {Lost: 1}, "A>C": {Lost: 1}, "C>D": {Gained: 1}, "A>D": changed, "DWithoutScore>D": changed,
-				})
+				}
+				for _, tc := range []struct {
+					reason    string
+					published int
+				}{
+					{"unverified_current", 0}, {"missing_current", 1}, {"missing_catalog_policy", 1},
+					{"missing_metadata_edition", 1}, {"missing_catalog_policy+missing_metadata_edition", 1}, {"different_current", 1}, {"failed", 0},
+				} {
+					t.Run(tc.reason, func(t *testing.T) {
+						ev := e
+						ev.Control.A = maps.Clone(e.Control.A)
+						a := ev.Control.A["a"]
+						current := *a.Current
+						a.Current = &current
+						switch tc.reason {
+						case "unverified_current":
+							ev.CurrentVerified = false
+						case "missing_current":
+							ev.CurrentVerified, ev.PublishVerified = false, true
+							a.Current = nil
+						case "missing_catalog_policy":
+							ev.CurrentVerified, ev.PublishVerified = false, true
+							current.CatalogPolicy = ""
+						case "missing_metadata_edition":
+							ev.CurrentVerified, ev.PublishVerified = false, true
+							current.MetadataEdition = ""
+						case "missing_catalog_policy+missing_metadata_edition":
+							ev.CurrentVerified, ev.PublishVerified = false, true
+							current.CatalogPolicy, current.MetadataEdition = "", ""
+						case "different_current":
+							current.AcceptedProbe = "other"
+						case "failed":
+							a.Publish, a.Current = "failed", nil
+						}
+						ev.Control.A["a"] = a
+						want := map[string]string{"a": tc.reason}
+						checkComparison(t, capture(t, ev, want), modes, diffs, want, tc.published)
+					})
+				}
+				checkComparison(t, capture(t, e, nil), modes, diffs, nil, 1)
 				return
 			}
 
@@ -240,14 +306,45 @@ func TestReplay(t *testing.T) {
 			row.Identification = []identification{{FileID: "a", State: "ready"}, {FileID: "b", State: "ready"}, {FileID: "c", State: "ready"}}
 			partial := modeTotals{Automatic: 2, Partial: 1, Manual: 1}
 			loss := changes{Lost: 1, LostFromLaterPasses: 1}
-			checkComparison(t, row, map[string]modeTotals{
+			modes := map[string]modeTotals{
 				"A": {Automatic: 3, Full: 1}, "B": partial, "C": partial, "D": partial, "DWithoutScore": partial,
-			}, map[string]changes{"A>B": loss, "A>C": loss, "A>D": loss, "A>DWithoutScore": loss})
+			}
+			diffs := map[string]changes{"A>B": loss, "A>C": loss, "A>D": loss, "A>DWithoutScore": loss}
+			e.Control = row.Control
+			e.Control.Origin = "control"
+			e.Control.CurrentVerified = false
+			e.CurrentVerified = false
+			e.CurrentByFile = map[string]bool{"a": true, "b": true}
+			e.Control.A = maps.Clone(row.Control.A)
+			c := e.Control.A["c"]
+			current := *row.Control.A["a"].Current
+			current.Position = *c.Selected
+			current.SourceSHA256 = row.Control.Versions["c"].SHA256
+			current.AcceptedProbe = row.Control.Versions["c"].AcceptedProbe
+			c.Publish, c.Current = "done", &current
+			e.Control.A["c"] = c
+			for id, version := range row.Control.Versions {
+				if id != "a" {
+					e.Members[id] = uuid.NewString()
+				}
+				saved.Hashes[e.Members[id]] = version.SHA256
+			}
+			saved.Kind, saved.Artist = "fallback_current_v1", nil
+			saved.Selected, saved.Completion = new(0), "full_edition"
+			decode(`[{"stage_index":0,"ranked_release_ids":["`+edition+`"]},{"stage_index":1,"ranked_release_ids":["`+otherEdition+`"]}]`, &saved.Fallback)
+			saved.Decision = strings.TrimSuffix(saved.Decision, `]}`) + fmt.Sprintf(`,
+				{"file_member_id":"%s","provider_track_id":"%s","medium":2,"position":1}],"split_leftovers":true}`, e.Members["c"], uuid.NewString())
+			want := map[string]string{"b": "none", "c": "unverified_current"}
+			checkComparison(t, capture(t, e, want), modes, diffs, want, 1)
+			// Confirming the publish event for c still does not verify its CURRENT.
+			e.PublishVerified = true
+			checkComparison(t, capture(t, e, want), modes, diffs, want, 2)
+			checkComparison(t, row, modes, diffs, map[string]string{"b": "none", "c": "none"}, 1)
 		})
 	}
 }
 
-func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTotals, wantChanges map[string]changes) {
+func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTotals, wantChanges map[string]changes, wantExcluded map[string]string, published int) {
 	t.Helper()
 	marshal := func(v any) *bytes.Reader {
 		t.Helper()
@@ -271,10 +368,17 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 	if runFreeze(marshal(row), &out) != 0 || json.Unmarshal(out.Bytes(), &row.PreparedSeal) != nil {
 		t.Fatal("freeze")
 	}
-	compare := func() comparisonReport {
+	compare := func(input comparison, local bool) comparisonReport {
 		t.Helper()
 		out.Reset()
-		if code := runComparison(marshal([]comparison{row}), &out); code != 0 {
+		data := marshal([]comparison{input})
+		var code int
+		if local {
+			code = compareBatch(data, &out, true)
+		} else {
+			code = runComparison(data, &out)
+		}
+		if code != 0 {
 			t.Fatalf("comparison exit %d: %s", code, &out)
 		}
 		var got comparisonReport
@@ -283,9 +387,66 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 		}
 		return got
 	}
-	got := compare()
-	if got.ReplayErrors != 0 || got.Compared != 1 || got.NotComparable != 0 || got.Published != 1 {
-		t.Fatalf("unexpected comparison counts: %s", &out)
+	noChanges := func(r comparisonReport) {
+		t.Helper()
+		for pair, diff := range r.Changes {
+			if *diff != (changes{}) {
+				t.Fatalf("excluded input affected %s: %+v", pair, diff)
+			}
+		}
+	}
+	counts := map[string]int{}
+	for _, reason := range wantExcluded {
+		counts[reason]++
+	}
+	files := len(row.Control.A)
+	publications := files - len(wantExcluded)
+	unknown := files - published - counts["failed"] - counts["none"]
+	got := compare(row, false)
+	if len(got.Local) != 0 {
+		t.Fatal("aggregate contains local details")
+	}
+	local := compare(row, true)
+	for _, r := range []*comparisonReport{&got, &local} {
+		if r.ReplayErrors != 0 || r.Compared != 1 || r.NotComparable != 0 || len(r.ControlExcluded) != 0 ||
+			r.ControlFiles != files || r.AssignmentFiles != files || r.PublicationFiles != publications || r.IntersectionFiles != publications ||
+			r.PublishKnown != files-unknown || r.PublishUnknown != unknown || r.Published != published || r.PublishFailed != counts["failed"] ||
+			!maps.Equal(r.PublicationExcluded, counts) {
+			t.Fatalf("unexpected comparison counts: %+v", r)
+		}
+	}
+	if len(local.Local) != 1 || !maps.Equal(local.Local[0].PublicationExcluded, wantExcluded) {
+		t.Fatalf("unexpected local exclusions: %+v", local.Local)
+	}
+	review := local.Local[0]
+	if len(review.Current) != publications || len(review.Publish) != files-unknown {
+		t.Fatalf("unexpected publication details: %+v", review)
+	}
+	for id, a := range row.Control.A {
+		if review.Assignments["A"][id] != *a.Selected || review.Outcomes[id].Pass != a.Pass {
+			t.Fatalf("lost assignment for %s", id)
+		}
+		if wantExcluded[id] == "" && review.Current[id] != *a.Current {
+			t.Fatalf("wrong CURRENT for %s", id)
+		}
+		if (wantExcluded[id] != "unverified_current" || unknown == 0) && review.Publish[id] != a.Publish {
+			t.Fatalf("wrong publication status for %s", id)
+		}
+	}
+	tampered := func(c control) {
+		t.Helper()
+		out.Reset()
+		if runSeal(marshal(c), &out) != 1 || out.Len() != 0 {
+			t.Fatal("resealed modified capture")
+		}
+		changed := row
+		changed.Control = c
+		r := compare(changed, false)
+		if r.Excluded["changed_control"] != 1 || r.ControlExcluded["changed_control"] != 1 || r.Compared != 0 ||
+			r.Published != 0 || r.ControlFiles != 0 || r.AssignmentFiles != 0 || r.PublicationFiles != 0 || r.IntersectionFiles != 0 {
+			t.Fatalf("modified control counted: %s", &out)
+		}
+		noChanges(r)
 	}
 	for mode, want := range wantModes {
 		m := got.Modes[mode]
@@ -303,6 +464,15 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 		if got.Applied != 2 || got.Fallback != 1 || got.Mixed != 1 || got.SplitAssignments != 1 || got.Changes["A>AFirstPass"].Lost != 1 || *got.Changes["AFirstPass>B"] != (changes{}) {
 			t.Fatalf("unexpected split counts: %s", &out)
 		}
+		if row.Control.Origin == "control" {
+			if unknown != 0 {
+				changed := row.Control
+				changed.CurrentByFile = maps.Clone(changed.CurrentByFile)
+				changed.CurrentByFile["c"] = true
+				tampered(changed)
+			}
+			return
+		}
 		// A second full edition leaves one file for terminal review.
 		split := row.Control
 		split.A = maps.Clone(split.A)
@@ -318,7 +488,7 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 		other := split.A["b"]
 		other.Selected = &assignment{Edition: other.Selected.Edition, Recording: track.RecordingMBID, Medium: track.Medium, Ordinal: track.Ordinal}
 		split.A["d"] = other
-		for pass, want := range map[int]int{0: 1, 1: 0, 2: 0} {
+		for pass, want := range map[int]int{0: 1, 1: 1, 2: 0} {
 			split.A["e"] = observation{Pass: pass, Reason: "review", Apply: "none", Publish: "none"}
 			out.Reset()
 			if code := runSeal(marshal(split), &out); code != want || (code != 0 && out.Len() != 0) {
@@ -344,17 +514,31 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 	if got.Applied != 1 || got.Artist != 1 {
 		t.Fatalf("unexpected artist counts: %s", &out)
 	}
+	if len(wantExcluded) != 0 {
+		if unknown != 0 {
+			changed := row.Control
+			changed.PublishVerified = true
+			tampered(changed)
+			changed = row.Control
+			changed.CurrentVerified = true
+			tampered(changed)
+		}
+		return
+	}
+	onlyA := compare(comparison{Control: row.Control, Seal: row.Seal}, false)
+	if onlyA.Excluded["incomplete_search"] != 1 || onlyA.Compared != 0 || len(onlyA.ControlExcluded) != 0 ||
+		onlyA.ControlFiles != 1 || onlyA.Assigned != 1 || onlyA.PublishKnown != 1 || onlyA.PublishUnknown != 0 || onlyA.Published != 1 ||
+		onlyA.PublicationFiles != 1 || onlyA.AssignmentFiles != 0 || onlyA.IntersectionFiles != 0 {
+		t.Fatalf("unexpected standalone control: %s", &out)
+	}
+	noChanges(onlyA)
 	excluded := func(reason string) {
 		t.Helper()
-		r := compare()
+		r := compare(row, false)
 		if r.NotComparable != 1 || r.Excluded[reason] != 1 || r.Compared != 0 || r.ReplayErrors != 0 {
 			t.Fatalf("expected exclusion %s: %s", reason, &out)
 		}
-		for pair, diff := range r.Changes {
-			if *diff != (changes{}) {
-				t.Fatalf("excluded input affected %s: %+v", pair, diff)
-			}
-		}
+		noChanges(r)
 	}
 	invalidID := []domain.ExternalID{{Namespace: "musicbrainz", ID: "bad"}}
 	saved := row.Identification[0].Candidates
@@ -378,28 +562,31 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 	if strings.Contains(out.String(), "private-input") {
 		t.Fatal("untrusted state in aggregate")
 	}
-	if r := compare(); r.ExcludedCosts.Lookup.Errors != 1 || r.Lookup.Errors != 0 {
+	if r := compare(row, false); r.ExcludedCosts.Lookup.Errors != 1 || r.Lookup.Errors != 0 {
 		t.Fatal("excluded expenses")
 	}
 	row.Lookup.Errors = 0
 	row.Identification[0].State = "ready"
-	row.Additional[0].Positions[0].Track.Title = "changed"
+	title := &row.Additional[0].Positions[0].Track.Title
+	oldTitle := *title
+	*title = "changed"
 	excluded("changed_experiment")
+	*title = oldTitle
 	row.Complete = false
 	excluded("incomplete_search")
 	row.Complete = true
 	current := row.Control.A["a"].Current
 	original := *current
 	current.CatalogPolicy = "changed"
-	excluded("changed_control")
+	tampered(row.Control)
 	*current = original
 	current.MetadataEdition = "33333333-3333-4333-8333-333333333333"
-	excluded("changed_control")
+	tampered(row.Control)
 	*current = original
 	// Keep the publication consistent with the accepted source observation.
 	v := row.Control.Versions["a"]
 	v.AcceptedProbe = "replacement"
 	row.Control.Versions["a"] = v
 	current.AcceptedProbe = v.AcceptedProbe
-	excluded("changed_control")
+	tampered(row.Control)
 }

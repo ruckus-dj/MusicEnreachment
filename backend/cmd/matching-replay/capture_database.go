@@ -60,11 +60,21 @@ func readCapture(dsn string, groups []string) (evaluations []captureEvaluation, 
 			       COALESCE(e.evaluation_revision, '') AS evaluation_revision,
 			       e.policy_version,
 			       COALESCE(e.target_run_id::text, '') AS target_run_id,
-			       e.result_kind,
+			       CASE WHEN e.result_kind = 'artist_current_v1' AND e.current_fallback_input IS NULL
+			              OR e.result_kind = 'fallback_current_v1' AND e.current_artist_input IS NULL
+			                 AND jsonb_typeof(e.current_fallback_input->'selected_stage_index') IN ('number', 'null')
+			            THEN e.result_kind ELSE '' END AS result_kind,
 			       COALESCE(e.evaluation_evidence->>'layout_pair_threshold', '') AS layout_pair_threshold,
 			       (SELECT jsonb_object_agg(m.file_member_id, encode(m.source_sha256, 'hex'))
 			        FROM public.incoming_match_evaluation_member m WHERE m.group_id=e.group_id) AS hashes,
-			       e.evaluation_evidence->>'evaluation_decision' AS decision,
+			       CASE WHEN jsonb_typeof(d) = 'object'
+			             AND (ev->'selected_release_key' IS NULL OR
+			                  ev->'selected_release_key' = COALESCE(d#>'{selected_release,provider_release_key}', '""'::jsonb))
+			             AND (ev->'group_decision' IS NULL OR
+			                  ev->>'group_decision' = CASE WHEN d->>'outcome' = 'unique' THEN 'selected' ELSE 'review' END)
+			             AND (ev->'fallback_full_edition' IS NULL OR
+			                  ev->'fallback_full_edition' = to_jsonb((e.current_fallback_input->>'completion') = 'full_edition'))
+			            THEN d::text ELSE '' END AS decision,
 			       e.current_artist_input->'release_ids' AS artist,
 			       (SELECT jsonb_agg(jsonb_build_object('stage_index', stage->'stage_index',
 			                  'ranked_release_ids', stage->'ranked_release_ids') ORDER BY ord)
@@ -72,6 +82,7 @@ func readCapture(dsn string, groups []string) (evaluations []captureEvaluation, 
 			       e.current_fallback_input->>'selected_stage_index' AS selected,
 			       e.current_fallback_input->>'completion' AS completion
 			FROM public.incoming_match_evaluation AS e
+			CROSS JOIN LATERAL (SELECT e.evaluation_evidence AS ev, e.evaluation_evidence->'evaluation_decision' AS d) evidence
 			WHERE e.group_id IN (?)`, bun.List(ids)).Scan(ctx, &evaluations)
 	})
 	return evaluations, err

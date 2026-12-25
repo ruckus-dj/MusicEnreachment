@@ -20,11 +20,14 @@ type captureEvidence struct {
 	BeforeSplit, WithoutAcoustID                 bool
 	BuildVerified, ProbesVerified, CardsVerified bool
 	OutcomesVerified, CurrentVerified            bool
+	PublishVerified                              bool
+	CurrentByFile                                map[string]bool
 }
 
 type captureResult struct {
-	Control  control
-	Excluded string
+	Control             control
+	Excluded            string
+	PublicationExcluded map[string]string
 }
 
 func runCapture(dsn string, input io.Reader, output io.Writer) int {
@@ -49,6 +52,9 @@ func runCapture(dsn string, input io.Reader, output io.Writer) int {
 	}
 	byGroup := map[string]captureEvaluation{}
 	for _, m := range rows {
+		if byGroup[m.GroupID].GroupID != "" {
+			return 1
+		}
 		byGroup[m.GroupID] = m
 	}
 	results := make([]captureResult, len(batch))
@@ -97,8 +103,8 @@ func prepareCapture(e captureEvidence, saved captureEvaluation) captureResult {
 	if !e.OutcomesVerified {
 		return exclude("unverified_outcomes")
 	}
-	if !e.CurrentVerified {
-		return exclude("unverified_current")
+	if c.CurrentVerified || c.PublishVerified || c.CurrentByFile != nil || c.CaptureSeal != "" {
+		return exclude("invalid_control")
 	}
 	if saved.GroupID == "" {
 		return exclude("missing_evaluation")
@@ -117,7 +123,7 @@ func prepareCapture(e captureEvidence, saved captureEvaluation) captureResult {
 	for file, v := range c.Versions {
 		id := e.Members[file]
 		hash, ok := saved.Hashes[id]
-		if !ok || !captureID(id) || files[id] != "" {
+		if !ok || file == "" || !captureID(id) || files[id] != "" {
 			return exclude("different_members")
 		}
 		if !digestValid(hash) {
@@ -128,7 +134,11 @@ func prepareCapture(e captureEvidence, saved captureEvaluation) captureResult {
 		}
 		files[id] = file
 	}
-	if !c.valid() {
+	c.CurrentVerified = e.CurrentVerified
+	c.PublishVerified = e.PublishVerified
+	c.CurrentByFile = e.CurrentByFile
+	c.CaptureSeal = c.captureSeal()
+	if c.CaptureSeal == "" || !c.valid() {
 		return exclude("invalid_control")
 	}
 	if !saved.sameCandidates(c.Input) {
@@ -137,11 +147,27 @@ func prepareCapture(e captureEvidence, saved captureEvaluation) captureResult {
 	if !saved.sameDecision(c.A, files) {
 		return exclude("different_decision")
 	}
-	return captureResult{Control: c}
+	if saved.Kind == "fallback_current_v1" {
+		// A full edition covers each position exactly once, even without a split.
+		positions := map[experimentPosition]bool{}
+		edition, assigned := "", 0
+		for _, a := range c.A {
+			if p := a.Selected; a.Pass == 0 && p != nil {
+				edition = p.Edition
+				positions[experimentPosition{p.Medium, p.Ordinal}] = true
+				assigned++
+			}
+		}
+		full := assigned > 0 && assigned == len(positions) && assigned == c.PositionCounts[edition]
+		if full != (saved.Completion == "full_edition") {
+			return exclude("different_decision")
+		}
+	}
+	return captureResult{Control: c, PublicationExcluded: c.publicationExcluded()}
 }
 
 func sameIDs(cards []experimentRelease, ids []string) bool {
-	if ids == nil || len(cards) != len(ids) {
+	if cards == nil || ids == nil || len(cards) != len(ids) {
 		return false
 	}
 	actual := make([]string, len(cards))
@@ -149,18 +175,42 @@ func sameIDs(cards []experimentRelease, ids []string) bool {
 		actual[i] = card.ID
 	}
 	slices.Sort(actual)
-	return slices.Equal(actual, ids)
+	for i, id := range ids {
+		if !captureID(id) || id != actual[i] || i > 0 && id == ids[i-1] {
+			return false
+		}
+	}
+	return true
 }
 
-func (s captureEvaluation) sameCandidates(in experimentInput) bool {
-	if in.Artist != nil {
-		return s.Kind == "artist_current_v1" && sameIDs(in.Artist, s.Artist)
+func (s captureEvaluation) validRoute() bool {
+	if s.Kind == "artist_current_v1" {
+		return s.Artist != nil && s.Fallback == nil && s.Selected == nil && s.Completion == ""
 	}
-	if s.Kind != "fallback_current_v1" || len(s.Fallback) != len(in.Fallback) || (s.Completion != "full_edition" && s.Completion != "exhausted") {
+	if s.Kind != "fallback_current_v1" || s.Artist != nil || len(s.Fallback) == 0 ||
+		(s.Completion != "full_edition" && s.Completion != "exhausted") {
 		return false
 	}
 	for i, stage := range s.Fallback {
-		if stage.Index == nil || *stage.Index != i || !sameIDs(in.Fallback[i], stage.IDs) {
+		if stage.Index == nil || *stage.Index != i || stage.IDs == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (s captureEvaluation) sameCandidates(in experimentInput) bool {
+	if !s.validRoute() {
+		return false
+	}
+	if s.Artist != nil {
+		return in.Fallback == nil && sameIDs(in.Artist, s.Artist)
+	}
+	if in.Artist != nil || len(s.Fallback) != len(in.Fallback) {
+		return false
+	}
+	for i, stage := range s.Fallback {
+		if !sameIDs(in.Fallback[i], stage.IDs) {
 			return false
 		}
 	}
@@ -186,12 +236,14 @@ func (s captureEvaluation) sameDecision(outcomes map[string]observation, files m
 			Medium, Position int
 		}
 	}
-	if !decodeInput(strings.NewReader(s.Decision), &d) || d.Version != 1 || d.GroupID != s.GroupID || d.Policy != s.Policy || d.Assignments == nil {
+	if !s.validRoute() || !decodeInput(strings.NewReader(s.Decision), &d) || d.Version != 1 || d.GroupID != s.GroupID ||
+		d.Policy != s.Policy || d.Assignments == nil || len(files) == 0 || len(files) != len(outcomes) {
 		return false
 	}
 	switch d.Outcome {
 	case "unique":
-		if len(d.Assignments) == 0 || d.Release == nil || !captureID(d.Release.ID) {
+		if len(d.Assignments) == 0 || d.Release == nil || !captureID(d.Release.ID) || !captureID(d.Release.Key) ||
+			d.Split != (len(d.Assignments) < len(files)) || d.Split && len(d.Assignments) < 2 {
 			return false
 		}
 	case "tie", "infeasible", "review":
@@ -202,38 +254,80 @@ func (s captureEvaluation) sameDecision(outcomes map[string]observation, files m
 		return false
 	}
 	stage := 1
-	if s.Kind == "fallback_current_v1" {
-		if (s.Selected != nil) != (len(d.Assignments) > 0) || (s.Completion == "full_edition" && s.Selected == nil) || (d.Split && s.Completion != "full_edition") {
+	hasCandidates := len(s.Artist) > 0
+	if s.Artist != nil {
+		if d.Release != nil && !slices.Contains(s.Artist, d.Release.Key) {
 			return false
 		}
-		if s.Selected != nil {
-			stage = *s.Selected + 1
-			for i, candidate := range s.Fallback {
-				if slices.Contains(candidate.IDs, d.Release.Key) {
-					if i != *s.Selected {
-						return false
-					}
-					break
-				}
+	} else {
+		if (s.Selected != nil) != (d.Release != nil) ||
+			s.Completion == "full_edition" && s.Selected == nil || d.Split && s.Completion != "full_edition" {
+			return false
+		}
+		stage = 0
+		for i, candidate := range s.Fallback {
+			hasCandidates = hasCandidates || len(candidate.IDs) > 0
+			if d.Release != nil && slices.Contains(candidate.IDs, d.Release.Key) {
+				stage = i + 1
+				break
 			}
 		}
+		if s.Selected != nil && (stage == 0 || *s.Selected != stage-1) {
+			return false
+		}
 	}
-	if d.Outcome == "unique" && d.Split != (len(d.Assignments) < len(files)) {
-		return false
-	}
+	// Copies may share a slot, but the provider track and slot must agree
+	// in both directions. Split assignments may never share a slot.
+	tracks := map[string]experimentPosition{}
+	slots := map[experimentPosition]string{}
+	assigned := map[string]bool{}
 	for _, p := range d.Assignments {
 		file, ok := files[p.Member]
 		a := outcomes[file]
-		if !ok || !captureID(p.Track) || a.Pass != 0 || a.Stage != stage || a.Selected == nil || a.Selected.Edition != d.Release.Key || a.Selected.Medium != p.Medium || a.Selected.Ordinal != p.Position {
+		if !ok || assigned[p.Member] || !captureID(p.Track) || p.Medium <= 0 || p.Position <= 0 ||
+			a.Pass != 0 || a.Stage != stage || a.Selected == nil || a.Reason != "" ||
+			a.Selected.Edition != d.Release.Key || a.Selected.Medium != p.Medium || a.Selected.Ordinal != p.Position {
 			return false
 		}
-		delete(files, p.Member)
+		pos := experimentPosition{p.Medium, p.Position}
+		if prev, seen := tracks[p.Track]; seen && (d.Split || prev != pos) {
+			return false
+		}
+		if prev, seen := slots[pos]; seen && prev != p.Track {
+			return false
+		}
+		tracks[p.Track], slots[pos], assigned[p.Member] = pos, p.Track, true
 	}
-	for _, file := range files {
-		a := outcomes[file]
-		if d.Split != (a.Pass > 0) || a.Pass == 0 && a.Selected != nil {
+	seen := map[string]bool{}
+	nextPass := false
+	reason := ""
+	for member, file := range files {
+		a, ok := outcomes[file]
+		if !ok || seen[file] || file == "" || !captureID(member) {
+			return false
+		}
+		seen[file] = true
+		if assigned[member] {
+			continue
+		}
+		if d.Split {
+			if a.Pass <= 0 {
+				return false
+			}
+			nextPass = nextPass || a.Pass == 1
+			continue
+		}
+		if a.Pass != 0 || a.Stage != 0 || a.Selected != nil || reason != "" && a.Reason != reason {
+			return false
+		}
+		reason = a.Reason
+		if !hasCandidates {
+			if d.Outcome == "tie" || a.Reason != "no_candidates" {
+				return false
+			}
+		} else if a.Reason != "review" && (d.Outcome != "infeasible" || a.Reason != "rejected") {
 			return false
 		}
 	}
-	return true
+	return !d.Split || nextPass
 }
