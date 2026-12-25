@@ -58,11 +58,16 @@ func (listener *dataChangeListener) next(t *testing.T, timeout time.Duration) (d
 		}
 		t.Fatalf("wait for data change: %v", err)
 	}
+	return decodeDataChange(t, notification.Payload), true
+}
+
+func decodeDataChange(t *testing.T, raw string) dataChangePayload {
+	t.Helper()
 	var payload dataChangePayload
-	if err := json.Unmarshal([]byte(notification.Payload), &payload); err != nil {
-		t.Fatalf("decode data change %q: %v", notification.Payload, err)
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		t.Fatalf("decode data change %q: %v", raw, err)
 	}
-	return payload, true
+	return payload
 }
 
 func (listener *dataChangeListener) read(t *testing.T, count int, timeout time.Duration) []dataChangePayload {
@@ -87,9 +92,7 @@ func (listener *dataChangeListener) expect(t *testing.T, want ...dataChangePaylo
 	t.Helper()
 	got := listener.read(t, len(want), 3*time.Second)
 	got = append(got, listener.read(t, 1024, 200*time.Millisecond)...)
-	sortDataChanges(got)
-	sortDataChanges(want)
-	if !reflect.DeepEqual(got, want) {
+	if !sameDataChanges(got, want) {
 		t.Fatalf("data changes = %#v; want %#v", got, want)
 	}
 }
@@ -99,6 +102,51 @@ func (listener *dataChangeListener) expectNone(t *testing.T) {
 	if got := listener.read(t, 1024, 250*time.Millisecond); len(got) != 0 {
 		t.Fatalf("unexpected data changes: %#v", got)
 	}
+}
+
+// Only use after synchronous writes finish. PostgreSQL delivers notifications
+// in commit order, so a separate autocommit bounds the batch on the listener.
+func (listener *dataChangeListener) expectCommitted(t *testing.T, db *bun.DB, want ...dataChangePayload) {
+	t.Helper()
+	marker := "data-change-end:" + uuid.NewString()
+	ctx, cancel := context.WithTimeout(listener.ctx, 3*time.Second)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, "SELECT pg_notify(?, ?)", DataChangeChannel, marker); err != nil {
+		t.Fatalf("commit data change marker: %v", err)
+	}
+	got := listener.readThrough(t, marker)
+	if !sameDataChanges(got, want) {
+		t.Fatalf("data changes before marker = %#v; want %#v", got, want)
+	}
+}
+
+func (listener *dataChangeListener) readThrough(t *testing.T, marker string) []dataChangePayload {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(listener.ctx, 3*time.Second)
+	defer cancel()
+	var got []dataChangePayload
+	for {
+		n, err := listener.conn.WaitForNotification(ctx)
+		if err != nil {
+			t.Fatalf("wait for data change marker: %v", err)
+		}
+		if n.Channel != DataChangeChannel {
+			t.Fatalf("unexpected notification channel %q", n.Channel)
+		}
+		if n.Payload == marker {
+			return got
+		}
+		got = append(got, decodeDataChange(t, n.Payload))
+		if len(got) > 1024 {
+			t.Fatal("data change marker not seen within 1024 notifications")
+		}
+	}
+}
+
+func sameDataChanges(got, want []dataChangePayload) bool {
+	sortDataChanges(got)
+	sortDataChanges(want)
+	return reflect.DeepEqual(got, want)
 }
 
 func sortDataChanges(payloads []dataChangePayload) {
@@ -156,7 +204,7 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert library fixture: %v", err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
 
 	// Verify CURRENT and cover changes independently of catalog creation.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -168,11 +216,11 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
 	if err := ensureReleaseCoverRow(ctx, db, releaseID); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
 
 	// A rolled-back mutation must not notify.
 	tx, err := db.BeginTx(ctx, nil)
@@ -186,7 +234,7 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// A timestamp-only update is not a visible data change.
 	if err := writeLocalLibraryOwner(ctx, db, "artist", `UPDATE local_artist SET updated_at=clock_timestamp() WHERE id=?`, artistID); err != nil {
@@ -195,7 +243,7 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	if err := ensureReleaseCoverRow(ctx, db, releaseID); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// Two identical row changes in one transaction collapse to one wake-up.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -206,20 +254,20 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return upsertMatchingReleaseMedium(ctx, tx, releaseID, 0, "Disc", "CD")
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, artistChange(artistID), releaseChange(releaseID))
+	listener.expectCommitted(t, db, artistChange(artistID), releaseChange(releaseID))
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return upsertMatchingReleaseMedium(ctx, tx, releaseID, 0, "Ignored", "Ignored")
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// Removing a release credit still wakes the removed artist.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -227,7 +275,7 @@ func TestDataChangeLibraryScopesCommitDedupeAndRollback(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID), releaseChange(releaseID))
 }
 
 func TestDataChangeLibraryPositionWakesSharedRecordingReleases(t *testing.T) {
@@ -269,7 +317,7 @@ func TestDataChangeLibraryPositionWakesSharedRecordingReleases(t *testing.T) {
 	if _, err := NewLibraryRepository(db).UpdateMetadata(ctx, librarymetadata.ScopePosition, releaseID, positionID, 1, envelope, nil); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
+	listener.expectCommitted(t, db, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
 
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		_, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `UPDATE release_track SET recording_id=NULL WHERE id=?`, positionID)
@@ -277,7 +325,7 @@ func TestDataChangeLibraryPositionWakesSharedRecordingReleases(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
+	listener.expectCommitted(t, db, libraryListChange(), releaseChange(releaseID), releaseChange(otherReleaseID))
 
 	// Repeating the same position write produces no notification.
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -286,7 +334,7 @@ func TestDataChangeLibraryPositionWakesSharedRecordingReleases(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 }
 
 func TestDataChangeVisibleSettings(t *testing.T) {
@@ -301,27 +349,27 @@ func TestDataChangeVisibleSettings(t *testing.T) {
 		if err := db.RunInTx(ctx, nil, write); err != nil {
 			t.Fatal(err)
 		}
-		listener.expect(t, libraryListChange())
+		listener.expectCommitted(t, db, libraryListChange())
 		if err := db.RunInTx(ctx, nil, write); err != nil {
 			t.Fatal(err)
 		}
-		listener.expectNone(t)
+		listener.expectCommitted(t, db)
 		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			return setRuntimeValuesSQL(ctx, tx.Tx, map[string]string{name: "second"})
 		}); err != nil {
 			t.Fatal(err)
 		}
-		listener.expect(t, libraryListChange())
+		listener.expectCommitted(t, db, libraryListChange())
 	}
 	settings := NewSettingsRepository(db)
 	if err := settings.Delete(ctx, "output_directory"); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 	if err := settings.Delete(ctx, "output_directory"); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 }
 
 func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
@@ -347,7 +395,7 @@ func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
 	if err := repository.Refresh(ctx, compute); err != nil {
 		t.Fatalf("initial grouping refresh: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
 
 	// The grouping epoch advances on every pass. An unchanged projection wakes
 	// only the list so draft fences are refreshed; groups and count are not
@@ -356,13 +404,13 @@ func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
 	if err := repository.Refresh(ctx, compute); err != nil {
 		t.Fatalf("no-op grouping refresh: %v", err)
 	}
-	listener.expect(t, incomingListChange())
+	listener.expectCommitted(t, db, incomingListChange())
 
 	group.Locations[0].Mtime = mtime.Add(time.Microsecond)
 	if err := repository.Refresh(ctx, compute); err != nil {
 		t.Fatalf("changed file version refresh: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
 
 	changed := group
 	changed.Revision = "r2"
@@ -371,14 +419,14 @@ func TestDataChangeIncomingGroupingRebuildAvoidsNoOp(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("changed grouping refresh: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
 
 	if err := repository.Refresh(ctx, func([]IncomingGroupingCapture, []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
 		return []IncomingGroupingGroup{}, nil
 	}); err != nil {
 		t.Fatalf("removed grouping refresh: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(group.ID), incomingListChange(), incomingCountChange())
 }
 
 func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
@@ -418,7 +466,7 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert incoming fixture: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
 	trackOne, trackTwo := uuid.New(), uuid.New()
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -431,7 +479,7 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert local tracks: %v", err)
 	}
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 
 	insertLink := func(trackID uuid.UUID) {
 		t.Helper()
@@ -441,10 +489,10 @@ func TestDataChangeIncomingFirstAndLastTrackSourceLink(t *testing.T) {
 		}
 	}
 	insertLink(trackOne)
-	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 	// A second link to the same media variant does not change dormancy.
 	insertLink(trackTwo)
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 	// Both statements see two committed links. The second commit must
 	// nevertheless report the transition back to a visible member.
 	first, pid := beginPublicationNamespaceBlocker(t, ctx, db)
@@ -480,7 +528,7 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert incoming group: %v", err)
 	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
 	providerID, sourceID := uuid.New(), uuid.New()
 	if _, err := db.NewRaw(`INSERT INTO provider(id,code) VALUES (?,'musicbrainz')`, providerID).Exec(ctx); err != nil {
@@ -511,7 +559,7 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("publish evaluation: %v", err)
 		}
-		listener.expect(t, incomingGroupChange(groupID))
+		listener.expectCommitted(t, db, incomingGroupChange(groupID))
 	}
 
 	for i := range 2 {
@@ -522,9 +570,9 @@ func TestDataChangeIncomingEvaluationAndAuthorityAreDetailOnly(t *testing.T) {
 			t.Fatalf("promote matching authority: %v", err)
 		}
 		if i == 0 {
-			listener.expect(t, incomingGroupChange(groupID))
+			listener.expectCommitted(t, db, incomingGroupChange(groupID))
 		} else {
-			listener.expectNone(t)
+			listener.expectCommitted(t, db)
 		}
 	}
 }
@@ -565,11 +613,11 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	}); !errors.Is(err, rollback) {
 		t.Fatalf("roll back binding: %v", err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 	if err := db.RunInTx(ctx, nil, bind); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 
 	save := func(keys ...string) error {
 		hints := make([]ArtistDiscographyReleaseHint, len(keys))
@@ -584,11 +632,11 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	if err := save(); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 	if err := save(); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 	const first = "00000000-0000-0000-0000-000000000001"
 	const second = "00000000-0000-0000-0000-000000000002"
 	for _, keys := range [][]string{{second, first}, {first, first}, {"invalid"}} {
@@ -596,18 +644,18 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 			t.Fatalf("accepted invalid membership %v", keys)
 		}
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 	if err := save(first); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 
 	ticket := ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: providerID, FetchOrder: 1}
 	entity := ProviderSourceEntity{Kind: "artist", ProviderKey: artistMBID.String(), Name: "Artist", Authority: 1, Complete: true}
 	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 
 	// Recording successful-check metadata does not change library views.
 	ticket.CacheKey = "artist-lookup:" + artistMBID.String()
@@ -616,20 +664,20 @@ func TestDataChangeProviderDiscographyAndNoOpRescan(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// Replaying the same projection is not a visible change.
 	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	ticket.FetchOrder++
 	entity.Name = "Renamed"
 	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 }
 
 func applyDataChangeProviderEntity(t *testing.T, db *bun.DB, ticket ProviderRefreshTicket, entity ProviderSourceEntity) error {
@@ -680,7 +728,7 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
 	for _, statement := range []string{
 		`UPDATE media_metadata_result SET tag_encoding='{"encoding":"cp1251"}'::jsonb WHERE id=?`,
@@ -693,9 +741,9 @@ func TestDataChangeIncomingMetadataEncodingIsGroupDetail(t *testing.T) {
 				t.Fatal(err)
 			}
 			if i == 0 {
-				listener.expect(t, incomingGroupChange(groupID), incomingListChange())
+				listener.expectCommitted(t, db, incomingGroupChange(groupID), incomingListChange())
 			} else {
-				listener.expectNone(t)
+				listener.expectCommitted(t, db)
 			}
 		}
 	}
@@ -745,7 +793,7 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
 	// Compare only the business facts. The complete control also observes
 	// work and execution, which must change in this scenario.
@@ -774,7 +822,7 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	}); !errors.Is(err, rollback) {
 		t.Fatalf("roll back source identity removal: %v", err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// After deletion the identity is gone, but the old work's saved group
 	// still needs the transactional wake.
@@ -783,7 +831,7 @@ func TestDataChangeIncomingIdentityRemovalUsesOldWork(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 	// A replacement analysis has no work identity yet. The same file
 	// version still has its manual association throughout this gap.
 	if _, err := db.ExecContext(ctx, `DELETE FROM source_analysis_work WHERE id=?`, workID); err != nil {
@@ -875,12 +923,12 @@ func TestDataChangeIncomingDecisionMethodIsGroupDetail(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
+	listener.expectCommitted(t, db, libraryListChange(), incomingGroupChange(groupID), incomingListChange(), incomingCountChange())
 
 	if _, err := trackSourceWrite(db, `UPDATE track_source SET decision_method='manual', decision_origin=NULL WHERE id=?`, linkID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), incomingGroupChange(groupID))
+	listener.expectCommitted(t, db, libraryListChange(), incomingGroupChange(groupID))
 }
 
 func TestDataChangeProviderMissingReleaseCreditsWakeArtist(t *testing.T) {
@@ -922,14 +970,14 @@ func TestDataChangeProviderMissingReleaseCreditsWakeArtist(t *testing.T) {
 	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 
 	ticket.FetchOrder++
 	entity.Fields = json.RawMessage(`{"normalized_artist_credits":[],"artist-credit":[]}`)
 	if err := applyDataChangeProviderEntity(t, db, ticket, entity); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange(), artistChange(artistID))
+	listener.expectCommitted(t, db, libraryListChange(), artistChange(artistID))
 }
 
 func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
@@ -951,7 +999,7 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	}
 	// A source root and location without any library position are invisible to
 	// the library.
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	writeLocation := func(statement string) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -974,7 +1022,7 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	if err := markUnavailable("offline"); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	// Once the location feeds a library position, its availability changes are
 	// visible.
@@ -995,7 +1043,7 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 
 	if err := writeLocation(`UPDATE source_location SET last_seen_scan_generation=3, updated_at=now() WHERE id=?`); err != nil {
 		t.Fatal(err)
@@ -1003,15 +1051,15 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	if err := markUnavailable("offline"); err != nil {
 		t.Fatal(err)
 	}
-	listener.expectNone(t)
+	listener.expectCommitted(t, db)
 
 	if err := writeLocation(`UPDATE source_location SET probe_status='no_audio' WHERE id=?`); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 
 	if err := markUnavailable("still offline"); err != nil {
 		t.Fatal(err)
 	}
-	listener.expect(t, libraryListChange())
+	listener.expectCommitted(t, db, libraryListChange())
 }
