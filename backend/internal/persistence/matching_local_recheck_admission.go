@@ -68,6 +68,7 @@ func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID u
 // current sources, threshold, corrections and catalog evidence instead of
 // trusting the caller's captures.
 type AutomaticLocalFallbackCommit struct {
+	Changes                   *LocalEditionChanges
 	GroupID                   uuid.UUID
 	OutageRunID               uuid.UUID
 	ObservedRequestGeneration int64
@@ -77,6 +78,9 @@ type AutomaticLocalFallbackCommit struct {
 	HeaderDigest              string
 	ReleaseIDs                []uuid.UUID
 	LayoutDigest              string
+
+	// Set only by catalog selection after proving the acknowledged outage miss.
+	lateOutage bool
 }
 
 // AutomaticLocalFallbackResult distinguishes a first application from an exact
@@ -128,6 +132,9 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx context.Context, tx bun.Tx,
 	commit AutomaticLocalFallbackCommit, generation automaticLocalFallbackGeneration, result *AutomaticLocalFallbackResult,
 ) error {
+	if commit.lateOutage && commit.OutageRunID == uuid.Nil {
+		return ErrIncomingMatchConflict
+	}
 	groupRevision, authorityRevision, err := automaticLocalFallbackTargetRevisions(commit.LayoutTarget)
 	if err != nil {
 		return err
@@ -184,8 +191,11 @@ func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx cont
 	if active {
 		return ErrIncomingMatchConflict
 	}
-	if commit.OutageRunID != uuid.Nil && generation.ReconciledGeneration >= commit.ObservedRequestGeneration {
-		return fmt.Errorf("apply automatic Local fallback: generation was already acknowledged: %w", ErrIncomingMatchConflict)
+	if commit.OutageRunID != uuid.Nil {
+		acknowledged := generation.ReconciledGeneration == commit.ObservedRequestGeneration
+		if acknowledged != commit.lateOutage {
+			return fmt.Errorf("apply automatic Local fallback: acknowledgement changed: %w", ErrIncomingMatchConflict)
+		}
 	}
 	activity, err := ReadIncomingMembershipActivity(ctx, tx, commit.GroupID)
 	if err != nil {
@@ -200,6 +210,11 @@ func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx cont
 	}
 	if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, commit.HeaderDigest, commit.ReleaseIDs, commit.LayoutDigest); err != nil {
 		return err
+	}
+	if commit.OutageRunID != uuid.Nil && !commit.lateOutage {
+		if err := generation.consumeOutageChanges(ctx, tx, commit.GroupID, commit.Changes); err != nil {
+			return err
+		}
 	}
 	preview, err := previewMatchingLocalTx(ctx, tx, commit.GroupID, intent, false)
 	if err != nil {
@@ -278,14 +293,19 @@ func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx cont
 		WHERE group_id=? AND generation=?),?::uuid)`, commit.GroupID, commit.ObservedRequestGeneration, uuid.Nil).Scan(ctx, &parent); err != nil {
 		return err
 	}
-	if parent != uuid.Nil && commit.OutageRunID == uuid.Nil {
+	// A manual N+1 ACK has no run of its own. Preserve its disposition and
+	// attribute late publication to the original outage if still tracked.
+	if commit.lateOutage && parent == uuid.Nil {
+		parent = commit.OutageRunID
+	}
+	if parent != uuid.Nil && (commit.OutageRunID == uuid.Nil || commit.lateOutage) {
 		if err := recordScanPipelinePublication(ctx, tx, parent, operationID); err != nil {
 			return err
 		}
 	} else if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {
 		return err
 	}
-	if commit.OutageRunID != uuid.Nil {
+	if commit.OutageRunID != uuid.Nil && !commit.lateOutage {
 		if err := NewSourceInventoryRepository(repository.db).AcknowledgeCurrentRequestWith(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: acknowledge observed request: %w", err)
 		}
@@ -321,6 +341,7 @@ func (commit AutomaticLocalFallbackCommit) validate() error {
 }
 
 type automaticLocalFallbackGeneration struct {
+	HasLocalChanges      bool       `bun:"has_local_changes"`
 	HighWater            int64      `bun:"high_water"`
 	RequestedGeneration  int64      `bun:"requested_generation"`
 	ReconciledGeneration int64      `bun:"reconciled_generation"`
@@ -331,7 +352,7 @@ type automaticLocalFallbackGeneration struct {
 // still be current. A concurrent later request is not silently absorbed.
 func lockAutomaticLocalFallbackGeneration(ctx context.Context, tx bun.Tx, operation string, groupID uuid.UUID, observedGeneration int64) (automaticLocalFallbackGeneration, error) {
 	var generation automaticLocalFallbackGeneration
-	if err := tx.NewRaw(`SELECT high_water,requested_generation,reconciled_generation,current_run_id
+	if err := tx.NewRaw(`SELECT high_water,requested_generation,reconciled_generation,current_run_id, pending_local_editions<>'{}'::jsonb AS has_local_changes
 		FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &generation); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return generation, fmt.Errorf("%s: request generation is missing: %w", operation, ErrIncomingMatchConflict)

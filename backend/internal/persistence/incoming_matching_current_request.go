@@ -15,6 +15,7 @@ import (
 // current projection for one group. Generations are independent of run
 // high-water marks and immutable source-event history.
 type IncomingMatchingCurrentRequest struct {
+	LocalOnly            bool      `bun:"local_only"`
 	ResumeLocal          bool      `bun:"resume_local"`
 	GroupID              uuid.UUID `bun:"group_id"`
 	RequestedGeneration  int64     `bun:"requested_generation"`
@@ -169,7 +170,13 @@ const pendingLocalSearchSQL = `COALESCE(catalog_apply_receipt->>'code'='musicbra
 func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx context.Context) ([]IncomingMatchingCurrentRequest, error) {
 	requests := make([]IncomingMatchingCurrentRequest, 0)
 	if err := repository.db.NewRaw(`SELECT group_id, requested_generation, reconciled_generation, `+pendingLocalSearchSQL+` AS resume_local
-		FROM incoming_matching_generation WHERE requested_generation > reconciled_generation
+			, requested_generation=reconciled_generation AS local_only
+		FROM incoming_matching_generation
+		WHERE requested_generation > reconciled_generation OR (
+			pending_local_editions <> '{}'::jsonb AND requested_generation>0
+			AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
+			AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
+			AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))
 		ORDER BY group_id`).Scan(ctx, &requests); err != nil {
 		return nil, fmt.Errorf("read pending current incoming matching requests: %w", err)
 	}

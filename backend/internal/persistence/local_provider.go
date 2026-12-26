@@ -343,6 +343,45 @@ func (r *LocalProviderRepository) RunInTx(ctx context.Context, fn func(context.C
 // Save writes a Local item in the caller's transaction. Nil release relations
 // are untouched. A non-nil empty slice explicitly removes all members.
 func (r *LocalProviderRepository) Save(ctx context.Context, tx bun.Tx, item LocalProviderItem, create bool) (uuid.UUID, error) {
+	if item.Kind != "release" {
+		return r.save(ctx, tx, item, create)
+	}
+
+	var before string
+	if !create && item.ID != uuid.Nil {
+		// Take the writer lock before reading relations in a fresh statement.
+		// A concurrent editor may have replaced them while we waited.
+		if err := tx.NewRaw(`SELECT id FROM provider_release WHERE id=? AND provider_id=? FOR NO KEY UPDATE`,
+			item.ID, localProviderID).Scan(ctx, &item.ID); err != nil {
+			return uuid.Nil, err
+		}
+		if err := tx.NewRaw(`SELECT (`+localEditionContentSQL+`)::text`, item.ID).Scan(ctx, &before); err != nil {
+			return uuid.Nil, fmt.Errorf("read Local edition before save: %w", err)
+		}
+	}
+
+	id, err := r.save(ctx, tx, item, create)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if !create {
+		var unchanged bool
+		if err := tx.NewRaw(`SELECT (`+localEditionContentSQL+`) = ?::jsonb`, id, before).Scan(ctx, &unchanged); err != nil {
+			return uuid.Nil, fmt.Errorf("compare saved Local edition: %w", err)
+		}
+		if unchanged {
+			return id, nil
+		}
+	}
+	if err := requestLocalEditionMatchingTx(ctx, tx, id, uuid.Nil); err != nil {
+		return uuid.Nil, err
+	}
+	return id, nil
+}
+
+// save leaves registration to the caller so creation from an incoming group
+// can bind the edition first and exclude that group in the same transaction.
+func (r *LocalProviderRepository) save(ctx context.Context, tx bun.Tx, item LocalProviderItem, create bool) (uuid.UUID, error) {
 	if item.Kind != "artist" && item.Kind != "recording" && item.Kind != "release" {
 		return uuid.Nil, fmt.Errorf("invalid local provider catalog kind")
 	}

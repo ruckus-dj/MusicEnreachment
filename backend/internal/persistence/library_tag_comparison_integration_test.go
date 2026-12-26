@@ -4,7 +4,9 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"testing"
 
@@ -50,21 +52,56 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	native := NewLocalProviderRepository(db,
 		local.NewRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
 	localPosition := uuid.New()
+	seedGroup := func() uuid.UUID {
+		id := uuid.New()
+		exec(`WITH added AS (INSERT INTO incoming_group(id,revision) VALUES (?,?) RETURNING id)
+			INSERT INTO incoming_group_member(group_id,variant_id) SELECT id,uuid_send(id) FROM added`, id, id.String())
+		exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,reconciled_generation) VALUES (?,1,1)`, id)
+		return id
+	}
+	groupID := seedGroup()
+	var edition LocalProviderItem
 	var releaseID uuid.UUID
 	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
 		recordingID, err := native.Save(ctx, tx, LocalProviderItem{Kind: "recording", Title: "Local comparison track"}, true)
 		if err != nil {
 			return err
 		}
-		releaseID, err = native.Save(ctx, tx, LocalProviderItem{
+		edition = LocalProviderItem{
 			Kind: "release", Title: "Local comparison release",
 			Tracks: []LocalProviderTrack{{ID: localPosition, RecordingID: recordingID}},
-		}, true)
+		}
+		releaseID, err = native.Save(ctx, tx, edition, true)
 		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
+	edition.ID = releaseID
+	sourceID := seedGroup()
+	assertLocalEditionRegistration(t, native, groupID, sourceID, edition)
+	// A release can be deleted between registration and hydration.
+	exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text)
+		WHERE group_id=?`, uuid.NewString(), uuid.NewString(), sourceID)
+	batch, err := NewIncomingMatchCandidateRepository(db).ReadLocalEditionChanges(ctx, sourceID, 1, true)
+	if err != nil || batch == nil || len(batch.IDs) != 0 {
+		t.Fatalf("obsolete release key: %+v, %v", batch, err)
+	}
+	candidates := NewIncomingMatchCandidateRepository(db)
+	unbound, err := candidates.ReadLocalEditionChanges(ctx, groupID, 1, true)
+	if err != nil || unbound == nil || !unbound.Unpublishable[releaseID] {
+		t.Fatalf("new release without credits: %+v, %v", unbound, err)
+	}
 	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, releaseID, fixture.release)
+	err = native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		return unbound.consumeTx(ctx, tx, groupID)
+	})
+	if !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("binding changed during calculation: %v", err)
+	}
+	bound, err := candidates.ReadLocalEditionChanges(ctx, groupID, 1, true)
+	if err != nil || bound == nil || bound.Unpublishable[releaseID] {
+		t.Fatalf("bound edition may reuse library credits: %+v, %v", bound, err)
+	}
 	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`), localProviderID, localPosition, fixture.position)
 	exec(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb,true) WHERE id=?`,
 		`{"version":1,"scope":"position","desired":{
@@ -95,5 +132,98 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	}
 	if _, err := repo.ReadPositionTagComparison(ctx, uuid.New(), fixture.position); !errors.Is(err, ErrLibraryPositionNotFound) {
 		t.Fatalf("wrong release for exact position returned %v", err)
+	}
+}
+
+// Exercise JSONB merging and rollback before binding the committed edition.
+// The second group arrives after creation and has its own settled generation.
+func assertLocalEditionRegistration(t *testing.T, native *LocalProviderRepository, groupID, sourceID uuid.UUID, edition LocalProviderItem) {
+	t.Helper()
+	ctx := t.Context()
+	pending := func(db bun.IDB) map[string]uuid.UUID {
+		t.Helper()
+		var raw string
+		if err := db.NewRaw(`SELECT pending_local_editions::text FROM incoming_matching_generation
+			WHERE group_id=? AND requested_generation=1 AND reconciled_generation=1 AND high_water=0
+			AND current_run_id IS NULL`, groupID).Scan(ctx, &raw); err != nil {
+			t.Fatalf("read Local editions without advancing matching generations: %v", err)
+		}
+		var revisions map[string]uuid.UUID
+		if err := json.Unmarshal([]byte(raw), &revisions); err != nil {
+			t.Fatal(err)
+		}
+		return revisions
+	}
+	key := edition.ID.String()
+	created := pending(native.db)
+	if len(created) != 1 || created[key] == uuid.Nil {
+		t.Fatalf("create %s: pending = %v", key, created)
+	}
+
+	rollback := errors.New("roll back Local edits")
+	err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := native.Save(ctx, tx, edition, false); err != nil {
+			return err
+		}
+		if got := pending(tx); !maps.Equal(got, created) {
+			t.Fatalf("equal save changed pending editions from %v to %v", created, got)
+		}
+
+		// M22 registers explicitly, excluding only the originating group.
+		second, err := native.save(ctx, tx, LocalProviderItem{Kind: "release", Title: "Second edition"}, true)
+		if err != nil {
+			return err
+		}
+		if err := requestLocalEditionMatchingTx(ctx, tx, second, sourceID); err != nil {
+			return err
+		}
+		var registered bool
+		if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_generation WHERE group_id=? AND pending_local_editions<>'{}'::jsonb)`,
+			sourceID).Scan(ctx, &registered); err != nil {
+			return err
+		}
+		if registered {
+			t.Fatal("equal save or M22 registered the source group")
+		}
+		both := pending(tx)
+		if len(both) != 2 || both[key] != created[key] || both[second.String()] == uuid.Nil {
+			t.Fatalf("add %s to %v: pending = %v", second, created, both)
+		}
+
+		// Even a later ordinary edit must leave the M22 manual group alone.
+		if _, err := promoteIncomingGroupMatchingManual(ctx, tx, sourceID); err != nil {
+			return err
+		}
+		var previous string
+		if err := tx.NewRaw(`SELECT pending_local_editions::text FROM incoming_matching_generation WHERE group_id=?`,
+			groupID).Scan(ctx, &previous); err != nil {
+			return err
+		}
+		title := "Changed position"
+		edition.Tracks[0].TitleOverride = &title
+		if _, err := native.Save(ctx, tx, edition, false); err != nil {
+			return err
+		}
+		var manual bool
+		if err := tx.NewRaw(`SELECT a.mode='manual' AND g.pending_local_editions='{}'::jsonb
+			FROM incoming_matching_generation g JOIN incoming_group_matching_authority a USING(group_id)
+			WHERE g.group_id=?`, sourceID).Scan(ctx, &manual); err != nil || !manual {
+			t.Fatalf("manual group changed after Local edit: %v, %v", manual, err)
+		}
+		stale := LocalEditionChanges{pending: previous, previous: "null"}
+		if err := stale.consumeTx(ctx, tx, groupID); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("older edition revision acknowledged: %v", err)
+		}
+		got := pending(tx)
+		if len(got) != 2 || got[key] == uuid.Nil || got[key] == both[key] || got[second.String()] != both[second.String()] {
+			t.Fatalf("edit %s: pending changed from %v to %v", key, both, got)
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatalf("Local edit transaction returned %v, want rollback", err)
+	}
+	if got := pending(native.db); !maps.Equal(got, created) {
+		t.Fatalf("rollback left pending editions %v, want %v", got, created)
 	}
 }

@@ -10,9 +10,13 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type reconcileOutageFallbackStub struct {
+	changes       *persistence.LocalEditionChanges
+	finalist      *catalogdb.MatchingRelease
+	excluded      map[uuid.UUID]bool
 	runID         uuid.UUID
 	generation    int64
 	target        persistence.MatchingLayoutTarget
@@ -28,6 +32,24 @@ type reconcileOutageFallbackStub struct {
 	settlementErr error
 	commits       []persistence.AutomaticLocalFallbackCommit
 	settlements   []persistence.AutomaticLocalFallbackSettlement
+}
+
+func (stub *reconcileOutageFallbackStub) ReadLocalEditionChanges(context.Context, uuid.UUID, int64, bool) (*persistence.LocalEditionChanges, error) {
+	return stub.changes, nil
+}
+
+func (stub *reconcileOutageFallbackStub) UnpublishableLocalEditions(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error) {
+	return stub.excluded, nil
+}
+
+func (stub *reconcileOutageFallbackStub) LocalEditionFinalists(_ context.Context, ids []uuid.UUID) (catalogdb.MatchingLocalSelection, error) {
+	if stub.finalist != nil && len(ids) == 1 && ids[0] == stub.finalist.ID {
+		return catalogdb.MatchingLocalSelection{
+			HeaderDigest: "headers",
+			Layouts:      catalogdb.MatchingLocalSelectionSnapshot{Releases: []catalogdb.MatchingRelease{*stub.finalist}, Digest: "finalist"},
+		}, nil
+	}
+	return catalogdb.MatchingLocalSelection{}, errors.New("unexpected Local finalists")
 }
 
 func (stub *reconcileOutageFallbackStub) ResolveCatalogSelection(ctx context.Context, groupID uuid.UUID, generation int64) error {
@@ -133,6 +155,66 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 			WithLocalFallback(outage, reconcileLocalLayoutStub{layout: layout})
 		return reconciler, provider, admission, requests
 	}
+
+	t.Run("settled Local writes compare both editions without external admission", func(t *testing.T) {
+		groupID := uuid.New()
+		winner := matchingLayoutIncomingRelease(uuid.NewString(), 1, "{}")
+		other := matchingLayoutIncomingRelease(uuid.NewString(), 1, "{}")
+		other.Tracks[0].RecordingTitle = "ZZZZZZZ"
+		changes := &persistence.LocalEditionChanges{
+			Layouts: catalogdb.MatchingLocalSelectionSnapshot{Releases: []catalogdb.MatchingRelease{other, winner}},
+		}
+		target := persistence.MatchingLayoutTarget{
+			Evidence: []byte(`{"schema_version":1}`), Threshold: .7,
+			Captures: []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(memberID, uuid.New(), 1)},
+		}
+		stub := &reconcileOutageFallbackStub{target: target, changes: changes}
+		layout, err := scoreLocalEditions(t.Context(), target, changes.Layouts.Releases)
+		if err != nil || layout.Stage.ProviderReleaseID == nil || *layout.Stage.ProviderReleaseID != winner.ID {
+			t.Fatalf("changed editions: %+v, %v", layout, err)
+		}
+		layout.ReleaseIDs = []uuid.UUID{winner.ID, other.ID}
+		reconciler, provider, admission, requests := newReconciler(groupID, 8, stub, layout)
+		requests.requests[0].LocalOnly = true
+		requests.requests[0].ReconciledGeneration = 8
+		for i := range 2 {
+			if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+				t.Fatal(err)
+			}
+			if stub.saveCalls != i+1 || stub.localResult.Changes != changes || (len(stub.localResult.Evidence) != 0) != (i == 0) {
+				t.Fatalf("Local change %d: %+v", i, stub.localResult)
+			}
+			changes.Layouts.Releases = []catalogdb.MatchingRelease{other}
+		}
+		// A positive outside the ordinary shortlist must still compete.
+		changes.Layouts.Releases = []catalogdb.MatchingRelease{winner}
+		stub.finalist = &winner
+		reconciler.localCatalog = reconcileLocalLayoutStub{layout: negative}
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+			t.Fatal(err)
+		}
+		intent, err := stub.localResult.LocalIntent(groupID)
+		if err != nil || intent.ProviderReleaseID != winner.ID || changes.Ordinary == nil {
+			t.Fatalf("changed edition outside shortlist: %+v, %v", intent, err)
+		}
+		// A catalog release without a required artist must not block MB.
+		changes.Layouts.Releases = []catalogdb.MatchingRelease{other}
+		stub.excluded = map[uuid.UUID]bool{winner.ID: true}
+		changes.RefreshMiss = true
+		reconciler.localCatalog = reconcileLocalLayoutStub{layout: MatchingLocalLayoutStage{
+			Stage: layout.Stage, HeaderDigest: "headers", ReleaseIDs: []uuid.UUID{winner.ID}, LayoutDigest: "finalist",
+		}}
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+			t.Fatal(err)
+		}
+		decision, err := DecodeMatchingDecision(stub.localResult.Evidence)
+		if err != nil || decision.Outcome != MatchingDecisionOutcomeInfeasible {
+			t.Fatalf("unpublishable edition: %+v, %v", decision, err)
+		}
+		if len(provider.queries) != 0 || len(admission.groups) != 0 || len(requests.acked) != 0 || stub.resolutions != 0 {
+			t.Fatal("Local-only review reopened a settled generation")
+		}
+	})
 
 	t.Run("applies full layout without artist admission", func(t *testing.T) {
 		groupID, runID := uuid.New(), uuid.New()

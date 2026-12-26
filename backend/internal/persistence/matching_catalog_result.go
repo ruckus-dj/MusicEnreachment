@@ -16,23 +16,21 @@ import (
 var ErrLateLocalTargetChanged = fmt.Errorf("late Local target changed: %w", ErrIncomingMatchConflict)
 
 type LocalCatalogResult struct {
-	LayoutTarget json.RawMessage `json:"layout_target"`
-	Evidence     json.RawMessage `json:"evidence"`
-	HeaderDigest string          `json:"header_digest"`
-	ReleaseIDs   []uuid.UUID     `json:"release_ids"`
-	LayoutDigest string          `json:"layout_digest"`
+	OutageRunID  *uuid.UUID           `json:"outage_run_id,omitempty"`
+	Changes      *LocalEditionChanges `json:"-"`
+	LayoutTarget json.RawMessage      `json:"layout_target"`
+	Evidence     json.RawMessage      `json:"evidence"`
+	HeaderDigest string               `json:"header_digest"`
+	ReleaseIDs   []uuid.UUID          `json:"release_ids"`
+	LayoutDigest string               `json:"layout_digest"`
 }
 
 // SaveLocalCatalogResult records evidence without selecting an edition or acknowledging the request.
 func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, result LocalCatalogResult,
 ) error {
-	payload, err := json.Marshal(struct {
-		Generation int64 `json:"generation"`
-		LocalCatalogResult
-	}{generation, result})
-	if err != nil {
-		return fmt.Errorf("encode Local catalog result: %w", err)
+	if result.Changes != nil {
+		return repository.commitLocalEditionChanges(ctx, groupID, generation, result)
 	}
 	// This is evidence only. Do not lock authority before generation (the
 	// concurrent MusicBrainz admission takes those locks in the opposite order)
@@ -42,17 +40,8 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		return ErrIncomingMatchConflict
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		write, err := tx.NewRaw(`UPDATE incoming_matching_generation g
-			SET local_catalog_result=?::jsonb
-			WHERE g.group_id=? AND requested_generation=? AND reconciled_generation<requested_generation`,
-			string(payload), groupID, generation).Exec(ctx)
-		if err != nil {
-			return fmt.Errorf("save Local catalog result: %w", err)
-		}
-		if n, err := write.RowsAffected(); err != nil {
+		if err := writeLocalCatalogResult(ctx, tx, groupID, generation, result); err != nil {
 			return err
-		} else if n != 1 {
-			return ErrIncomingMatchConflict
 		}
 		// The generation row serializes deliveries. A stale catalog snapshot
 		// must roll back even when another delivery has not acknowledged yet.
@@ -149,4 +138,28 @@ func lateCatalogTarget(ctx context.Context, tx bun.Tx, groupID, runID uuid.UUID,
 	}
 	_, target.Threshold, err = DecodeMatchingLayoutTarget(target.Evidence, groupID)
 	return target, err
+}
+
+func writeLocalCatalogResult(ctx context.Context, tx bun.Tx, groupID uuid.UUID, generation int64, result LocalCatalogResult) error {
+	payload, err := json.Marshal(struct {
+		Generation int64 `json:"generation"`
+		LocalCatalogResult
+	}{generation, result})
+	if err != nil {
+		return fmt.Errorf("encode Local catalog result: %w", err)
+	}
+	write, err := tx.NewRaw(`UPDATE incoming_matching_generation g
+		SET local_catalog_result=?::jsonb
+		WHERE g.group_id=? AND requested_generation=? AND (reconciled_generation<requested_generation OR ?)
+		AND (pending_local_editions='{}'::jsonb OR catalog_apply_receipt->>'generation'=requested_generation::text)`,
+		string(payload), groupID, generation, result.Changes != nil && result.Changes.settled).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("save Local catalog result: %w", err)
+	}
+	if n, err := write.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return ErrIncomingMatchConflict
+	}
+	return nil
 }

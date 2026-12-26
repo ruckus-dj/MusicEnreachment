@@ -523,6 +523,7 @@ CREATE TABLE public.incoming_matching_generation (
     group_id uuid NOT NULL,
     identification_pending jsonb,
     local_catalog_result jsonb,
+    pending_local_editions jsonb DEFAULT '{}' NOT NULL CHECK (jsonb_typeof(pending_local_editions) = 'object'),
     catalog_apply_receipt jsonb,
     high_water bigint DEFAULT 0 NOT NULL,
     current_run_id uuid,

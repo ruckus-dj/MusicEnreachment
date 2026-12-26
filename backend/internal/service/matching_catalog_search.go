@@ -187,7 +187,11 @@ func (service *IncomingMatchingReconciliation) searchLocalCatalog(ctx context.Co
 	if err != nil {
 		return result, nil, err
 	}
-	if persist {
+	changes, err := service.localFallback.ReadLocalEditionChanges(ctx, groupID, generation, false)
+	if err != nil {
+		return result, nil, err
+	}
+	if persist && changes == nil {
 		result, err = service.localFallback.ReadLocalCatalogResult(ctx, groupID, generation, target.Evidence)
 		if err != nil {
 			return result, nil, err
@@ -200,10 +204,23 @@ func (service *IncomingMatchingReconciliation) searchLocalCatalog(ctx context.Co
 			return result, &decision, nil
 		}
 	}
-	layout, err := service.localCatalog.CalculateLayout(ctx, target.Captures, target.Threshold)
+	layout, err := service.changedLocalLayout(ctx, target, changes, false)
 	if err != nil {
 		return result, nil, err
 	}
+	result, decision, err := localSearchResult(groupID, target, layout)
+	if err != nil {
+		return result, nil, err
+	}
+	result.Changes = changes
+	if persist {
+		err = service.localFallback.SaveLocalCatalogResult(ctx, groupID, generation, result)
+	}
+	return result, decision, err
+}
+
+func localSearchResult(groupID uuid.UUID, target persistence.MatchingLayoutTarget, layout MatchingLocalLayoutStage) (persistence.LocalCatalogResult, *MatchingEvaluationDecision, error) {
+	var result persistence.LocalCatalogResult
 	decision, err := layout.catalogDecision(groupID)
 	if err != nil {
 		return result, nil, err
@@ -218,10 +235,7 @@ func (service *IncomingMatchingReconciliation) searchLocalCatalog(ctx context.Co
 		LayoutTarget: target.Evidence, Evidence: evidence, HeaderDigest: layout.HeaderDigest,
 		ReleaseIDs: layout.ReleaseIDs, LayoutDigest: layout.LayoutDigest,
 	}
-	if persist {
-		err = service.localFallback.SaveLocalCatalogResult(ctx, groupID, generation, result)
-	}
-	return result, decision, err
+	return result, decision, nil
 }
 
 func (layout MatchingLocalLayoutStage) catalogDecision(groupID uuid.UUID) (*MatchingEvaluationDecision, error) {

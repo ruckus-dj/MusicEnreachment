@@ -14,6 +14,10 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// ErrMatchingApplyWaitingLocal leaves a current MB delivery available
+// while an independent reconciliation checks a higher-priority Local write.
+var ErrMatchingApplyWaitingLocal = errors.New("matching apply waiting for Local reconciliation")
+
 // MatchingApplyCalculator scores a detached snapshot without holding write locks.
 type MatchingApplyCalculator func(context.Context, CurrentArtistCalculationInput, IncomingMatchEvaluationHeader) (json.RawMessage, error)
 
@@ -203,6 +207,19 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 		}
 		if err != nil {
 			return input, false, err
+		}
+		if choice.waitingLocal && choice.runID == intent.ParentRunID && choice.revision == intent.EvaluationRevision {
+			var live bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_reconcile_event e
+				LEFT JOIN river_job j ON j.id=e.registered_job_id
+				WHERE e.reason='current' AND (e.state='pending' OR
+					(e.state='dispatched' AND j.state IN ('available','running','scheduled','retryable'))))`).Scan(ctx, &live); err != nil {
+				return input, false, err
+			}
+			if live {
+				return input, false, ErrMatchingApplyWaitingLocal
+			}
+			return input, false, ErrIncomingMatchConflict
 		}
 		if choice.code != "musicbrainz" || choice.runID != intent.ParentRunID || choice.revision != intent.EvaluationRevision {
 			return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)

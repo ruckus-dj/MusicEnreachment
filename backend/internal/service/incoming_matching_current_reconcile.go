@@ -159,6 +159,9 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	for _, groupID := range requestOrder {
 		request := requested[groupID]
 		group, exists := groups[groupID]
+		if request.LocalOnly && (!exists || group.Authority.Mode != "automatic" || len(group.Group.UnreadyMembers) != 0) {
+			continue
+		}
 		if !exists {
 			acknowledged, err := service.currentRequests.AcknowledgeRemovedCurrentGroup(ctx, groupID, request.RequestedGeneration)
 			if err != nil {
@@ -203,6 +206,9 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		if err != nil {
 			return fmt.Errorf("check active current incoming membership for group %s: %w", groupID, err)
 		}
+		if !active && request.LocalOnly {
+			continue
+		}
 		if !active {
 			// The raw group still exists but every persisted member already has a
 			// live source link. Settle only the observed generation so a later
@@ -229,6 +235,9 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		// An otherwise settled group can have no matching target (for example
 		// a multi-stream probe). A later analysis requests its own generation.
 		captures := flattenReconcileCaptures(group)
+		if request.LocalOnly && (len(captures) == 0 || !matchingGroupAudioReady(captures)) {
+			continue
+		}
 		if len(captures) == 0 {
 			deferred = true
 			continue
@@ -239,7 +248,16 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			}
 			continue
 		}
-		err = service.searchCurrentCatalogs(ctx, group, captures, delivery, request.RequestedGeneration)
+		if request.LocalOnly {
+			// A Local write never reopens identification or external searches.
+			err = service.reviewLocalEditions(ctx, groupID, request.RequestedGeneration)
+		} else {
+			err = service.searchCurrentCatalogs(ctx, group, captures, delivery, request.RequestedGeneration)
+		}
+		if request.LocalOnly && (errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) ||
+			errors.Is(err, persistence.ErrCatalogDisabled) || errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh)) {
+			continue
+		}
 		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			// A competing delivery can finish immediately. Keep processing
 			// other groups and preserve the worker's short conflict retry.
@@ -266,7 +284,9 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		if err != nil {
 			return fmt.Errorf("search automatic catalogs for group %s: %w", groupID, err)
 		}
-		quiescenceGroups[groupID] = struct{}{}
+		if !request.LocalOnly {
+			quiescenceGroups[groupID] = struct{}{}
+		}
 	}
 	if conflict != nil {
 		return errors.Join(ErrIncomingMatchingReconciliationDeferred, conflict)

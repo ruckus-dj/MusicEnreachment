@@ -17,9 +17,11 @@ import (
 // evidence that produced it; the settlement transaction rechecks them before it
 // acknowledges the observed generation as manual review.
 type AutomaticLocalFallbackSettlement struct {
+	Changes                   *LocalEditionChanges
 	GroupID                   uuid.UUID
 	OutageRunID               uuid.UUID
 	ObservedRequestGeneration int64
+	Evidence                  json.RawMessage
 	LayoutTarget              json.RawMessage
 	HeaderDigest              string
 	ReleaseIDs                []uuid.UUID
@@ -42,6 +44,23 @@ func (settlement AutomaticLocalFallbackSettlement) validate() error {
 	return nil
 }
 
+// Only a solver miss can authorize a later search on the acknowledged inputs.
+func localCatalogMiss(groupID uuid.UUID, evidence json.RawMessage) (bool, error) {
+	outcome, err := decodeMatchingApplyOutcome(evidence)
+	if err != nil || outcome.GroupID != groupID {
+		return false, ErrIncomingMatchConflict
+	}
+	if outcome.Outcome != "infeasible" {
+		return false, nil
+	}
+	var assignments []json.RawMessage
+	if len(outcome.SelectedRelease) != 0 || (len(outcome.Assignments) != 0 &&
+		(json.Unmarshal(outcome.Assignments, &assignments) != nil || len(assignments) != 0)) {
+		return false, ErrIncomingMatchConflict
+	}
+	return true, nil
+}
+
 // SettleAutomaticLocalFallbackManual acknowledges one negative automatic Local
 // fallback decision only after rechecking the exact generation, the terminal
 // MusicBrainz outage evidence, the frozen layout target and the Local catalog
@@ -56,9 +75,14 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 	if err := settlement.validate(); err != nil {
 		return err
 	}
+	miss, err := localCatalogMiss(settlement.GroupID, settlement.Evidence)
+	if err != nil {
+		return err
+	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := lockAutomaticLocalFallbackEvidence(ctx, tx, "settle automatic Local fallback",
-			settlement.GroupID, settlement.OutageRunID, settlement.ObservedRequestGeneration); err != nil {
+		generation, err := lockAutomaticLocalFallbackEvidence(ctx, tx, "settle automatic Local fallback",
+			settlement.GroupID, settlement.OutageRunID, settlement.ObservedRequestGeneration)
+		if err != nil {
 			return err
 		}
 		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, settlement.GroupID, settlement.LayoutTarget)
@@ -79,6 +103,19 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 		}
 		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, settlement.HeaderDigest, settlement.ReleaseIDs, settlement.LayoutDigest); err != nil {
 			return err
+		}
+		if err := generation.consumeOutageChanges(ctx, tx, settlement.GroupID, settlement.Changes); err != nil {
+			return err
+		}
+		if miss {
+			result := LocalCatalogResult{
+				OutageRunID: &settlement.OutageRunID, Evidence: settlement.Evidence,
+				LayoutTarget: settlement.LayoutTarget, HeaderDigest: settlement.HeaderDigest,
+				ReleaseIDs: settlement.ReleaseIDs, LayoutDigest: settlement.LayoutDigest,
+			}
+			if err := writeLocalCatalogResult(ctx, tx, settlement.GroupID, settlement.ObservedRequestGeneration, result); err != nil {
+				return err
+			}
 		}
 		inventory := NewSourceInventoryRepository(repository.db)
 		if err := inventory.AcknowledgeCurrentRequestWith(ctx, tx, settlement.GroupID, settlement.ObservedRequestGeneration); err != nil {
@@ -127,7 +164,7 @@ func lockAutomaticLocalFallbackEvidence(
 	if generation.CurrentRunID == nil || *generation.CurrentRunID != outageRunID {
 		return generation, fmt.Errorf("%s: current run is not the observed outage: %w", operation, ErrIncomingMatchConflict)
 	}
-	// The pending generation must still be the dedicated generation written by
+	// The observed generation must still be the dedicated generation written by
 	// the outage failure, not a later independent request. The marker and the
 	// original-admission-generation relation are both required.
 	evidenceRunID, err := currentMatchingMusicBrainzOutageFallback(ctx, tx, groupID, observedGeneration)
@@ -177,4 +214,16 @@ func requireAutomaticLocalFallbackActiveMembers(activity IncomingMembershipActiv
 		delete(active, memberID)
 	}
 	return nil
+}
+
+// The outage search has no separate save step. Consume its exact batch in
+// the transaction that records the decision, including a manual disposition.
+func (generation automaticLocalFallbackGeneration) consumeOutageChanges(ctx context.Context, tx bun.Tx, groupID uuid.UUID, batch *LocalEditionChanges) error {
+	if generation.HasLocalChanges != (batch != nil) {
+		return ErrIncomingMatchConflict
+	}
+	if batch == nil {
+		return nil
+	}
+	return batch.consumeTx(ctx, tx, groupID)
 }

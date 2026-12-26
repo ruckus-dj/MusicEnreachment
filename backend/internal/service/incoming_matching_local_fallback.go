@@ -8,9 +8,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type incomingMatchingOutageFallbackRepository interface {
+	ReadLocalEditionChanges(context.Context, uuid.UUID, int64, bool) (*persistence.LocalEditionChanges, error)
+	UnpublishableLocalEditions(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error)
+	LocalEditionFinalists(context.Context, []uuid.UUID) (catalogdb.MatchingLocalSelection, error)
 	ResolveCatalogSelection(context.Context, uuid.UUID, int64) error
 	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
 	ReadLocalCatalogResult(context.Context, uuid.UUID, int64, json.RawMessage) (persistence.LocalCatalogResult, error)
@@ -44,6 +48,7 @@ func (service *IncomingMatchingReconciliation) settleLocalSearch(ctx context.Con
 		_, err = service.localFallback.ApplyAutomaticLocalFallback(ctx, persistence.AutomaticLocalFallbackCommit{
 			GroupID:                   groupID,
 			OutageRunID:               outageRunID,
+			Changes:                   local.Changes,
 			ObservedRequestGeneration: requestedGeneration,
 			ProviderReleaseID:         intent.ProviderReleaseID,
 			Assignments:               intent.Assignments,
@@ -61,12 +66,14 @@ func (service *IncomingMatchingReconciliation) settleLocalSearch(ctx context.Con
 	} else if state != MatchingDecisionReview {
 		return ErrIncomingMatchingReconciliationDeferred
 	}
-	// The attempted apply rolled back. Settle only if the same evidence
-	// still belongs to this outage and generation.
+	// Keep the original outcome. A protected selection or an indeterminate
+	// layout also goes to review, but neither proves a catalog miss.
 	return service.localFallback.SettleAutomaticLocalFallbackManual(ctx, persistence.AutomaticLocalFallbackSettlement{
 		GroupID:                   groupID,
 		OutageRunID:               outageRunID,
+		Changes:                   local.Changes,
 		ObservedRequestGeneration: requestedGeneration,
+		Evidence:                  local.Evidence,
 		LayoutTarget:              local.LayoutTarget,
 		HeaderDigest:              local.HeaderDigest,
 		ReleaseIDs:                local.ReleaseIDs,

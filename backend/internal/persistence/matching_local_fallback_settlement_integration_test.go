@@ -14,6 +14,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	localprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	"github.com/uptrace/bun"
 )
 
@@ -33,6 +34,7 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	settlement.Evidence = evidence
 	local := persistence.LocalCatalogResult{
 		LayoutTarget: settlement.LayoutTarget, HeaderDigest: settlement.HeaderDigest, Evidence: evidence,
 	}
@@ -184,17 +186,42 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 
 	// Only this case consumes the outage generation. It also proves that the
 	// preceding refusals left the original settlement usable.
+	var acknowledgedMiss string
 	t.Run("settles proved absence as manual review", func(t *testing.T) {
 		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); err != nil {
 			t.Fatalf("settle manual fallback: %v", err)
 		}
 		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
+		// Read JSONB directly because the resume API intentionally hides ACKs.
+		want, err := json.Marshal(struct {
+			Generation int64 `json:"generation"`
+			persistence.LocalCatalogResult
+		}{settlement.ObservedRequestGeneration, persistence.LocalCatalogResult{
+			OutageRunID: &settlement.OutageRunID, Evidence: evidence,
+			LayoutTarget: settlement.LayoutTarget, HeaderDigest: settlement.HeaderDigest,
+			ReleaseIDs: settlement.ReleaseIDs, LayoutDigest: settlement.LayoutDigest,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var exact bool
+		acknowledgedMiss = string(want)
+		if err := run.db.NewRaw(`SELECT local_catalog_result=?::jsonb FROM incoming_matching_generation
+			WHERE group_id=? AND requested_generation=? AND reconciled_generation=requested_generation`,
+			string(want), settlement.GroupID, settlement.ObservedRequestGeneration).Scan(run.ctx, &exact); err != nil || !exact {
+			t.Fatalf("outage miss did not survive ACK on its exact inputs: exact=%t err=%v", exact, err)
+		}
 		if _, err := restarted.ReadLocalCatalogResult(run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration, settlement.LayoutTarget); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			t.Fatalf("acknowledged generation allowed another Local search: %v", err)
 		}
 	})
 
 	t.Run("Local miss without a MusicBrainz run also records review", func(t *testing.T) {
+		// Restore the outage ACK for the late edition below.
+		restore(t, `UPDATE incoming_matching_generation SET requested_generation=?, reconciled_generation=?,
+			local_catalog_result=?::jsonb WHERE group_id=?`, settlement.ObservedRequestGeneration,
+			settlement.ObservedRequestGeneration, acknowledgedMiss, settlement.GroupID)
+		restore(t, `DELETE FROM catalog_policy WHERE code='musicbrainz'`)
 		if err := persistence.NewSetupManagerRepository(run.db).SetCatalogPolicy(run.ctx, "musicbrainz", 10, false); err != nil {
 			t.Fatal(err)
 		}
@@ -203,12 +230,113 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		}); err != nil {
 			t.Fatal(err)
 		}
-		settlement.ObservedRequestGeneration++
-		if err := save(); err != nil {
+		next := settlement
+		next.ObservedRequestGeneration++
+		if err := restarted.SaveLocalCatalogResult(run.ctx, next.GroupID, next.ObservedRequestGeneration, local); err != nil {
 			t.Fatal(err)
 		}
-		if err := restarted.ResolveCatalogSelection(run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration); err != nil {
+		if err := restarted.ResolveCatalogSelection(run.ctx, next.GroupID, next.ObservedRequestGeneration); err != nil {
 			t.Fatal(err)
+		}
+		assertAutomaticLocalFallbackManualSettlement(t, run, next, true)
+	})
+
+	t.Run("only a changed Local edition can apply after the outage ACK", func(t *testing.T) {
+		ctx, groupID, generation := run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration
+		restarted.WithRiverInserter(openScanEnqueueRiver(t, run.db))
+		catalog := persistence.NewLocalProviderRepository(run.db, localprovider.NewRepository(run.db))
+		trackID := uuid.New()
+		if err := catalog.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+			artist, err := catalog.Save(ctx, tx, persistence.LocalProviderItem{Kind: "artist", Name: "Fixture Artist"}, true)
+			if err != nil {
+				return err
+			}
+			credits := []catalogdb.Credit{{ArtistID: artist, Name: "Fixture Artist"}}
+			recording, err := catalog.Save(ctx, tx, persistence.LocalProviderItem{
+				Kind: "recording", Title: "Fixture Track", Credits: credits,
+			}, true)
+			if err != nil {
+				return err
+			}
+			_, err = catalog.Save(ctx, tx, persistence.LocalProviderItem{
+				Kind: "release", Title: "Fixture Album", Credits: credits,
+				Tracks: []persistence.LocalProviderTrack{{ID: trackID, RecordingID: recording}},
+			}, true)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		read := func(t *testing.T) *persistence.LocalEditionChanges {
+			t.Helper()
+			changes, err := restarted.ReadLocalEditionChanges(ctx, groupID, generation, true)
+			if err != nil || changes == nil || len(changes.IDs) != 1 {
+				t.Fatalf("expected one pending Local edition after ACK: %v", err)
+			}
+			return changes
+		}
+		changes := read(t)
+		selection, err := restarted.LocalEditionFinalists(ctx, changes.IDs)
+		if err != nil || len(selection.Layouts.Releases) != 1 {
+			t.Fatalf("read Local finalist: %v", err)
+		}
+		release := selection.Layouts.Releases[0]
+		unique, err := json.Marshal(map[string]any{"evaluation_decision": map[string]any{
+			"version": persistence.MatchingDecisionVersion, "group_id": groupID, "outcome": "unique",
+			"selected_release": map[string]any{"provider_release_id": release.ID, "provider_release_key": release.ProviderKey},
+			"assignments": []domain.MatchingAssignment{
+				{FileMemberID: run.source.memberA, ProviderTrackID: trackID, Medium: 1, Position: 1},
+				{FileMemberID: run.source.memberB, ProviderTrackID: trackID, Medium: 1, Position: 1},
+			},
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// An unrelated grouping pass changes the epoch, not this group's inputs.
+		if _, err := run.db.NewRaw(`UPDATE incoming_grouping_state SET revision=revision+1 WHERE singleton`).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		current, err := restarted.CaptureMatchingLayoutTarget(ctx, groupID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := persistence.LocalCatalogResult{
+			Changes: changes, LayoutTarget: current.Evidence, Evidence: unique,
+			HeaderDigest: selection.HeaderDigest, ReleaseIDs: changes.IDs, LayoutDigest: selection.Layouts.Digest,
+		}
+		intent, err := result.LocalIntent(groupID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit := persistence.AutomaticLocalFallbackCommit{
+			GroupID: groupID, ObservedRequestGeneration: generation, OutageRunID: settlement.OutageRunID,
+			ProviderReleaseID: release.ID, Assignments: intent.Assignments, LayoutTarget: result.LayoutTarget,
+			HeaderDigest: result.HeaderDigest, ReleaseIDs: result.ReleaseIDs, LayoutDigest: result.LayoutDigest,
+		}
+		if _, err := restarted.ApplyAutomaticLocalFallback(ctx, commit); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("ordinary apply after ACK: %v", err)
+		}
+		// Read after changing the proof so the batch CAS itself still matches.
+		for field, value := range map[string]any{"outage_run_id": uuid.New(), "generation": generation - 1} {
+			t.Run("stale "+field, func(t *testing.T) {
+				if _, err := run.db.NewRaw(`UPDATE incoming_matching_generation SET local_catalog_result=
+					local_catalog_result || jsonb_build_object(?::text, ?) WHERE group_id=?`, field, value, groupID).Exec(ctx); err != nil {
+					t.Fatal(err)
+				}
+				restore(t, `UPDATE incoming_matching_generation SET local_catalog_result=?::jsonb WHERE group_id=?`, acknowledgedMiss, groupID)
+				stale := result
+				stale.Changes = read(t)
+				if err := restarted.SaveLocalCatalogResult(ctx, groupID, generation, stale); err != nil {
+					t.Fatal(err)
+				}
+				read(t) // A stale proof must leave the edition pending.
+			})
+		}
+		if err := restarted.SaveLocalCatalogResult(ctx, groupID, generation, result); err != nil {
+			t.Fatal(err)
+		}
+		got, err := restarted.ApplyAutomaticLocalFallback(ctx, commit)
+		if err != nil || !got.Replayed || got.LocalReleaseID == uuid.Nil || got.RecheckID == uuid.Nil {
+			t.Fatalf("late Local apply did not persist the outage receipt: %+v, %v", got, err)
 		}
 		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
 	})

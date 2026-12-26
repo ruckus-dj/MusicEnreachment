@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -71,6 +72,13 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 		defer cancel()
 		if releaseErr := worker.repository.ReleaseMatchingApplyDelivery(releaseCtx, operation.ID, operation.Attempt, int64(job.ID), epoch); releaseErr != nil {
 			return fmt.Errorf("release failed matching apply delivery: %v: %w", releaseErr, err)
+		}
+		if errors.Is(err, persistence.ErrMatchingApplyWaitingLocal) &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return river.JobSnooze(time.Second)
 		}
 		return err
 	}
