@@ -250,6 +250,10 @@ func TestPublicationAdmissionAtomicNamespaceAndFencesPostgreSQL(t *testing.T) {
 			t.Fatalf("enqueue rollback left %s rows: %d", check.table, count)
 		}
 	}
+	t.Run("source-free lyrics retry", func(t *testing.T) {
+		failed.ExpectedReleaseID = release
+		runLyricsRetryAdmission(t, db, failed)
+	})
 }
 
 func TestValidatePublicationManifestRejectsUnsafePaths(t *testing.T) {

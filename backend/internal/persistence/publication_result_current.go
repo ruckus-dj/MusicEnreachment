@@ -368,6 +368,10 @@ func providerTagResultCurrent(current TrackPublication, observation PublicationS
 	if err != nil || !sameJSONValue(mustPublicationJSON(expectedAssets), mustPublicationJSON(afterAssets)) {
 		return false
 	}
+	return sameRewriteAudioFacts(current, observation)
+}
+
+func sameRewriteAudioFacts(current TrackPublication, observation PublicationStageObservation) bool {
 	beforeFacts, ok := publicationAudioFactsFromObservation(current.ActualAudio)
 	afterFacts, afterOK := publicationAudioFactsFromObservation(observation.ActualAudio)
 	return ok && afterOK && beforeFacts.Codec == afterFacts.Codec && beforeFacts.Container == afterFacts.Container &&

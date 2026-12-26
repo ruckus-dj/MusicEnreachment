@@ -7,11 +7,33 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// Use the existing transaction lock namespace. Only changes to the effective
+// lyrics policy need to exclude fresh retry permits.
+const lyricsRetryPolicyGateKey int32 = 6
+
+func lockLyricsRetryPolicy(ctx context.Context, tx bun.Tx) error {
+	if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, lyricsRetryPolicyGateKey); err != nil {
+		return fmt.Errorf("lock lyrics retry policy: %w", err)
+	}
+	return nil
+}
+
+// A permit has no TTL. River cancellation can precede writer return, and
+// recovery can retain the receipt for inspection without authority to rename.
+const activeLyricsRetryPermitSQL = `SELECT 1 FROM publication_ordinary_install_permit i
+	JOIN track_publication_attempt a ON a.operation_id=i.operation_id AND a.position_id=i.position_id
+		AND a.epoch=i.epoch AND a.candidate_generation=i.candidate_generation
+	JOIN publication_execution_claim c ON c.operation_id=i.operation_id AND c.application_attempt=i.application_attempt
+		AND c.epoch=i.epoch AND c.river_job_id=i.river_job_id AND c.river_attempt=i.river_attempt
+		AND c.claim_uuid=i.claim_uuid AND c.boot_uuid=i.boot_uuid AND c.delivery_token=i.delivery_token
+	WHERE c.state='executing' AND i.recovery_river_job_id IS NULL
+		AND a.frozen_inputs->>'automatic_lyrics_retry' IS NOT NULL`
+
 // Capture only authority used for a fresh native mutation. Binding changes
 // and unrelated sources create more work; they do not revoke this permit.
 // In particular, a pending cover draft is not a new selected cover.
 func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (string, error) {
-	if input.checkProviderLyrics() {
+	if input.AutomaticLyricsRetry != nil || input.checkProviderLyrics() {
 		ok, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
 		if err != nil {
 			return "", err
@@ -58,6 +80,16 @@ func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublication
 func checkInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs, expected string) error {
 	if expected == "" {
 		return nil
+	}
+	if input.AutomaticLyricsRetry != nil {
+		// Read both authorities in a fresh snapshot after acquiring the locks.
+		// Once this transaction commits, the ordinary permit protects the rename.
+		if err := lockLyricsRetryPolicy(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM release_track WHERE id=? FOR SHARE`, attempt.PositionID); err != nil {
+			return fmt.Errorf("lock lyrics retry position: %w", err)
+		}
 	}
 	actual, err := readInstallInputs(ctx, tx, attempt, input)
 	if err != nil {

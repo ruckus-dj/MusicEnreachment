@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -27,7 +26,7 @@ var (
 type libraryPublicationRepository interface {
 	ReadLibraryPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryPublicationContext, error)
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
-	AdmitManualLyricsRewrite(context.Context, persistence.ManualLyricsAdmission, persistence.RiverInserter) (uuid.UUID, error)
+	AdmitLyricsRewrite(context.Context, persistence.LyricsAdmission, persistence.RiverInserter) (uuid.UUID, error)
 }
 
 type libraryPublicationSettings interface {
@@ -87,6 +86,7 @@ type LibraryPublicationView struct {
 	ManualLyrics                *LibraryPublicationManualLyrics          `json:"manual_lyrics,omitempty"`
 	ManualLyricsReceipt         *LibraryPublicationManualLyricsReceipt   `json:"manual_lyrics_receipt,omitempty"`
 	CanApplyManualLyrics        bool                                     `json:"can_apply_manual_lyrics"`
+	CanRetryLyrics              bool                                     `json:"can_retry_lyrics"`
 	SourceCleanupWarnings       []LibraryPublicationSourceCleanupWarning `json:"source_cleanup_warnings,omitempty"`
 }
 
@@ -104,7 +104,7 @@ type LibraryPublicationSourceCleanupWarning struct {
 	ActiveRetryOperationID *uuid.UUID `json:"active_retry_operation_id,omitempty"`
 }
 
-type LibraryPublicationApplyManualLyricsRequest struct {
+type LibraryPublicationLyricsRequest struct {
 	ExpectedEpoch            uuid.UUID
 	ExpectedGeneration       uuid.UUID
 	ExpectedMetadataRevision int64
@@ -167,54 +167,129 @@ func (service *LibraryPublications) Read(ctx context.Context, releaseID, positio
 		return LibraryPublicationView{}, fmt.Errorf("read library publication: %w", err)
 	}
 	view, _, _ := libraryPublicationView(projection)
+	_, retryErr := service.lyricsRetryInputs(ctx, projection)
+	view.CanRetryLyrics = retryErr == nil
 	for _, warning := range projection.SourceCleanupWarnings {
 		view.SourceCleanupWarnings = append(view.SourceCleanupWarnings, LibraryPublicationSourceCleanupWarning{OriginalOperationID: warning.OriginalOperationID, SafeError: warning.SafeError, CanRetry: warning.CanRetry, ActiveRetryOperationID: warning.ActiveRetryOperationID})
 	}
 	return view, nil
 }
 
-func (service *LibraryPublications) ApplyManualLyrics(ctx context.Context, releaseID, positionID uuid.UUID, request LibraryPublicationApplyManualLyricsRequest) (uuid.UUID, error) {
-	if service == nil || service.repository == nil || service.settings == nil || service.river == nil {
-		return uuid.Nil, errors.New("apply manual lyrics: required dependencies are unavailable")
-	}
-	if releaseID == uuid.Nil || positionID == uuid.Nil || request.ExpectedEpoch == uuid.Nil || request.ExpectedGeneration == uuid.Nil || request.ExpectedMetadataRevision < 0 {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics: %w", ErrLibraryPublicationConflict)
-	}
-	projection, err := service.repository.ReadLibraryPublicationContext(ctx, releaseID, positionID)
+func (service *LibraryPublications) ApplyManualLyrics(ctx context.Context, releaseID, positionID uuid.UUID, request LibraryPublicationLyricsRequest) (uuid.UUID, error) {
+	projection, err := service.lyricsContext(ctx, releaseID, positionID, request)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("read library publication for manual lyrics: %w", err)
+		return uuid.Nil, err
 	}
-	view, field, eligible := libraryPublicationView(projection)
-	if !eligible || view.ReleaseID != releaseID || view.PositionID != positionID ||
-		projection.ActiveEpoch != request.ExpectedEpoch || projection.Metadata.Revision != request.ExpectedMetadataRevision ||
-		projection.Current == nil || projection.Current.Record.Generation != request.ExpectedGeneration ||
-		projection.Current.Record.Epoch != request.ExpectedEpoch || projection.ActiveEpoch != projection.Current.Record.Epoch {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics: %w", ErrLibraryPublicationConflict)
+	view, _, eligible := libraryPublicationView(projection)
+	if !eligible || !projection.ManualLyrics.Pending {
+		return uuid.Nil, ErrLibraryPublicationConflict
 	}
-	if projection.ActiveAttempt != nil {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics: %w", ErrLibraryPublicationConflict)
-	}
-	lyrics, state, err := desiredManualLyrics(field)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics: %w", err)
-	}
-	if !projection.ManualLyrics.Pending {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics is already current: %w", ErrLibraryPublicationConflict)
-	}
-	if !manualLyricsCurrentSupported(projection.Current) {
-		return uuid.Nil, fmt.Errorf("apply manual lyrics: %w", ErrLibraryPublicationUnavailable)
+	if !view.CanApplyManualLyrics {
+		return uuid.Nil, ErrLibraryPublicationUnavailable
 	}
 	selections, err := service.selectedFFmpegPair(ctx)
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("select managed publication tools: %w", err)
 	}
-	inputs := buildManualLyricsPublicationInputs(projection, lyrics, state, selections)
+	inputs := lyricsRewriteInputs(projection, selections)
+	inputs.ManualLyrics = &persistence.PublicationManualLyricsInput{
+		ExpectedMetadataRevision:   projection.Metadata.Revision,
+		ConfirmedCurrentGeneration: projection.Current.Record.Generation,
+		State:                      view.ManualLyrics.State, Value: view.ManualLyrics.Value,
+	}
 	if err := inputs.Validate(); err != nil {
 		return uuid.Nil, fmt.Errorf("build manual lyrics publication inputs: %w", err)
 	}
+	return service.admitLyrics(ctx, projection, inputs)
+}
+
+func (service *LibraryPublications) RetryLyrics(ctx context.Context, releaseID, positionID uuid.UUID, request LibraryPublicationLyricsRequest) (uuid.UUID, error) {
+	projection, err := service.lyricsContext(ctx, releaseID, positionID, request)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	inputs, err := service.lyricsRetryInputs(ctx, projection)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	return service.admitLyrics(ctx, projection, inputs)
+}
+
+func (service *LibraryPublications) lyricsContext(ctx context.Context, releaseID, positionID uuid.UUID, request LibraryPublicationLyricsRequest) (*persistence.LibraryPublicationContext, error) {
+	if service == nil || service.repository == nil || service.settings == nil || service.river == nil {
+		return nil, errors.New("lyrics publication dependencies are unavailable")
+	}
+	if releaseID == uuid.Nil || positionID == uuid.Nil || request.ExpectedEpoch == uuid.Nil || request.ExpectedGeneration == uuid.Nil || request.ExpectedMetadataRevision < 0 {
+		return nil, ErrLibraryPublicationConflict
+	}
+	projection, err := service.repository.ReadLibraryPublicationContext(ctx, releaseID, positionID)
+	if err != nil {
+		return nil, fmt.Errorf("read library publication for lyrics: %w", err)
+	}
+	if projection == nil || projection.ReleaseID != releaseID || projection.PositionID != positionID ||
+		projection.ActiveEpoch != request.ExpectedEpoch || projection.Metadata.Revision != request.ExpectedMetadataRevision ||
+		projection.Current == nil || projection.Current.Record.Generation != request.ExpectedGeneration ||
+		projection.Current.Record.Epoch != request.ExpectedEpoch || projection.ActiveAttempt != nil {
+		return nil, ErrLibraryPublicationConflict
+	}
+	return projection, nil
+}
+
+// GET and POST use the same CURRENT-only eligibility rules. The assets worker
+// reads the actual file and measures duration after admission.
+func (service *LibraryPublications) lyricsRetryInputs(ctx context.Context, projection *persistence.LibraryPublicationContext) (persistence.PublicationInputs, error) {
+	var zero persistence.PublicationInputs
+	current := projection.Current
+	if current == nil || projection.ActiveAttempt != nil || projection.ActiveEpoch == uuid.Nil ||
+		current.Record.Epoch != projection.ActiveEpoch || current.Record.QualityPolicyVersion != publication.QualityPolicyVersion ||
+		len(projection.NamespaceManifest) == 0 || service.river == nil || service.settings == nil {
+		return zero, ErrLibraryPublicationConflict
+	}
+	var desired *librarymetadata.FieldValue
+	if field, ok := projection.Metadata.Envelope.Desired["synced_lyrics"]; ok {
+		desired = &field
+	}
+	receipt := projection.ManualLyrics.Receipt
+	if protectedLyrics(desired) || receipt != nil && receipt.Epoch == current.Record.Epoch && receipt.PublishedGeneration == current.Record.Generation {
+		return zero, ErrLibraryPublicationConflict
+	}
+	identity := current.Ownership.Identity
+	key, eligible := current.LyricsRetryKey()
+	if !eligible || identity.SizeBytes == nil || identity.MTime == nil || identity.SHA256 == "" {
+		return zero, ErrLibraryPublicationConflict
+	}
+	if _, err := publication.PlanAudioTransform(publication.AudioFormatSource, current.Audio.Facts.AudioSourceFacts()); err != nil {
+		return zero, ErrLibraryPublicationConflict
+	}
+	runtime, err := service.settings.ReadRuntimeSettings(ctx)
+	if err != nil {
+		return zero, err
+	}
+	if !runtime.LRCLIBEnabled || !filepath.IsAbs(runtime.OutputDirectory) || filepath.Clean(runtime.OutputDirectory) != runtime.OutputDirectory {
+		return zero, ErrLibraryPublicationConflict
+	}
+	selections, err := service.selectedFFmpegPairForSettings(ctx, runtime)
+	if err != nil {
+		return zero, err
+	}
+	inputs := lyricsRewriteInputs(projection, selections)
+	inputs.AutomaticLyricsRetry = &persistence.PublicationAutomaticLyricsRetryInput{
+		CurrentLookupKey:           key,
+		ExpectedMetadataRevision:   projection.Metadata.Revision,
+		ConfirmedCurrentGeneration: current.Record.Generation,
+		Desired:                    desired,
+		CurrentAssets:              current.Assets.Clone(),
+	}
+	if err := inputs.Validate(); err != nil {
+		return zero, ErrLibraryPublicationConflict
+	}
+	return inputs, nil
+}
+
+func (service *LibraryPublications) admitLyrics(ctx context.Context, projection *persistence.LibraryPublicationContext, inputs persistence.PublicationInputs) (uuid.UUID, error) {
 	frozen, err := json.Marshal(inputs)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("encode manual lyrics publication inputs: %w", err)
+		return uuid.Nil, fmt.Errorf("encode lyrics publication inputs: %w", err)
 	}
 	current := projection.Current
 	generation := current.Record.Generation
@@ -227,19 +302,20 @@ func (service *LibraryPublications) ApplyManualLyrics(ctx context.Context, relea
 			DirectoryScope: optionalString(node.Claim.DirectoryScopeKey),
 		})
 	}
-	operationID, err := service.repository.AdmitManualLyricsRewrite(ctx, persistence.ManualLyricsAdmission{
+	operationID, err := service.repository.AdmitLyricsRewrite(ctx, persistence.LyricsAdmission{
 		PublicationAdmission: persistence.PublicationAdmission{
-			PositionID: positionID, ExpectedEpoch: request.ExpectedEpoch, ExpectedGeneration: &generation,
+			PositionID: projection.PositionID, ExpectedReleaseID: projection.ReleaseID,
+			ExpectedEpoch: projection.ActiveEpoch, ExpectedGeneration: &generation,
 			CandidateGeneration: uuid.New(), IntentKind: "rewrite", ToolsReadRequired: true,
-			Tools: selections, FrozenInputs: frozen, NamespaceManifest: manifest,
+			Tools: inputs.Tools, FrozenInputs: frozen, NamespaceManifest: manifest,
 		},
-		ExpectedReleaseID: releaseID, ExpectedMetadataRevision: request.ExpectedMetadataRevision,
+		ExpectedMetadataRevision: projection.Metadata.Revision,
 	}, service.river)
 	if err != nil {
 		if errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-			return uuid.Nil, fmt.Errorf("admit manual lyrics rewrite: %w", ErrLibraryPublicationConflict)
+			return uuid.Nil, fmt.Errorf("admit lyrics rewrite: %w", ErrLibraryPublicationConflict)
 		}
-		return uuid.Nil, fmt.Errorf("admit manual lyrics rewrite: %w", err)
+		return uuid.Nil, fmt.Errorf("admit lyrics rewrite: %w", err)
 	}
 	return operationID, nil
 }
@@ -381,15 +457,8 @@ func manualLyricsAudioSupported(facts persistence.PersistedAudioFacts) bool {
 	}
 }
 
-func buildManualLyricsPublicationInputs(projection *persistence.LibraryPublicationContext, value, state string, tools []persistence.SourceAnalysisToolSelection) persistence.PublicationInputs {
+func lyricsRewriteInputs(projection *persistence.LibraryPublicationContext, tools []persistence.SourceAnalysisToolSelection) persistence.PublicationInputs {
 	current := projection.Current
-	mandatory := make(map[string][]string, len(current.Metadata.Tags))
-	for name, values := range current.Metadata.Tags {
-		if strings.EqualFold(strings.TrimSpace(name), "LYRICS") {
-			continue
-		}
-		mandatory[name] = append(make([]string, 0, len(values)), values...)
-	}
 	return persistence.PublicationInputs{
 		Version:              persistence.PublicationInputsVersion,
 		QualityPolicyVersion: publication.QualityPolicyVersion,
@@ -400,13 +469,8 @@ func buildManualLyricsPublicationInputs(projection *persistence.LibraryPublicati
 			Ownership:         current.Ownership.Identity,
 			AudioFacts:        current.Audio.Facts,
 		},
-		ManualLyrics: &persistence.PublicationManualLyricsInput{
-			ExpectedMetadataRevision:   projection.Metadata.Revision,
-			ConfirmedCurrentGeneration: current.Record.Generation,
-			State:                      state, Value: value,
-		},
 		Format:      publication.AudioFormatSource,
-		DesiredTags: mandatory,
+		DesiredTags: persistence.TagsWithoutLyrics(current.Metadata.Tags),
 		Tools:       append([]persistence.SourceAnalysisToolSelection(nil), tools...),
 	}
 }

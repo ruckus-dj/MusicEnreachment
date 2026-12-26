@@ -94,6 +94,18 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 				return err
 			}
 		}
+		if snapshot.disposition == "lyrics_unchanged" {
+			// No install permit follows. Protect policy, authority and evidence
+			// through settlement in the same lock order as checkInstallInputs.
+			if err := lockLyricsRetryPolicy(ctx, tx); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT p.id FROM release_track p
+				JOIN track_publication c ON c.position_id=p.id
+				WHERE p.id=? FOR SHARE OF p FOR UPDATE OF c`, delivery.Attempt.PositionID); err != nil {
+				return err
+			}
+		}
 		current, err := readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput)
 		if err != nil {
 			return err
@@ -111,6 +123,26 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
 			}
 			return err
+		case "lyrics_unchanged":
+			attempt := &delivery.Attempt
+			if snapshot.lyrics != nil {
+				result, err := tx.ExecContext(ctx, `UPDATE track_publication SET initial_lyrics=?::jsonb
+					WHERE position_id=? AND epoch=? AND generation=?`,
+					string(snapshot.lyrics), attempt.PositionID, attempt.Epoch, attempt.ExpectedGeneration)
+				if err != nil {
+					return err
+				}
+				if err := requireRowsAffected(result, 1, "record unchanged lyrics retry"); err != nil {
+					return errors.Join(ErrPublicationAdmissionConflict, err)
+				}
+			}
+			if err := finishPublicationStart(ctx, tx, delivery, snapshot.hold, snapshot.toolHold, "succeeded", "succeeded", nil); err != nil {
+				return err
+			}
+			if err := releasePublicationStartNamespace(ctx, tx, attempt); err != nil {
+				return err
+			}
+			return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 		case "lyrics":
 			return requeueCurrentFirstLyrics(ctx, tx, delivery, client)
 		}
@@ -144,6 +176,7 @@ type currentExecutionSnapshot struct {
 	hold         *PublicationSourceHold
 	toolHold     uuid.UUID
 	delta        json.RawMessage
+	lyrics       json.RawMessage
 }
 
 type currentMoveQuality struct {
@@ -229,6 +262,22 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 		return nil, err
 	}
 	switch {
+	case input.AutomaticLyricsRetry != nil:
+		if target.RelativePath != input.Rewrite.RelativePath || snapshot.hold != nil ||
+			delivery.Attempt.ExecutionStart != nil && delivery.Attempt.ExecutionStart.NativeResult != nil {
+			return nil, ErrPublicationAdmissionConflict
+		}
+		current, err := readPublicationAssetCurrentInput(ctx, tx, &attempt, input)
+		if err != nil {
+			return nil, err
+		}
+		if !input.AutomaticLyricsRetry.matchesLookup(attempt.PreparedLyrics, current) ||
+			attempt.PreparedLyrics.InputDigest != PublicationFirstLyricsInputDigest(current) {
+			snapshot.disposition = "lyrics"
+		} else if input.AutomaticLyricsRetry.unchanged(attempt.PreparedLyrics) {
+			snapshot.disposition = "lyrics_unchanged"
+			snapshot.lyrics = input.AutomaticLyricsRetry.unchangedEvidence(attempt.PreparedLyrics, current.priorLyrics)
+		}
 	case input.ProviderTags != nil:
 	case input.AudioUpgrade != nil:
 		if err := planCurrentAudioUpgrade(ctx, tx, &attempt, delivery.guard, track, target.RelativePath, publication.AudioPublicationFormat(format), &input); err != nil {

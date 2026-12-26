@@ -408,6 +408,7 @@ function publication(
   return {
     active_epoch: "epoch-1",
     can_apply_manual_lyrics: false,
+    can_retry_lyrics: false,
     metadata_revision: 1,
     position_id: positionID,
     release_id: releaseID,
@@ -2308,6 +2309,69 @@ it("refreshes only the open release on a committed data change", async () => {
   expect(
     screen.getByRole("heading", { level: 1, name: "1 · Position One" }),
   ).toBeVisible();
+});
+
+it.each([
+  202, 409,
+])("retries lyrics once with fresh CURRENT versions and reloads after HTTP %i", async (status) => {
+  DataChangeEventSource.instances = [];
+  vi.stubGlobal("EventSource", DataChangeEventSource);
+  installHandlers(true);
+  const path =
+    "*/api/library/releases/:releaseId/positions/:positionId/publication";
+  const requests: unknown[] = [];
+  let revision = 1;
+  let available = true;
+  server.use(
+    http.get(path, () =>
+      HttpResponse.json({
+        ...publication(true, `generation-${revision}`),
+        active_epoch: `epoch-${revision}`,
+        current_epoch: `epoch-${revision}`,
+        metadata_revision: revision,
+        can_retry_lyrics: available,
+      }),
+    ),
+    http.post(`${path}/lyrics-retry`, async ({ request }) => {
+      requests.push(await request.json());
+      if (status === 409) {
+        available = false;
+        return HttpResponse.json({}, { status });
+      }
+      return HttpResponse.json({ id: "retry", state: "queued" }, { status });
+    }),
+    http.get("*/api/operations/retry", () => {
+      available = false;
+      return HttpResponse.json({ id: "retry", state: "succeeded" });
+    }),
+  );
+
+  renderScreen(releaseID, positionID);
+  await openPositionTab("metadata");
+  const name = "Retry lyrics search";
+  const retry = await screen.findByRole("button", { name });
+  revision = 2;
+  fireEvent.click(retry);
+  expect(retry).toBeDisabled();
+  fireEvent.click(retry);
+  if (status === 202) {
+    await screen.findByText("Lyrics search started.");
+    expect(screen.getByRole("button", { name })).toBeDisabled();
+    await act(async () => {
+      DataChangeEventSource.instances[0]?.dispatchEvent(new Event("open"));
+    });
+    await screen.findByText(/Operation completed\./);
+  }
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name })).not.toBeInTheDocument(),
+  );
+  expect(requests).toEqual([
+    {
+      expected_epoch: "epoch-2",
+      expected_generation: "generation-2",
+      expected_metadata_revision: 2,
+    },
+  ]);
 });
 
 it("saves a dirty lyrics draft against the revision it was based on", async () => {

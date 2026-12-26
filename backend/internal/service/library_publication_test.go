@@ -24,7 +24,7 @@ type libraryPublicationsTestRepository struct {
 	installation                             *persistence.ToolInstallation
 	readErr, installationErr, admitErr       error
 	readCount, installationCount, admitCount int
-	admission                                persistence.ManualLyricsAdmission
+	admission                                persistence.LyricsAdmission
 }
 
 func (repository *libraryPublicationsTestRepository) ReadLibraryPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryPublicationContext, error) {
@@ -35,16 +35,19 @@ func (repository *libraryPublicationsTestRepository) GetInstallation(context.Con
 	repository.installationCount++
 	return repository.installation, repository.installationErr
 }
-func (repository *libraryPublicationsTestRepository) AdmitManualLyricsRewrite(_ context.Context, admission persistence.ManualLyricsAdmission, _ persistence.RiverInserter) (uuid.UUID, error) {
+func (repository *libraryPublicationsTestRepository) AdmitLyricsRewrite(_ context.Context, admission persistence.LyricsAdmission, _ persistence.RiverInserter) (uuid.UUID, error) {
 	repository.admitCount++
 	repository.admission = admission
 	return uuid.New(), repository.admitErr
 }
 
-type libraryPublicationsTestSettings struct{ activeID string }
+type libraryPublicationsTestSettings struct {
+	activeID string
+	enabled  bool
+}
 
 func (runtime libraryPublicationsTestSettings) ReadRuntimeSettings(context.Context) (settings.RuntimeSettings, error) {
-	return settings.RuntimeSettings{ActiveFFmpegInstallation: runtime.activeID}, nil
+	return settings.RuntimeSettings{ActiveFFmpegInstallation: runtime.activeID, LRCLIBEnabled: runtime.enabled, OutputDirectory: "/output"}, nil
 }
 
 type libraryPublicationsTestRiver struct{}
@@ -67,7 +70,7 @@ func TestLibraryPublicationsApplyManualLyrics(t *testing.T) {
 			projection := publicationTestContext(releaseID, positionID, epoch, generation, test.state, test.value)
 			repository, runtime := publicationTestDependencies(t, projection)
 			service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
-			operationID, err := service.ApplyManualLyrics(context.Background(), releaseID, positionID, LibraryPublicationApplyManualLyricsRequest{
+			operationID, err := service.ApplyManualLyrics(context.Background(), releaseID, positionID, LibraryPublicationLyricsRequest{
 				ExpectedEpoch: epoch, ExpectedGeneration: generation, ExpectedMetadataRevision: 7,
 			})
 			if err != nil || operationID == uuid.Nil {
@@ -170,12 +173,119 @@ func TestLibraryPublicationsApplyManualLyricsRefusesStaleOrIneligibleState(t *te
 			test.mutate(projection)
 			repository, runtime := publicationTestDependencies(t, projection)
 			service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
-			_, err := service.ApplyManualLyrics(context.Background(), releaseID, positionID, LibraryPublicationApplyManualLyricsRequest{ExpectedEpoch: epoch, ExpectedGeneration: generation, ExpectedMetadataRevision: 7})
+			_, err := service.ApplyManualLyrics(context.Background(), releaseID, positionID, LibraryPublicationLyricsRequest{ExpectedEpoch: epoch, ExpectedGeneration: generation, ExpectedMetadataRevision: 7})
 			if err == nil || test.want != nil && !errors.Is(err, test.want) {
 				t.Fatalf("ApplyManualLyrics error = %v, want %v", err, test.want)
 			}
 			if repository.admitCount != 0 {
 				t.Fatalf("admitted %d times", repository.admitCount)
+			}
+		})
+	}
+}
+
+func TestLibraryPublicationsRetryLyrics(t *testing.T) {
+	ctx := t.Context()
+	release, position, epoch, generation := uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	request := LibraryPublicationLyricsRequest{ExpectedEpoch: epoch, ExpectedGeneration: generation, ExpectedMetadataRevision: 7}
+	for _, name := range []string{
+		"automatic", "absent", "rebuilt", "manual receipt", "unknown absence", "unknown", "recovered", "missing key", "old receipt", "wrong digest",
+		"manual", "explicit empty", "disabled", "busy", "missing artist", "missing title", "no current",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const text = "[00:01.00]old"
+			projection := publicationTestContext(release, position, epoch, generation, "value", text)
+			repository, runtime := publicationTestDependencies(t, projection)
+			runtime.enabled = name != "disabled"
+			current := projection.Current
+			current.Metadata.Tags["LYRICS"] = []string{text}
+			current.Assets = persistence.PublicationAssetOutcomes{
+				Version: persistence.PublicationAssetOutcomesVersion,
+				Cover:   persistence.PublicationCoverOutcome{State: persistence.PublicationAssetAbsent},
+				Lyrics:  persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, Format: "lrc", SHA256: lyricsSHA256(text)},
+			}
+			key := strings.Repeat("b", 64)
+			current.InitialLyrics = &persistence.PublicationInitialLyricsProjection{
+				Version: persistence.PublicationInitialLyricsVersion, Generation: generation, Source: "lrclib",
+				Outcome: persistence.PublicationOptionalLyricsExactRoundTrip, LookupKey: key, SHA256: lyricsSHA256(text),
+				Authority: "automatic", AuthorityState: "absent", AuthorityProvenance: "source_metadata",
+			}
+			desired := projection.Metadata.Envelope.Desired
+			if name != "manual" {
+				delete(desired, "synced_lyrics")
+			}
+			switch name {
+			case "absent", "rebuilt", "manual receipt", "unknown absence":
+				delete(current.Metadata.Tags, "LYRICS")
+				current.Assets.Lyrics = persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
+				key = ""
+				if name == "rebuilt" {
+					current.InitialLyrics.Outcome = persistence.PublicationOptionalLyricsRebuiltWithoutLyrics
+					current.InitialLyrics.OutcomeWarningCode = "readback_mismatch"
+					current.InitialLyrics.LookupKey = ""
+				} else {
+					current.InitialLyrics = nil
+				}
+				if name == "manual receipt" {
+					projection.ManualLyrics.Receipt = &persistence.PublicationManualLyricsReceipt{
+						Epoch: epoch, PublishedGeneration: generation, DesiredState: persistence.ManualLyricsExplicitEmpty,
+					}
+				}
+				if name == "unknown absence" {
+					current.InitialLyrics = &persistence.PublicationInitialLyricsProjection{
+						Version: persistence.PublicationInitialLyricsVersion, Generation: generation,
+						Source: "unknown", Outcome: persistence.PublicationInitialLyricsObservedAfterInterruption,
+					}
+				}
+			case "unknown":
+				current.InitialLyrics = nil
+			case "recovered":
+				current.InitialLyrics.Source = "unknown"
+				current.InitialLyrics.Outcome = persistence.PublicationInitialLyricsObservedAfterInterruption
+				current.InitialLyrics.LookupKey = ""
+			case "wrong digest":
+				current.InitialLyrics.SHA256 = strings.Repeat("d", 64)
+			case "missing key":
+				current.InitialLyrics.LookupKey = ""
+			case "old receipt":
+				current.InitialLyrics.Generation = uuid.New()
+			case "explicit empty":
+				desired["synced_lyrics"] = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+			case "busy":
+				projection.ActiveAttempt = &persistence.LibraryPublicationOperation{}
+			case "missing artist":
+				delete(current.Metadata.Tags, "ARTIST")
+			case "missing title":
+				delete(current.Metadata.Tags, "TITLE")
+			case "no current":
+				projection.Current = nil
+			}
+			service := newLibraryPublications(repository, runtime, libraryPublicationsTestRiver{}, tools.Platform{GOOS: "darwin", GOARCH: "arm64"})
+			want := name == "automatic" || name == "absent" || name == "rebuilt"
+			view, err := service.Read(ctx, release, position)
+			if err != nil || view.CanRetryLyrics != want {
+				t.Fatalf("CanRetryLyrics = %v, want %v, err=%v", view.CanRetryLyrics, want, err)
+			}
+			id, err := service.RetryLyrics(ctx, release, position, request)
+			if !want {
+				if !errors.Is(err, ErrLibraryPublicationConflict) || repository.admitCount != 0 {
+					t.Fatalf("ineligible retry admitted %d times, err=%v", repository.admitCount, err)
+				}
+				return
+			}
+			admission := repository.admission
+			if err != nil || id == uuid.Nil || admission.Source != nil || admission.ExpectedReleaseID != release || admission.PositionID != position {
+				t.Fatalf("retry admission = %+v, err=%v", admission, err)
+			}
+			input, err := persistence.DecodePublicationInputs(admission.FrozenInputs)
+			if err != nil || input.Audio != nil || input.Rewrite == nil || input.Rewrite.CurrentGeneration != generation ||
+				input.AutomaticLyricsRetry == nil || input.AutomaticLyricsRetry.CurrentLookupKey != key ||
+				!equalTags(input.DesiredTags, map[string][]string{"TITLE": {"old"}, "ARTIST": {"artist"}}) {
+				t.Fatalf("frozen retry = %+v, err=%v", input, err)
+			}
+			current.Record.Generation = uuid.New()
+			if _, err := service.RetryLyrics(ctx, release, position, request); !errors.Is(err, ErrLibraryPublicationConflict) || repository.admitCount != 1 {
+				t.Fatalf("stale generation admitted %d times, err=%v", repository.admitCount, err)
 			}
 		})
 	}

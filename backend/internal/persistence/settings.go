@@ -85,6 +85,9 @@ func (r *SettingsRepository) Delete(ctx context.Context, name string) error {
 			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
 				return err
 			}
+			if err := guardLyricsPolicyWrite(ctx, tx, name, nil, false); err != nil {
+				return err
+			}
 			return remove(tx)
 		})
 	} else {
@@ -335,7 +338,11 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 		}
 		slices.Sort(names)
 		for _, name := range names {
-			if err := writeMusicBrainzAwareSetting(ctx, tx, name, values[name]); err != nil {
+			value := values[name]
+			if err := guardLyricsPolicyWrite(ctx, tx, name, &value, false); err != nil {
+				return err
+			}
+			if err := writeMusicBrainzAwareSetting(ctx, tx, name, value); err != nil {
 				return fmt.Errorf("set setting %q: %w", name, err)
 			}
 		}
@@ -399,6 +406,49 @@ func preserveOrRotateMusicBrainzIdentity(ctx context.Context, tx bun.Tx, values 
 	}
 	values["musicbrainz_verified_at"] = ""
 	return true, nil
+}
+
+// The exclusive planning gate already serializes setting writers, including
+// absent keys. Only a change to the switch or mode competes with retry admission.
+func guardLyricsPolicyWrite(ctx context.Context, tx bun.Tx, name string, next *string, ifAbsent bool) error {
+	if name != appsettings.LRCLIBEnabledKey && name != appsettings.MediaPolicyKey {
+		return nil
+	}
+	current, err := readOptionalSetting(ctx, tx, name)
+	if err != nil {
+		return err
+	}
+	if ifAbsent && current != nil || !lyricsPolicyChanged(name, current, next) {
+		return nil
+	}
+	if err := advisoryXactLock(ctx, tx, false, toolsCoordinationNamespace, lyricsRetryPolicyGateKey); err != nil {
+		return fmt.Errorf("lock lyrics retry policy: %w", err)
+	}
+	// A separate statement sees permits committed while the lock waited.
+	var active bool
+	if err := tx.NewRaw(`SELECT EXISTS (`+activeLyricsRetryPermitSQL+`)`).Scan(ctx, &active); err != nil {
+		return fmt.Errorf("check lyrics retry permit: %w", err)
+	}
+	if active {
+		return fmt.Errorf("%w: lyrics retry installation in progress", appsettings.ErrSettingsConflict)
+	}
+	return nil
+}
+
+func lyricsPolicyChanged(name string, current, next *string) bool {
+	if sameOptionalString(current, next) {
+		return false
+	}
+	// Each key controls one independent field. Omission restores its default.
+	parse := func(value *string) (bool, string, error) {
+		if value == nil {
+			return appsettings.ParseLyricsPolicy(nil)
+		}
+		return appsettings.ParseLyricsPolicy(map[string]string{name: *value})
+	}
+	enabled, mode, err := parse(current)
+	nextEnabled, nextMode, nextErr := parse(next)
+	return err != nil || nextErr != nil || enabled != nextEnabled || mode != nextMode
 }
 
 func readOptionalSetting(ctx context.Context, tx bun.Tx, name string) (*string, error) {
@@ -1297,6 +1347,9 @@ func (r *SettingsRepository) SetIfAbsent(ctx context.Context, name, value string
 	err := r.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if firstPublicationPlanningSetting(name) {
 			if err := lockToolsMoveGateExclusive(ctx, tx); err != nil {
+				return err
+			}
+			if err := guardLyricsPolicyWrite(ctx, tx, name, &value, true); err != nil {
 				return err
 			}
 		}

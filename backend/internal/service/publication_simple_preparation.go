@@ -439,27 +439,28 @@ func (preparation PublicationSimplePreparation) Prepare(
 			return PublicationSimplePreparationResult{}, fmt.Errorf("read current publication metadata: %w", err)
 		}
 		currentTags := cloneTagMap(capture.Tags)
-		deleteTag(currentTags, "LYRICS")
+		delete(currentTags, "LYRICS")
 		if !equalTags(currentTags, input.DesiredTags) {
 			return PublicationSimplePreparationResult{}, errors.New("current publication metadata changed before automatic lyrics retry")
 		}
 		resolved := preparation.PreparedLyrics
+		retry := input.AutomaticLyricsRetry
+		if retry.CurrentAssets.ValidateAgainstMetadata(capture.Tags, nil) != nil ||
+			resolved.LookupKey == "" || retry.CurrentAssets.Lyrics.SHA256 == resolved.SHA256 ||
+			retry.CurrentAssets.Lyrics.State == persistence.PublicationAssetEmbedded && retry.CurrentLookupKey == "" ||
+			resolved.Source != "lrclib" && (resolved.Source != "none" || resolved.LookupKey == retry.CurrentLookupKey) {
+			return PublicationSimplePreparationResult{}, errors.New("automatic lyrics retry lacks a confirmed replacement")
+		}
 		prepared.LyricsResolution = &PublicationLyricsResolution{Source: resolved.Source, SHA256: resolved.SHA256, WarningCode: resolved.WarningCode}
-		outcome := persistence.PublicationAutomaticLyricsRetryNoResult
 		if resolved.Lyrics != "" {
 			tags["LYRICS"] = []string{resolved.Lyrics}
 			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, SHA256: resolved.SHA256, Format: lrclib.LyricsFormat(resolved.Lyrics)}
-			outcome = persistence.PublicationOptionalLyricsExactRoundTrip
 		} else {
 			delete(tags, "LYRICS")
 			prepared.LyricsOutcome = &persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
 		}
-		projection, err := simpleInitialLyricsProjection(input.AutomaticLyricsRetry.ExpectedMetadataRevision, input.AutomaticLyricsRetry.Desired, resolved.Source, resolved.SHA256, resolved.WarningCode, outcome, "")
-		if err != nil {
-			return PublicationSimplePreparationResult{}, err
-		}
-		projection.LookupKey = resolved.LookupKey
-		prepared.InitialLyrics = projection
+		projection := retry.Projection(resolved)
+		prepared.InitialLyrics = &projection
 	}
 	nativeFlacOutput := input.Format == publication.AudioFormatSource && facts.Container == publication.AudioContainerFLAC
 	writeTags := func() error {
@@ -517,7 +518,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		// a lyrics-only write failure must not sink the mandatory tags: rebuild
 		// the candidate and retain the prepared metadata without optional text.
 		// An explicit manual value is not optional.
-		if writeErr != nil && (input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil) && !manualInitialLyrics && !nativeFlacOutput &&
+		if writeErr != nil && input.InitialLyrics != nil && !manualInitialLyrics && !nativeFlacOutput &&
 			prepared.LyricsOutcome != nil && prepared.LyricsOutcome.State == persistence.PublicationAssetEmbedded {
 			if err := rebuildWithoutLyrics(); err != nil {
 				return PublicationSimplePreparationResult{}, err
@@ -534,6 +535,9 @@ func (preparation PublicationSimplePreparation) Prepare(
 		readback, readErr := preparation.MetadataReader.Read(ctx, outputPath, metadata.ReadRequest{})
 		wanted := tags["LYRICS"]
 		if readErr != nil || len(wanted) != 1 || len(readback.Tags["LYRICS"]) != 1 || readback.Tags["LYRICS"][0] != wanted[0] {
+			if input.AutomaticLyricsRetry != nil {
+				return PublicationSimplePreparationResult{}, errors.Join(readErr, errors.New("automatic retry lyrics did not round-trip exactly"))
+			}
 			if manualInitialLyrics {
 				if readErr != nil {
 					return PublicationSimplePreparationResult{}, fmt.Errorf("read back manual first publication lyrics: %w", readErr)
@@ -713,20 +717,15 @@ func (preparation PublicationSimplePreparation) Prepare(
 		QualityPolicyVersion: observed.QualityPolicyVersion,
 	}
 	if prepared.LyricsOutcome != nil {
-		assets := persistence.PublicationAssetOutcomes{Version: persistence.PublicationAssetOutcomesVersion, Lyrics: *prepared.LyricsOutcome}
-		if input.AutomaticLyricsRetry != nil {
-			assets.Cover = input.AutomaticLyricsRetry.CurrentAssets.Cover
-		} else if len(prepared.Observation.ActualAssets) != 0 {
-			observedAssets, decodeErr := persistence.DecodePublicationAssetOutcomes(prepared.Observation.ActualAssets)
-			if decodeErr != nil {
-				return PublicationSimplePreparationResult{}, fmt.Errorf("decode observed publication assets: %w", decodeErr)
-			}
-			if observedAssets.Lyrics.State != prepared.LyricsOutcome.State || observedAssets.Lyrics.SHA256 != prepared.LyricsOutcome.SHA256 || observedAssets.Lyrics.Format != prepared.LyricsOutcome.Format {
-				return PublicationSimplePreparationResult{}, errors.New("observed publication lyrics do not match the prepared outcome")
-			}
-			assets = observedAssets
-		} else {
+		if len(prepared.Observation.ActualAssets) == 0 {
 			return PublicationSimplePreparationResult{}, errors.New("publication validator omitted required asset observations")
+		}
+		assets, err := persistence.DecodePublicationAssetOutcomes(prepared.Observation.ActualAssets)
+		if err != nil {
+			return PublicationSimplePreparationResult{}, fmt.Errorf("decode observed publication assets: %w", err)
+		}
+		if assets.Lyrics != *prepared.LyricsOutcome {
+			return PublicationSimplePreparationResult{}, errors.New("observed publication lyrics do not match the prepared outcome")
 		}
 		prepared.Observation.ActualAssets, _ = json.Marshal(assets)
 	}

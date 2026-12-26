@@ -43,6 +43,7 @@ type LibraryPublicationResponse struct {
 	ManualLyrics                *service.LibraryPublicationManualLyrics          `json:"manual_lyrics,omitempty"`
 	ManualLyricsReceipt         *service.LibraryPublicationManualLyricsReceipt   `json:"manual_lyrics_receipt,omitempty"`
 	CanApplyManualLyrics        bool                                             `json:"can_apply_manual_lyrics"`
+	CanRetryLyrics              bool                                             `json:"can_retry_lyrics"`
 	SourceCleanupWarnings       []service.LibraryPublicationSourceCleanupWarning `json:"source_cleanup_warnings,omitempty"`
 }
 
@@ -107,7 +108,7 @@ type publicationAttemptResponse struct {
 	Stage string    `json:"stage"`
 }
 
-type ApplyManualLyricsInput struct {
+type PublicationLyricsInput struct {
 	LibraryPublicationInput
 	Body struct {
 		ExpectedMetadataRevision int64     `json:"expected_metadata_revision" minimum:"0"`
@@ -132,38 +133,44 @@ func registerLibraryPublication(api huma.API, dependencies Dependencies) {
 		if err != nil {
 			return nil, libraryPublicationError(err)
 		}
+		view.CanRetryLyrics = view.CanRetryLyrics && dependencies.Operations != nil
 		return &LibraryPublicationOutput{Body: libraryPublicationResponse(view)}, nil
 	})
 
-	huma.Register(api, huma.Operation{
-		OperationID: "apply-library-manual-lyrics", Method: http.MethodPost,
-		Path:    "/library/releases/{release_id}/positions/{position_id}/publication/manual-lyrics",
-		Summary: "Apply saved manual lyrics to the current publication", Tags: []string{"Library"},
-		DefaultStatus: http.StatusAccepted,
-	}, func(ctx context.Context, input *ApplyManualLyricsInput) (*OperationOutput, error) {
-		if err := requireSetupComplete(ctx, dependencies.Setup); err != nil {
-			return nil, err
-		}
-		if err := requireSupportedPlatform(dependencies.Setup); err != nil {
-			return nil, err
-		}
-		if dependencies.LibraryPublications == nil || dependencies.Operations == nil {
-			return nil, huma.Error503ServiceUnavailable("library publication service is unavailable")
-		}
-		id, err := dependencies.LibraryPublications.ApplyManualLyrics(ctx, input.ReleaseID, input.PositionID, service.LibraryPublicationApplyManualLyricsRequest{
-			ExpectedMetadataRevision: input.Body.ExpectedMetadataRevision,
-			ExpectedGeneration:       input.Body.ExpectedGeneration,
-			ExpectedEpoch:            input.Body.ExpectedEpoch,
+	type lyricsAction func(LibraryPublicationService, context.Context, uuid.UUID, uuid.UUID, service.LibraryPublicationLyricsRequest) (uuid.UUID, error)
+	registerLyrics := func(operationID, suffix, summary string, apply lyricsAction) {
+		huma.Register(api, huma.Operation{
+			OperationID: operationID, Method: http.MethodPost,
+			Path:    "/library/releases/{release_id}/positions/{position_id}/publication/" + suffix,
+			Summary: summary, Tags: []string{"Library"},
+			DefaultStatus: http.StatusAccepted,
+		}, func(ctx context.Context, input *PublicationLyricsInput) (*OperationOutput, error) {
+			if err := requireSetupComplete(ctx, dependencies.Setup); err != nil {
+				return nil, err
+			}
+			if err := requireSupportedPlatform(dependencies.Setup); err != nil {
+				return nil, err
+			}
+			if dependencies.LibraryPublications == nil || dependencies.Operations == nil {
+				return nil, huma.Error503ServiceUnavailable("library publication service is unavailable")
+			}
+			id, err := apply(dependencies.LibraryPublications, ctx, input.ReleaseID, input.PositionID, service.LibraryPublicationLyricsRequest{
+				ExpectedMetadataRevision: input.Body.ExpectedMetadataRevision,
+				ExpectedGeneration:       input.Body.ExpectedGeneration,
+				ExpectedEpoch:            input.Body.ExpectedEpoch,
+			})
+			if err != nil {
+				return nil, libraryPublicationError(err)
+			}
+			snapshot, err := dependencies.Operations.Snapshot(ctx, id)
+			if err != nil {
+				return nil, huma.Error500InternalServerError("failed to read queued lyrics publication")
+			}
+			return operationOutput(snapshot), nil
 		})
-		if err != nil {
-			return nil, libraryPublicationError(err)
-		}
-		snapshot, err := dependencies.Operations.Snapshot(ctx, id)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("failed to read queued manual lyrics publication")
-		}
-		return operationOutput(snapshot), nil
-	})
+	}
+	registerLyrics("apply-library-manual-lyrics", "manual-lyrics", "Apply saved manual lyrics to the current publication", LibraryPublicationService.ApplyManualLyrics)
+	registerLyrics("retry-library-lyrics", "lyrics-retry", "Retry LRCLIB for the current publication", LibraryPublicationService.RetryLyrics)
 }
 
 func libraryPublicationResponse(view service.LibraryPublicationView) LibraryPublicationResponse {
@@ -174,6 +181,7 @@ func libraryPublicationResponse(view service.LibraryPublicationView) LibraryPubl
 		CurrentQualityPolicyVersion: view.CurrentQualityPolicyVersion, CurrentValidatedAt: view.CurrentValidatedAt,
 		ActiveAttemptCandidate: view.ActiveAttemptCandidate, ActiveAttemptPhase: view.ActiveAttemptPhase,
 		ManualLyrics: view.ManualLyrics, CanApplyManualLyrics: view.CanApplyManualLyrics,
+		CanRetryLyrics:        view.CanRetryLyrics,
 		ManualLyricsReceipt:   view.ManualLyricsReceipt,
 		CoverEmbedding:        nil,
 		SourceCleanupWarnings: view.SourceCleanupWarnings,

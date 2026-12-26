@@ -7,12 +7,14 @@ const copy = {
     saveLyrics: "Save lyrics",
     saveExplicitlyEmpty: "Save as explicitly empty",
     applySavedLyrics: "Apply saved lyrics",
+    retryLyrics: "Retry lyrics search",
   },
   ru: {
     savedLyrics: "Сохранённый текст песни",
     saveLyrics: "Сохранить текст",
     saveExplicitlyEmpty: "Сохранить как явно пустой",
     applySavedLyrics: "Применить сохранённый текст",
+    retryLyrics: "Повторить поиск текста",
   },
 } as const;
 
@@ -25,6 +27,8 @@ export function LibraryPositionLyricsView({
   onSave,
   onClear,
   onApply,
+  onRetry,
+  retryDisabled,
 }: {
   locale: Locale;
   value: string;
@@ -34,6 +38,8 @@ export function LibraryPositionLyricsView({
   onSave: () => void;
   onClear: () => void;
   onApply: () => void;
+  onRetry?: () => void;
+  retryDisabled?: boolean;
 }) {
   const text = copy[locale];
   return (
@@ -71,6 +77,16 @@ export function LibraryPositionLyricsView({
         >
           {text.applySavedLyrics}
         </button>
+        {onRetry && (
+          <button
+            type="button"
+            className={releaseControlButtonClass}
+            disabled={retryDisabled}
+            onClick={onRetry}
+          >
+            {text.retryLyrics}
+          </button>
+        )}
       </div>
     </>
   );

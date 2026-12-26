@@ -267,7 +267,7 @@ func (repository firstPreviewRepository) GetInstallation(_ context.Context, id u
 		ExecutableVerificationOutput: json.RawMessage(fmt.Sprintf(`{"ffmpeg":"ffmpeg version %s verified","ffprobe":"ffprobe version %s verified"}`, version, version)),
 	}, nil
 }
-func (firstPreviewRepository) AdmitManualLyricsRewrite(context.Context, persistence.ManualLyricsAdmission, persistence.RiverInserter) (uuid.UUID, error) {
+func (firstPreviewRepository) AdmitLyricsRewrite(context.Context, persistence.LyricsAdmission, persistence.RiverInserter) (uuid.UUID, error) {
 	panic("preview must not admit publication")
 }
 func (repository firstPreviewRepository) ReadLibraryFirstPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, error) {

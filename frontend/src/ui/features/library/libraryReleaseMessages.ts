@@ -64,6 +64,9 @@ const messages = {
     saveLyricsFailed: "Could not save lyrics.",
     applyStarted: "Application started. Waiting for the operation update…",
     applyLyricsFailed: "Could not apply lyrics.",
+    lyricsSearchStarted: "Lyrics search started.",
+    retryLyricsFailed: "Could not retry the lyrics search.",
+    lyricsSearchChanged: "The publication changed. Review it before retrying.",
     verifyPublicationFailed: "Could not verify publication.",
     retryCleanupFailed: "Could not retry source cleanup.",
     verifyBeforeRetry:
@@ -178,6 +181,9 @@ const messages = {
     saveLyricsFailed: "Не удалось сохранить текст.",
     applyStarted: "Применение запущено. Ожидание обновления операции…",
     applyLyricsFailed: "Не удалось применить текст.",
+    lyricsSearchStarted: "Поиск текста запущен.",
+    retryLyricsFailed: "Не удалось повторить поиск текста.",
+    lyricsSearchChanged: "Публикация изменилась. Проверьте её перед повтором.",
     verifyPublicationFailed: "Не удалось проверить публикацию.",
     retryCleanupFailed: "Не удалось повторить очистку источников.",
     verifyBeforeRetry:

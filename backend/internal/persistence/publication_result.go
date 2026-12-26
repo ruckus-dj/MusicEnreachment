@@ -307,6 +307,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if result.PreservedAudioSHA256 != input.ProviderTags.AudioPayloadSHA256 || result.InitialLyrics != nil || result.CoverEmbedding != nil {
 				return nil
 			}
+		} else if input.AutomaticLyricsRetry != nil {
+			if ordinary == nil || attempt.ExecutionStart == nil || !validSHA256(result.PreservedAudioSHA256) ||
+				result.CoverEmbedding != nil || result.InitialLyrics == nil || result.InitialLyrics.LookupKey == "" ||
+				result.InitialLyrics.AuthorityMetadataRevision != input.AutomaticLyricsRetry.ExpectedMetadataRevision {
+				return ErrPublicationAdmissionConflict
+			}
 		} else if result.PreservedAudioSHA256 != "" {
 			return nil
 		}
@@ -618,18 +624,19 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return errors.Join(err, ErrPublicationAdmissionConflict)
 			}
 		}
-		if !orderedOrdinaryInstall && input.AutomaticLyricsRetry != nil {
-			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
-			if err != nil {
-				return fmt.Errorf("commit publication result: validate automatic lyrics authority: %w", err)
-			}
-			if !matches {
-				return nil
-			}
-		}
 		assets, err := DecodePublicationAssetOutcomes(observation.ActualAssets)
 		if err != nil {
 			return fmt.Errorf("commit publication result: decode current assets: %w", err)
+		}
+		if retry := input.AutomaticLyricsRetry; retry != nil {
+			var actual PublicationCommitMetadata
+			if previous == nil || observation.RelativePath != input.Rewrite.RelativePath ||
+				!samePublicationCoverOutcome(retry.CurrentAssets.Cover, assets.Cover) ||
+				strictMetadata(observation.ActualMetadata, &actual) != nil || actual.Version != 1 ||
+				!sameJSONValue(mustPublicationJSON(TagsWithoutLyrics(actual.Tags)), mustPublicationJSON(input.DesiredTags)) ||
+				!sameRewriteAudioFacts(*previous, observation) {
+				return ErrPublicationAdmissionConflict
+			}
 		}
 		var sourceLyricsProjection *PublicationInitialLyricsProjection
 		var sourceCoverProjection *PublicationCoverEmbeddingProjection

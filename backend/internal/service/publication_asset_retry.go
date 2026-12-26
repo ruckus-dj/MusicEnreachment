@@ -51,21 +51,29 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 		input.SourceRepublish != nil {
 		return zero, errors.New("automatic lyrics retry input is not an exclusive source rewrite")
 	}
+	if !capture.Current.LRCLIBEnabled {
+		return zero, errors.New("automatic lyrics retry is disabled")
+	}
 	request, err := service.currentLyricsRequest(ctx, capture)
 	if err != nil {
 		return zero, err
 	}
 	request.CatalogMode = domain.ForceRefresh
-	resolved, err := service.lyrics.ResolveWithEnabled(ctx, request, capture.Current.LRCLIBEnabled)
+	resolved, err := service.lyrics.withConfirmedReplies().ResolveWithEnabled(ctx, request, capture.Current.LRCLIBEnabled)
 	if err != nil {
 		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
 	}
-	if publicationLyricsLookupRetryable(resolved.WarningCode) {
+	if resolved.LookupKey == "" {
 		return zero, errors.New("automatic lyrics retry lookup failed")
 	}
 	prepared := persistence.PublicationPreparedLyrics{
-		Mode: capture.Current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
-		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode, LookupKey: resolved.LookupKey,
+		MeasuredDuration: request.Metadata.Duration,
+		Mode:             capture.Current.LyricsMode,
+		Source:           resolved.Source,
+		Lyrics:           resolved.Lyrics,
+		SHA256:           resolved.SHA256,
+		WarningCode:      resolved.WarningCode,
+		LookupKey:        resolved.LookupKey,
 	}
 	if err := prepared.Validate(); err != nil {
 		return zero, fmt.Errorf("validate prepared automatic lyrics: %w", err)
@@ -156,6 +164,10 @@ func (service *PublicationAssetPreparer) currentLyricsRequest(
 		return zero, fmt.Errorf("read current publication metadata: %w", err)
 	}
 	request.SelectedSourceTags, request.Metadata = automaticLyricsRetryLookupInputs(metadataCapture, duration, capture.Current.LyricsMatch)
+	if input.AutomaticLyricsRetry.CurrentAssets.ValidateAgainstMetadata(metadataCapture.Tags, nil) != nil ||
+		!equalTags(request.SelectedSourceTags, input.DesiredTags) || firstPublicationLyricsProviderReason(true, request.Metadata) != "" {
+		return zero, errors.New("automatic lyrics retry metadata changed or is incomplete")
+	}
 	return request, nil
 }
 

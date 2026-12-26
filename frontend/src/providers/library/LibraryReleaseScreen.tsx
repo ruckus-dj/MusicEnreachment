@@ -14,6 +14,7 @@ import {
   getMetadataEdition,
   patchLibraryPositionMetadata,
   refreshLibraryReleaseMusicbrainz,
+  retryLibraryLyrics,
   retryPublicationSourceCleanup,
   setLibraryPositionPrimaryArtist,
   setLibraryReleasePrimaryArtist,
@@ -122,6 +123,22 @@ function errorMessage(data: { detail?: string }, status: number): Error {
   return new LocalizedLibraryReleaseError(
     libraryReleaseText("requestFailed", { status }),
   );
+}
+
+function lyricsRetryRequest(publication?: LibraryPublicationResponse) {
+  if (
+    !publication?.can_retry_lyrics ||
+    !publication.current_generation ||
+    !publication.current_epoch ||
+    publication.current_epoch !== publication.active_epoch ||
+    publication.active_attempt
+  )
+    return undefined;
+  return {
+    expected_epoch: publication.current_epoch,
+    expected_generation: publication.current_generation,
+    expected_metadata_revision: publication.metadata_revision,
+  };
 }
 
 function isTerminalOperation(state: string) {
@@ -1290,6 +1307,67 @@ export function useProductionLibraryReleaseModel(
     }
   }
 
+  async function retryLyrics(positionId: string) {
+    const position = positions[positionId];
+    if (
+      !position ||
+      !lyricsRetryRequest(position.publication) ||
+      position.readError ||
+      position.applying ||
+      position.applyOperationID ||
+      position.firstPublicationOperationID
+    )
+      return;
+    const lock = acquirePositionWrite(positionId);
+    if (!lock) return;
+    setPositions((current) => ({
+      ...current,
+      [positionId]: {
+        ...current[positionId],
+        writePending: true,
+        error: undefined,
+        notice: undefined,
+      },
+    }));
+    try {
+      const request = lyricsRetryRequest(await refreshPosition(positionId));
+      if (!mounted.current || scope.current !== lock.scope) return;
+      if (!request)
+        throw new LocalizedLibraryReleaseError(
+          libraryReleaseText("lyricsSearchChanged"),
+        );
+      const response = await retryLibraryLyrics(releaseId, positionId, request);
+      if (!mounted.current || scope.current !== lock.scope) return;
+      if (response.status === 409) {
+        await refreshPosition(positionId);
+        throw new LocalizedLibraryReleaseError(
+          libraryReleaseText("lyricsSearchChanged"),
+        );
+      }
+      if (response.status !== 202)
+        throw errorMessage(response.data, response.status);
+      setPositions((current) => ({
+        ...current,
+        [positionId]: {
+          ...current[positionId],
+          applyOperationID: response.data.id,
+          notice: libraryReleaseText("lyricsSearchStarted"),
+        },
+      }));
+    } catch (reason) {
+      if (!mounted.current || scope.current !== lock.scope) return;
+      setPositions((current) => ({
+        ...current,
+        [positionId]: {
+          ...current[positionId],
+          error: libraryReleaseError(reason, "retryLyricsFailed"),
+        },
+      }));
+    } finally {
+      releasePositionWrite(positionId, lock);
+    }
+  }
+
   async function retryCleanup(positionId: string, originalOperationID: string) {
     const position = positions[positionId];
     if (
@@ -2384,6 +2462,17 @@ export function useProductionLibraryReleaseModel(
                 onSave: () => void saveLyrics(track.id),
                 onClear: () => void saveLyrics(track.id, true),
                 onApply: () => void applyLyrics(track.id),
+                onRetry:
+                  lyricsRetryRequest(publication) && !hasManualLyrics
+                    ? () => void retryLyrics(track.id)
+                    : undefined,
+                retryDisabled: Boolean(
+                  position?.readError ||
+                    position?.writePending ||
+                    position?.applying ||
+                    position?.applyOperationID ||
+                    position?.firstPublicationOperationID,
+                ),
               },
             },
             publication: publicationView,

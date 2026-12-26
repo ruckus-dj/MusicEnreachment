@@ -106,27 +106,6 @@ func (simplePreparationUnexpectedCommand) Run(context.Context, string, ...string
 	return PublicationCommandResult{QuiescenceEstablished: true}, errors.New("unexpected command in native publication preparation")
 }
 
-type simplePreparationSettings struct{}
-
-func (simplePreparationSettings) GetMediaPolicy(context.Context) (domain.MediaPolicy, error) {
-	return fixtureLyricsPolicy(true), nil
-}
-
-type simplePreparationLookup struct {
-	request  lrclib.Metadata
-	duration float64
-	found    bool
-	lyrics   string
-	calls    int
-}
-
-func (lookup *simplePreparationLookup) Lookup(_ context.Context, request lrclib.Metadata) (lrclib.LookupResult, error) {
-	lookup.calls++
-	lookup.request = request
-	lookup.duration = request.Duration
-	return lrclib.LookupResult{Found: lookup.found, Lyrics: lookup.lyrics}, nil
-}
-
 type simplePreparationProbeCommand struct {
 	calls int
 	args  []string
@@ -396,11 +375,7 @@ func TestSimplePreparationInitialLyricsWriteFailureRetainsMandatoryTags(t *testi
 
 func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCurrent(t *testing.T) {
 	ctx := context.Background()
-	fixture := makeRewriteFixture(t)
-	if err := os.Remove(filepath.Join(fixture.output, "current.mp3")); err != nil {
-		t.Fatal(err)
-	}
-	inputPath := filepath.Join(fixture.output, "current.flac")
+	inputPath := filepath.Join(publicationValidationTempDir(t), "current.flac")
 	contents, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
 	if err != nil {
 		t.Fatal(err)
@@ -412,9 +387,23 @@ func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCu
 	if err := os.WriteFile(inputPath, contents, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (metadata.Writer{}).Write(ctx, inputPath, map[string][]string{
-		"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}, "LYRICS": {"[00:02.00]stale current lyrics"},
-	}, nil); err != nil {
+	const old = "[00:02.00]stale current lyrics"
+	tags := map[string][]string{
+		"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}, "GENRE": {"Jazz"}, "LYRICS": {old},
+	}
+	if _, err := (metadata.Writer{}).Write(ctx, inputPath, tags, nil); err != nil {
+		t.Fatal(err)
+	}
+	cover := audioUpgradeImage(t, "image/jpeg", color.RGBA{R: 220, A: 255})
+	if err := taglib.WriteImageOptions(inputPath, cover, 0, "Front Cover", "current", "image/jpeg"); err != nil {
+		t.Fatal(err)
+	}
+	capture, err := (metadata.Reader{}).Read(ctx, inputPath, metadata.ReadRequest{CoverInspection: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets, err := ObservePublicationAssets(capture)
+	if err != nil {
 		t.Fatal(err)
 	}
 	original, err := os.ReadFile(inputPath)
@@ -428,48 +417,67 @@ func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCu
 	size, mtime := info.Size(), info.ModTime().UnixMicro()
 	digest := sha256.Sum256(original)
 	lyrics := "[00:01.00]prepared current lyrics\n"
-	input := fixture.input.Clone()
-	input.Rewrite.RelativePath = "current.flac"
-	input.Rewrite.Ownership = persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: hex.EncodeToString(digest[:])}
-	input.Format = publication.AudioFormatSource
 	lossless, channels, sampleRate := true, 2, 44100
-	input.Rewrite.AudioFacts = persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels, SampleRate: &sampleRate, Container: "flac", SupportedSourceContainer: true}
-	input.DesiredTags = map[string][]string{"TITLE": {"Current Title"}, "ARTIST": {"Current Artist"}}
+	input := persistence.PublicationInputs{
+		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
+		IntentKind: "rewrite", Format: publication.AudioFormatSource, DesiredTags: persistence.TagsWithoutLyrics(tags),
+		Rewrite: &persistence.PublicationRewriteInput{
+			CurrentGeneration: uuid.New(), RelativePath: "current.flac",
+			Ownership:  persistence.PublicationFileIdentity{SizeBytes: &size, MTime: &mtime, SHA256: hex.EncodeToString(digest[:])},
+			AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 0, Codec: "flac", Lossless: &lossless, Channels: &channels, SampleRate: &sampleRate, Container: "flac", SupportedSourceContainer: true},
+		},
+	}
+	match := persistence.LyricsMatchForTags(tags, 183.375, lrclib.Metadata{})
+	key := persistence.PublicationLyricsKey(match, "synced")
 	input.AutomaticLyricsRetry = &persistence.PublicationAutomaticLyricsRetryInput{
 		ExpectedMetadataRevision: 3, ConfirmedCurrentGeneration: input.Rewrite.CurrentGeneration,
-		CurrentAssets: persistence.PublicationAssetOutcomes{
-			Version: persistence.PublicationAssetOutcomesVersion,
-			Cover:   persistence.PublicationCoverOutcome{State: persistence.PublicationAssetAbsent},
-			Lyrics:  persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent},
-		},
+		CurrentAssets: assets, CurrentLookupKey: strings.Repeat("a", 64),
 	}
 	_, input.Tools, _ = pinnedToolFixture(t, true)
 	outputPath := filepath.Join(publicationValidationTempDir(t), "candidate.flac")
 	validator := RealPublicationStageValidator{
 		Tools: publicationValidatorTools{}, MetadataReader: metadata.Reader{},
 		Probe: func(context.Context, string, sourcefs.RegularFile, publication.AudioContainer) ([]byte, error) {
-			return []byte(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"sample_rate":"44100"}]}`), nil
+			return []byte(`{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2,"sample_rate":"44100"},{"index":1,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}}]}`), nil
 		},
 	}
-	prepared, err := (PublicationSimplePreparation{
-		Commands: simplePreparationUnexpectedCommand{}, Metadata: metadata.Writer{}, Validator: validator,
-		MetadataReader: metadata.Reader{},
-		PreparedLyrics: &persistence.PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)},
-	}).Prepare(ctx, input, inputPath, filepath.Join(t.TempDir(), "temporary"), outputPath)
+	receipt := persistence.PublicationPreparedLyrics{
+		Mode: "synced", Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics), LookupKey: key, MeasuredDuration: match.Duration,
+	}
+	prepare := func(in persistence.PublicationInputs, result persistence.PublicationPreparedLyrics, output string) (PublicationSimplePreparationResult, error) {
+		return (PublicationSimplePreparation{
+			Commands: simplePreparationUnexpectedCommand{}, Metadata: metadata.Writer{}, Validator: validator,
+			MetadataReader: metadata.Reader{}, PreparedLyrics: &result,
+		}).Prepare(ctx, in, inputPath, filepath.Join(t.TempDir(), "temporary"), output)
+	}
+	assertMedia := func(path string) metadata.Capture {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(simpleCoverFLACFrames(t, data), simpleCoverFLACFrames(t, original)) {
+			t.Fatalf("changed FLAC frames: %v", err)
+		}
+		artwork, err := metadata.ReadArtworkSnapshot(ctx, path)
+		if err != nil || len(artwork.Images) != 1 || !bytes.Equal(artwork.Images[0].Data, cover) {
+			t.Fatalf("changed CURRENT cover: %v", err)
+		}
+		actual, err := (metadata.Reader{}).Read(ctx, path, metadata.ReadRequest{})
+		if err != nil || !equalTags(persistence.TagsWithoutLyrics(actual.Tags), input.DesiredTags) {
+			t.Fatalf("changed mandatory tags: %v, %v", actual.Tags, err)
+		}
+		return actual
+	}
+	prepared, err := prepare(input, receipt, outputPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	actual, err := (metadata.Reader{}).Read(ctx, outputPath, metadata.ReadRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	actual := assertMedia(outputPath)
 	if got := actual.Tags["LYRICS"]; len(got) != 1 || got[0] != lyrics {
 		t.Fatalf("actual LYRICS tag = %#v, want %#v", got, []string{lyrics})
 	}
 	if prepared.LyricsResolution == nil || prepared.LyricsResolution.Source != "lrclib" || prepared.LyricsResolution.SHA256 != lyricsSHA256(lyrics) {
 		t.Fatalf("lyrics resolution = %#v, want prepared receipt", prepared.LyricsResolution)
 	}
-	if prepared.InitialLyrics == nil || prepared.InitialLyrics.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || prepared.InitialLyrics.Source != "lrclib" || prepared.InitialLyrics.SHA256 != lyricsSHA256(lyrics) {
+	if prepared.InitialLyrics == nil || prepared.InitialLyrics.LookupKey != key || prepared.InitialLyrics.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || prepared.InitialLyrics.Source != "lrclib" || prepared.InitialLyrics.SHA256 != lyricsSHA256(lyrics) {
 		t.Fatalf("initial lyrics projection = %#v", prepared.InitialLyrics)
 	}
 	if prepared.LyricsOutcome == nil || prepared.LyricsOutcome.State != persistence.PublicationAssetEmbedded || prepared.LyricsOutcome.SHA256 != lyricsSHA256(lyrics) {
@@ -478,13 +486,31 @@ func TestSimplePreparationAutomaticLyricsConsumesPreparedReceiptWithoutProbingCu
 
 	changed := input.Clone()
 	changed.DesiredTags = map[string][]string{"TITLE": {"Current Title"}}
-	_, err = (PublicationSimplePreparation{
-		Commands: simplePreparationUnexpectedCommand{}, Metadata: metadata.Writer{}, Validator: validator,
-		MetadataReader: metadata.Reader{},
-		PreparedLyrics: &persistence.PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics)},
-	}).Prepare(ctx, changed, inputPath, filepath.Join(t.TempDir(), "temporary"), filepath.Join(publicationValidationTempDir(t), "candidate.flac"))
+	_, err = prepare(changed, receipt, filepath.Join(publicationValidationTempDir(t), "candidate.flac"))
 	if err == nil || !strings.Contains(err.Error(), "current publication metadata changed") {
 		t.Fatalf("changed CURRENT metadata error = %v", err)
+	}
+	miss := persistence.PublicationPreparedLyrics{Mode: "synced", Source: "none", LookupKey: key, MeasuredDuration: match.Duration}
+	for _, rejected := range []persistence.PublicationPreparedLyrics{
+		{Source: "none"},
+		{Source: "none", WarningCode: "lyrics_lookup_failed"},
+		{Source: "none", Mode: "synced", LookupKey: input.AutomaticLyricsRetry.CurrentLookupKey, MeasuredDuration: match.Duration},
+	} {
+		if _, err := prepare(input, rejected, filepath.Join(publicationValidationTempDir(t), "candidate.flac")); err == nil {
+			t.Fatalf("unsafe removal accepted for %+v", rejected)
+		}
+	}
+	outputPath = filepath.Join(publicationValidationTempDir(t), "candidate.flac")
+	prepared, err = prepare(input, miss, outputPath)
+	if err != nil || prepared.InitialLyrics == nil || prepared.InitialLyrics.LookupKey != key ||
+		prepared.InitialLyrics.Outcome != persistence.PublicationAutomaticLyricsRetryNoResult {
+		t.Fatalf("confirmed miss = %+v, %v", prepared.InitialLyrics, err)
+	}
+	if got := assertMedia(outputPath).Tags["LYRICS"]; len(got) != 0 {
+		t.Fatalf("confirmed miss for a new key retained %v", got)
+	}
+	if after, err := os.ReadFile(inputPath); err != nil || !bytes.Equal(original, after) {
+		t.Fatalf("preparation changed CURRENT: %v", err)
 	}
 }
 
@@ -865,25 +891,6 @@ func TestPrepareSourceRepublishBuildsFromSelectedSourceAndHandlesOptionalAssets(
 	}
 }
 
-func TestSimplePreparationAutomaticLyricsUsesExactCurrentDurationAndExcludesCurrentLyrics(t *testing.T) {
-	lookup := &simplePreparationLookup{found: false}
-	resolver := NewPublicationLyricsResolver(simplePreparationSettings{}, lookup)
-	current := metadata.Capture{Tags: map[string][]string{
-		"ARTIST": {"Current Artist"}, "TITLE": {"Current Title"}, "LYRICS": {"stale current lyrics"},
-	}}
-	tags, request := automaticLyricsRetryLookupInputs(current, 183.375, lrclib.Metadata{})
-	if _, exists := tags["LYRICS"]; exists {
-		t.Fatal("current lyrics were passed to automatic lookup")
-	}
-	resolved, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{SelectedSourceTags: tags, Metadata: request})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if resolved.Source != "none" || lookup.duration != 183.375 {
-		t.Fatalf("resolution=%+v duration=%.3f, want no result at exact duration 183.375", resolved, lookup.duration)
-	}
-}
-
 func publicationFixtureDigest(t *testing.T, path string) domain.MediaVariantID {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -914,6 +921,7 @@ func TestPublicationPlainLyricsRoundTrip(t *testing.T) {
 		}
 		fixture := makeRewriteFixture(t)
 		input := fixture.input
+		input.DesiredTags = map[string][]string{"TITLE": {"Title"}, "ARTIST": {"Artist"}}
 		input.AutomaticLyricsRetry = &persistence.PublicationAutomaticLyricsRetryInput{
 			ConfirmedCurrentGeneration: input.Rewrite.CurrentGeneration,
 			CurrentAssets: persistence.PublicationAssetOutcomes{
@@ -930,12 +938,24 @@ func TestPublicationPlainLyricsRoundTrip(t *testing.T) {
 			},
 		}
 		output := filepath.Join(publicationValidationTempDir(t), "candidate.mp3")
-		prepared, err := (PublicationSimplePreparation{
+		preparation := PublicationSimplePreparation{
 			Commands: simplePreparationUnexpectedCommand{}, Metadata: tags, MetadataReader: tags, Validator: validator,
 			PreparedLyrics: &persistence.PublicationPreparedLyrics{
 				Source: result.Source, Mode: mode, Lyrics: result.Lyrics, SHA256: result.SHA256,
+				LookupKey: result.LookupKey, MeasuredDuration: 123,
 			},
-		}).Prepare(context.Background(), input, filepath.Join(fixture.output, "current.mp3"), filepath.Join(t.TempDir(), "scratch"), output)
+		}
+		current := filepath.Join(fixture.output, "current.mp3")
+		if mode == "plain" {
+			rejected := preparation
+			writer := &rejectingInitialLyricsWriter{}
+			rejected.Metadata = writer
+			_, err := rejected.Prepare(t.Context(), input, current, filepath.Join(t.TempDir(), "scratch"), filepath.Join(publicationValidationTempDir(t), "rejected.mp3"))
+			if err == nil || writer.calls != 1 {
+				t.Fatalf("retry rebuilt without lyrics after write failure: calls=%d, err=%v", writer.calls, err)
+			}
+		}
+		prepared, err := preparation.Prepare(t.Context(), input, current, filepath.Join(t.TempDir(), "scratch"), output)
 		if err != nil {
 			t.Fatal(err)
 		}

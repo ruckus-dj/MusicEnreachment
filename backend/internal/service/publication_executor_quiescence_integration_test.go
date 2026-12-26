@@ -553,6 +553,7 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 					projection := result.InitialLyrics
 					actualLyricsDigest := sha256.Sum256([]byte(effectiveTags["LYRICS"][0]))
 					if projection == nil || projection.Generation != attempt.CandidateGeneration || projection.Source != "lrclib" ||
+						projection.LookupKey != strings.Repeat("b", 64) || result.PreservedAudioSHA256 != strings.Repeat("c", 64) ||
 						projection.Outcome != persistence.PublicationOptionalLyricsExactRoundTrip || projection.SHA256 != hex.EncodeToString(actualLyricsDigest[:]) ||
 						projection.ResolutionWarningCode != "" || projection.OutcomeWarningCode != "" ||
 						projection.AuthorityMetadataRevision != frozenAutomaticRetry.AutomaticLyricsRetry.ExpectedMetadataRevision ||
@@ -590,6 +591,13 @@ func TestInterruptedRewriteAdoptsValidatedTargetWithoutRewriting(t *testing.T) {
 						t.Fatal(err)
 					}
 					result.InitialLyrics.Generation = attempt.CandidateGeneration
+					attempt.PreparedLyrics = &persistence.PublicationPreparedLyrics{
+						Mode: "synced", Source: "lrclib", Lyrics: effectiveTags["LYRICS"][0], SHA256: observedAssets.Lyrics.SHA256,
+						LookupKey: strings.Repeat("b", 64), MeasuredDuration: 183.375,
+					}
+					result.InitialLyrics.LookupKey = attempt.PreparedLyrics.LookupKey
+					result.PreservedAudioSHA256 = strings.Repeat("c", 64)
+					attempt.ExecutionStart = &persistence.CurrentPublicationExecutionStart{Version: 1, Inputs: input, OutputRoot: fixture.outputPath}
 				}
 				permit, err := makeOrdinaryInstallReceipt(ctx, work, result, previous, "", false)
 				if err != nil {

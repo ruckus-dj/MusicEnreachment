@@ -313,9 +313,16 @@ func (repository *LibraryRepository) UpdateMetadata(ctx context.Context, scope l
 		}
 		args = append(args, ownerID)
 		if scope == librarymetadata.ScopePosition {
-			args = append(args, releaseID)
+			// This statement sees any permit committed while FOR UPDATE waited.
+			owner.where += ` AND (metadata #> '{local_metadata,desired,synced_lyrics}'
+				IS NOT DISTINCT FROM ?::jsonb #> '{desired,synced_lyrics}' OR NOT EXISTS (
+					` + activeLyricsRetryPermitSQL + ` AND i.position_id=release_track.id))`
+			args = append(args, releaseID, string(encoded))
 		}
 		if err := tx.NewRaw(`UPDATE `+owner.table+` SET `+set+` WHERE `+owner.where+` RETURNING `+owner.revision, args...).Scan(ctx, &result.Revision); err != nil {
+			if scope == librarymetadata.ScopePosition && errors.Is(err, sql.ErrNoRows) {
+				return ErrLibraryMetadataConflict
+			}
 			return err
 		}
 		result.Envelope = envelope

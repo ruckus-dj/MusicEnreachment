@@ -26,7 +26,6 @@ import type {
 import type {
   AbandonMatchingRecheckInputBody,
   AlbumReviewConfirmation,
-  ApplyManualLyricsInputBody,
   BackgroundLoadSettings,
   BackgroundLoadSettingsUpdate,
   BrowseDirectoriesBody,
@@ -147,6 +146,7 @@ import type {
   OperationsBody,
   OperationsPipelineBody,
   PinMetadataEditionParams,
+  PublicationLyricsInputBody,
   ReleaseCoverBatch,
   ReleaseCoverGalleryStatus,
   ReleaseCoverSummary,
@@ -10002,6 +10002,123 @@ export const useStartLibraryFirstPublication = <TError = ErrorModel,
       return useMutation(getStartLibraryFirstPublicationMutationOptions(options), queryClient);
     }
 
+export type retryLibraryLyricsResponse202 = {
+  data: OperationResponse
+  status: 202
+}
+
+export type retryLibraryLyricsResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 202>
+}
+
+export type retryLibraryLyricsResponseSuccess = (retryLibraryLyricsResponse202) & {
+  headers: Headers;
+};
+export type retryLibraryLyricsResponseError = (retryLibraryLyricsResponseDefault) & {
+  headers: Headers;
+};
+
+export type retryLibraryLyricsResponse = (retryLibraryLyricsResponseSuccess | retryLibraryLyricsResponseError)
+
+export const getRetryLibraryLyricsUrl = (releaseId: string,
+    positionId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/positions/${positionId}/publication/lyrics-retry`
+}
+
+/**
+ * @summary Retry LRCLIB for the current publication
+ */
+export const retryLibraryLyrics = async (releaseId: string,
+    positionId: string,
+    publicationLyricsInputBody: NonReadonly<PublicationLyricsInputBody>, options?: RequestInit): Promise<retryLibraryLyricsResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getRetryLibraryLyricsUrl(releaseId,positionId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(publicationLyricsInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: retryLibraryLyricsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as retryLibraryLyricsResponse
+}
+
+
+
+
+
+export const getRetryLibraryLyricsMutationKey = () => ['retryLibraryLyrics'] as const;
+
+export const getRetryLibraryLyricsMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryLyrics>>, TError,RetryLibraryLyricsMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof retryLibraryLyrics>>, TError,RetryLibraryLyricsMutationVariables, TContext> => {
+
+const mutationKey = getRetryLibraryLyricsMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof retryLibraryLyrics>>, RetryLibraryLyricsMutationVariables> = (props) => {
+          const {releaseId,positionId,data} = props ?? {};
+
+          return  retryLibraryLyrics(releaseId,positionId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RetryLibraryLyricsMutationResult = NonNullable<Awaited<ReturnType<typeof retryLibraryLyrics>>>
+    export type RetryLibraryLyricsMutationBody = NonReadonly<PublicationLyricsInputBody>
+    export type RetryLibraryLyricsMutationError = ErrorModel
+    export type RetryLibraryLyricsMutationVariables = {releaseId: string;positionId: string;data: NonReadonly<PublicationLyricsInputBody>}
+
+    /**
+ * @summary Retry LRCLIB for the current publication
+ */
+export const useRetryLibraryLyrics = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retryLibraryLyrics>>, TError,RetryLibraryLyricsMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof retryLibraryLyrics>>,
+        TError,
+        RetryLibraryLyricsMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRetryLibraryLyricsMutationOptions(options), queryClient);
+    }
+
 export type applyLibraryManualLyricsResponse202 = {
   data: OperationResponse
   status: 202
@@ -10035,7 +10152,7 @@ export const getApplyLibraryManualLyricsUrl = (releaseId: string,
  */
 export const applyLibraryManualLyrics = async (releaseId: string,
     positionId: string,
-    applyManualLyricsInputBody: NonReadonly<ApplyManualLyricsInputBody>, options?: RequestInit): Promise<applyLibraryManualLyricsResponse> => {
+    publicationLyricsInputBody: NonReadonly<PublicationLyricsInputBody>, options?: RequestInit): Promise<applyLibraryManualLyricsResponse> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
     if (!h) return {};
@@ -10056,7 +10173,7 @@ const res = await fetch(getApplyLibraryManualLyricsUrl(releaseId,positionId),
     ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
-    body: JSON.stringify(applyManualLyricsInputBody)
+    body: JSON.stringify(publicationLyricsInputBody)
   }
 )
 
@@ -10101,9 +10218,9 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
   return  { mutationFn, ...mutationOptions }}
 
     export type ApplyLibraryManualLyricsMutationResult = NonNullable<Awaited<ReturnType<typeof applyLibraryManualLyrics>>>
-    export type ApplyLibraryManualLyricsMutationBody = NonReadonly<ApplyManualLyricsInputBody>
+    export type ApplyLibraryManualLyricsMutationBody = NonReadonly<PublicationLyricsInputBody>
     export type ApplyLibraryManualLyricsMutationError = ErrorModel
-    export type ApplyLibraryManualLyricsMutationVariables = {releaseId: string;positionId: string;data: NonReadonly<ApplyManualLyricsInputBody>}
+    export type ApplyLibraryManualLyricsMutationVariables = {releaseId: string;positionId: string;data: NonReadonly<PublicationLyricsInputBody>}
 
     /**
  * @summary Apply saved manual lyrics to the current publication

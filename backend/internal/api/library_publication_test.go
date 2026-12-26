@@ -21,12 +21,12 @@ type libraryPublicationHTTPFake struct {
 	applyErr                     error
 	operationID                  uuid.UUID
 	readCalls                    int
-	applyCalls                   int
+	applyCalls, retryCalls       int
 	readReleaseID                uuid.UUID
 	readPositionID               uuid.UUID
 	applyReleaseID               uuid.UUID
 	applyPositionID              uuid.UUID
-	applyRequest                 service.LibraryPublicationApplyManualLyricsRequest
+	applyRequest                 service.LibraryPublicationLyricsRequest
 	preview                      service.FirstPublicationPreview
 	previewErr                   error
 	previewCalls                 int
@@ -59,8 +59,14 @@ func (fake *libraryPublicationHTTPFake) Read(_ context.Context, releaseID, posit
 	return fake.view, fake.readErr
 }
 
-func (fake *libraryPublicationHTTPFake) ApplyManualLyrics(_ context.Context, releaseID, positionID uuid.UUID, request service.LibraryPublicationApplyManualLyricsRequest) (uuid.UUID, error) {
+func (fake *libraryPublicationHTTPFake) ApplyManualLyrics(_ context.Context, releaseID, positionID uuid.UUID, request service.LibraryPublicationLyricsRequest) (uuid.UUID, error) {
 	fake.applyCalls++
+	fake.applyReleaseID, fake.applyPositionID, fake.applyRequest = releaseID, positionID, request
+	return fake.operationID, fake.applyErr
+}
+
+func (fake *libraryPublicationHTTPFake) RetryLyrics(_ context.Context, releaseID, positionID uuid.UUID, request service.LibraryPublicationLyricsRequest) (uuid.UUID, error) {
+	fake.retryCalls++
 	fake.applyReleaseID, fake.applyPositionID, fake.applyRequest = releaseID, positionID, request
 	return fake.operationID, fake.applyErr
 }
@@ -123,7 +129,7 @@ func TestLibraryPublicationHTTPReadAndApply(t *testing.T) {
 			ActiveAttemptCandidate: &candidate, ActiveAttemptPhase: &phase,
 			ManualLyrics:         &service.LibraryPublicationManualLyrics{State: "value", Value: "[00:01.00]line", Pending: true},
 			ManualLyricsReceipt:  &service.LibraryPublicationManualLyricsReceipt{Epoch: epoch, DesiredRevision: 10, ConfirmedGeneration: generation, PublishedGeneration: generation, DesiredState: "value"},
-			CanApplyManualLyrics: true,
+			CanApplyManualLyrics: true, CanRetryLyrics: true,
 		},
 		operationID: operationID,
 	}
@@ -147,7 +153,7 @@ func TestLibraryPublicationHTTPReadAndApply(t *testing.T) {
 	if nested, ok := got["body"].(map[string]any); ok {
 		body = nested
 	}
-	if body["release_id"] != releaseID.String() || body["position_id"] != positionID.String() || body["metadata_revision"] != float64(11) || body["can_apply_manual_lyrics"] != true {
+	if body["release_id"] != releaseID.String() || body["position_id"] != positionID.String() || body["metadata_revision"] != float64(11) || body["can_apply_manual_lyrics"] != true || body["can_retry_lyrics"] != true {
 		t.Fatalf("GET body = %#v", got)
 	}
 	for _, projected := range []string{"manual_lyrics", "manual_lyrics_receipt", "current_metadata", "current_assets", "current_quality_policy_version", "current_validated_at", "active_attempt_candidate", "active_attempt_phase"} {
@@ -176,42 +182,55 @@ func TestLibraryPublicationHTTPReadAndApply(t *testing.T) {
 		t.Fatalf("Read calls/identities = %d %s/%s", fake.readCalls, fake.readReleaseID, fake.readPositionID)
 	}
 
-	postBody := `{"expected_metadata_revision":11,"expected_generation":"` + generation.String() + `","expected_epoch":"` + epoch.String() + `","frozen_tools":["client-controlled"]}`
-	response = libraryPublicationRequest(t, handler, http.MethodPost, base+"/manual-lyrics", postBody)
-	if response.Code != http.StatusUnprocessableEntity || fake.applyCalls != 0 {
-		t.Fatalf("client-supplied frozen inputs status=%d apply calls=%d: %s", response.Code, fake.applyCalls, response.Body)
+	withoutOperations := HandlerWithDependencies(Dependencies{Setup: setup, LibraryPublications: fake})
+	response = libraryPublicationRequest(t, withoutOperations, http.MethodGet, base, "")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"can_retry_lyrics":false`) {
+		t.Fatalf("GET without operations status=%d: %s", response.Code, response.Body)
 	}
-	postBody = `{"expected_metadata_revision":11,"expected_generation":"` + generation.String() + `","expected_epoch":"` + epoch.String() + `"}`
-	response = libraryPublicationRequest(t, handler, http.MethodPost, base+"/manual-lyrics", postBody)
-	if response.Code != http.StatusAccepted {
-		t.Fatalf("POST status = %d: %s", response.Code, response.Body)
-	}
-	var operation struct {
-		Body struct {
-			ID    uuid.UUID `json:"id"`
-			Kind  string    `json:"kind"`
-			State string    `json:"state"`
-		} `json:"body"`
-	}
-	if err := json.Unmarshal(response.Body.Bytes(), &operation); err != nil {
-		t.Fatal(err)
-	}
-	if operation.Body.ID == uuid.Nil {
-		var direct struct {
-			ID    uuid.UUID `json:"id"`
-			Kind  string    `json:"kind"`
-			State string    `json:"state"`
+
+	for _, suffix := range []string{"/manual-lyrics", "/lyrics-retry"} {
+		fake.applyCalls, fake.retryCalls = 0, 0
+		fake.applyReleaseID, fake.applyPositionID = uuid.Nil, uuid.Nil
+		fake.applyRequest = service.LibraryPublicationLyricsRequest{}
+		postBody := `{"expected_metadata_revision":11,"expected_generation":"` + generation.String() + `","expected_epoch":"` + epoch.String() + `","frozen_tools":["client-controlled"]}`
+		response = libraryPublicationRequest(t, handler, http.MethodPost, base+suffix, postBody)
+		if response.Code != http.StatusUnprocessableEntity || fake.applyCalls+fake.retryCalls != 0 {
+			t.Fatalf("client-supplied frozen inputs status=%d apply calls=%d: %s", response.Code, fake.applyCalls, response.Body)
 		}
-		if err := json.Unmarshal(response.Body.Bytes(), &direct); err != nil {
+		postBody = `{"expected_metadata_revision":11,"expected_generation":"` + generation.String() + `","expected_epoch":"` + epoch.String() + `"}`
+		response = libraryPublicationRequest(t, handler, http.MethodPost, base+suffix, postBody)
+		if response.Code != http.StatusAccepted {
+			t.Fatalf("POST status = %d: %s", response.Code, response.Body)
+		}
+		var operation struct {
+			Body struct {
+				ID    uuid.UUID `json:"id"`
+				Kind  string    `json:"kind"`
+				State string    `json:"state"`
+			} `json:"body"`
+		}
+		if err := json.Unmarshal(response.Body.Bytes(), &operation); err != nil {
 			t.Fatal(err)
 		}
-		operation.Body = direct
-	}
-	if operation.Body.ID != fake.operationID || operation.Body.State != "queued" {
-		t.Fatalf("POST operation = %+v", operation.Body)
-	}
-	if fake.applyCalls != 1 || fake.applyReleaseID != releaseID || fake.applyPositionID != positionID || fake.applyRequest.ExpectedMetadataRevision != 11 || fake.applyRequest.ExpectedGeneration != generation || fake.applyRequest.ExpectedEpoch != epoch {
-		t.Fatalf("ApplyManualLyrics captured unexpected request: %+v", fake)
+		if operation.Body.ID == uuid.Nil {
+			var direct struct {
+				ID    uuid.UUID `json:"id"`
+				Kind  string    `json:"kind"`
+				State string    `json:"state"`
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &direct); err != nil {
+				t.Fatal(err)
+			}
+			operation.Body = direct
+		}
+		if operation.Body.ID != fake.operationID || operation.Body.State != "queued" {
+			t.Fatalf("POST operation = %+v", operation.Body)
+		}
+		if fake.applyCalls+fake.retryCalls != 1 || (fake.retryCalls == 1) != (suffix == "/lyrics-retry") ||
+			fake.applyReleaseID != releaseID || fake.applyPositionID != positionID || fake.applyRequest.ExpectedMetadataRevision != 11 ||
+			fake.applyRequest.ExpectedGeneration != generation || fake.applyRequest.ExpectedEpoch != epoch {
+			t.Fatalf("%s captured unexpected request: %+v", suffix, fake)
+		}
 	}
 }
 
@@ -241,7 +260,7 @@ func TestLibraryPublicationHTTPErrorsAndGuards(t *testing.T) {
 		wantStatus int
 	}{
 		{name: "missing membership", readErr: persistence.ErrPublicationPositionNotFound, method: http.MethodGet, path: base, wantStatus: http.StatusNotFound},
-		{name: "stale state", applyErr: service.ErrLibraryPublicationConflict, method: http.MethodPost, path: base + "/manual-lyrics", wantStatus: http.StatusConflict},
+		{name: "stale state", applyErr: service.ErrLibraryPublicationConflict, method: http.MethodPost, path: base + "/lyrics-retry", wantStatus: http.StatusConflict},
 		{name: "admission conflict", applyErr: persistence.ErrPublicationAdmissionConflict, method: http.MethodPost, path: base + "/manual-lyrics", wantStatus: http.StatusConflict},
 	} {
 		t.Run(test.name, func(t *testing.T) {

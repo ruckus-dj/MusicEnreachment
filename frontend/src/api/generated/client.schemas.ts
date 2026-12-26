@@ -38,15 +38,6 @@ export interface AlbumReviewConfirmation {
   token: string;
 }
 
-export interface ApplyManualLyricsInputBody {
-  /** A URL to the JSON Schema for this object. */
-  readonly $schema?: string;
-  expected_epoch: string;
-  expected_generation: string;
-  /** @minimum 0 */
-  expected_metadata_revision: number;
-}
-
 export interface ArtifactResponse {
   checksum_provided: boolean;
   name: string;
@@ -1988,6 +1979,7 @@ export interface LibraryPublicationResponse {
   active_attempt_phase?: string;
   active_epoch: string;
   can_apply_manual_lyrics: boolean;
+  can_retry_lyrics: boolean;
   cover_embedding?: CoverEmbeddingResponse;
   current_assets?: PublicationAssetsResponse;
   current_audio?: PublicationAudioResponse;
@@ -3518,6 +3510,15 @@ export interface OperationsPipelineBody {
      */
   scheduled_retries?: OperationsPipelineScheduledRetry[] | null;
   subprocesses: OperationsPipelineSubprocesses;
+}
+
+export interface PublicationLyricsInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  expected_epoch: string;
+  expected_generation: string;
+  /** @minimum 0 */
+  expected_metadata_revision: number;
 }
 
 export interface ReleaseCoverPositionOperation {

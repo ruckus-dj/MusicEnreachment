@@ -79,6 +79,7 @@ type PublicationManualLyricsInput struct {
 // perform an explicit exact lookup against the current publication. It never
 // carries lyric text or original-source identity.
 type PublicationAutomaticLyricsRetryInput struct {
+	CurrentLookupKey           string                      `json:"current_lookup_key,omitempty"`
 	ExpectedMetadataRevision   int64                       `json:"expected_metadata_revision"`
 	ConfirmedCurrentGeneration uuid.UUID                   `json:"confirmed_current_generation"`
 	Desired                    *librarymetadata.FieldValue `json:"desired,omitempty"`
@@ -294,6 +295,9 @@ func (input PublicationInputs) Validate() error {
 			if retry.Desired.Authority == librarymetadata.AuthorityManual || retry.Desired.Provenance.Kind == librarymetadata.ProvenanceManual || retry.Desired.State == librarymetadata.StateExplicitEmpty {
 				return errors.New("automatic lyrics retry conflicts with protected manual lyrics authority")
 			}
+		}
+		if retry.CurrentLookupKey != "" && (!validSHA256(retry.CurrentLookupKey) || retry.CurrentAssets.Lyrics.State != PublicationAssetEmbedded) {
+			return errors.New("invalid previous automatic lyrics lookup key")
 		}
 		assets, err := json.Marshal(retry.CurrentAssets)
 		if err != nil {

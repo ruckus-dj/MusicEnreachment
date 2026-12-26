@@ -189,9 +189,9 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		err = tx.NewRaw(operationWriteReturningSQL(`UPDATE operation SET state='failed',stage=?,safe_error=?,finished_at=now(),updated_at=now()
 			WHERE id=? AND to_jsonb(operation)=?::jsonb AND EXISTS (
 				SELECT 1 FROM track_publication_attempt a JOIN release_track p ON p.id=a.position_id
-				WHERE a.operation_id=operation.id AND to_jsonb(a)=?::jsonb)`, "finished_at, id", "finished_at"),
+				WHERE a.operation_id=operation.id AND to_jsonb(a)=?::jsonb)`, "finished_at, updated_at, id", "finished_at, updated_at"),
 			stage, safeError, candidate.OperationID, snapshot.operationRow, snapshot.attemptRow).
-			Scan(ctx, &operation.FinishedAt)
+			Scan(ctx, &operation.FinishedAt, &operation.UpdatedAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -223,6 +223,16 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		if !sameAttempt {
 			return errPublicationDeliveryChanged
 		}
+		if !pending && attempt.IntentKind == "rewrite" {
+			claim, err := readPublicationRetryClaim(ctx, tx, operation.ID)
+			if err != nil {
+				return err
+			}
+			failed := publicationRetrySnapshot{TrackPublicationAttempt: attempt, RetrySnapshot: snapshot.attemptRow}
+			if released, err := failed.releaseStaleLyricsRetry(ctx, tx, operation, job, claim); err != nil || released {
+				return err
+			}
+		}
 		// A newer reconciliation request may have arrived while this
 		// delivery was still active and therefore not yet supersedable.
 		return NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
@@ -234,6 +244,69 @@ func (repository *SetupManagerRepository) FailTerminalPublication(ctx context.Co
 		return false, err
 	}
 	return changed, nil
+}
+
+// A prepared reply and a private execution start do not authorize a rename.
+// Retire only an unclaimed lookup or a proven returned writer without install evidence.
+func (snapshot *publicationRetrySnapshot) releaseStaleLyricsRetry(ctx context.Context, tx bun.Tx,
+	operation *Operation, job publicationRetryJob, claim publicationRetryClaim,
+) (bool, error) {
+	attempt := snapshot.TrackPublicationAttempt
+	if attempt.Phase == "queued" {
+		if claim.RetrySnapshot != "" {
+			return false, nil
+		}
+	} else if attempt.Phase != "preparing" || !claim.quiescentFor(operation.Attempt, attempt.Epoch, job) {
+		return false, nil
+	}
+	input, err := DecodePublicationInputs(attempt.FrozenInputs)
+	if err != nil || input.AutomaticLyricsRetry == nil || !recoverableMissingRewriteDelivery(attempt, input) {
+		return false, nil
+	}
+	if job.State != "missing" {
+		assets := job.Kind == (publication.AssetsArgs{}).Kind() && job.Queue == publication.AssetsQueue
+		track := job.Kind == (publication.TrackArgs{}).Kind() && job.Queue == publication.Queue
+		if attempt.PreparedLyrics == nil && !assets || attempt.PreparedLyrics != nil && !track {
+			return false, nil
+		}
+	}
+	retry := input.AutomaticLyricsRetry
+	current, err := validatePublicationLyricsCurrentAuthority(ctx, tx, attempt.PositionID, retry.ExpectedMetadataRevision, retry.Desired)
+	if err != nil {
+		return false, err
+	}
+	if current {
+		enabled, _, err := readPublicationLyricsPolicy(ctx, tx)
+		if err != nil || enabled {
+			return false, err
+		}
+	}
+	previous := *operation
+	operation.ToolsReadRequired = false
+	if err := snapshot.updateOperation(ctx, tx, previous, operation, job, claim, nil, "tools_read_required"); err != nil {
+		return false, err
+	}
+	if err := claim.delete(ctx, tx); err != nil {
+		return false, err
+	}
+	result, err := tx.ExecContext(ctx, `WITH released AS (
+		DELETE FROM track_publication_attempt WHERE operation_id=? AND to_jsonb(track_publication_attempt)=?::jsonb
+		AND NOT EXISTS (SELECT 1 FROM publication_execution_claim WHERE operation_id=?)
+		AND `+publicationAttemptWithoutInstall+` RETURNING position_id) `+advanceReleasedOwnersSQL,
+		attempt.OperationID, snapshot.RetrySnapshot, attempt.OperationID)
+	if err := publicationRetryWrite(result, err, 1, "release stale lyrics retry"); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM operation_tool_read_hold WHERE operation_id=?`, attempt.OperationID); err != nil {
+		return false, err
+	}
+	if err := validateSourceAnalysisOwnership(ctx, tx, attempt.OperationID); err != nil {
+		return false, err
+	}
+	if err := releasePublicationStartNamespace(ctx, tx, attempt); err != nil {
+		return false, err
+	}
+	return true, NotifyPublicationReconciliationPosition(ctx, tx, attempt.Epoch, attempt.PositionID)
 }
 
 // A terminal row is not evidence that the file stayed private. An exact permit

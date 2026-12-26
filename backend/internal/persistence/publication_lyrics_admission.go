@@ -3,7 +3,6 @@ package persistence
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -13,12 +12,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// ManualLyricsAdmission couples a rewrite snapshot to the metadata revision
+// LyricsAdmission couples a rewrite snapshot to the metadata revision
 // that the caller reviewed. FrozenInputs is treated as a claim and is rebuilt
 // from the admitted CURRENT generation and position metadata snapshot.
-type ManualLyricsAdmission struct {
+type LyricsAdmission struct {
 	PublicationAdmission
-	ExpectedReleaseID        uuid.UUID
 	ExpectedMetadataRevision int64
 }
 
@@ -27,22 +25,32 @@ type publicationCurrentMetadata struct {
 	Tags    map[string][]string `json:"tags"`
 }
 
-// AdmitManualLyricsRewrite atomically admits a source-free lyrics rewrite.
-func (repository *SetupManagerRepository) AdmitManualLyricsRewrite(ctx context.Context, request ManualLyricsAdmission, client RiverInserter) (uuid.UUID, error) {
+// AdmitLyricsRewrite atomically admits a source-free lyrics rewrite.
+func (repository *SetupManagerRepository) AdmitLyricsRewrite(ctx context.Context, request LyricsAdmission, client RiverInserter) (uuid.UUID, error) {
 	input, err := DecodePublicationInputs(request.FrozenInputs)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("admit manual lyrics rewrite: %w", err)
+		return uuid.Nil, fmt.Errorf("admit lyrics rewrite: %w", err)
 	}
-	if input.Version != PublicationInputsVersion || input.IntentKind != "rewrite" || input.ManualLyrics == nil || request.IntentKind != "rewrite" || request.Source != nil || request.ExpectedReleaseID == uuid.Nil {
-		return uuid.Nil, fmt.Errorf("admit manual lyrics rewrite: source-free rewrite input is required")
+	if input.Version != PublicationInputsVersion || input.IntentKind != "rewrite" || request.IntentKind != "rewrite" ||
+		request.Source != nil || request.ExpectedReleaseID == uuid.Nil {
+		return uuid.Nil, errors.New("admit lyrics rewrite: source-free rewrite input is required")
 	}
-	if input.ManualLyrics.ExpectedMetadataRevision != request.ExpectedMetadataRevision || input.ManualLyrics.ConfirmedCurrentGeneration != input.Rewrite.CurrentGeneration {
-		return uuid.Nil, fmt.Errorf("admit manual lyrics rewrite: request conflicts with frozen metadata receipt")
+	var revision int64
+	switch {
+	case input.ManualLyrics != nil:
+		revision = input.ManualLyrics.ExpectedMetadataRevision
+		request.manualLyrics = input.ManualLyrics
+		request.validatedManualLyrics = true
+	case input.AutomaticLyricsRetry != nil:
+		revision = input.AutomaticLyricsRetry.ExpectedMetadataRevision
+		request.validatedAutomaticLyricsRetry = true
+	default:
+		return uuid.Nil, errors.New("admit lyrics rewrite: missing lyrics intent")
 	}
-	request.manualLyrics = input.ManualLyrics
-	request.validatedManualLyrics = true
-	request.PublicationAdmission.ExpectedReleaseID = request.ExpectedReleaseID
-	request.metadataRevision = request.ExpectedMetadataRevision
+	if revision != request.ExpectedMetadataRevision {
+		return uuid.Nil, fmt.Errorf("admit lyrics rewrite: metadata revision changed: %w", ErrPublicationAdmissionConflict)
+	}
+	request.metadataRevision = revision
 	return repository.AdmitPublication(ctx, request.PublicationAdmission, client)
 }
 
@@ -69,32 +77,12 @@ func validateManualLyricsAdmission(ctx context.Context, tx bun.Tx, request Publi
 	if err := decodePublicationCurrentContract(current.ActualMetadata, &currentMetadata); err != nil || currentMetadata.Version != 1 || currentMetadata.Tags == nil {
 		return fmt.Errorf("admit manual lyrics rewrite: current publication metadata is invalid")
 	}
-	desiredTags := make(map[string][]string, len(currentMetadata.Tags))
-	for name, values := range currentMetadata.Tags {
-		if strings.EqualFold(strings.TrimSpace(name), "LYRICS") {
-			continue
-		}
-		desiredTags[name] = append(make([]string, 0, len(values)), values...)
-	}
-	input.DesiredTags = desiredTags
+	input.DesiredTags = TagsWithoutLyrics(currentMetadata.Tags)
 	if err := input.Validate(); err != nil {
 		return fmt.Errorf("admit manual lyrics rewrite: current publication tags are invalid: %w", err)
 	}
-	var root map[string]json.RawMessage
-	if err := json.Unmarshal(metadata, &root); err != nil {
-		return fmt.Errorf("admit manual lyrics rewrite: decode current metadata: %w", err)
-	}
-	var envelope librarymetadata.Envelope
-	if raw := root["local_metadata"]; len(raw) != 0 {
-		envelope, err = librarymetadata.DecodeEnvelope(raw)
-		if err != nil || envelope.Scope != librarymetadata.ScopePosition {
-			return fmt.Errorf("admit manual lyrics rewrite: current metadata envelope is invalid")
-		}
-	} else {
-		envelope = librarymetadata.Envelope{Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopePosition, Desired: map[string]librarymetadata.FieldValue{}}
-	}
-	field, exists := envelope.Desired["synced_lyrics"]
-	if !exists || field.Authority != librarymetadata.AuthorityManual || field.Provenance.Kind != librarymetadata.ProvenanceManual {
+	field, ok := decodePublicationLyricsAuthority(metadata)
+	if !ok || field == nil || field.Authority != librarymetadata.AuthorityManual || field.Provenance.Kind != librarymetadata.ProvenanceManual {
 		return fmt.Errorf("admit manual lyrics rewrite: current manual lyrics are missing: %w", ErrPublicationAdmissionConflict)
 	}
 	manual := input.ManualLyrics
@@ -116,4 +104,15 @@ func validateManualLyricsAdmission(ctx context.Context, tx bun.Tx, request Publi
 	manual.ExpectedMetadataRevision = revision
 	manual.ConfirmedCurrentGeneration = current.Generation
 	return nil
+}
+
+// TagsWithoutLyrics copies mandatory CURRENT tags for a lyrics-only rewrite.
+func TagsWithoutLyrics(tags map[string][]string) map[string][]string {
+	mandatory := make(map[string][]string, len(tags))
+	for name, values := range tags {
+		if !strings.EqualFold(strings.TrimSpace(name), "LYRICS") {
+			mandatory[name] = append(make([]string, 0, len(values)), values...)
+		}
+	}
+	return mandatory
 }

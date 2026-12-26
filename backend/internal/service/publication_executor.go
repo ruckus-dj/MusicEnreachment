@@ -431,8 +431,11 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		StartCurrentPublicationExecution(context.Context, persistence.PublicationDeliveryGuard, string,
 			persistence.ManualRewriteToolSelector, persistence.CurrentPublicationMoveQualityCheck, persistence.RiverInserter) (*persistence.TrackPublicationAttempt, error)
 	})
+	if input.AutomaticLyricsRetry != nil && !currentExecution {
+		return errors.New("automatic lyrics retry requires a guarded publication start")
+	}
 	if attempt.CurrentFirstScope == nil && (manualRewrite || currentSourceRepublish ||
-		currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil)) {
+		currentExecution && (input.ProviderTags != nil || input.AutomaticLyricsRetry != nil || input.AudioUpgrade != nil || input.Audio != nil && attempt.ExpectedGeneration == nil)) {
 		// The receipt may have been committed by the previous delivery while
 		// this one was waiting for the position or acquiring its claim.
 		attempt, err = executor.repository.ReadPublicationAttempt(ctx, operationID)
@@ -465,9 +468,8 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		return true, nil
 	}
 	hasNativeReceipt := attempt.ExecutionStart != nil && attempt.ExecutionStart.NativeResult != nil
-	startProviderExecution := currentExecution && input.ProviderTags != nil && attempt.PreparedCandidate == nil
-	if currentExecution && attempt.PreparedCandidate == nil && !hasNativeReceipt &&
-		(input.ProviderTags != nil || prepare && input.AudioUpgrade != nil) {
+	startRewrite := currentExecution && (input.ProviderTags != nil || input.AutomaticLyricsRetry != nil) && attempt.PreparedCandidate == nil
+	if !hasNativeReceipt && (startRewrite || currentExecution && attempt.PreparedCandidate == nil && prepare && input.AudioUpgrade != nil) {
 		if ready, err := startCurrentExecution(); err != nil || !ready {
 			return err
 		}
@@ -536,7 +538,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 	retryAudioUpgrade := input.AudioUpgrade != nil && (claim == persistence.PublicationDeliveryReprepare ||
 		admittedPhase != "queued" || guard.ApplicationAttempt > 1 || guard.RiverAttempt > 1)
 	retryManualRewrite := attempt.ManualRewriteStart != nil && attempt.ManualRewriteStart.Candidate != nil
-	projectedExecution := currentExecution && (input.ProviderTags != nil || input.AudioUpgrade != nil || matchingMove != nil) &&
+	projectedExecution := currentExecution && (input.ProviderTags != nil || input.AutomaticLyricsRetry != nil || input.AudioUpgrade != nil || matchingMove != nil) &&
 		!recordedMatchingMove && !retryManualRewrite
 	if !projectedExecution && (claim == persistence.PublicationDeliverySourceRepublishRecovery || claim == persistence.PublicationDeliveryInterrupted || retryMatchingMove || retryAudioUpgrade || retryManualRewrite) {
 		// Recovery inspects the exact target under its writer keys. Settlement
@@ -593,7 +595,7 @@ func (executor *PublicationExecutor) executePublicationDelivery(ctx context.Cont
 		}
 		attempt.ManualRewriteStart, input = start, start.Inputs
 	}
-	if currentExecution && (input.AudioUpgrade != nil || matchingMove != nil || startProviderExecution && hasNativeReceipt) {
+	if currentExecution && (input.AudioUpgrade != nil || matchingMove != nil || startRewrite && hasNativeReceipt) {
 		if ready, err := startCurrentExecution(); err != nil || !ready {
 			return err
 		}

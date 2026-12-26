@@ -183,7 +183,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 		return PublicationStageObservation{}, fmt.Errorf("parse publication stage probe: %w", err)
 	}
 	if retryLyrics != nil {
-		if err := validateAutomaticLyricsRetryTopology(raw, input.AutomaticLyricsRetry.CurrentAssets.Cover); err != nil {
+		if err := validateAutomaticLyricsRetryTopology(raw, plan.OutputContainer, input.AutomaticLyricsRetry.CurrentAssets.Cover); err != nil {
 			return PublicationStageObservation{}, err
 		}
 	}
@@ -664,13 +664,22 @@ func isManualCoverOnlyRewriteInput(input persistence.PublicationInputs) bool {
 		input.InitialLyrics == nil
 }
 
-// validateFirstAudioCoverTopology permits only the representation supported by
+func validateFirstAudioCoverTopology(raw []byte, container publication.AudioContainer, cover persistence.PublicationCoverOutcome) error {
+	return validatePublicationCoverTopology(raw, container, cover, false)
+}
+
+func validateAutomaticLyricsRetryTopology(raw []byte, container publication.AudioContainer, cover persistence.PublicationCoverOutcome) error {
+	return validatePublicationCoverTopology(raw, container, cover, true)
+}
+
+// validatePublicationCoverTopology permits only the representation supported by
 // the output container: attached pictures for FLAC/MP3/M4A and tagged image
 // attachments (including Matroska's attached-picture video representation) for
 // Matroska. The read-back cover outcome authorizes its format.
-func validateFirstAudioCoverTopology(raw []byte, container publication.AudioContainer, cover persistence.PublicationCoverOutcome) error {
+func validatePublicationCoverTopology(raw []byte, container publication.AudioContainer, cover persistence.PublicationCoverOutcome, checkIndexes bool) error {
 	var response struct {
 		Streams []struct {
+			Index       int    `json:"index"`
 			Type        string `json:"codec_type"`
 			Codec       string `json:"codec_name"`
 			Disposition struct {
@@ -684,7 +693,12 @@ func validateFirstAudioCoverTopology(raw []byte, container publication.AudioCont
 		return fmt.Errorf("decode first-audio publication topology: %w", err)
 	}
 	audioCount, imageCount := 0, 0
+	lastIndex := -1
 	for _, stream := range response.Streams {
+		if checkIndexes && (stream.Index < 0 || stream.Index == lastIndex) {
+			return errors.New("automatic retry has an invalid or duplicate stream index")
+		}
+		lastIndex = stream.Index
 		switch stream.Type {
 		case "audio":
 			audioCount++
@@ -795,51 +809,4 @@ func validateAudioUpgradeTopology(raw []byte, inventory []metadata.ArtworkInvent
 
 func coverFormatMatchesCodec(mime, codec string) bool {
 	return mime == "image/png" && codec == "png" || mime == "image/jpeg" && (codec == "mjpeg" || codec == "jpeg")
-}
-
-func validateAutomaticLyricsRetryTopology(raw []byte, expected persistence.PublicationCoverOutcome) error {
-	var response struct {
-		Streams []struct {
-			Type        string `json:"codec_type"`
-			Codec       string `json:"codec_name"`
-			Index       int    `json:"index"`
-			Disposition struct {
-				AttachedPicture int `json:"attached_pic"`
-			} `json:"disposition"`
-		} `json:"streams"`
-		Chapters []json.RawMessage `json:"chapters"`
-	}
-	if err := json.Unmarshal(raw, &response); err != nil {
-		return fmt.Errorf("decode automatic retry topology: %w", err)
-	}
-	audioCount, pictureCount := 0, 0
-	lastIndex := -1
-	for _, stream := range response.Streams {
-		if stream.Index < 0 || stream.Index == lastIndex {
-			return errors.New("automatic retry has an invalid or duplicate stream index")
-		}
-		lastIndex = stream.Index
-		if stream.Type == "audio" {
-			audioCount++
-			continue
-		}
-		if stream.Type != "video" || stream.Disposition.AttachedPicture != 1 || expected.State != persistence.PublicationAssetEmbedded {
-			return errors.New("automatic retry contains an unauthorized non-audio stream")
-		}
-		switch {
-		case expected.MIME == "image/jpeg" && (stream.Codec == "mjpeg" || stream.Codec == "jpeg"):
-		case expected.MIME == "image/png" && stream.Codec == "png":
-		default:
-			return errors.New("automatic retry attached picture does not match frozen cover format")
-		}
-		pictureCount++
-	}
-	wantPictures := 0
-	if expected.State == persistence.PublicationAssetEmbedded {
-		wantPictures = 1
-	}
-	if audioCount != 1 || pictureCount != wantPictures || len(response.Chapters) != 0 {
-		return errors.New("automatic retry has unexpected audio, cover, or chapter topology")
-	}
-	return nil
 }

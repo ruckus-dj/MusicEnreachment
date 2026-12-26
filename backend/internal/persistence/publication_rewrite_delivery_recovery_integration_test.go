@@ -52,7 +52,13 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 				input.ManualLyrics = nil
 				input.ManualCover = &PublicationManualCoverInput{ReleaseID: releaseID, AuthorityRevision: 1, SelectedGeneration: uuid.New(), AuthorityMode: "manual"}
 			case "automatic":
+				// Keep the frozen authority current for missing-job recovery.
+				exec(`UPDATE release_track SET metadata='{}' WHERE id=?`, f.guard.ExpectedPositionID)
 				input.ManualLyrics = nil
+				input.DesiredTags["ARTIST"] = []string{"Artist"}
+				metadata := PublicationCommitMetadata{Version: 1, Tags: input.DesiredTags}
+				exec(`UPDATE track_publication SET actual_metadata=?::jsonb WHERE position_id=?`,
+					string(mustJSON(metadata)), f.guard.ExpectedPositionID)
 				input.AutomaticLyricsRetry = &PublicationAutomaticLyricsRetryInput{
 					ExpectedMetadataRevision: 7, ConfirmedCurrentGeneration: input.Rewrite.CurrentGeneration,
 					CurrentAssets: PublicationAssetOutcomes{
@@ -76,7 +82,19 @@ func TestMissingRewriteDeliveriesPostgreSQL(t *testing.T) {
 			if tt.preflight {
 				const lyrics = "[00:01.00]Recovered lyrics\r\n"
 				digest := sha256.Sum256([]byte(lyrics))
-				receipt := PublicationPreparedLyrics{Source: "lrclib", Lyrics: lyrics, SHA256: hex.EncodeToString(digest[:])}
+				current := PublicationAssetCurrentInput{LRCLIBEnabled: true, LyricsMode: "any"}
+				current.LyricsMatch.Title, current.LyricsMatch.Artist = input.DesiredTags["TITLE"][0], input.DesiredTags["ARTIST"][0]
+				match := current.LyricsMatch
+				match.Duration = 183.375
+				receipt := PublicationPreparedLyrics{
+					Source: "lrclib", Mode: current.LyricsMode, Lyrics: lyrics, SHA256: hex.EncodeToString(digest[:]),
+					LookupKey: PublicationLyricsKey(match, current.LyricsMode), MeasuredDuration: match.Duration,
+					InputDigest: PublicationFirstLyricsInputDigest(current),
+				}
+				if tt.failed {
+					start := CurrentPublicationExecutionStart{Version: 1, OutputRoot: t.TempDir(), ToolsRoot: t.TempDir(), Inputs: input}
+					exec(`UPDATE track_publication_attempt SET execution_start=?::jsonb WHERE operation_id=?`, string(mustJSON(start)), f.guard.OperationID)
+				}
 				exec(`UPDATE track_publication_attempt SET prepared_lyrics=?::jsonb WHERE operation_id=?`, string(mustJSON(receipt)), f.guard.OperationID)
 			}
 			if tt.failed {

@@ -79,7 +79,8 @@ type LibraryDeletionAPI interface {
 // constructing the service's concrete persistence dependencies.
 type LibraryPublicationService interface {
 	Read(context.Context, uuid.UUID, uuid.UUID) (service.LibraryPublicationView, error)
-	ApplyManualLyrics(context.Context, uuid.UUID, uuid.UUID, service.LibraryPublicationApplyManualLyricsRequest) (uuid.UUID, error)
+	ApplyManualLyrics(context.Context, uuid.UUID, uuid.UUID, service.LibraryPublicationLyricsRequest) (uuid.UUID, error)
+	RetryLyrics(context.Context, uuid.UUID, uuid.UUID, service.LibraryPublicationLyricsRequest) (uuid.UUID, error)
 	PreviewFirst(context.Context, uuid.UUID, uuid.UUID) (service.FirstPublicationPreview, error)
 	AdmitFirst(context.Context, uuid.UUID, uuid.UUID, service.FirstPublicationConfirmation) (uuid.UUID, error)
 }

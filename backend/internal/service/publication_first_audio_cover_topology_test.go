@@ -7,6 +7,22 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+func TestAutomaticLyricsRetryMatroskaAttachment(t *testing.T) {
+	raw := []byte(`{"streams":[{"index":0,"codec_type":"audio"},
+		{"index":1,"codec_type":"attachment","tags":{"filename":"cover.png","mimetype":"image/png"}}]}`)
+	cover := persistence.PublicationCoverOutcome{State: persistence.PublicationAssetEmbedded, MIME: "image/png"}
+	if err := validateAutomaticLyricsRetryTopology(raw, publication.AudioContainerMKA, cover); err != nil {
+		t.Fatal(err)
+	}
+	if validateAutomaticLyricsRetryTopology(raw, publication.AudioContainerFLAC, cover) == nil {
+		t.Fatal("accepted a Matroska attachment in FLAC")
+	}
+	cover.MIME = "image/jpeg"
+	if validateAutomaticLyricsRetryTopology(raw, publication.AudioContainerMKA, cover) == nil {
+		t.Fatal("accepted an attachment with a different cover format")
+	}
+}
+
 func TestValidateFirstAudioCoverTopology(t *testing.T) {
 	tests := []struct {
 		name      string

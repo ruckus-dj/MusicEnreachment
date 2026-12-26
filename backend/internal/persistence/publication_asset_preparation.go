@@ -39,6 +39,9 @@ var ErrPublicationAssetInputsChanged = errors.New("publication asset inputs chan
 // Source "none" settles absence; another source carries exact text
 // and the digest of those exact bytes.
 type PublicationPreparedLyrics struct {
+	// Only explicit retries measure CURRENT instead of using catalog duration.
+	MeasuredDuration float64 `json:"measured_duration,omitempty"`
+
 	KeepCurrent bool   `json:"keep_current,omitempty"`
 	Mode        string `json:"mode,omitempty"`
 	Source      string `json:"source"`
@@ -101,6 +104,7 @@ type PublicationAssetPreparation struct {
 }
 
 type PublicationAssetCurrentInput struct {
+	priorLyrics     json.RawMessage
 	KeepLyrics      bool
 	LyricsLookupKey string
 	LyricsRevision  int64
@@ -116,9 +120,10 @@ type PublicationAssetCurrentInput struct {
 func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) string {
 	audio := PublicationAudioInput{AnalysedMetadata: current.Metadata, LyricsMatch: current.LyricsMatch}
 	input := struct {
-		Keep      bool   `json:",omitempty"`
-		Key       string `json:",omitempty"`
-		Revision  int64  `json:",omitempty"`
+		Prior     json.RawMessage `json:",omitempty"`
+		Keep      bool            `json:",omitempty"`
+		Key       string          `json:",omitempty"`
+		Revision  int64           `json:",omitempty"`
 		Initial   *PublicationInitialLyricsInput
 		Lookup    lrclib.Metadata
 		Enabled   bool
@@ -126,7 +131,7 @@ func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) str
 		Embedded  string
 		Ambiguous bool
 	}{
-		Keep: current.KeepLyrics, Key: current.LyricsLookupKey, Revision: current.LyricsRevision,
+		Prior: current.priorLyrics, Keep: current.KeepLyrics, Key: current.LyricsLookupKey, Revision: current.LyricsRevision,
 		Lookup:  audio.LyricsLookupMetadata(),
 		Enabled: current.LRCLIBEnabled,
 		Mode:    current.LyricsMode,
@@ -267,10 +272,26 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		}
 	}
 	if retry := input.AutomaticLyricsRetry; retry != nil {
-		if revision != retry.ExpectedMetadataRevision ||
+		if !enabled || revision != retry.ExpectedMetadataRevision ||
 			!sameJSONValue(json.RawMessage(mustJSON(desired)), json.RawMessage(mustJSON(retry.Desired))) {
 			return current, ErrPublicationAssetPreparationConflict
 		}
+		var record TrackPublication
+		if err := tx.NewSelect().Model(&record).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
+			return current, err
+		}
+		manual, err := hasManualLyricsReceipt(ctx, tx, record)
+		if err != nil {
+			return current, err
+		}
+		fresh := input.Clone()
+		if manual || !publicationRewriteMatchesCurrent(record, attempt.Epoch, *input.Rewrite) || !fresh.freezeLyricsRetryCurrent(record) ||
+			!sameJSONValue(mustPublicationJSON(fresh.DesiredTags), mustPublicationJSON(input.DesiredTags)) ||
+			!sameJSONValue(mustPublicationJSON(fresh.AutomaticLyricsRetry), mustPublicationJSON(retry)) {
+			return current, ErrPublicationAssetPreparationConflict
+		}
+		current.priorLyrics = record.InitialLyrics
+		current.LyricsLookupKey = retry.CurrentLookupKey
 	}
 	if enabled && input.Audio != nil && attempt.CurrentFirstScope == nil {
 		// A matching move retains the admitted tags across later rebindings.
@@ -423,6 +444,9 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
 		}
 		if input.checkProviderLyrics() && !current.acceptsProviderLyrics(&prepared) {
+			return ErrPublicationAssetInputsChanged
+		}
+		if retry := input.AutomaticLyricsRetry; retry != nil && !retry.matchesLookup(&prepared, current) {
 			return ErrPublicationAssetInputsChanged
 		}
 		prepared.InputDigest = PublicationFirstLyricsInputDigest(current)

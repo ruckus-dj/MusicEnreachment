@@ -19,6 +19,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 		return nil, errors.New("retry publication: River client is required")
 	}
 	var retried *Operation
+	var released bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		operation := new(Operation)
 		if err := tx.NewSelect().Model(operation).Where("id=?", id).Scan(ctx); err != nil {
@@ -110,12 +111,7 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			return fmt.Errorf("retry publication: read previous execution claim: %w", err)
 		}
 		hasClaim := claim.RetrySnapshot != ""
-		if hasClaim && (claim.State != "quiescent" || claim.ApplicationAttempt != operation.Attempt ||
-			claim.RiverJobID != *operation.RiverJobID || claim.Epoch != attempt.Epoch ||
-			claim.RiverAttempt <= 0 || claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "" ||
-			riverJob.State != "missing" && (riverJob.Kind != (publication.TrackArgs{}).Kind() ||
-				claim.RiverAttempt > riverJob.Attempt ||
-				claim.RiverAttempt == riverJob.Attempt && !samePublicationExecutionTime(claim.RiverAttemptedAt, riverJob.AttemptedAt))) {
+		if hasClaim && !claim.quiescentFor(operation.Attempt, epoch, riverJob) {
 			if preparedPending {
 				return ErrPreparedPublicationInstallPending
 			}
@@ -178,6 +174,12 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 			}
 		} else if held == nil || held.ReceiptTrackSourceID == nil || *held.ReceiptTrackSourceID != *receiptMarker || held.ReceiptTrackID == nil {
 			return errors.New("retry publication: source hold does not match the frozen receipt pin")
+		}
+		if !preparedPending && held == nil && attempt.IntentKind == "rewrite" {
+			released, err = snapshot.releaseStaleLyricsRetry(ctx, tx, operation, riverJob, claim)
+			if err != nil || released {
+				return err
+			}
 		}
 		preparedCandidate := attempt.PreparedCandidate != nil
 		var jobID int64
@@ -315,7 +317,22 @@ func (repository *SetupManagerRepository) RetryPublicationOperationAndEnqueue(ct
 	if err != nil {
 		return nil, err
 	}
+	// Commit retirement before reporting that this frozen request cannot run.
+	if released {
+		return nil, ErrPublicationAdmissionConflict
+	}
 	return retried, nil
+}
+
+func (claim publicationRetryClaim) quiescentFor(applicationAttempt int, epoch uuid.UUID, riverJob publicationRetryJob) bool {
+	if claim.State != "quiescent" || claim.ApplicationAttempt != applicationAttempt ||
+		claim.RiverJobID != riverJob.ID || claim.Epoch != epoch ||
+		claim.RiverAttempt <= 0 || claim.ClaimUUID == uuid.Nil || claim.BootUUID == uuid.Nil || claim.DeliveryToken == "" {
+		return false
+	}
+	return riverJob.State == "missing" || riverJob.Kind == (publication.TrackArgs{}).Kind() &&
+		(claim.RiverAttempt < riverJob.Attempt ||
+			claim.RiverAttempt == riverJob.Attempt && samePublicationExecutionTime(claim.RiverAttemptedAt, riverJob.AttemptedAt))
 }
 
 func retryOrdinaryPublicationInstallation(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation, snapshot *publicationRetrySnapshot) error {
@@ -537,7 +554,8 @@ func recoverableMissingRewriteDelivery(attempt *TrackPublicationAttempt, admitte
 	if attempt.ResumeMode != PublicationResumeModePrepare || attempt.IntentKind != "rewrite" ||
 		admitted.Rewrite == nil || attempt.ExpectedGeneration == nil ||
 		*attempt.ExpectedGeneration != admitted.Rewrite.CurrentGeneration || attempt.PreparedCandidate != nil ||
-		attempt.CurrentFirstScope != nil || attempt.ExecutionStart != nil || attempt.SourceRepublishStart != nil {
+		attempt.CurrentFirstScope != nil || attempt.SourceRepublishStart != nil ||
+		attempt.ExecutionStart != nil && (admitted.AutomaticLyricsRetry == nil || attempt.ExecutionStart.NativeResult != nil) {
 		return false
 	}
 	if admitted.AutomaticLyricsRetry != nil {

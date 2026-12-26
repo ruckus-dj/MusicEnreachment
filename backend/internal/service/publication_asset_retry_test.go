@@ -190,6 +190,7 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 	digest := sha256.Sum256(written)
 	lossless := true
 	generation := uuid.New()
+	previousKey := strings.Repeat("b", 64)
 	input := persistence.PublicationInputs{
 		Version:              persistence.PublicationInputsVersion,
 		QualityPolicyVersion: publication.QualityPolicyVersion,
@@ -211,12 +212,13 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 		},
 		Tools: selections,
 		AutomaticLyricsRetry: &persistence.PublicationAutomaticLyricsRetryInput{
+			CurrentLookupKey:           previousKey,
 			ExpectedMetadataRevision:   1,
 			ConfirmedCurrentGeneration: generation,
 			CurrentAssets: persistence.PublicationAssetOutcomes{
 				Version: persistence.PublicationAssetOutcomesVersion,
 				Cover:   persistence.PublicationCoverOutcome{State: persistence.PublicationAssetAbsent},
-				Lyrics:  persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent},
+				Lyrics:  persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetEmbedded, Format: "lrc", SHA256: lyricsSHA256("[00:01.00]stale current lyrics")},
 			},
 		},
 	}
@@ -226,7 +228,10 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 	}
 	repository := &automaticLyricsRetryRepository{
 		capture: &persistence.PublicationAssetPreparation{Input: input, Guard: guard,
-			Current: persistence.PublicationAssetCurrentInput{LRCLIBEnabled: true}},
+			Current: persistence.PublicationAssetCurrentInput{
+				LRCLIBEnabled: true, LyricsMode: "synced", LyricsLookupKey: previousKey,
+				LyricsMatch: persistence.LyricsMatchForTags(input.DesiredTags, 0, lrclib.Metadata{}),
+			}},
 		installation: pinned.installation,
 	}
 	commands := &automaticLyricsRetryCommands{quiescence: true}
@@ -240,6 +245,7 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 		lookup:      lookup,
 		service: &PublicationAssetPreparer{
 			repository: repository,
+			river:      reconcileRiverStub{},
 			lyrics:     NewPublicationLyricsResolver(automaticLyricsRetryLyricsSettings{enabled: true}, lookup),
 			registry:   automaticLyricsRetrySettings{output: output, tools: toolsRoot},
 			platform:   tools.Platform{GOOS: "linux", GOARCH: "amd64"},
@@ -250,36 +256,76 @@ func newAutomaticLyricsRetryFixture(t *testing.T) *automaticLyricsRetryFixture {
 
 func TestPrepareAutomaticLyricsRetryUsesExactCurrentDurationAndStripsLyrics(t *testing.T) {
 	fixture := newAutomaticLyricsRetryFixture(t)
-	prepared, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
-	if err != nil {
-		t.Fatal(err)
+	fixture.repository.capture.Current.LyricsMatch.Duration = 999
+	fixture.service.lyrics.provider.Load = func(ctx context.Context, query lrclib.Metadata, mode domain.CatalogMode) (lrclib.LookupResult, error) {
+		if mode != domain.ForceRefresh {
+			t.Fatalf("explicit retry used catalog mode %v", mode)
+		}
+		return fixture.lookup.Lookup(ctx, query)
 	}
-	lyrics := "[00:02.00]replacement"
-	if prepared.Source != "lrclib" || prepared.Lyrics != lyrics || prepared.SHA256 != lyricsSHA256(lyrics) || prepared.WarningCode != "" {
-		t.Fatalf("prepared lyrics = %#v", prepared)
-	}
-	if fixture.lookup.callCount() != 1 {
-		t.Fatalf("lookup calls = %d, want 1", fixture.lookup.callCount())
-	}
+	want := lrclib.Metadata{Artist: "Current Artist", Title: "Current Title", Album: "Current Album", Duration: 183.375}
+	lyrics := fixture.lookup.result.Lyrics
+	fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
+		Mode: "synced", Source: "lrclib", Lyrics: lyrics, SHA256: lyricsSHA256(lyrics),
+		MeasuredDuration: want.Duration, LookupKey: persistence.PublicationLyricsKey(want, "synced"),
+	}, 1, 1)
 	request := fixture.lookup.metadata
-	if request.Duration != 183.375 || request.Artist != "Current Artist" || request.Title != "Current Title" || request.Album != "Current Album" {
+	if request != want {
 		t.Fatalf("lookup request = %#v", request)
 	}
-	if fixture.repository.reads < 1 {
+	if fixture.repository.reads < 2 {
 		t.Fatal("capture was not re-read during tool verification")
 	}
 }
 
 func TestPrepareAutomaticLyricsRetryReturnsAbsenceOnProviderMiss(t *testing.T) {
 	fixture := newAutomaticLyricsRetryFixture(t)
-	fixture.lookup.result = lrclib.LookupResult{Found: false}
-	prepared, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if prepared.Source != "none" || prepared.Lyrics != "" || prepared.SHA256 != "" ||
-		fixture.lookup.callCount() != 1 {
-		t.Fatalf("provider miss prepared = %#v, calls=%d", prepared, fixture.lookup.callCount())
+	fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupNotFound}
+	match := fixture.repository.capture.Current.LyricsMatch
+	match.Duration = 183.375
+	fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
+		Mode: "synced", Source: "none", MeasuredDuration: match.Duration, LookupKey: persistence.PublicationLyricsKey(match, "synced"),
+	}, 1, 1)
+}
+
+func TestAutomaticLyricsRetryDoesNotHandOffUnconfirmedAbsence(t *testing.T) {
+	for _, name := range []string{"disabled", "changed tags", "changed lyrics", "missing duration", "network failure", "empty reply", "unknown fallback"} {
+		t.Run(name, func(t *testing.T) {
+			fixture := newAutomaticLyricsRetryFixture(t)
+			capture := fixture.repository.capture
+			capture.MaxAttempts = capture.Guard.RiverAttempt
+			calls := 0
+			switch name {
+			case "disabled":
+				capture.Current.LRCLIBEnabled = false
+			case "changed tags":
+				capture.Input.DesiredTags["TITLE"] = []string{"changed"}
+			case "changed lyrics":
+				capture.Input.AutomaticLyricsRetry.CurrentAssets.Lyrics.SHA256 = strings.Repeat("a", 64)
+			case "missing duration":
+				fixture.commands.probeOutput = []byte(`{"format":{"duration":"N/A"}}`)
+			case "network failure":
+				fixture.lookup.err = errors.New("offline")
+				calls = 1
+			case "empty reply":
+				fixture.lookup.result = lrclib.LookupResult{}
+				calls = 1
+			case "unknown fallback":
+				match := &capture.Current.LyricsMatch
+				match.Artist, match.FallbackArtist = "Current; Artist", match.Artist
+				fixture.service.lyrics.provider.Load = func(ctx context.Context, query lrclib.Metadata, _ domain.CatalogMode) (lrclib.LookupResult, error) {
+					fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}
+					if query.Artist == match.FallbackArtist {
+						fixture.lookup.result = lrclib.LookupResult{Outcome: "unknown"}
+					}
+					return fixture.lookup.Lookup(ctx, query)
+				}
+				calls = 2
+			}
+			if err := fixture.prepareAssets(); err == nil || fixture.repository.prepared != nil || fixture.lookup.callCount() != calls {
+				t.Fatalf("receipt=%+v, calls=%d, err=%v", fixture.repository.prepared, fixture.lookup.callCount(), err)
+			}
+		})
 	}
 }
 
@@ -356,7 +402,6 @@ func TestPrepareAutomaticLyricsRetryRequiresFrozenRetryInput(t *testing.T) {
 func newProviderTagLyricsFixture(t *testing.T) *automaticLyricsRetryFixture {
 	t.Helper()
 	fixture := newAutomaticLyricsRetryFixture(t)
-	fixture.service.river = reconcileRiverStub{}
 	capture := fixture.repository.capture
 	capture.Input.Version = persistence.PublicationProviderTagInputsVersion
 	capture.Input.AutomaticLyricsRetry = nil

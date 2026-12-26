@@ -92,6 +92,12 @@ func (repository *SetupManagerRepository) publicationPreparationInputs(ctx conte
 				return nil
 			}
 		}
+		if decoded.AutomaticLyricsRetry != nil {
+			fresh, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, decoded)
+			if err != nil || !fresh {
+				return err
+			}
+		}
 		if decoded.ProviderTags != nil {
 			var current TrackPublication
 			if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/filedecision"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -185,6 +187,9 @@ func (executor *PublicationExecutor) executeSimplePublication(
 			prepared, err = preparation.PrepareAudioUpgrade(ctx, input, inputPath, currentInspectionPath, tempDir, candidatePath)
 		} else {
 			prepared, err = preparation.Prepare(ctx, input, inputPath, tempDir, candidatePath)
+			if err == nil && input.AutomaticLyricsRetry != nil {
+				prepared.PreservedAudioSHA256, err = preparation.verifyLyricsRetryMedia(ctx, inputPath, candidatePath, input.Rewrite.AudioFacts.Container)
+			}
 		}
 		return err
 	}
@@ -405,6 +410,19 @@ func (executor *PublicationExecutor) executeSimplePublication(
 	guard.OrdinaryInstallLeaseToken = admitted.Token
 	if err := verifyNativeInputs(ctx, admitted); err != nil {
 		return filedecision.WithKind(errors.Join(err, persistence.ErrOrdinaryPublicationInstallPending), filedecision.RecoveryRequired)
+	}
+	if input.AutomaticLyricsRetry != nil {
+		// Native verification can take long enough for a manual edit. At
+		// this point we still know the rename has never been attempted.
+		fresh, err := executor.repository.CheckPublicationResultCurrent(ctx, guard)
+		if err != nil || !fresh {
+			settlementCtx, cancel := ordinaryInstallSettlementContext(ctx)
+			defer cancel()
+			if abortErr := settleOrdinaryInstall(settlementCtx, durable, guard, admitted, persistence.OrdinaryPublicationInstallAborted); abortErr != nil {
+				return filedecision.WithKind(errors.Join(err, abortErr), filedecision.RecoveryRequired)
+			}
+			return errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+		}
 	}
 	installNative := func() error {
 		if currentReplacer != nil {
@@ -924,4 +942,32 @@ func digestRegular(ctx context.Context, file sourcefs.RegularFile) (string, erro
 		return "", err
 	}
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// Compare the two private files before requesting a replacement permit.
+// The normal asset observation only accounts for the first picture.
+func (preparation PublicationSimplePreparation) verifyLyricsRetryMedia(ctx context.Context, current, candidate string, container publication.AudioContainer) (string, error) {
+	before, err := metadata.ReadArtworkSnapshot(ctx, current)
+	if err != nil {
+		return "", err
+	}
+	after, err := metadata.ReadArtworkSnapshot(ctx, candidate)
+	if err != nil {
+		return "", err
+	}
+	if !slices.Equal(before.ArtworkInventory(), after.ArtworkInventory()) {
+		return "", errors.New("automatic lyrics retry changed CURRENT artwork")
+	}
+	original, err := publicationEncodedAudioSHA256(ctx, preparation.Commands, preparation.FFmpegPath, current, container)
+	if err != nil {
+		return "", err
+	}
+	actual, err := publicationEncodedAudioSHA256(ctx, preparation.Commands, preparation.FFmpegPath, candidate, container)
+	if err != nil {
+		return "", err
+	}
+	if actual != original {
+		return "", errors.New("automatic lyrics retry changed CURRENT encoded audio")
+	}
+	return actual, nil
 }
