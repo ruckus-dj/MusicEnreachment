@@ -44,39 +44,45 @@ func resolvePublicationGenreReferences(recording, release []librarymetadata.Genr
 // before accepted provider artist genres, retaining recording credit order.
 func resolvePublicationRecordingArtistGenres(artists []FirstPublicationGenreArtist, providerGenres map[string][]librarymetadata.GenreReference, providerCreditOrder []string) ([]librarymetadata.GenreReference, bool, error) {
 	artistGenres := make([][]librarymetadata.GenreReference, 0, len(artists)+len(providerCreditOrder))
-	seenArtists := make(map[string]struct{}, len(artists))
-	explicitEmpty := false
+	owners := make(map[string]librarymetadata.FieldValue, len(artists))
 	for _, artist := range artists {
-		key := ""
 		if artist.MBID != nil {
-			if id, err := uuid.Parse(*artist.MBID); err == nil && id != uuid.Nil {
-				key = strings.ToLower(id.String())
-				seenArtists[key] = struct{}{}
-			}
+			owners[strings.ToLower(*artist.MBID)] = artist.Metadata.Desired["genre"]
 		}
-		field, exists := artist.Metadata.Desired["genre"]
-		if exists && field.State == librarymetadata.StateExplicitEmpty {
+	}
+	explicitEmpty := false
+	appendArtist := func(field librarymetadata.FieldValue, fallback []librarymetadata.GenreReference) error {
+		switch field.State {
+		case librarymetadata.StateExplicitEmpty:
 			explicitEmpty = true
-			artistGenres = append(artistGenres, nil)
-			continue
-		}
-		if exists && field.State == librarymetadata.StateValue {
-			localGenres, err := genreReferencesFromField(field)
+			return nil
+		case librarymetadata.StateValue:
+			local, err := genreReferencesFromField(field)
 			if err != nil {
-				return nil, false, err
+				return err
 			}
-			if len(localGenres) != 0 {
-				artistGenres = append(artistGenres, localGenres)
+			if len(local) != 0 {
+				fallback = local
+			}
+		}
+		artistGenres = append(artistGenres, fallback)
+		return nil
+	}
+	for _, key := range providerCreditOrder {
+		if err := appendArtist(owners[key], providerGenres[key]); err != nil {
+			return nil, false, err
+		}
+		delete(owners, key)
+	}
+	for _, artist := range artists {
+		if artist.MBID != nil {
+			if _, remaining := owners[strings.ToLower(*artist.MBID)]; !remaining {
 				continue
 			}
 		}
-		artistGenres = append(artistGenres, providerGenres[key])
-	}
-	for _, key := range providerCreditOrder {
-		if _, hasLocalCredit := seenArtists[key]; hasLocalCredit {
-			continue
+		if err := appendArtist(artist.Metadata.Desired["genre"], nil); err != nil {
+			return nil, false, err
 		}
-		artistGenres = append(artistGenres, providerGenres[key])
 	}
 	genres, _ := resolvePublicationGenreReferences(nil, nil, artistGenres)
 	return genres, explicitEmpty && len(genres) == 0, nil

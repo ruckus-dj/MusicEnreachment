@@ -350,6 +350,10 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 			return err
 		}
 		provider.Patch = currentProviderRefreshPatch(delta, projection.Tags, provider.Current.Tags, protection.Keys)
+		refresh.GenreArtistDigest, err = snapshot.RefreshGenreArtistDigest(provider.Patch)
+		if err != nil {
+			return err
+		}
 		provider.Notices = projection.Notices
 		refresh.DeltaDigest, refresh.ObservedGeneration = digest, generation
 	}

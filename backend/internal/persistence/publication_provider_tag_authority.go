@@ -54,6 +54,13 @@ func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releas
 	if refresh.ReleaseKey != snapshot.Release.ProviderKey || refresh.TrackKey != snapshot.Position.ID.String() {
 		return fmt.Errorf("validate provider-tag authority: refreshed binding changed: %w", ErrPublicationAdmissionConflict)
 	}
+	genreArtistDigest, err := snapshot.RefreshGenreArtistDigest(provider.Patch)
+	if err != nil {
+		return err
+	}
+	if genreArtistDigest != refresh.GenreArtistDigest {
+		return fmt.Errorf("validate provider-tag authority: refreshed genre owners changed: %w", ErrPublicationAdmissionConflict)
+	}
 	// A refresh covers only the keys proved by the accepted change. An empty
 	// list relinquishes the previous value; an omitted key has no authority.
 	for key, values := range provider.Patch {

@@ -4,14 +4,17 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
-	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -194,6 +197,8 @@ func TestReadFirstPublicationProviderGenresUsesCurrentSourceAndBindingsPostgreSQ
 	// A release without an accepted provider binding keeps the base title too.
 	assertFirstPublicationProviderAlbum(t, ctx, fixture, uuid.New(), []string{"Release"})
 
+	assertRefreshedRecordingGenreAuthority(t, fixture)
+
 	if _, err := fixture.f.db.NewRaw(`DELETE FROM provider_local_track WHERE provider_id=? AND local_track_id=(SELECT track_id FROM release_track WHERE id=?)`, fixture.source.ProviderID, fixture.position).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +212,106 @@ func TestReadFirstPublicationProviderGenresUsesCurrentSourceAndBindingsPostgreSQ
 	}
 	if snapshot != nil {
 		t.Fatalf("provider context without a current binding = %+v, want nil", snapshot)
+	}
+}
+
+func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFixture) {
+	t.Helper()
+	ctx := t.Context()
+	db := fixture.f.db
+	seedProviderTagGenreAuthority(t, ctx, fixture)
+	// B is bound before the accepted recording switches from A to B.
+	accept := func(key string, payload json.RawMessage, graph ProviderGraph) {
+		t.Helper()
+		ticket, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, key, pendingGraphTestIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := uuid.NewString()
+	raw := json.RawMessage(`{"id":"` + key + `","name":"B","sort-name":"B","genres":[{"id":"00000000-0000-4000-8000-000000000002","name":"new genre"}]}`)
+	artist := ProviderArtist{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+key)), ProviderKey: key, Name: "B", RawSource: raw}
+	accept("artist-lookup:"+key, raw, ProviderGraph{Artists: []ProviderArtist{artist}, Entities: []ProviderSourceEntity{{
+		Kind: "artist", ProviderKey: key, Name: "B", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
+		FieldEvidence: map[string]catalogdb.FieldEvidence{"genres": {Authority: 3}, "name": {Authority: 3}},
+	}}})
+	owner := uuid.New()
+	manual := genreArtistMetadata(`{"state":"value","value":[{"id":"00000000-0000-4000-8000-000000000003","source_name":"manual","name":"Manual"}],"authority":"manual","provenance":{"kind":"manual"}}`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name,metadata) VALUES (?, 'B', ?::jsonb)`, owner, manual); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), fixture.source.ProviderID, artist.ID, owner); err != nil {
+		t.Fatal(err)
+	}
+	recording := pendingGraphAuthorityGraph(t).Recordings[0]
+	raw = json.RawMessage(`{"id":"` + recording.ProviderKey + `","title":"Recording","artist-credit":[{"name":"B","artist":{"id":"` + key + `","name":"B"}}],"releases":[]}`)
+	recording.Title, recording.RawSource = "Recording", raw
+	accept("recording-lookup:"+recording.ProviderKey, raw, ProviderGraph{Recordings: []ProviderRecording{recording}, Entities: []ProviderSourceEntity{{
+		Kind: "recording", ProviderKey: recording.ProviderKey, Name: "Recording", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
+		FieldEvidence: map[string]catalogdb.FieldEvidence{DirectRecordingLookupEvidence: {Authority: 3}, "artist-credit": {Authority: 3}},
+	}}})
+	// The refresh must use B's existing edit while computing the persisted delta.
+	var genre string
+	if err := db.NewRaw(`SELECT provider_delta->'after_tags'->'GENRE'->>0 FROM publication_reconciliation_dirty_scope
+		WHERE output_epoch=? AND position_id=? AND scope=?`, fixture.guard.OutputEpoch, fixture.position,
+		musicbrainzMetadataReconciliationScope).Scan(ctx, &genre); err != nil || genre != "Manual" {
+		t.Fatalf("refreshed artist genre = %q, want Manual: %v", genre, err)
+	}
+	clear := genreArtistMetadata(`{"state":"explicit_empty","authority":"manual","provenance":{"kind":"manual"}}`)
+	if _, err := db.ExecContext(ctx, `UPDATE local_artist SET metadata=?::jsonb, metadata_revision=metadata_revision+1 WHERE id=?`, clear, owner); err != nil {
+		t.Fatal(err)
+	}
+	first := func() LibraryFirstPublicationContext {
+		t.Helper()
+		result := LibraryFirstPublicationContext{MetadataEdition: "musicbrainz", ArtistMetadataRevisions: make(map[string]int64)}
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return resolveFirstPublicationGenres(ctx, tx, &result, fixture.release, fixture.position)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if result.ResolvedOptionalFields["genre"].Field.State != librarymetadata.StateExplicitEmpty {
+			t.Fatalf("first publication ignored B's clear: %v", result.ProviderGenres)
+		}
+		return result
+	}
+	before := first()
+	snapshot := readProviderGenreAuthorityContext(t, ctx, fixture)
+	input := providerGenreAuthorityInput(t, snapshot)
+	provider := input.ProviderTags
+	if !reflect.DeepEqual(provider.Patch["GENRE"], []string{}) {
+		t.Fatalf("expected GENRE clear, got %v", provider.Patch)
+	}
+	provider.Patch = map[string][]string{"GENRE": {}}
+	var err error
+	input.DesiredTags, err = publication.ApplyProviderTagPatch(provider.Current.Tags, provider.Patch, provider.ProtectedKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := snapshot.RefreshGenreArtistDigest(provider.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider.Refresh = &PublicationProviderTagRefresh{
+		ReleaseKey: snapshot.Release.ProviderKey, TrackKey: snapshot.Position.ID.String(),
+		TargetRelativePath: input.Rewrite.RelativePath, DeltaDigest: snapshot.Digest, GenreArtistDigest: digest,
+	}
+	if err := validateProviderGenreAuthorityInput(ctx, fixture, input); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE local_artist SET metadata_revision=metadata_revision+1 WHERE id=?`, owner); err != nil {
+		t.Fatal(err)
+	}
+	after := first()
+	if before.GenreArtistDigest == after.GenreArtistDigest || after.ArtistMetadataRevisions[owner.String()] != before.ArtistMetadataRevisions[owner.String()]+1 {
+		t.Fatal("first publication missed B's revision")
+	}
+	if err := validateProviderGenreAuthorityInput(ctx, fixture, input); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("stale GENRE refresh accepted: %v", err)
 	}
 }
 

@@ -106,7 +106,7 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 	if native, ok := acceptedPublicationNativeReleaseTrackMBID(releaseFields, context.Release.FieldEvidence, context.Position, context.Release.ProviderKey); ok {
 		values.ReleaseTrackMBID = native
 	}
-	genreReferences, explicitEmptyGenre, err := resolvePublicationTagGenres(context, releaseFields)
+	genreReferences, explicitEmptyGenre, _, err := resolvePublicationTagGenres(context.forGenres(), releaseFields)
 	if err != nil {
 		return nil, err
 	}
@@ -362,38 +362,43 @@ func BuildPublicationProviderCanonicalTagProjection(context PublicationProviderT
 	return projection, nil
 }
 
-func resolvePublicationTagGenres(context PublicationProviderTagContext, releaseFields map[string]json.RawMessage) ([]librarymetadata.GenreReference, bool, error) {
+func (context PublicationProviderTagContext) forGenres() PublicationProviderTagContext {
+	if context.Recording != nil && !matchingDirectRecordingMarker(context.Recording.FieldEvidence) {
+		context.Recording = nil
+	}
+	return context
+}
+
+func resolvePublicationTagGenres(context PublicationProviderTagContext, releaseFields map[string]json.RawMessage) ([]librarymetadata.GenreReference, bool, bool, error) {
 	for _, candidate := range []struct {
 		owner PublicationProviderTagOwner
 		scope librarymetadata.Scope
 	}{{context.PositionOwner.Owner, librarymetadata.ScopePosition}, {context.TrackOwner, librarymetadata.ScopeTrack}, {context.RecordingOwner, librarymetadata.ScopeRecording}} {
 		genres, explicitEmpty, found, err := manualPublicationGenreOverride(candidate.owner, candidate.scope)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 		if found {
-			return genres, explicitEmpty, nil
+			return genres, explicitEmpty, false, nil
 		}
 	}
 
 	providerGenres, providerScope, err := acceptedPublicationGenresWithScope(context, releaseFields)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if providerScope == librarymetadata.ScopeRecording {
-		return providerGenres, false, nil
+		return providerGenres, false, false, nil
 	}
 	genres, explicitEmpty, found, err := manualPublicationGenreOverride(context.ReleaseOwner, librarymetadata.ScopeRelease)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	if found {
-		return genres, explicitEmpty, nil
+		return genres, explicitEmpty, false, nil
 	}
-	if providerScope == librarymetadata.ScopeArtist && len(providerGenres) == 0 {
-		return providerGenres, true, nil
-	}
-	return providerGenres, false, nil
+	artistScope := providerScope == librarymetadata.ScopeArtist
+	return providerGenres, artistScope && len(providerGenres) == 0, artistScope, nil
 }
 
 func manualPublicationGenreOverride(owner PublicationProviderTagOwner, scope librarymetadata.Scope) ([]librarymetadata.GenreReference, bool, bool, error) {
@@ -512,33 +517,12 @@ func acceptedRecordingArtistGenres(context PublicationProviderTagContext) ([]lib
 }
 
 func acceptedRecordingArtistGenreMap(context PublicationProviderTagContext) (map[string][]librarymetadata.GenreReference, []string, error) {
+	creditOrder, err := acceptedRecordingArtistKeys(context)
+	if err != nil {
+		return nil, nil, err
+	}
 	genresByMBID := make(map[string][]librarymetadata.GenreReference)
-	var creditOrder []string
-	if !context.RecordingBound || context.Recording == nil || context.Recording.Kind != "recording" ||
-		!strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey) ||
-		!hasProviderFieldEvidence(decodeEvidence(context.Recording.FieldEvidence), "artist-credit") {
-		return genresByMBID, creditOrder, nil
-	}
-	recordingFields, err := decodeFrozenObject(context.Recording.Fields)
-	if err != nil {
-		return nil, nil, err
-	}
-	credits, _, err := decodeFrozenCredits(recordingFields["artist-credit"])
-	if err != nil {
-		return nil, nil, err
-	}
-	seenArtists := make(map[string]struct{}, len(credits))
-	for _, credit := range credits {
-		mbid, parseErr := uuid.Parse(credit.ArtistProviderKey)
-		if parseErr != nil || mbid == uuid.Nil {
-			continue
-		}
-		key := strings.ToLower(mbid.String())
-		if _, exists := seenArtists[key]; exists {
-			continue
-		}
-		seenArtists[key] = struct{}{}
-		creditOrder = append(creditOrder, key)
+	for _, key := range creditOrder {
 		artist, ok := findProjectionEntity(context.ArtistEntities, "artist", key)
 		if !ok || !hasProviderFieldEvidence(decodeEvidence(artist.FieldEvidence), "genres") {
 			continue
@@ -554,6 +538,37 @@ func acceptedRecordingArtistGenreMap(context PublicationProviderTagContext) (map
 		genresByMBID[key] = genres
 	}
 	return genresByMBID, creditOrder, nil
+}
+
+func acceptedRecordingArtistKeys(context PublicationProviderTagContext) ([]string, error) {
+	var creditOrder []string
+	if !context.RecordingBound || context.Recording == nil || context.Recording.Kind != "recording" ||
+		!strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey) ||
+		!hasProviderFieldEvidence(decodeEvidence(context.Recording.FieldEvidence), "artist-credit") {
+		return nil, nil
+	}
+	recordingFields, err := decodeFrozenObject(context.Recording.Fields)
+	if err != nil {
+		return nil, err
+	}
+	credits, _, err := decodeFrozenCredits(recordingFields["artist-credit"])
+	if err != nil {
+		return nil, err
+	}
+	seenArtists := make(map[string]struct{}, len(credits))
+	for _, credit := range credits {
+		mbid, parseErr := uuid.Parse(credit.ArtistProviderKey)
+		if parseErr != nil || mbid == uuid.Nil {
+			continue
+		}
+		key := strings.ToLower(mbid.String())
+		if _, exists := seenArtists[key]; exists {
+			continue
+		}
+		seenArtists[key] = struct{}{}
+		creditOrder = append(creditOrder, key)
+	}
+	return creditOrder, nil
 }
 
 func acceptedProviderGenreReferences(raw json.RawMessage) ([]librarymetadata.GenreReference, error) {

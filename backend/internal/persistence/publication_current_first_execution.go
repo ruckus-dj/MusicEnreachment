@@ -42,6 +42,8 @@ type CurrentFirstPublicationNamespace struct {
 }
 
 type CurrentFirstPublicationStart struct {
+	GenreArtistDigest string `json:"genre_artist_digest,omitempty"`
+
 	Version         int                          `json:"version"`
 	Inputs          PublicationInputs            `json:"inputs"`
 	Lyrics          PublicationPreparedLyrics    `json:"lyrics"`
@@ -425,7 +427,8 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 	}
 	return &CurrentFirstPublicationStart{
 		Version: 1, Inputs: plan.Inputs, Lyrics: plan.Lyrics,
-		Cover: currentFirstCoverBinding(cover), ToolsRoot: plan.ToolsRoot, LyricsLookupKey: plan.LyricsLookupKey,
+		GenreArtistDigest: snapshot.library.Context.GenreArtistDigest,
+		Cover:             currentFirstCoverBinding(cover), ToolsRoot: plan.ToolsRoot, LyricsLookupKey: plan.LyricsLookupKey,
 	}, nil
 }
 

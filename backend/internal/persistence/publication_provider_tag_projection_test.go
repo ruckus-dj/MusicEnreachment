@@ -334,16 +334,19 @@ func TestAcceptedPublicationGenresUsesBoundRecordingThenReleaseThenRecordingArti
 	}
 
 	context.Recording.Fields = json.RawMessage(`{"artist-credit":[{"name":"A","artist":{"id":"` + artistA + `"}},{"name":"B","artist":{"id":"` + artistB + `"}}]}`)
-	context.Recording.FieldEvidence = json.RawMessage(`{"artist-credit":{}}`)
+	context.Recording.FieldEvidence = json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{"authority":3}}`)
 	context.Release.Fields = json.RawMessage(`{}`)
 	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{}
 	artistEnvelope := func(mbid string) FirstPublicationGenreArtist {
 		return FirstPublicationGenreArtist{
+			ArtistID: uuid.MustParse(mbid),
 			MBID:     &mbid,
 			Metadata: librarymetadata.Envelope{Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopeArtist, Desired: map[string]librarymetadata.FieldValue{}},
 		}
 	}
-	context.GenreArtists = []FirstPublicationGenreArtist{artistEnvelope(artistA), artistEnvelope(artistB)}
+	other := artistEnvelope(uuid.NewString())
+	other.Metadata.Desired["genre"] = resolutionGenreValue("Other")
+	context.GenreArtists = []FirstPublicationGenreArtist{other, artistEnvelope(artistB), artistEnvelope(artistA)}
 	context.ArtistEntities = []MatchingProjectionEntity{
 		{Kind: "artist", ProviderKey: artistA, Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000003","name":"artist one"},{"id":"00000000-0000-4000-8000-000000000004","name":"shared"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)},
 		{Kind: "artist", ProviderKey: artistB, Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000004","name":"shared"},{"id":"00000000-0000-4000-8000-000000000005","name":"artist two"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)},
@@ -356,9 +359,28 @@ func TestAcceptedPublicationGenresUsesBoundRecordingThenReleaseThenRecordingArti
 		{ID: "00000000-0000-4000-8000-000000000003", SourceName: "artist one", Name: "Artist One"},
 		{ID: "00000000-0000-4000-8000-000000000004", SourceName: "shared", Name: "Shared"},
 		{ID: "00000000-0000-4000-8000-000000000005", SourceName: "artist two", Name: "Artist Two"},
+		{ID: "00000000-0000-4000-8000-000000000001", SourceName: "Other", Name: "Other"},
 	}
 	if !reflect.DeepEqual(genres, want) {
 		t.Fatalf("artist genre union = %#v, want %#v", genres, want)
+	}
+	context.GenreArtists[2].Metadata.Desired["genre"] = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+	genres, _, err = acceptedRecordingArtistGenres(context)
+	if err != nil || !reflect.DeepEqual(genres, want[1:]) {
+		t.Fatalf("clearing A must keep B's shared genre: %v, %v", genres, err)
+	}
+	patch := map[string][]string{"GENRE": {"Shared", "Artist Two", "Other"}}
+	before, err := context.RefreshGenreArtistDigest(patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	context.GenreArtists[2].MetadataRevision++
+	after, err := context.RefreshGenreArtistDigest(patch)
+	if err != nil || before == after {
+		t.Fatalf("GENRE refresh ignored cleared artist revision: %v", err)
+	}
+	if digest, err := context.RefreshGenreArtistDigest(map[string][]string{"TITLE": {"Title"}}); err != nil || digest != "" {
+		t.Fatalf("unrelated refresh depends on genre artists: %q, %v", digest, err)
 	}
 }
 
@@ -373,7 +395,7 @@ func TestPublicationTagGenreRecordingScopePrecedesReleaseManualGenre(t *testing.
 			context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 			context.Position.RecordingProviderKey = "recording-key"
 			context.RecordingBound = true
-			context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
+			context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{},"__direct_recording_lookup":{"authority":3}}`)}
 			context.ReleaseOwner.Metadata = json.RawMessage(`{"local_metadata":{"version":1,"scope":"release","desired":{"genre":` + releaseGenre + `}}}`)
 
 			patch, err := BuildPublicationProviderCanonicalTagPatch(context)
@@ -393,7 +415,7 @@ func TestPublicationTagRecordingManualAbsentUsesRecordingProviderBeforeRelease(t
 	context.Release.FieldEvidence = map[string]catalogdb.FieldEvidence{"genres": {}}
 	context.Position.RecordingProviderKey = "recording-key"
 	context.RecordingBound = true
-	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
+	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{},"__direct_recording_lookup":{"authority":3}}`)}
 	context.RecordingOwner.Metadata = json.RawMessage(`{"local_metadata":{"version":1,"scope":"recording","desired":{"genre":{"state":"absent","authority":"manual","provenance":{"kind":"manual"}}}}}`)
 
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)
@@ -409,7 +431,7 @@ func TestPublicationTagReachedRecordingExplicitEmptyClearsGenre(t *testing.T) {
 	context := publicationTagProjectionFixture()
 	context.Position.RecordingProviderKey = "recording-key"
 	context.RecordingBound = true
-	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{}}`)}
+	context.Recording = &MatchingProjectionEntity{Kind: "recording", ProviderKey: "recording-key", Fields: json.RawMessage(`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"recording provider"}]}`), FieldEvidence: json.RawMessage(`{"genres":{},"__direct_recording_lookup":{"authority":3}}`)}
 	context.RecordingOwner.Metadata = json.RawMessage(`{"local_metadata":{"version":1,"scope":"recording","desired":{"genre":{"state":"explicit_empty","authority":"manual","provenance":{"kind":"manual"}}}}}`)
 
 	patch, err := BuildPublicationProviderCanonicalTagPatch(context)

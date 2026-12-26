@@ -257,6 +257,17 @@ func TestFirstPublicationGenreArtistDigestIncludesCreditOrderAndMetadataRevision
 	if initial == changedRevision {
 		t.Fatal("artist metadata revision did not affect the genre snapshot digest")
 	}
+	input := PublicationInputs{DesiredTags: map[string][]string{"GENRE": {"First"}}}
+	first := CurrentFirstPublicationStart{Inputs: input, GenreArtistDigest: initial}
+	republish := CurrentSourceRepublishStart{Inputs: input, GenreArtistDigest: initial}
+	if !sameCurrentFirstPlan(&first, &first) || !sameCurrentSourceRepublishPlan(&republish, &republish) {
+		t.Fatal("unchanged publication plans rejected")
+	}
+	nextFirst, nextRepublish := first, republish
+	nextFirst.GenreArtistDigest, nextRepublish.GenreArtistDigest = changedRevision, changedRevision
+	if sameCurrentFirstPlan(&first, &nextFirst) || sameCurrentSourceRepublishPlan(&republish, &nextRepublish) {
+		t.Fatal("stale artist revision accepted with identical tags")
+	}
 	artists[0].MetadataRevision--
 	artists[0].CreditPosition++
 	changedOrder, err := firstPublicationGenreArtistDigest(artists)

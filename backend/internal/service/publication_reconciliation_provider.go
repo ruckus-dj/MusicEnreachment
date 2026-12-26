@@ -120,9 +120,13 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if service.commands == nil || service.river == nil {
 		return false, errors.New("provider reconciliation admission dependencies are unavailable")
 	}
+	genreArtistDigest, err := provider.RefreshGenreArtistDigest(patch)
+	if err != nil {
+		return false, err
+	}
 	projection.Tags = patch
 	refresh := &persistence.PublicationProviderTagRefresh{
-		TargetRelativePath: target, DeltaDigest: delta.Digest(),
+		TargetRelativePath: target, DeltaDigest: delta.Digest(), GenreArtistDigest: genreArtistDigest,
 		ReleaseKey: delta.ReleaseKey, TrackKey: delta.TrackKey, PathTemplate: pathTemplate,
 	}
 	if target != snapshot.Current.Record.RelativePath {

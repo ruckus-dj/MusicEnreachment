@@ -270,7 +270,6 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		after.RecordingOwner = before.context.RecordingOwner
 		after.RecordingBound = before.context.RecordingBound
 		after.ArtistFacts = before.context.ArtistFacts
-		after.GenreArtists = before.context.GenreArtists
 		projection, err := BuildMusicBrainzRefreshTagProjection(*after)
 		if err != nil {
 			return err

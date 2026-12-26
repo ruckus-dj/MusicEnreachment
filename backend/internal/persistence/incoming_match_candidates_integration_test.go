@@ -332,6 +332,11 @@ func (f *incomingMatchFixture) candidate(member domain.MediaVariantID, score flo
 
 func acceptFixtureRecording(t *testing.T, cache *persistence.ProviderCacheRepository, sourceID uuid.UUID, title string) {
 	t.Helper()
+	acceptFixtureRecordingCredit(t, cache, sourceID, title, "ffffffff-ffff-4fff-8fff-ffffffffffff")
+}
+
+func acceptFixtureRecordingCredit(t *testing.T, cache *persistence.ProviderCacheRepository, sourceID uuid.UUID, title, artistKey string) {
+	t.Helper()
 	ctx := t.Context()
 	const recordingKey = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	encodedTitle, err := json.Marshal(title)
@@ -340,7 +345,7 @@ func acceptFixtureRecording(t *testing.T, cache *persistence.ProviderCacheReposi
 	}
 	payload := json.RawMessage(`{"id":"` + recordingKey + `","title":` + string(encodedTitle) + `,"length":201000,"isrcs":["USABC2400001"],
 		"artist-credit":[{"name":"Recording Credit","joinphrase":" feat. ","artist":{
-		"id":"ffffffff-ffff-4fff-8fff-ffffffffffff","name":"Canonical Recording Artist"}}],"releases":[]}`)
+		"id":"` + artistKey + `","name":"Canonical Recording Artist"}}],"releases":[]}`)
 	graph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
 	if err != nil {
 		t.Fatal(err)
@@ -757,46 +762,33 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 	}
 	// The reordered edition no longer has release genres. Resolve the artist
 	// credited on the external recording, independently of the album artist.
-	const key = "ffffffff-ffff-4fff-8fff-ffffffffffff"
-	payload := json.RawMessage(`{"id":"` + key + `","name":"Canonical Recording Artist","sort-name":"Recording Artist, Canonical","genres":[{"id":"11111111-2222-4333-8444-555555555555","name":"Artist genre","count":1}]}`)
-	graph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
-	if err != nil {
-		t.Fatal(err)
+	acceptArtist := func(key string) uuid.UUID {
+		t.Helper()
+		payload := json.RawMessage(`{"id":"` + key + `","name":"Canonical Recording Artist","sort-name":"Recording Artist, Canonical","genres":[{"id":"11111111-2222-4333-8444-555555555555","name":"Artist genre","count":1}]}`)
+		graph, err := service.NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: payload}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := cache.BeginRefresh(ctx, fixture.source, "artist-lookup:"+key, "incoming-match-integration")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
+			t.Fatal(err)
+		}
+		return graph.Artists[0].ID
 	}
-	ticket, err := cache.BeginRefresh(ctx, fixture.source, "artist-lookup:"+key, "incoming-match-integration")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph}); err != nil {
-		t.Fatal(err)
-	}
-	var owner uuid.UUID
-	if err := db.NewRaw(`SELECT b.local_artist_id FROM provider_local_artist b
-		JOIN provider_artist a ON a.id=b.provider_artist_id AND a.provider_id=b.provider_id
-		JOIN recording_artist c ON c.artist_id=b.local_artist_id
-		JOIN release_track p ON p.recording_id=c.recording_id
-		WHERE p.id=? AND a.provider_id=? AND a.provider_key=?`, positionID, fixture.provider, key).Scan(ctx, &owner); err != nil {
+	acceptArtist("ffffffff-ffff-4fff-8fff-ffffffffffff")
+	var original uuid.UUID
+	if err := db.NewRaw(`SELECT c.artist_id FROM recording_artist c JOIN release_track p ON p.recording_id=c.recording_id
+		WHERE p.id=?`, positionID).Scan(ctx, &original); err != nil {
 		t.Fatal(err)
 	}
 	releaseID := *confirmed.LocalReleaseID
 	library := persistence.NewLibraryRepository(db)
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	publications := service.NewLibraryPublications(repository, registry, nil, tools.Platform{})
-	// Both sources share a registry row. Only the configured endpoint supplies publication fields.
-	other := persistence.ProviderSource{ProviderID: fixture.provider, Namespace: "other-recordings",
-		Endpoint: "https://other.example/ws/2", ConfigurationIdentity: "incoming-match-integration"}
-	if err := cache.CreateProviderSource(ctx, &other); err != nil {
-		t.Fatal(err)
-	}
-	acceptFixtureRecording(t, cache, other.ID, "Other source")
-	var registryTitle, acceptedTitle string
-	if err := db.NewRaw(`SELECT r.title, e.fields->>'title' FROM provider_recording r
-		JOIN provider_source_entity e ON e.provider_id=r.provider_id AND e.provider_key=r.provider_key
-		WHERE r.id=? AND e.provider_source_id=? AND e.entity_kind='recording' AND e.field_evidence->'title' IS NOT NULL`,
-		recordingID, fixture.source).Scan(ctx, &registryTitle, &acceptedTitle); err != nil || registryTitle != "Other source" || acceptedTitle != "Fixture Track" {
-		t.Fatalf("registry title=%q, configured source title=%q, err=%v", registryTitle, acceptedTitle, err)
-	}
-	checkPreview := func(name, title string, genres ...string) service.FirstPublicationPreview {
+	checkPreview := func(name, title string, genres ...string) (service.FirstPublicationPreview, string) {
 		t.Helper()
 		snapshot, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, positionID)
 		if err != nil {
@@ -817,12 +809,12 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 			if len(got["TITLE"]) != 0 || !strings.Contains(strings.Join(plan.Blockers, " "), "desired tags are incomplete") {
 				t.Errorf("unconfirmed TITLE=%q, blockers=%v", got["TITLE"], plan.Blockers)
 			}
-			return plan
+			return plan, snapshot.GenreArtistDigest
 		}
 		if !slices.Equal(got["TITLE"], []string{title}) || !slices.Equal(got["GENRE"], genres) {
 			t.Errorf("%s: TITLE=%q GENRE=%q, want %q %q, blockers=%v", name, got["TITLE"], got["GENRE"], title, genres, plan.Blockers)
 		}
-		return plan
+		return plan, snapshot.GenreArtistDigest
 	}
 	checkPreview("position override", titleOverride, "Artist Genre")
 
@@ -842,42 +834,55 @@ func testLocalProviderReleaseMatchingMaterializesAndReplaysPostgreSQL(t *testing
 			t.Fatal(err)
 		}
 	}
+	setGenre(original, "")
+	checkPreview("materialized artist clear", titleOverride)
+
+	// Refresh the accepted credit without rematerializing the recording.
+	const key = "11111111-1111-4111-8111-111111111111"
+	external := acceptArtist(key)
+	owner := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?, 'Artist B')`, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), fixture.provider, external, owner); err != nil {
+		t.Fatal(err)
+	}
+	acceptFixtureRecordingCredit(t, cache, fixture.source, "Fixture Track", key)
+	checkPreview("accepted artist B", titleOverride, "Artist Genre")
 	setGenre(owner, "")
 	checkPreview("artist clear", titleOverride)
 
-	// Only the materialized credit changes. The accepted credit still binds to owner.
-	replacement := uuid.New()
-	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name) VALUES (?, 'Replacement')`, replacement); err != nil {
-		t.Fatal(err)
-	}
-	replaceCredit := func(from, to uuid.UUID) {
-		t.Helper()
-		var changed uuid.UUID
-		if err := db.NewRaw(`UPDATE recording_artist SET artist_id=? WHERE artist_id=?
-			AND recording_id=(SELECT recording_id FROM release_track WHERE id=?) RETURNING artist_id`,
-			to, from, positionID).Scan(ctx, &changed); err != nil || changed != to {
-			t.Fatalf("replace recording artist: %v, %v", changed, err)
-		}
-	}
-	replaceCredit(owner, replacement)
-	checkPreview("accepted artist clear", titleOverride)
 	setGenre(owner, "Manual Genre")
-	before := checkPreview("accepted artist override", titleOverride, "Manual Genre")
+	before, beforeDigest := checkPreview("accepted artist override", titleOverride, "Manual Genre")
 	var revision int64
 	if err := db.NewRaw(`UPDATE local_artist SET metadata_revision=metadata_revision+1 WHERE id=? RETURNING metadata_revision`, owner).Scan(ctx, &revision); err != nil {
 		t.Fatal(err)
 	}
-	after := checkPreview("accepted artist revision", titleOverride, "Manual Genre")
+	after, afterDigest := checkPreview("accepted artist revision", titleOverride, "Manual Genre")
 	artistKey := "artist:" + owner.String()
-	if before.MetadataRevisions[artistKey] != revision-1 || after.MetadataRevisions[artistKey] != revision || before.ContextDigest == after.ContextDigest {
+	if before.MetadataRevisions[artistKey] != revision-1 || after.MetadataRevisions[artistKey] != revision || before.ContextDigest == after.ContextDigest || beforeDigest == afterDigest {
 		t.Errorf("accepted artist revision %d -> %d, want %d -> %d and a stale preview",
 			before.MetadataRevisions[artistKey], after.MetadataRevisions[artistKey], revision-1, revision)
 	}
 	setGenre(owner, "")
-	setGenre(replacement, "Other Genre")
+	setGenre(original, "Other Genre")
 	checkPreview("artist clear preserves other genres", titleOverride, "Other Genre")
-	replaceCredit(replacement, owner)
+	setGenre(original, "")
 
+	// Both sources share a registry row. Only the configured endpoint supplies publication fields.
+	other := persistence.ProviderSource{ProviderID: fixture.provider, Namespace: "other-recordings",
+		Endpoint: "https://other.example/ws/2", ConfigurationIdentity: "incoming-match-integration"}
+	if err := cache.CreateProviderSource(ctx, &other); err != nil {
+		t.Fatal(err)
+	}
+	acceptFixtureRecording(t, cache, other.ID, "Other source")
+	var registryTitle, acceptedTitle string
+	if err := db.NewRaw(`SELECT r.title, e.fields->>'title' FROM provider_recording r
+		JOIN provider_source_entity e ON e.provider_id=r.provider_id AND e.provider_key=r.provider_key
+		WHERE r.id=? AND e.provider_source_id=? AND e.entity_kind='recording' AND e.field_evidence->'title' IS NOT NULL`,
+		recordingID, fixture.source).Scan(ctx, &registryTitle, &acceptedTitle); err != nil || registryTitle != "Other source" || acceptedTitle != "Fixture Track" {
+		t.Fatalf("registry title=%q, configured source title=%q, err=%v", registryTitle, acceptedTitle, err)
+	}
 	updated.Tracks[1].TitleOverride = nil
 	if _, err := catalog.Update(ctx, "release", created.ID, service.LocalProviderItem{Title: updated.Title, ReleaseGroupTitle: updated.ReleaseGroupTitle, Credits: updated.Credits, Tracks: updated.Tracks}); err != nil {
 		t.Fatal(err)

@@ -318,13 +318,12 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		rawMetadata.Recording = result.Metadata.Recording
 		result.Metadata.Recording.Envelope = result.Metadata.Recording.Envelope.ForPublication()
 		recordingTitle = recording.Title
-		result.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *position.RecordingID)
+		result.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *position.RecordingID, nil)
 		if err != nil {
 			return err
 		}
 		for i := range result.GenreArtists {
 			artist := &result.GenreArtists[i]
-			artist.Metadata = artist.Metadata.ForPublication()
 			if result.MetadataEdition != "musicbrainz" {
 				artist.MBID = nil
 			}
@@ -657,10 +656,12 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 	if result.MetadataEdition == "musicbrainz" {
 		provider, err = readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID)
 		if provider != nil {
-			if provider.Recording != nil && !matchingDirectRecordingMarker(provider.Recording.FieldEvidence) {
-				provider.Recording = nil
+			result.GenreArtists = provider.GenreArtists
+			for _, artist := range result.GenreArtists {
+				if artist.MetadataRevision > 0 {
+					result.ArtistMetadataRevisions[artist.ArtistID.String()] = artist.MetadataRevision
+				}
 			}
-			provider.GenreArtists = result.GenreArtists
 		}
 	}
 	if err != nil {
@@ -1059,7 +1060,7 @@ func firstPublicationLocalGenreWinner(owners []struct {
 	return nil, "", nil, false, nil
 }
 
-func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recordingID uuid.UUID) ([]FirstPublicationGenreArtist, error) {
+func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recordingID uuid.UUID, acceptedKeys []string) ([]FirstPublicationGenreArtist, error) {
 	var rows []struct {
 		ArtistID         uuid.UUID       `bun:"artist_id,type:uuid"`
 		CreditPosition   int             `bun:"position"`
@@ -1068,8 +1069,22 @@ func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recording
 	}
 	query := `SELECT credit.artist_id, credit.position, artist.metadata_revision, artist.metadata
 		FROM recording_artist credit JOIN local_artist artist ON artist.id=credit.artist_id
-		WHERE credit.recording_id=? ORDER BY credit.position`
-	if err := tx.NewRaw(query, recordingID).Scan(ctx, &rows); err != nil && err != sql.ErrNoRows {
+		WHERE credit.recording_id=?`
+	args := []any{recordingID}
+	if len(acceptedKeys) != 0 {
+		// A bound credit need not have a materialized edge or an artist projection.
+		query += ` UNION ALL
+			SELECT artist.id, -1, artist.metadata_revision, artist.metadata
+			FROM provider_artist external_artist
+			JOIN provider p ON p.id=external_artist.provider_id AND p.code='musicbrainz'
+			JOIN provider_local_artist binding ON binding.provider_id=p.id AND binding.provider_artist_id=external_artist.id
+			JOIN local_artist artist ON artist.id=binding.local_artist_id
+			WHERE external_artist.provider_key IN (?) AND NOT EXISTS (
+				SELECT 1 FROM recording_artist credit WHERE credit.recording_id=? AND credit.artist_id=artist.id)`
+		args = append(args, bun.List(acceptedKeys), recordingID)
+	}
+	query += " ORDER BY position, artist_id"
+	if err := tx.NewRaw(query, args...).Scan(ctx, &rows); err != nil && err != sql.ErrNoRows {
 		return nil, fmt.Errorf("read first publication recording artist genres: %w", err)
 	}
 	if len(rows) == 0 {
@@ -1093,7 +1108,7 @@ func readFirstPublicationGenreArtists(ctx context.Context, tx bun.IDB, recording
 		if err != nil {
 			return nil, fmt.Errorf("decode first publication artist metadata: %w", err)
 		}
-		artist := FirstPublicationGenreArtist{ArtistID: row.ArtistID, CreditPosition: row.CreditPosition, MetadataRevision: row.MetadataRevision, Metadata: envelope}
+		artist := FirstPublicationGenreArtist{ArtistID: row.ArtistID, CreditPosition: row.CreditPosition, MetadataRevision: row.MetadataRevision, Metadata: envelope.ForPublication()}
 		if mbid := mbids[row.ArtistID]; mbid != nil {
 			value := mbid.String()
 			artist.MBID = &value
@@ -1171,7 +1186,8 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 		}
 		return nil, fmt.Errorf("read accepted MusicBrainz genre context: %w", err)
 	}
-	return result, nil
+	genres := result.forGenres()
+	return &genres, nil
 }
 
 func genreReferencesFromField(value librarymetadata.FieldValue) ([]librarymetadata.GenreReference, error) {

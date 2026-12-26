@@ -31,6 +31,7 @@ type PublicationProviderTagInput struct {
 
 // PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
 type PublicationProviderTagRefresh struct {
+	GenreArtistDigest  string            `json:"genre_artist_digest,omitempty"`
 	ReleaseKey         string            `json:"release_key,omitempty"`
 	TrackKey           string            `json:"track_key,omitempty"`
 	AfterPathTokens    map[string]string `json:"after_path_tokens,omitempty"`

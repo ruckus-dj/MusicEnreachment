@@ -13,6 +13,8 @@ import (
 // CurrentSourceRepublishStart is evidence for one execution, not the command
 // for a retry. Interruption recovery must inspect it before refreshing it.
 type CurrentSourceRepublishStart struct {
+	GenreArtistDigest string `json:"genre_artist_digest,omitempty"`
+
 	Version   int                      `json:"version"`
 	Inputs    PublicationInputs        `json:"inputs"`
 	ToolsRoot string                   `json:"tools_root"`
@@ -232,6 +234,7 @@ func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSo
 		plan.Inputs.Audio.AudioFacts.StreamIndex != admitted.Audio.AudioFacts.StreamIndex {
 		return nil, nil
 	}
+	plan.GenreArtistDigest = snapshot.library.Context.GenreArtistDigest
 	return plan, nil
 }
 

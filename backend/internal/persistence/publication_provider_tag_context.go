@@ -7,9 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
@@ -35,6 +37,36 @@ type PublicationProviderTagContext struct {
 	// Supplied by the caller from the fenced CURRENT audio facts, not from
 	// MusicBrainz or output settings. It only controls tag representation.
 	OutputContainer publication.AudioContainer `json:"-"`
+}
+
+// RefreshGenreArtistDigest fences only the artist owners used by a GENRE patch.
+func (snapshot PublicationProviderTagContext) RefreshGenreArtistDigest(patch map[string][]string) (string, error) {
+	if _, ok := patch["GENRE"]; !ok {
+		return "", nil
+	}
+	snapshot = snapshot.forGenres()
+	fields, err := decodeFrozenObject(snapshot.Release.Fields)
+	if err != nil {
+		return "", err
+	}
+	_, _, artistScope, err := resolvePublicationTagGenres(snapshot, fields)
+	if err != nil || !artistScope {
+		return "", err
+	}
+	keys, err := acceptedRecordingArtistKeys(snapshot)
+	if err != nil {
+		return "", err
+	}
+	revisions := make(map[string]int64)
+	for _, artist := range snapshot.GenreArtists {
+		field := artist.Metadata.Desired["genre"]
+		if artist.MBID != nil && slices.Contains(keys, *artist.MBID) ||
+			field.State == librarymetadata.StateValue || field.State == librarymetadata.StateExplicitEmpty {
+			revisions[artist.ArtistID.String()] = artist.MetadataRevision
+		}
+	}
+	digest := sha256.Sum256(mustPublicationJSON(revisions))
+	return hex.EncodeToString(digest[:]), nil
 }
 
 // PublicationProviderTagArtist freezes local artist metadata revisions for the
@@ -205,7 +237,11 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 	}
 	ctxSnapshot.GenreArtists = []FirstPublicationGenreArtist{}
 	if ctxSnapshot.PositionOwner.RecordingID != nil {
-		ctxSnapshot.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *ctxSnapshot.PositionOwner.RecordingID)
+		keys, err := acceptedRecordingArtistKeys(ctxSnapshot.forGenres())
+		if err != nil {
+			return fmt.Errorf("read accepted recording artist keys: %w", err)
+		}
+		ctxSnapshot.GenreArtists, err = readFirstPublicationGenreArtists(ctx, tx, *ctxSnapshot.PositionOwner.RecordingID, keys)
 		if err != nil {
 			return fmt.Errorf("read publication provider tag context: read recording artist genres: %w", err)
 		}
