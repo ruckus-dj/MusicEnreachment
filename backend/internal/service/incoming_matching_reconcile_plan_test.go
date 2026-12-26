@@ -40,14 +40,15 @@ func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(
 	}
 }
 
-func TestPlanIncomingMatchingReconcileFallsBackOnlyWhenAlbumArtistAbsent(t *testing.T) {
+func TestPlanIncomingMatchingReconcileFallsBackWhenAlbumArtistUnusable(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		tags string
 		want string
 	}{
 		{name: "absent", tags: `{"ARTIST":["Fallback"]}`, want: `artist:"Fallback"`},
-		{name: "present but empty", tags: `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"]}`},
+		{name: "present but empty", tags: `{"ALBUMARTIST":[" "],"ARTIST":["Fallback"]}`, want: `artist:"Fallback"`},
+		{name: "compilation only", tags: `{"ALBUMARTIST":["Various Artists"]}`},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			groupID, memberID := uuid.New(), domain.MediaVariantID{2}
@@ -523,18 +524,20 @@ func assertISRCRecoveryPlan(t *testing.T, tags map[string][]string) {
 	}
 }
 
-func TestPlanIncomingMatchingFallbackTreatsEmptyAlbumArtistAsNonArtist(t *testing.T) {
-	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
-	initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(groupID, memberID, `{"ALBUMARTIST":[" "],"ARTIST":["Must not fallback"],"ALBUM":["Album"],"TITLE":["Title"]}`))
-	plans := initial.Fallbacks
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 1 {
-		t.Fatalf("plans = %+v, want one plan for present-but-empty album artist", plans)
-	}
-	if len(plans[0].Plan.Stages) != 2 {
-		t.Fatalf("stages = %+v, want album, track", plans[0].Plan.Stages)
+func TestPlanIncomingMatchingFallbackArtistQueries(t *testing.T) {
+	for _, tags := range []string{
+		`{"ALBUMARTIST":[" "],"ARTIST":["Singer"],"ALBUM":["Album"],"TITLE":["Title"]}`,
+		`{"ALBUMARTIST":["Singer"],"ARTIST":[""],"ALBUM":["Album"],"TITLE":["Title"]}`,
+	} {
+		initial, err := PlanIncomingMatchingReconcile(fallbackSnapshot(uuid.New(), domain.MediaVariantID{2}, tags))
+		if err != nil || len(initial.Fallbacks) != 1 {
+			t.Fatalf("plan for %s = %+v, %v", tags, initial, err)
+		}
+		stages := initial.Fallbacks[0].Plan.Stages
+		if len(stages) != 3 || stages[1].Kind != "track" || stages[2].Kind != "artist_releases" ||
+			!strings.Contains(stages[1].Query, `artistname:"Singer"`) || !strings.Contains(stages[2].Query, `artistname:"Singer"`) {
+			t.Fatalf("artist queries for %s = %+v", tags, stages)
+		}
 	}
 }
 

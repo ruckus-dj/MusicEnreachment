@@ -11,6 +11,14 @@ import (
 )
 
 func TextFactor(component MatchingComponent, pair MatchingTextPair) (MatchingFactor, error) {
+	if component == MatchingReleaseArtist || component == MatchingRecordingArtist {
+		pair.Source = textnorm.ArtistValues(pair.Source, nil)
+		pair.Candidate = textnorm.ArtistValues(pair.Candidate, nil)
+	}
+	return textFactor(component, pair)
+}
+
+func textFactor(component MatchingComponent, pair MatchingTextPair) (MatchingFactor, error) {
 	factor := MatchingFactor{
 		Component: component, Provenance: pair.Provenance,
 		SourceRaw:    append([]string(nil), pair.Source...),

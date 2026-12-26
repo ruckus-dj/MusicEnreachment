@@ -21,20 +21,21 @@ func PlanArtistQuery(tagSets []map[string][]string) string {
 func artistQueryTerms(tagSets []map[string][]string) []string {
 	terms := make([]string, 0)
 	for _, tags := range tagSets {
-		for _, value := range queryArtistValues(tags) {
-			if !textnorm.HasNonWhitespaceRune(value) {
-				continue
-			}
+		for _, value := range ReleaseArtistValues(tags) {
 			terms = append(terms, value, textnorm.CanonicalText(value), textnorm.CanonicalText(anyascii.Transliterate(value)))
 		}
 	}
 	return textnorm.StableUniqueValues(terms)
 }
 
-func queryArtistValues(tags map[string][]string) []string {
-	values, present := fallbackTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
-	if !present {
-		values, _ = fallbackTagValues(tags, "ARTIST")
-	}
-	return values
+// ReleaseArtistValues resolves tag aliases for both query planning and artist fit.
+func ReleaseArtistValues(tags map[string][]string) []string {
+	album, track := artistTags(tags)
+	return textnorm.ArtistValues(album, track)
+}
+
+func artistTags(tags map[string][]string) (album, track []string) {
+	album, _ = fallbackTagValues(tags, "ALBUMARTIST", "ALBUM ARTIST", "ALBUM_ARTIST")
+	track, _ = fallbackTagValues(tags, "ARTIST")
+	return album, track
 }

@@ -12,11 +12,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
@@ -269,12 +269,6 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 		}
 		fields[name] = append(fields[name], tags[key]...)
 	}
-	albumArtist := fields["album_artist"]
-	if !slices.ContainsFunc(albumArtist, func(value string) bool {
-		return strings.ContainsFunc(value, func(r rune) bool { return !unicode.IsSpace(r) && (r < 0x1c || r > 0x1f) })
-	}) {
-		albumArtist = append(albumArtist, fields["artist"]...)
-	}
 	position := func(key string) int {
 		for _, raw := range fields[key] {
 			if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value > 0 {
@@ -284,8 +278,10 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 		return 0
 	}
 	result := currentArtistTags{
-		Album: fields["album"], AlbumArtist: albumArtist, Title: fields["title"], Artist: fields["artist"],
-		Track: position("track"), TrackTotal: position("track_total"), Disc: position("disc"), DiscTotal: position("disc_total"),
+		Album: fields["album"], Title: fields["title"],
+		AlbumArtist: textnorm.ArtistValues(fields["album_artist"], fields["artist"]),
+		Artist:      textnorm.ArtistValues(fields["artist"], fields["album_artist"]),
+		Track:       position("track"), TrackTotal: position("track_total"), Disc: position("disc"), DiscTotal: position("disc_total"),
 	}
 	result.ReleaseIDs, result.InvalidReleases = currentArtistTagIDs(fields["release"])
 	result.RecordingIDs, result.InvalidRecordings = currentArtistTagIDs(fields["recording"])

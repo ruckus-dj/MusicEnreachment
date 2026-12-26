@@ -223,6 +223,23 @@ func TestRapidFuzzCoveragePenalty(t *testing.T) {
 	}
 }
 
+func TestArtistFallbackProfiles(t *testing.T) {
+	for _, profile := range []MatchingProfile{ReleaseMatchingProfile, RecordingMatchingProfile, RecordingReleaseMatchingProfile} {
+		input := MatchingScoreInput{Profile: profile}
+		input.ReleaseArtist.Candidate = []string{"Singer"}
+		input.RecordingArtist.Candidate = []string{"Various Artists", "Singer"}
+		if profile == ReleaseMatchingProfile {
+			input.RecordingArtist.Source = []string{"Singer"}
+		} else {
+			input.ReleaseArtist.Source = []string{"Singer"}
+		}
+		score, err := ScoreMatching(input)
+		if err != nil || score.Confidence != 1 {
+			t.Fatalf("%s: %+v, %v", profile, score, err)
+		}
+	}
+}
+
 func TestHighLevelCombinedScoreUsesBothDurationAndSearchFactors(t *testing.T) {
 	duration := 240.0
 	search := 100.0
@@ -422,6 +439,8 @@ func TestExperimentTrack(t *testing.T) {
 	check(track, 17, (4+4+1+2+2+0)/17.0)
 	file.Tags["ARTIST"] = []string{"Eminem; Rihanna"}
 	check(ExperimentTrack{Credits: track.Credits}, 4, 1)
+	file.Tags["ALBUMARTIST"] = []string{"Other"}
+	check(ExperimentTrack{Credits: []domain.ArtistCredit{{Name: "Various Artists"}}}, 0, 0)
 	track.Credits[0].Artist = nil
 	track.Credits[0].EmbeddedName = "Eminem"
 	check(ExperimentTrack{Credits: track.Credits}, 4, 1)
@@ -439,13 +458,13 @@ func TestExperimentAlbum(t *testing.T) {
 		checkExperimentScore(t, got, err, weight, value)
 	}
 	album := ExperimentAlbum{Title: "Home", Credits: scoringCredits(), Year: new(2020), DiscTotal: new(2)}
-	check(album, 0, 0)
+	check(album, 4, 1)
 	first["TRACKNUMBER"], first["DISCNUMBER"] = []string{"3/12"}, []string{"1/2"}
-	check(album, 2, 1)
+	check(album, 6, 1)
 	first["TRACKTOTAL"], first["DISCTOTAL"] = []string{"11"}, []string{"3"}
-	check(album, 2, 0)
+	check(album, 6, 4.0/6)
 
-	first["ALBUMARTIST"] = []string{"Slim feat. Rihanna"}
+	first["ARTIST"], first["ALBUMARTIST"] = []string{"Other"}, []string{"Slim feat. Rihanna"}
 	check(album, 6, 4.0/6)
 	first["ALBUM"], first["DATE"] = []string{"Home"}, []string{"2020-05-01"}
 	first["ALBUMARTIST"] = []string{"Eminem; Rihanna"}
@@ -461,5 +480,5 @@ func TestExperimentAlbum(t *testing.T) {
 	va := ExperimentAlbum{Credits: []domain.ArtistCredit{{Name: "Various Artists"}}}
 	check(va, 0, 0)
 	files[1].File.Tags["ALBUMARTIST"] = []string{"Various Artists"}
-	check(va, 4, 1)
+	check(va, 0, 0)
 }

@@ -15,6 +15,20 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func TestReplayTrackArtistFallback(t *testing.T) {
+	// With no title, only the album artist can identify the track.
+	const input = `{"Sources":[{"ID":"a","Folders":["x"],"File":{"Tags":{"ALBUMARTIST":["Singer"]}}}],%s}`
+	const release = `{"ID":"s","Positions":[{"Medium":1,"Ordinal":1,"Track":{"Credits":[{"Name":"Singer"}]}}]}`
+	for _, route := range []string{`"Artist":[` + release + `]`, `"Fallback":[[` + release + `]]`} {
+		var out bytes.Buffer
+		var result experimentOutput
+		if runExperiment(strings.NewReader(fmt.Sprintf(input, route)), &out) != 0 ||
+			json.Unmarshal(out.Bytes(), &result) != nil || result.Selected["a"] != (experimentPosition{1, 1}) || result.Score != 1 {
+			t.Fatalf("replay of %s: %s", route, &out)
+		}
+	}
+}
+
 func TestReplay(t *testing.T) {
 	evidence := json.RawMessage(`{"evaluation_decision":{"version":1,"group_id":"11111111-1111-4111-8111-111111111111","outcome":"review","assignments":[]}}`)
 	var report totals

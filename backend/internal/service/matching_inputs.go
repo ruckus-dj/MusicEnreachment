@@ -13,6 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
@@ -70,7 +71,7 @@ func BuildLayoutMatchingInputs(
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 ) ([]MatchingInput, error) {
 	return buildMatchingInputs(captures, snapshot, matchingScoringOptions{
-		searchKeys: searchKeys, acoustIDScores: acoustIDScores, ignoreCompilationCredit: true,
+		searchKeys: searchKeys, acoustIDScores: acoustIDScores,
 	})
 }
 
@@ -88,7 +89,7 @@ func buildMatchingInputs(
 
 func scoreCatalog(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, acoustID map[MatchingAcoustIDKey]float64) ([]MatchingInput, error) {
 	return scoreMatchingGraph(ctx, captures, candidates, matchingScoringOptions{
-		acoustIDScores: acoustID, ignoreCompilationCredit: true,
+		acoustIDScores: acoustID,
 	})
 }
 
@@ -115,6 +116,10 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 	if err != nil {
 		return nil, err
 	}
+	sourceFields := catalog.SourceFields
+	if options.acceptedPublication {
+		sourceFields = catalog.AcceptedSourceFields
+	}
 	inputs := make([]MatchingInput, 0)
 	for _, file := range view.Files {
 		capture, err := matchingCaptureForFile(captures, file.VariantID)
@@ -125,7 +130,7 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 		if err != nil {
 			return nil, err
 		}
-		fields := catalog.SourceFields(tags)
+		fields := sourceFields(tags)
 		trackNumber, trackTotal := matching.PositionAndTotal(fields["track_number"], fields["track_total"])
 		discNumber, discTotal := matching.PositionAndTotal(fields["disc_number"], fields["disc_total"])
 		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
@@ -160,9 +165,11 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 			}
 			candidateArtists := make([]string, 0, len(credits))
 			for _, credit := range credits {
-				candidateArtists = append(candidateArtists, credit.Name)
+				if options.acceptedPublication || (textnorm.HasNonWhitespaceRune(credit.Name) && !matching.IsVariousArtistsCredit(credit)) {
+					candidateArtists = append(candidateArtists, credit.Name)
+				}
 			}
-			variousArtists := options.ignoreCompilationCredit && len(candidateArtists) == 1 &&
+			variousArtists := options.acceptedPublication && options.ignoreCompilationCredit && len(candidateArtists) == 1 &&
 				strings.EqualFold(strings.TrimSpace(candidateArtists[0]), "Various Artists")
 			tracksPerMedium := make(map[int]int)
 			mediumCount := make(map[int]struct{})
@@ -196,6 +203,9 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
 					Evidence: matching.MatchingEvidence{ReleaseMBID: releaseMBID},
 				}
+				if options.acceptedPublication {
+					releaseInput = releaseInput.ForAcceptedPublication()
+				}
 				releaseResult, err := matching.ScoreMatching(releaseInput)
 				if err != nil {
 					return nil, fmt.Errorf("score release candidate: %w", err)
@@ -218,6 +228,9 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 					if artists != nil {
 						recordingCreditNames = make([]string, 0, len(artists))
 						for _, artist := range artists {
+							if !options.acceptedPublication && matching.IsVariousArtistsCredit(artist) {
+								continue
+							}
 							name := artist.DisplayName()
 							if name != "" || artist.Artist == nil {
 								recordingCreditNames = append(recordingCreditNames, name)
@@ -227,6 +240,9 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 				}
 				if recordingCreditNames == nil {
 					recordingCreditNames = options.recordingArtists[recordingKey]
+				}
+				if !options.acceptedPublication {
+					recordingCreditNames = textnorm.ArtistValues(recordingCreditNames, nil)
 				}
 				recordingTitle := recording.Title()
 				if overrides.Title != nil {
@@ -260,6 +276,9 @@ func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGrou
 					assignmentInput.ReleaseArtist = matching.MatchingTextPair{
 						Provenance: "compilation credit is not compared with the source performer",
 					}
+				}
+				if options.acceptedPublication {
+					assignmentInput = assignmentInput.ForAcceptedPublication()
 				}
 				assignmentResult, err := matching.ScoreAssignmentCandidate(assignmentInput)
 				if err != nil {

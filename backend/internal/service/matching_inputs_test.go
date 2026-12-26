@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -19,7 +20,7 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 	analysisID := uuid.New()
 	captures := []persistence.IncomingGroupingCapture{{
 		VariantID: &domain.MediaVariantID{1}, CaptureAnalysisID: &analysisID, Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
-		Tags: json.RawMessage(`{"ALBUM":["Compilation"],"ALBUMARTIST":["Performer"],"ARTIST":["Performer"],"TITLE":["Song"]}`),
+		Tags: json.RawMessage(`{"ALBUM":["Compilation"],"ALBUMARTIST":["Various Artists"],"ARTIST":["Performer"],"TITLE":["Song"]}`),
 	}}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
 		ProviderKey: "compilation", Name: "Compilation",
@@ -38,7 +39,8 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 	pair := pairs[0]
 	releaseArtist := matchingFactor(pair.AssignmentScore.Factors, matching.MatchingReleaseArtist)
 	trackArtist := matchingFactor(pair.AssignmentScore.Factors, matching.MatchingRecordingArtist)
-	if releaseArtist.State != matching.MatchingFactorMissing || trackArtist.State != matching.MatchingFactorAvailable ||
+	if matchingFactor(pair.ReleaseScore.Factors, matching.MatchingReleaseArtist).State != matching.MatchingFactorMissing ||
+		releaseArtist.State != matching.MatchingFactorMissing || trackArtist.State != matching.MatchingFactorAvailable ||
 		trackArtist.Value != 1 || pair.AssignmentScore.Confidence < 0.70 {
 		t.Fatalf("unexpected compilation evidence: %+v / %+v", releaseArtist, trackArtist)
 	}
@@ -333,13 +335,22 @@ func factorsContainRecordingEvidence(score matching.MatchingScore) bool {
 	return false
 }
 
-func TestMatchingSourceFieldsBlankAlbumArtistFallbackPreservesRawValues(t *testing.T) {
-	fields := catalog.SourceFields(map[string][]string{"ALBUMARTIST": {" ", ""}, "ARTIST": {"Artist"}})
-	if len(fields["album_artist"]) != 3 || fields["album_artist"][0] != " " || fields["album_artist"][1] != "" || fields["album_artist"][2] != "Artist" {
-		t.Fatalf("fallback did not preserve raw values: %#v", fields["album_artist"])
-	}
-	if !catalog.HasUsableText(fields["album_artist"]) {
-		t.Fatal("artist fallback is not usable comparison text")
+func TestMatchingSourceArtistFields(t *testing.T) {
+	album := []string{"Band", "Guest"}
+	track := []string{"Singer", "Duo & Trio"}
+	for _, tc := range []struct {
+		albumTag, trackTag, release, recording []string
+	}{
+		{album, track, album, track},
+		{[]string{" ", ""}, track, track, track},
+		{album, []string{"", "\t"}, album, album},
+		{[]string{" Various ARTISTS "}, []string{"Singer", "Various Artists", "", "Duo & Trio"}, track, track},
+		{nil, []string{"Various Artists"}, nil, nil},
+	} {
+		fields := catalog.SourceFields(map[string][]string{"ALBUMARTIST": tc.albumTag, "ARTIST": tc.trackTag})
+		if !slices.Equal(fields["album_artist"], tc.release) || !slices.Equal(fields["artist"], tc.recording) {
+			t.Errorf("album %q, track %q: got %v, want %q / %q", tc.albumTag, tc.trackTag, fields, tc.release, tc.recording)
+		}
 	}
 }
 

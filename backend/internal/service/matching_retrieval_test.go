@@ -11,7 +11,7 @@ import (
 func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 	captured := []persistence.MatchingAcquisitionCapturedMember{
 		matchingRetrievalMember(`{"ALBUMARTIST":["Alpha","Beta"]}`),
-		matchingRetrievalMember(`{"TITLE":["No artist"]}`),
+		matchingRetrievalMember(`{"ALBUMARTIST":["Various Artists"]}`),
 	}
 	fit, available, err := persistence.MatchingCapturedArtistFit(captured, "Alpha Beta")
 	if err != nil || !available || fit < 0.7 {
@@ -20,6 +20,9 @@ func TestMatchingArtistFitUsesFullValuesAndExcludesMissing(t *testing.T) {
 	fit, available, err = persistence.MatchingCapturedArtistFit(captured, "Alpha")
 	if err != nil || !available || fit >= 1 {
 		t.Fatalf("artist fit must not maximize individual values: %v, available=%v, err=%v", fit, available, err)
+	}
+	if _, available, err := persistence.MatchingCapturedArtistFit(captured, "Various Artists"); err != nil || available {
+		t.Fatalf("compilation credit should be unavailable, err=%v", err)
 	}
 	member := matchingRetrievalMember(`{"ARTIST":["Unrelated"]}`)
 	member.TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[

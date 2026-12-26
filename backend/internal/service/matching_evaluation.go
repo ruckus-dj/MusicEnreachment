@@ -686,7 +686,7 @@ func evaluateMatchingGroup(
 		score := func() ([]MatchingInput, error) {
 			var err error
 			inputs, err = buildMatchingInputs(allCaptures, filtered, matchingScoringOptions{
-				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores, ignoreCompilationCredit: true,
+				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores,
 			})
 			return inputs, err
 		}

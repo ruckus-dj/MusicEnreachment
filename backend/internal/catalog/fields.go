@@ -8,6 +8,23 @@ import (
 )
 
 func SourceFields(tags map[string][]string) map[string][]string {
+	fields := observedFields(tags)
+	album, track := fields["album_artist"], fields["artist"]
+	fields["album_artist"] = textnorm.ArtistValues(album, track)
+	fields["artist"] = textnorm.ArtistValues(track, album)
+	return fields
+}
+
+// AcceptedSourceFields retains the original projection for publication confidence.
+func AcceptedSourceFields(tags map[string][]string) map[string][]string {
+	fields := observedFields(tags)
+	if !HasUsableText(fields["album_artist"]) {
+		fields["album_artist"] = append(fields["album_artist"], fields["artist"]...)
+	}
+	return fields
+}
+
+func observedFields(tags map[string][]string) map[string][]string {
 	fields := make(map[string][]string)
 	keys := make([]string, 0, len(tags))
 	for key := range tags {
@@ -43,9 +60,6 @@ func SourceFields(tags map[string][]string) map[string][]string {
 			continue
 		}
 		fields[target] = append(fields[target], values...)
-	}
-	if !HasUsableText(fields["album_artist"]) {
-		fields["album_artist"] = append(fields["album_artist"], fields["artist"]...)
 	}
 	return fields
 }

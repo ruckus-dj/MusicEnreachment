@@ -35,32 +35,26 @@ type ExperimentScore struct {
 func artistFactor(component MatchingComponent, source []string, credits []domain.ArtistCredit) (MatchingFactor, error) {
 	var signature strings.Builder
 	var names []string
+	var join string
 	for _, credit := range credits {
-		name := credit.DisplayName()
-		if !textnorm.HasNonWhitespaceRune(name) {
+		display := credit.DisplayName()
+		if !textnorm.HasNonWhitespaceRune(display) || IsVariousArtistsCredit(credit) {
 			continue
 		}
-		signature.WriteString(name)
-		signature.WriteString(credit.JoinPhrase)
+		name := display
 		if textnorm.HasNonWhitespaceRune(credit.EmbeddedName) {
 			name = credit.EmbeddedName
 		}
 		if credit.Artist != nil && textnorm.HasNonWhitespaceRune(credit.Artist.Name()) {
 			name = credit.Artist.Name()
 		}
+		signature.WriteString(join)
+		signature.WriteString(display)
+		join = credit.JoinPhrase
 		names = append(names, name)
 	}
 	original, canonical := signature.String(), strings.Join(names, "; ")
-	if component == MatchingReleaseArtist && (textnorm.CanonicalText(original) == "various artists" || textnorm.CanonicalText(canonical) == "various artists") {
-		values, err := ComparisonValues(source)
-		if err != nil {
-			return MatchingFactor{}, err
-		}
-		if textnorm.CanonicalText(strings.Join(values, "; ")) != "various artists" {
-			return MatchingFactor{State: MatchingFactorMissing}, nil
-		}
-	}
-	var best MatchingFactor
+	best := MatchingFactor{Component: component, State: MatchingFactorMissing}
 	for _, candidate := range []string{original, canonical} {
 		f, err := TextFactor(component, MatchingTextPair{Source: source, Candidate: []string{candidate}})
 		if err != nil {
@@ -85,7 +79,7 @@ func scoreTrack(file ExperimentFile, track ExperimentTrack) (ExperimentScore, er
 	if err != nil {
 		return ExperimentScore{}, err
 	}
-	artist, err := artistFactor(MatchingRecordingArtist, tags["ARTIST"], track.Credits)
+	artist, err := artistFactor(MatchingRecordingArtist, textnorm.ArtistValues(tags["ARTIST"], tags["ALBUMARTIST"]), track.Credits)
 	if err != nil {
 		return ExperimentScore{}, err
 	}
@@ -172,7 +166,7 @@ func (a *albumFactors) collect(entry albumFile, album ExperimentAlbum) error {
 	if err != nil {
 		return err
 	}
-	artist, err := artistFactor(MatchingReleaseArtist, tags["ALBUMARTIST"], album.Credits)
+	artist, err := artistFactor(MatchingReleaseArtist, textnorm.ArtistValues(tags["ALBUMARTIST"], tags["ARTIST"]), album.Credits)
 	if err != nil {
 		return err
 	}

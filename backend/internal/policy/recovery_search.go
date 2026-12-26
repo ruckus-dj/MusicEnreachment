@@ -185,7 +185,7 @@ func recoveryParticipants(tags []map[string][]string) []string {
 	}
 	var albumParticipants, trackParticipants, trackCredits, jointCredits []string
 	for _, file := range tags {
-		credits := queryArtistValues(file)
+		credits := ReleaseArtistValues(file)
 		albumArtists, _ := fallbackTagValues(file, "ALBUMARTISTS")
 		trackArtists, _ := fallbackTagValues(file, "ARTISTS")
 		artists, _ := fallbackTagValues(file, "ARTIST")
@@ -223,7 +223,7 @@ func boundedRecoveryParticipants(values []string, seen map[string]bool) []string
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		key := compilation.Normalize(value)
-		if !textnorm.HasNonWhitespaceRune(value) || seen[key] {
+		if !textnorm.HasNonWhitespaceRune(value) || textnorm.IsVariousArtists(value) || seen[key] {
 			continue
 		}
 		seen[key] = true

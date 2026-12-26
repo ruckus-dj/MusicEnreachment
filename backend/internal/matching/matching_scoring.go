@@ -5,6 +5,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 type MatchingProfile string
@@ -73,6 +75,8 @@ type MatchingTextPair struct {
 // profile. Provider-specific result translation and I/O stay outside matching.
 type MatchingScoreInput struct {
 	Profile MatchingProfile
+
+	acceptedPublication bool
 
 	ReleaseArtist   MatchingTextPair
 	ReleaseTitle    MatchingTextPair
@@ -174,6 +178,13 @@ func ScoreMatchingFactors(profile MatchingProfile, factors []MatchingFactor, evi
 	return result, nil
 }
 
+// ForAcceptedPublication keeps the captured artist comparisons unchanged
+// when reconstructing confidence from a previously accepted pair.
+func (input MatchingScoreInput) ForAcceptedPublication() MatchingScoreInput {
+	input.acceptedPublication = true
+	return input
+}
+
 // ScoreMatching computes the requested profile from text and numeric evidence.
 // Callers choose release, recording, or the explicitly named legacy combined
 // profile. Release selection remains a separate profile calculation.
@@ -181,9 +192,16 @@ func ScoreMatching(input MatchingScoreInput) (MatchingScore, error) {
 	if _, err := matchingProfileWeights(input.Profile); err != nil {
 		return MatchingScore{}, err
 	}
+	if !input.acceptedPublication {
+		album, track := input.ReleaseArtist.Source, input.RecordingArtist.Source
+		input.ReleaseArtist.Source = textnorm.ArtistValues(album, track)
+		input.RecordingArtist.Source = textnorm.ArtistValues(track, album)
+		input.ReleaseArtist.Candidate = textnorm.ArtistValues(input.ReleaseArtist.Candidate, nil)
+		input.RecordingArtist.Candidate = textnorm.ArtistValues(input.RecordingArtist.Candidate, nil)
+	}
 	factors := make([]MatchingFactor, 0, 13)
 	appendText := func(component MatchingComponent, pair MatchingTextPair) error {
-		factor, err := TextFactor(component, pair)
+		factor, err := textFactor(component, pair)
 		if err != nil {
 			return err
 		}

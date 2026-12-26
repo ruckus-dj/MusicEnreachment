@@ -69,7 +69,7 @@ func editionQueries(titles []string, sets []map[string][]string) (string, string
 	var artist string
 	var dates, catalogs []string
 	for i, tags := range sets {
-		credits := recoveryTextValues(queryArtistValues(tags))
+		credits := recoveryTextValues(ReleaseArtistValues(tags))
 		if len(credits) != 1 || i != 0 && !strings.EqualFold(credits[0], artist) {
 			artist = ""
 		} else if i == 0 {
@@ -156,7 +156,8 @@ func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan,
 			continue
 		}
 		track := fallbackFieldQuery("recording", names)
-		artists, _ := fallbackTagValues(tags, "ARTIST")
+		album, trackArtists := artistTags(tags)
+		artists := textnorm.ArtistValues(trackArtists, album)
 		if credits := recoveryTextValues(artists); len(credits) != 0 {
 			track = "(" + track + " AND " + fallbackFieldQuery("artistname", credits) + ")"
 		} else if len(titles) > 0 {
