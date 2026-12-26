@@ -288,13 +288,15 @@ func canonicalMatchingReleaseCredits(release *catalogdb.MatchingRelease) {
 }
 
 func applyCanonicalMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
-	applyMatchingTrackProjections(releases, entities)
-	recordings := make(map[string]MatchingProjectionEntity)
-	for _, entity := range entities {
-		if entity.Kind == "recording" {
-			recordings[entity.ProviderKey] = entity
-		}
-	}
+	applyCanonicalTracks(releases, entities, directMatchingRecordings(entities))
+}
+
+func applyCanonicalTracks(
+	releases []catalogdb.MatchingRelease,
+	entities []MatchingProjectionEntity,
+	recordings map[string]MatchingProjectionEntity,
+) {
+	applyProjectedTracks(releases, entities, recordings)
 	for i := range releases {
 		normalized := matchingNormalizedTracks(releases[i].Fields)
 		for j := range releases[i].Tracks {
@@ -472,8 +474,7 @@ func readMatchingProjectionRows(ctx context.Context, tx bun.Tx, endpoint, expect
 func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
 	direct := make(map[string]bool)
 	for _, entity := range snapshot.ProjectionEntities {
-		if entity.Kind == "recording" && strings.TrimSpace(entity.ProviderKey) != "" &&
-			strings.TrimSpace(entity.Name) != "" && matchingDirectRecordingMarker(entity.FieldEvidence) {
+		if entity.IsDirectRecording() && strings.TrimSpace(entity.ProviderKey) != "" && strings.TrimSpace(entity.Name) != "" {
 			direct[entity.ProviderKey] = true
 		}
 	}
@@ -490,15 +491,25 @@ func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
 	return true
 }
 
-// matchingDirectRecordingMarker reports whether the writer explicitly marked a
-// recording projection as a direct observation.
-func matchingDirectRecordingMarker(fieldEvidence json.RawMessage) bool {
-	var evidence map[string]json.RawMessage
-	if json.Unmarshal(fieldEvidence, &evidence) != nil {
-		return false
+// IsDirectRecording reports whether a stored projection proves a direct lookup.
+func (entity MatchingProjectionEntity) IsDirectRecording() bool {
+	return entity.Kind == "recording" && matchingDirectRecordingMarker(entity.FieldEvidence)
+}
+
+// Use exact keys at both levels. Struct decoding would also accept case variants.
+func directRecordingMarker(fieldEvidence json.RawMessage) map[string]json.RawMessage {
+	evidence, _ := matchingRawObject(fieldEvidence)
+	marker, _ := matchingRawObject(evidence[DirectRecordingLookupEvidence])
+	if string(marker["authority"]) != "3" {
+		return nil
 	}
-	_, present := evidence[DirectRecordingLookupEvidence]
-	return present
+	return marker
+}
+
+func matchingDirectRecordingMarker(fieldEvidence json.RawMessage) bool {
+	raw, ok := directRecordingMarker(fieldEvidence)["fetch_order"]
+	var order int64
+	return ok && json.Unmarshal(raw, &order) == nil && order > 0
 }
 
 func matchingHasEmbeddedRecording(raw json.RawMessage) bool {
@@ -575,13 +586,27 @@ func matchingScoringCredits(raw json.RawMessage, names map[string]string) []doma
 // Only direct lookups can supply shared recording values. Embedded values
 // are position-specific and may supply missing evidence on that track.
 func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
-	recordingProjections := make(map[string]MatchingProjectionEntity)
+	applyProjectedTracks(releases, entities, directMatchingRecordings(entities))
+}
+
+func directMatchingRecordings(entities []MatchingProjectionEntity) map[string]MatchingProjectionEntity {
+	recordings := make(map[string]MatchingProjectionEntity)
+	for _, entity := range entities {
+		if entity.IsDirectRecording() {
+			recordings[entity.ProviderKey] = entity
+		}
+	}
+	return recordings
+}
+
+func applyProjectedTracks(
+	releases []catalogdb.MatchingRelease,
+	entities []MatchingProjectionEntity,
+	recordingProjections map[string]MatchingProjectionEntity,
+) {
 	sourceArtistNames := make(map[string]string)
 	for _, entity := range entities {
-		switch entity.Kind {
-		case "recording":
-			recordingProjections[entity.ProviderKey] = entity
-		case "artist":
+		if entity.Kind == "artist" {
 			sourceArtistNames[entity.ProviderKey] = entity.Name
 		}
 	}
@@ -596,9 +621,6 @@ func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entitie
 			}
 			embedded := hasNormalized && matchingHasEmbeddedRecording(normalized.Recording)
 			projection, hasProjection := recordingProjections[track.RecordingProviderKey]
-			if hasProjection && !matchingDirectRecordingMarker(projection.FieldEvidence) {
-				hasProjection = false
-			}
 			track.RecordingTitle, track.RecordingArtists, track.RecordingLengthMS = "", nil, nil
 			track.ScoringCredits = nil
 			directArtistsPresent := false

@@ -2,19 +2,26 @@ package persistence
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func TestCanonicalMatchingReleaseComplete(t *testing.T) {
+func matchingReleaseWithEmbeddedRecording() catalogdb.MatchingRelease {
 	recording := "10000000-0000-4000-8000-000000000001"
-	release := catalogdb.MatchingRelease{
-		Name:   "Release",
-		Fields: json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[{}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `","recording":{"title":"Embedded"}}]}`),
-		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: recording}},
+	return catalogdb.MatchingRelease{
+		Name:     "Release",
+		Complete: true,
+		Fields:   json.RawMessage(`{"artist-credit":[],"normalized_artist_credits":[],"media":[{}],"normalized_tracks":[{"medium":0,"position":0,"recording_provider_key":"` + recording + `","recording":{"title":"Embedded"}}]}`),
+		Tracks:   []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: recording, RecordingTitle: "Embedded"}},
 	}
+}
+
+func TestCanonicalMatchingReleaseComplete(t *testing.T) {
+	release := matchingReleaseWithEmbeddedRecording()
+	recording := release.Tracks[0].RecordingProviderKey
 	if !canonicalMatchingReleaseComplete(release) {
 		t.Fatal("complete graph rejected")
 	}
@@ -27,6 +34,54 @@ func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 		if canonicalMatchingReleaseComplete(sparse) {
 			t.Fatalf("sparse graph accepted: %s", fields)
 		}
+	}
+}
+
+func TestMatchingDirectRecordingEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name, marker  string
+		stored, fresh bool
+	}{
+		{"null", `null`, false, false},
+		{"empty object", `{}`, false, false},
+		{"string authority", `{"authority":"3","fetch_order":7}`, false, false},
+		{"wrong authority", `{"authority":2,"fetch_order":7}`, false, false},
+		{"zero order", `{"authority":3,"fetch_order":0}`, false, true},
+		{"valid", `{"authority":3,"fetch_order":7}`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := matchingReleaseWithEmbeddedRecording()
+			entity := MatchingProjectionEntity{
+				Kind:        "recording",
+				ProviderKey: release.Tracks[0].RecordingProviderKey,
+				Name:        "Direct",
+				Authority:   3,
+				Fields:      json.RawMessage(`{"title":"Direct"}`),
+				FieldEvidence: json.RawMessage(`{"name":{"authority":3,"fetch_order":7},
+					"title":{"authority":3,"fetch_order":7},"__direct_recording_lookup":` + tc.marker + `}`),
+			}
+			snapshot := ProviderMatchingSnapshot{
+				Releases:           []catalogdb.MatchingRelease{release},
+				ProjectionEntities: []MatchingProjectionEntity{entity},
+			}
+			if got := snapshot.HasMatchingCards(); got != tc.stored {
+				t.Errorf("HasMatchingCards() = %v, want %v", got, tc.stored)
+			}
+			_, usable, err := canonicalMatchingDirectFields(entity.Kind, entity.Name, entity.Fields, entity.FieldEvidence, entity.Complete)
+			if err != nil || usable != tc.stored {
+				t.Errorf("canonical usable = %v, want %v, err = %v", usable, tc.stored, err)
+			}
+			err = ProjectRecoveryTracks(&snapshot)
+			if !tc.fresh {
+				if !errors.Is(err, ErrMatchingRecordingCardsUnavailable) {
+					t.Errorf("fresh recovery error = %v, want unavailable recording", err)
+				}
+				return
+			}
+			if title := snapshot.Releases[0].Tracks[0].RecordingTitle; err != nil || title != entity.Name {
+				t.Errorf("fresh recovery title = %q, err = %v", title, err)
+			}
+		})
 	}
 }
 

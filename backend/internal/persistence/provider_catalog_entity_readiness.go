@@ -9,6 +9,16 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// Match the stored Go marker without casting untrusted text to bigint.
+const directRecordingMarkerSQL = `(
+	jsonb_typeof(field_evidence->'__direct_recording_lookup') = 'object'
+	AND jsonb_typeof(field_evidence->'__direct_recording_lookup'->'authority') = 'number'
+	AND field_evidence->'__direct_recording_lookup'->>'authority' = '3'
+	AND jsonb_typeof(field_evidence->'__direct_recording_lookup'->'fetch_order') = 'number'
+	AND field_evidence->'__direct_recording_lookup'->>'fetch_order' ~ '^[1-9][0-9]*$'
+	AND field_evidence->'__direct_recording_lookup'->'fetch_order' <= '9223372036854775807'::jsonb
+)`
+
 // catalogEntityReady reads only the directly accepted, versioned projection.
 func catalogEntityReady(ctx context.Context, db bun.IDB, sourceID uuid.UUID, kind, mbid string) (bool, error) {
 	var ready bool
@@ -16,7 +26,7 @@ func catalogEntityReady(ctx context.Context, db bun.IDB, sourceID uuid.UUID, kin
 		SELECT 1 FROM provider_source_entity
 		WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision>0
 		AND ((entity_kind='release' AND complete AND jsonb_exists(field_evidence, '__tracks'))
-		  OR (entity_kind='recording' AND jsonb_exists(field_evidence, '__direct_recording_lookup')))
+		  OR (entity_kind='recording' AND `+directRecordingMarkerSQL+`))
 	)`, sourceID, kind, mbid).Scan(ctx, &ready)
 	return ready, err
 }

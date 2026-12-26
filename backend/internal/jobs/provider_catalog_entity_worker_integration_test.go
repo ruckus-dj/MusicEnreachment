@@ -91,6 +91,21 @@ func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
 			if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != 1 {
 				t.Fatalf("repeat calls=%d err=%v", calls.Load(), err)
 			}
+			if kind != "recording" {
+				return
+			}
+			// JSONB text extraction alone cannot distinguish "3" from numeric 3.
+			for _, marker := range []string{`null`, `{"authority":"3","fetch_order":1}`, `{"authority":3,"fetch_order":9223372036854775808}`} {
+				if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity
+					SET field_evidence=jsonb_set(field_evidence,'{__direct_recording_lookup}',?::jsonb)
+					WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`, marker, source.ID, kind, id); err != nil {
+					t.Fatal(err)
+				}
+				ready, err = cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, id)
+				if err != nil || ready {
+					t.Fatalf("recording marker %s: ready=%v err=%v", marker, ready, err)
+				}
+			}
 		})
 	}
 }

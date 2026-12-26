@@ -134,8 +134,7 @@ func fetchRecoveryRecording(
 		return projection, fmt.Errorf("normalize recovery recording %q: %w", id, err)
 	}
 	entity, found := recoveryGraphEntity(graph, "recording", id)
-	_, direct := entity.FieldEvidence[persistence.DirectRecordingLookupEvidence]
-	if !found || !direct {
+	if !found || entity.FieldEvidence[persistence.DirectRecordingLookupEvidence].Authority != 3 {
 		return projection, fmt.Errorf("%w: missing direct recovery recording %q", persistence.ErrMatchingRecordingCardsUnavailable, id)
 	}
 	evidence, err := json.Marshal(entity.FieldEvidence)

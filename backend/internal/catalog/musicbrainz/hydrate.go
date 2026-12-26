@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 
@@ -100,15 +99,9 @@ func (service *Catalog) hydrateRecoveryUniverse(
 	}
 	direct := make(map[string]bool, len(recordingIDs))
 	for _, entity := range layout.ProjectionEntities {
-		if entity.Kind != "recording" {
-			continue
+		if entity.IsDirectRecording() {
+			direct[entity.ProviderKey] = true
 		}
-		var evidence map[string]json.RawMessage
-		if err := json.Unmarshal(entity.FieldEvidence, &evidence); err != nil {
-			return empty, fmt.Errorf("%w: read recovery recording %s evidence: %w",
-				ErrIncomplete, entity.ProviderKey, err)
-		}
-		_, direct[entity.ProviderKey] = evidence[persistence.DirectRecordingLookupEvidence]
 	}
 	missing := make(map[persistence.MatchingCanonicalKey]bool, len(recordings.Missing))
 	for _, key := range recordings.Missing {

@@ -109,7 +109,7 @@ func readMatchingArtistRecordingCards(ctx context.Context, tx bun.IDB, scope Mat
 	present, artists := make(map[string]bool), make(map[string]bool)
 	cards.fetched = make(map[string]time.Time, len(rows))
 	for _, row := range rows {
-		if !matchingDirectRecordingMarker(row.FieldEvidence) || musicbrainz.ValidateLookupPayload("recording", row.ProviderKey, row.Payload) != nil {
+		if musicbrainz.ValidateLookupPayload("recording", row.ProviderKey, row.Payload) != nil {
 			continue
 		}
 		fields, usable, err := canonicalMatchingDirectFields("recording", row.Name, row.Fields, row.FieldEvidence, row.Complete)

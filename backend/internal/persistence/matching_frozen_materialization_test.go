@@ -84,7 +84,7 @@ func TestAcceptedProjectionToMaterializationCreditsFallbackAndExplicitEmpty(t *t
 		{ID: firstTrackID, Medium: 0, Position: 0, RecordingProviderKey: key, RecordingTitle: "first"},
 		{ID: secondTrackID, Medium: 0, Position: 1, RecordingProviderKey: key},
 	}
-	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}, ProjectionEntities: []MatchingProjectionEntity{{Kind: "recording", ProviderKey: key, Name: "recording name", Fields: json.RawMessage(`{"artist-credit":[{"name":"Recording display","joinphrase":" and ","artist":{"id":"artist-c"}}]}`), FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":12},"__direct_recording_lookup":{"authority":3}}`)}}}
+	snapshot := ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}, ProjectionEntities: []MatchingProjectionEntity{{Kind: "recording", ProviderKey: key, Name: "recording name", Fields: json.RawMessage(`{"artist-credit":[{"name":"Recording display","joinphrase":" and ","artist":{"id":"artist-c"}}]}`), FieldEvidence: json.RawMessage(`{"artist-credit":{"authority":3,"fetch_order":12},"__direct_recording_lookup":{"authority":3,"fetch_order":12}}`)}}}
 	assignments := []FrozenTrackAssignment{
 		{ProviderTrackID: firstTrackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 0},
 		{ProviderTrackID: secondTrackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key, Medium: 0, Position: 1},
@@ -173,7 +173,7 @@ func TestAcceptedProjectionToMaterializationPreservesCreditProvenanceAndTitleAut
 		Releases: []catalogdb.MatchingRelease{release},
 		ProjectionEntities: []MatchingProjectionEntity{{
 			Kind: "recording", ProviderKey: key, Name: "Recording.Name", Fields: json.RawMessage(`{"title":"conflicting fields.title","artist-credit":[{"name":"Recording credit","artist":{"id":"recording-artist"}}]}`),
-			FieldEvidence: json.RawMessage(`{"title":{"authority":5,"fetch_order":55},"artist-credit":{"authority":6,"fetch_order":66},"__direct_recording_lookup":{"authority":3}}`),
+			FieldEvidence: json.RawMessage(`{"title":{"authority":5,"fetch_order":55},"artist-credit":{"authority":6,"fetch_order":66},"__direct_recording_lookup":{"authority":3,"fetch_order":66}}`),
 		}},
 	}
 	assignment := FrozenTrackAssignment{ProviderTrackID: trackID, ProviderReleaseID: releaseID, ReleaseKey: "release-a", RecordingKey: key}

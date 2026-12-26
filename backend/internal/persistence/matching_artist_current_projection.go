@@ -84,9 +84,6 @@ func readCurrentMatchingRecordingCards(ctx context.Context, tx bun.IDB, source P
 	present := make(map[string]bool, len(recordings))
 	for i := range recordings {
 		recording := &recordings[i]
-		if !matchingDirectRecordingMarker(recording.FieldEvidence) {
-			continue
-		}
 		fields, usable, err := canonicalMatchingDirectFields("recording", recording.Name, recording.Fields, recording.FieldEvidence, recording.Complete)
 		if err != nil {
 			return nil, nil, err

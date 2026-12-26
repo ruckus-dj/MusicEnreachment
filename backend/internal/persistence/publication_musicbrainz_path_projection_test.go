@@ -86,7 +86,7 @@ func TestMusicBrainzPathProjectionTrackArtistUsesBoundDirectCredit(t *testing.T)
 	context.Recording = &MatchingProjectionEntity{
 		Kind: "recording", ProviderKey: "recording-key",
 		Fields:        json.RawMessage(`{"artist-credit":[{"name":"Track credit","artist":{"id":"` + artist + `"}}]}`),
-		FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{}}`),
+		FieldEvidence: json.RawMessage(`{"artist-credit":{},"__direct_recording_lookup":{"authority":3,"fetch_order":1}}`),
 	}
 	base := map[string]string{"TRACK_PRIMARY_ARTIST": "Old", "TRACK_PRIMARY_ARTIST_MBID": artist}
 	if got := BuildMusicBrainzPublicationPathTokens(&context, base, nil)["TRACK_PRIMARY_ARTIST"]; got != "Track credit" {

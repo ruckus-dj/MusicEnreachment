@@ -115,11 +115,15 @@ func TestMusicBrainzEntityRematchCandidateReservationPostgreSQL(t *testing.T) {
 			}
 			check(false)
 			exec(tc.insert, uuid.New(), provider.ID, id)
+			marker := ""
+			if tc.kind == "recording" {
+				marker = `,"__direct_recording_lookup":{"authority":3,"fetch_order":1}`
+			}
 			exec(`INSERT INTO provider_source_entity
 				(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,fetch_order,complete,content_revision,last_successful_check_at,raw_source)
 				VALUES (?,?,?,?,'Title',?::jsonb,?::jsonb,3,1,true,1,now(),?::jsonb)`,
 				source.ID, provider.ID, tc.kind, id, `{"`+tc.field+`":"Title"}`,
-				`{"name":{"authority":3,"fetch_order":1},"`+tc.field+`":{"authority":3,"fetch_order":1}}`, payload)
+				`{"name":{"authority":3,"fetch_order":1},"`+tc.field+`":{"authority":3,"fetch_order":1}`+marker+`}`, payload)
 			exec(`UPDATE provider_response_cache SET payload=?::jsonb,fetched_at=now(),accepted_generation=1,accepted_payload_sha256=decode(repeat('00',32),'hex'),accepted_configuration_identity=? WHERE provider_source_id=? AND cache_key=?`,
 				payload, source.ConfigurationIdentity, source.ID, tc.kind+"-lookup:"+id)
 			check(true)

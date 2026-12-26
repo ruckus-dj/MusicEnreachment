@@ -391,7 +391,7 @@ func seedProviderTagGenreAuthority(t *testing.T, ctx context.Context, fixture pe
 	}
 	credits := `[{"name":"Artist","joinphrase":"","artist":{"id":"` + artistKey + `"}}]`
 	recordingFields := `{"artist-credit":` + credits + `}`
-	recordingEvidence := `{"artist-credit":{"authority":3},"__direct_recording_lookup":{"authority":3}}`
+	recordingEvidence := `{"artist-credit":{"authority":3},"__direct_recording_lookup":{"authority":3,"fetch_order":2}}`
 	// Strict provider scoping writes recording source entities only from a direct
 	// recording lookup. Release/search refresh no longer materializes this row, so
 	// the fixture must create and mark the projection itself.

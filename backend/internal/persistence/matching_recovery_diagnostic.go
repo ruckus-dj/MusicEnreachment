@@ -91,20 +91,22 @@ func ProjectRecoveryTracks(snapshot *ProviderMatchingSnapshot) error {
 	if err != nil {
 		return err
 	}
-	present := make(map[string]bool)
+	recordings := make(map[string]MatchingProjectionEntity)
 	artists := make(map[string]bool)
 	for i := range snapshot.ProjectionEntities {
 		entity := &snapshot.ProjectionEntities[i]
 		if entity.Kind == "artist" && entity.Name != "" {
 			artists[entity.ProviderKey] = true
 		}
-		if entity.Kind != "recording" || !matchingDirectRecordingMarker(entity.FieldEvidence) {
+		if entity.Kind != "recording" {
 			continue
 		}
 		// Fresh normalized lookups are not merged database rows. There is no
 		// persisted fetch order to validate, and we must not invent one.
 		if snapshot.CanonicalDependencies == nil {
-			present[entity.ProviderKey] = entity.Authority == 3 && entity.Name != ""
+			if entity.Authority == 3 && entity.Name != "" && directRecordingMarker(entity.FieldEvidence) != nil {
+				recordings[entity.ProviderKey] = *entity
+			}
 			continue
 		}
 		fields, usable, err := canonicalMatchingDirectFields(
@@ -115,11 +117,11 @@ func ProjectRecoveryTracks(snapshot *ProviderMatchingSnapshot) error {
 		}
 		if usable {
 			entity.Fields = fields
-			present[entity.ProviderKey] = true
+			recordings[entity.ProviderKey] = *entity
 		}
 	}
 	for _, id := range required {
-		if !present[id] {
+		if _, ok := recordings[id]; !ok {
 			return ErrMatchingRecordingCardsUnavailable
 		}
 	}
@@ -132,7 +134,7 @@ func ProjectRecoveryTracks(snapshot *ProviderMatchingSnapshot) error {
 			}
 		}
 	}
-	applyCanonicalMatchingTrackProjections(snapshot.Releases, snapshot.ProjectionEntities)
+	applyCanonicalTracks(snapshot.Releases, snapshot.ProjectionEntities, recordings)
 	return nil
 }
 

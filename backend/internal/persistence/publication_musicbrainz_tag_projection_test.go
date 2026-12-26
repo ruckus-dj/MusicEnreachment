@@ -90,7 +90,7 @@ func TestMusicBrainzRefreshTagProjectionRecordingISRCIsBound(t *testing.T) {
 	ctx.RecordingBound = true
 	ctx.Recording = &MatchingProjectionEntity{
 		Kind: "recording", ProviderKey: id,
-		Fields: json.RawMessage(`{"isrcs":[]}`), FieldEvidence: json.RawMessage(`{"isrcs":{},"__direct_recording_lookup":{}}`),
+		Fields: json.RawMessage(`{"isrcs":[]}`), FieldEvidence: json.RawMessage(`{"isrcs":{},"__direct_recording_lookup":{"authority":3,"fetch_order":1}}`),
 	}
 	projection, err := BuildMusicBrainzRefreshTagProjection(ctx)
 	if err != nil {
