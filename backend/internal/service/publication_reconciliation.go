@@ -97,8 +97,8 @@ func (service *LibraryPublications) ReconcilePublication(ctx context.Context, gu
 		return fmt.Errorf("reconcile publication: reconciliation context is incomplete")
 	}
 	if facts.HasCurrentPublication {
-		if facts.ProviderDelta != nil {
-			admitted, err := service.reconcileProviderDelta(ctx, facts.ReleaseID, guard, facts.ProviderDelta, facts.MusicBrainz)
+		if facts.LocalReview || facts.ProviderDelta != nil {
+			admitted, err := service.reconcileProviderTags(ctx, guard, facts)
 			if err != nil {
 				return err
 			}

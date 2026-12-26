@@ -51,6 +51,70 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 		input.SourceRepublish != nil {
 		return zero, errors.New("automatic lyrics retry input is not an exclusive source rewrite")
 	}
+	request, err := service.currentLyricsRequest(ctx, capture)
+	if err != nil {
+		return zero, err
+	}
+	request.CatalogMode = domain.ForceRefresh
+	resolved, err := service.lyrics.ResolveWithEnabled(ctx, request, capture.Current.LRCLIBEnabled)
+	if err != nil {
+		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
+	}
+	if publicationLyricsLookupRetryable(resolved.WarningCode) {
+		return zero, errors.New("automatic lyrics retry lookup failed")
+	}
+	prepared := persistence.PublicationPreparedLyrics{
+		Mode: capture.Current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
+		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode, LookupKey: resolved.LookupKey,
+	}
+	if err := prepared.Validate(); err != nil {
+		return zero, fmt.Errorf("validate prepared automatic lyrics: %w", err)
+	}
+	return prepared, nil
+}
+
+func (service *PublicationAssetPreparer) prepareProviderTagLyrics(
+	ctx context.Context, capture *persistence.PublicationAssetPreparation,
+) (persistence.PublicationPreparedLyrics, error) {
+	current := capture.Current
+	keep := persistence.PublicationPreparedLyrics{Source: "none", KeepCurrent: true}
+	if current.KeepLyrics {
+		return keep, nil
+	}
+	request, err := service.currentLyricsRequest(ctx, capture)
+	if err != nil {
+		return persistence.PublicationPreparedLyrics{}, err
+	}
+	if persistence.PublicationLyricsKey(request.Metadata, current.LyricsMode) == current.LyricsLookupKey {
+		return keep, nil
+	}
+	resolved, err := service.lyrics.ResolveWithEnabled(ctx, request, current.LRCLIBEnabled)
+	if err != nil {
+		return persistence.PublicationPreparedLyrics{}, fmt.Errorf("resolve provider tag lyrics: %w", err)
+	}
+	if publicationLyricsLookupRetryable(resolved.WarningCode) {
+		if capture.Guard.RiverAttempt < capture.MaxAttempts {
+			return persistence.PublicationPreparedLyrics{}, errors.New("provider tag lyrics lookup failed")
+		}
+		keep.WarningCode = resolved.WarningCode
+		return keep, nil
+	}
+	return persistence.PublicationPreparedLyrics{
+		Mode: current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
+		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode, LookupKey: resolved.LookupKey,
+	}, nil
+}
+
+// Provider rewrites use the final tags from the capture. Only an explicit
+// retry reads tags from CURRENT and always measures its duration.
+func (service *PublicationAssetPreparer) currentLyricsRequest(
+	ctx context.Context, capture *persistence.PublicationAssetPreparation,
+) (PublicationLyricsResolutionRequest, error) {
+	var zero PublicationLyricsResolutionRequest
+	input := capture.Input
+	if input.Rewrite == nil || service.registry == nil {
+		return zero, errors.New("current lyrics inspection requires a rewrite and settings")
+	}
 	outputRoot, configured, err := service.registry.GetOutputDirectory(ctx)
 	if err != nil {
 		return zero, fmt.Errorf("read publication output directory: %w", err)
@@ -58,14 +122,6 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 	if !configured || !filepath.IsAbs(outputRoot) || filepath.Clean(outputRoot) != outputRoot {
 		return zero, errors.New("publication output directory is unavailable")
 	}
-	toolsRoot, configured, err := service.registry.GetToolsDirectory(ctx)
-	if err != nil {
-		return zero, fmt.Errorf("read publication tools directory: %w", err)
-	}
-	if !configured || !filepath.IsAbs(toolsRoot) || filepath.Clean(toolsRoot) != toolsRoot {
-		return zero, errors.New("publication tools directory is unavailable")
-	}
-
 	commands := newSimplePublicationTrackingRunner(service.commands)
 	tempDir, inspectionPath, err := copyAutomaticLyricsRetryCurrent(ctx, outputRoot, *input.Rewrite)
 	if err != nil {
@@ -79,13 +135,47 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 		}
 	}()
 
-	frozen := input.Tools
+	request := PublicationLyricsResolutionRequest{Metadata: capture.Current.LyricsMatch, LyricsMode: capture.Current.LyricsMode}
+	if input.AutomaticLyricsRetry == nil && request.Metadata.Duration > 0 {
+		return request, nil
+	}
+	duration, err := service.probeCurrentLyricsDuration(ctx, capture, commands, inspectionPath)
+	if err != nil {
+		return zero, err
+	}
+	if input.AutomaticLyricsRetry == nil {
+		request.Metadata.Duration = duration
+		return request, nil
+	}
+	metadataCapture, err := (metadata.Reader{}).Read(ctx, inspectionPath, metadata.ReadRequest{CoverInspection: true})
+	if err != nil {
+		return zero, fmt.Errorf("read current publication metadata: %w", err)
+	}
+	request.SelectedSourceTags, request.Metadata = automaticLyricsRetryLookupInputs(metadataCapture, duration, capture.Current.LyricsMatch)
+	return request, nil
+}
+
+func (service *PublicationAssetPreparer) probeCurrentLyricsDuration(
+	ctx context.Context, capture *persistence.PublicationAssetPreparation, commands *simplePublicationTrackingRunner, inspectionPath string,
+) (float64, error) {
+	if service.commands == nil || !service.platform.Supported() {
+		return 0, errors.New("current lyrics duration probe dependencies are incomplete")
+	}
+	toolsRoot, configured, err := service.registry.GetToolsDirectory(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("read publication tools directory: %w", err)
+	}
+	if !configured || !filepath.IsAbs(toolsRoot) || filepath.Clean(toolsRoot) != toolsRoot {
+		return 0, errors.New("publication tools directory is unavailable")
+	}
+
+	frozen := capture.Input.Tools
 	if len(frozen) != 2 {
-		return zero, errors.New("automatic lyrics retry pinned tools are incomplete")
+		return 0, errors.New("automatic lyrics retry pinned tools are incomplete")
 	}
 	installation, err := service.repository.GetInstallation(ctx, frozen[0].InstallationID)
 	if err != nil {
-		return zero, fmt.Errorf("read automatic lyrics retry tool installation: %w", err)
+		return 0, fmt.Errorf("read automatic lyrics retry tool installation: %w", err)
 	}
 	resolver := &PublicationPinnedToolsResolver{
 		runner: simplePublicationToolCommands{runner: commands}, platform: service.platform,
@@ -101,19 +191,19 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 				sameSimplePublicationInputs(fresh.Input, capture.Input), nil
 		})
 	if err != nil {
-		return zero, fmt.Errorf("verify automatic lyrics retry pinned tools: %w", err)
+		return 0, fmt.Errorf("verify automatic lyrics retry pinned tools: %w", err)
 	}
 	if !valid {
-		return zero, errors.New("automatic lyrics retry pinned tools are unavailable")
+		return 0, errors.New("automatic lyrics retry pinned tools are unavailable")
 	}
 
 	probe, probeErr := commands.Run(ctx, executables.FFprobe,
 		"-v", "error", "-show_entries", "format=duration", "-of", "json", inspectionPath)
 	if !probe.QuiescenceEstablished {
-		return zero, errors.Join(probeErr, errors.New("automatic lyrics retry duration probe quiescence was not established"))
+		return 0, errors.Join(probeErr, errors.New("automatic lyrics retry duration probe quiescence was not established"))
 	}
 	if probeErr != nil {
-		return zero, fmt.Errorf("probe current publication duration: %w", probeErr)
+		return 0, fmt.Errorf("probe current publication duration: %w", probeErr)
 	}
 	var data struct {
 		Format struct {
@@ -121,36 +211,13 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 		} `json:"format"`
 	}
 	if err := json.Unmarshal(probe.Output, &data); err != nil {
-		return zero, fmt.Errorf("decode current publication duration: %w", err)
+		return 0, fmt.Errorf("decode current publication duration: %w", err)
 	}
 	duration, err := strconv.ParseFloat(strings.TrimSpace(data.Format.Duration), 64)
 	if err != nil || duration <= 0 || math.IsNaN(duration) || math.IsInf(duration, 0) {
 		duration = 0
 	}
-
-	metadataCapture, err := (metadata.Reader{}).Read(ctx, inspectionPath, metadata.ReadRequest{CoverInspection: true})
-	if err != nil {
-		return zero, fmt.Errorf("read current publication metadata: %w", err)
-	}
-	lookupTags, lookupMetadata := automaticLyricsRetryLookupInputs(metadataCapture, duration, capture.Current.LyricsMatch)
-	resolved, err := service.lyrics.ResolveWithEnabled(ctx, PublicationLyricsResolutionRequest{
-		SelectedSourceTags: lookupTags, Metadata: lookupMetadata,
-		LyricsMode: capture.Current.LyricsMode, CatalogMode: domain.ForceRefresh,
-	}, capture.Current.LRCLIBEnabled)
-	if err != nil {
-		return zero, fmt.Errorf("resolve current publication lyrics: %w", err)
-	}
-	if publicationLyricsLookupRetryable(resolved.WarningCode) {
-		return zero, errors.New("automatic lyrics retry lookup failed")
-	}
-	prepared := persistence.PublicationPreparedLyrics{
-		Mode: capture.Current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
-		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode, LookupKey: resolved.LookupKey,
-	}
-	if err := prepared.Validate(); err != nil {
-		return zero, fmt.Errorf("validate prepared automatic lyrics: %w", err)
-	}
-	return prepared, nil
+	return duration, nil
 }
 
 // copyAutomaticLyricsRetryCurrent verifies the pinned CURRENT publication

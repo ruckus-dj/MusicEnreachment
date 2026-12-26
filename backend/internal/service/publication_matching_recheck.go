@@ -120,7 +120,17 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		proof.ProtectedKeys = protection.Keys
 		return &persistence.MatchingRecheckPublicationPreparation{NoOp: proof}, nil
 	}
-	return service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, providerContext, patch, protection, desired, nil, nil)
+	return service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, musicBrainzRewriteInput(providerContext, patch, protection, nil), desired, nil)
+}
+
+func musicBrainzRewriteInput(provider *persistence.PublicationProviderTagContext, patch publication.ProviderCanonicalTagProjection,
+	protection persistence.PublicationProviderTagProtection, refresh *persistence.PublicationProviderTagRefresh,
+) persistence.PublicationProviderTagInput {
+	return persistence.PublicationProviderTagInput{
+		Refresh: refresh, ReleaseKey: provider.Release.ProviderKey, TrackKey: provider.Position.ID.String(),
+		ProviderSourceID: provider.Source.ID, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity,
+		AuthorityRevision: provider.Digest, Patch: patch.Tags, Notices: append([]string{}, patch.Notices...), ProtectedKeys: protection.Keys,
+	}
 }
 
 // prepareProviderTagRewrite captures the owned CURRENT bytes once the caller
@@ -130,11 +140,8 @@ func (service *LibraryPublications) prepareProviderTagRewrite(
 	repository matchingRecheckPublicationRepository,
 	planningReader firstPublicationFormatSettings,
 	snapshot *persistence.LibraryPublicationContext,
-	providerContext *persistence.PublicationProviderTagContext,
-	patch publication.ProviderCanonicalTagProjection,
-	protection persistence.PublicationProviderTagProtection,
+	provider persistence.PublicationProviderTagInput,
 	desired map[string][]string,
-	refresh *persistence.PublicationProviderTagRefresh,
 	namespace []persistence.PublicationNamespaceNode,
 ) (*persistence.MatchingRecheckPublicationPreparation, error) {
 	current := snapshot.Current
@@ -225,6 +232,14 @@ func (service *LibraryPublications) prepareProviderTagRewrite(
 	if !commands.quiescent {
 		return nil, errors.New("matching recheck command quiescence is unresolved")
 	}
+	provider.CheckLyrics = true
+	provider.AudioPayloadSHA256 = audioHash
+	provider.Current = persistence.PublicationCurrentWitness{
+		Generation: current.Record.Generation, RelativePath: current.Record.RelativePath,
+		Ownership: cloneFileIdentity(current.Ownership.Identity), AudioFacts: current.Audio.Facts,
+		Assets: current.Assets.Clone(), Tags: cloneTagMap(current.Metadata.Tags),
+		ArtworkInventory: audioUpgradeArtworkWitnesses(artwork.ArtworkInventory()),
+	}
 	input := persistence.PublicationInputs{
 		Version:              persistence.PublicationProviderTagInputsVersion,
 		QualityPolicyVersion: publication.QualityPolicyVersion,
@@ -238,28 +253,7 @@ func (service *LibraryPublications) prepareProviderTagRewrite(
 			Ownership:         cloneFileIdentity(current.Ownership.Identity),
 			AudioFacts:        current.Audio.Facts,
 		},
-		ProviderTags: &persistence.PublicationProviderTagInput{
-			Refresh:    refresh,
-			ReleaseKey: providerContext.Release.ProviderKey,
-			TrackKey:   providerContext.Position.ID.String(),
-			Current: persistence.PublicationCurrentWitness{
-				Generation:       current.Record.Generation,
-				RelativePath:     current.Record.RelativePath,
-				Ownership:        cloneFileIdentity(current.Ownership.Identity),
-				AudioFacts:       current.Audio.Facts,
-				Assets:           current.Assets.Clone(),
-				Tags:             cloneTagMap(current.Metadata.Tags),
-				ArtworkInventory: audioUpgradeArtworkWitnesses(artwork.ArtworkInventory()),
-			},
-			AudioPayloadSHA256:    audioHash,
-			ProviderSourceID:      providerContext.Source.ID,
-			Endpoint:              providerContext.Source.Endpoint,
-			ConfigurationIdentity: providerContext.Source.ConfigurationIdentity,
-			AuthorityRevision:     providerContext.Digest,
-			Patch:                 patch.Tags,
-			Notices:               append([]string{}, patch.Notices...),
-			ProtectedKeys:         protection.Keys,
-		},
+		ProviderTags: &provider,
 	}
 	if err := input.Validate(); err != nil {
 		return nil, fmt.Errorf("validate matching recheck publication inputs: %w", err)

@@ -192,6 +192,13 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		if !exactTarget && !predecessorExempted {
 			for _, claim := range nativeClaims {
 				if claim.NodeKind == "file" && claim.OwnerPositionID != nil && *claim.OwnerPositionID == positionID && !abandonedClaims[claim.CanonicalKey] && canonicalNamespaceParent(claim.CanonicalKey) == parentKey {
+					if comparison {
+						// A reviewed edition may change the filename. Only retain the
+						// exact CURRENT or its stable suffix in the resolved parent.
+						if claim.CanonicalKey != currentCanonicalKey || path.Join(parentPath, path.Base(claim.RelativePath)) != currentPath || !reviewedFilename(base, path.Base(claim.RelativePath), positionID) {
+							continue
+						}
+					}
 					candidate.RelativePath = path.Join(parentCandidate, path.Base(claim.RelativePath))
 					base = path.Base(candidate.RelativePath)
 					break
@@ -202,7 +209,7 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		for _, claim := range nativeClaims {
 			if claim.NodeKind == "file" && claim.OwnerPositionID != nil && *claim.OwnerPositionID == positionID && !abandonedClaims[claim.CanonicalKey] && canonicalNamespaceParent(claim.CanonicalKey) == parentKey {
 				if currentClaimID != nil {
-					if currentCanonicalKey != "" && claim.CanonicalKey == currentCanonicalKey && claim.RelativePath == currentPath && candidate.RelativePath == currentPath {
+					if currentCanonicalKey != "" && claim.CanonicalKey == currentCanonicalKey && claim.RelativePath == currentPath && (candidate.RelativePath == currentPath || !exactTarget && path.Join(parentPath, base) == currentPath) {
 						ownClaim = true
 						break
 					}
@@ -469,4 +476,18 @@ func publicationNamespaceDiskOccupied(ctx context.Context, parent sourcefs.Outpu
 
 func safeNamespaceProbeComponent(name string) bool {
 	return utf8.ValidString(name) && name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\:\x00")
+}
+
+func reviewedFilename(rendered, current string, position uuid.UUID) bool {
+	if rendered == current {
+		return true
+	}
+	ext := path.Ext(rendered)
+	id := strings.ReplaceAll(position.String(), "-", "")
+	for width := 8; width <= len(id); width += 4 {
+		if current == strings.TrimSuffix(rendered, ext)+" ["+id[:width]+"]"+ext {
+			return true
+		}
+	}
+	return false
 }

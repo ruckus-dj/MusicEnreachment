@@ -142,3 +142,46 @@ func TestRenderReconciliationPath(t *testing.T) {
 		})
 	}
 }
+
+func TestPlanReviewedLocalPath(t *testing.T) {
+	root := prepareFirstPublicationRoot(t)
+	position, generation := uuid.MustParse("deadbeef-0000-4000-8000-000000000000"), uuid.New()
+	const current = "Old [deadbeef].flac"
+	for _, file := range []string{current, "New.flac"} {
+		if err := os.WriteFile(filepath.Join(root, file), []byte("owned"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim := persistence.PublicationNamespaceClaim{ID: uuid.New(), CanonicalKey: "current", RelativePath: current, NodeKind: "file", OwnerPositionID: &position}
+	first := &persistence.LibraryFirstPublicationContext{Library: &persistence.LibraryPublicationContext{
+		ReleaseID: uuid.New(), PositionID: position, Current: &persistence.LibraryPublicationCurrent{Record: persistence.TrackPublication{Generation: generation, RelativePath: current}},
+		NamespaceManifest: []persistence.LibraryPublicationNamespaceNode{{Claim: claim, PositionID: &position, Generation: &generation}},
+	}, NamespaceClaims: []persistence.PublicationNamespaceClaim{claim}}
+	for _, title := range []string{"Old", "New"} {
+		refresh := &persistence.PublicationProviderTagRefresh{TargetRelativePath: title + ".flac", PathTemplate: "{TRACK_NAME}.{EXT}", AfterPathTokens: map[string]string{"TRACK_NAME": title}}
+		nodes, err := planReviewedLocalPath(t.Context(), first, root, refresh)
+		if err != nil || reconciliationNamespaceFile(nodes) != title+" [deadbeef].flac" {
+			t.Fatalf("Local path %q: %v, %v", title, nodes, err)
+		}
+	}
+
+	// The pinned directory may have a different native spelling from the rendered one.
+	if err := os.Mkdir(filepath.Join(root, "Pinned"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	scope := "album-scope"
+	parent := persistence.PublicationNamespaceClaim{CanonicalKey: "parent", RelativePath: "Pinned", NodeKind: "directory", DirectoryScopeKey: &scope}
+	claim.CanonicalKey = "parent/current"
+	claim.RelativePath = "Pinned/" + current
+	if err := os.WriteFile(filepath.Join(root, claim.RelativePath), []byte("current"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	candidates := []publication.NamespaceCandidate{
+		{RelativePath: "Rendered", NodeKind: "directory", DirectoryScope: scope, PositionID: position},
+		{RelativePath: "Rendered/Old.flac", NodeKind: "file", PositionID: position},
+	}
+	nodes, err := planPublicationNamespaceWithCurrentExemption(t.Context(), root, position, candidates, []persistence.PublicationNamespaceClaim{parent, claim}, false, true, claim.RelativePath, &claim.ID, nil)
+	if err != nil || reconciliationNamespaceFile(nodes) != claim.RelativePath {
+		t.Fatalf("resolved parent: %v, %v", nodes, err)
+	}
+}

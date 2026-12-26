@@ -132,6 +132,29 @@ func TestPrepareProviderTagsPreservesCurrentAssetsAndAcceptsInstalledRetry(t *te
 	if unchanged, err := os.ReadFile(current); err != nil || !reflect.DeepEqual(unchanged, original) {
 		t.Fatalf("provider preparation changed CURRENT input: %v", err)
 	}
+	local := input.Clone()
+	local.ProviderTags.ProviderSourceID = uuid.Nil
+	local.ProviderTags.Endpoint, local.ProviderTags.ConfigurationIdentity = "", ""
+	local.ProviderTags.Refresh = &persistence.PublicationProviderTagRefresh{LocalEditionID: uuid.New(), TargetRelativePath: "Local/Track.flac", PathTemplate: "{ALBUM_NAME}/{TRACK_NAME}.{EXT}", AfterPathTokens: map[string]string{"ALBUM_NAME": "Local", "TRACK_NAME": "Track"}}
+	local.ProviderTags.CheckLyrics = true
+	local.ProviderTags.Patch["TITLE"] = []string{"Track"}
+	local.ProviderTags.Patch["ALBUM"] = []string{"Local"}
+	local.DesiredTags["TITLE"] = []string{"Track"}
+	local.DesiredTags["ALBUM"] = []string{"Local"}
+	preparation.PreparedLyrics = &persistence.PublicationPreparedLyrics{Source: "none", LookupKey: strings.Repeat("c", 64)}
+	_, candidate, err := prepare(local, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readback, err := (metadata.Reader{}).Read(ctx, candidate, metadata.ReadRequest{CoverInspection: true})
+	if err != nil || len(readback.Tags["LYRICS"]) != 0 || !reflect.DeepEqual(readback.Tags["ARTIST"], tags["ARTIST"]) ||
+		!reflect.DeepEqual(readback.Tags["TITLE"], local.DesiredTags["TITLE"]) || !reflect.DeepEqual(readback.Tags["ALBUM"], local.DesiredTags["ALBUM"]) {
+		t.Fatalf("Local candidate = %v, %v", readback.Tags, err)
+	}
+	if unchanged, err := os.ReadFile(current); err != nil || !reflect.DeepEqual(unchanged, original) {
+		t.Fatal("Local candidate replaced CURRENT before installation")
+	}
+	preparation.PreparedLyrics = nil
 	pathOnly := input.Clone()
 	pathOnly.ProviderTags.Refresh = &persistence.PublicationProviderTagRefresh{
 		TargetRelativePath: "renamed.flac",

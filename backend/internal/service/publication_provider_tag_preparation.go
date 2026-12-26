@@ -42,6 +42,10 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if err := preparation.copyPreparationScratch(ctx, currentPath, privateCurrent); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
+	desired, expectedAssets, err := input.ProviderOutput(preparation.PreparedLyrics)
+	if err != nil {
+		return PublicationSimplePreparationResult{}, err
+	}
 	witness := input.ProviderTags.Current
 	request := metadata.ReadRequest{CoverInspection: true, LimitSourceCover: false}
 	before, err := preparation.MetadataReader.Read(ctx, privateCurrent, request)
@@ -51,11 +55,11 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	// A whole-job retry may read the already installed patch while the DB still
 	// owns the old generation. Only the complete old or complete intended map is
 	// accepted; unrelated physical tag changes cannot be adopted.
-	if !equalTags(before.Tags, witness.Tags) && !equalTags(before.Tags, input.DesiredTags) {
+	if !equalTags(before.Tags, witness.Tags) && !equalTags(before.Tags, desired) {
 		return PublicationSimplePreparationResult{}, errors.New("provider-tag CURRENT metadata changed")
 	}
 	assets, err := ObservePublicationAssets(before)
-	if err != nil || !reflect.DeepEqual(assets, witness.Assets) {
+	if err != nil || !reflect.DeepEqual(assets, witness.Assets) && (!equalTags(before.Tags, desired) || !reflect.DeepEqual(assets, expectedAssets)) {
 		return PublicationSimplePreparationResult{}, errors.New("provider-tag CURRENT assets changed")
 	}
 	artwork, err := metadata.ReadArtworkSnapshot(ctx, privateCurrent)
@@ -75,9 +79,9 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if err := preparation.copyPreparationCandidate(ctx, privateCurrent, outputPath); err != nil {
 		return PublicationSimplePreparationResult{}, err
 	}
-	if input.ProviderTags.Refresh == nil || !equalTags(before.Tags, input.DesiredTags) {
+	if input.ProviderTags.Refresh == nil || !equalTags(before.Tags, desired) {
 		if err := preparation.modifyCandidate(ctx, outputPath, func() error {
-			_, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(input.DesiredTags), nil)
+			_, err := preparation.Metadata.Write(ctx, outputPath, cloneTagMap(desired), nil)
 			return err
 		}); err != nil {
 			return PublicationSimplePreparationResult{}, fmt.Errorf("write provider-tag candidate metadata: %w", err)
@@ -92,11 +96,11 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	if err != nil {
 		return PublicationSimplePreparationResult{}, fmt.Errorf("read provider-tag candidate metadata: %w", err)
 	}
-	if !equalTags(after.Tags, input.DesiredTags) {
+	if !equalTags(after.Tags, desired) {
 		return PublicationSimplePreparationResult{}, errors.New("provider-tag candidate metadata does not match the admitted patch")
 	}
 	afterAssets, err := ObservePublicationAssets(after)
-	if err != nil || !reflect.DeepEqual(afterAssets, witness.Assets) {
+	if err != nil || !reflect.DeepEqual(afterAssets, expectedAssets) {
 		return PublicationSimplePreparationResult{}, errors.New("provider-tag candidate changed CURRENT assets")
 	}
 	afterArtwork, err := metadata.ReadArtworkSnapshot(ctx, outputPath)
@@ -115,9 +119,9 @@ func (preparation PublicationSimplePreparation) PrepareProviderTags(ctx context.
 	}
 	var observed PublicationStageObservation
 	if validator, ok := preparation.Validator.(interface {
-		ValidateProviderTags(context.Context, string, persistence.PublicationInputs) (PublicationStageObservation, error)
+		ValidateProviderTags(context.Context, string, persistence.PublicationInputs, *persistence.PublicationPreparedLyrics) (PublicationStageObservation, error)
 	}); ok {
-		observed, err = validator.ValidateProviderTags(ctx, outputPath, input)
+		observed, err = validator.ValidateProviderTags(ctx, outputPath, input, preparation.PreparedLyrics)
 	} else {
 		observed, err = preparation.Validator.Validate(ctx, outputPath, input)
 	}

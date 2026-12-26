@@ -70,6 +70,11 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 			Mode: capture.Current.LyricsMode, Source: acquisition.Source, Lyrics: acquisition.Lyrics,
 			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode, LookupKey: acquisition.LookupKey,
 		}
+	case input.ProviderTags != nil && input.ProviderTags.CheckLyrics:
+		result, err = service.prepareProviderTagLyrics(ctx, capture)
+		if err != nil {
+			return fmt.Errorf("prepare provider tag lyrics: %w", err)
+		}
 	case input.AutomaticLyricsRetry != nil:
 		result, err = service.prepareAutomaticLyricsRetry(ctx, capture)
 		if err != nil {

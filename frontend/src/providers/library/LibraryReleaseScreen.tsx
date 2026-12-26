@@ -201,6 +201,7 @@ export function useProductionLibraryReleaseModel(
         throw errorMessage(response.data, response.status);
       const bound = (response.data.editions ?? []).filter(
         ({ code, provider_release_id }) =>
+          code === "local" ||
           code === "musicbrainz" ||
           provider_release_id === response.data.selected_provider_release_id,
       );

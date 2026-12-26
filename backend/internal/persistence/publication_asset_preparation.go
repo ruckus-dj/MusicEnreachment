@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -38,6 +40,7 @@ var ErrPublicationAssetInputsChanged = errors.New("publication asset inputs chan
 // Source "none" settles absence; another source carries exact text
 // and the digest of those exact bytes.
 type PublicationPreparedLyrics struct {
+	KeepCurrent bool   `json:"keep_current,omitempty"`
 	Mode        string `json:"mode,omitempty"`
 	Source      string `json:"source"`
 	Lyrics      string `json:"lyrics"`
@@ -50,6 +53,9 @@ type PublicationPreparedLyrics struct {
 // Validate enforces source provenance, the bounded LRC envelope, and an exact
 // digest without normalizing lyric bytes.
 func (prepared PublicationPreparedLyrics) Validate() error {
+	if prepared.KeepCurrent && (prepared.Source != "none" || prepared.LookupKey != "") {
+		return errors.New("retained lyrics cannot claim a new lookup")
+	}
 	if !validLyricsLookupKey(prepared.LookupKey, prepared.Source, prepared.WarningCode) {
 		return errors.New("prepared lyrics lookup key is invalid")
 	}
@@ -89,17 +95,21 @@ func (prepared PublicationPreparedLyrics) Validate() error {
 // PublicationAssetPreparation is the read-only preflight capture for one
 // running asset job. It never retains database locks or transport state.
 type PublicationAssetPreparation struct {
-	Input   PublicationInputs
-	Guard   PublicationDeliveryGuard
-	Current PublicationAssetCurrentInput
+	MaxAttempts int
+	Input       PublicationInputs
+	Guard       PublicationDeliveryGuard
+	Current     PublicationAssetCurrentInput
 }
 
 type PublicationAssetCurrentInput struct {
-	InitialLyrics *PublicationInitialLyricsInput
-	Metadata      *PublicationAnalysedMetadata
-	LyricsMatch   lrclib.Metadata
-	LRCLIBEnabled bool
-	LyricsMode    string
+	KeepLyrics      bool
+	LyricsLookupKey string
+	LyricsRevision  int64
+	InitialLyrics   *PublicationInitialLyricsInput
+	Metadata        *PublicationAnalysedMetadata
+	LyricsMatch     lrclib.Metadata
+	LRCLIBEnabled   bool
+	LyricsMode      string
 }
 
 // PublicationFirstLyricsInputDigest binds preflight to the resolver inputs.
@@ -107,6 +117,9 @@ type PublicationAssetCurrentInput struct {
 func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) string {
 	audio := PublicationAudioInput{AnalysedMetadata: current.Metadata, LyricsMatch: current.LyricsMatch}
 	input := struct {
+		Keep      bool   `json:",omitempty"`
+		Key       string `json:",omitempty"`
+		Revision  int64  `json:",omitempty"`
 		Initial   *PublicationInitialLyricsInput
 		Lookup    lrclib.Metadata
 		Enabled   bool
@@ -114,6 +127,7 @@ func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) str
 		Embedded  string
 		Ambiguous bool
 	}{
+		Keep: current.KeepLyrics, Key: current.LyricsLookupKey, Revision: current.LyricsRevision,
 		Lookup:  audio.LyricsLookupMetadata(),
 		Enabled: current.LRCLIBEnabled,
 		Mode:    current.LyricsMode,
@@ -174,10 +188,10 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 		return nil, nil
 	}
 	var kind, queue, state string
-	var attemptNumber int
+	var attemptNumber, maxAttempts int
 	var attemptedAt *time.Time
-	if err := tx.NewRaw(`SELECT kind,queue,state,attempt,attempted_at FROM river_job WHERE id=? AND args=jsonb_build_object('operation_id',?::text)`, jobID, operationID.String()).
-		Scan(ctx, &kind, &queue, &state, &attemptNumber, &attemptedAt); err != nil {
+	if err := tx.NewRaw(`SELECT kind,queue,state,attempt,attempted_at,max_attempts FROM river_job WHERE id=? AND args=jsonb_build_object('operation_id',?::text)`, jobID, operationID.String()).
+		Scan(ctx, &kind, &queue, &state, &attemptNumber, &attemptedAt, &maxAttempts); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -196,7 +210,7 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 		return nil, fmt.Errorf("read publication asset inputs: %w", err)
 	}
 	return &PublicationAssetPreparation{
-		Input: input, Current: current,
+		Input: input, Current: current, MaxAttempts: maxAttempts,
 		Guard: PublicationDeliveryGuard{
 			OperationID: operationID, ApplicationAttempt: operation.Attempt,
 			RiverJobID: jobID, RiverAttempt: riverAttempt, RiverAttemptedAt: expectedAttemptedAt,
@@ -232,6 +246,27 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	desired, ok := decodePublicationLyricsAuthority(raw)
 	if !ok {
 		return current, ErrPublicationAssetPreparationConflict
+	}
+	if input.checkProviderLyrics() {
+		current.LyricsRevision = revision
+		var prior []byte
+		if err := tx.NewRaw(`SELECT initial_lyrics FROM track_publication WHERE position_id=? AND epoch=? AND generation=?`, attempt.PositionID, attempt.Epoch, input.Rewrite.CurrentGeneration).Scan(ctx, &prior); err != nil {
+			return current, err
+		}
+		var projection PublicationInitialLyricsProjection
+		if len(prior) > 0 && string(prior) != "null" && (decodeStrictJSON(prior, &projection) != nil || !validPublicationInitialLyricsProjection(projection, input.Rewrite.CurrentGeneration)) {
+			return current, ErrPublicationAssetPreparationConflict
+		}
+		current.LyricsLookupKey = projection.LookupKey
+		current.KeepLyrics = !enabled || projection.Source == "manual" || projection.Source == "source" ||
+			desired != nil && (desired.Authority == librarymetadata.AuthorityManual || desired.Provenance.Kind == librarymetadata.ProvenanceManual || desired.State == librarymetadata.StateExplicitEmpty)
+		if current.LyricsLookupKey == "" && projection.ResolutionWarningCode == "" && sameLyricsTags(input.DesiredTags, input.ProviderTags.Current.Tags) {
+			// Legacy output without a provider answer must not start a search on a genre-only edit.
+			current.KeepLyrics = true
+		}
+		if current.KeepLyrics {
+			return current, nil
+		}
 	}
 	if retry := input.AutomaticLyricsRetry; retry != nil {
 		if revision != retry.ExpectedMetadataRevision ||
@@ -269,6 +304,10 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 			if err != nil {
 				return current, err
 			}
+		}
+		if input.checkProviderLyrics() {
+			current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, current.LyricsMatch.Duration, lyricsArtistVariants(snapshot.Tags.Position.Artist))
+
 		}
 	}
 	if input.InitialLyrics == nil {
@@ -378,12 +417,16 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: %w", err)
 		}
-		if input.IntentKind != attempt.IntentKind || (input.InitialLyrics == nil && input.AutomaticLyricsRetry == nil) {
+		if input.IntentKind != attempt.IntentKind || !publicationInputsRequireAssetPreparation(input) || prepared.KeepCurrent && !input.checkProviderLyrics() {
 			return ErrPublicationAssetPreparationConflict
 		}
 		current, err := readPublicationAssetCurrentInput(ctx, tx, attempt, input)
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
+		}
+		if input.checkProviderLyrics() && (current.KeepLyrics && !prepared.KeepCurrent || prepared.Source != "none" && prepared.Source != "lrclib" ||
+			!prepared.KeepCurrent && current.LyricsMatch.Duration > 0 && prepared.LookupKey != "" && prepared.LookupKey != PublicationLyricsKey(current.LyricsMatch, current.LyricsMode)) {
+			return ErrPublicationAssetInputsChanged
 		}
 		prepared.InputDigest = PublicationFirstLyricsInputDigest(current)
 		if prepared.InputDigest != PublicationFirstLyricsInputDigest(observed) ||
@@ -474,8 +517,12 @@ func validatePublicationAssetGuard(guard PublicationDeliveryGuard) error {
 	return nil
 }
 
+func (input PublicationInputs) checkProviderLyrics() bool {
+	return input.ProviderTags != nil && input.ProviderTags.CheckLyrics
+}
+
 func publicationInputsRequireAssetPreparation(input PublicationInputs) bool {
-	return input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil
+	return input.InitialLyrics != nil || input.AutomaticLyricsRetry != nil || input.checkProviderLyrics()
 }
 
 func publicationSourceHoldMatchesFrozenAudio(hold PublicationSourceHold, audio PublicationAudioInput) bool {
@@ -491,6 +538,9 @@ func publicationSourceHoldMatchesFrozenAudio(hold PublicationSourceHold, audio P
 // contracts are handled elsewhere and do not gate delivery by themselves.
 func publicationAttemptNeedsPreparedLyrics(raw json.RawMessage) bool {
 	var envelope struct {
+		ProviderTags struct {
+			CheckLyrics bool `json:"check_lyrics"`
+		} `json:"provider_tags"`
 		InitialLyrics        json.RawMessage `json:"initial_lyrics"`
 		AutomaticLyricsRetry json.RawMessage `json:"automatic_lyrics_retry"`
 	}
@@ -500,11 +550,20 @@ func publicationAttemptNeedsPreparedLyrics(raw json.RawMessage) bool {
 	hasValue := func(value json.RawMessage) bool {
 		return len(value) != 0 && string(value) != "null"
 	}
-	return hasValue(envelope.InitialLyrics) || hasValue(envelope.AutomaticLyricsRetry)
+	return envelope.ProviderTags.CheckLyrics || hasValue(envelope.InitialLyrics) || hasValue(envelope.AutomaticLyricsRetry)
 }
 
 // publicationAttemptReadyForTrackDelivery enforces the durable preflight
 // receipt for every frozen contract that asks for an automatic lyrics decision.
 func publicationAttemptReadyForTrackDelivery(attempt *TrackPublicationAttempt) bool {
 	return attempt.PreparedLyrics != nil || !publicationAttemptNeedsPreparedLyrics(attempt.FrozenInputs)
+}
+
+func sameLyricsTags(a, b map[string][]string) bool {
+	for _, key := range []string{"TITLE", "ARTIST", "ALBUM"} {
+		if !slices.Equal(a[key], b[key]) {
+			return false
+		}
+	}
+	return true
 }

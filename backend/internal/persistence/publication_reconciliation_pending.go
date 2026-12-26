@@ -37,7 +37,7 @@ const publicationRefreshSupersedingDemand = `EXISTS (
 	AND to_jsonb(d.generation) > ` + publicationRefreshObservedGeneration + `
 	AND d.generation <= r.requested_generation
 	AND (d.scope IN ` + publicationAudioReconciliationScopes + `
-		OR d.scope IN ('` + musicbrainzMetadataReconciliationScope + `','` + providerRefreshReconciliationScope + `')))`
+		OR d.scope IN ('` + localReviewScope + `','` + musicbrainzMetadataReconciliationScope + `','` + providerRefreshReconciliationScope + `')))`
 
 // Latent-only demand can run once this epoch has CURRENT. Ordinary demand can
 // still be acknowledged if its visible first attempt was abandoned.

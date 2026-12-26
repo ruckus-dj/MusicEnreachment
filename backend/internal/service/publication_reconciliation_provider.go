@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
-	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 type reconciliationProviderRepository interface {
@@ -22,13 +21,10 @@ type reconciliationProviderRepository interface {
 	AdmitPublicationProviderTagsFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PendingPublicationUpdate, persistence.RiverInserter) (uuid.UUID, error)
 }
 
-func (service *LibraryPublications) reconcileProviderDelta(
-	ctx context.Context,
-	releaseID uuid.UUID,
-	guard persistence.PendingPublicationUpdate,
-	delta *persistence.PublicationMusicBrainzDelta,
-	config settings.MusicBrainzConfig,
+func (service *LibraryPublications) reconcileProviderTags(
+	ctx context.Context, guard persistence.PendingPublicationUpdate, facts *persistence.PublicationReconciliationSnapshot,
 ) (bool, error) {
+	releaseID, delta, config := facts.ReleaseID, facts.ProviderDelta, facts.MusicBrainz
 	repository, ok := service.repository.(reconciliationProviderRepository)
 	if !ok || service.coordinator == nil {
 		return false, errors.New("provider reconciliation dependencies are unavailable")
@@ -48,6 +44,41 @@ func (service *LibraryPublications) reconcileProviderDelta(
 		return false, err
 	}
 	defer unlock()
+	if facts.LocalReview {
+		first, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, guard.PositionID)
+		if err != nil {
+			return false, err
+		}
+		if first == nil || first.Library == nil || first.Library.ActiveEpoch != guard.OutputEpoch ||
+			first.Library.ActiveAttempt != nil || first.Library.Current == nil {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
+		runtime, err := planningReader.ReadPublicationPlanningSettings(ctx)
+		if err != nil {
+			return false, err
+		}
+		provider, desired, err := persistence.LocalReviewTagInput(first, runtime.PublicationPathTemplate)
+		if err != nil {
+			return false, err
+		}
+		current := first.Library.Current.Record.RelativePath
+		nodes, err := planReviewedLocalPath(ctx, first, runtime.OutputDirectory, provider.Refresh)
+		if err != nil {
+			return false, err
+		}
+		provider.Refresh.TargetRelativePath = reconciliationNamespaceFile(nodes)
+		if provider.Refresh.TargetRelativePath == current {
+			if len(provider.Patch) == 0 {
+				return false, nil
+			}
+			nodes = nil
+		}
+		var plan *persistence.PublicationNamespacePlan
+		if len(nodes) != 0 {
+			plan = persistence.CapturePublicationNamespacePlan(nodes, first.NamespaceClaims)
+		}
+		return service.admitReconciledTags(ctx, repository, planningReader, first.Library, guard, provider, desired, nodes, plan)
+	}
 	snapshot, err := repository.ReadLibraryPublicationContext(ctx, releaseID, guard.PositionID)
 	if err != nil {
 		return false, err
@@ -118,9 +149,6 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if reflect.DeepEqual(desired, snapshot.Current.Metadata.Tags) && target == snapshot.Current.Record.RelativePath {
 		return false, nil
 	}
-	if service.commands == nil || service.river == nil {
-		return false, errors.New("provider reconciliation admission dependencies are unavailable")
-	}
 	genreArtistDigest, err := provider.RefreshGenreArtistDigest(patch)
 	if err != nil {
 		return false, err
@@ -133,8 +161,19 @@ func (service *LibraryPublications) reconcileProviderDelta(
 	if target != snapshot.Current.Record.RelativePath {
 		refresh.AfterPathTokens = delta.AfterPathTokens
 	}
-	prepared, err := service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, provider, projection, protection, desired,
-		refresh, namespace)
+	return service.admitReconciledTags(ctx, repository, planningReader, snapshot, guard,
+		musicBrainzRewriteInput(provider, projection, protection, refresh), desired, namespace, namespacePlan)
+}
+
+func (service *LibraryPublications) admitReconciledTags(ctx context.Context, repository reconciliationProviderRepository,
+	planningReader firstPublicationFormatSettings, snapshot *persistence.LibraryPublicationContext, guard persistence.PendingPublicationUpdate,
+	provider persistence.PublicationProviderTagInput, desired map[string][]string, namespace []persistence.PublicationNamespaceNode,
+	namespacePlan *persistence.PublicationNamespacePlan,
+) (bool, error) {
+	if service.commands == nil || service.river == nil {
+		return false, errors.New("provider reconciliation admission dependencies are unavailable")
+	}
+	prepared, err := service.prepareProviderTagRewrite(ctx, repository, planningReader, snapshot, provider, desired, namespace)
 	if err != nil {
 		return false, err
 	}
@@ -150,6 +189,21 @@ func (service *LibraryPublications) reconcileProviderDelta(
 		return false, persistence.ErrPublicationAdmissionConflict
 	}
 	return true, nil
+}
+
+func planReviewedLocalPath(ctx context.Context, first *persistence.LibraryFirstPublicationContext, root string, refresh *persistence.PublicationProviderTagRefresh) ([]persistence.PublicationNamespaceNode, error) {
+	snapshot := first.Library
+	current := snapshot.Current.Record.RelativePath
+	claim := currentPublicationNamespaceClaim(snapshot, current)
+	if claim == uuid.Nil {
+		return nil, persistence.ErrPublicationAdmissionConflict
+	}
+	target := refresh.TargetRelativePath
+	candidates, err := firstPublicationNamespaceCandidatesFromTokens(refresh.AfterPathTokens, refresh.PathTemplate, strings.Split(target, "/"), snapshot.ReleaseID, snapshot.PositionID)
+	if err != nil {
+		return nil, err
+	}
+	return planPublicationNamespaceWithCurrentExemption(ctx, root, snapshot.PositionID, candidates, first.NamespaceClaims, false, true, current, &claim, nil)
 }
 
 func planReconciliationProviderPath(

@@ -3,10 +3,28 @@ package publication
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
+
+// EditionTagPatch replaces managed metadata on an explicit edition choice.
+// An absent value clears the old edition's tag. Assets are independent.
+func EditionTagPatch(current, projected map[string][]string) map[string][]string {
+	patch := make(map[string][]string)
+	for key, values := range projected {
+		if validProviderTagKey(key) && !slices.Equal(values, current[key]) {
+			patch[key] = append([]string{}, values...)
+		}
+	}
+	for key, values := range current {
+		if _, ok := projected[key]; !ok && len(values) > 0 && validProviderTagKey(key) {
+			patch[key] = []string{}
+		}
+	}
+	return patch
+}
 
 // ApplyProviderTagPatch projects only explicit provider values onto current
 // normalized tags. It does not establish provider authority; callers must pass

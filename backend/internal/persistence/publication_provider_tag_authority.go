@@ -165,5 +165,8 @@ func checkProviderTagDeliveryAuthority(ctx context.Context, tx bun.Tx, guard Pub
 		// proves settlement of the exact native rename already performed.
 		return nil
 	}
+	if input.ProviderTags.localReview() {
+		return checkLocalReviewAuthority(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, guard.Epoch, input, false)
+	}
 	return checkPublicationProviderTagAuthority(ctx, tx, selector.ReleaseID, guard.ExpectedPositionID, input)
 }

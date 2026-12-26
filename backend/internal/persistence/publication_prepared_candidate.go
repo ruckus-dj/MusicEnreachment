@@ -272,7 +272,7 @@ func (repository *SetupManagerRepository) CommitPublicationPreparedCandidate(
 			if err := tx.NewSelect().Model(&publication).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {
 				return err
 			}
-			if !providerTagResultCurrent(publication, candidate.Result.Observation, input) {
+			if !providerTagResultCurrent(publication, candidate.Result.Observation, input, attempt.PreparedLyrics) {
 				return fmt.Errorf("commit publication prepared candidate: provider refresh changed preserved content: %w", ErrPublicationAdmissionConflict)
 			}
 		}
@@ -433,6 +433,21 @@ func checkPreparedPublicationCandidateAuthority(ctx context.Context, tx bun.Tx, 
 	if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		if !publicationPreparedCandidateInput(attempt, input) {
 			return false, nil
+		}
+		if !settling && input.checkProviderLyrics() {
+			fresh, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
+			if err != nil || !fresh {
+				return false, err
+			}
+		}
+		if input.ProviderTags.localReview() {
+			// Start may reselect tools, but cannot adopt a newer Local request
+			// or change its destination, projection or CURRENT evidence.
+			admitted, err := DecodePublicationInputs(attempt.FrozenInputs)
+			if err != nil || attempt.ExecutionStart == nil ||
+				!sameJSONValue(mustPublicationJSON(admitted.ProviderTags), mustPublicationJSON(input.ProviderTags)) {
+				return false, ErrPublicationAdmissionConflict
+			}
 		}
 		var current TrackPublication
 		if err := tx.NewSelect().Model(&current).Where("position_id=?", attempt.PositionID).Scan(ctx); err != nil {

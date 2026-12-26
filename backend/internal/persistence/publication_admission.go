@@ -291,6 +291,10 @@ func (repository *SetupManagerRepository) AdmitPublicationWithProviderTags(ctx c
 	if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil {
 		return uuid.Nil, ErrPublicationAdmissionConflict
 	}
+	// Local is projected under the album and reconciliation locks below.
+	if input.ProviderTags.localReview() {
+		return repository.admitPreparedPublication(ctx, request, input, client)
+	}
 	// Read binding, projection and manual protection at one point in time.
 	// The admission write still proves CURRENT, path and pending generation.
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
@@ -315,6 +319,14 @@ func (request *PublicationAdmission) prepareProviderTagAdmission(client RiverIns
 	if refresh := input.ProviderTags.Refresh; refresh != nil {
 		if request.reconciliationGuard == nil || !matchesMusicBrainzRefreshDestination(request.NamespaceManifest, refresh.TargetRelativePath) {
 			return PublicationInputs{}, fmt.Errorf("admit provider tag publication: refresh requires its guarded destination: %w", ErrPublicationAdmissionConflict)
+		}
+		if input.ProviderTags.localReview() {
+			if refresh.ObservedGeneration != 0 && refresh.ObservedGeneration != request.reconciliationGuard.ObservedGeneration {
+				return PublicationInputs{}, ErrPublicationAdmissionConflict
+			}
+			if refresh.TargetRelativePath != input.Rewrite.RelativePath && request.NamespacePlan == nil {
+				return PublicationInputs{}, fmt.Errorf("admit Local review: move requires a namespace plan: %w", ErrPublicationAdmissionConflict)
+			}
 		}
 	}
 	request.validatedProviderTags = true
@@ -403,8 +415,10 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 				return uuid.Nil, err
 			}
 		}
-		if err := validateMusicBrainzRefreshPathTemplateTx(ctx, tx, input); err != nil {
-			return uuid.Nil, err
+		if !input.ProviderTags.localReview() {
+			if err := validateMusicBrainzRefreshPathTemplateTx(ctx, tx, input); err != nil {
+				return uuid.Nil, err
+			}
 		}
 	}
 	if request.ToolsReadRequired {
@@ -592,10 +606,14 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 			return uuid.Nil, fmt.Errorf("admit publication: pending update is stale: %w", ErrPublicationAdmissionConflict)
 		}
 		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
-			if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, *guard, input); err != nil {
+			input.ProviderTags.Refresh.ObservedGeneration = guard.ObservedGeneration
+			if input.ProviderTags.localReview() {
+				if err := checkLocalReviewAuthority(ctx, tx, releaseID, position, epoch, input, true); err != nil {
+					return uuid.Nil, err
+				}
+			} else if err := validateMusicBrainzDeltaAdmissionTx(ctx, tx, *guard, input); err != nil {
 				return uuid.Nil, err
 			}
-			input.ProviderTags.Refresh.ObservedGeneration = guard.ObservedGeneration
 		}
 	}
 	if request.validatedAudioUpgrade && request.matchingReceiptAudioUpgrade == nil {

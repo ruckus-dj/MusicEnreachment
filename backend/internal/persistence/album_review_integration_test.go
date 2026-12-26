@@ -8,6 +8,10 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -54,6 +58,37 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := f.repo.ConfirmAlbumReview(ctx, f.release, old.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("stale confirmation = %v", err)
 	}
+	if _, err := base.db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=content_revision+1
+ WHERE provider_source_id=? AND entity_kind='artist'`, f.source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, beforeRefresh.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("confirmation after artist revision = %v", err)
+	}
+	recording := pendingGraphAuthorityGraph(t).Tracks[0].RecordingProviderKey
+	unrelated := uuid.NewString()
+	for _, key := range []string{recording, unrelated} {
+		if _, err := base.db.ExecContext(ctx, `INSERT INTO provider_source_entity
+ (provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order,content_revision,last_successful_check_at)
+ VALUES (?,?,'recording',?,3,1,1,now())
+ ON CONFLICT (provider_source_id,entity_kind,provider_key) DO UPDATE SET content_revision=1,last_successful_check_at=now()`, f.source.ID, f.source.ProviderID, key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	priorRecording := readReview()
+	for _, key := range []string{unrelated, recording} {
+		if _, err := base.db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=content_revision+1
+ WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`, f.source.ID, key); err != nil {
+			t.Fatal(err)
+		}
+		if same := priorRecording.Token == readReview().Token; same != (key == unrelated) {
+			t.Fatalf("revision fence for %s: unchanged=%v", key, same)
+		}
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, priorRecording.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("stale recording confirmation = %v", err)
+	}
+	beforeRefresh = readReview()
 	const latest = "Latest album title"
 	refreshBoundPublicationProvider(t, ctx, f, "Intermediate album title")
 	refreshBoundPublicationProvider(t, ctx, f, latest)
@@ -125,8 +160,49 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := f.repo.ConfirmAlbumReview(ctx, f.release, record().Token, edition); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("confirmation with a missing pinned track = %v", err)
 	}
+	// Let the album choice replace MusicBrainz without a position override.
+	if err := repo.SetMetadataEdition(ctx, f.release, f.position, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	localEdition := bindAlbumReviewLocalEdition(t, f)
+	localChoice := readReview()
+	if err := repo.ConfirmAlbumReview(ctx, f.release, localChoice.Token, localEdition); err != nil {
+		t.Fatal(err)
+	}
+	localPending, err := repo.ReadPendingPublicationUpdate(ctx, base.guard.Epoch, f.position)
+	if err != nil || localPending == nil || localPending.ObservedGeneration <= pending.ObservedGeneration {
+		t.Fatalf("pending update after switching to Local = %+v, %v", localPending, err)
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, localChoice.Token, localEdition); err != nil {
+		t.Fatal(err)
+	}
+	// The snapshot masks MusicBrainz deltas during Local review. Check storage too.
+	var localOnly bool
+	if err := base.db.NewRaw(`SELECT r.requested_generation,
+		bool_or(d.scope=? AND d.generation=r.requested_generation)
+		AND bool_and(d.provider_delta IS NULL AND d.scope<>?)
+		FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
+		JOIN metadata_edition e ON e.release_id=? AND e.position_id IS NULL AND e.pinned AND e.provider_release_id=?
+		WHERE r.output_epoch=? AND r.position_id=? GROUP BY r.requested_generation`,
+		localReviewScope, musicbrainzMetadataReconciliationScope, f.release, localEdition, base.guard.Epoch, f.position).
+		Scan(ctx, &requested, &localOnly); err != nil || !localOnly || requested != localPending.ObservedGeneration {
+		t.Fatalf("Local retry generation = %d, want %d, Local without delta = %v, %v", requested, localPending.ObservedGeneration, localOnly, err)
+	}
+	snapshot, err = repo.ReadPublicationReconciliationSnapshot(ctx, *localPending)
+	if err != nil || snapshot == nil || !snapshot.LocalReview || snapshot.ProviderDelta != nil {
+		t.Fatalf("Local review snapshot = %+v, %v", snapshot, err)
+	}
+	// A subsequent selection must not leave the old Local request in front of MusicBrainz work.
+	if err := repo.SetMetadataEdition(ctx, f.release, uuid.Nil, edition); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = repo.ReadPublicationReconciliationSnapshot(ctx, *localPending)
+	if err != nil || snapshot == nil || snapshot.LocalReview {
+		t.Fatalf("superseded Local review = %+v, %v", snapshot, err)
+	}
 	// A second affected CURRENT must extend the review, even when both
 	// positions use the same local track and the same audio.
+	prior := record()
 	second := addObservedReconciliationPositions(t, base, 1)[0]
 	var sibling TrackPublication
 	if err := base.db.NewSelect().Model(&sibling).Where("position_id=?", f.position).Scan(ctx); err != nil {
@@ -136,7 +212,6 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if _, err := base.db.NewInsert().Model(&sibling).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	prior := readReview()
 	var expanded *AlbumReview
 	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := recordAlbumReview(ctx, tx, f.release, "track_missing", second); err != nil {
@@ -151,4 +226,36 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmAlbumReview(ctx, f.release, prior.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("confirmation after a second affected position = %v", err)
 	}
+}
+
+func bindAlbumReviewLocalEdition(t *testing.T, f pendingGraphFixture) uuid.UUID {
+	t.Helper()
+	ctx, db := t.Context(), f.f.db
+	native := NewLocalProviderRepository(db, local.NewRepository(db), mbprovider.NewRecordingRepository(db, CatalogMusicBrainzSource))
+	position := uuid.New()
+	var artist, release uuid.UUID
+	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		artist, err = native.Save(ctx, tx, LocalProviderItem{Kind: "artist", Name: "Local artist"}, true)
+		if err != nil {
+			return err
+		}
+		credits := []catalogdb.Credit{{ArtistID: artist, Name: "Local artist"}}
+		recording, err := native.Save(ctx, tx, LocalProviderItem{Kind: "recording", Title: "Local track", Credits: credits}, true)
+		if err != nil {
+			return err
+		}
+		release, err = native.Save(ctx, tx, LocalProviderItem{
+			Kind: "release", Title: "Local album", Credits: credits,
+			Tracks: []LocalProviderTrack{{ID: position, RecordingID: recording}},
+		}, true)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(testpostgres.BindingSQL("artist", `SELECT ?,?,artist_id,'manual',NULL FROM release_artist WHERE release_id=? AND position=0`), localProviderID, artist, f.release)
+	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, release, f.release)
+	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`), localProviderID, position, f.position)
+	return release
 }

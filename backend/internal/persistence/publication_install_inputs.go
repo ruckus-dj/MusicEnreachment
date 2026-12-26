@@ -11,9 +11,18 @@ import (
 // and unrelated sources create more work; they do not revoke this permit.
 // In particular, a pending cover draft is not a new selected cover.
 func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (string, error) {
+	if input.checkProviderLyrics() {
+		ok, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
+		if err != nil {
+			return "", err
+		}
+		if !ok {
+			return "", ErrPublicationAdmissionConflict
+		}
+	}
 	audio := input.Audio
 	cover := input.ManualCover != nil || audio != nil && input.AudioUpgrade == nil
-	lyrics := input.InitialLyrics != nil || input.ManualLyrics != nil || input.AutomaticLyricsRetry != nil || input.SourceRepublish != nil
+	lyrics := input.checkProviderLyrics() || input.InitialLyrics != nil || input.ManualLyrics != nil || input.AutomaticLyricsRetry != nil || input.SourceRepublish != nil
 	var witness string
 	err := tx.NewRaw(`SELECT jsonb_build_array(
 		p.release_id,p.track_id,

@@ -124,3 +124,27 @@ func TestFirstLyricsSelectsExactStoredVariant(t *testing.T) {
 		t.Fatal("accepted wrong plain digest")
 	}
 }
+
+func TestProviderLyricsReceipt(t *testing.T) {
+	input := PublicationInputs{ProviderTags: &PublicationProviderTagInput{CheckLyrics: true}, DesiredTags: map[string][]string{"TITLE": {"New"}, "LYRICS": {"old"}}}
+	if _, _, err := input.ProviderOutput(nil); err == nil {
+		t.Fatal("missing preflight receipt accepted")
+	}
+	before := PublicationAssetCurrentInput{LyricsMode: "any", LRCLIBEnabled: true, LyricsMatch: lrclib.Metadata{Title: "New", Artist: "Artist", Album: "Record", Duration: 180}}
+	receipt := PublicationPreparedLyrics{Source: "lrclib", Lyrics: "new lyrics", SHA256: testAssetDigest("new lyrics"), Mode: before.LyricsMode,
+		LookupKey: PublicationLyricsKey(before.LyricsMatch, before.LyricsMode), InputDigest: PublicationFirstLyricsInputDigest(before)}
+	tags, assets, err := input.ProviderOutput(&receipt)
+	if err != nil || len(tags["LYRICS"]) != 1 || tags["LYRICS"][0] != receipt.Lyrics || assets.Lyrics.SHA256 != receipt.SHA256 || input.DesiredTags["LYRICS"][0] != "old" {
+		t.Fatalf("new lyrics = %v, %v, %v", tags, assets, err)
+	}
+	after := before
+	after.LyricsMatch.Album = "Other"
+	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest {
+		t.Fatal("late lyrics still current")
+	}
+	after = before
+	after.KeepLyrics = true
+	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest {
+		t.Fatal("manual authority did not revoke acquisition")
+	}
+}

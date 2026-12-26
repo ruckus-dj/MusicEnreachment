@@ -14,14 +14,15 @@ import (
 // PublicationProviderTagInput freezes provider authority for a source-free
 // CURRENT metadata rewrite.
 type PublicationProviderTagInput struct {
+	CheckLyrics           bool                           `json:"check_lyrics,omitempty"`
 	Current               PublicationCurrentWitness      `json:"current"`
 	Refresh               *PublicationProviderTagRefresh `json:"refresh,omitempty"`
 	ReleaseKey            string                         `json:"release_key,omitempty"`
 	TrackKey              string                         `json:"track_key,omitempty"`
 	AudioPayloadSHA256    string                         `json:"audio_payload_sha256"`
-	ProviderSourceID      uuid.UUID                      `json:"provider_source_id"`
-	Endpoint              string                         `json:"endpoint"`
-	ConfigurationIdentity string                         `json:"configuration_identity"`
+	ProviderSourceID      uuid.UUID                      `json:"provider_source_id,omitzero"`
+	Endpoint              string                         `json:"endpoint,omitempty"`
+	ConfigurationIdentity string                         `json:"configuration_identity,omitempty"`
 	AuthorityRevision     string                         `json:"authority_revision"`
 	Patch                 map[string][]string            `json:"patch"`
 	Notices               []string                       `json:"notices,omitempty"`
@@ -31,12 +32,13 @@ type PublicationProviderTagInput struct {
 
 // PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
 type PublicationProviderTagRefresh struct {
+	LocalEditionID     uuid.UUID         `json:"local_edition_id,omitzero"`
 	GenreArtistDigest  string            `json:"genre_artist_digest,omitempty"`
 	ReleaseKey         string            `json:"release_key,omitempty"`
 	TrackKey           string            `json:"track_key,omitempty"`
 	AfterPathTokens    map[string]string `json:"after_path_tokens,omitempty"`
 	TargetRelativePath string            `json:"target_relative_path"`
-	DeltaDigest        string            `json:"delta_digest"`
+	DeltaDigest        string            `json:"delta_digest,omitempty"`
 	PathTemplate       string            `json:"path_template,omitempty"`
 	// Persistence fills this from the locked request when admitting a rewrite.
 	// Zero identifies older attempts that froze only the delta digest.
@@ -57,28 +59,24 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 		!reflect.DeepEqual(rewrite.Ownership, input.Current.Ownership) || !reflect.DeepEqual(rewrite.AudioFacts, input.Current.AudioFacts) {
 		return errors.New("rewrite must exactly match the current publication witness")
 	}
-	if input.ProviderSourceID == uuid.Nil {
-		return errors.New("provider source identity is required")
-	}
-	if (input.ReleaseKey == "") != (input.TrackKey == "") {
-		return errors.New("provider release and track identity must be supplied together")
-	}
-	if input.Refresh != nil && input.ReleaseKey != "" &&
-		(input.ReleaseKey != input.Refresh.ReleaseKey || input.TrackKey != input.Refresh.TrackKey) {
-		return errors.New("provider refresh binding differs from the admitted binding")
-	}
-	endpoint, err := url.Parse(input.Endpoint)
-	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || strings.Contains(input.Endpoint, "#") {
-		return errors.New("provider endpoint must be an absolute HTTP(S) URL without user info, query, or fragment")
-	}
-	if strings.TrimSpace(input.ConfigurationIdentity) == "" || input.ConfigurationIdentity != strings.TrimSpace(input.ConfigurationIdentity) {
-		return errors.New("provider configuration identity must be non-empty and canonical")
+	if input.localReview() {
+		refresh := input.Refresh
+		if input.ProviderSourceID != uuid.Nil || input.Endpoint != "" || input.ConfigurationIdentity != "" ||
+			input.ReleaseKey != "" || input.TrackKey != "" || refresh.ReleaseKey != "" || refresh.TrackKey != "" ||
+			refresh.GenreArtistDigest != "" || refresh.DeltaDigest != "" {
+			return errors.New("review of Local edition cannot carry MusicBrainz authority")
+		}
+		if strings.TrimSpace(refresh.PathTemplate) == "" || len(refresh.AfterPathTokens) == 0 {
+			return errors.New("review of Local edition requires a path template and tokens")
+		}
+	} else if err := input.validateProviderBinding(); err != nil {
+		return err
 	}
 	if !validSHA256(input.AuthorityRevision) {
 		return errors.New("provider authority revision must be a lowercase SHA-256 digest")
 	}
-	if input.Refresh != nil && (!frozenPublicationRelativePath(input.Refresh.TargetRelativePath) || !validSHA256(input.Refresh.DeltaDigest)) {
-		return errors.New("provider refresh requires a portable target path and canonical delta digest")
+	if input.Refresh != nil && !frozenPublicationRelativePath(input.Refresh.TargetRelativePath) {
+		return errors.New("provider refresh requires a portable target path")
 	}
 	if input.Refresh != nil && input.Refresh.ObservedGeneration < 0 {
 		return errors.New("provider refresh has an invalid reconciliation generation")
@@ -108,6 +106,34 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 	}
 	if !reflect.DeepEqual(desired, desiredTags) {
 		return errors.New("desired tags must match the frozen provider patch")
+	}
+	return nil
+}
+
+func (input *PublicationProviderTagInput) localReview() bool {
+	return input != nil && input.Refresh != nil && input.Refresh.LocalEditionID != uuid.Nil
+}
+
+func (input PublicationProviderTagInput) validateProviderBinding() error {
+	if input.ProviderSourceID == uuid.Nil {
+		return errors.New("provider source identity is required")
+	}
+	if (input.ReleaseKey == "") != (input.TrackKey == "") {
+		return errors.New("provider release and track identity must be supplied together")
+	}
+	if input.Refresh != nil && input.ReleaseKey != "" &&
+		(input.ReleaseKey != input.Refresh.ReleaseKey || input.TrackKey != input.Refresh.TrackKey) {
+		return errors.New("provider refresh binding differs from the admitted binding")
+	}
+	endpoint, err := url.Parse(input.Endpoint)
+	if err != nil || (endpoint.Scheme != "http" && endpoint.Scheme != "https") || endpoint.Host == "" || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.ForceQuery || endpoint.Fragment != "" || strings.Contains(input.Endpoint, "#") {
+		return errors.New("provider endpoint must be an absolute HTTP(S) URL without user info, query, or fragment")
+	}
+	if strings.TrimSpace(input.ConfigurationIdentity) == "" || input.ConfigurationIdentity != strings.TrimSpace(input.ConfigurationIdentity) {
+		return errors.New("provider configuration identity must be non-empty and canonical")
+	}
+	if input.Refresh != nil && !validSHA256(input.Refresh.DeltaDigest) {
+		return errors.New("provider refresh requires a canonical delta digest")
 	}
 	return nil
 }

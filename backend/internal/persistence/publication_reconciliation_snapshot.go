@@ -14,6 +14,7 @@ import (
 // generation, not authority to admit work or acknowledge it.
 type PublicationReconciliationSnapshot struct {
 	PublicationReconciliationContext
+	LocalReview     bool
 	ProviderDelta   *PublicationMusicBrainzDelta
 	MusicBrainz     settings.MusicBrainzConfig
 	CurrentDecision PublicationReconciliationDecision
@@ -51,9 +52,23 @@ func readPublicationReconciliationSnapshotTx(
 	if !facts.HasCurrentPublication {
 		return snapshot, nil
 	}
-	snapshot.ProviderDelta, err = readPublicationMusicBrainzDeltaForGeneration(ctx, tx, guard)
+	snapshot.LocalReview, err = hasLocalReviewScope(ctx, tx, guard.PositionID, guard.OutputEpoch)
 	if err != nil {
-		return nil, fmt.Errorf("read publication reconciliation provider delta: %w", err)
+		return nil, err
+	}
+	if snapshot.LocalReview {
+		// A newer position or album pin takes precedence over this older request.
+		choice, err := readMetadataEdition(ctx, tx, facts.ReleaseID, guard.PositionID)
+		if err != nil {
+			return nil, err
+		}
+		snapshot.LocalReview = choice.Code == "local"
+	}
+	if !snapshot.LocalReview {
+		snapshot.ProviderDelta, err = readPublicationMusicBrainzDeltaForGeneration(ctx, tx, guard)
+		if err != nil {
+			return nil, fmt.Errorf("read publication reconciliation provider delta: %w", err)
+		}
 	}
 	snapshot.CurrentDecision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, facts.ReleaseID, guard)
 	if err != nil {
@@ -62,12 +77,12 @@ func readPublicationReconciliationSnapshotTx(
 		// not a higher-priority provider rewrite. SQL failures abort the read.
 		unavailable := errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrPublicationAdmissionConflict) ||
 			errors.Is(err, errInvalidPublicationReconciliationFormat)
-		if !unavailable || snapshot.ProviderDelta == nil {
+		if !unavailable || (!snapshot.LocalReview && snapshot.ProviderDelta == nil) {
 			return nil, decisionErr
 		}
 		snapshot.CurrentDecisionErr = decisionErr
 	}
-	if snapshot.ProviderDelta == nil && snapshot.CurrentDecision.Action == BindingCheckedWithoutAutomaticAction {
+	if snapshot.LocalReview || snapshot.ProviderDelta == nil && snapshot.CurrentDecision.Action == BindingCheckedWithoutAutomaticAction {
 		return snapshot, nil
 	}
 	values, err := readMusicBrainzConfigValues(ctx, tx)

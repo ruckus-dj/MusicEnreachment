@@ -88,3 +88,23 @@ func rebaseMusicBrainzPublicationPath(delta *PublicationMusicBrainzDelta, input 
 	}
 	return rebased
 }
+
+// A completed rename must be recorded even if a later review changed the
+// projection. Leave that work pending for comparison with the installed file.
+func settleLocalReviewTx(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) error {
+	err := checkLocalReviewAuthority(ctx, tx, attempt.ExecutionStart.ReleaseID, attempt.PositionID, attempt.Epoch, input, true)
+	if errors.Is(err, ErrPublicationAdmissionConflict) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_dirty_scope d
+		USING publication_reconciliation_request r
+		WHERE d.output_epoch=? AND d.position_id=? AND d.scope=?
+		AND r.output_epoch=d.output_epoch AND r.position_id=d.position_id
+		AND r.requested_generation=? AND d.generation>r.reconciled_generation
+		AND d.generation<=r.requested_generation`,
+		attempt.Epoch, attempt.PositionID, localReviewScope, input.ProviderTags.Refresh.ObservedGeneration)
+	return err
+}

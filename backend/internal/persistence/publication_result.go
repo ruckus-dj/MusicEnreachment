@@ -483,7 +483,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if !orderedOrdinaryInstall && input.ManualLyrics != nil && !manualLyricsResultCurrent(ctx, tx, attempt.PositionID, *input.ManualLyrics, current) {
 				return nil
 			}
-			if providerTags && !providerTagResultCurrent(current, observation, input) {
+			if providerTags && !providerTagResultCurrent(current, observation, input, attempt.PreparedLyrics) {
 				return nil
 			}
 			previous = &current
@@ -745,6 +745,20 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				}
 				publication.InitialLyrics = mustPublicationJSON(*sourceLyricsProjection)
 			}
+		} else if input.checkProviderLyrics() && attempt.PreparedLyrics == nil {
+			return ErrPublicationAdmissionConflict
+		} else if input.checkProviderLyrics() && !attempt.PreparedLyrics.KeepCurrent {
+			receipt := attempt.PreparedLyrics
+			projection := PublicationInitialLyricsProjection{Version: PublicationInitialLyricsVersion, Generation: attempt.CandidateGeneration,
+				Source: receipt.Source, LookupKey: receipt.LookupKey, SHA256: receipt.SHA256, ResolutionWarningCode: receipt.WarningCode,
+				Outcome: PublicationInitialLyricsNotRequested, AuthorityState: "absent", Authority: "automatic", AuthorityProvenance: "source_metadata"}
+			if receipt.Lyrics != "" {
+				projection.Outcome = PublicationOptionalLyricsExactRoundTrip
+			}
+			if !validPublicationInitialLyricsProjection(projection, attempt.CandidateGeneration) || assets.Lyrics.SHA256 != receipt.SHA256 {
+				return ErrPublicationAdmissionConflict
+			}
+			publication.InitialLyrics = mustPublicationJSON(projection)
 		} else if result.InitialLyrics != nil {
 			projection := *result.InitialLyrics
 			projection.Generation = attempt.CandidateGeneration
@@ -770,6 +784,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return errors.New("commit publication result: invalid current lyrics summary")
 			}
 			projection.Generation = attempt.CandidateGeneration
+			if input.checkProviderLyrics() && attempt.PreparedLyrics.WarningCode != "" {
+				// A transport failure is not a new successful lookup.
+				projection.ResolutionWarningCode = attempt.PreparedLyrics.WarningCode
+				projection.LookupKey = ""
+			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
 		}
 		// Complete database validation before crossing the filesystem boundary.
@@ -780,6 +799,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 			if err := checkInstallInputs(ctx, tx, attempt, input, permitInputs); err != nil {
 				return err
+			}
+			if input.ProviderTags.localReview() && !prepared.recovering {
+				if err := checkLocalReviewAuthority(ctx, tx, attempt.ExecutionStart.ReleaseID, attempt.PositionID, attempt.Epoch, input, true); err != nil {
+					return err
+				}
 			}
 			committed = true // only the permit is written in Begin
 			return nil
@@ -814,6 +838,13 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			// Its CURRENT fence must also come down before the projection write.
 			if err := prepared.consume(ctx, tx, guard, attempt, result, scope); err != nil {
 				return err
+			}
+		}
+		// Local projection depends on the outgoing CURRENT. Settle its scope
+		// in this transaction before replacing that witness.
+		if input.ProviderTags.localReview() {
+			if err := settleLocalReviewTx(ctx, tx, attempt, input); err != nil {
+				return fmt.Errorf("commit publication result: settle Local review: %w", err)
 			}
 		}
 		publication.ValidatedAt = time.Now().UTC()
@@ -1006,7 +1037,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return err
 			}
 		}
-		if providerRefresh {
+		if providerRefresh && !input.ProviderTags.localReview() {
 			if err := settleMusicBrainzPublicationDeltaTx(ctx, tx, attempt.Epoch, attempt.PositionID, input.ProviderTags); err != nil {
 				return fmt.Errorf("commit publication result: settle provider reconciliation: %w", err)
 			}

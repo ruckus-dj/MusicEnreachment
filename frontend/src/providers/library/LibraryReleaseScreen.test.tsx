@@ -1106,6 +1106,7 @@ it("reviews a published album without an MBID and renews a stale choice", async 
   const original = "a".repeat(64);
   const renewed = "b".repeat(64);
   const local = "11111111-1111-4111-8111-111111111111";
+  const alternativeLocal = "33333333-3333-4333-8333-333333333333";
   const edition = "22222222-2222-4222-8222-222222222222";
   const confirmations: unknown[] = [];
   installReleaseHandlers(detail);
@@ -1132,7 +1133,7 @@ it("reviews a published album without an MBID and renews a stale choice", async 
           {
             code: "local",
             title: "Deluxe",
-            provider_release_id: "33333333-3333-4333-8333-333333333333",
+            provider_release_id: alternativeLocal,
           },
           {
             code: "musicbrainz",
@@ -1178,17 +1179,20 @@ it("reviews a published album without an MBID and renews a stale choice", async 
   expect(select).toHaveDisplayValue(
     "Keep previous matching · local · Original",
   );
-  expect(
-    within(select).queryByRole("option", { name: "local · Deluxe" }),
-  ).not.toBeInTheDocument();
-  fireEvent.click(renewedPanel.getByText("Confirm matching"));
+  fireEvent.change(select, { target: { value: alternativeLocal } });
+  expect(select).toHaveDisplayValue("local · Deluxe");
+  fireEvent.click(renewedPanel.getByText("Pin this edition for the album"));
   expect(await renewedPanel.findByRole("alert")).toHaveTextContent(
-    "We couldn’t verify that the published tags or file path match the Local edition. The review remains open.",
+    "There isn’t enough information to compare the published file’s tags and path with the Local edition. The review remains open.",
   );
+  expect(confirmations[1]).toEqual({
+    token: renewed,
+    provider_release_id: alternativeLocal,
+  });
   expect(select).toBeEnabled();
   fireEvent.change(select, { target: { value: edition } });
   expect(select).toHaveDisplayValue("musicbrainz · Deluxe");
-  expect(confirmations).toEqual([{ token: original }, { token: renewed }]);
+  expect(confirmations).toHaveLength(2);
   fireEvent.click(screen.getByText("Pin this edition for the album"));
   await waitFor(() =>
     expect(screen.queryByText("Review album matching")).not.toBeInTheDocument(),

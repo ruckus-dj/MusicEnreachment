@@ -67,7 +67,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 		return nil, err
 	}
 	start := snapshot.start
-	if snapshot.disposition != "returned" && snapshot.disposition != "unchanged" {
+	if snapshot.disposition == "" {
 		start.Inputs.Tools, err = chooseTools(&snapshot.installation)
 		if err != nil {
 			return nil, err
@@ -188,6 +188,7 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 		Version: 1, OutputRoot: filepath.Clean(output), ToolsRoot: filepath.Clean(tools), ReleaseID: release,
 	}
 	if input.ProviderTags != nil {
+		admittedTags := input.DesiredTags
 		err := projectCurrentProviderTags(ctx, tx, &attempt, release, target.RelativePath, &input, &snapshot.delta)
 		if errors.Is(err, errCurrentProviderRefreshPathChanged) {
 			snapshot.disposition = "returned"
@@ -199,6 +200,21 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 				return nil, err
 			}
 			snapshot.disposition = "unchanged"
+		}
+		if snapshot.disposition == "" && input.checkProviderLyrics() {
+			// A refresh may have acquired a different title while the assets job ran.
+			// Return it for planning against that delta instead of reusing the old key.
+			if input.ProviderTags.Refresh != nil && !sameLyricsTags(admittedTags, input.DesiredTags) {
+				snapshot.disposition = "returned"
+			} else {
+				fresh, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, &attempt, input)
+				if err != nil {
+					return nil, err
+				}
+				if !fresh {
+					snapshot.disposition = "lyrics"
+				}
+			}
 		}
 		if snapshot.disposition != "" {
 			snapshot.start.Inputs = input
@@ -255,11 +271,14 @@ func finishUnpreparedProviderRefresh(ctx context.Context, tx bun.Tx, delivery *p
 	if !unchanged {
 		state, stage = "failed", CurrentFirstPublicationReturnedStage
 		safeError = "The publication path changed before preparation. No publication was installed."
+		if snapshot.start.Inputs.ProviderTags.localReview() {
+			safeError = "Local review inputs changed before preparation. No publication was installed."
+		}
 	}
 	if err := finishPublicationStart(ctx, tx, delivery, snapshot.hold, snapshot.toolHold, state, stage, safeError); err != nil {
 		return err
 	}
-	if unchanged {
+	if unchanged && !snapshot.start.Inputs.ProviderTags.localReview() {
 		refresh := snapshot.start.Inputs.ProviderTags.Refresh
 		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_dirty_scope
 			WHERE output_epoch=? AND position_id=? AND scope=? AND provider_delta=?::jsonb AND generation<=?`,
@@ -285,6 +304,16 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 	if receipt, err := validateMatchingRecheckProviderTagAuthority(ctx, tx, attempt, release, *input, *input, &current, true); receipt || err != nil {
 		if err == nil && target != provider.Current.RelativePath {
 			return ErrPublicationAdmissionConflict
+		}
+		return err
+	}
+	if provider.localReview() {
+		if target != provider.Refresh.TargetRelativePath {
+			return ErrPublicationAdmissionConflict
+		}
+		err := checkLocalReviewAuthority(ctx, tx, release, attempt.PositionID, attempt.Epoch, *input, false)
+		if errors.Is(err, ErrPublicationAdmissionConflict) {
+			return errCurrentProviderRefreshPathChanged
 		}
 		return err
 	}

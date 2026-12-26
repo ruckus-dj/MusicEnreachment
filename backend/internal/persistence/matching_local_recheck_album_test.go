@@ -1,8 +1,9 @@
 package persistence
 
 import (
-	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -27,49 +28,62 @@ func TestReviewedLocalOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(PublicationCommitMetadata{Version: 1, Tags: projection.Tags})
-	if err != nil {
-		t.Fatal(err)
-	}
-	row := TrackPublication{RelativePath: "Album/Track.flac", ActualMetadata: raw,
-		ActualAudio: json.RawMessage(`{"version":1,"facts":{"codec":"flac","lossless":true,"container":"flac"}}`)}
-	check := func(want bool) {
+	first.MetadataReleaseID = uuid.New()
+	first.providerFacts = &firstPublicationProviderFacts{TrackNumber: firstPublicationIntPointer(1)}
+	current := &LibraryPublicationCurrent{Record: TrackPublication{RelativePath: "Album/Track.flac"}}
+	first.Library.Current = current
+	lossless := true
+	current.Audio.Facts = PersistedAudioFacts{Codec: "flac", Lossless: &lossless, Container: publication.AudioContainerFLAC}
+	current.Metadata.Tags = maps.Clone(projection.Tags)
+	current.Metadata.Tags["LYRICS"] = []string{"preserved"}
+	const template = "{ALBUM_NAME}/{TRACK_NAME}.{EXT}"
+	project := func() (PublicationProviderTagInput, map[string][]string) {
 		t.Helper()
-		if reviewedLocalOutputMatches(first, row, "{ALBUM_NAME}/{TRACK_NAME}.{EXT}") != want {
-			t.Fatalf("expected Local output match = %v", want)
-		}
-	}
-	check(true)
-	first.Tags.Release.Title = "Changed"
-	check(false)
-	first.Tags.Release.Title = "Album"
-	first.TemplateTokens["TRACK_NAME"] = "Moved"
-	check(false)
-	first.TemplateTokens["TRACK_NAME"] = "Track"
-	manual := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Edited", false)
-	first.FirstPositionTitle.Desired = &manual
-	check(false)
-	setTitle := func(value string) {
-		t.Helper()
-		if value == "" {
-			delete(projection.Tags, "TITLE")
-		} else {
-			projection.Tags["TITLE"] = []string{value}
-		}
-		row.ActualMetadata, err = json.Marshal(PublicationCommitMetadata{Version: 1, Tags: projection.Tags})
+		input, desired, err := LocalReviewTagInput(first, template)
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !slices.Equal(desired["LYRICS"], current.Metadata.Tags["LYRICS"]) {
+			t.Fatal("catalog changed lyrics")
+		}
+		return input, desired
 	}
-	setTitle("Edited")
-	check(true)
+	initial, _ := project()
+	if len(initial.Patch) != 0 || initial.Refresh.TargetRelativePath != current.Record.RelativePath {
+		t.Fatal("unchanged Local requires rewrite")
+	}
+	first.Metadata.Position.Revision++
+	revised, _ := project()
+	if revised.AuthorityRevision == initial.AuthorityRevision {
+		t.Fatal("stale revision accepted")
+	}
+	current.Metadata.Tags["BARCODE"] = []string{"old"}
+	first.Tags.Release.Title = "Changed"
+	first.TemplateTokens["ALBUM_NAME"] = "Changed"
+	first.TemplateTokens["TRACK_NAME"] = "Moved"
+	manual := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Edited", false)
+	first.FirstPositionTitle.Desired = &manual
+	changed, desired := project()
+	if changed.Refresh.TargetRelativePath != "Changed/Moved.flac" || !slices.Equal(desired["ALBUM"], []string{"Changed"}) ||
+		!slices.Equal(desired["TITLE"], []string{"Edited"}) || len(desired["BARCODE"]) != 0 {
+		t.Fatalf("Local rewrite = %+v", changed)
+	}
 	clearTitle := librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
 	first.FirstPositionTitle.Desired = &clearTitle
-	check(false)
-	setTitle("")
-	check(true)
-	row.ActualAudio = nil
-	check(false)
+	cleared, desired := project()
+	if len(desired["TITLE"]) != 0 || cleared.Patch["TITLE"] == nil {
+		t.Fatal("explicit title clear lost")
+	}
+	current.Metadata.Tags = desired
+	current.Record.RelativePath = changed.Refresh.TargetRelativePath
+	repeat, _ := project()
+	if len(repeat.Patch) != 0 {
+		t.Fatal("repeat rewrites tags")
+	}
+	first.providerFacts.TrackNumber = nil
+	if _, _, err := LocalReviewTagInput(first, template); !errors.Is(err, ErrLocalOutputUnconfirmed) {
+		t.Fatalf("missing Local position = %v", err)
+	}
 }
 
 func TestMatchingAlbumPrefersMusicBrainz(t *testing.T) {

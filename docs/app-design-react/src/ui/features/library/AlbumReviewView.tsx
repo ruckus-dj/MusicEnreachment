@@ -29,7 +29,7 @@ const copy = {
     loading: "Loading linked editions…",
     loadFailed: "Could not load linked editions.",
     localOutputUnconfirmed:
-      "We couldn’t verify that the published tags or file path match the Local edition. The review remains open. You can choose a linked MusicBrainz edition.",
+      "There isn’t enough information to compare the published file’s tags and path with the Local edition. The review remains open. You can choose a linked MusicBrainz edition.",
     conflict:
       "The album changed or the edition does not cover every published position. Refresh the release and review your choice.",
     failed: "Could not confirm matching. Try again.",
@@ -50,7 +50,7 @@ const copy = {
     loading: "Загружаем связанные издания…",
     loadFailed: "Не удалось загрузить связанные издания.",
     localOutputUnconfirmed:
-      "Не удалось подтвердить, что теги опубликованного файла или путь к нему совпадают с данными издания Local. Проверка остаётся открытой. Можно выбрать связанное издание MusicBrainz.",
+      "Недостаточно данных, чтобы сравнить теги и путь опубликованного файла с данными издания Local. Проверка остаётся открытой. Можно выбрать связанное издание MusicBrainz.",
     conflict:
       "Альбом изменился или в издании есть не все опубликованные позиции. Обновите релиз и проверьте выбор.",
     failed: "Не удалось подтвердить сопоставление. Попробуйте ещё раз.",

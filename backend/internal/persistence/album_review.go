@@ -2,7 +2,9 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"maps"
 	"path"
@@ -10,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -58,13 +59,15 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 				ORDER BY p.position_id),
 			(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=a.id),
 			(SELECT jsonb_agg(jsonb_build_array(b.provider_release_id,pt.id,t.local_track_id,pt.present,
-					pt.medium,pt.position,pt.recording_id,s.id,st.present,st.medium,st.position,st.recording_id,entity.content_revision)
+					pt.medium,pt.position,pt.recording_id,CASE WHEN b.provider_id=? THEN jsonb_build_array(
+						pr.title,pr.metadata,pt.metadata,rec.title,rec.metadata) END,s.id,st.present,st.medium,st.position,st.recording_id,entity.content_revision)
 					ORDER BY b.provider_release_id,pt.id,s.id)
 				FROM (SELECT provider_id,provider_release_id FROM provider_local_release WHERE local_release_id=a.id
 					UNION SELECT provider_id,id FROM provider_release
 						WHERE id=(a.matching_review->'proposal'->>'provider_release_id')::uuid) b
 				JOIN provider_release pr ON pr.id=b.provider_release_id
 				LEFT JOIN provider_release_track pt ON pt.release_id=pr.id
+				LEFT JOIN provider_recording rec ON rec.id=pt.recording_id
 				LEFT JOIN provider_local_track t ON t.provider_track_id=pt.id AND t.provider_id=b.provider_id
 				LEFT JOIN provider_source s ON s.provider_id=b.provider_id AND s.configuration_identity=(
 					SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity')
@@ -80,10 +83,55 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
 		WHERE a.id=? AND a.matching_review IS NOT NULL AND a.matching_review->>'epoch'=p.epoch::text
 		GROUP BY a.id
-		HAVING bool_or(a.matching_review->'sources'->>p.position_id::text=encode(p.source_sha256,'hex'))`, releaseID).Scan(ctx, &review)
+		HAVING bool_or(a.matching_review->'sources'->>p.position_id::text=encode(p.source_sha256,'hex'))`, localProviderID, releaseID).Scan(ctx, &review)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	// A recording or credit can change independently of the release card.
+	// Reuse publication's credit selection, including embedded track credits.
+	source, available, err := CatalogMusicBrainzSource(ctx, tx)
+	if err != nil || !available {
+		return &review, err
+	}
+	var keys []string
+	if err := tx.NewRaw(`SELECT pr.provider_key FROM provider_release pr JOIN local_release album ON album.id=?
+ WHERE pr.provider_id=? AND (pr.id=(album.matching_review->'proposal'->>'provider_release_id')::uuid
+ OR EXISTS (SELECT 1 FROM provider_local_release b WHERE b.local_release_id=album.id AND b.provider_release_id=pr.id))
+ ORDER BY pr.provider_key`, releaseID, source.ProviderID).Scan(ctx, &keys); err != nil {
+		return nil, err
+	}
+	if len(keys) == 0 {
+		return &review, nil
+	}
+	snapshot, err := readMatchingProjectionRows(ctx, tx, source.Endpoint, source.ConfigurationIdentity, keys, nil, false, nil)
+	if err != nil {
+		return nil, err
+	}
+	artists, recordings := map[string]bool{}, map[string]bool{}
+	byRecording := make(map[string][]MatchingProjectionEntity)
+	for _, entity := range snapshot.ProjectionEntities {
+		if entity.Kind == "recording" {
+			byRecording[entity.ProviderKey] = []MatchingProjectionEntity{entity}
+		}
+	}
+	for _, release := range snapshot.Releases {
+		for _, track := range release.Tracks {
+			recordings[track.RecordingProviderKey] = true
+			for _, key := range publicationProjectionArtistKeys(release, track, byRecording[track.RecordingProviderKey]) {
+				artists[key] = true
+			}
+		}
+	}
+	var revisions string
+	err = tx.NewRaw(`SELECT COALESCE(jsonb_agg(jsonb_build_array(entity_kind,provider_key,content_revision)
+ ORDER BY entity_kind,provider_key)::text,'') FROM provider_source_entity WHERE provider_source_id=?
+ AND ((entity_kind='artist' AND provider_key IN (?)) OR (entity_kind='recording' AND provider_key IN (?)))`,
+		source.ID, bun.List(mapKeys(artists)), bun.List(mapKeys(recordings))).Scan(ctx, &revisions)
+	digest := sha256.Sum256([]byte(review.Token + revisions))
+	review.Token = hex.EncodeToString(digest[:])
 	return &review, err
 }
 
@@ -106,6 +154,9 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 			}
 			return ErrPublicationAdmissionConflict
 		}
+		if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
+			return err
+		}
 		review, err := readAlbumReview(ctx, tx, releaseID)
 		if err != nil {
 			return err
@@ -118,7 +169,7 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 			// so two CURRENT positions cannot collapse onto one provider track.
 			var covered bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_release pr JOIN provider c ON c.id=pr.provider_id
-					WHERE pr.id=? AND c.code='musicbrainz')
+					WHERE pr.id=? AND c.code IN ('local','musicbrainz'))
 				AND count(*)=count(DISTINCT t.provider_track_id)
 				FROM release_track r JOIN track_publication p ON p.position_id=r.id
 				JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
@@ -175,7 +226,7 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	}
 	for _, row := range current {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_dirty_scope
-			WHERE output_epoch=? AND position_id=? AND scope=?`, row.Epoch, row.PositionID, musicbrainzMetadataReconciliationScope); err != nil {
+			WHERE output_epoch=? AND position_id=? AND scope IN (?,?)`, row.Epoch, row.PositionID, musicbrainzMetadataReconciliationScope, localReviewScope); err != nil {
 			return err
 		}
 		choice, err := readMetadataEdition(ctx, tx, releaseID, row.PositionID)
@@ -190,8 +241,11 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 				}
 				return err
 			}
-			if !reviewedLocalOutputMatches(first, row, template) {
-				return ErrLocalOutputUnconfirmed
+			if _, _, err := LocalReviewTagInput(first, template); err != nil {
+				return err
+			}
+			if err := requestPublicationReconciliationWith(ctx, tx, row.Epoch, []uuid.UUID{row.PositionID}, []string{localReviewScope}); err != nil {
+				return err
 			}
 			continue
 		}
@@ -236,36 +290,6 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		}
 	}
 	return nil
-}
-
-// Until Local has a CURRENT rewrite, only an exact no-op can settle review.
-// A collision suffix or missing input is insufficient proof.
-func reviewedLocalOutputMatches(first *LibraryFirstPublicationContext, row TrackPublication, template string) bool {
-	if first == nil || first.Library == nil || first.MetadataEdition != "local" || first.FirstPositionTitle == nil || len(first.Blockers) != 0 {
-		return false
-	}
-	var audio PublicationCurrentAudio
-	var current PublicationCommitMetadata
-	if decodeStrictJSON(row.ActualAudio, &audio) != nil || audio.Facts.Validate() != nil || audio.Facts.Container == "" ||
-		strictMetadata(row.ActualMetadata, &current) != nil {
-		return false
-	}
-	tags := WithFirstPublicationTitle(first).Tags
-	tags.OutputContainer = audio.Facts.Container
-	projected, err := publication.ProjectTags(tags)
-	if err != nil {
-		return false
-	}
-	for _, values := range []map[string][]string{current.Tags, projected.Tags} {
-		maps.DeleteFunc(values, func(key string, data []string) bool {
-			return key == "LYRICS" || len(data) == 0
-		})
-	}
-	if !maps.EqualFunc(current.Tags, projected.Tags, slices.Equal[[]string]) {
-		return false
-	}
-	parts, err := publication.RenderPathFromTokens(template, strings.TrimPrefix(path.Ext(row.RelativePath), "."), first.PublicationPathTokens())
-	return err == nil && strings.Join(parts, "/") == row.RelativePath
 }
 
 // The library already reflects the latest provider response. Recover the old

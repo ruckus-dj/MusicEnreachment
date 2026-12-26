@@ -29,6 +29,7 @@ type PublicationStageProbe func(context.Context, string, sourcefs.RegularFile, p
 // RealPublicationStageValidator validates only a completed, private stage file.
 // Tool paths are resolved from the frozen publication contract.
 type RealPublicationStageValidator struct {
+	providerLyrics *persistence.PublicationPreparedLyrics
 	Tools          PublicationPinnedTools
 	MetadataReader interface {
 		Read(context.Context, string, metadata.ReadRequest) (metadata.Capture, error)
@@ -58,10 +59,11 @@ func (validator RealPublicationStageValidator) Validate(ctx context.Context, sta
 
 // ValidateProviderTags requires exclusive provider authority when validating a
 // private provider-tag candidate.
-func (validator RealPublicationStageValidator) ValidateProviderTags(ctx context.Context, stagePath string, input persistence.PublicationInputs) (PublicationStageObservation, error) {
+func (validator RealPublicationStageValidator) ValidateProviderTags(ctx context.Context, stagePath string, input persistence.PublicationInputs, receipt *persistence.PublicationPreparedLyrics) (PublicationStageObservation, error) {
 	if input.Version != persistence.PublicationProviderTagInputsVersion || input.ProviderTags == nil {
 		return PublicationStageObservation{}, errors.New("provider-tag validation requires exclusive provider authority")
 	}
+	validator.providerLyrics = receipt
 	return validator.validate(ctx, stagePath, input, nil, nil, publicationStageProviderTags)
 }
 
@@ -288,6 +290,13 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 		}
 	}
 	expectedTags := input.DesiredTags
+	var expectedAssets persistence.PublicationAssetOutcomes
+	if input.ProviderTags != nil {
+		expectedTags, expectedAssets, err = input.ProviderOutput(validator.providerLyrics)
+		if err != nil {
+			return PublicationStageObservation{}, err
+		}
+	}
 	actualTags := capture.Tags
 	if mode == publicationStageSourceRepublish {
 		expectedTags = cloneTagMap(input.DesiredTags)
@@ -385,7 +394,7 @@ func (validator RealPublicationStageValidator) validate(ctx context.Context, sta
 	if input.Version == persistence.PublicationAudioUpgradeInputsVersion && input.AudioUpgrade != nil && !reflect.DeepEqual(assets, input.AudioUpgrade.Current.Assets) {
 		return PublicationStageObservation{}, publicationStageMismatch("audio-upgrade stage assets do not match current publication")
 	}
-	if input.ProviderTags != nil && !reflect.DeepEqual(assets, input.ProviderTags.Current.Assets) {
+	if input.ProviderTags != nil && !reflect.DeepEqual(assets, expectedAssets) {
 		return PublicationStageObservation{}, errors.New("provider-tag stage assets do not match current publication")
 	}
 	result.Assets, err = json.Marshal(assets)

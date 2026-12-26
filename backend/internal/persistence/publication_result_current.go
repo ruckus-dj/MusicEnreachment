@@ -45,6 +45,10 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 				return fmt.Errorf("check publication result freshness: read current publication: %w", err)
 			}
 			current = providerTagCurrent(publication, input, attempt.Epoch)
+			if current && input.checkProviderLyrics() && attempt.PreparedCandidate == nil && (attempt.ExecutionStart == nil || attempt.ExecutionStart.NativeResult == nil) {
+				current, err = validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
+				return err
+			}
 			return nil
 		}
 		if validSourceRepublishPreparation(input) {
@@ -331,8 +335,12 @@ func publicationCurrentMatchesWitnessProjection(current TrackPublication, witnes
 	return ok && sameJSONValue(mustPublicationJSON(facts), mustPublicationJSON(witness.AudioFacts))
 }
 
-func providerTagResultCurrent(current TrackPublication, observation PublicationStageObservation, input PublicationInputs) bool {
+func providerTagResultCurrent(current TrackPublication, observation PublicationStageObservation, input PublicationInputs, receipt *PublicationPreparedLyrics) bool {
 	if !providerTagCurrent(current, input, current.Epoch) {
+		return false
+	}
+	desired, expectedAssets, err := input.ProviderOutput(receipt)
+	if err != nil {
 		return false
 	}
 	var before, after PublicationCommitMetadata
@@ -343,25 +351,21 @@ func providerTagResultCurrent(current TrackPublication, observation PublicationS
 		// Native readers omit a tag that was explicitly cleared. This is
 		// equivalent to its admitted empty value list, but extra nonempty
 		// values or a nonempty value for a cleared field still fail.
-		for key, values := range input.DesiredTags {
+		for key, values := range desired {
 			if !publicationDeltaTagsEqual(values, after.Tags[key]) {
 				return false
 			}
 		}
 		for key, values := range after.Tags {
-			if !publicationDeltaTagsEqual(values, input.DesiredTags[key]) {
+			if !publicationDeltaTagsEqual(values, desired[key]) {
 				return false
 			}
 		}
-	} else if !sameJSONValue(mustPublicationJSON(after.Tags), mustPublicationJSON(input.DesiredTags)) {
-		return false
-	}
-	beforeAssets, err := DecodePublicationAssetOutcomes(current.ActualAssets)
-	if err != nil {
+	} else if !sameJSONValue(mustPublicationJSON(after.Tags), mustPublicationJSON(desired)) {
 		return false
 	}
 	afterAssets, err := DecodePublicationAssetOutcomes(observation.ActualAssets)
-	if err != nil || !sameJSONValue(mustPublicationJSON(beforeAssets), mustPublicationJSON(afterAssets)) {
+	if err != nil || !sameJSONValue(mustPublicationJSON(expectedAssets), mustPublicationJSON(afterAssets)) {
 		return false
 	}
 	beforeFacts, ok := publicationAudioFactsFromObservation(current.ActualAudio)

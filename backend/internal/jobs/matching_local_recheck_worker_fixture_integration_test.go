@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -137,6 +138,12 @@ func bindRecheckPositionToMusicBrainz(t *testing.T, ctx context.Context, db *bun
 
 type matchingRecheckHashCommands struct{}
 
+type matchingRecheckNoLyrics struct{}
+
+func (matchingRecheckNoLyrics) Lookup(context.Context, lrclib.Metadata) (lrclib.LookupResult, error) {
+	return lrclib.LookupResult{}, nil
+}
+
 type captureLocalFallbackCommit struct {
 	*persistence.IncomingMatchCandidateRepository
 	commit   persistence.AutomaticLocalFallbackCommit
@@ -204,6 +211,8 @@ func (matchingRecheckHashCommands) Run(_ context.Context, executable string, arg
 	switch {
 	case slices.Contains(args, "hash"):
 		result.Output = []byte("SHA256=" + strings.Repeat("a", 64))
+	case slices.Contains(args, "format=duration"):
+		result.Output = []byte(`{"format":{"duration":"1.500"}}`)
 	case slices.Contains(args, "-version"):
 		name := strings.TrimSuffix(filepath.Base(executable), ".exe")
 		result.Output = []byte(name + " version " + analysisDispatchRelease)
@@ -382,12 +391,15 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 	coordinator *publication.Coordinator, recheck, association, position uuid.UUID, outputPath, beforeHash string, changeBinding bool,
 ) {
 	t.Helper()
-	var task struct {
+	type delivery struct {
 		OperationID uuid.UUID `bun:"operation_id"`
 		JobID       int64     `bun:"river_job_id"`
 		Generation  uuid.UUID `bun:"candidate_generation"`
+		Predecessor uuid.UUID `bun:"predecessor_generation"`
+		Frozen      string    `bun:"frozen_inputs"`
 	}
-	if err := fixture.database.NewRaw(`SELECT m.operation_id,o.river_job_id,m.candidate_generation FROM matching_local_recheck_publication m
+	const currentDelivery = `SELECT m.operation_id,o.river_job_id,m.candidate_generation,m.predecessor_generation,a.frozen_inputs::text
+		FROM matching_local_recheck_publication m
 		JOIN matching_local_recheck r ON r.id=m.recheck_id AND r.state='publishing'
 		JOIN operation o ON o.id=m.operation_id JOIN river_job j ON j.id=o.river_job_id
 		JOIN track_publication_attempt a ON a.operation_id=o.id AND a.expected_generation=m.predecessor_generation
@@ -395,23 +407,22 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 		JOIN publication_namespace_reservation n ON n.namespace_claim_id=m.predecessor_claim_id AND n.generation=p.generation AND n.position_id=p.position_id
 		WHERE m.recheck_id=? AND m.position_id=? AND m.predecessor_position_id=m.position_id AND m.same_path
 		AND p.ownership->'identity'->>'sha256'=? AND a.intent_kind='rewrite' AND jsonb_typeof(a.frozen_inputs->'provider_tags')='object'
-		AND j.kind='publish_track_v1' AND o.state='queued'
+		AND a.position_id=m.position_id AND a.candidate_generation=m.candidate_generation
+		AND j.kind=? AND j.queue=? AND j.args->>'operation_id'=o.id::text AND o.state='queued'
 		AND EXISTS(SELECT 1 FROM matching_local_recheck_source s WHERE s.recheck_id=r.id AND s.work_id=?)
-		AND NOT EXISTS(SELECT 1 FROM publication_source_hold h WHERE h.operation_id=m.operation_id)`,
-		recheck, position, beforeHash, fixture.work.ID).Scan(ctx, &task); err != nil {
+		AND NOT EXISTS(SELECT 1 FROM publication_source_hold h WHERE h.operation_id=m.operation_id)`
+	var task delivery
+	if err := fixture.database.NewRaw(currentDelivery+` AND a.prepared_lyrics IS NULL`,
+		recheck, position, beforeHash, (publication.AssetsArgs{}).Kind(), publication.AssetsQueue, fixture.work.ID).Scan(ctx, &task); err != nil {
 		t.Fatalf("same position did not admit an exact provider-tag rewrite: %v", err)
 	}
 	var generation int64
-	var frozenBefore string
 	var replacement uuid.UUID
 	var priorKey string
 	var frozen persistence.PublicationInputs
 	if changeBinding {
-		if err := fixture.database.NewRaw(`SELECT frozen_inputs::text FROM track_publication_attempt WHERE operation_id=?`, task.OperationID).Scan(ctx, &frozenBefore); err != nil {
-			t.Fatal(err)
-		}
 		var err error
-		frozen, err = persistence.DecodePublicationInputs([]byte(frozenBefore))
+		frozen, err = persistence.DecodePublicationInputs([]byte(task.Frozen))
 		if err != nil || frozen.ProviderTags == nil || frozen.ProviderTags.ReleaseKey == "" {
 			t.Fatalf("read frozen provider authority: input=%+v err=%v", frozen.ProviderTags, err)
 		}
@@ -427,25 +438,44 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 			t.Fatalf("live release key %q did not diverge from prior key %q: %v", liveKey, priorKey, err)
 		}
 		var frozenAfter string
-		if err := fixture.database.NewRaw(`SELECT frozen_inputs::text FROM track_publication_attempt WHERE operation_id=?`, task.OperationID).Scan(ctx, &frozenAfter); err != nil || frozenBefore != frozenAfter {
+		if err := fixture.database.NewRaw(`SELECT frozen_inputs::text FROM track_publication_attempt WHERE operation_id=?`, task.OperationID).Scan(ctx, &frozenAfter); err != nil || task.Frozen != frozenAfter {
 			t.Fatalf("binding change modified frozen publication inputs: %v", err)
 		}
 	}
 	setMatchingRiverJobRunning(t, ctx, fixture.database, task.JobID)
+	platform := tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}
+	preparer := service.NewPublicationAssetPreparer(fixture.setup, newMatchingHandoffInserter(t, fixture.database),
+		service.NewPublicationLyricsResolver(fixture.registry, matchingRecheckNoLyrics{}), fixture.registry, platform, matchingRecheckHashCommands{})
+	if err := preparer.PreparePublicationAssets(ctx, task.OperationID, task.JobID, 1); err != nil {
+		t.Fatalf("prepare same-position provider-tag rewrite: %v", err)
+	}
+	var install delivery
+	if err := fixture.database.NewRaw(currentDelivery+` AND jsonb_typeof(a.prepared_lyrics)='object'`,
+		recheck, position, beforeHash, (publication.TrackArgs{}).Kind(), publication.Queue, fixture.work.ID).Scan(ctx, &install); err != nil {
+		t.Fatalf("prepared rewrite did not hand off to installation with CURRENT intact: %v", err)
+	}
+	if install.JobID == task.JobID || install.OperationID != task.OperationID || install.Generation != task.Generation ||
+		install.Predecessor != task.Predecessor || install.Frozen != task.Frozen {
+		t.Fatalf("rewrite handoff changed frozen authority or reused the preparation job: operation=%s jobs=%d/%d", task.OperationID, task.JobID, install.JobID)
+	}
+	data, err := os.ReadFile(outputPath)
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != beforeHash {
+		t.Fatalf("asset preparation changed CURRENT before installation: %v", err)
+	}
+	setMatchingRiverJobRunning(t, ctx, fixture.database, install.JobID)
 	repository := fixture.setup
 	if changeBinding {
 		repository = persistence.NewSetupManagerRepository(fixture.database)
 		coordinator = publication.NewCoordinator()
 	}
-	executor := service.NewPublicationExecutor(repository, fixture.registry,
-		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH},
+	executor := service.NewPublicationExecutor(repository, fixture.registry, platform,
 		coordinator, uuid.New(), matchingRecheckHashCommands{})
 	var deliveryErr error
 	if changeBinding {
 		worker := NewPublicationWorker(executor, nil)
-		deliveryErr = worker.Work(ctx, &river.Job[publication.TrackArgs]{JobRow: &rivertype.JobRow{ID: task.JobID, Attempt: 1}, Args: publication.TrackArgs{OperationID: task.OperationID}})
+		deliveryErr = worker.Work(ctx, &river.Job[publication.TrackArgs]{JobRow: &rivertype.JobRow{ID: install.JobID, Attempt: 1}, Args: publication.TrackArgs{OperationID: task.OperationID}})
 	} else {
-		deliveryErr = executor.ExecutePublicationDelivery(ctx, task.OperationID, task.JobID, 1)
+		deliveryErr = executor.ExecutePublicationDelivery(ctx, task.OperationID, install.JobID, 1)
 	}
 	if err := deliveryErr; err != nil {
 		t.Fatalf("execute same-position provider-tag rewrite: %v", err)
