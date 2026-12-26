@@ -35,7 +35,7 @@ func (plan *InitialPlan) AddGroup(id uuid.UUID, revision string, members []domai
 	if err != nil {
 		return err
 	}
-	stages, query := Plan(tags)
+	stages, query := Plan(tags, members)
 	if query != "" {
 		plan.Artists = append(plan.Artists, ArtistTarget{GroupID: id, GroupRevision: revision, Query: query})
 		return nil

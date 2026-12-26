@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path"
 	"reflect"
 	"sort"
 
@@ -56,6 +55,7 @@ type matchingDeliveryPublisher interface {
 }
 
 type matchingConfigurationReader interface {
+	ReadRuntimeSettings(context.Context) (settings.RuntimeSettings, error)
 	GetMusicBrainzConfig(context.Context) (settings.MusicBrainzConfig, error)
 }
 
@@ -130,6 +130,9 @@ func (evaluator *MatchingEvaluationService) readMatchingWitnessCaptures(ctx cont
 				selected = append(selected, capture)
 			}
 		}
+	}
+	if err := evaluator.loadMatchingIdentification(ctx, selected); err != nil {
+		return nil, err
 	}
 	return selected, nil
 }
@@ -230,6 +233,7 @@ type MatchingEvaluationSnapshot struct {
 	SearchKeysByFile       map[domain.MediaVariantID]MatchingSearchKeys
 	allowMissingSearchKeys bool
 	layoutThreshold        *float64
+	manual                 bool
 	acoustIDScores         map[MatchingAcoustIDKey]float64
 	acoustIDResponses      map[string]*persistence.ProviderCachedResponse
 	acoustIDKeysByFile     map[domain.MediaVariantID]string
@@ -252,224 +256,19 @@ type MatchingGroupEvaluationResult struct {
 	Result   persistence.IncomingMatchEvaluation
 }
 
-// MatchingGroupEvaluationInput is the complete immutable input to the shared
-// matching decision kernel. Files and release layouts are supplied explicitly;
-// the kernel has no access to repositories, provider clients, settings, or disk.
-type MatchingGroupEvaluationInput struct {
-	Members                 []persistence.IncomingMatchMemberFence
-	Inputs                  []MatchingInput
-	Files                   []IncomingFile
-	ReleaseLayouts          []catalogdb.MatchingRelease
-	ConflictingFingerprints map[domain.MediaVariantID]bool
-}
-
 // MatchingGroupEvaluationDecisionResult contains only calculated decision data,
 // not persistence DTOs or publication evidence.
 type MatchingGroupEvaluationDecisionResult struct {
-	ReleaseSelection       ReleaseSelectionResult
 	SelectedReleaseID      string
 	Decision               MatchingGroupDecision
 	Reason                 string
 	Outcome                MatchingEvaluationDecisionOutcome
-	AllMembersReleaseReady bool
-	Assignment             MatchingAssignmentResult
-	AssignmentCandidates   []MatchingAssignmentCandidate
 	PositionsByFileRelease map[matchingGroupEdgeKey][]persistence.IncomingMatchPosition
 }
 
 type matchingGroupEdgeKey struct {
 	file    domain.MediaVariantID
 	release string
-}
-
-// EvaluateMatchingGroupFromInputs calculates release selection and assignment
-// exclusively from frozen, typed inputs. Coordinates remain zero-based here;
-// persistence serialization performs the existing one-based conversion once.
-func EvaluateMatchingGroupFromInputs(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingGroupEvaluationDecisionResult, error) {
-	type edge struct{ input MatchingInput }
-	if len(input.Members) == 0 {
-		return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation group has no members")
-	}
-	members := make(map[domain.MediaVariantID]bool, len(input.Members))
-	for _, member := range input.Members {
-		if members[member.FileMemberID] {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation group member identity is invalid or duplicated")
-		}
-		members[member.FileMemberID] = true
-	}
-	files := make(map[domain.MediaVariantID]IncomingFile, len(input.Files))
-	for _, file := range input.Files {
-		if _, exists := files[file.VariantID]; exists {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation file identity is invalid or duplicated")
-		}
-		if !members[file.VariantID] {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation files contain a foreign group member")
-		}
-		files[file.VariantID] = file
-	}
-	for memberID := range members {
-		if _, exists := files[memberID]; !exists {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation member is absent from frozen files")
-		}
-	}
-	releases := make(map[string]map[[2]int]uuid.UUID, len(input.ReleaseLayouts))
-	trackIDs := make(map[uuid.UUID]string)
-	for _, release := range input.ReleaseLayouts {
-		if release.ProviderKey == "" || releases[release.ProviderKey] != nil {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation release layout identity is invalid or duplicated")
-		}
-		positions := make(map[[2]int]uuid.UUID, len(release.Tracks))
-		for _, track := range release.Tracks {
-			coordinate := [2]int{track.Medium, track.Position}
-			if track.ID == uuid.Nil || track.Medium < 0 || track.Position < 0 || positions[coordinate] != uuid.Nil {
-				return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation release layout position is invalid or duplicated")
-			}
-			if previous, duplicate := trackIDs[track.ID]; duplicate {
-				return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation track identity is duplicated in releases %q and %q", previous, release.ProviderKey)
-			}
-			trackIDs[track.ID] = release.ProviderKey
-			positions[coordinate] = track.ID
-		}
-		releases[release.ProviderKey] = positions
-	}
-	byFileRelease := make(map[matchingGroupEdgeKey][]edge)
-	releaseBest := make(map[matchingGroupEdgeKey]float64)
-	seenEdges := make(map[string]bool)
-	for _, candidate := range input.Inputs {
-		if !members[candidate.FileID] {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge references a foreign file member")
-		}
-		positions, exists := releases[candidate.ReleaseID]
-		if !exists {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge references unknown release %q", candidate.ReleaseID)
-		}
-		if positions[[2]int{candidate.Medium, candidate.Track}] == uuid.Nil {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge references unknown release position")
-		}
-		if candidate.Medium < 0 || candidate.Track < 0 {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge has a negative release position")
-		}
-		if candidate.ReleaseScore.Profile != matching.ReleaseMatchingProfile || candidate.AssignmentScore.Profile != matching.RecordingReleaseMatchingProfile {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge has an invalid scoring profile")
-		}
-		if !validMatchingConfidence(candidate.ReleaseScore.Confidence) || !validMatchingConfidence(candidate.AssignmentScore.Confidence) {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation edge has an invalid confidence")
-		}
-		edgeIdentity := fmt.Sprintf("%s/%s/%d/%d", candidate.FileID, candidate.ReleaseID, candidate.Medium, candidate.Track)
-		if seenEdges[edgeIdentity] {
-			return MatchingGroupEvaluationDecisionResult{}, fmt.Errorf("matching evaluation contains a duplicate file-release-position edge")
-		}
-		seenEdges[edgeIdentity] = true
-		key := matchingGroupEdgeKey{candidate.FileID, candidate.ReleaseID}
-		byFileRelease[key] = append(byFileRelease[key], edge{candidate})
-		if score, exists := releaseBest[key]; !exists || candidate.ReleaseScore.Confidence > score {
-			releaseBest[key] = candidate.ReleaseScore.Confidence
-		}
-	}
-	releaseFiles := make([]ReleaseSelectionFile, 0, len(input.Members))
-	for _, member := range input.Members {
-		file := ReleaseSelectionFile{ID: member.FileMemberID.String()}
-		for key, score := range releaseBest {
-			if key.file == member.FileMemberID {
-				file.Candidates = append(file.Candidates, ReleaseSelectionCandidate{ReleaseID: key.release, Score: matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: score}})
-			}
-		}
-		releaseFiles = append(releaseFiles, file)
-	}
-	selection, err := SelectReleaseGroup(releaseFiles)
-	if err != nil {
-		return MatchingGroupEvaluationDecisionResult{}, err
-	}
-	result := MatchingGroupEvaluationDecisionResult{
-		ReleaseSelection: selection, SelectedReleaseID: selection.SelectedReleaseID,
-		Decision: MatchingDecisionReview, Reason: "release selection is ambiguous or below threshold",
-		Outcome:                MatchingDecisionOutcomeInfeasible,
-		AllMembersReleaseReady: selection.Reason == ReleaseSelectionSelected,
-		PositionsByFileRelease: make(map[matchingGroupEdgeKey][]persistence.IncomingMatchPosition),
-		AssignmentCandidates:   make([]MatchingAssignmentCandidate, 0),
-	}
-	switch selection.Reason {
-	case ReleaseSelectionReview:
-		result.Outcome = MatchingDecisionOutcomeTie
-	case ReleaseSelectionSelected:
-		result.Outcome = MatchingDecisionOutcomeUnique
-		result.Decision, result.Reason = MatchingDecisionSelected, "unique release selection and assignment"
-	}
-	for _, member := range input.Members {
-		if input.ConflictingFingerprints[member.FileMemberID] {
-			result.AllMembersReleaseReady = false
-			result.Decision, result.Reason = MatchingDecisionReview, "shared source locations have conflicting selected fingerprint identities; group requires review"
-			result.Outcome = MatchingDecisionOutcomeReview
-		}
-	}
-	for key, edges := range byFileRelease {
-		for _, item := range edges {
-			result.PositionsByFileRelease[key] = append(result.PositionsByFileRelease[key], persistence.IncomingMatchPosition{
-				TrackID: matchingGroupTrackID(input.ReleaseLayouts, item.input.ReleaseID, item.input.Medium, item.input.Track),
-				Medium:  item.input.Medium, Position: item.input.Track,
-			})
-			if !result.AllMembersReleaseReady || key.release != result.SelectedReleaseID || item.input.AssignmentScore.Confidence < minimumReleaseCandidateConfidence {
-				continue
-			}
-			file := files[key.file]
-			locations := make([]MatchingAssignmentLocation, 0, len(file.Locations))
-			for _, location := range file.Locations {
-				locations = append(locations, MatchingAssignmentLocation{RootID: location.RootID.String(), RelativeParent: path.Dir(location.RelativePath)})
-			}
-			candidateID := fmt.Sprintf("%s/%d/%d", key.release, item.input.Medium, item.input.Track)
-			result.AssignmentCandidates = append(result.AssignmentCandidates, MatchingAssignmentCandidate{
-				FileVariantID: key.file.String(), CandidateID: candidateID, PositionID: candidateID,
-				RecordingMBID: item.input.RecordingID, Score: item.input.AssignmentScore, Locations: locations,
-			})
-		}
-	}
-	// byFileRelease is a map, so its iteration order is nondeterministic.
-	// Canonicalize the locally constructed candidate slice before eligibility
-	// checks and the solver consume it; the solver's exact optimum and the
-	// frozen scoring/layout inputs are unaffected by this ordering.
-	sort.Slice(result.AssignmentCandidates, func(i, j int) bool {
-		if result.AssignmentCandidates[i].FileVariantID != result.AssignmentCandidates[j].FileVariantID {
-			return result.AssignmentCandidates[i].FileVariantID < result.AssignmentCandidates[j].FileVariantID
-		}
-		return result.AssignmentCandidates[i].CandidateID < result.AssignmentCandidates[j].CandidateID
-	})
-	if result.AllMembersReleaseReady {
-		eligible := make(map[domain.MediaVariantID]bool)
-		for _, candidate := range result.AssignmentCandidates {
-			var id domain.MediaVariantID
-			if err := id.UnmarshalText([]byte(candidate.FileVariantID)); err != nil {
-				return result, err
-			}
-			eligible[id] = true
-		}
-		for _, member := range input.Members {
-			if !eligible[member.FileMemberID] {
-				result.AllMembersReleaseReady = false
-				break
-			}
-		}
-		if !result.AllMembersReleaseReady {
-			result.Decision, result.Reason = MatchingDecisionReview, "selected release has a member without an eligible assignment edge"
-			result.Outcome = MatchingDecisionOutcomeInfeasible
-		}
-	}
-	if result.AllMembersReleaseReady {
-		result.Assignment, err = SelectMatchingAssignments(ctx, result.AssignmentCandidates)
-		if err != nil {
-			return MatchingGroupEvaluationDecisionResult{}, err
-		}
-		if !result.Assignment.Feasible {
-			result.Decision, result.Reason = MatchingDecisionReview, "selected release assignments are infeasible"
-			result.Outcome = MatchingDecisionOutcomeInfeasible
-		} else if !result.Assignment.Unique {
-			result.Decision, result.Reason = MatchingDecisionReview, "selected release assignment is not uniquely optimal"
-			result.Outcome = MatchingDecisionOutcomeTie
-		}
-	}
-	if result.Decision == MatchingDecisionReview && result.Outcome == MatchingDecisionOutcomeUnique {
-		result.Outcome = MatchingDecisionOutcomeReview
-	}
-	return result, nil
 }
 
 func validMatchingConfidence(confidence float64) bool {
@@ -597,7 +396,6 @@ func evaluateMatchingGroup(
 	}
 	memberSet := make(map[domain.MediaVariantID]bool, len(group.Members))
 	allCaptures := make([]persistence.IncomingGroupingCapture, 0)
-	searchKeys := make(map[domain.MediaVariantID]MatchingSearchKeys, len(group.Members))
 	providerReleaseKeys := make(map[string]bool)
 	cacheRevisions := make(map[string]*string)
 	memberFences := make([]persistence.IncomingMatchMemberFence, 0, len(group.Members))
@@ -627,7 +425,6 @@ func evaluateMatchingGroup(
 		if !ok || !snapshot.allowMissingSearchKeys && (keys.Release == "" || keys.Recording == "") {
 			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("matching evaluation requires exactly one release and recording search key per member")
 		}
-		searchKeys[memberID] = keys
 		if keys.Release != "" {
 			if _, ok := snapshot.Provider.Responses[keys.Release]; !ok {
 				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("provider snapshot omitted the exact release search key")
@@ -681,73 +478,28 @@ func evaluateMatchingGroup(
 			filtered.Releases = append(filtered.Releases, release)
 		}
 	}
-	inputs := make([]MatchingInput, 0)
+	threshold := matching.TrialThreshold
 	if snapshot.layoutThreshold != nil {
-		score := func() ([]MatchingInput, error) {
-			var err error
-			inputs, err = buildMatchingInputs(allCaptures, filtered, matchingScoringOptions{
-				releaseReader: snapshot.releaseReader, searchKeys: searchKeys, acoustIDScores: snapshot.acoustIDScores,
-			})
-			return inputs, err
-		}
-		var stage MatchingLayoutStage
-		var err error
-		if snapshot.TargetFenceVersion == 2 {
-			// Only the modern accepted-artist target carries the full capture
-			// needed to authorize a leftover subset. Legacy and fallback flows
-			// keep the unchanged all-members layout selector.
-			stage, err = calculateIncomingMatchingLayoutStage(
-				ctx, allCaptures, providerKeys, filtered.Releases, *snapshot.layoutThreshold, score,
-			)
-		} else {
-			stage, err = calculateMatchingLayoutStage(
-				ctx, allCaptures, providerKeys, filtered.Releases, *snapshot.layoutThreshold, score,
-			)
-		}
-		if err != nil {
-			return persistence.IncomingMatchEvaluation{}, "", "", err
-		}
-		return renderMatchingGroupResult(ctx, snapshot, groupsRevision, group, memberFences, inputs, providerKeys, cacheRevisions, &stage)
+		threshold = *snapshot.layoutThreshold
 	}
-	for _, fence := range memberFences {
-		memberID := fence.FileMemberID
-		memberKeys := make(map[string]bool)
-		for _, key := range snapshot.ReleaseKeysByFile[memberID] {
-			memberKeys[key] = true
-		}
-		perFileSnapshot := filtered
-		perFileSnapshot.Releases = nil
-		for _, release := range filtered.Releases {
-			if memberKeys[release.ProviderKey] {
-				perFileSnapshot.Releases = append(perFileSnapshot.Releases, release)
-			}
-		}
-		perFileInputs, err := buildMatchingInputs(allCapturesForMember(allCaptures, memberID), perFileSnapshot, matchingScoringOptions{
-			releaseReader: snapshot.releaseReader, searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{memberID: searchKeys[memberID]}, acoustIDScores: snapshot.acoustIDScores,
-		})
-		if err != nil {
-			return persistence.IncomingMatchEvaluation{}, "", "", err
-		}
-		inputs = append(inputs, perFileInputs...)
+	reader := snapshot.releaseReader
+	if reader == nil {
+		reader = catalogdb.SnapshotReader{ProviderCode: "musicbrainz"}
 	}
-	return makeMatchingGroupResult(ctx, snapshot, groupsRevision, group, memberFences, inputs, providerKeys, cacheRevisions)
-}
-
-func makeMatchingGroupResult(
-	ctx context.Context,
-	snapshot MatchingEvaluationSnapshot,
-	groupsRevision string,
-	group IncomingGroup,
-	members []persistence.IncomingMatchMemberFence,
-	inputs []MatchingInput,
-	releaseKeys []string,
-	cacheRevisions map[string]*string,
-) (persistence.IncomingMatchEvaluation, MatchingGroupDecision, string, error) {
-	return renderMatchingGroupResult(ctx, snapshot, groupsRevision, group, members, inputs, releaseKeys, cacheRevisions, nil)
+	candidates, err := (catalog.Candidates{Shortlist: providerKeys, Layouts: filtered.Releases}).Restore(filtered.Source.ProviderID, reader)
+	if err != nil {
+		return persistence.IncomingMatchEvaluation{}, "", "", err
+	}
+	stage, inputs, err := calculateMatchingLayout(ctx, allCaptures, candidates, matchingScoringOptions{
+		threshold: threshold, manual: snapshot.manual, acoustIDScores: snapshot.acoustIDScores,
+	}, true)
+	if err != nil {
+		return persistence.IncomingMatchEvaluation{}, "", "", err
+	}
+	return renderMatchingGroupResult(snapshot, groupsRevision, group, memberFences, inputs, providerKeys, cacheRevisions, stage)
 }
 
 func renderMatchingGroupResult(
-	ctx context.Context,
 	snapshot MatchingEvaluationSnapshot,
 	groupsRevision string,
 	group IncomingGroup,
@@ -755,27 +507,9 @@ func renderMatchingGroupResult(
 	inputs []MatchingInput,
 	releaseKeys []string,
 	cacheRevisions map[string]*string,
-	layout *MatchingLayoutStage,
+	layout MatchingLayoutStage,
 ) (persistence.IncomingMatchEvaluation, MatchingGroupDecision, string, error) {
-	conflicts := make(map[domain.MediaVariantID]bool)
-	groupFiles := make([]IncomingFile, 0, len(members))
-	for _, member := range members {
-		conflicts[member.FileMemberID] = snapshot.acoustIDDiagnostics[member.FileMemberID] != ""
-		groupFiles = append(groupFiles, findIncomingFile(snapshot.Grouping.Files, member.FileMemberID))
-	}
-	var core MatchingGroupEvaluationDecisionResult
-	if layout == nil {
-		var err error
-		core, err = EvaluateMatchingGroupFromInputs(ctx, MatchingGroupEvaluationInput{
-			Members: members, Inputs: inputs, Files: groupFiles,
-			ReleaseLayouts: snapshot.Provider.Releases, ConflictingFingerprints: conflicts,
-		})
-		if err != nil {
-			return persistence.IncomingMatchEvaluation{}, "", "", err
-		}
-	} else {
-		core = matchingLayoutReviewCore(snapshot.Provider.Releases, inputs, *layout)
-	}
+	core := matchingLayoutReviewCore(snapshot.Provider.Releases, inputs, layout)
 	type edgeKey = matchingGroupEdgeKey
 	byFileRelease := make(map[edgeKey][]struct{ input MatchingInput })
 	for _, input := range inputs {
@@ -789,10 +523,9 @@ func renderMatchingGroupResult(
 			releaseBest[key] = candidate.ReleaseScore.Confidence
 		}
 	}
-	releaseSelection, selectedRelease := core.ReleaseSelection, core.SelectedReleaseID
+	selectedRelease := core.SelectedReleaseID
 	decision, reason, decisionOutcome := core.Decision, core.Reason, core.Outcome
-	assignment := core.Assignment
-	assignmentCandidates, positionsByEdge := core.AssignmentCandidates, core.PositionsByFileRelease
+	positionsByEdge := core.PositionsByFileRelease
 	var selectedReleaseIdentity *MatchingDecisionSelectedRelease
 	if selectedRelease != "" {
 		for _, release := range snapshot.Provider.Releases {
@@ -805,81 +538,13 @@ func renderMatchingGroupResult(
 			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("selected provider release %q is absent from the provider snapshot", selectedRelease)
 		}
 	}
-	decisionAssignments := make([]MatchingDecisionAssignment, 0)
-	splitLeftovers := false
-	if layout != nil && decisionOutcome == MatchingDecisionOutcomeUnique {
-		decisionAssignments = matchingLayoutReviewAssignments(snapshot.Provider.Releases, *layout)
-		if layout.SplitLeftovers {
-			// The incoming full-edition pass proved exact track coverage by
-			// selection. Keep the historical all-member fence for every other
-			// result and re-prove the subset before persisting it.
-			if len(decisionAssignments) >= len(members) {
-				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("leftover layout split must assign a proper subset of the group")
-			}
-			if err := matchingLayoutAssignmentsCoverSelectedTracklist(snapshot.Provider.Releases, *layout, decisionAssignments); err != nil {
-				return persistence.IncomingMatchEvaluation{}, "", "", err
-			}
-			splitLeftovers = true
-		} else if len(decisionAssignments) != len(members) {
-			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("layout assignment does not cover every group member")
-		}
-	} else if decisionOutcome == MatchingDecisionOutcomeUnique && assignment.Unique {
-		if len(assignment.Choices) != len(members) {
-			return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("unique assignment does not cover every group member")
-		}
-		selectedByFile := make([]string, 0, len(assignment.Choices))
-		for fileID := range assignment.Choices {
-			selectedByFile = append(selectedByFile, fileID)
-		}
-		sort.Strings(selectedByFile)
-		for _, fileID := range selectedByFile {
-			candidateID := assignment.Choices[fileID]
-			var selectedEdge *MatchingAssignmentCandidate
-			for i := range assignmentCandidates {
-				candidate := &assignmentCandidates[i]
-				if candidate.FileVariantID == fileID && candidate.CandidateID == candidateID {
-					selectedEdge = candidate
-					break
-				}
-			}
-			if selectedEdge == nil {
-				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("selected assignment %q for file %q is absent from solver candidates", candidateID, fileID)
-			}
-			var fileDigest domain.MediaVariantID
-			err := fileDigest.UnmarshalText([]byte(fileID))
-			if err != nil {
-				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("parse selected assignment file member: %w", err)
-			}
-			var trackID uuid.UUID
-			for _, edge := range byFileRelease[edgeKey{fileDigest, selectedRelease}] {
-				if fmt.Sprintf("%s/%d/%d", selectedRelease, edge.input.Medium, edge.input.Track) == selectedEdge.PositionID {
-					trackID = matchingTrackID(snapshot.Provider, selectedRelease, edge.input.Medium, edge.input.Track)
-					if trackID != uuid.Nil {
-						// Matching inputs and solver positions are zero-based layout
-						// indices; persisted decisions use one-based layout coordinates.
-						decisionAssignments = append(decisionAssignments, MatchingDecisionAssignment{FileMemberID: fileDigest, ProviderTrackID: trackID, Medium: edge.input.Medium + 1, Position: edge.input.Track + 1})
-					}
-					break
-				}
-			}
-			if trackID == uuid.Nil {
-				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("selected provider track for file %q is absent from the provider snapshot", fileID)
-			}
-		}
-		assignedMembers := make(map[domain.MediaVariantID]struct{}, len(decisionAssignments))
-		for _, selected := range decisionAssignments {
-			assignedMembers[selected.FileMemberID] = struct{}{}
-		}
-		for _, member := range members {
-			if _, exists := assignedMembers[member.FileMemberID]; !exists {
-				return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("unique assignment omits group member %s", member.FileMemberID)
-			}
-		}
+	decisionAssignments := matchingLayoutReviewAssignments(snapshot.Provider.Releases, layout)
+	if len(decisionAssignments) != len(layout.Assignments) {
+		return persistence.IncomingMatchEvaluation{}, "", "", fmt.Errorf("matching result omitted selected assignments")
 	}
 	evaluationDecision := MatchingEvaluationDecision{
 		Version: matchingDecisionVersion, GroupID: group.ID,
 		Outcome: decisionOutcome, SelectedRelease: selectedReleaseIdentity, Assignments: decisionAssignments,
-		SplitLeftovers: splitLeftovers,
 	}
 
 	groupEval := persistence.IncomingMatchGroupEvaluation{GroupID: group.ID, GroupRevision: group.Revision, Members: members}
@@ -903,7 +568,7 @@ func renderMatchingGroupResult(
 		"evaluation_decision": evaluationDecision,
 		"review_proposal":     makeMatchingReviewProposal(snapshot, group, members, releaseKeys, selectedRelease),
 	}
-	if layout != nil {
+	{
 		threshold, err := persistence.CanonicalMatchingLayoutThreshold(layout.PairThreshold)
 		if err != nil {
 			return persistence.IncomingMatchEvaluation{}, "", "", err
@@ -935,7 +600,7 @@ func renderMatchingGroupResult(
 		decisionEvidence := map[string]any{
 			"schema_version": 1,
 			"group_decision": decision, "selected_release_key": selectedRelease,
-			"release_selection": releaseSelection, "edge_evidence": evidenceEdges,
+			"edge_evidence": evidenceEdges,
 		}
 		evidence, err := json.Marshal(decisionEvidence)
 		if err != nil {
@@ -1004,7 +669,9 @@ func matchingLayoutReviewCore(releases []catalogdb.MatchingRelease, inputs []Mat
 	if layout.Decision.Status == MatchingLayoutSelectionSelected {
 		core.Decision, core.Outcome = MatchingDecisionSelected, MatchingDecisionOutcomeUnique
 		core.SelectedReleaseID = layout.Decision.ReleaseID
-		core.Reason = "complete qualifying layout"
+		core.Reason = "qualifying edition"
+	} else if layout.Decision.tied {
+		core.Outcome = MatchingDecisionOutcomeTie
 	}
 	for _, edge := range inputs {
 		key := matchingGroupEdgeKey{file: edge.FileID, release: edge.ReleaseID}
@@ -1038,37 +705,6 @@ func matchingLayoutReviewAssignments(releases []catalogdb.MatchingRelease, layou
 		})
 	}
 	return assignments
-}
-
-// matchingLayoutAssignmentsCoverSelectedTracklist re-proves a leftover subset at
-// the renderer fence: the selected release must be present, non-empty, and every
-// one of its positions must appear in the decision assignments exactly once.
-func matchingLayoutAssignmentsCoverSelectedTracklist(
-	releases []catalogdb.MatchingRelease, layout MatchingLayoutStage, assignments []MatchingDecisionAssignment,
-) error {
-	var selected *catalogdb.MatchingRelease
-	for index := range releases {
-		if releases[index].ProviderKey == layout.Decision.ReleaseID {
-			selected = &releases[index]
-			break
-		}
-	}
-	if selected == nil || len(selected.Tracks) == 0 || len(assignments) != len(selected.Tracks) {
-		return fmt.Errorf("leftover layout split does not name every selected provider track exactly once")
-	}
-	assigned := make(map[uuid.UUID]bool, len(assignments))
-	for _, assignment := range assignments {
-		if assignment.ProviderTrackID == uuid.Nil || assigned[assignment.ProviderTrackID] {
-			return fmt.Errorf("leftover layout split assigns a provider track more than once")
-		}
-		assigned[assignment.ProviderTrackID] = true
-	}
-	for _, track := range selected.Tracks {
-		if track.ID == uuid.Nil || !assigned[track.ID] {
-			return fmt.Errorf("leftover layout split leaves a selected provider track unassigned")
-		}
-	}
-	return nil
 }
 
 // makeMatchingReviewProposal snapshots every group-scoped release layout and saved
@@ -1150,15 +786,6 @@ func matchingAcoustIDEvidence(snapshot MatchingEvaluationSnapshot, fileID domain
 	}
 }
 
-func allCapturesForMember(captures []persistence.IncomingGroupingCapture, id domain.MediaVariantID) []persistence.IncomingGroupingCapture {
-	result := make([]persistence.IncomingGroupingCapture, 0)
-	for _, capture := range captures {
-		if capture.VariantID.Equal(&id) {
-			result = append(result, capture)
-		}
-	}
-	return result
-}
 func findIncomingFile(files []IncomingFile, id domain.MediaVariantID) IncomingFile {
 	for _, file := range files {
 		if file.VariantID == id {
@@ -1173,18 +800,6 @@ func matchingRawTags(file IncomingFile) map[string][]string {
 		result[k] = append([]string(nil), v...)
 	}
 	return result
-}
-func matchingTrackID(snapshot persistence.ProviderMatchingSnapshot, releaseKey string, medium, position int) uuid.UUID {
-	for _, release := range snapshot.Releases {
-		if release.ProviderKey == releaseKey {
-			for _, track := range release.Tracks {
-				if track.Medium == medium && track.Position == position {
-					return track.ID
-				}
-			}
-		}
-	}
-	return uuid.Nil
 }
 func canonicalMatchingReleaseKeys(keys []string) bool {
 	for i, key := range keys {

@@ -682,6 +682,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		if err != nil {
 			return err
 		}
+		// Rewrites keep the original filename for matching when TITLE is absent.
+		if input.Rewrite != nil {
+			publication.SourceFilename = previous.SourceFilename
+		} else {
+			publication.SourceFilename = filepath.Base(input.Audio.RelativePath)
+		}
 		cover := result.CoverEmbedding
 		if sourceRepublish {
 			cover = sourceCoverProjection
@@ -820,7 +826,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		} else {
 			res, err := tx.NewUpdate().Model(&publication).
-				Column("epoch", "generation", "source_sha256", "source_probe_result_id", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
+				Column("epoch", "generation", "source_sha256", "source_probe_result_id", "source_filename", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
 					"initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").
 				Where("position_id=? AND epoch=? AND generation=?", attempt.PositionID, attempt.Epoch, *attempt.ExpectedGeneration).
 				Where("relative_path=? AND ownership=?::jsonb", previous.RelativePath, string(previous.Ownership)).

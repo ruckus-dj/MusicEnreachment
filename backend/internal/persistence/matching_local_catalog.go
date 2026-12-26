@@ -33,10 +33,11 @@ type matchingLocalGraph struct {
 
 func loadMatchingProviderReleases(ctx context.Context, db bun.IDB, ids []uuid.UUID, locking bool) (*matchingLocalGraph, error) {
 	var rows []struct {
-		ID                               uuid.UUID
-		ProviderKey, Title, MediumFormat string
+		ID                                                            uuid.UUID
+		ProviderKey, Title, MediumFormat, ReleaseDate, Disambiguation string
 	}
-	query := `SELECT id,provider_key,title,COALESCE(metadata#>>'{edition,format}','') AS medium_format
+	query := `SELECT id,provider_key,title,COALESCE(metadata#>>'{edition,format}','') AS medium_format,
+    metadata#>>'{edition,release_date}' AS release_date,metadata#>>'{edition,disambiguation}' AS disambiguation
 		FROM provider_release WHERE id IN (?) AND provider_id=? ORDER BY id`
 	if locking {
 		query += ` FOR UPDATE`
@@ -57,7 +58,7 @@ func loadMatchingProviderReleases(ctx context.Context, db bun.IDB, ids []uuid.UU
 	for _, row := range rows {
 		selected = append(selected, row.ID)
 		graph.releaseKeys[row.ID] = row.ProviderKey
-		graph.releases[row.ID] = &MatchingLocalRelease{ID: row.ID, Title: row.Title, MediumFormat: row.MediumFormat,
+		graph.releases[row.ID] = &MatchingLocalRelease{ID: row.ID, Title: row.Title, MediumFormat: row.MediumFormat, releaseDate: row.ReleaseDate, disambiguation: row.Disambiguation,
 			Artists: []MatchingLocalArtist{}, Tracks: []MatchingLocalTrack{}}
 	}
 	var credits []struct {
@@ -166,6 +167,7 @@ func loadMatchingProviderReleases(ctx context.Context, db bun.IDB, ids []uuid.UU
 		if record == nil {
 			return nil, fmt.Errorf("read local matching recording metadata: %w", sql.ErrNoRows)
 		}
+		t.musicBrainz = record.musicBrainz
 		t.RecordingDurationMS = record.duration
 		t.creditParts = record.credits
 		t.RecordingCredits = slices.DeleteFunc(slices.Clone(record.credits), func(c MatchingLocalArtist) bool { return c.ProviderArtistID == uuid.Nil })
@@ -177,11 +179,13 @@ func loadMatchingProviderReleases(ctx context.Context, db bun.IDB, ids []uuid.UU
 }
 
 type matchingLocalRecording struct {
-	duration *int64
-	credits  []MatchingLocalArtist
+	musicBrainz bool
+	duration    *int64
+	credits     []MatchingLocalArtist
 }
 
 type matchingLocalProjection struct {
+	Code                       string
 	ID, ProviderID, SourceID   uuid.UUID
 	Metadata, Fields, Evidence string
 }
@@ -203,7 +207,7 @@ func loadMatchingProviderRecordingData(ctx context.Context, db bun.IDB, ids []uu
 		projection += ` FOR SHARE`
 	}
 	var rows []matchingLocalProjection
-	if err := db.NewRaw(`SELECT r.id,r.provider_id,r.metadata::text AS metadata,p.provider_source_id AS source_id,
+	if err := db.NewRaw(`SELECT r.id,r.provider_id,catalog.code,r.metadata::text AS metadata,p.provider_source_id AS source_id,
 		p.fields::text AS fields,p.field_evidence::text AS evidence FROM provider_recording r JOIN provider catalog ON catalog.id=r.provider_id
 		LEFT JOIN LATERAL (`+projection+`) p ON true WHERE r.id IN (?) ORDER BY r.id`, bun.List(ids)).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("read accepted local matching recording projection: %w", err)
@@ -216,6 +220,7 @@ func loadMatchingProviderRecordingData(ctx context.Context, db bun.IDB, ids []uu
 		if err != nil {
 			return nil, err
 		}
+		record.musicBrainz = row.Code == "musicbrainz"
 		records[row.ID] = record
 	}
 	if len(projected) > 0 {

@@ -175,6 +175,26 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 	if target == nil || handoff != nil {
 		return nil
 	}
+	wait := persistence.IdentificationWait{ID: target.ID, Due: target.Next}
+	identified, err := identifyMatchingGroup(ctx, service.retriever, target.Captures, wait)
+	if err != nil {
+		if errors.Is(err, persistence.ErrSourceAnalysisStale) {
+			return ErrIdentificationPending
+		}
+		return err
+	}
+	if identified != nil {
+		// Identification can settle after the initial target read. Use the same
+		// capture snapshot for the extended search, its scores and the handoff.
+		current, saved, err := service.repository.ReadMatchingLocalRecheckHandoffTarget(ctx, args.RecheckID, args.Due, source)
+		if err != nil || current == nil || saved != nil {
+			return err
+		}
+		if current.CaptureDigest != target.CaptureDigest {
+			return ErrIdentificationPending
+		}
+		target = current
+	}
 	witness, err := matchingLocalRecheckWitness(*target)
 	if err != nil {
 		return err
@@ -303,7 +323,13 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	var result MatchingLayoutRecheck
 	var err error
 	if retrieval.Recovery != nil || len(retrieval.AlbumFirst) != 0 {
-		result, err = recheckLocalGlobal(ctx, input, retrieval.Recovery != nil)
+		recovery := retrieval.Recovery != nil
+		for _, receipt := range retrieval.AlbumFirst {
+			if receipt.Artist != nil && receipt.Artist.Recovery != nil {
+				recovery = true
+			}
+		}
+		result, err = recheckLocalGlobal(ctx, input, recovery)
 	} else {
 		result, err = RecheckMatchingLayout(ctx, input)
 	}

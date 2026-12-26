@@ -250,6 +250,9 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 			FileMemberID: *capture.VariantID, ProviderTrackID: source.ProviderTrackID,
 		})
 	}
+	if err := loadMatchingIdentification(ctx, tx, target.Captures, lockCatalog); err != nil {
+		return nil, incumbent, err
+	}
 	target.CaptureDigest, err = matchingLocalRecheckCaptureDigest(target.Captures)
 	if err != nil {
 		return nil, incumbent, err
@@ -273,11 +276,14 @@ func matchingLocalRecheckCaptureDigest(captures []IncomingGroupingCapture) (stri
 	type input struct {
 		Capture     IncomingGroupingCapture
 		TagEncoding json.RawMessage
+		IDs         domain.MusicBrainzIDs
+		Scores      map[string]float64
 	}
 	inputs := make([]input, 0, len(captures))
 	for _, capture := range captures {
 		capture.Mtime = fileversion.NormalizeMTime(capture.Mtime)
-		inputs = append(inputs, input{Capture: capture, TagEncoding: capture.TagEncoding})
+		inputs = append(inputs, input{Capture: capture, TagEncoding: capture.TagEncoding,
+			IDs: capture.Identification, Scores: capture.AcoustIDScores})
 	}
 	encoded, err := json.Marshal(inputs)
 	if err != nil {
@@ -391,7 +397,7 @@ func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected M
 	if err != nil {
 		return nil, incumbent, err
 	}
-	if current == nil || current.LocalDigest != expected.LocalDigest || current.Threshold != expected.Threshold {
+	if current == nil || current.LocalDigest != expected.LocalDigest || current.Threshold != expected.Threshold || current.CaptureDigest != expected.CaptureDigest {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
 	if !slices.Equal(current.Assignments, expected.Assignments) ||

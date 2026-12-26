@@ -83,76 +83,7 @@ func RecheckMatchingLayout(ctx context.Context, input MatchingLayoutRecheckInput
 	if !validMatchingConfidence(input.Threshold) {
 		return MatchingLayoutRecheck{}, fmt.Errorf("matching layout recheck threshold must be between 0 and 1")
 	}
-	if input.AuthorityMode != "automatic" {
-		return ineligibleMatchingLayoutRecheck("manual matching authority is never overridden"), nil
-	}
-	view, _, err := matchingLayoutStageFiles(input.Captures)
-	if err != nil {
-		return MatchingLayoutRecheck{}, err
-	}
-	localPairs, reason := matchingLayoutRecheckLocalPairs(view.Files, input.CurrentLocal, input.CurrentLocalAssignments)
-	if reason != "" {
-		return ineligibleMatchingLayoutRecheck(reason), nil
-	}
-
-	// CalculateMatchingLayoutStage validates the shortlist/snapshot scope and
-	// builds exactly one assignment per saved member. A selected stage is
-	// therefore already a complete, non-duplicated MusicBrainz scope.
-	stage, err := CalculateMatchingLayoutStage(
-		ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores, input.Threshold,
-	)
-	if err != nil {
-		return MatchingLayoutRecheck{}, err
-	}
-	result := MatchingLayoutRecheck{MusicBrainz: stage}
-	if stage.Decision.Status != MatchingLayoutSelectionSelected {
-		reason := stage.Decision.Reason
-		if reason == "" {
-			reason = "MusicBrainz has no complete qualifying layout"
-		}
-		result.Status, result.Reason = MatchingLayoutRecheckIneligible, reason
-		return result, nil
-	}
-
-	if stage.Decision.exactScore == nil {
-		return MatchingLayoutRecheck{}, fmt.Errorf("matching layout recheck has no exact MusicBrainz score")
-	}
-
-	localEdges, err := BuildLayoutMatchingInputs(
-		input.Captures,
-		persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{input.CurrentLocal}},
-		nil,
-		input.CurrentLocalAcoustIDScores,
-	)
-	if err != nil {
-		return MatchingLayoutRecheck{}, err
-	}
-	selected := make([]MatchingInput, 0, len(localPairs))
-	for _, edge := range localEdges {
-		key := matchingLayoutRecheckEdgeKey{fileID: edge.FileID, medium: edge.Medium, position: edge.Track}
-		if localPairs[key] {
-			selected = append(selected, edge)
-			delete(localPairs, key)
-		}
-	}
-	if len(localPairs) != 0 {
-		result.Status, result.Reason = MatchingLayoutRecheckIneligible, "current Local assignment has no comparable saved pair"
-		return result, nil
-	}
-	localScore, err := matchingLayoutRecheckScore(selected)
-	if err != nil {
-		return MatchingLayoutRecheck{}, err
-	}
-
-	result.CurrentLocalScore = localScore.RatString()
-	result.MusicBrainzScore = stage.Decision.exactScore.RatString()
-	if matchingLayoutRecheckStrictlyBetter(stage.Decision.exactScore, localScore) {
-		result.Status = MatchingLayoutRecheckMusicBrainz
-		return result, nil
-	}
-	result.Status = MatchingLayoutRecheckRetained
-	result.Reason = "MusicBrainz is not strictly better than the current Local layout"
-	return result, nil
+	return recheckLocalGlobal(ctx, input, false)
 }
 
 func ineligibleMatchingLayoutRecheck(reason string) MatchingLayoutRecheck {

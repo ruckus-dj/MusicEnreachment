@@ -243,6 +243,33 @@ func decodeDecision(raw json.RawMessage, members map[domain.MediaVariantID]struc
 }
 
 func decodeMatchingDecision(raw json.RawMessage) (service.MatchingEvaluationDecision, bool) {
+	// Historical A is an observation, never an apply authorization. Validate
+	// the archived shape here and keep the live decoder strict.
+	var envelope struct {
+		Decision json.RawMessage `json:"evaluation_decision"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		return service.MatchingEvaluationDecision{}, false
+	}
+	var saved struct {
+		service.MatchingEvaluationDecision
+		Split bool `json:"split_leftovers"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(envelope.Decision))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&saved) == nil && saved.Version == 1 {
+		if saved.Split && saved.Outcome != service.MatchingDecisionOutcomeUnique {
+			return service.MatchingEvaluationDecision{}, false
+		}
+		saved.Version = persistence.MatchingDecisionVersion
+		normalized, err := json.Marshal(map[string]any{"evaluation_decision": saved.MatchingEvaluationDecision})
+		if err != nil {
+			return service.MatchingEvaluationDecision{}, false
+		}
+		d, err := service.DecodeMatchingDecision(normalized)
+		d.Version = 1
+		return d, err == nil
+	}
 	d, err := service.DecodeMatchingDecision(raw)
 	return d, err == nil
 }

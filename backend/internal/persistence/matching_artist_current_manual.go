@@ -91,9 +91,9 @@ func previewManualCurrentArtistTx(ctx context.Context, tx bun.Tx, state manualMa
 	if err := readCurrentArtistMaterializations(ctx, tx, &input); err != nil {
 		return result, state, err
 	}
-	var evaluated []domain.MediaVariantID
-	if err := tx.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`, input.GroupID).Scan(ctx, &evaluated); err != nil {
-		return result, state, fmt.Errorf("read current manual artist member scope: %w", err)
+	evaluated, err := currentMatchingReviewMembers(ctx, tx, header, matchingCaptureMembers(input.Captures))
+	if err != nil {
+		return result, state, err
 	}
 	result, plan, err := buildManualCurrentArtistPlan(header, input, evaluated, releaseID, assignments)
 	if err != nil {

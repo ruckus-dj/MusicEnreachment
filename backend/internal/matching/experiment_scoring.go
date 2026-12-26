@@ -67,8 +67,8 @@ func artistFactor(component MatchingComponent, source []string, credits []domain
 	return best, nil
 }
 
-// scoreTrack computes just the requested cell. Readiness is checked before scoring.
-func scoreTrack(file ExperimentFile, track ExperimentTrack) (ExperimentScore, error) {
+// ScoreTrack optionally collects the exact factors used for review.
+func ScoreTrack(file ExperimentFile, track ExperimentTrack, factors *[]MatchingFactor) (ExperimentScore, error) {
 	tags := file.Tags
 	titles := tags["TITLE"]
 	if !slices.ContainsFunc(titles, textnorm.HasNonWhitespaceRune) && file.Filename != "" {
@@ -94,12 +94,20 @@ func scoreTrack(file ExperimentFile, track ExperimentTrack) (ExperimentScore, er
 	number, _ := PositionAndTotal(tags["TRACKNUMBER"], nil)
 	disc, _ := PositionAndTotal(tags["DISCNUMBER"], nil)
 	var mean albumMean
-	mean.factor(title, 4)
-	mean.factor(artist, 4)
-	mean.factor(acoustic, 4)
-	mean.factor(matchingDurationFactor(MatchingRecordingDuration, file.Duration, duration), 2)
-	mean.factor(matchingPositionFactor(MatchingTrackNumber, number, track.Number, "track"), 2)
-	mean.factor(matchingPositionFactor(MatchingDiscNumber, disc, track.Disc, "disc"), 1)
+	add := func(f MatchingFactor, weight int) {
+		mean.factor(f, weight)
+		if factors != nil {
+			f.Weight = weight
+			f.Contribution = f.Value * float64(weight)
+			*factors = append(*factors, f)
+		}
+	}
+	add(title, 4)
+	add(artist, 4)
+	add(acoustic, 4)
+	add(matchingDurationFactor(MatchingRecordingDuration, file.Duration, duration), 2)
+	add(matchingPositionFactor(MatchingTrackNumber, number, track.Number, "track"), 2)
+	add(matchingPositionFactor(MatchingDiscNumber, disc, track.Disc, "disc"), 1)
 	score := mean.score()
 	score.Value = max(0, score.Value)
 	return score, nil
@@ -119,7 +127,7 @@ type ExperimentAlbum struct {
 	Mean, Coverage  *float64 // supplied by the caller, no layout selection here
 }
 
-func releaseYear(dates []string) *int {
+func ReleaseYear(dates []string) *int {
 	for _, date := range dates {
 		year, _, _ := strings.Cut(strings.TrimSpace(date), "-")
 		if n, err := strconv.Atoi(year); err == nil && len(year) == 4 && n > 0 {
@@ -174,7 +182,7 @@ func (a *albumFactors) collect(entry albumFile, album ExperimentAlbum) error {
 	_, discs := PositionAndTotal(tags["DISCNUMBER"], tags["DISCTOTAL"])
 	a[0].factor(title, 1)
 	a[1].factor(artist, 1)
-	a[2].factor(matchingPositionFactor("year", releaseYear(tags["DATE"]), album.Year, "year"), 1)
+	a[2].factor(matchingPositionFactor("year", ReleaseYear(tags["DATE"]), album.Year, "year"), 1)
 	a[3].factor(matchingPositionFactor(MatchingTrackTotal, tracks, entry.TrackTotal, "tracks"), 1)
 	a[4].factor(matchingPositionFactor(MatchingDiscTotal, discs, album.DiscTotal, "discs"), 1)
 	return nil

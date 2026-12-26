@@ -390,7 +390,7 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testin
 		FROM incoming_match_evaluation evaluation WHERE evaluation.target_run_id=?`, f.runID, f.runID, f.runID).Scan(ctx, &completed); err != nil {
 		t.Fatal(err)
 	}
-	if completed.Completion != "full_edition" || completed.Searches != len(plan.Stages) ||
+	if completed.Completion != "exhausted" || completed.Searches != len(plan.Stages) ||
 		completed.Scored != len(plan.Stages) || completed.Selected == nil || *completed.Selected != 0 || completed.AppliedUse != 1 {
 		t.Fatalf("full edition did not finish all queries with first-stage provenance and recording proof: %+v", completed)
 	}

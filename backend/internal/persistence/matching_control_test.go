@@ -37,12 +37,10 @@ func TestMatchingControlDistinguishesUnknownInventoryFromInvalidKind(t *testing.
 		t.Fatalf("unique outcome without a selected stage = %q, %v", kind, err)
 	}
 	selected := 99
-	fallback.Completion = "full_edition"
-	fallback.TerminalInventory = nil
 	fallback.SelectedStageIndex = &selected
 	e.GroupID = uuid.MustParse(key)
-	e.Evidence = []byte(`{"fallback_full_edition":true,"evaluation_decision":{
-		"version":1,"group_id":"` + key + `","outcome":"unique",
+	e.Evidence = []byte(`{"evaluation_decision":{
+		"version":2,"group_id":"` + key + `","outcome":"unique",
 		"selected_release":{"provider_release_id":"` + key + `","provider_release_key":"` + key + `"},
 		"assignments":[{"provider_track_id":"` + key + `","medium":1,"position":1,
 		"file_member_id":"0000000000000000000000000000000000000000000000000000000000000000"}]}}`)

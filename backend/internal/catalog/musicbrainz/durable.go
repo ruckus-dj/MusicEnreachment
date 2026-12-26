@@ -166,8 +166,8 @@ func RankDiscography(members []persistence.MatchingAcquisitionCapturedMember, id
 }
 
 // Plan selects the same route for initial admission and Local rechecks.
-func Plan(tags []map[string][]string) (policy.TypedFallbackQueryPlan, string) {
-	stages, artist := policy.PlanFallbackQueries(tags)
+func Plan(tags []map[string][]string, members []domain.CatalogMember) (policy.TypedFallbackQueryPlan, string) {
+	stages, artist := policy.PlanIdentifiedQueries(tags, members)
 	if artist {
 		return stages, policy.PlanArtistQuery(tags)
 	}

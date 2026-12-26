@@ -25,6 +25,7 @@ type TrackPublication struct {
 	Epoch                uuid.UUID       `bun:"epoch,type:uuid"`
 	Generation           uuid.UUID       `bun:"generation,type:uuid"`
 	SourceSHA256         []byte          `bun:"source_sha256,notnull"`
+	SourceFilename       string          `bun:"source_filename,nullzero" json:"-"`
 	SourceProbeResultID  *uuid.UUID      `bun:"source_probe_result_id,type:uuid,notnull"`
 	RelativePath         string          `bun:"relative_path"`
 	Ownership            json.RawMessage `bun:"ownership,type:jsonb"`

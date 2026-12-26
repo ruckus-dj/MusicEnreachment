@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"context"
 	"errors"
 	"math"
 	"math/big"
@@ -9,6 +10,14 @@ import (
 )
 
 func TestExperimentLayout(t *testing.T) {
+	t.Run("cancellation during scoring discards the layout", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		result, err := PreviewTrial(ctx, []TrialSource{{ID: "source"}}, TrialRelease{ID: "release", Positions: []TrialPosition{{}}}, TrialThreshold, 10, func(TrialSource, TrialPosition, ExperimentScore, []MatchingFactor) { cancel() })
+		if !errors.Is(err, context.Canceled) || result.ID != "" {
+			t.Fatalf("canceled layout: %+v, %v", result, err)
+		}
+	})
 	row := func(folders string, values ...float64) trialRow {
 		var r trialRow
 		for _, folder := range folders {
@@ -26,7 +35,7 @@ func TestExperimentLayout(t *testing.T) {
 			t.Fatalf("oracle %v, want %v", oracle, want)
 		}
 		want = oracle
-		got, err := solveTrial(rows, threshold, 10000)
+		got, err := solveTrial(t.Context(), rows, threshold, 10000)
 		if err != nil || !slices.Equal(got, want) {
 			t.Fatalf("solveTrial(%v, %g) = (%v, %v), want %v", rows, threshold, got, err, want)
 		}
@@ -104,7 +113,7 @@ func TestExperimentLayout(t *testing.T) {
 
 	t.Run("budget exhausted", func(t *testing.T) {
 		rows := []trialRow{row("ab", 1, .8), row("bc", 1, .9), row("c", 1, .85)}
-		if _, err := solveTrial(rows, .7, 1); !errors.Is(err, errTrialBudget) {
+		if _, err := solveTrial(t.Context(), rows, .7, 1); !errors.Is(err, errTrialBudget) {
 			t.Fatalf("budget 1: got %v, want %v", err, errTrialBudget)
 		}
 		check(t, rows, .7, nil)

@@ -19,6 +19,7 @@ import (
 // accepted empty result has non-nil, empty universe lists. Neither transport identifiers
 // nor release and recording card fields belong to the result.
 type MatchingFallbackStageFact struct {
+	Artist *policy.ArtistCatalogEvidence  `json:"artist,omitempty"`
 	Stage  policy.TypedFallbackQueryStage `json:"stage"`
 	Result MatchingFallbackUniverse       `json:"result"`
 }
@@ -116,8 +117,16 @@ func readMatchingFallbackStageFact(ctx context.Context, db bun.IDB, runID uuid.U
 
 // validate checks the stored fact shape, including explicit empty result lists.
 func (fact MatchingFallbackStageFact) validate() error {
+	if fact.Stage.Kind == policy.ArtistCatalogStage {
+		if fact.Artist == nil || fact.Artist.Key != "artist-search:0:1:"+fact.Stage.Query ||
+			fact.Result.Kind != policy.ArtistCatalogStage || fact.Result.Version != MatchingFallbackUniverseVersion ||
+			fact.Result.Hits == nil || len(fact.Result.Hits) != 0 || !ValidArtistCatalogEvidence(fact.Artist, fact.Result.ReleaseIDs) {
+			return errors.New("invalid artist catalog discovery")
+		}
+		return nil
+	}
 	kind, _, known := policy.ProviderKindForFallbackStage(fact.Stage.Kind)
-	if !known || kind != fact.Result.Kind || fact.Result.Version != MatchingFallbackUniverseVersion || fact.Result.ReleaseIDs == nil || fact.Result.Hits == nil {
+	if fact.Artist != nil || !known || kind != fact.Result.Kind || fact.Result.Version != MatchingFallbackUniverseVersion || fact.Result.ReleaseIDs == nil || fact.Result.Hits == nil {
 		return errors.New("invalid saved fallback stage fact")
 	}
 	if kind == "provider_release_lookup" {
@@ -131,6 +140,57 @@ func (fact MatchingFallbackStageFact) validate() error {
 		}
 	}
 	return nil
+}
+
+// ValidArtistCatalogEvidence checks only the bounded artist contribution.
+// The other stages can add any number of distinct releases.
+func ValidArtistCatalogEvidence(a *policy.ArtistCatalogEvidence, ids []string) bool {
+	if a == nil || !validSHA256(a.Digest) || !validMatchingReleaseIDs(ids) || len(ids) > MatchingReleaseShortlistLimit {
+		return false
+	}
+	deps := a.Dependencies
+	if deps != nil && !canonicalDependenciesValid(*deps) {
+		return false
+	}
+	if d := a.Recovery; d != nil {
+		if a.Reason != "artist_search_no_results" || deps == nil || d.Version != policy.RecoveryPlanVersion ||
+			d.Truncated || !slices.Equal(d.Shortlist, ids) || len(d.Receipts) < 2 ||
+			d.Receipts[0].Key != a.Key || d.Receipts[0].Digest != a.Digest {
+			return false
+		}
+		for i, receipt := range d.Receipts {
+			if !receipt.Valid(i == 0) {
+				return false
+			}
+		}
+		return true
+	}
+	if a.Reason == "artist_search_no_results" {
+		return deps == nil && len(ids) == 0
+	}
+	if deps == nil || len(deps.Entities) == 0 || deps.Entities[0].Kind != "artist" || deps.Entities[0].Absent {
+		return false
+	}
+	if a.Reason == "artist_not_fit" {
+		return len(ids) == 0 && len(deps.Entities) == 1 && len(deps.Discographies) == 0
+	}
+	if len(deps.Discographies) != 1 || deps.Discographies[0].ArtistMBID != deps.Entities[0].MBID ||
+		len(ids) != min(len(deps.Entities)-1, MatchingReleaseShortlistLimit) {
+		return false
+	}
+	if len(ids) == 0 {
+		return a.Reason == "catalog_no_results"
+	}
+	found := 0
+	for _, ref := range deps.Entities[1:] {
+		if ref.Kind != "release" {
+			return false
+		}
+		if _, ok := slices.BinarySearch(ids, ref.MBID); ok {
+			found++
+		}
+	}
+	return a.Reason == "" && found == len(ids)
 }
 
 // Digest identifies the accepted logical result in the scored stage witness.

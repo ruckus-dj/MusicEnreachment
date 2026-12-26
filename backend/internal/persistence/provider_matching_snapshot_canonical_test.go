@@ -40,7 +40,7 @@ func TestCanonicalMatchingTrackEmbeddedCreditDoesNotUseGlobalArtist(t *testing.T
 	entities := []MatchingProjectionEntity{{Kind: "artist", ProviderKey: artist, Name: "Unrelated global name"}}
 	applyCanonicalMatchingTrackProjections(releases, entities)
 	track := releases[0].Tracks[0]
-	if track.TrackTitle != "Embedded" || track.TrackArtists == nil || !reflect.DeepEqual(*track.TrackArtists, []string{"Embedded artist"}) {
+	if len(track.ScoringCredits) != 1 || track.ScoringCredits[0].DisplayName() != "Embedded artist" || track.TrackTitle != "Embedded" || track.TrackArtists == nil || !reflect.DeepEqual(*track.TrackArtists, []string{"Embedded artist"}) {
 		t.Fatalf("unexpected embedded projection: %+v", track)
 	}
 }

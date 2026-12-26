@@ -37,17 +37,13 @@ type Candidates struct {
 }
 
 type AlbumReceipt struct {
-	Key        string   `json:"key"`
-	Digest     string   `json:"digest"`
-	ReleaseIDs []string `json:"release_ids"`
+	Artist     *policy.ArtistCatalogEvidence `json:"artist,omitempty"`
+	Key        string                        `json:"key"`
+	Digest     string                        `json:"digest"`
+	ReleaseIDs []string                      `json:"release_ids"`
 }
 
-type Recovery struct {
-	Version   int                      `json:"version"`
-	Receipts  []policy.RecoveryReceipt `json:"receipts"`
-	Shortlist []string                 `json:"shortlist"`
-	Truncated bool                     `json:"truncated,omitempty"`
-}
+type Recovery = policy.RecoveryDiscovery
 
 type SearchKeys struct {
 	Release   string `json:"release"`

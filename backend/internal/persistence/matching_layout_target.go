@@ -40,6 +40,8 @@ func requireMatchingLayoutEvidenceReadCommitted(ctx context.Context, tx bun.Tx) 
 // otherwise the saved tag corrections would be absent from the canonical target
 // evidence. The capture list is ordered by location identity.
 type matchingLayoutTargetEvidence struct {
+	AcousticSHA256   string                        `json:"acoustic_sha256,omitempty"`
+	PolicyVersion    int                           `json:"policy_version"`
 	SchemaVersion    int                           `json:"schema_version"`
 	Target           automaticArtistTargetCapture  `json:"target"`
 	Captures         []matchingLayoutTargetCapture `json:"captures"`
@@ -162,7 +164,7 @@ func readMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID,
 		if err != nil {
 			return evidence, nil, err
 		}
-		if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
+		if err := requireCurrentMatchingMembers(activity, false); err != nil {
 			return evidence, nil, err
 		}
 		members, readyCount = activity.ActiveReady, activity.ReadyCount
@@ -182,7 +184,7 @@ func readMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID,
 	if err != nil {
 		return evidence, nil, err
 	}
-	return buildMatchingLayoutTargetEvidence(target, grouping.Revision, pairThreshold)
+	return buildMatchingLayoutTargetEvidence(ctx, tx, locking, target, grouping.Revision, pairThreshold)
 }
 
 // Scan admission can mark a root unavailable without the source mutation
@@ -197,12 +199,32 @@ func lockMatchingLayoutTargetRoots(ctx context.Context, tx bun.Tx, groupID uuid.
 	return nil
 }
 
-func buildMatchingLayoutTargetEvidence(target automaticArtistTargetCapture, groupingRevision int64, pairThreshold string) (matchingLayoutTargetEvidence, []IncomingGroupingCapture, error) {
+func buildMatchingLayoutTargetEvidence(ctx context.Context, tx bun.Tx, locking bool, target automaticArtistTargetCapture, groupingRevision int64, pairThreshold string) (matchingLayoutTargetEvidence, []IncomingGroupingCapture, error) {
 	readyCaptures, err := matchingLayoutTargetReadyCaptures(target)
 	if err != nil {
 		return matchingLayoutTargetEvidence{}, nil, err
 	}
+	if err := loadMatchingIdentification(ctx, tx, readyCaptures, locking); err != nil {
+		return matchingLayoutTargetEvidence{}, nil, err
+	}
+	// A Local edition can point to a MusicBrainz recording. Fence the per-file
+	// scores used by the layout without persisting another copy of the response.
+	scores := make(map[uuid.UUID]map[string]float64)
+	for _, capture := range readyCaptures {
+		if len(capture.AcoustIDScores) > 0 {
+			scores[capture.LocationID] = capture.AcoustIDScores
+		}
+	}
+	var acoustic string
+	if len(scores) > 0 {
+		acoustic, err = digestCurrentArtistValues("melo:matching:layout:acoustic:v2", scores)
+		if err != nil {
+			return matchingLayoutTargetEvidence{}, nil, err
+		}
+	}
 	return matchingLayoutTargetEvidence{
+		AcousticSHA256:   acoustic,
+		PolicyVersion:    MatchingDecisionVersion,
 		SchemaVersion:    matchingLayoutTargetEvidenceVersion,
 		Target:           target,
 		Captures:         matchingLayoutTargetTagEncodings(target),
@@ -229,6 +251,9 @@ func recheckMatchingLayoutTarget(ctx context.Context, tx bun.Tx, groupID uuid.UU
 	var stored matchingLayoutTargetEvidence
 	if err := json.Unmarshal(expectedCanonical, &stored); err != nil {
 		return nil, err
+	}
+	if stored.PolicyVersion != MatchingDecisionVersion {
+		return nil, fmt.Errorf("matching layout policy changed: %w", ErrIncomingMatchConflict)
 	}
 	current, readyCaptures, err := readMatchingLayoutTarget(ctx, tx, groupID, &stored.Target, locking)
 	if err != nil {

@@ -420,3 +420,13 @@ func matchingQueryScopeContainsMember(memberGroups map[uuid.UUID]map[domain.Medi
 	}
 	return false
 }
+
+func allCapturesForMember(captures []persistence.IncomingGroupingCapture, id domain.MediaVariantID) []persistence.IncomingGroupingCapture {
+	result := make([]persistence.IncomingGroupingCapture, 0)
+	for _, capture := range captures {
+		if capture.VariantID.Equal(&id) {
+			result = append(result, capture)
+		}
+	}
+	return result
+}

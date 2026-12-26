@@ -36,9 +36,30 @@ type matchingLocalConfirmInput struct {
 	Body    matchingLocalConfirmBody `json:"body"`
 }
 
+type matchingLocalSuggestionsInput struct {
+	GroupID   uuid.UUID `path:"group_id"`
+	ReleaseID uuid.UUID `path:"release_id"`
+}
+
+type matchingLocalSuggestionsOutput struct {
+	Body []service.MatchingReviewTrackAssignment `nullable:"false"`
+}
+
 type matchingLocalOutput struct{ Body service.MatchingLocalPreview }
 
 func registerMatchingLocal(api huma.API, local *service.MatchingLocalService) {
+	huma.Register(api, huma.Operation{OperationID: "get-incoming-group-local-matching-suggestions", Method: http.MethodGet,
+		Path: "/incoming-groups/{group_id}/matching/local/{release_id}/suggestions", Summary: "Suggest file assignments for a selected Local release", Tags: []string{"Sources"}},
+		func(ctx context.Context, input *matchingLocalSuggestionsInput) (*matchingLocalSuggestionsOutput, error) {
+			if local == nil {
+				return nil, huma.Error503ServiceUnavailable("local matching is unavailable")
+			}
+			result, err := local.Suggestions(ctx, input.GroupID, input.ReleaseID)
+			if err != nil {
+				return nil, matchingLocalHTTPError(err)
+			}
+			return &matchingLocalSuggestionsOutput{Body: result}, nil
+		})
 	huma.Register(api, huma.Operation{OperationID: "preview-incoming-group-local-matching", Method: http.MethodPost,
 		Path: "/incoming-groups/{group_id}/matching/local/preview", Summary: "Preview an explicit local release for an incoming group", Tags: []string{"Sources"}},
 		func(ctx context.Context, input *matchingLocalPreviewInput) (*matchingLocalOutput, error) {

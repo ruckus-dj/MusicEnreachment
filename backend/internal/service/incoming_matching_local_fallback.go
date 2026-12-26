@@ -39,10 +39,8 @@ func (service *IncomingMatchingReconciliation) WithLocalFallback(repository inco
 // returns false when this generation has no outage-specific obligation and must
 // therefore continue through ordinary reconciliation.
 //
-// A full usable Local layout is applied and acknowledged atomically. A proved
-// absence (or an incomplete catalog layout, which the product contract sends to
-// manual review) settles only the observed generation and admits nothing. No
-// partial layout is ever written.
+// Apply the selected Local pairs atomically. Unassigned files stay in the
+// group for manual review. Missing catalog data never authorizes a write.
 func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx context.Context, groupID uuid.UUID, requestedGeneration int64) (bool, error) {
 	if service.localFallback == nil || service.localCatalog == nil {
 		return false, nil
@@ -66,7 +64,7 @@ func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx conte
 		return true, fmt.Errorf("calculate outage fallback layout: %w", err)
 	}
 	if layout.Stage.Decision.Status != MatchingLayoutSelectionSelected {
-		// No usable complete layout for the observed generation. The settlement
+		// No qualifying layout for the observed generation. The settlement
 		// transaction rechecks the frozen target and catalog evidence before it
 		// acknowledges this generation as manual review.
 		err := service.localFallback.SettleAutomaticLocalFallbackManual(ctx, persistence.AutomaticLocalFallbackSettlement{

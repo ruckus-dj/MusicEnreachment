@@ -26,7 +26,7 @@ func currentFallbackAutoAlbumEligible(ctx context.Context, db bun.IDB, groupID u
 	if header.ResultKind != MatchingFallbackCurrentResultKind || header.EvaluationRevision != revision || header.CalcOrder == nil {
 		return false, nil
 	}
-	decision, _, err := currentAutomaticApplyDecision(header)
+	decision, err := currentAutomaticApplyDecision(header)
 	if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingManualProtection) {
 		return false, nil
 	}

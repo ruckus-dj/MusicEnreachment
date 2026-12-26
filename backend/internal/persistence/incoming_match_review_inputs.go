@@ -155,7 +155,11 @@ func readActiveReviewCaptures(ctx context.Context, tx bun.Tx, activity IncomingM
 	if len(locationIDs) == 0 {
 		return []IncomingGroupingCapture{}, nil
 	}
-	return loadIncomingGroupingCapturesForLocations(ctx, tx, locationIDs)
+	captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locationIDs)
+	if err != nil {
+		return nil, err
+	}
+	return captures, loadMatchingIdentification(ctx, tx, captures, false)
 }
 
 func readArtistCurrentReviewProjection(ctx context.Context, tx bun.Tx, input *CurrentArtistInputV1, requested []string) (ProviderMatchingSnapshot, error) {
@@ -187,7 +191,7 @@ func readArtistCurrentReviewProjection(ctx context.Context, tx bun.Tx, input *Cu
 
 // currentArtistDisplayEvidence hides an obsolete proposal only in the review
 // response. The evaluation's stored decision and provenance stay untouched.
-func currentArtistDisplayEvidence(evidence json.RawMessage, graph ProviderMatchingSnapshot) (json.RawMessage, error) {
+func currentArtistDisplayEvidence(evidence json.RawMessage, graph ProviderMatchingSnapshot, members []domain.MediaVariantID) (json.RawMessage, error) {
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(evidence, &fields); err != nil {
 		return nil, fmt.Errorf("decode current artist review evidence: %w", err)
@@ -220,7 +224,19 @@ func currentArtistDisplayEvidence(evidence json.RawMessage, graph ProviderMatchi
 	}
 	if (proposal.SelectedRelease == nil || fits(*proposal.SelectedRelease)) &&
 		!slices.ContainsFunc(proposal.Releases, func(release manualProposalRelease) bool { return !fits(release) }) {
-		return evidence, nil
+		if len(proposal.Files) <= len(members) {
+			return evidence, nil
+		}
+		proposal.Files = slices.DeleteFunc(proposal.Files, func(file manualProposalFile) bool {
+			_, active := slices.BinarySearchFunc(members, file.FileMemberID, compareMatchingMedia)
+			return !active
+		})
+		filtered, err := json.Marshal(proposal)
+		if err != nil {
+			return nil, err
+		}
+		fields["review_proposal"] = filtered
+		return json.Marshal(fields)
 	}
 	delete(fields, "review_proposal")
 	return json.Marshal(fields)

@@ -1,12 +1,13 @@
 package matching
 
 import (
+	"context"
 	"math"
 	"math/big"
 	"slices"
 )
 
-func solveTrial(rows []trialRow, threshold float64, budget int) ([]int, error) {
+func solveTrial(ctx context.Context, rows []trialRow, threshold float64, budget int) ([]int, error) {
 	result := make([]int, len(rows))
 	for _, indices := range trialComponents(rows) {
 		group := make([]trialRow, len(indices))
@@ -14,15 +15,21 @@ func solveTrial(rows []trialRow, threshold float64, budget int) ([]int, error) {
 			group[i] = rows[index]
 		}
 
-		costs := trialCosts(group, threshold)
+		costs := trialCosts(ctx, group, threshold)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		var assignment []int
 		if trialClique(group) {
-			assignment = trialHungarian(costs, len(group[0].scores))
+			assignment = trialHungarian(ctx, costs, len(group[0].scores))
 		} else {
-			assignment = trialSearch(group, costs, &budget)
-			if assignment == nil {
-				return nil, errTrialBudget
-			}
+			assignment = trialSearch(ctx, group, costs, &budget)
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if assignment == nil {
+			return nil, errTrialBudget
 		}
 		for i, index := range indices {
 			result[index] = assignment[i]
@@ -102,7 +109,7 @@ type trialEdge struct {
 // Each row contributes one digit in base m+1, with zero for a free row.
 // The entire digit string fits below one count unit, and all n counts
 // together with the digits fit below one unit of scaled surplus.
-func trialCosts(rows []trialRow, threshold float64) [][]trialEdge {
+func trialCosts(ctx context.Context, rows []trialRow, threshold float64) [][]trialEdge {
 	n, m := len(rows), len(rows[0].scores)
 	base := big.NewInt(int64(m + 1))
 	count := new(big.Int).Exp(base, big.NewInt(int64(n)), nil)
@@ -127,6 +134,9 @@ func trialCosts(rows []trialRow, threshold float64) [][]trialEdge {
 	floor := scaled(threshold)
 	costs := make([][]trialEdge, n)
 	for i, row := range rows {
+		if ctx.Err() != nil {
+			return nil
+		}
 		place.Quo(place, base)
 		for j, score := range row.scores {
 			if score.Weight == 0 || score.Value < threshold {
@@ -148,7 +158,7 @@ func trialCosts(rows []trialRow, threshold float64) [][]trialEdge {
 
 // Rectangular Hungarian algorithm. Column zero is the augmenting path
 // root, and owner[j] is the one-based row matched to column j.
-func trialHungarian(costs [][]trialEdge, m int) []int {
+func trialHungarian(ctx context.Context, costs [][]trialEdge, m int) []int {
 	n := len(costs)
 	width := m + n + 1
 	owner := make([]int, width)
@@ -165,6 +175,9 @@ func trialHungarian(costs [][]trialEdge, m int) []int {
 		owner[0] = i + 1
 		var j int
 		for owner[j] != 0 {
+			if ctx.Err() != nil {
+				return nil
+			}
 			used[j] = true
 			r := owner[j]
 			for _, edge := range costs[r-1] {
@@ -225,11 +238,14 @@ func trialColumnIndex(column, m int) int {
 
 // Iterative branch and bound. Charge the root and each feasible child
 // against the shared budget. A partial optimum never escapes on exhaustion.
-func trialSearch(rows []trialRow, costs [][]trialEdge, budget *int) []int {
+func trialSearch(ctx context.Context, rows []trialRow, costs [][]trialEdge, budget *int) []int {
 	n, m := len(rows), len(rows[0].scores)
 	conflicts := make([][]int, n)
 	suffix := make([]big.Int, n+1)
 	for i := n - 1; i >= 0; i-- {
+		if ctx.Err() != nil {
+			return nil
+		}
 		for j := range i {
 			if trialOverlap(rows[i].folders, rows[j].folders) {
 				conflicts[i] = append(conflicts[i], j)
@@ -252,6 +268,9 @@ func trialSearch(rows []trialRow, costs [][]trialEdge, budget *int) []int {
 	next := make([]int, n)
 	prefix := make([]big.Int, n+1)
 	for depth := 0; depth >= 0; {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if next[depth] == len(costs[depth]) {
 			next[depth] = 0
 			depth--

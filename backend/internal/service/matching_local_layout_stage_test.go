@@ -170,8 +170,12 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 		t.Fatalf("validate exact selected layout: %v", err)
 	}
 	sealed.Assignments = sealed.Assignments[:1]
+	if err := sealed.Validate(0.99, ready, projection); err != nil {
+		t.Fatalf("validate partial layout: %v", err)
+	}
+	sealed.Assignments = nil
 	if err := sealed.Validate(0.99, ready, projection); err == nil {
-		t.Fatal("durable decision accepted a partial layout")
+		t.Fatal("selected edition without a pair accepted")
 	}
 
 	members, err := MatchingLayoutRetrievalMembers(captures[:1])

@@ -13,7 +13,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingMatchFixture, runID uuid.UUID, revision string, secondTrack uuid.UUID, split bool) {
+func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingMatchFixture, runID uuid.UUID, revision string, secondTrack uuid.UUID, partial bool) {
 	t.Helper()
 	ctx := t.Context()
 	repository := persistence.NewSetupManagerRepository(db)
@@ -30,12 +30,12 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 	exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{layout_pair_threshold}','"0.8"')
 		WHERE group_id=?`, fixture.group.ID)
 	wantPositions := 2
-	if !split {
+	if !partial {
 		wantPositions = 1
 		// Record a position-only decision against the same edition. A live
 		// attachment on its other track must not broaden the accepted scope.
 		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=
-			jsonb_set(jsonb_set(evaluation_evidence,'{fallback_full_edition}','false'),
+			jsonb_set(evaluation_evidence,
 				'{evaluation_decision,assignments}',jsonb_build_array(evaluation_evidence #> '{evaluation_decision,assignments,0}'))
 			WHERE group_id=?`, fixture.group.ID)
 	}
@@ -91,12 +91,19 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 	if err := db.NewRaw(`SELECT album_delivery FROM publication_automatic_album WHERE apply_operation_id=?`, applyID).Scan(ctx, &delivery); err != nil {
 		t.Fatalf("accepted positions did not create an album grant: %v", err)
 	}
-	if split {
+	if partial {
+		candidates := persistence.NewIncomingMatchCandidateRepository(db)
+		preview, err := candidates.PreviewMatchingManual(ctx, fixture.group.ID, revision, fixture.releaseID, nil)
+		if err != nil || len(preview.Members) != 1 || len(preview.OmittedMemberIDs) != 1 ||
+			preview.OmittedMemberIDs[0] == fixture.memberA || preview.OmittedMemberIDs[0] == fixture.memberB {
+			t.Fatalf("manual preview did not expose just the unassigned file: %+v, %v", preview, err)
+		}
+		exec(`UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton`)
 		if _, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery); !errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) {
-			t.Fatalf("split must defer while grouping is stale: %v", err)
+			t.Fatalf("delivery must defer while grouping is stale: %v", err)
 		}
 		// Rebuilding the incoming group can replace its current result.
-		exec(`UPDATE incoming_match_evaluation SET evaluation_revision='post-split-recalculation' WHERE group_id=?`, fixture.group.ID)
+		exec(`UPDATE incoming_match_evaluation SET evaluation_revision='newer-evaluation' WHERE group_id=?`, fixture.group.ID)
 		exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
 	}
 	album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery)
@@ -121,7 +128,7 @@ func verifyCurrentFallbackAutoAlbum(t *testing.T, db *bun.DB, fixture *incomingM
 	if err := persistence.ValidateCurrentFallbackAutoAlbumForTest(ctx, repository, album); err != nil {
 		t.Fatalf("unrelated layout change revoked the first position: %v", err)
 	}
-	if split {
+	if partial {
 		if err := persistence.ValidateCurrentFallbackAutoAlbumPositionForTest(ctx, repository, album, album.Scope[1]); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 			t.Fatalf("admission allowed moved position: %v", err)
 		}

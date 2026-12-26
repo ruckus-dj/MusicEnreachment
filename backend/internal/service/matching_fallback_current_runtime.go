@@ -8,7 +8,9 @@ import (
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 type currentFallbackRuntimeRepository interface {
@@ -26,6 +28,44 @@ type currentFallbackRuntimeRepository interface {
 
 type CurrentFallbackPublisher interface {
 	PublishCurrentFallbackCalculationForDelivery(context.Context, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, persistence.CurrentFallbackCalculationStart, persistence.CurrentFallbackCalculationResult) (bool, error)
+}
+
+// FetchFallbackArtistCatalog is provider-queue work only. The regular fallback
+// wake hydrates the accepted IDs and owns the single terminal calculation.
+func (acquisition *MatchingAcquisitionService) FetchFallbackArtistCatalog(ctx context.Context, job persistence.FallbackArtistDelivery) error {
+	repository, ok := acquisition.repository.(interface {
+		FallbackArtistCatalog(context.Context, persistence.FallbackArtistDelivery, *persistence.MatchingFallbackStageFact) (*persistence.FallbackArtistInput, error)
+		RecordFallbackArtistOutage(context.Context, persistence.FallbackArtistDelivery) error
+	})
+	fetch, configured := acquisition.providers.(*ProviderFetchService)
+	if !ok || !configured {
+		return errors.New("artist catalog acquisition unavailable")
+	}
+	input, err := repository.FallbackArtistCatalog(ctx, job, nil)
+	if err != nil || input == nil {
+		return err
+	}
+	scope, err := fetch.matchingLocalRecheckProviderScope(ctx, input.Source)
+	if err != nil {
+		return err
+	}
+	receipt, err := fetch.musicBrainzCatalog(scope).DiscoverArtistCatalog(ctx, input.Members, input.Stage.Query)
+	if err != nil {
+		if ctx.Err() == nil && musicbrainz.UnavailableReason(err) != "" {
+			if saveErr := repository.RecordFallbackArtistOutage(ctx, job); saveErr != nil {
+				return errors.Join(err, saveErr)
+			}
+		}
+		return err
+	}
+	_, err = repository.FallbackArtistCatalog(ctx, job, &persistence.MatchingFallbackStageFact{
+		Stage: input.Stage, Artist: receipt.Artist,
+		Result: persistence.MatchingFallbackUniverse{
+			Version: persistence.MatchingFallbackUniverseVersion, Kind: input.Stage.Kind,
+			ReleaseIDs: receipt.ReleaseIDs, Hits: []persistence.MatchingFallbackUniverseHit{},
+		},
+	})
+	return err
 }
 
 // ContinueCurrentFallbackWake claims only the persisted current fallback route,
@@ -83,11 +123,14 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		if start.NextStage == nil {
 			return false, fmt.Errorf("current fallback calculation has no next stage")
 		}
-		operation, err := mbcatalog.PrepareStage(ctx, acquisition.providers, *start.NextStage)
-		if err != nil {
-			return false, err
+		var child persistence.MatchingProviderRequest
+		if start.NextStage.Kind != policy.ArtistCatalogStage {
+			operation, err := mbcatalog.PrepareStage(ctx, acquisition.providers, *start.NextStage)
+			if err != nil {
+				return false, err
+			}
+			child = persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
 		}
-		child := persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
 		changed, err := repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, *delivery, start, child)
 		if err != nil {
 			return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)

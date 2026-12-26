@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
 
@@ -140,6 +140,7 @@ func currentArtistGraphDigest(input CurrentArtistCalculationInput) (string, erro
 		DisplayedNumber      string
 		ScoreTitle           string
 		ScoreArtists         []string
+		ScoreCredits         []domain.ArtistCredit
 		ScoreLengthMS        *int64
 		ScoreReleaseLengthMS *int64
 		LengthMS             *int64
@@ -151,24 +152,37 @@ func currentArtistGraphDigest(input CurrentArtistCalculationInput) (string, erro
 		Credits              []currentArtistCreditValue
 		TrackCreditOverride  bool
 	}
+	type releaseScoringFields struct {
+		Date   string
+		Media  []struct{ Position *int }
+		Tracks []struct {
+			Medium, Position int
+			RecordingKey     string `json:"recording_provider_key"`
+			Number           *int   `json:"musicbrainz_position"`
+		} `json:"normalized_tracks"`
+	}
 	type releaseValue struct {
-		ID        uuid.UUID
-		Key       string
-		Title     string
-		Complete  bool
-		SplitType string
-		Artists   []string
-		Credits   []currentArtistCreditValue
-		Tracks    []trackValue
+		ID       uuid.UUID
+		Key      string
+		Title    string
+		Complete bool
+		Scoring  releaseScoringFields
+		Artists  []string
+		Credits  []currentArtistCreditValue
+		Tracks   []trackValue
 	}
 	releases := make([]releaseValue, 0, len(input.Projection.Releases))
 	for i, release := range input.Projection.Releases {
 		materialization := input.Materializations[i]
 		value := releaseValue{
-			ID: release.ID, Key: release.ProviderKey, Title: release.Name, Complete: release.Complete,
-			SplitType: currentArtistReleaseSplitType(release.Fields),
-			Credits:   currentArtistCreditValues(materialization.Release.Credits),
-			Tracks:    make([]trackValue, 0, len(release.Tracks)),
+			ID: release.ID, Key: release.ProviderKey, Title: release.FullTitle(), Complete: release.Complete,
+			Credits: currentArtistCreditValues(materialization.Release.Credits),
+			Tracks:  make([]trackValue, 0, len(release.Tracks)),
+		}
+		if len(release.Fields) != 0 {
+			if err := json.Unmarshal(release.Fields, &value.Scoring); err != nil {
+				return "", fmt.Errorf("read release scoring fields: %w", err)
+			}
 		}
 		for _, credit := range release.Credits {
 			value.Artists = append(value.Artists, credit.Name)
@@ -188,7 +202,7 @@ func currentArtistGraphDigest(input CurrentArtistCalculationInput) (string, erro
 			value.Tracks = append(value.Tracks, trackValue{
 				ID: track.ID, RecordingID: input.RecordingIDs[track.RecordingProviderKey], RecordingKey: track.RecordingProviderKey,
 				Medium: track.Medium, Position: track.Position, DisplayedNumber: position.DisplayedNumber,
-				ScoreTitle: title, ScoreArtists: artists, ScoreLengthMS: length, ScoreReleaseLengthMS: track.ReleaseLengthMS,
+				ScoreTitle: title, ScoreArtists: artists, ScoreCredits: track.ScoringCredits, ScoreLengthMS: length, ScoreReleaseLengthMS: track.ReleaseLengthMS,
 				LengthMS: position.TrackLengthMS, MediumTitle: position.MediumTitle, MediumFormat: position.MediumFormat,
 				RecordingTitle: position.RecordingTitle, RecordingCredits: currentArtistCreditValues(position.RecordingCredits),
 				Title: position.Title, Credits: currentArtistCreditValues(position.Credits), TrackCreditOverride: position.TrackCreditOverride,
@@ -196,21 +210,5 @@ func currentArtistGraphDigest(input CurrentArtistCalculationInput) (string, erro
 		}
 		releases = append(releases, value)
 	}
-	return digestCurrentArtistValues("melo:matching:artist-current:graph:v1", releases)
-}
-
-// The incoming selector's split policy distinguishes Album, Single, and all
-// other editions; the rest of the release-group object is not used.
-func currentArtistReleaseSplitType(raw json.RawMessage) string {
-	fields, _ := matchingRawObject(raw)
-	group, _ := matchingRawObject(fields["release-group"])
-	value := strings.TrimSpace(jsonString(group["primary-type"]))
-	switch {
-	case strings.EqualFold(value, "Album"):
-		return "album"
-	case strings.EqualFold(value, "Single"):
-		return "single"
-	default:
-		return ""
-	}
+	return digestCurrentArtistValues("melo:matching:artist-current:graph:v2", releases)
 }

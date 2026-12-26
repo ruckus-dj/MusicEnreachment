@@ -2,6 +2,7 @@ package matching
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"slices"
 )
@@ -36,14 +37,23 @@ type TrialRelease struct {
 }
 
 type TrialResult struct {
-	ID       string
-	Selected map[string]TrialPosition
-	Score    ExperimentScore
+	ID         string
+	Selected   map[string]TrialPosition
+	PairScores map[string]float64 `json:"-"`
+	Score      ExperimentScore
 }
 
 // previewTrial also serves manual selection. Only the catalog applies the
 // album threshold. Inputs have unique stable file IDs and position ordinals.
 func previewTrial(sources []TrialSource, release TrialRelease, threshold float64, budget int) (TrialResult, error) {
+	return PreviewTrial(context.Background(), sources, release, threshold, budget, nil)
+}
+
+type ObservePair func(TrialSource, TrialPosition, ExperimentScore, []MatchingFactor)
+
+// PreviewTrial applies only the pair threshold. Review can observe the matrix
+// while it is being built without recomputing scores or storing it in the result.
+func PreviewTrial(ctx context.Context, sources []TrialSource, release TrialRelease, threshold float64, budget int, observe ObservePair) (TrialResult, error) {
 	sources = slices.Clone(sources)
 	slices.SortFunc(sources, func(a, b TrialSource) int { return cmp.Compare(a.ID, b.ID) })
 	positions := slices.Clone(release.Positions)
@@ -60,23 +70,34 @@ func previewTrial(sources []TrialSource, release TrialRelease, threshold float64
 		slices.Sort(folders)
 		rows[i] = trialRow{folders: slices.Compact(folders), scores: make([]ExperimentScore, len(positions))}
 		for j, p := range positions {
+			if err := ctx.Err(); err != nil {
+				return TrialResult{}, err
+			}
 			track := p.Track
 			track.AcoustID = nil
 			if value, ok := p.AcousticByFile[source.ID]; ok {
 				track.AcoustID = &value
 			}
-			score, err := scoreTrack(source.File, track)
+			var factors *[]MatchingFactor
+			if observe != nil {
+				factors = new([]MatchingFactor)
+			}
+			score, err := ScoreTrack(source.File, track, factors)
 			if err != nil {
 				return TrialResult{}, err
 			}
 			rows[i].scores[j] = score
+			if observe != nil {
+				p.Track = track
+				observe(source, p, score, *factors)
+			}
 		}
 	}
-	layout, err := solveTrial(rows, threshold, budget)
+	layout, err := solveTrial(ctx, rows, threshold, budget)
 	if err != nil {
 		return TrialResult{}, err
 	}
-	result := TrialResult{ID: release.ID, Selected: make(map[string]TrialPosition)}
+	result := TrialResult{ID: release.ID, Selected: make(map[string]TrialPosition), PairScores: make(map[string]float64)}
 	files := make([]albumFile, len(sources))
 	means := make([]albumMean, len(positions))
 	for i, j := range layout {
@@ -84,6 +105,7 @@ func previewTrial(sources []TrialSource, release TrialRelease, threshold float64
 		if j >= 0 {
 			p := positions[j]
 			result.Selected[sources[i].ID] = p
+			result.PairScores[sources[i].ID] = rows[i].scores[j].Value
 			files[i].Position = new(j)
 			files[i].TrackTotal = new(sizes[p.Medium])
 			means[j].add(rows[i].scores[j].Value, 1)
@@ -151,21 +173,37 @@ func freeTrackTotal(values []string, positions []TrialPosition, sizes map[int]in
 	return new(sizes[*medium])
 }
 
+// TrialRanking resolves equal album scores by stable release identity and
+// retains the tie for callers that require an unambiguous recovery.
+type TrialRanking struct {
+	Best *TrialResult
+	Tied bool
+}
+
+func (ranking *TrialRanking) Consider(candidate TrialResult, threshold float64) {
+	if len(candidate.Selected) == 0 || candidate.Score.Value < threshold {
+		return
+	}
+	if ranking.Best == nil || candidate.Score.Value > ranking.Best.Score.Value {
+		ranking.Best, ranking.Tied = &candidate, false
+	} else if candidate.Score.Value == ranking.Best.Score.Value {
+		ranking.Tied = true
+		if candidate.ID < ranking.Best.ID {
+			ranking.Best = &candidate
+		}
+	}
+}
+
 // ChooseTrial returns the winning release or nil if none qualifies.
 // An incomplete search returns an error without a winner.
 func ChooseTrial(sources []TrialSource, releases []TrialRelease, threshold float64, budget int) (*TrialResult, error) {
-	var best *TrialResult
+	var ranking TrialRanking
 	for _, release := range releases {
 		candidate, err := previewTrial(sources, release, threshold, budget)
 		if err != nil {
 			return nil, err
 		}
-		if len(candidate.Selected) == 0 || candidate.Score.Value < threshold {
-			continue
-		}
-		if best == nil || candidate.Score.Value > best.Score.Value || candidate.Score.Value == best.Score.Value && candidate.ID < best.ID {
-			best = &candidate
-		}
+		ranking.Consider(candidate, threshold)
 	}
-	return best, nil
+	return ranking.Best, nil
 }

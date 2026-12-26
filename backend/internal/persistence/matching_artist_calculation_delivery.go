@@ -385,6 +385,17 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 				return route.consumeIncompleteExtraWake(ctx, tx, now)
 			}
 			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, false)
+		case errors.Is(inputErr, errArtistIdentificationChanged):
+			generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, phase.GroupID)
+			if err != nil {
+				return err
+			}
+			if generation.Owned {
+				if err := followUpObsoleteMatchingDelivery(ctx, tx, runID); err != nil {
+					return err
+				}
+			}
+			next = currentArtistTransition{state: "succeeded"}
 		case currentArtistTargetStale(inputErr):
 			next = currentArtistTransition{state: "succeeded"}
 		default:

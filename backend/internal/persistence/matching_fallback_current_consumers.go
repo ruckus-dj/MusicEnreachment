@@ -14,11 +14,10 @@ import (
 )
 
 // currentFallbackReviewScope keeps ranked automatic authority distinct from
-// the terminal manual inventory. It carries no previously computed facts.
+// the full manual inventory. It carries no previously computed facts.
 type currentFallbackReviewScope struct {
-	decision    *persistedMatchingDecision
-	fullEdition bool
-	releaseIDs  []string
+	decision   *persistedMatchingDecision
+	releaseIDs []string
 }
 
 func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallbackReviewScope, error) {
@@ -27,51 +26,42 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 	if header.ResultKind != MatchingFallbackCurrentResultKind || input == nil {
 		return scope, ErrIncomingMatchConflict
 	}
-	var envelope struct {
-		FullEdition *bool `json:"fallback_full_edition"`
-	}
-	if err := json.Unmarshal(header.EvaluationEvidence, &envelope); err != nil || envelope.FullEdition == nil {
-		return scope, ErrIncomingMatchConflict
-	}
-	scope.fullEdition = *envelope.FullEdition
 	switch input.Completion {
 	case "no_query":
-		if input.TerminalInventory != nil || input.SelectedStageIndex != nil || scope.fullEdition || len(input.ScoredStages) != 0 {
+		if input.TerminalInventory != nil || input.SelectedStageIndex != nil || len(input.ScoredStages) != 0 {
 			return scope, ErrIncomingMatchConflict
 		}
 		return scope, nil
-	case "full_edition":
-		if input.TerminalInventory != nil || input.SelectedStageIndex == nil || !scope.fullEdition {
-			return scope, ErrIncomingMatchConflict
-		}
 	case "exhausted":
-		if input.TerminalInventory == nil || !validMatchingReleaseIDs(input.TerminalInventory.ReleaseIDs) {
+		if input.TerminalInventory == nil || !validMatchingReleaseIDs(input.TerminalInventory.ReleaseIDs) ||
+			len(input.ScoredStages) == 0 || input.TerminalInventory.StageIndex != input.ScoredStages[len(input.ScoredStages)-1].StageIndex {
 			return scope, ErrIncomingMatchConflict
 		}
 		scope.releaseIDs = slices.Clone(input.TerminalInventory.ReleaseIDs)
+		for i, stage := range input.ScoredStages {
+			if !validMatchingReleaseIDs(stage.RankedReleaseIDs) || i > 0 && input.ScoredStages[i-1].StageIndex >= stage.StageIndex {
+				return scope, ErrIncomingMatchConflict
+			}
+			scope.releaseIDs = append(scope.releaseIDs, stage.RankedReleaseIDs...)
+		}
+		slices.Sort(scope.releaseIDs)
+		scope.releaseIDs = slices.Compact(scope.releaseIDs)
 	default:
 		return scope, ErrIncomingMatchConflict
 	}
 	if input.SelectedStageIndex == nil {
-		if scope.fullEdition {
-			return scope, ErrIncomingMatchConflict
-		}
 		return scope, nil
 	}
 	decision, err := decodePersistedMatchingDecision(header.EvaluationEvidence)
 	if err != nil {
 		return scope, fmt.Errorf("decode current fallback selection: %w: %w", ErrIncomingMatchConflict, err)
 	}
-	if decision.GroupID != header.GroupID ||
-		decision.SplitLeftovers && !scope.fullEdition {
+	if decision.GroupID != header.GroupID {
 		return scope, ErrIncomingMatchConflict
 	}
 	key := decision.SelectedRelease.ProviderReleaseKey
 	var firstStage *int
-	for i, stage := range input.ScoredStages {
-		if !validMatchingReleaseIDs(stage.RankedReleaseIDs) || i > 0 && input.ScoredStages[i-1].StageIndex >= stage.StageIndex {
-			return scope, ErrIncomingMatchConflict
-		}
+	for _, stage := range input.ScoredStages {
 		if _, ok := slices.BinarySearch(stage.RankedReleaseIDs, key); ok && firstStage == nil {
 			firstStage = &stage.StageIndex
 		}
@@ -80,9 +70,6 @@ func currentFallbackScope(header IncomingMatchEvaluationHeader) (currentFallback
 		return scope, ErrIncomingMatchConflict
 	}
 	scope.decision = &decision
-	if index, exists := slices.BinarySearch(scope.releaseIDs, key); !exists {
-		scope.releaseIDs = slices.Insert(scope.releaseIDs, index, key)
-	}
 	return scope, nil
 }
 
@@ -108,18 +95,18 @@ func currentManualReleaseAllowed(header IncomingMatchEvaluationHeader, key strin
 	return allowed, err
 }
 
-func currentFallbackSelectedDecision(header IncomingMatchEvaluationHeader) (persistedMatchingDecision, bool, error) {
+func currentFallbackSelectedDecision(header IncomingMatchEvaluationHeader) (persistedMatchingDecision, error) {
 	scope, err := currentFallbackScope(header)
 	if err != nil {
-		return persistedMatchingDecision{}, false, err
+		return persistedMatchingDecision{}, err
 	}
 	if scope.decision == nil {
-		return persistedMatchingDecision{}, false, ErrIncomingMatchConflict
+		return persistedMatchingDecision{}, ErrIncomingMatchConflict
 	}
-	return *scope.decision, scope.fullEdition, nil
+	return *scope.decision, nil
 }
 
-func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (json.RawMessage, *IncomingMatchFallbackReviewInputs, error) {
+func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (json.RawMessage, *IncomingMatchCurrentReviewInputs, error) {
 	scope, err := currentFallbackScope(header)
 	if err != nil {
 		return nil, nil, err
@@ -138,7 +125,7 @@ func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header In
 	proposal := manualProposal{Version: 1, GroupID: header.GroupID}
 	for _, release := range graph.Releases {
 		layout := manualProposalRelease{
-			ProviderReleaseID: release.ID, ReleaseID: release.ProviderKey, Title: release.Name, TracklistComplete: true,
+			ProviderReleaseID: release.ID, ReleaseID: release.ProviderKey, Title: release.FullTitle(), TracklistComplete: true,
 			Positions: make([]manualProposalPosition, 0, len(release.Tracks)),
 		}
 		for _, track := range release.Tracks {
@@ -148,7 +135,7 @@ func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header In
 			})
 		}
 		proposal.Releases = append(proposal.Releases, layout)
-		if scope.decision != nil && fallbackDecisionFitsCurrentRelease(*scope.decision, scope.fullEdition, release) {
+		if scope.decision != nil && fallbackDecisionFitsCurrentRelease(*scope.decision, release) {
 			selected := layout
 			proposal.SelectedRelease = &selected
 		}
@@ -174,38 +161,39 @@ func readFallbackCurrentReviewEvidence(ctx context.Context, tx bun.Tx, header In
 		return nil, nil, fmt.Errorf("encode current fallback review proposal: %w", err)
 	}
 	evidence, err := json.Marshal(envelope)
-	if err != nil || proposal.SelectedRelease == nil {
-		return evidence, nil, err
+	if err != nil {
+		return nil, nil, err
 	}
-	scoring, err := readCurrentFallbackReviewScoring(ctx, tx, header, *proposal.SelectedRelease, graph.Source, members, captures)
+	scoring, err := readCurrentFallbackReviewScoring(ctx, tx, header.GroupID, graph, members, captures)
 	return evidence, scoring, err
 }
 
-func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, selected manualProposalRelease, source ProviderSource, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (*IncomingMatchFallbackReviewInputs, error) {
-	// Scope has already validated the selection against the witness's exact
-	// ranked stage. The terminal list has no confidence semantics, including
-	// alternatives that also happened to occur in an earlier ranked stage.
-	stage := header.CurrentFallbackInput.SelectedStageIndex
-	if stage == nil {
-		return nil, nil
-	}
-	fact, err := readMatchingFallbackStageFact(ctx, tx, header.TargetRunID, *stage)
+func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, groupID uuid.UUID, projection ProviderMatchingSnapshot, members []domain.MediaVariantID, captures []IncomingGroupingCapture) (*IncomingMatchCurrentReviewInputs, error) {
+	// Missing cards leave an edition visible for hydration without suppressing
+	// scores for the other editions in the same detached snapshot.
+	required, err := MatchingRequiredRecordingIDs(projection.Releases)
 	if err != nil {
 		return nil, err
 	}
-	if fact == nil || fact.Stage.Query == "" || !slices.Contains(fact.Result.ReleaseIDs, selected.ReleaseID) {
-		return nil, nil
-	}
-	projection, err := readCurrentArtistMatchingProjection(ctx, tx, source, []string{selected.ReleaseID})
-	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || errors.Is(err, ErrMatchingRecordingCardsUnavailable) {
-		return nil, nil // The track layout is still available for manual review.
-	}
+	cards, missing, err := readCurrentMatchingRecordingCards(ctx, tx, projection.Source, required)
 	if err != nil {
 		return nil, err
 	}
-	if len(projection.Releases) != 1 || projection.Releases[0].ID != selected.ProviderReleaseID {
+	projection.Releases = slices.DeleteFunc(projection.Releases, func(release catalogdb.MatchingRelease) bool {
+		for _, track := range release.Tracks {
+			if slices.Contains(missing, track.RecordingProviderKey) {
+				return true
+			}
+		}
+		return false
+	})
+	if len(projection.Releases) == 0 {
 		return nil, nil
 	}
+	for i := range projection.Releases {
+		canonicalMatchingReleaseCredits(&projection.Releases[i])
+	}
+	applyCanonicalMatchingTrackProjections(projection.Releases, cards)
 	var ready []IncomingGroupingCapture
 	readyMembers := make(map[domain.MediaVariantID]bool, len(members))
 	for _, capture := range captures {
@@ -221,17 +209,14 @@ func readCurrentFallbackReviewScoring(ctx context.Context, tx bun.Tx, header Inc
 	}
 	// Match calculation's handling of equivalent locations. No previous
 	// target hash or threshold is used to gate confidence in live facts.
-	_, scoring, err := projectCurrentArtistTarget(CurrentArtistCalculationInput{GroupID: header.GroupID, Captures: ready}, "")
+	_, scoring, err := projectCurrentArtistTarget(CurrentArtistCalculationInput{GroupID: groupID, Captures: ready}, "")
 	if errors.Is(err, ErrIncomingMatchConflict) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return &IncomingMatchFallbackReviewInputs{
-		IncomingMatchCurrentReviewInputs: IncomingMatchCurrentReviewInputs{Captures: scoring, Projection: projection},
-		Fact:                             *fact,
-	}, nil
+	return &IncomingMatchCurrentReviewInputs{Captures: scoring, Projection: projection}, nil
 }
 
 func readFallbackCurrentReviewLayouts(ctx context.Context, tx bun.Tx, providerID uuid.UUID, keys []string) (ProviderMatchingSnapshot, error) {
@@ -256,18 +241,14 @@ func readFallbackCurrentReviewLayouts(ctx context.Context, tx bun.Tx, providerID
 	graph.Releases = slices.DeleteFunc(graph.Releases, func(release catalogdb.MatchingRelease) bool {
 		return !release.Complete || !canonicalMatchingReleaseComplete(release)
 	})
-	// Terminal alternatives need the current release-owned layout, not direct
-	// recording cards. These layouts are not passed to any review scorer.
+	// Layouts remain available independently of direct recording cards.
 	applyCanonicalMatchingTrackProjections(graph.Releases, nil)
 	return graph, nil
 }
 
-func fallbackDecisionFitsCurrentRelease(decision persistedMatchingDecision, fullEdition bool, release catalogdb.MatchingRelease) bool {
+func fallbackDecisionFitsCurrentRelease(decision persistedMatchingDecision, release catalogdb.MatchingRelease) bool {
 	if decision.SelectedRelease == nil || release.ID != decision.SelectedRelease.ProviderReleaseID ||
 		release.ProviderKey != decision.SelectedRelease.ProviderReleaseKey || !release.Complete {
-		return false
-	}
-	if fullEdition && matchingDecisionCoversWholeSelectedTracklist(decision, release) != nil {
 		return false
 	}
 	byTrack := make(map[uuid.UUID]catalogdb.MatchingReleaseTrack, len(release.Tracks))

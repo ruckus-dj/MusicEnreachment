@@ -177,6 +177,34 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	runLocalFallbackAndMusicBrainzRecoveryWithHook(t, scenario, mode, failureDelay, nil)
 }
 
+// Keep the same artist and folder, with no eligible pair for the extra file.
+func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analysisDispatchFixture) uuid.UUID {
+	t.Helper()
+	const path = "album/bonus.flac"
+	writeScanDispatchFile(t, filepath.Join(fixture.source, path), "bonus audio")
+	fixture.track = registerAnalysisDispatchLocation(t, ctx, fixture.database, fixture.root, path, 1)
+	fixture.work = persistence.SourceAnalysisWork{
+		ID: uuid.New(), LocationID: fixture.track.ID, SourceRootID: fixture.root.ID,
+		ConfiguredPath: fixture.root.ConfiguredPath, InventoryPath: fixture.root.ConfiguredPath, RelativePath: fixture.track.RelativePath,
+		SizeBytes: fixture.track.SizeBytes, Mtime: fixture.track.Mtime, OriginScanOperationID: uuid.New(),
+	}
+	if err := fixture.inventory.StoreSourceAnalysisWork(ctx, &fixture.work, []persistence.SourceAnalysisStepInput{
+		{Step: persistence.SourceStepSHA256, State: "pending"}, {Step: persistence.SourceStepProbe, State: "pending"},
+		{Step: persistence.SourceStepFingerprint, State: "pending"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fixture.useArtistRouteMetadata()
+	analysis := fixture.startWithMetadata(t, ctx)
+	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
+	if _, err := fixture.database.ExecContext(ctx, `UPDATE media_metadata_result
+		SET observed_tags='{"ARTIST":["Fixture Artist"],"TITLE":["ZZZZ"],"TRACKNUMBER":["99"]}'
+		WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`, fixture.work.ID); err != nil {
+		t.Fatal(err)
+	}
+	return fixture.work.ID
+}
+
 func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario string, mode localRecheckProviderMode, failureDelay time.Duration, afterFallback func(context.Context, analysisDispatchFixture, *persistence.ProviderCacheRepository, uuid.UUID)) {
 	t.Helper()
 	var fixture analysisDispatchFixture
@@ -193,6 +221,10 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	defer cancel()
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
+	var freeWork uuid.UUID
+	if scenario == "without CURRENT" && mode == localRecheckProviderHealthy {
+		freeWork = addLocalFallbackRemainder(t, ctx, fixture)
+	}
 	stopRiverClient(t, fixture.client)
 	if scenario != "same position" && scenario != "manual decision before apply" {
 		prepareMatchingPublicationAdmissionFixture(t, ctx, fixture)
@@ -536,6 +568,31 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		replay, err := candidates.ApplyAutomaticLocalFallback(ctx, fallback.commit)
 		if err != nil || !replay.Replayed || replay.Applied || replay.RecheckID != recheckID {
 			t.Fatalf("exact outage replay did not reuse its committed result: %+v, %v", replay, err)
+		}
+		if freeWork != uuid.Nil {
+			activity, err := persistence.ReadIncomingMembershipActivity(ctx, db, fallback.commit.GroupID)
+			if err != nil || !activity.ReviewOnly || len(activity.ActiveReady) != 1 ||
+				len(activity.ActiveLocations) != 1 || activity.ActiveLocations[0].WorkID != freeWork {
+				t.Fatalf("Local replay did not preserve the free file for review: %+v, %v", activity, err)
+			}
+			input, err := candidates.ReadMatchingLocalSuggestionInput(ctx, fallback.commit.GroupID, localEdition.ID)
+			if err != nil || len(input.Captures) != 1 || input.Captures[0].WorkID != freeWork || input.Release.ID != localEdition.ID {
+				t.Fatalf("manual Local suggestions must see only the free file in the selected release: %v", err)
+			}
+			if _, err := candidates.ReadMatchingLocalSuggestionInput(ctx, fallback.commit.GroupID, localReleaseID); !errors.Is(err, persistence.ErrMatchingLocalConflict) {
+				t.Fatalf("library release accepted as a Local catalog edition: %v", err)
+			}
+			var assignedOnly bool
+			if err := db.NewRaw(`SELECT jsonb_array_length(r.incumbent_snapshot->'sources')=1
+				AND (r.incumbent_snapshot->'sources'->0->>'work_id')::uuid=?
+				AND (SELECT count(*) FROM matching_local_recheck_source WHERE recheck_id=r.id)=1
+				AND EXISTS(SELECT FROM matching_local_recheck_source WHERE recheck_id=r.id AND work_id=?)
+				AND jsonb_array_length(album.local_layout->'sources')=1
+				AND (album.local_layout->'sources'->0->>'work_id')::uuid=?
+				FROM matching_local_recheck r JOIN publication_automatic_album album ON album.apply_operation_id=r.local_apply_operation_id
+				WHERE r.id=?`, fixture.work.ID, fixture.work.ID, fixture.work.ID, recheckID).Scan(ctx, &assignedOnly); err != nil || !assignedOnly {
+				t.Fatalf("Local replay must retain only the assigned work in the snapshot, hold and album: %v", err)
+			}
 		}
 		replayedAlbum, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
 		if err != nil || replayedAlbum == nil ||

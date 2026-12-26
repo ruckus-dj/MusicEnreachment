@@ -109,9 +109,9 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 	snapshotInput := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{{
 		VariantID: member, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/track.flac"}},
 	}}}}
-	result, decision, _, err := makeMatchingGroupResult(t.Context(), snapshotInput, "groups-r1", group,
+	result, decision, _, err := renderMatchingGroupResult(snapshotInput, "groups-r1", group,
 		[]persistence.IncomingMatchMemberFence{{FileMemberID: member, WorkID: uuid.New()}}, inputs,
-		[]string{"release-a", "release-b"}, map[string]*string{})
+		[]string{"release-a", "release-b"}, map[string]*string{}, MatchingLayoutStage{PairThreshold: .7, Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -183,10 +183,10 @@ func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing
 	snapshotInput := MatchingEvaluationSnapshot{Provider: provider, Grouping: IncomingGroupingSnapshot{Files: []IncomingFile{{
 		VariantID: member, Locations: []IncomingLocation{{RootID: uuid.New(), RelativePath: "album/track.flac"}},
 	}}}}
-	result, decision, _, err := makeMatchingGroupResult(t.Context(), snapshotInput, "groups-r1", group,
+	result, decision, _, err := renderMatchingGroupResult(snapshotInput, "groups-r1", group,
 		[]persistence.IncomingMatchMemberFence{{FileMemberID: member, WorkID: uuid.New()}},
 		[]MatchingInput{syntheticMatchingInput(member, "selected", 1, 1, .95, .9)},
-		[]string{"alternative", "selected"}, map[string]*string{})
+		[]string{"alternative", "selected"}, map[string]*string{}, MatchingLayoutStage{PairThreshold: .7, Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: "selected"}, Assignments: []MatchingLayoutAssignment{{FileMemberID: member, ProviderTrackID: selectedTrack}}})
 	if err != nil {
 		t.Fatal(err)
 	}

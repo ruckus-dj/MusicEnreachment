@@ -464,7 +464,6 @@ CREATE TABLE public.incoming_match_evaluation (
     CONSTRAINT incoming_match_evaluation_result_kind_check CHECK (((((result_kind = 'provider_fenced'::text) AND (fence_version = ANY (ARRAY[1, 2])) AND (provider_fences IS NOT NULL) AND (calc_order IS NULL) AND (current_artist_input IS NULL) AND (current_fallback_input IS NULL)) OR ((result_kind = 'artist_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_fallback_input IS NULL) AND (jsonb_typeof(current_artist_input) = 'object'::text) AND (jsonb_typeof((current_artist_input -> 'release_ids'::text)) = 'array'::text) AND (jsonb_typeof((current_artist_input -> 'recovery'::text)) = 'boolean'::text) AND (jsonb_typeof((current_artist_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_artist_input ->> 'active_group_revision'::text))) > 0) AND ((current_artist_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_artist_input ->> 'effective_graph_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale)) OR ((result_kind = 'fallback_current_v1'::text) AND (fence_version = 3) AND (calc_order > 0) AND (length(btrim(evaluation_revision)) > 0) AND (current_artist_input IS NULL) AND (jsonb_typeof(current_fallback_input) = 'object'::text) AND (jsonb_typeof((current_fallback_input -> 'active_group_revision'::text)) = 'string'::text) AND (length(btrim((current_fallback_input ->> 'active_group_revision'::text))) > 0) AND ((current_fallback_input ->> 'target_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND ((current_fallback_input ->> 'plan_sha256'::text) ~ '^[0-9a-f]{64}$'::text) AND (jsonb_typeof((current_fallback_input -> 'scored_stages'::text)) = 'array'::text) AND (jsonb_typeof((current_fallback_input -> 'selected_stage_index'::text)) = ANY (ARRAY['number'::text, 'null'::text])) AND
 CASE (current_fallback_input ->> 'completion'::text)
     WHEN 'exhausted'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'object'::text)
-    WHEN 'full_edition'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
     WHEN 'no_query'::text THEN (jsonb_typeof((current_fallback_input -> 'terminal_inventory'::text)) = 'null'::text)
     ELSE false
 END AND (provider_fences IS NULL) AND (cache_key IS NULL) AND (cache_revision IS NULL) AND (provider_snapshot_revision IS NULL) AND (canonical_dependencies IS NULL) AND (NOT canonical_review_stale))) IS TRUE)),
@@ -522,11 +521,13 @@ CREATE TABLE public.incoming_matching_automatic_admission (
 
 CREATE TABLE public.incoming_matching_generation (
     group_id uuid NOT NULL,
+    identification_pending jsonb,
     high_water bigint DEFAULT 0 NOT NULL,
     current_run_id uuid,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     requested_generation bigint DEFAULT 0 NOT NULL,
     reconciled_generation bigint DEFAULT 0 NOT NULL,
+    review_member_ids bytea[] DEFAULT '{}' NOT NULL,
     committed_current_artist_order bigint DEFAULT 0 CONSTRAINT incoming_matching_generatio_committed_current_artist_o_not_null NOT NULL,
     CONSTRAINT incoming_matching_generation_artist_order_check CHECK ((committed_current_artist_order >= 0)),
     CONSTRAINT incoming_matching_generation_high_water_check CHECK ((high_water >= 0)),
@@ -1056,6 +1057,7 @@ CREATE TABLE public.matching_fallback_stage_fact (
 
 CREATE TABLE public.matching_local_recheck (
     id uuid NOT NULL,
+    identification_pending jsonb,
     local_apply_operation_id uuid NOT NULL,
     state text NOT NULL,
     next_recheck_at timestamp with time zone NOT NULL,
@@ -3519,6 +3521,7 @@ CREATE TABLE public.track_edition_revision (
 CREATE TABLE public.track_publication (
     position_id uuid NOT NULL,
     source_sha256 bytea NOT NULL,
+    source_filename text,
     source_probe_result_id uuid NOT NULL,
     epoch uuid NOT NULL,
     generation uuid NOT NULL,

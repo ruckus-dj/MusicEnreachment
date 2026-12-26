@@ -19,6 +19,25 @@ const MusicBrainzUnavailableStage = "provider_temporarily_unavailable"
 // original-generation-plus-one request.
 const matchingLocalFallbackPendingStage = "local_fallback_pending"
 
+// The caller holds the generation lock and has checked that no newer request
+// supersedes the failed run's reconciliation generation.
+func requestMatchingOutageFallback(ctx context.Context, tx bun.Tx, operationID, groupID uuid.UUID) error {
+	outage, err := currentMatchingMusicBrainzOutage(ctx, tx, groupID)
+	if err != nil || outage != operationID {
+		return err
+	}
+	if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID}); err != nil {
+		return fmt.Errorf("fail matching delivery: request local fallback: %w", err)
+	}
+	if err := recordScanPipelineMatchingFollowup(ctx, tx, operationID, groupID); err != nil {
+		return err
+	}
+	if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage=? WHERE id=?`), matchingLocalFallbackPendingStage, operationID).Exec(ctx); err != nil {
+		return fmt.Errorf("fail matching delivery: record local fallback obligation: %w", err)
+	}
+	return nil
+}
+
 // currentMatchingMusicBrainzOutage identifies the failed automatic run that
 // owns this group's request. Only terminal failures of registered MusicBrainz
 // deliveries can establish an outage, not missing configuration or empty hits.
@@ -42,7 +61,7 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 			AND run.immutable_plan->>'mode'='automatic'
 			AND run.state='failed' AND parent.state='failed' AND run.quiesced_at IS NULL
 			AND acquisition.current_phase <> ?
-			AND EXISTS (
+			AND (EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
 				JOIN operation child ON child.id=dependency.request_id
 				WHERE dependency.parent_run_id=run.id
@@ -53,7 +72,19 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 					AND child.provider_configuration_identity=run.provider_configuration_identity
 					AND (acquisition.current_phase<>'fallback_current_wait'
 						OR (dependency.parent_failure_at IS NOT NULL AND child.kind IN ('provider_release_search','provider_recording_search','provider_release_lookup')))
-			)
+			) OR EXISTS (
+				SELECT 1 FROM matching_acquisition_phase phase
+				WHERE phase.run_id=run.id AND phase.revision=acquisition.revision
+					AND acquisition.intent_version=3 AND acquisition.current_phase='fallback_current_wait'
+					AND phase.phase=acquisition.current_phase
+					AND phase.output->>'reason'='provider_unavailable'
+					AND phase.output->>'operation_attempt'=parent.attempt::text
+					AND phase.input->>'artist_operation_attempt'=parent.attempt::text
+					AND phase.output->>'execution_epoch'=run.execution_epoch::text
+					AND phase.output->>'artist_job_id'=phase.input->>'artist_job_id'
+					AND phase.output->>'attempt' IS NOT NULL AND phase.output->>'attempted_at' IS NOT NULL
+					AND acquisition.intent->'fallback_query_plan'->'stages'->((phase.input->>'stage_index')::int)->>'kind'='artist_catalog'
+			))
 			AND NOT EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
 				JOIN operation child ON child.id=dependency.request_id

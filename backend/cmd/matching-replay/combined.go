@@ -211,7 +211,7 @@ func (p *liveProbe) checkShortlist(
 				stats.FullISRCPassing++
 			}
 			files = len(layout.Assignments)
-			partial = !layout.Decision.FullEdition || files != len(input.Tags)
+			partial = !coversEdition(layout, snapshot) || files != len(input.Tags)
 			source = sources[id]
 			conflict, exact, verifiedCodes = checkAssignments(input, snapshot, layout.Assignments)
 			audit, err := auditEdition(input, snapshot.Releases[0], layout.Assignments, edges)

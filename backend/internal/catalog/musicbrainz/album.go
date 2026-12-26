@@ -24,6 +24,7 @@ type AlbumReceipt = catalog.AlbumReceipt
 
 func (service *Catalog) album(
 	ctx context.Context,
+	members []persistence.MatchingAcquisitionCapturedMember,
 	plan policy.TypedFallbackQueryPlan, scope *Scope,
 ) (retrieval, error) {
 	var result retrieval
@@ -35,7 +36,12 @@ func (service *Catalog) album(
 	}
 
 	for _, stage := range plan.Stages {
-		receipt, err := service.retrieveLocalAlbumFirstStage(ctx, scope, stage)
+		var receipt AlbumReceipt
+		if stage.Kind == policy.ArtistCatalogStage {
+			receipt, err = service.DiscoverArtistCatalog(ctx, members, stage.Query)
+		} else {
+			receipt, err = service.retrieveLocalAlbumFirstStage(ctx, scope, stage)
+		}
 		if err != nil {
 			return retrieval{}, err
 		}
@@ -66,12 +72,31 @@ func (service *Catalog) album(
 		return retrieval{}, err
 	}
 	result.Snapshot.SearchScores = nil
-	result.CanonicalDependencies = result.Snapshot.CanonicalDependencies
 	result.CanonicalScoringDependencies = result.Snapshot.CanonicalDependencies
+	result.CanonicalDependencies, err = albumDependencies(result.AlbumFirst, result.CanonicalScoringDependencies)
+	if err != nil {
+		return retrieval{}, err
+	}
 	if err := sealLocalRecheckProviderRevision(&result); err != nil {
 		return retrieval{}, err
 	}
 	return result, nil
+}
+
+func albumDependencies(receipts []AlbumReceipt, scoring *persistence.MatchingCanonicalDependencies) (*persistence.MatchingCanonicalDependencies, error) {
+	if scoring == nil {
+		return nil, ErrIncomplete
+	}
+	if len(receipts) != 0 {
+		if a := receipts[len(receipts)-1].Artist; a != nil && a.Dependencies != nil {
+			merged, err := persistence.MergeMatchingCanonicalDependencies(*a.Dependencies, *scoring)
+			if err != nil {
+				return nil, ErrIncomplete
+			}
+			return &merged, nil
+		}
+	}
+	return scoring, nil
 }
 
 func AlbumPlan(members []persistence.MatchingAcquisitionCapturedMember) (policy.TypedFallbackQueryPlan, error) {
@@ -79,7 +104,7 @@ func AlbumPlan(members []persistence.MatchingAcquisitionCapturedMember) (policy.
 	if err != nil {
 		return policy.TypedFallbackQueryPlan{}, err
 	}
-	plan, artist := Plan(tags)
+	plan, artist := Plan(tags, members)
 	if artist != "" {
 		return policy.TypedFallbackQueryPlan{}, ErrIncomplete
 	}
@@ -140,6 +165,9 @@ func AlbumEvidence(receipts []AlbumReceipt) persistence.MatchingProviderLayoutEv
 	var evidence persistence.MatchingProviderLayoutEvidence
 	ids := make(map[string]struct{})
 	for _, receipt := range receipts {
+		if receipt.Artist != nil && receipt.Artist.Recovery != nil {
+			evidence.QueryKeys = append(evidence.QueryKeys, queryKeys(receipt.Artist.Recovery)...)
+		}
 		if IsReleaseLookupKey(receipt.Key) {
 			// A direct lookup gets its own receipt. The persistence shape
 			// exposes it as a separate field only when it was the sole query.
@@ -154,6 +182,13 @@ func AlbumEvidence(receipts []AlbumReceipt) persistence.MatchingProviderLayoutEv
 		}
 	}
 	evidence.ReleaseKeys = slices.Sorted(maps.Keys(ids))
+	if len(receipts) > 1 && len(evidence.ReleaseKeys) == 0 && len(evidence.QueryKeys) == 0 {
+		// Multiple direct misses have no hydration keys. Their negative
+		// receipts still prove that discovery completed.
+		for _, receipt := range receipts {
+			evidence.QueryKeys = append(evidence.QueryKeys, receipt.Key)
+		}
+	}
 	for _, id := range evidence.ReleaseKeys {
 		evidence.HydrationKeys = append(evidence.HydrationKeys, LookupKey("release", id))
 	}
@@ -177,9 +212,15 @@ func ValidateAlbumContinuation(result Continuation) error {
 				return ErrIncomplete
 			}
 		}
-		if kind, id, direct := CutLookupKey(receipt.Key); direct && kind == "release" {
+		if a := receipt.Artist; a != nil {
+			if i == 0 || i != len(result.AlbumFirst)-1 || !isArtistSearchKey(receipt.Key) || a.Key != receipt.Key ||
+				a.Digest != receipt.Digest || !persistence.ValidArtistCatalogEvidence(a, receipt.ReleaseIDs) {
+				return ErrIncomplete
+			}
+		} else if kind, id, direct := CutLookupKey(receipt.Key); direct && kind == "release" {
 			canonical, err := CanonicalMBID(id)
-			if err != nil || !ValidMBID(id) || canonical != id || i != 0 || len(receipt.ReleaseIDs) > 1 ||
+			if err != nil || !ValidMBID(id) || canonical != id || len(receipt.ReleaseIDs) > 1 ||
+				i > 0 && (!IsReleaseLookupKey(result.AlbumFirst[i-1].Key) || result.AlbumFirst[i-1].Key >= receipt.Key) ||
 				(len(receipt.ReleaseIDs) == 1 && receipt.ReleaseIDs[0] != id) {
 				return ErrIncomplete
 			}
@@ -203,8 +244,8 @@ func ValidateAlbumContinuation(result Continuation) error {
 		(result.NoResult && result.Reason != AlbumNoCandidates) || (!result.NoResult && result.Reason != "") {
 		return ErrIncomplete
 	}
-	if result.CanonicalDependencies == nil ||
-		!reflect.DeepEqual(result.CanonicalDependencies, result.CanonicalScoringDependencies) ||
+	deps, err := albumDependencies(result.AlbumFirst, result.CanonicalScoringDependencies)
+	if err != nil || !reflect.DeepEqual(result.CanonicalDependencies, deps) ||
 		result.CanonicalDependencies.Scope.ProviderSourceID != evidence.ProviderSourceID ||
 		result.CanonicalDependencies.Scope.ConfigurationIdentity != evidence.ConfigurationIdentity {
 		return ErrIncomplete
@@ -213,17 +254,18 @@ func ValidateAlbumContinuation(result Continuation) error {
 }
 
 func validateLocalAlbumFirstDirectLookup(receipts []AlbumReceipt, snapshot persistence.ProviderMatchingSnapshot) error {
-	if len(receipts) == 0 || !IsReleaseLookupKey(receipts[0].Key) || len(receipts[0].ReleaseIDs) == 0 {
-		return nil
-	}
-	direct := receipts[0]
-	response := snapshot.Responses[direct.Key]
-	if response == nil {
-		return ErrIncomplete
-	}
-	digest, err := localAlbumFirstPayloadDigest(response.Payload)
-	if err != nil || digest != direct.Digest {
-		return fmt.Errorf("%w: accepted direct release lookup changed", ErrIncomplete)
+	for _, direct := range receipts {
+		if !IsReleaseLookupKey(direct.Key) || len(direct.ReleaseIDs) == 0 {
+			continue
+		}
+		response := snapshot.Responses[direct.Key]
+		if response == nil {
+			return ErrIncomplete
+		}
+		digest, err := localAlbumFirstPayloadDigest(response.Payload)
+		if err != nil || digest != direct.Digest {
+			return fmt.Errorf("%w: accepted direct release lookup changed", ErrIncomplete)
+		}
 	}
 	return nil
 }
@@ -236,6 +278,22 @@ func ValidateAlbumTarget(
 		return ErrIncomplete
 	}
 	for i, stage := range plan.Stages {
+		if stage.Kind == policy.ArtistCatalogStage {
+			a := receipts[i].Artist
+			if a == nil || receipts[i].Key != artistSearchKey(stage.Query) {
+				return ErrIncomplete
+			}
+			if a.Recovery != nil {
+				return ValidateRecoveryTarget(members, a.Recovery)
+			}
+			if a.Reason == ArtistNoResults {
+				tags, err := persistence.MatchingCapturedTagSets(members)
+				if err != nil || len(policy.PlanRecoverySearch(policy.RecoveryEmpty, tags)) != 0 {
+					return ErrIncomplete
+				}
+			}
+			continue
+		}
 		_, key, ok := StageKey(stage)
 		if !ok || key != receipts[i].Key {
 			return ErrIncomplete

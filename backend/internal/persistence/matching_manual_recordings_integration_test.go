@@ -111,7 +111,7 @@ func TestMatchingManualSelectedEditionRecordingRecoveryPostgreSQL(t *testing.T) 
 	witness, err := json.Marshal(persistence.CurrentFallbackInputV1{
 		Completion: "exhausted", ActiveGroupRevision: fixture.group.Revision, TargetSHA256: digest, PlanSHA256: digest,
 		ScoredStages: []persistence.CurrentFallbackScoredStageV1{
-			{StageIndex: 0, RankedReleaseIDs: fixture.releaseKeys[1:], StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
+			{StageIndex: 0, RankedReleaseIDs: []string{}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
 			{StageIndex: 1, RankedReleaseIDs: []string{}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
 		},
 		TerminalInventory: &persistence.CurrentFallbackInventoryV1{StageIndex: 1, ReleaseIDs: fixture.releaseKeys[:1]},
@@ -121,15 +121,15 @@ func TestMatchingManualSelectedEditionRecordingRecoveryPostgreSQL(t *testing.T) 
 	}
 	exec(`UPDATE incoming_match_evaluation SET result_kind=?,calc_order=nextval('incoming_match_calculation_start_seq'),
 		current_fallback_input=?::jsonb,fence_version=3,target_run_id=?,provider_fences=NULL,
-		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence='{"fallback_full_edition":false}'
+		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence='{}'
 		WHERE group_id=?`, persistence.MatchingFallbackCurrentResultKind, string(witness), runID, group)
 
-	var rankedPeer uuid.UUID
-	if err := db.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`, fixture.provider, fixture.releaseKeys[1]).Scan(ctx, &rankedPeer); err != nil {
+	var outsidePeer uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`, fixture.provider, fixture.releaseKeys[1]).Scan(ctx, &outsidePeer); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repository.MatchingManualRecordingData(ctx, group, revision, rankedPeer, true); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-		t.Fatalf("unrelated ranked edition admitted: %v", err)
+	if _, err := repository.MatchingManualRecordingData(ctx, group, revision, outsidePeer, true); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("out-of-scope edition admitted: %v", err)
 	}
 	check("incomplete", false, recording)
 	t.Run("status does not take the source gate", func(t *testing.T) {

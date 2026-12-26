@@ -6,6 +6,7 @@ import {
 import { createUUID } from "../../api/client/uuid";
 import {
   confirmIncomingGroupLocalMatching,
+  getIncomingGroupLocalMatchingSuggestions,
   previewIncomingGroupLocalMatching,
   readLocalProviderRelease,
 } from "../../api/generated/client";
@@ -265,26 +266,21 @@ export function useLocalMatching({
     [],
   );
 
-  async function loadRelease(
-    targetGroupID: string,
-    releaseID: string,
-    fresh: boolean,
-  ) {
+  async function read() {
+    if (!group || !targetReleaseID) return;
+    const targetGroupID = group.id;
+    const releaseID = targetReleaseID;
     const request = (detailRequests.current[targetGroupID] ?? 0) + 1;
     detailRequests.current[targetGroupID] = request;
     sequence.current += 1;
     updateState(targetGroupID, (current) => {
-      const assignmentDrafts = { ...current.assignmentDrafts };
-      if (current.selectedReleaseID) {
-        assignmentDrafts[current.selectedReleaseID] = current.assignments;
-      }
+      const fresh = current.selectedReleaseID !== releaseID;
       return {
         ...current,
         selectedReleaseID: releaseID,
         release: undefined,
-        assignmentDrafts,
         assignments: fresh
-          ? { ...(assignmentDrafts[releaseID] ?? {}) }
+          ? (current.assignmentDrafts[releaseID] ?? {})
           : current.assignments,
         preview: undefined,
         receipt: fresh ? undefined : current.receipt,
@@ -294,11 +290,14 @@ export function useLocalMatching({
         stale: false,
       };
     });
-    if (!releaseID) return;
     try {
-      const response = await readLocalProviderRelease(releaseID, {
-        cache: "no-store",
-      });
+      const [response, suggestions] = await Promise.all([
+        readLocalProviderRelease(releaseID, { cache: "no-store" }),
+        // Manual matching remains available without a scoring result.
+        getIncomingGroupLocalMatchingSuggestions(targetGroupID, releaseID, {
+          cache: "no-store",
+        }).catch(() => undefined),
+      ]);
       if (
         request !== detailRequests.current[targetGroupID] ||
         statesRef.current[targetGroupID]?.selectedReleaseID !== releaseID
@@ -314,9 +313,26 @@ export function useLocalMatching({
         }));
         return;
       }
+      const members = new Set(group.members);
+      const positions = new Set(response.data.tracks?.map((track) => track.id));
+      const proposed: Record<string, string> = {};
+      if (suggestions?.status === 200) {
+        for (const pair of suggestions.data ?? []) {
+          if (
+            members.has(pair.file_member_id) &&
+            positions.has(pair.provider_track_id)
+          ) {
+            proposed[pair.file_member_id] = pair.provider_track_id;
+          }
+        }
+      }
       updateState(targetGroupID, (current) => ({
         ...current,
         release: response.data,
+        // An explicitly emptied draft also takes precedence on every reread.
+        assignments: current.pending
+          ? current.assignments
+          : (current.assignmentDrafts[releaseID] ?? proposed),
         readError: undefined,
       }));
     } catch (reason) {
@@ -335,18 +351,8 @@ export function useLocalMatching({
     }
   }
 
-  async function selectRelease(
-    releaseID: string,
-    { restoreDraft = true }: { restoreDraft?: boolean } = {},
-  ) {
-    if (!group) return;
-    const current = editorState(group.id);
-    if (current.pending) return;
-    await loadRelease(group.id, releaseID, !restoreDraft);
-  }
-
-  const selectReleaseRef = useRef(selectRelease);
-  selectReleaseRef.current = selectRelease;
+  const readRef = useRef(read);
+  readRef.current = read;
 
   useEffect(() => {
     if (!groupID) return;
@@ -372,20 +378,12 @@ export function useLocalMatching({
       delete appliedPreferredReleases.current[groupID];
       return;
     }
-    if (appliedPreferredReleases.current[groupID] === preferredReleaseId) {
-      return;
-    }
+    const key = JSON.stringify([preferredReleaseId, group?.revision]);
+    if (appliedPreferredReleases.current[groupID] === key) return;
     if (state.pending || state.busy === "confirm") return;
-    appliedPreferredReleases.current[groupID] = preferredReleaseId;
-    if (state.selectedReleaseID !== preferredReleaseId)
-      void selectReleaseRef.current(preferredReleaseId);
-  }, [
-    preferredReleaseId,
-    groupID,
-    state.pending,
-    state.busy,
-    state.selectedReleaseID,
-  ]);
+    appliedPreferredReleases.current[groupID] = key;
+    void readRef.current();
+  }, [preferredReleaseId, groupID, group?.revision, state.pending, state.busy]);
 
   function makePreviewBody(): PreviewBody | undefined {
     if (!group) return undefined;
@@ -446,6 +444,10 @@ export function useLocalMatching({
       return {
         ...latest,
         assignments: { ...next },
+        assignmentDrafts: {
+          ...latest.assignmentDrafts,
+          [latest.selectedReleaseID]: { ...next },
+        },
         preview: undefined,
         receipt: undefined,
         error: undefined,
@@ -453,18 +455,6 @@ export function useLocalMatching({
         stale: false,
       };
     });
-  }
-
-  async function read() {
-    if (!group) return;
-    const releaseID = targetReleaseID;
-    if (!releaseID) return;
-    const current = editorState(group.id);
-    await loadRelease(
-      group.id,
-      releaseID,
-      current.selectedReleaseID !== releaseID,
-    );
   }
 
   async function preview() {

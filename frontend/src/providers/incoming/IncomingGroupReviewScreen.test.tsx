@@ -420,6 +420,10 @@ it.each([
   "en",
 ] as const)("opens a deep-linked Local release in the common board without a saved evaluation (%s)", async (locale) => {
   server.use(
+    http.get(
+      "/api/incoming-groups/:group/matching/local/local-edition/suggestions",
+      () => HttpResponse.json({}, { status: 503 }),
+    ),
     http.get("/api/provider-catalog/releases/local-edition", () =>
       HttpResponse.json({
         id: "local-edition",
@@ -1492,18 +1496,21 @@ it("changes locale without resetting assignments, preview, feedback, or queries"
   expect(counts).toEqual(requestsBeforeSecondLocaleChange);
 });
 
-it("uses saved automatic assignments as a baseline and keeps explicit removals", async () => {
+it("uses the live edition preview as a baseline and keeps explicit removals", async () => {
   setup(
     review({
-      automatic_assignment: {
-        provider_release_id: ids.releaseOne,
-        assignments: [
-          {
-            file_member_id: ids.memberOne,
-            provider_track_id: ids.trackOne,
-          },
-        ],
-      },
+      releases: releases.map((release) => ({
+        ...release,
+        suggested_assignments:
+          release.provider_release_id === ids.releaseOne
+            ? [
+                {
+                  file_member_id: ids.memberOne,
+                  provider_track_id: ids.trackOne,
+                },
+              ]
+            : [],
+      })),
     }),
     "ru",
     undefined,

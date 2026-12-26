@@ -241,7 +241,10 @@ function LocalMatchingHarness({
 
 let storage: Storage;
 
+const suggestionsURL = `/api/incoming-groups/${group.id}/matching/local/${releaseID}/suggestions`;
+
 beforeEach(() => {
+  server.use(http.get(suggestionsURL, () => HttpResponse.json([])));
   storage = createMemoryStorage();
   storage.setItem("melotrove-language", "ru");
   vi.stubGlobal("localStorage", storage);
@@ -251,11 +254,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("opens the exact catalog release with no file assignments or matching writes", async () => {
+it("prefills Local suggestions without writes and preserves an explicit removal on reread", async () => {
   const matching = vi.fn();
   const readRelease = vi.fn(() => HttpResponse.json(release));
   server.use(
     http.get(`/api/provider-catalog/releases/${releaseID}`, readRelease),
+    http.get(suggestionsURL, () =>
+      HttpResponse.json([
+        { file_member_id: fileID, provider_track_id: trackID },
+      ]),
+    ),
     http.post("/api/incoming-groups/:group/matching/local/:action", () => {
       matching();
       return HttpResponse.json(matchingPreview);
@@ -277,10 +285,14 @@ it("opens the exact catalog release with no file assignments or matching writes"
   expect(
     screen.getByText("Мой локальный альбом · 1 дорожка"),
   ).toBeInTheDocument();
-  expect(screen.getByLabelText("Дорожка для файла album/01.flac")).toHaveValue(
-    "",
-  );
-  expect(readRelease).toHaveBeenCalledTimes(1);
+  const input = screen.getByLabelText("Дорожка для файла album/01.flac");
+  expect(input).toHaveValue(trackID);
+  fireEvent.change(input, { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Reread release" }));
+  expect(
+    await screen.findByLabelText("Дорожка для файла album/01.flac"),
+  ).toHaveValue("");
+  expect(readRelease).toHaveBeenCalledTimes(2);
   expect(matching).not.toHaveBeenCalled();
 });
 

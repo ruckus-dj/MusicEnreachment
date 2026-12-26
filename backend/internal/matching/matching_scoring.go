@@ -5,36 +5,30 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 type MatchingProfile string
 
 const (
-	ReleaseMatchingProfile   MatchingProfile = "release"
-	RecordingMatchingProfile MatchingProfile = "recording"
-	// RecordingReleaseMatchingProfile is the approved M07 per-assignment legacy
-	// combined form; release selection must use ReleaseMatchingProfile instead.
+	ReleaseMatchingProfile MatchingProfile = "release"
+	// The review wire format retains the historical profile name.
 	RecordingReleaseMatchingProfile MatchingProfile = "recording_release"
 )
 
 type MatchingComponent string
 
 const (
-	MatchingReleaseArtist        MatchingComponent = "release_artist"
-	MatchingRecordingArtist      MatchingComponent = "recording_artist"
-	MatchingReleaseTitle         MatchingComponent = "release_title"
-	MatchingRecordingTitle       MatchingComponent = "recording_title"
-	MatchingReleaseDuration      MatchingComponent = "release_duration"
-	MatchingRecordingDuration    MatchingComponent = "recording_duration"
-	MatchingReleaseMusicBrainz   MatchingComponent = "release_musicbrainz_search"
-	MatchingRecordingMusicBrainz MatchingComponent = "recording_musicbrainz_search"
-	MatchingAcoustID             MatchingComponent = "acoustid"
-	MatchingTrackNumber          MatchingComponent = "track_number"
-	MatchingDiscNumber           MatchingComponent = "disc_number"
-	MatchingTrackTotal           MatchingComponent = "track_total"
-	MatchingDiscTotal            MatchingComponent = "disc_total"
+	MatchingReleaseArtist     MatchingComponent = "release_artist"
+	MatchingRecordingArtist   MatchingComponent = "recording_artist"
+	MatchingReleaseTitle      MatchingComponent = "release_title"
+	MatchingRecordingTitle    MatchingComponent = "recording_title"
+	MatchingReleaseDuration   MatchingComponent = "release_duration"
+	MatchingRecordingDuration MatchingComponent = "recording_duration"
+	MatchingAcoustID          MatchingComponent = "acoustid"
+	MatchingTrackNumber       MatchingComponent = "track_number"
+	MatchingDiscNumber        MatchingComponent = "disc_number"
+	MatchingTrackTotal        MatchingComponent = "track_total"
+	MatchingDiscTotal         MatchingComponent = "disc_total"
 )
 
 type MatchingFactorState string
@@ -47,7 +41,7 @@ const (
 
 // MatchingFactor retains the evidence used by a score. Value is a normalized
 // match value except for duration, whose legacy formula can be negative.
-// Contribution is populated by ScoreMatchingFactors as Value*Weight.
+// Contribution is Value times Weight.
 type MatchingFactor struct {
 	Component                         MatchingComponent
 	State                             MatchingFactorState
@@ -75,8 +69,6 @@ type MatchingTextPair struct {
 // profile. Provider-specific result translation and I/O stay outside matching.
 type MatchingScoreInput struct {
 	Profile MatchingProfile
-
-	acceptedPublication bool
 
 	ReleaseArtist   MatchingTextPair
 	ReleaseTitle    MatchingTextPair
@@ -118,151 +110,6 @@ type MatchingScore struct {
 	TotalWeight int
 	Factors     []MatchingFactor
 	Evidence    MatchingEvidence
-}
-
-// ScoreMatchingFactors calculates an available-only weighted average and
-// applies the approved lower clamp. Invalid available factor values are errors;
-// in particular, malformed provider values are never silently omitted.
-func ScoreMatchingFactors(profile MatchingProfile, factors []MatchingFactor, evidence MatchingEvidence) (MatchingScore, error) {
-	weights, err := matchingProfileWeights(profile)
-	if err != nil {
-		return MatchingScore{}, err
-	}
-	result := MatchingScore{
-		Profile: profile,
-		Factors: append([]MatchingFactor(nil), factors...), Evidence: evidence,
-	}
-	for index := range result.Factors {
-		result.Factors[index].SourceRaw = append([]string(nil), result.Factors[index].SourceRaw...)
-		result.Factors[index].CandidateRaw = append([]string(nil), result.Factors[index].CandidateRaw...)
-	}
-	seen := make(map[MatchingComponent]struct{}, len(factors))
-	weightedTotal := 0.0
-	for index := range result.Factors {
-		factor := &result.Factors[index]
-		weight, ok := weights[factor.Component]
-		if !ok {
-			return MatchingScore{}, fmt.Errorf("factor %q is not part of %q profile", factor.Component, profile)
-		}
-		if _, ok := seen[factor.Component]; ok {
-			return MatchingScore{}, fmt.Errorf("duplicate matching factor %q", factor.Component)
-		}
-		seen[factor.Component] = struct{}{}
-		if factor.Weight != 0 && factor.Weight != weight {
-			return MatchingScore{}, fmt.Errorf("factor %q has weight %d, want %d", factor.Component, factor.Weight, weight)
-		}
-		factor.Weight = weight
-		switch factor.State {
-		case MatchingFactorMissing, MatchingFactorNotApplicable:
-			factor.Contribution = 0
-		case MatchingFactorAvailable:
-			if math.IsNaN(factor.Value) || math.IsInf(factor.Value, 0) {
-				return MatchingScore{}, fmt.Errorf("factor %q has a non-finite value", factor.Component)
-			}
-			if factor.Value > 1 || (!isDurationComponent(factor.Component) && factor.Value < 0) {
-				return MatchingScore{}, fmt.Errorf("factor %q value is outside its allowed range", factor.Component)
-			}
-			factor.Contribution = factor.Value * float64(weight)
-			weightedTotal += factor.Contribution
-			result.TotalWeight += weight
-		default:
-			return MatchingScore{}, fmt.Errorf("factor %q has invalid state %q", factor.Component, factor.State)
-		}
-	}
-	if result.TotalWeight > 0 {
-		result.Confidence = math.Max(0, weightedTotal/float64(result.TotalWeight))
-	}
-	if math.IsNaN(result.Confidence) || math.IsInf(result.Confidence, 0) || result.Confidence < 0 || result.Confidence > 1 {
-		return MatchingScore{}, fmt.Errorf("computed confidence is outside [0, 1]")
-	}
-	return result, nil
-}
-
-// ForAcceptedPublication keeps the captured artist comparisons unchanged
-// when reconstructing confidence from a previously accepted pair.
-func (input MatchingScoreInput) ForAcceptedPublication() MatchingScoreInput {
-	input.acceptedPublication = true
-	return input
-}
-
-// ScoreMatching computes the requested profile from text and numeric evidence.
-// Callers choose release, recording, or the explicitly named legacy combined
-// profile. Release selection remains a separate profile calculation.
-func ScoreMatching(input MatchingScoreInput) (MatchingScore, error) {
-	if _, err := matchingProfileWeights(input.Profile); err != nil {
-		return MatchingScore{}, err
-	}
-	if !input.acceptedPublication {
-		album, track := input.ReleaseArtist.Source, input.RecordingArtist.Source
-		input.ReleaseArtist.Source = textnorm.ArtistValues(album, track)
-		input.RecordingArtist.Source = textnorm.ArtistValues(track, album)
-		input.ReleaseArtist.Candidate = textnorm.ArtistValues(input.ReleaseArtist.Candidate, nil)
-		input.RecordingArtist.Candidate = textnorm.ArtistValues(input.RecordingArtist.Candidate, nil)
-	}
-	factors := make([]MatchingFactor, 0, 13)
-	appendText := func(component MatchingComponent, pair MatchingTextPair) error {
-		factor, err := textFactor(component, pair)
-		if err != nil {
-			return err
-		}
-		factors = append(factors, factor)
-		return nil
-	}
-	appendDuration := func(component MatchingComponent, expected, actual *float64) {
-		factors = append(factors, matchingDurationFactor(component, expected, actual))
-	}
-	appendProvider := func(component MatchingComponent, value *float64, scale float64, provenance string) error {
-		factor, err := matchingProviderFactor(component, value, scale, provenance)
-		if err != nil {
-			return err
-		}
-		factors = append(factors, factor)
-		return nil
-	}
-	appendPosition := func(component MatchingComponent, source, candidate *int, provenance string) {
-		factors = append(factors, matchingPositionFactor(component, source, candidate, provenance))
-	}
-
-	if input.Profile != RecordingMatchingProfile {
-		if err := appendText(MatchingReleaseArtist, input.ReleaseArtist); err != nil {
-			return MatchingScore{}, err
-		}
-		if err := appendText(MatchingReleaseTitle, input.ReleaseTitle); err != nil {
-			return MatchingScore{}, err
-		}
-		appendDuration(MatchingReleaseDuration, input.ReleaseExpectedDurationSeconds, input.ReleaseActualDurationSeconds)
-		if err := appendProvider(MatchingReleaseMusicBrainz, input.ReleaseMusicBrainzScore, 100, "MusicBrainz release search"); err != nil {
-			return MatchingScore{}, err
-		}
-		appendPosition(MatchingTrackNumber, input.TrackNumber, input.CandidateTrack, "track number")
-		appendPosition(MatchingDiscNumber, input.DiscNumber, input.CandidateDisc, "disc number")
-		appendPosition(MatchingTrackTotal, input.TrackTotal, input.CandidateTrackTotal, "track total")
-		appendPosition(MatchingDiscTotal, input.DiscTotal, input.CandidateDiscTotal, "disc total")
-	}
-	if input.Profile != ReleaseMatchingProfile {
-		if err := appendText(MatchingRecordingArtist, input.RecordingArtist); err != nil {
-			return MatchingScore{}, err
-		}
-		if err := appendText(MatchingRecordingTitle, input.RecordingTitle); err != nil {
-			return MatchingScore{}, err
-		}
-		appendDuration(MatchingRecordingDuration, input.RecordingExpectedDurationSeconds, input.RecordingActualDurationSeconds)
-		if err := appendProvider(MatchingRecordingMusicBrainz, input.RecordingMusicBrainzScore, 100, "MusicBrainz recording search"); err != nil {
-			return MatchingScore{}, err
-		}
-		if err := appendProvider(MatchingAcoustID, input.AcoustIDScore, 1, "AcoustID fingerprint"); err != nil {
-			return MatchingScore{}, err
-		}
-	}
-	return ScoreMatchingFactors(input.Profile, factors, input.Evidence)
-}
-
-// ScoreAssignmentCandidate computes the M07-approved recording+release legacy
-// score, including both duration and MusicBrainz search factors. It does not
-// select a release or position and has no persistence side effects.
-func ScoreAssignmentCandidate(input MatchingScoreInput) (MatchingScore, error) {
-	input.Profile = RecordingReleaseMatchingProfile
-	return ScoreMatching(input)
 }
 
 // DurationSimilarity implements the approved legacy duration function. Inputs
@@ -361,48 +208,6 @@ func formatMatchingNumber(value float64) string {
 
 func finitePositive(value float64) bool {
 	return value > 0 && !math.IsNaN(value) && !math.IsInf(value, 0)
-}
-
-func matchingProfileWeights(profile MatchingProfile) (map[MatchingComponent]int, error) {
-	artist := map[MatchingComponent]int{}
-	switch profile {
-	case ReleaseMatchingProfile:
-		artist[MatchingReleaseArtist] = 4
-		artist[MatchingReleaseTitle] = 4
-		artist[MatchingReleaseDuration] = 2
-		artist[MatchingReleaseMusicBrainz] = 2
-		artist[MatchingTrackNumber] = 2
-		artist[MatchingDiscNumber] = 1
-		artist[MatchingTrackTotal] = 1
-		artist[MatchingDiscTotal] = 1
-	case RecordingMatchingProfile:
-		artist[MatchingRecordingArtist] = 4
-		artist[MatchingRecordingTitle] = 4
-		artist[MatchingRecordingDuration] = 2
-		artist[MatchingRecordingMusicBrainz] = 2
-		artist[MatchingAcoustID] = 4
-	case RecordingReleaseMatchingProfile:
-		artist[MatchingReleaseArtist] = 4
-		artist[MatchingRecordingArtist] = 4
-		artist[MatchingReleaseTitle] = 4
-		artist[MatchingRecordingTitle] = 4
-		artist[MatchingReleaseDuration] = 2
-		artist[MatchingRecordingDuration] = 2
-		artist[MatchingReleaseMusicBrainz] = 2
-		artist[MatchingRecordingMusicBrainz] = 2
-		artist[MatchingAcoustID] = 4
-		artist[MatchingTrackNumber] = 2
-		artist[MatchingDiscNumber] = 1
-		artist[MatchingTrackTotal] = 1
-		artist[MatchingDiscTotal] = 1
-	default:
-		return nil, fmt.Errorf("unknown matching profile %q", profile)
-	}
-	return artist, nil
-}
-
-func isDurationComponent(component MatchingComponent) bool {
-	return component == MatchingReleaseDuration || component == MatchingRecordingDuration
 }
 
 // PositionAndTotal reads track or disc tags. A dedicated total takes precedence over the optional denominator in N/T.

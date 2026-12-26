@@ -290,6 +290,10 @@ func (repository *IncomingMatchCandidateRepository) ReturnIncomingGroupMatchingT
 		if err := notifyIncomingGroups(ctx, tx, false, false, groupID); err != nil {
 			return err
 		}
+		if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation
+			SET review_member_ids='{}' WHERE group_id=?`, groupID).Exec(ctx); err != nil {
+			return fmt.Errorf("return automatic matching: clear review remainder: %w", err)
+		}
 		if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID}); err != nil {
 			return fmt.Errorf("return automatic matching: request current reconciliation: %w", err)
 		}

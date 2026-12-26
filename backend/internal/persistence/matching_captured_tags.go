@@ -23,7 +23,8 @@ func MatchingMembersFromCaptures(captures []IncomingGroupingCapture) []MatchingA
 		}
 		seen[*capture.VariantID] = true
 		members = append(members, MatchingAcquisitionCapturedMember{
-			MemberID: *capture.VariantID, WorkID: capture.WorkID, CaptureAnalysisID: capture.CaptureAnalysisID,
+			Identification: capture.Identification,
+			MemberID:       *capture.VariantID, WorkID: capture.WorkID, CaptureAnalysisID: capture.CaptureAnalysisID,
 			Tags: capture.Tags, TagEncoding: capture.TagEncoding,
 		})
 	}

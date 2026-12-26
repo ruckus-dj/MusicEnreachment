@@ -31,6 +31,7 @@ type MatchingLocalArtist struct {
 }
 
 type MatchingLocalTrack struct {
+	musicBrainz bool
 	// Keep name-only credit parts for scoring. Only identified artists can be bound.
 	creditParts         []MatchingLocalArtist
 	RecordingTitle      string                  `bun:"recording_title" json:"-"`
@@ -92,11 +93,12 @@ type MatchingLocalPreview struct {
 }
 
 type MatchingLocalRelease struct {
-	ID           uuid.UUID             `json:"id"`
-	Title        string                `json:"title"`
-	MediumFormat string                `json:"medium_format,omitempty"`
-	Artists      []MatchingLocalArtist `json:"artists"`
-	Tracks       []MatchingLocalTrack  `json:"tracks"`
+	releaseDate, disambiguation string
+	ID                          uuid.UUID             `json:"id"`
+	Title                       string                `json:"title"`
+	MediumFormat                string                `json:"medium_format,omitempty"`
+	Artists                     []MatchingLocalArtist `json:"artists"`
+	Tracks                      []MatchingLocalTrack  `json:"tracks"`
 }
 
 func (repository *IncomingMatchCandidateRepository) PreviewMatchingLocal(ctx context.Context, groupID uuid.UUID, intent MatchingLocalIntent) (MatchingLocalPreview, error) {
@@ -437,7 +439,7 @@ type matchingLocalMaterializedSource struct {
 }
 
 func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview MatchingLocalPreview, bindings matchingBindingChanges) (uuid.UUID, []matchingLocalMaterializedSource, error) {
-	if len(preview.Sources) == 0 || len(preview.Sources) != len(preview.Assignments) || len(preview.OmittedFileMemberIDs) != 0 {
+	if len(preview.Assignments) == 0 || len(preview.Sources) != len(preview.Assignments)+len(preview.OmittedFileMemberIDs) {
 		return uuid.Nil, nil, ErrIncomingMatchConflict
 	}
 	members := make(map[domain.MediaVariantID]bool, len(preview.Sources))
@@ -452,6 +454,12 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 			return uuid.Nil, nil, ErrIncomingMatchConflict
 		}
 		delete(members, assignment.FileMemberID)
+	}
+	for _, id := range preview.OmittedFileMemberIDs {
+		if !members[id] {
+			return uuid.Nil, nil, ErrIncomingMatchConflict
+		}
+		delete(members, id)
 	}
 	decisionOrigin := DecisionOriginLocalFallback
 	authority := materializationAuthority{method: "automatic", decisionOrigin: &decisionOrigin, reuseManualLocalCatalog: true, bindings: bindings}

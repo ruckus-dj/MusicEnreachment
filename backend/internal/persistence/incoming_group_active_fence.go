@@ -47,7 +47,44 @@ func incomingEvaluationMatchesActiveMembers(ctx context.Context, db bun.IDB, hea
 	if header.CurrentArtistInput == nil && header.CurrentFallbackInput == nil {
 		return false, nil
 	}
-	return incomingEvaluationMembersEqual(ctx, db, header.GroupID, fence.ActiveMembers)
+	if len(fence.ActiveMembers) == 0 {
+		return false, nil
+	}
+	members, err := currentMatchingReviewMembers(ctx, db, header, fence.ActiveMembers)
+	return slices.Equal(members, fence.ActiveMembers), err
+}
+
+// Keep the original evaluation intact. Only its own committed receipt can
+// explain why selected members have disappeared from the active review.
+func currentMatchingReviewMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, active []domain.MediaVariantID) ([]domain.MediaVariantID, error) {
+	var members []domain.MediaVariantID
+	if err := db.NewRaw(`SELECT file_member_id FROM incoming_match_evaluation_member WHERE group_id=? ORDER BY file_member_id`,
+		header.GroupID).Scan(ctx, &members); err != nil {
+		return nil, fmt.Errorf("read current matching review members: %w", err)
+	}
+	decision, err := decodePersistedMatchingDecision(header.EvaluationEvidence)
+	if err != nil || decision.GroupID != header.GroupID || len(decision.Assignments) >= len(members) {
+		return members, nil
+	}
+	var applied bool
+	if err := db.NewRaw(`SELECT EXISTS(SELECT FROM matching_apply_request request
+		JOIN matching_apply_receipt receipt USING (apply_operation_id,group_id)
+		WHERE request.group_id=? AND request.evaluation_revision=? AND receipt.outcome='applied')`,
+		header.GroupID, header.EvaluationRevision).Scan(ctx, &applied); err != nil {
+		return nil, fmt.Errorf("read matching review receipt: %w", err)
+	}
+	if !applied {
+		return members, nil
+	}
+	// Another link may have hidden part of the free remainder since apply.
+	visible := make(map[domain.MediaVariantID]bool, len(active))
+	for _, id := range active {
+		visible[id] = true
+	}
+	for _, assignment := range decision.Assignments {
+		delete(visible, assignment.FileMemberID)
+	}
+	return slices.DeleteFunc(members, func(id domain.MediaVariantID) bool { return !visible[id] }), nil
 }
 
 func incomingEvaluationMatchesRevisionAndMembers(ctx context.Context, db bun.IDB, header IncomingMatchEvaluationHeader, fence incomingActiveGroupFence) (bool, error) {

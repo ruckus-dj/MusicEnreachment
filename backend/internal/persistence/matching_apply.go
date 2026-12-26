@@ -21,22 +21,6 @@ import (
 
 var ErrMatchingManualProtection = errors.New("matching apply blocked by manual protection")
 
-// A split mutates the shared grouping projection. Decide its lock strength
-// before taking any grouping lock; upgrading later can deadlock two applies.
-// The evaluation revision is checked again by the apply itself.
-func lockMatchingApplySources(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string) error {
-	header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	split := false
-	if err == nil && header.EvaluationRevision == revision && currentMatchingApplyMode(header.ResultKind) {
-		decision, _, err := currentAutomaticApplyDecision(header)
-		split = err == nil && decision.SplitLeftovers
-	}
-	return lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, split)
-}
-
 // Legacy evaluations have no canonical witness. A non-nil witness is always
 // validated, and a persisted stale marker revokes materialization independently.
 func validateMatchingApplyCanonicalTx(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader) error {
@@ -127,7 +111,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply matching operation: lock output admission gate: %w", err)
 		}
-		if err := lockMatchingApplySources(ctx, tx, intent.GroupID, intent.EvaluationRevision); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{intent.GroupID}, true, false); err != nil {
 			return err
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
@@ -150,6 +134,10 @@ func matchingApplyOwnsDelivery(operation *Operation, riverJobID, executionEpoch 
 		(operation.State == "queued" || operation.State == "running")
 }
 
+// MatchingDecisionVersion identifies the policy that authorized the saved
+// assignments. Receipt replay is independent of the current policy.
+const MatchingDecisionVersion = 2
+
 type persistedMatchingDecision struct {
 	Version int       `json:"version"`
 	GroupID uuid.UUID `json:"group_id"`
@@ -159,8 +147,7 @@ type persistedMatchingDecision struct {
 		ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
 		ProviderReleaseKey string    `json:"provider_release_key"`
 	} `json:"selected_release,omitempty"`
-	Assignments    []FrozenMatchingAssignment `json:"assignments"`
-	SplitLeftovers bool                       `json:"split_leftovers,omitempty"`
+	Assignments []FrozenMatchingAssignment `json:"assignments"`
 }
 
 type persistedMatchingOutcome struct {
@@ -170,7 +157,6 @@ type persistedMatchingOutcome struct {
 	Outcome         string          `json:"outcome"`
 	SelectedRelease json.RawMessage `json:"selected_release,omitempty"`
 	Assignments     json.RawMessage `json:"assignments"`
-	SplitLeftovers  bool            `json:"split_leftovers,omitempty"`
 }
 
 func decodeMatchingApplyOutcome(evidence json.RawMessage) (persistedMatchingOutcome, error) {
@@ -189,7 +175,7 @@ func decodeMatchingApplyOutcome(evidence json.RawMessage) (persistedMatchingOutc
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return persistedMatchingOutcome{}, fmt.Errorf("apply matching evaluation: trailing decision data")
 	}
-	if outcome.Version != 1 || outcome.GroupID == uuid.Nil {
+	if outcome.Version != MatchingDecisionVersion || outcome.GroupID == uuid.Nil {
 		return persistedMatchingOutcome{}, fmt.Errorf("apply matching evaluation: persisted outcome identity is invalid")
 	}
 	switch outcome.Outcome {
@@ -216,7 +202,7 @@ func decodePersistedMatchingDecision(evidence json.RawMessage) (persistedMatchin
 	if err := decoder.Decode(new(any)); err != io.EOF {
 		return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: trailing decision data")
 	}
-	if decision.Version != 1 || decision.GroupID == uuid.Nil || decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID == uuid.Nil || decision.SelectedRelease.ProviderReleaseKey == "" || len(decision.Assignments) == 0 {
+	if decision.Version != MatchingDecisionVersion || decision.GroupID == uuid.Nil || decision.Outcome != "unique" || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID == uuid.Nil || decision.SelectedRelease.ProviderReleaseKey == "" || len(decision.Assignments) == 0 {
 		return persistedMatchingDecision{}, fmt.Errorf("apply matching evaluation: persisted decision is not a valid unique assignment")
 	}
 	seen := make(map[domain.MediaVariantID]bool, len(decision.Assignments))

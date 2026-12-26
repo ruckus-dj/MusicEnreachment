@@ -74,7 +74,10 @@ type currentFallbackCalculationRoute struct {
 }
 
 type currentFallbackSelection struct {
-	StageIndex *int `json:"stage_index"`
+	StageIndex             *int   `json:"stage_index"`
+	ArtistJobID            int64  `json:"artist_job_id,omitempty"`
+	ArtistOperationAttempt int    `json:"artist_operation_attempt,omitempty"`
+	ArtistTarget           string `json:"artist_target,omitempty"`
 }
 
 func (route currentFallbackCalculationRoute) selection(plan policy.TypedFallbackQueryPlan) (currentFallbackSelection, error) {
@@ -190,37 +193,11 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 	if err != nil {
 		return input, err
 	}
-	input.Target, err = readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
+	input.Target, err = readFallbackTarget(ctx, tx, runID, route, intent, plan)
 	if err != nil {
 		return input, err
 	}
-	var owned bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM incoming_matching_generation generation JOIN matching_run_target target ON target.group_id=generation.group_id
-		WHERE target.group_id=? AND target.run_id=? AND generation.current_run_id=target.run_id
-		  AND generation.high_water=target.target_generation
-	)`, route.GroupID, runID).Scan(ctx, &owned); err != nil {
-		return input, err
-	}
-	if !owned {
-		return input, ErrIncomingMatchConflict
-	}
-	source, err := readCurrentArtistSource(ctx, tx, true)
-	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
-		return input, ErrCurrentFallbackScopeChanged
-	}
-	if err != nil {
-		return input, err
-	}
-	acceptedSource := intent.FallbackProviderSource
-	if acceptedSource.ID != source.ID || acceptedSource.Endpoint != source.Endpoint ||
-		acceptedSource.ProviderID != source.ProviderID || acceptedSource.ConfigurationIdentity != source.ConfigurationIdentity {
-		return input, ErrCurrentFallbackScopeChanged
-	}
-	input.Target.Projection.Source = source
-	if err := validateCurrentFallbackPlan(input.Target.Captures, plan); err != nil {
-		return input, err
-	}
+	source := input.Target.Projection.Source
 	input.PlanSHA256, err = digestCurrentArtistValues("melo:matching:fallback:plan:v1", plan)
 	if err != nil {
 		return input, err
@@ -230,6 +207,10 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		return input, nil
 	}
 	lastStage := *selection.StageIndex
+	if plan.Stages[lastStage].Kind == policy.ArtistCatalogStage &&
+		(selection.ArtistJobID < 1 || selection.ArtistTarget != input.Target.Witness.TargetSHA256) {
+		return input, ErrCurrentFallbackScopeChanged
+	}
 	input.Exhausted = lastStage+1 == len(plan.Stages)
 	if !input.Exhausted {
 		input.NextStage = &plan.Stages[lastStage+1]
@@ -249,6 +230,11 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if fact.Stage != plan.Stages[i] {
 			return input, ErrCurrentFallbackScopeChanged
 		}
+		if fact.Artist != nil {
+			if err := validateArtistCatalogTarget(ctx, tx, input.Target, fact.Artist); err != nil {
+				return input, err
+			}
+		}
 		releases, missing, err := readCurrentFallbackReleaseUniverse(ctx, tx, source, fact.Result.ReleaseIDs)
 		if err != nil {
 			return input, err
@@ -265,6 +251,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		}
 		stage := CurrentFallbackStageInput{Index: i, Fact: *fact, Shortlist: shortlist}
 		stage.Witness.StageIndex = i
+		stage.Witness.Recovery = fact.Artist != nil && fact.Artist.Recovery != nil
 		stage.Witness.RankedReleaseIDs = append([]string{}, shortlist...)
 		slices.Sort(stage.Witness.RankedReleaseIDs)
 		if !slices.Equal(stage.Witness.RankedReleaseIDs, fact.Result.ReleaseIDs) {
@@ -370,12 +357,48 @@ func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, release
 	}{Source: source, Headers: headers})
 }
 
+func readFallbackTarget(ctx context.Context, tx bun.Tx, runID uuid.UUID, route currentFallbackCalculationRoute, intent MatchingAcquisitionIntent, plan policy.TypedFallbackQueryPlan) (CurrentArtistCalculationInput, error) {
+	target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
+	if err != nil {
+		return target, err
+	}
+	var owned bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM incoming_matching_generation generation JOIN matching_run_target target ON target.group_id=generation.group_id
+		WHERE target.group_id=? AND target.run_id=? AND generation.current_run_id=target.run_id
+		  AND generation.high_water=target.target_generation
+	)`, route.GroupID, runID).Scan(ctx, &owned); err != nil {
+		return target, err
+	}
+	if !owned {
+		return target, ErrIncomingMatchConflict
+	}
+	source, err := readCurrentArtistSource(ctx, tx, true)
+	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
+		return target, ErrCurrentFallbackScopeChanged
+	}
+	if err != nil {
+		return target, err
+	}
+	acceptedSource := intent.FallbackProviderSource
+	if acceptedSource.ID != source.ID || acceptedSource.Endpoint != source.Endpoint ||
+		acceptedSource.ProviderID != source.ProviderID || acceptedSource.ConfigurationIdentity != source.ConfigurationIdentity {
+		return target, ErrCurrentFallbackScopeChanged
+	}
+	target.Projection.Source = source
+	if err := validateCurrentFallbackPlan(target.Captures, plan); err != nil {
+		return target, err
+	}
+	return target, nil
+}
+
 func validateCurrentFallbackPlan(captures []IncomingGroupingCapture, plan policy.TypedFallbackQueryPlan) error {
-	tags, err := MatchingCapturedTagSets(MatchingMembersFromCaptures(captures))
+	members := MatchingMembersFromCaptures(captures)
+	tags, err := MatchingCapturedTagSets(members)
 	if err != nil {
 		return fmt.Errorf("project current fallback search tags: %w", err)
 	}
-	live, artistBearing := policy.PlanFallbackQueries(tags)
+	live, artistBearing := policy.PlanIdentifiedQueries(tags, members)
 	if artistBearing || live.SchemaVersion != plan.SchemaVersion || !slices.Equal(live.Stages, plan.Stages) {
 		return ErrCurrentFallbackScopeChanged
 	}

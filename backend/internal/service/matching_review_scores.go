@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -53,7 +53,7 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	if err := review.refreshReleaseTitles(proposal, provider); err != nil {
 		return nil, err
 	}
-	return scoreMatchingReview(*review, captures, provider, searchKeys)
+	return scoreMatchingReview(ctx, *review, captures, provider, searchKeys)
 }
 
 // Only refresh the validated response. The original decision remains the
@@ -91,36 +91,27 @@ func (review *MatchingReview) refreshReleaseTitles(proposal *reviewProposal, gra
 	return nil
 }
 
-func scoreMatchingReview(review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[domain.MediaVariantID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
+func scoreMatchingReview(ctx context.Context, review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[domain.MediaVariantID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
 	if !review.ProposalAvailable || len(review.Releases) == 0 {
 		return []MatchingReviewCandidate{}, nil
 	}
-	edges, err := BuildLayoutMatchingInputs(captures, provider, searchKeys, nil)
+	threshold := matching.TrialThreshold
+	if review.pairThreshold != nil {
+		threshold = *review.pairThreshold
+	}
+	edges, err := buildMatchingInputs(ctx, captures, provider, matchingScoringOptions{threshold: threshold, searchKeys: searchKeys})
 	if err != nil {
 		return nil, err
 	}
 	return matchingReviewCandidates(review, provider.Releases, edges)
 }
 
-func scoreCurrentFallbackReview(ctx context.Context, review MatchingReview, input persistence.IncomingMatchFallbackReviewInputs, selectedReleaseID uuid.UUID) ([]MatchingReviewCandidate, error) {
-	if len(input.Projection.Releases) != 1 || input.Projection.Releases[0].ID != selectedReleaseID {
-		return []MatchingReviewCandidate{}, nil
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	// A discovery hit never contributes its confidence to a fallback pair.
-	edges, err := BuildLayoutMatchingInputs(input.Captures, input.Projection, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	return matchingReviewCandidates(review, input.Projection.Releases, edges)
-}
-
 func matchingReviewCandidates(review MatchingReview, graph []catalogdb.MatchingRelease, edges []MatchingInput) ([]MatchingReviewCandidate, error) {
 	result := make([]MatchingReviewCandidate, 0)
-	releases := make(map[string]MatchingReviewRelease, len(review.Releases))
-	for _, release := range review.Releases {
+	releases := make(map[string]*MatchingReviewRelease, len(review.Releases))
+	for i := range review.Releases {
+		release := &review.Releases[i]
+		release.SuggestedAssignments = nil
 		releases[release.ReleaseID] = release
 	}
 	byFileRelease := make(map[matchingGroupEdgeKey]int)
@@ -135,6 +126,9 @@ func matchingReviewCandidates(review MatchingReview, graph []catalogdb.MatchingR
 		})
 		if position < 0 {
 			continue
+		}
+		if edge.suggested {
+			release.SuggestedAssignments = append(release.SuggestedAssignments, MatchingReviewTrackAssignment{FileMemberID: edge.FileID, ProviderTrackID: trackID})
 		}
 		key := matchingGroupEdgeKey{edge.FileID, edge.ReleaseID}
 		index, found := byFileRelease[key]

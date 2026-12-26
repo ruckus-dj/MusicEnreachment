@@ -19,7 +19,7 @@ import (
 // MatchingLayoutDecisionSchemaVersion is the durable schema of a whole-layout
 // result. A stored decision is written once and is never reinterpreted under a
 // different version.
-const MatchingLayoutDecisionSchemaVersion = 1
+const MatchingLayoutDecisionSchemaVersion = MatchingDecisionVersion
 
 // MatchingLayoutDecisionStatus is the explicit result of whole-layout selection.
 // It mirrors the service status without importing the service package.
@@ -92,7 +92,7 @@ func CanonicalMatchingLayoutThreshold(value float64) (string, error) {
 // distinct variant identities of the ready captures. candidateReleases
 // supplies the accepted release and track identities for the shortlist.
 //
-// Validation checks identity, scope, and completeness. It never scores pairs,
+// Unassigned ready members remain free. Validation checks identity and scope. It never scores pairs,
 // applies the threshold to a score, or repeats the selection rule. In
 // particular, duplicate provider track IDs across assignments are allowed
 // because the solver can reuse a position for files at distinct locations.
@@ -124,9 +124,6 @@ func (decision MatchingLayoutDecision) Validate(
 	}
 	if decision.Status == MatchingLayoutDecisionNone {
 		return nil
-	}
-	if len(decision.Assignments) != len(ready) {
-		return errors.New("matching layout decision must assign every ready member exactly once")
 	}
 	releaseID := *decision.ProviderReleaseID
 	tracks, ok := scope[releaseID]

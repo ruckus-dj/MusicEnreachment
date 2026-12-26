@@ -150,9 +150,7 @@ AND NOT EXISTS (
 				LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=current_group.id
 				WHERE receipt.apply_operation_id=album.apply_operation_id AND receipt.outcome='applied'
 					AND COALESCE(authority.mode,'automatic')='automatic'
-					AND (evaluation.result_kind='` + MatchingArtistCurrentResultKind + `'
-						OR (evaluation.result_kind='` + MatchingFallbackCurrentResultKind + `'
-							AND evaluation.evaluation_evidence->'fallback_full_edition'='true'::jsonb))
+					AND evaluation.result_kind IN ('` + MatchingArtistCurrentResultKind + `','` + MatchingFallbackCurrentResultKind + `')
 			))
 			OR (album.local_layout IS NOT NULL AND EXISTS (
 				SELECT 1 FROM operation op

@@ -14,7 +14,7 @@ import (
 )
 
 // CalculateCurrentArtistResult scores the detached current artist input with
-// the incoming two-pass selector. It supplies no cache or acquisition receipts
+// the shared catalog selector. It supplies no cache or acquisition receipts
 // as search evidence and returns no legacy publication fences.
 func CalculateCurrentArtistResult(ctx context.Context, input persistence.CurrentArtistCalculationInput) (persistence.CurrentArtistCalculationResult, error) {
 	if input.Witness.Recovery {
@@ -35,35 +35,17 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 	}
 	captures, shortlist, projection := input.ScoringCaptures, input.Witness.ReleaseIDs, input.Projection
 	membersForCatalog := persistence.MatchingMembersFromCaptures(captures)
-	score := func(ids []string, snapshot persistence.ProviderMatchingSnapshot) ([]MatchingInput, error) {
-		accepted := mbcatalog.ArtistSelection{Witness: input.Witness, ReleaseIDs: ids, Projection: snapshot}
-		candidates, err := (mbcatalog.Catalog{Artist: &accepted}).Candidates(ctx, membersForCatalog, domain.CacheOnly)
-		if err != nil {
-			return nil, err
-		}
-		return scoreCatalog(ctx, captures, candidates, nil)
-	}
-	layout, err := calculateIncomingMatchingLayoutStage(ctx, captures, shortlist, projection.Releases, input.PairThreshold,
-		func() ([]MatchingInput, error) { return score(shortlist, projection) })
+	accepted := mbcatalog.ArtistSelection{Witness: input.Witness, ReleaseIDs: shortlist, Projection: projection}
+	candidates, err := (mbcatalog.Catalog{Artist: &accepted}).Candidates(ctx, membersForCatalog, domain.CacheOnly)
 	if err != nil {
 		return result, err
 	}
-	tied := false
-	if recoveryVersion != 0 && len(shortlist) > 1 && layout.Decision.Status == MatchingLayoutSelectionSelected {
-		otherIDs, otherSnapshot := recoveryAlternatives(projection, layout.Decision.ReleaseID)
-		other, err := calculateIncomingMatchingLayoutStage(ctx, captures, otherIDs, otherSnapshot.Releases, input.PairThreshold,
-			func() ([]MatchingInput, error) {
-				return score(otherIDs, otherSnapshot)
-			})
-		if err != nil {
-			return result, err
-		}
-		tied = RecoveryLayoutsTied(layout.Decision, other.Decision)
-		if other.Decision.Status == MatchingLayoutSelectionIndeterminate || tied {
-			layout = MatchingLayoutStage{Decision: MatchingLayoutSelection{
-				Status: MatchingLayoutSelectionNone, Reason: "recovery has no unambiguous edition winner",
-			}}
-		}
+	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, input.PairThreshold)
+	if err != nil {
+		return result, err
+	}
+	if recoveryVersion != 0 {
+		layout.requireRecoveryWinner()
 	}
 	// Scoring copies retain the representative's observed raw tags for review,
 	// but avoid treating equivalent location observations as conflicting tags.
@@ -78,9 +60,6 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		memberIDs = append(memberIDs, file.VariantID)
 	}
 	core := matchingLayoutReviewCore(projection.Releases, nil, layout)
-	if tied {
-		core.Outcome = MatchingDecisionOutcomeTie
-	}
 	decision := MatchingEvaluationDecision{
 		Version: matchingDecisionVersion, GroupID: input.GroupID,
 		Outcome: core.Outcome, Assignments: []MatchingDecisionAssignment{},
@@ -93,7 +72,6 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		if len(decision.Assignments) != len(layout.Assignments) {
 			return result, fmt.Errorf("current artist calculation omitted selected assignments")
 		}
-		decision.SplitLeftovers = layout.SplitLeftovers
 	}
 	evidence, err := json.Marshal(map[string]any{
 		"schema_version": 1, "group_decision": core.Decision, "decision_reason": core.Reason,

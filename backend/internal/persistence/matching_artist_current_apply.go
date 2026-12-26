@@ -32,7 +32,7 @@ func currentApplyCheck(check string, err error) error {
 // at apply time, not the values or provider evidence observed by calculation.
 // The caller holds the output admission and exact source mutation fences.
 func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluationTx(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput) error {
-	decision, fullEdition, err := currentAutomaticApplyDecision(header)
+	decision, err := currentAutomaticApplyDecision(header)
 	if err != nil {
 		return currentApplyCheck("apply_locked_decision", err)
 	}
@@ -48,7 +48,7 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	if err != nil {
 		return err
 	}
-	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, fullEdition, input.Projection.Releases[0]) {
+	if header.ResultKind == MatchingFallbackCurrentResultKind && !fallbackDecisionFitsCurrentRelease(decision, input.Projection.Releases[0]) {
 		return matchConflict("apply_fallback_tracklist")
 	}
 	var evaluated []domain.MediaVariantID
@@ -64,8 +64,10 @@ func (repository *IncomingMatchCandidateRepository) applyArtistCurrentEvaluation
 	if err != nil {
 		return currentApplyCheck("apply_catalog_materialization", err)
 	}
-	if err := persistMatchingLeftoverGroup(ctx, tx, header.GroupID, header.EvaluationRevision, plan.omitted, plan.leftoverLocations); err != nil {
-		return currentApplyCheck("apply_leftover_group", err)
+	if len(plan.omitted) > 0 {
+		if err := reserveMatchingRemainder(ctx, tx, header.GroupID, plan.omitted); err != nil {
+			return currentApplyCheck("apply_remainder", err)
+		}
 	}
 	if err := requestMatchingApplyPublicationReconciliation(ctx, tx, header.TargetRunID, positions); err != nil {
 		return currentApplyCheck("apply_publication", err)
@@ -93,43 +95,42 @@ func lockCurrentArtistEvaluationHeader(ctx context.Context, tx bun.Tx, groupID u
 	return readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 }
 
-func currentAutomaticApplyDecision(header IncomingMatchEvaluationHeader) (persistedMatchingDecision, bool, error) {
+func currentAutomaticApplyDecision(header IncomingMatchEvaluationHeader) (persistedMatchingDecision, error) {
 	if header.EvaluationRevision == "" || header.MatchingAuthorityMode != "automatic" || header.TargetRunID == uuid.Nil {
-		return persistedMatchingDecision{}, false, ErrIncomingMatchConflict
+		return persistedMatchingDecision{}, ErrIncomingMatchConflict
 	}
 	reviewOnly, err := matchingProviderRefreshReviewOnly(header.EvaluationEvidence)
 	if err != nil {
-		return persistedMatchingDecision{}, false, err
+		return persistedMatchingDecision{}, err
 	}
 	if reviewOnly {
-		return persistedMatchingDecision{}, false, ErrIncomingMatchConflict
+		return persistedMatchingDecision{}, ErrIncomingMatchConflict
 	}
 	if err := rejectManualOnlyMatchingEvaluation(header.EvaluationEvidence); err != nil {
-		return persistedMatchingDecision{}, false, err
+		return persistedMatchingDecision{}, err
 	}
 	if header.ResultKind == MatchingFallbackCurrentResultKind {
 		return currentFallbackSelectedDecision(header)
 	}
 	if header.ResultKind != MatchingArtistCurrentResultKind || header.CurrentArtistInput == nil {
-		return persistedMatchingDecision{}, false, ErrIncomingMatchConflict
+		return persistedMatchingDecision{}, ErrIncomingMatchConflict
 	}
 	decision, err := decodePersistedMatchingDecision(header.EvaluationEvidence)
 	if err != nil {
-		return decision, false, fmt.Errorf("read current artist decision: %w: %w", ErrIncomingMatchConflict, err)
+		return decision, fmt.Errorf("read current artist decision: %w: %w", ErrIncomingMatchConflict, err)
 	}
 	if _, inScope := slices.BinarySearch(header.CurrentArtistInput.ReleaseIDs, decision.SelectedRelease.ProviderReleaseKey); !inScope ||
 		decision.GroupID != header.GroupID {
-		return decision, false, ErrIncomingMatchConflict
+		return decision, ErrIncomingMatchConflict
 	}
-	return decision, false, nil
+	return decision, nil
 }
 
 type currentArtistApplyPlan struct {
-	source            ProviderSource
-	release           FrozenSelectedRelease
-	assignments       []currentArtistApplyAssignment
-	omitted           []domain.MediaVariantID
-	leftoverLocations []IncomingGroupingMemberLocation
+	source      ProviderSource
+	release     FrozenSelectedRelease
+	assignments []currentArtistApplyAssignment
+	omitted     []domain.MediaVariantID
 }
 
 type currentArtistApplyAssignment struct {
@@ -215,27 +216,20 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []dom
 		plan.assignments = append(plan.assignments, currentArtistApplyAssignment{track: track, recordingID: recordingID, sources: sources})
 		delete(active, assignment.FileMemberID)
 	}
-	plan.omitted, plan.leftoverLocations = currentArtistLeftoverMembers(evaluated, input.Locations, active)
-	if decision.SplitLeftovers != (len(plan.omitted) > 0) {
-		return plan, ErrIncomingMatchConflict
-	}
-	if decision.SplitLeftovers {
-		if !matchingReleaseAllowsLeftovers(release) {
+	for _, member := range evaluated {
+		sources, omitted := active[member]
+		if !omitted {
+			continue
+		}
+		if len(locations[member]) == 0 {
 			return plan, ErrIncomingMatchConflict
 		}
-		for _, member := range plan.omitted {
-			if len(locations[member]) == 0 {
+		for variant := range sources {
+			if _, assigned := variantTracks[variant]; assigned {
 				return plan, ErrIncomingMatchConflict
 			}
-			for variant := range active[member] {
-				if _, assigned := variantTracks[variant]; assigned {
-					return plan, ErrIncomingMatchConflict
-				}
-			}
 		}
-		if err := matchingDecisionCoversWholeSelectedTracklist(decision, release); err != nil {
-			return plan, fmt.Errorf("validate current artist full edition: %v: %w", err, ErrIncomingMatchConflict)
-		}
+		plan.omitted = append(plan.omitted, member)
 	}
 	return plan, nil
 }

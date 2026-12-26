@@ -264,6 +264,10 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		for _, assignment := range target.Assignments {
 			ready = append(ready, assignment.FileMemberID)
 		}
+		// A replacement must preserve every already linked Local source.
+		if len(decision.Assignments) != len(ready) {
+			return ErrIncomingMatchConflict
+		}
 		if err := decision.Validate(target.Threshold, ready, snapshot.Releases); err != nil {
 			return fmt.Errorf("validate musicbrainz recovery decision: %w", err)
 		}

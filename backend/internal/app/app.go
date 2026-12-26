@@ -436,6 +436,7 @@ func Run(ctx context.Context, config Config) error {
 		river.AddWorker(workers, matchingEvaluationWorker)
 		river.AddWorker(workers, jobs.NewCurrentArtistCalculationWorker(setupManagerRepository, riverSlot, operationService))
 		river.AddWorker(workers, jobs.NewCurrentFallbackCalculationWorker(matchingAcquisition, setupManagerRepository, operationService))
+		river.AddWorker(workers, &jobs.FallbackArtistCatalogWorker{Acquisition: matchingAcquisition})
 		river.AddWorker(workers, matchingApplyWorker)
 		river.AddWorker(workers, localRecheckWorker)
 		river.AddWorker(workers, jobs.NewMatchingLocalRecheckFetchWorker(localRecheck))

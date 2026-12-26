@@ -22,24 +22,27 @@ import (
 func TestApplyCurrentArtistDecisionUsesLiveValuesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	t.Run("all assigned", func(t *testing.T) { testCurrentArtistApply(t, false, false) })
-	t.Run("full edition with leftovers", func(t *testing.T) { testCurrentArtistApply(t, true, false) })
+	t.Run("unassigned member", func(t *testing.T) { testCurrentArtistApply(t, true, false) })
 }
 
 func TestApplyCurrentFallbackDecisionUsesExactRankedEditionPostgreSQL(t *testing.T) {
 	t.Parallel()
 	t.Run("all assigned", func(t *testing.T) { testCurrentArtistApply(t, false, true) })
-	t.Run("full edition with leftovers", func(t *testing.T) { testCurrentArtistApply(t, true, true) })
+	t.Run("unassigned member", func(t *testing.T) { testCurrentArtistApply(t, true, true) })
 }
 
-func testCurrentArtistApply(t *testing.T, split, fallback bool) {
+func testCurrentArtistApply(t *testing.T, partial, fallback bool) {
 	t.Helper()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	const firstRecording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	const secondRecording = "aaaaaaaa-dddd-4ddd-8ddd-dddddddddddd"
 	paths := []string{"album/one.flac", "album/two.flac"}
-	if split || !fallback {
+	if partial || !fallback {
 		paths = append(paths, "album/leftover.flac")
+	}
+	if partial && fallback {
+		paths = append(paths, "album/hidden.flac")
 	}
 	fixture := newIncomingMatchFixtureWithPaths(t, ctx, db, paths)
 	repository := persistence.NewIncomingMatchCandidateRepository(db)
@@ -52,24 +55,26 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	evaluation := fixture.evaluation(nil)
-	var omitted domain.MediaVariantID
-	var foundOmitted bool
-	if split || !fallback {
+	var omitted, hidden domain.MediaVariantID
+	if partial || !fallback {
 		captures, err := persistence.NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, capture := range captures {
-			if capture.RelativePath == paths[2] {
+			switch capture.RelativePath {
+			case paths[2]:
 				omitted = *capture.VariantID
-				foundOmitted = true
-				evaluation.Groups[0].Members = append(evaluation.Groups[0].Members, persistence.IncomingMatchMemberFence{
-					FileMemberID: omitted, WorkID: capture.WorkID,
-				})
-				break
+			case "album/hidden.flac":
+				hidden = *capture.VariantID
+			default:
+				continue
 			}
+			evaluation.Groups[0].Members = append(evaluation.Groups[0].Members, persistence.IncomingMatchMemberFence{
+				FileMemberID: *capture.VariantID, WorkID: capture.WorkID,
+			})
 		}
-		if !foundOmitted {
+		if omitted == (domain.MediaVariantID{}) || partial && fallback && hidden == (domain.MediaVariantID{}) {
 			t.Fatal("missing leftover fixture capture")
 		}
 	}
@@ -101,7 +106,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		t.Fatal(err)
 	}
 	decision := service.MatchingEvaluationDecision{
-		Version: 1, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique, SplitLeftovers: split,
+		Version: persistence.MatchingDecisionVersion, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique,
 		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: fixture.releaseKeys[0]},
 		Assignments: []service.MatchingDecisionAssignment{
 			{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1},
@@ -109,9 +114,6 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		},
 	}
 	envelope := map[string]any{"evaluation_decision": decision}
-	if fallback {
-		envelope["fallback_full_edition"] = true
-	}
 	evidence, err := json.Marshal(envelope)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +140,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		persistence.MatchingArtistCurrentResultKind, string(input), runID, string(evidence), fixture.group.ID)
 	var otherGroup uuid.UUID
 	var otherVariant domain.MediaVariantID
-	if !split && !fallback {
+	if !partial && !fallback {
 		// Model two independently evaluated incoming groups targeting the same
 		// provider position, with distinct canonical media variants.
 		otherGroup = uuid.New()
@@ -280,24 +282,16 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	setSecondPosition(2)
 	requireReview(apply(header.EvaluationRevision))
 	setSecondPosition(1)
-	if split {
-		incomplete := decision
-		incomplete.Assignments = incomplete.Assignments[:1]
-		envelope["evaluation_decision"] = incomplete
-		bad, err := json.Marshal(envelope)
-		if err != nil {
-			t.Fatal(err)
-		}
-		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(bad), fixture.group.ID)
+	if partial {
+		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=jsonb_set(evaluation_evidence,'{evaluation_decision,version}','1') WHERE group_id=?`, fixture.group.ID)
 		requireReview(apply(header.EvaluationRevision))
 		exec(`UPDATE incoming_match_evaluation SET evaluation_evidence=?::jsonb WHERE group_id=?`, string(evidence), fixture.group.ID)
 
-		// Abort while inserting the fork authority, after materialization and
-		// detachment/reinsertion of the leftover have occurred in the transaction.
+		// Abort after attachment to exercise the transaction boundary.
 		tables := []string{"local_artist", "local_release", "local_recording", "local_track",
 			"provider_local_artist", "provider_local_release", "provider_local_recording", "provider_local_track",
 			"release_track", "track_source", "incoming_group", "incoming_group_member", "incoming_group_member_location",
-			"incoming_group_matching_authority", "incoming_grouping_state", "incoming_matching_reconcile_event",
+			"incoming_group_matching_authority", "incoming_matching_generation", "incoming_grouping_state", "incoming_matching_reconcile_event",
 			"incoming_match_evaluation", "incoming_match_evaluation_member", "incoming_match_evaluation_location",
 			"publication_reconciliation_request", "publication_reconciliation_dirty_scope", "scan_pipeline_publication"}
 		snapshot := func() map[string]string {
@@ -313,20 +307,20 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			return result
 		}
 		before := snapshot()
-		exec(`CREATE FUNCTION test_current_artist_fork_failure() RETURNS trigger LANGUAGE plpgsql AS $$
+		exec(`CREATE FUNCTION test_current_artist_remainder_failure() RETURNS trigger LANGUAGE plpgsql AS $$
 			BEGIN
-				IF NEW.mode = 'manual' THEN
+				IF cardinality(NEW.review_member_ids) > 0 THEN
 					IF (SELECT count(*) FROM track_source) < 2 THEN
-						RAISE EXCEPTION 'fork reached before source attachments';
+						RAISE EXCEPTION 'remainder reached before source attachments';
 					END IF;
-					RAISE EXCEPTION 'injected current artist fork failure';
+					RAISE EXCEPTION 'injected current artist remainder failure';
 				END IF;
 				RETURN NEW;
 			END $$`)
-		exec(`CREATE TRIGGER test_current_artist_fork_failure BEFORE INSERT ON incoming_group_matching_authority
-			FOR EACH ROW EXECUTE FUNCTION test_current_artist_fork_failure()`)
-		if _, err := apply(header.EvaluationRevision); err == nil || !strings.Contains(err.Error(), "injected current artist fork failure") {
-			t.Fatalf("expected injected fork failure after attachments, got %v", err)
+		exec(`CREATE TRIGGER test_current_artist_remainder_failure BEFORE INSERT ON incoming_matching_generation
+			FOR EACH ROW EXECUTE FUNCTION test_current_artist_remainder_failure()`)
+		if _, err := apply(header.EvaluationRevision); err == nil || !strings.Contains(err.Error(), "injected current artist remainder failure") {
+			t.Fatalf("expected injected remainder failure after attachments, got %v", err)
 		}
 		after := snapshot()
 		for _, table := range tables {
@@ -334,8 +328,8 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 				t.Errorf("failed apply changed %s: before=%s after=%s", table, before[table], after[table])
 			}
 		}
-		exec(`DROP TRIGGER test_current_artist_fork_failure ON incoming_group_matching_authority`)
-		exec(`DROP FUNCTION test_current_artist_fork_failure()`)
+		exec(`DROP TRIGGER test_current_artist_remainder_failure ON incoming_matching_generation`)
+		exec(`DROP FUNCTION test_current_artist_remainder_failure()`)
 	}
 
 	captures, err := persistence.NewIncomingGroupingRepository(db).CurrentCaptures(ctx)
@@ -349,7 +343,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 		}
 	}
 	var consumers matchingBindingConsumers
-	if !split && !fallback {
+	if !partial && !fallback {
 		consumers = seedMatchingBindingConsumers(t, db, fixture, false)
 		consumers.requireRollback(t, func() error {
 			_, err := apply(header.EvaluationRevision)
@@ -398,7 +392,7 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 	if outcome, err := apply(header.EvaluationRevision); err != nil || outcome != "applied" {
 		t.Fatalf("apply first group: %q, %v", outcome, err)
 	}
-	if !split && !fallback {
+	if !partial && !fallback {
 		consumers.requireRequests(t, len(decision.Assignments), "automatic_matching")
 	}
 	var rows []struct {
@@ -440,20 +434,28 @@ func testCurrentArtistApply(t *testing.T, split, fallback bool) {
 			t.Fatalf("same position must retain both variant links: count=%d err=%v", count, err)
 		}
 	}
-	if split {
-		var forkedMember struct {
-			GroupID uuid.UUID
-			Mode    string
-			Path    string
+	if partial {
+		// Refreshing an already linked member changes the raw group revision.
+		exec(`UPDATE incoming_group SET revision='linked-member-refreshed' WHERE id=?`, fixture.group.ID)
+		wantDormant := 2
+		if fallback {
+			// A separate link hides just one of the two free members.
+			exec(`INSERT INTO local_track(id,title) VALUES (?,'Other manual track')`, manualTrack)
+			exec(`INSERT INTO track_source(id,track_id,media_variant_id,decision_method)
+				SELECT ?,?,media_variant_id,'manual' FROM incoming_group_member_media WHERE group_id=? AND variant_id=?`,
+				manualSource, manualTrack, fixture.group.ID, hidden)
+			wantDormant++
 		}
-		if err := db.NewRaw(`SELECT location.group_id,authority.mode,location.relative_path AS path
-			FROM incoming_group_member_location location JOIN incoming_group_matching_authority authority ON authority.group_id=location.group_id
-			WHERE location.variant_id=?`, omitted).Scan(ctx, &forkedMember); err != nil || forkedMember.GroupID == fixture.group.ID ||
-			forkedMember.GroupID == uuid.Nil || forkedMember.Mode != "manual" || forkedMember.Path != paths[2] {
-			t.Fatalf("leftover was not forked with a current location and manual authority: %+v err=%v", forkedMember, err)
+		activity, err := persistence.ReadIncomingMembershipActivity(ctx, db, fixture.group.ID)
+		if err != nil || !activity.ReviewOnly || len(activity.ActiveReady) != 1 || activity.ActiveReady[0] != omitted ||
+			len(activity.ActiveLocations) != 1 || activity.ActiveLocations[0].RelativePath != paths[2] || len(activity.DormantMembers) != wantDormant {
+			t.Fatalf("unexpected active remainder: %+v err=%v", activity, err)
+		}
+		if active, err := persistence.NewSourceInventoryRepository(db).CurrentGroupHasActiveMembership(ctx, fixture.group.ID); err != nil || active {
+			t.Fatalf("remainder eligible for another automatic search: %v, %v", active, err)
 		}
 	}
 	if fallback {
-		verifyCurrentFallbackAutoAlbum(t, db, fixture, runID, header.EvaluationRevision, secondTrack, split)
+		verifyCurrentFallbackAutoAlbum(t, db, fixture, runID, header.EvaluationRevision, secondTrack, partial)
 	}
 }

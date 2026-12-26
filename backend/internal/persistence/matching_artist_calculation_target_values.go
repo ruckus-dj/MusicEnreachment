@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
@@ -39,11 +40,14 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 	}
 	type captureValue struct {
 		LocationID     uuid.UUID
+		RelativePath   string
 		MediaVariantID *domain.MediaVariantID
 		SourceSHA256   *domain.MediaVariantID
 		Tags           currentArtistTags
 		Probe          currentArtistProbe
 		HasFingerprint bool
+		Identification domain.MusicBrainzIDs
+		AcoustIDScores map[string]float64
 	}
 	values := struct {
 		GroupID                uuid.UUID
@@ -75,9 +79,12 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 			return "", nil, err
 		}
 		value := captureValue{
-			LocationID: capture.LocationID, MediaVariantID: capture.MediaVariantID, SourceSHA256: capture.VariantID,
+			LocationID: capture.LocationID, RelativePath: capture.RelativePath,
+			MediaVariantID: capture.MediaVariantID, SourceSHA256: capture.VariantID,
 			Tags: tags, Probe: currentArtistScoringProbe(capture.ProbeResult),
 			HasFingerprint: capture.HasLocalFingerprint(),
+			Identification: capture.Identification,
+			AcoustIDScores: capture.AcoustIDScores,
 		}
 		if index, ok := first[*capture.VariantID]; ok {
 			prior := scoring[index]
@@ -102,7 +109,7 @@ func projectCurrentArtistTarget(input CurrentArtistCalculationInput, threshold s
 		values.Captures = append(values.Captures, value)
 		scoring = append(scoring, capture)
 	}
-	digest, err := digestCurrentArtistValues("melo:matching:artist-current:target:v1", values)
+	digest, err := digestCurrentArtistValues("melo:matching:artist-current:target:v2", values)
 	return digest, scoring, err
 }
 
@@ -224,7 +231,9 @@ func currentArtistDecimalDigits(value string) bool {
 
 type currentArtistTags struct {
 	Album, AlbumArtist, Title, Artist  []string
-	Track, TrackTotal, Disc, DiscTotal int
+	Track, TrackTotal, Disc, DiscTotal *int
+	Year                               *int
+	DiscNumbers                        []string
 	ReleaseIDs, InvalidReleases        []string
 	RecordingIDs, InvalidRecordings    []string
 }
@@ -244,6 +253,8 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 	for _, key := range slices.Sorted(maps.Keys(tags)) {
 		var name string
 		switch strings.ToUpper(strings.TrimSpace(key)) {
+		case "DATE", "YEAR":
+			name = "date"
 		case "ALBUM":
 			name = "album"
 		case "TITLE", "TRACKTITLE":
@@ -269,19 +280,18 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 		}
 		fields[name] = append(fields[name], tags[key]...)
 	}
-	position := func(key string) int {
-		for _, raw := range fields[key] {
-			if value, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && value > 0 {
-				return value
-			}
-		}
-		return 0
-	}
+	track, tracks := matching.PositionAndTotal(fields["track"], fields["track_total"])
+	disc, discs := matching.PositionAndTotal(fields["disc"], fields["disc_total"])
 	result := currentArtistTags{
 		Album: fields["album"], Title: fields["title"],
 		AlbumArtist: textnorm.ArtistValues(fields["album_artist"], fields["artist"]),
 		Artist:      textnorm.ArtistValues(fields["artist"], fields["album_artist"]),
-		Track:       position("track"), TrackTotal: position("track_total"), Disc: position("disc"), DiscTotal: position("disc_total"),
+		Track:       track, TrackTotal: tracks, Disc: disc, DiscTotal: discs,
+		Year: matching.ReleaseYear(fields["date"]),
+	}
+	// A free file on a multi-disc release needs an unambiguous disc.
+	if len(fields["disc"]) > 1 {
+		result.DiscNumbers = fields["disc"]
 	}
 	result.ReleaseIDs, result.InvalidReleases = currentArtistTagIDs(fields["release"])
 	result.RecordingIDs, result.InvalidRecordings = currentArtistTagIDs(fields["recording"])

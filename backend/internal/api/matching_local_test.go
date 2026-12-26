@@ -22,6 +22,10 @@ type matchingLocalHTTPRepository struct {
 	calls     int
 }
 
+func (r *matchingLocalHTTPRepository) ReadMatchingLocalSuggestionInput(context.Context, uuid.UUID, uuid.UUID) (persistence.MatchingLocalSuggestionInput, error) {
+	return persistence.MatchingLocalSuggestionInput{}, nil
+}
+
 func (r *matchingLocalHTTPRepository) PreviewMatchingLocal(_ context.Context, group uuid.UUID, intent persistence.MatchingLocalIntent) (persistence.MatchingLocalPreview, error) {
 	r.calls++
 	r.intent = intent
@@ -43,6 +47,11 @@ func TestMatchingLocalRoutesAcceptProviderReleaseAssignmentsAndReceiptIdentity(t
 		"assignments": []any{map[string]any{"file_member_id": member.String(), "provider_track_id": trackID.String()}}}
 	encoded, _ := json.Marshal(payload)
 	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/incoming-groups/"+group.String()+"/matching/local/"+releaseID.String()+"/suggestions", nil))
+	if response.Code != http.StatusOK || strings.TrimSpace(response.Body.String()) != "[]" || repository.calls != 0 {
+		t.Fatalf("read-only suggestions: %d %s, writes=%d", response.Code, response.Body.String(), repository.calls)
+	}
+	response = httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/incoming-groups/"+group.String()+"/matching/local/preview", strings.NewReader(string(encoded))))
 	if response.Code != http.StatusOK {
 		t.Fatalf("preview status %d: %s", response.Code, response.Body.String())

@@ -21,14 +21,14 @@ func (repository *SetupManagerRepository) MaterializeCurrentArtistOperationForTe
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockMatchingApplySources(ctx, tx, groupID, revision); err != nil {
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return err
 		}
 		header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 		if err != nil {
 			return err
 		}
-		decision, _, err := currentAutomaticApplyDecision(header)
+		decision, err := currentAutomaticApplyDecision(header)
 		if err != nil || header.EvaluationRevision != revision || header.TargetRunID != runID || header.ResultKind != mode {
 			outcome = "review_required"
 			return nil

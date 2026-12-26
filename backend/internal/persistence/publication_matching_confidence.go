@@ -16,9 +16,7 @@ import (
 type PublicationMatchingScorer func(IncomingGroupingCapture, PublicationProviderTagContext) (*float64, error)
 
 // PublicationLayoutMatchingScorer evaluates one exact Local capture against a
-// single selected provider position. trackEvidence reports whether the score
-// carries the audio-to-track evidence required by automatic layout selection;
-// a nil score means the pair is not actionable.
+// single selected provider position. The bool reports an available score.
 type PublicationLayoutMatchingScorer func(IncomingGroupingCapture, PublicationProviderTagContext) (*float64, bool, error)
 
 func (repository *SetupManagerRepository) SetPublicationMatchingScorer(scorer PublicationMatchingScorer) {
@@ -61,7 +59,7 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 			capture.MediaVariantID == nil || *capture.MediaVariantID != audio.MediaVariantID || capture.WorkID != audio.WorkID {
 			return nil, nil
 		}
-		return capture, nil
+		return capture, loadMatchingIdentification(ctx, tx, captures, true)
 	}
 	if input.Rewrite == nil {
 		return nil, nil
@@ -69,13 +67,16 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 	// A rewrite scores the original recording. Neither the selected path nor
 	// CURRENT's rewritten tags identify the generation's source.
 	var capture IncomingGroupingCapture
-	err := tx.NewRaw(`SELECT v.source_sha256 AS variant_id, v.source_sha256 AS media_variant_id, v.size_bytes,
+	err := tx.NewRaw(`SELECT v.source_sha256 AS variant_id, v.source_sha256 AS media_variant_id, v.size_bytes, p.source_filename AS relative_path,
 		m.id AS capture_analysis_id, m.observed_tags AS tags, m.tag_encoding,
 		m.winning_result_id AS metadata_winner, m.observed_at AS metadata_observed_at,
 		m.provenance AS metadata_provenance, probe.ffprobe_json AS probe_result,
 		probe.id AS probe_winner, probe.ffprobe_version AS probe_version,
 		probe.analysis_policy_version AS probe_policy, probe.inspected_at AS probe_inspected_at,
 		f.id AS fingerprint_result_id, f.fingerprint, f.reported_duration AS fingerprint_duration,
+		f.winning_result_id AS fingerprint_winner, f.fpcalc_version AS fingerprint_version,
+		f.algorithm_namespace AS fingerprint_algorithm_namespace, f.algorithm_id AS fingerprint_algorithm_id,
+		f.parser_contract_version AS fingerprint_parser_version,
 		true AS ready
 		FROM track_publication p
 		JOIN media_variant v ON v.source_sha256=p.source_sha256
@@ -90,7 +91,8 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 	if err != nil {
 		return nil, fmt.Errorf("read original publication analysis for matching: %w", err)
 	}
-	return &capture, nil
+	captures := []IncomingGroupingCapture{capture}
+	return &captures[0], loadMatchingIdentification(ctx, tx, captures, true)
 }
 
 func publicationMatchingProvider(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (*PublicationProviderTagContext, error) {

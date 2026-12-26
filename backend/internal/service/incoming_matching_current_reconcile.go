@@ -151,26 +151,8 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	}
 	sort.Slice(requestOrder, func(i, j int) bool { return requestOrder[i].String() < requestOrder[j].String() })
 	groups := make(map[uuid.UUID]persistence.IncomingMatchingReconcileGroup, len(snapshot.Groups))
-	current := persistence.IncomingMatchingReconcileSnapshot{Groups: make([]persistence.IncomingMatchingReconcileGroup, 0, len(requests))}
 	for _, group := range snapshot.Groups {
 		groups[group.Group.ID] = group
-		if _, ok := requested[group.Group.ID]; ok {
-			current.Groups = append(current.Groups, group)
-		}
-	}
-	plan, err := PlanIncomingMatchingReconcile(current)
-	if err != nil {
-		return fmt.Errorf("plan current incoming matching reconciliation: %w", err)
-	}
-	planned := make(map[uuid.UUID]IncomingMatchingReconcileTarget, len(plan.Artists))
-	for _, target := range plan.Artists {
-		planned[target.GroupID] = target
-	}
-	fallbacks := make(map[uuid.UUID]IncomingMatchingFallbackTarget, len(plan.Fallbacks))
-	deferredGroups := make(map[uuid.UUID]struct{}, len(plan.Fallbacks))
-	for _, target := range plan.Fallbacks {
-		fallbacks[target.GroupID] = target
-		deferredGroups[target.GroupID] = struct{}{}
 	}
 	deferred := false
 	for _, groupID := range requestOrder {
@@ -209,7 +191,6 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 				return err
 			}
 			if acknowledged {
-				delete(deferredGroups, groupID)
 				continue
 			}
 			deferred = true
@@ -226,20 +207,25 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		}
 		// An otherwise settled group can have no matching target (for example
 		// a multi-stream probe). A later analysis requests its own generation.
-		if _, artist := planned[groupID]; !artist {
-			if _, fallback := fallbacks[groupID]; !fallback {
-				captures := flattenReconcileCaptures(group)
-				if len(captures) == 0 {
-					deferred = true
-					continue
-				}
-				if !matchingGroupAudioReady(captures) {
-					if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
-						return fmt.Errorf("acknowledge ineligible audio for group %s: %w", groupID, err)
-					}
-					continue
-				}
+		captures := flattenReconcileCaptures(group)
+		if len(captures) == 0 {
+			deferred = true
+			continue
+		}
+		if !matchingGroupAudioReady(captures) {
+			if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
+				return fmt.Errorf("acknowledge ineligible audio for group %s: %w", groupID, err)
 			}
+			continue
+		}
+		wait := persistence.IdentificationWait{ID: groupID, Generation: request.RequestedGeneration}
+		identified, err := identifyMatchingGroup(ctx, service.providers, captures, wait)
+		if err != nil {
+			if errors.Is(err, ErrIdentificationPending) || errors.Is(err, persistence.ErrSourceAnalysisStale) {
+				deferred = true
+				continue
+			}
+			return fmt.Errorf("identify automatic matching group %s: %w", groupID, err)
 		}
 		if handled, err := service.reconcileOutageFallback(ctx, groupID, request.RequestedGeneration); err != nil {
 			if errors.Is(err, persistence.ErrCatalogDisabled) {
@@ -248,16 +234,23 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			}
 			return fmt.Errorf("reconcile automatic Local fallback for group %s: %w", groupID, err)
 		} else if handled {
-			delete(deferredGroups, groupID)
 			continue
 		}
-		target, ok := planned[groupID]
-		if !ok {
-			fallback, hasFallback := fallbacks[groupID]
-			if !hasFallback {
-				continue
+		for _, observations := range group.MemberCaptures {
+			for i, capture := range observations {
+				if capture.VariantID != nil {
+					observations[i].Identification = identified[*capture.VariantID]
+				}
 			}
-			if err := service.admitFallback(ctx, fallback, delivery, request.RequestedGeneration); err != nil {
+		}
+		plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{
+			Groups: []persistence.IncomingMatchingReconcileGroup{group},
+		})
+		if err != nil {
+			return err
+		}
+		if len(plan.Fallbacks) != 0 {
+			if err := service.admitFallback(ctx, plan.Fallbacks[0], delivery, request.RequestedGeneration); err != nil {
 				if errors.Is(err, persistence.ErrCatalogDisabled) {
 					deferred = true
 					continue
@@ -271,7 +264,6 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 						return ackErr
 					}
 					if acknowledged {
-						delete(deferredGroups, groupID)
 						continue
 					}
 					deferred = true
@@ -283,9 +275,12 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
 				return fmt.Errorf("acknowledge current automatic fallback matching for group %s: %w", groupID, err)
 			}
-			delete(deferredGroups, groupID)
 			continue
 		}
+		if len(plan.Artists) == 0 {
+			continue
+		}
+		target := plan.Artists[0]
 		providerOperation, err := target.Prepare(ctx, service.providers)
 		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
 			return ErrIncomingMatchingReconciliationDeferred
@@ -311,7 +306,6 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 					return ackErr
 				}
 				if acknowledged {
-					delete(deferredGroups, groupID)
 					continue
 				}
 				deferred = true
@@ -328,7 +322,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			return fmt.Errorf("acknowledge current automatic artist matching for group %s: %w", groupID, err)
 		}
 	}
-	if deferred || len(deferredGroups) > 0 {
+	if deferred {
 		return ErrIncomingMatchingReconciliationDeferred
 	}
 	return nil

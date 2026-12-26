@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
 )
 
 func TestCurrentArtistScoringProbeUsesExactEffectiveDuration(t *testing.T) {
@@ -144,6 +145,12 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		edit func(*IncomingGroupingCapture)
 	}{
 		{"effective tags", func(c *IncomingGroupingCapture) { c.Tags = json.RawMessage(`{"ALBUM":["different"]}`) }},
+		{"compound track total", func(c *IncomingGroupingCapture) {
+			c.Tags = json.RawMessage(`{"ALBUM":["Album"],"TRACKNUMBER":["01/12"]}`)
+		}},
+		{"release year", func(c *IncomingGroupingCapture) {
+			c.Tags = json.RawMessage(`{"ALBUM":["Album"],"TRACKNUMBER":["01"],"DATE":["1994"]}`)
+		}},
 		{"effective duration", func(c *IncomingGroupingCapture) {
 			c.ProbeResult = json.RawMessage(`{"format":{"duration":2},"streams":[{"codec_type":"audio"}]}`)
 		}},
@@ -171,6 +178,28 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 	if restored, _ := read(); restored != baseline {
 		t.Fatal("restoring equivalent values did not restore the witness")
 	}
+	a, b, c := uuid.UUID{1}.String(), uuid.UUID{2}.String(), uuid.UUID{3}.String()
+	ids, scores := projectAcoustID(acoustid.LookupResult{Available: true, Matches: []acoustid.Match{
+		{RecordingIDs: []string{a, b}, Score: new(0.0)},
+		{RecordingIDs: []string{a}, Score: new(0.42)},
+		{RecordingIDs: []string{c}, ReleaseIDs: []string{b}},
+	}})
+	if !reflect.DeepEqual(ids, domain.MusicBrainzIDs{Recordings: []string{a, b, c}, Releases: []string{b}}) ||
+		!reflect.DeepEqual(scores, map[string]float64{a: 0.42, b: 0}) {
+		t.Fatalf("wrong recording or confidence scope: %+v, %v", ids, scores)
+	}
+	input.Captures[0].Identification, input.Captures[0].AcoustIDScores = ids, scores
+	identified, _ := read()
+	delete(scores, b)
+	if changed, _ := read(); identified == baseline || changed == identified {
+		t.Fatal("target digest lost identification or treated missing confidence as zero")
+	}
+	input.Captures[0] = first
+	input.Captures[0].RelativePath = "edition/renamed.flac"
+	if renamed, _ := read(); renamed == baseline {
+		t.Fatal("filename fallback changed without invalidating the witness")
+	}
+	input.Captures[0].RelativePath = first.RelativePath
 	input.Locations[0].Mtime = time.Unix(2, 0)
 	if moved, _ := read(); moved == baseline {
 		t.Fatal("physical source replacement did not change witness")

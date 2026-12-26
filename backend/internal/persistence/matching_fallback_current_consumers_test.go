@@ -16,9 +16,8 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 	key, recording := uuid.NewString(), uuid.NewString()
 	stage := 0
 	evidence, err := json.Marshal(map[string]any{
-		"fallback_full_edition": false,
 		"evaluation_decision": map[string]any{
-			"version": 1, "group_id": groupID, "outcome": "unique",
+			"version": MatchingDecisionVersion, "group_id": groupID, "outcome": "unique",
 			"selected_release": map[string]any{"provider_release_id": releaseID, "provider_release_key": key},
 			"assignments": []FrozenMatchingAssignment{
 				{FileMemberID: memberID, ProviderTrackID: trackID, Medium: 1, Position: 1},
@@ -43,27 +42,29 @@ func TestCurrentFallbackPartialSelectionOnlyAfterExhaustion(t *testing.T) {
 			{ID: uuid.New(), RecordingProviderKey: uuid.NewString(), Medium: 0, Position: 1},
 		},
 	}
-	decision, full, err := currentFallbackSelectedDecision(header)
-	if err != nil || full || !fallbackDecisionFitsCurrentRelease(decision, false, layout) ||
-		fallbackDecisionFitsCurrentRelease(decision, true, layout) {
-		t.Fatalf("exhausted partial selection is valid for apply only: full=%v decision=%+v err=%v", full, decision, err)
+	decision, err := currentFallbackSelectedDecision(header)
+	if err != nil || !fallbackDecisionFitsCurrentRelease(decision, layout) {
+		t.Fatalf("exhausted partial selection: decision=%+v err=%v", decision, err)
 	}
 	later := stage + 1
 	input := header.CurrentFallbackInput
 	input.ScoredStages = append(input.ScoredStages, CurrentFallbackScoredStageV1{
 		StageIndex: later, RankedReleaseIDs: []string{key},
 	})
+	if _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("accepted inventory from a non-terminal stage: %v", err)
+	}
 	input.TerminalInventory.StageIndex = later
 	input.SelectedStageIndex = &later
-	if _, _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
+	if _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("later stage accepted for a winner also seen in the first stage: %v", err)
 	}
 	input.SelectedStageIndex = &stage
-	if _, _, err := currentFallbackSelectedDecision(header); err != nil {
+	if _, err := currentFallbackSelectedDecision(header); err != nil {
 		t.Fatalf("first stage provenance rejected for a winner seen again later: %v", err)
 	}
 	header.CurrentFallbackInput.Completion, header.CurrentFallbackInput.TerminalInventory = "full_edition", nil
-	if _, _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
-		t.Fatalf("early selection accepted without full coverage assertion: %v", err)
+	if _, err := currentFallbackSelectedDecision(header); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("obsolete completion accepted: %v", err)
 	}
 }

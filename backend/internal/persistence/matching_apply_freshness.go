@@ -62,7 +62,6 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 	var check matchingApplyCheck
 	var input CurrentArtistCalculationInput
 	var decision persistedMatchingDecision
-	var full bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		var settled bool
 		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?)`, intent.ApplyOperationID, intent.GroupID).Scan(ctx, &settled); err != nil || settled {
@@ -78,11 +77,11 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 		if header.ResultKind != intent.Mode || header.TargetRunID != intent.ParentRunID || header.EvaluationRevision != intent.EvaluationRevision {
 			return nil
 		}
-		decision, full, err = currentAutomaticApplyDecision(header)
+		check.header = header
+		decision, err = currentAutomaticApplyDecision(header)
 		if err != nil {
 			return ErrIncomingMatchConflict
 		}
-		check.header = header
 		input, err = readApplyInputs(ctx, tx, header, nil)
 		return err
 	})
@@ -118,15 +117,6 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 		return check, err
 	}
 	check.confirmed = reflect.DeepEqual(fresh, decision)
-	if header.CurrentFallbackInput != nil {
-		var flags struct {
-			Full *bool `json:"fallback_full_edition"`
-		}
-		if err := json.Unmarshal(raw, &flags); err != nil {
-			return check, err
-		}
-		check.confirmed = check.confirmed && flags.Full != nil && *flags.Full == full
-	}
 	return check, nil
 }
 
@@ -139,6 +129,9 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 		input, err = readApplyInputs(ctx, tx, check.header, check.cards)
 	} else if check.header.GroupID != uuid.Nil {
 		input, err = readCurrentMatchingCalculationTargetTx(ctx, tx, intent.GroupID)
+	}
+	if errors.Is(err, ErrIncomingMatchingTargetInactive) {
+		return input, false, nil
 	}
 	if err != nil && !applyInputsUnavailable(err) {
 		return input, false, err

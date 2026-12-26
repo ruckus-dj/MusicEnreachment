@@ -30,6 +30,7 @@ type CurrentFallbackInputV1 struct {
 }
 
 type CurrentFallbackScoredStageV1 struct {
+	Recovery             bool     `json:"recovery,omitempty"`
 	StageIndex           int      `json:"stage_index"`
 	RankedReleaseIDs     []string `json:"ranked_release_ids"`
 	StageFactSHA256      string   `json:"stage_fact_sha256"`
@@ -68,16 +69,6 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 	}
 	if outcome.GroupID != start.Target.GroupID {
 		return false, errors.New("publish current fallback calculation: mismatched outcome identity")
-	}
-	var disposition struct {
-		FullEdition *bool `json:"fallback_full_edition"`
-	}
-	if err := json.Unmarshal(result.Evidence, &disposition); err != nil || disposition.FullEdition == nil {
-		return false, errors.New("publish current fallback calculation: missing full edition disposition")
-	}
-	fullEdition := *disposition.FullEdition
-	if fullEdition != (result.Witness.Completion == "full_edition") {
-		return false, errors.New("publish current fallback calculation: mismatched full edition disposition")
 	}
 	if err := rejectManualOnlyMatchingEvaluation(result.Evidence); err != nil {
 		return false, err
@@ -120,7 +111,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		if !currentFallbackWitnessMatches(live, result.Witness) {
 			return ErrCurrentFallbackCalculationInputsChanged
 		}
-		members, err := validateCurrentFallbackPublicationDecision(live, result, outcome, fullEdition)
+		members, err := validateCurrentFallbackPublicationDecision(live, result, outcome)
 		if err != nil {
 			return err
 		}
@@ -157,7 +148,7 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 	}
 	for i, stage := range input.Stages {
 		scored := witness.ScoredStages[i]
-		if scored.StageIndex != stage.Index || scored.StageFactSHA256 != stage.Witness.StageFactSHA256 ||
+		if scored.StageIndex != stage.Index || scored.Recovery != stage.Witness.Recovery || scored.StageFactSHA256 != stage.Witness.StageFactSHA256 ||
 			scored.RankInputsSHA256 != stage.Witness.RankInputsSHA256 || scored.EffectiveGraphSHA256 != stage.Witness.EffectiveGraphSHA256 ||
 			scored.RankedReleaseIDs == nil || !slices.Equal(scored.RankedReleaseIDs, stage.Witness.RankedReleaseIDs) {
 			return false
@@ -166,8 +157,6 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 	switch witness.Completion {
 	case "no_query":
 		return input.Exhausted && len(input.Stages) == 0 && witness.TerminalInventory == nil && witness.SelectedStageIndex == nil
-	case "full_edition":
-		return input.Exhausted && len(input.Stages) != 0 && witness.TerminalInventory == nil && witness.SelectedStageIndex != nil
 	case "exhausted":
 		if !input.Exhausted || len(input.Stages) == 0 || witness.TerminalInventory == nil {
 			return false
@@ -181,15 +170,15 @@ func currentFallbackWitnessMatches(input CurrentFallbackCalculationInput, witnes
 }
 
 func validateCurrentFallbackPublicationDecision(live CurrentFallbackCalculationInput, result CurrentFallbackCalculationResult,
-	outcome persistedMatchingOutcome, fullEdition bool,
+	outcome persistedMatchingOutcome,
 ) (map[domain.MediaVariantID]IncomingGroupingCapture, error) {
 	if outcome.Outcome != "unique" {
-		if result.Witness.SelectedStageIndex != nil || fullEdition || outcome.SplitLeftovers {
+		if result.Witness.SelectedStageIndex != nil {
 			return nil, errors.New("publish current fallback calculation: non-unique outcome cannot select an edition")
 		}
 		return validateCurrentArtistResult(live.Target, CurrentArtistCalculationResult{MemberIDs: result.MemberIDs}, outcome)
 	}
-	if !live.Exhausted || result.Witness.SelectedStageIndex == nil || !fullEdition && outcome.SplitLeftovers {
+	if !live.Exhausted || result.Witness.SelectedStageIndex == nil {
 		return nil, errors.New("publish current fallback calculation: selected outcome is outside its terminal scope")
 	}
 	decision, err := decodePersistedMatchingDecision(result.Evidence)
@@ -211,20 +200,5 @@ func validateCurrentFallbackPublicationDecision(live CurrentFallbackCalculationI
 	if selected.GroupID == uuid.Nil {
 		return nil, errors.New("publish current fallback calculation: selected release was not scored")
 	}
-	members, err := validateCurrentArtistResult(selected, CurrentArtistCalculationResult{MemberIDs: result.MemberIDs, Evidence: result.Evidence}, outcome)
-	if err != nil {
-		return nil, err
-	}
-	if fullEdition {
-		for _, release := range selected.Projection.Releases {
-			if release.ID == decision.SelectedRelease.ProviderReleaseID {
-				if err := matchingDecisionCoversWholeSelectedTracklist(decision, release); err != nil {
-					return nil, fmt.Errorf("publish current fallback calculation: %w", err)
-				}
-				return members, nil
-			}
-		}
-		return nil, errors.New("publish current fallback calculation: selected full edition is missing")
-	}
-	return members, nil
+	return validateCurrentArtistResult(selected, CurrentArtistCalculationResult{MemberIDs: result.MemberIDs, Evidence: result.Evidence}, outcome)
 }

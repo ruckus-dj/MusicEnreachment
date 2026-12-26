@@ -74,7 +74,7 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 		if err != nil {
 			return fmt.Errorf("settle automatic Local fallback: read active membership: %w", err)
 		}
-		if err := requireAutomaticLocalFallbackActiveMembers(activity, automaticLocalFallbackTargetMembers(captures)); err != nil {
+		if err := requireAutomaticLocalFallbackActiveMembers(activity, matchingCaptureMembers(captures)); err != nil {
 			return fmt.Errorf("settle automatic Local fallback: %w", err)
 		}
 		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, settlement.HeaderDigest, settlement.ReleaseIDs, settlement.LayoutDigest); err != nil {
@@ -137,11 +137,8 @@ func lockAutomaticLocalFallbackEvidence(
 	return generation, nil
 }
 
-// automaticLocalFallbackTargetMembers returns the distinct members of the
-// authenticated target captures. RecheckMatchingLayoutTargetTx returns one
-// capture per selected location, so multiple locations of one member collapse
-// to a single membership identity.
-func automaticLocalFallbackTargetMembers(captures []IncomingGroupingCapture) []domain.MediaVariantID {
+// matchingCaptureMembers collapses multiple locations of the same member.
+func matchingCaptureMembers(captures []IncomingGroupingCapture) []domain.MediaVariantID {
 	members := make([]domain.MediaVariantID, 0, len(captures))
 	seen := make(map[domain.MediaVariantID]struct{}, len(captures))
 	for _, capture := range captures {
@@ -157,12 +154,12 @@ func automaticLocalFallbackTargetMembers(captures []IncomingGroupingCapture) []d
 	return members
 }
 
-// requireAutomaticLocalFallbackActiveMembers binds the negative decision to the
+// requireAutomaticLocalFallbackActiveMembers binds the Local decision to the
 // exact current active membership. A target captured from active-ready members
 // cannot be settled after a member becomes dormant or a new active member,
 // ready or not, appears.
 func requireAutomaticLocalFallbackActiveMembers(activity IncomingMembershipActivity, expected []domain.MediaVariantID) error {
-	if len(activity.ActiveMembers) != len(activity.ActiveReady) ||
+	if activity.ReviewOnly || len(activity.ActiveMembers) != len(activity.ActiveReady) ||
 		len(activity.ActiveReady) != len(expected) {
 		return fmt.Errorf("active membership changed: %w", ErrIncomingMatchConflict)
 	}

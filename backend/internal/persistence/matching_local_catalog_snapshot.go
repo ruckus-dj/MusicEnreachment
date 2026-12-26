@@ -441,11 +441,15 @@ func matchingLocalSelectionLayout(local MatchingLocalRelease, providerKey string
 	if local.ID == uuid.Nil || providerKey == "" {
 		return catalogdb.MatchingRelease{}, errors.New("matching local selection release identity is invalid")
 	}
+	fields, err := json.Marshal(map[string]string{"date": local.releaseDate})
+	if err != nil {
+		return catalogdb.MatchingRelease{}, err
+	}
 	release := catalogdb.MatchingRelease{
 		ID: local.ID, CatalogID: localProviderID,
 		ProviderKey:   providerKey,
-		Name:          local.Title,
-		Fields:        json.RawMessage(`{}`),
+		Name:          domain.ReleaseTitle(local.Title, local.disambiguation),
+		Fields:        fields,
 		FieldEvidence: map[string]catalogdb.FieldEvidence{},
 		RawSource:     json.RawMessage(`{}`),
 		Complete:      true,
@@ -498,7 +502,7 @@ func matchingLocalSelectionLayout(local MatchingLocalRelease, providerKey string
 		release.Tracks = append(release.Tracks, catalogdb.MatchingReleaseTrack{
 			ID: track.ProviderTrackID,
 			Local: &catalogdb.LocalTrackFacts{
-				ID: track.RecordingID, ProviderID: track.RecordingProviderID, Credits: credits,
+				ID: track.RecordingID, ProviderID: track.RecordingProviderID, Credits: credits, MusicBrainz: track.musicBrainz,
 				Title: track.RecordingTitle, DurationMS: track.RecordingDurationMS,
 				TitleOverride: track.TitleOverride, DurationOverrideMS: track.DurationOverrideMS,
 			},

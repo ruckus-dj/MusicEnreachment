@@ -134,6 +134,7 @@ import type {
   MatchingRecheckAbandonmentPreview,
   MatchingReturnAutomaticBody,
   MatchingReview,
+  MatchingReviewTrackAssignment,
   MediaPolicy,
   MetadataEditionPin,
   MetadataEditionSettings,
@@ -1789,6 +1790,141 @@ export const usePreviewIncomingGroupLocalMatching = <TError = ErrorModel,
       > => {
       return useMutation(getPreviewIncomingGroupLocalMatchingMutationOptions(options), queryClient);
     }
+
+export type getIncomingGroupLocalMatchingSuggestionsResponse200 = {
+  data: MatchingReviewTrackAssignment[]
+  status: 200
+}
+
+export type getIncomingGroupLocalMatchingSuggestionsResponseDefault = {
+  data: ErrorModel
+  status: Exclude<HTTPStatusCodes, 200>
+}
+
+export type getIncomingGroupLocalMatchingSuggestionsResponseSuccess = (getIncomingGroupLocalMatchingSuggestionsResponse200) & {
+  headers: Headers;
+};
+export type getIncomingGroupLocalMatchingSuggestionsResponseError = (getIncomingGroupLocalMatchingSuggestionsResponseDefault) & {
+  headers: Headers;
+};
+
+export type getIncomingGroupLocalMatchingSuggestionsResponse = (getIncomingGroupLocalMatchingSuggestionsResponseSuccess | getIncomingGroupLocalMatchingSuggestionsResponseError)
+
+export const getGetIncomingGroupLocalMatchingSuggestionsUrl = (groupId: string,
+    releaseId: string,) => {
+
+
+
+
+  return `/api/incoming-groups/${groupId}/matching/local/${releaseId}/suggestions`
+}
+
+/**
+ * @summary Suggest file assignments for a selected Local release
+ */
+export const getIncomingGroupLocalMatchingSuggestions = async (groupId: string,
+    releaseId: string, options?: RequestInit): Promise<getIncomingGroupLocalMatchingSuggestionsResponse> => {
+
+  const res = await fetch(getGetIncomingGroupLocalMatchingSuggestionsUrl(groupId,releaseId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getIncomingGroupLocalMatchingSuggestionsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getIncomingGroupLocalMatchingSuggestionsResponse
+}
+
+
+
+
+
+export const getGetIncomingGroupLocalMatchingSuggestionsQueryKey = (groupId: string,
+    releaseId: string,) => {
+    return [
+    `/api/incoming-groups/${groupId}/matching/local/${releaseId}/suggestions`
+    ] as const;
+    }
+
+
+export const getGetIncomingGroupLocalMatchingSuggestionsQueryOptions = <TData = Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError = ErrorModel>(groupId: string,
+    releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetIncomingGroupLocalMatchingSuggestionsQueryKey(groupId,releaseId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>> = ({ signal }) => getIncomingGroupLocalMatchingSuggestions(groupId,releaseId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: groupId !== null && groupId !== undefined && releaseId !== null && releaseId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetIncomingGroupLocalMatchingSuggestionsQueryResult = NonNullable<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>>
+export type GetIncomingGroupLocalMatchingSuggestionsQueryError = ErrorModel
+
+
+export function useGetIncomingGroupLocalMatchingSuggestions<TData = Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError = ErrorModel>(
+ groupId: string,
+    releaseId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>,
+          TError,
+          Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetIncomingGroupLocalMatchingSuggestions<TData = Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError = ErrorModel>(
+ groupId: string,
+    releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>,
+          TError,
+          Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetIncomingGroupLocalMatchingSuggestions<TData = Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError = ErrorModel>(
+ groupId: string,
+    releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Suggest file assignments for a selected Local release
+ */
+
+export function useGetIncomingGroupLocalMatchingSuggestions<TData = Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError = ErrorModel>(
+ groupId: string,
+    releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getIncomingGroupLocalMatchingSuggestions>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetIncomingGroupLocalMatchingSuggestionsQueryOptions(groupId,releaseId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export type startIncomingGroupManualReleaseSelectionResponse202 = {
   data: ManualReleaseSelectionOutputBody

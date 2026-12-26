@@ -305,10 +305,6 @@ func (e controlEvaluation) classify(ctx context.Context, tx bun.Tx) (string, err
 				return "unknown", nil
 			}
 			keys = append(keys, inventory.ReleaseIDs...)
-		case "full_edition":
-			if f.TerminalInventory != nil || f.SelectedStageIndex == nil || len(keys) == 0 {
-				return "unknown", nil
-			}
 		default:
 			return "unknown", nil
 		}

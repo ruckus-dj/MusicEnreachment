@@ -2,8 +2,8 @@ import { expect, it } from "vitest";
 import type { MatchingReview } from "../../api/generated/client.schemas";
 import { savedAutomaticAssignments } from "./savedAutomaticAssignments";
 
-it("uses only the saved member-to-track pairs for the exact selected release", () => {
-  const review: MatchingReview = {
+it("prefills only the current preview of the requested edition", () => {
+  const review = {
     group_id: "group",
     evaluated: true,
     proposal_available: true,
@@ -18,6 +18,9 @@ it("uses only the saved member-to-track pairs for the exact selected release", (
         release_id: "provider:release",
         title: "Album",
         tracklist_complete: true,
+        suggested_assignments: [
+          { file_member_id: "file", provider_track_id: "track" },
+        ],
         positions: [
           {
             track_id: "track",
@@ -31,10 +34,10 @@ it("uses only the saved member-to-track pairs for the exact selected release", (
       },
     ],
     automatic_assignment: {
-      provider_release_id: "release",
+      provider_release_id: "previous",
       assignments: [{ file_member_id: "file", provider_track_id: "track" }],
     },
-  };
+  } satisfies MatchingReview;
   expect(savedAutomaticAssignments(review, "release")).toEqual({
     file: "track",
   });
@@ -49,9 +52,13 @@ it("uses only the saved member-to-track pairs for the exact selected release", (
     savedAutomaticAssignments(
       {
         ...review,
+        releases: review.releases.map((release) => ({
+          ...release,
+          suggested_assignments: [],
+        })),
         automatic_assignment: {
           provider_release_id: "release",
-          assignments: [{ file_member_id: "file", provider_track_id: "stale" }],
+          assignments: [{ file_member_id: "file", provider_track_id: "track" }],
         },
       },
       "release",

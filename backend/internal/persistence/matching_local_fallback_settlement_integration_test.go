@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -39,6 +40,23 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		}
 		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, false)
 	}
+
+	t.Run("rejects a previous policy", func(t *testing.T) {
+		stale := settlement
+		var target map[string]json.RawMessage
+		if err := json.Unmarshal(settlement.LayoutTarget, &target); err != nil {
+			t.Fatal(err)
+		}
+		delete(target, "policy_version")
+		raw, err := json.Marshal(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stale.LayoutTarget = raw
+		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, stale); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("obsolete policy accepted: %v", err)
+		}
+	})
 
 	t.Run("rejects a changed layout target", func(t *testing.T) {
 		const toggle = `UPDATE incoming_group_member SET ready=NOT ready

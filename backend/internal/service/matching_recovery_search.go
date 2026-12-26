@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// CheckRecoveryEdition measures a single candidate against the original
-// two-pass layout. Its result is not a decision among competitors.
+// CheckRecoveryEdition measures a single candidate against the catalog
+// layout. Its result is not a decision among competitors.
 func CheckRecoveryEdition(
 	ctx context.Context,
 	input persistence.RecoveryDiagnosticInput,
@@ -52,32 +53,22 @@ func SelectRecoveryLayout(
 		releases = append(releases, snapshot.Releases[0])
 	}
 
-	var edges []MatchingInput
-	stage, err := calculateIncomingMatchingLayoutStage(
-		ctx, captures, ids, releases, threshold,
-		func() ([]MatchingInput, error) {
-			// Only the scored edges are joined; recording evidence stays local to the edition.
-			var combined []MatchingInput
-			for i, snapshot := range snapshots {
-				candidateEdges, err := BuildLayoutMatchingInputs(captures, snapshot, nil, nil)
-				if err != nil {
-					return nil, fmt.Errorf("score recovery release %q: %w", ids[i], err)
-				}
-				combined = append(combined, candidateEdges...)
-			}
-			edges = combined
-			return edges, nil
-		},
-	)
-	return stage, edges, err
+	candidates := catalog.Candidates{Layouts: releases, Shortlist: ids}
+	for _, snapshot := range snapshots {
+		edition, err := (catalog.Candidates{Layouts: snapshot.Releases}).Restore(snapshot.Source.ProviderID, catalogdb.SnapshotReader{ProviderCode: "musicbrainz"})
+		if err != nil {
+			return MatchingLayoutStage{}, nil, err
+		}
+		candidates.Releases = append(candidates.Releases, edition.Releases...)
+	}
+	return calculateMatchingLayout(ctx, captures, candidates, matchingScoringOptions{threshold: threshold}, true)
 }
 
 // RecoveryLayoutsTied reports whether the production selector would need its
-// stable ID tie-break. Rounded float scores are not reliable for this check.
+// stable ID tie-break.
 func RecoveryLayoutsTied(a, b MatchingLayoutSelection) bool {
 	return a.Status == MatchingLayoutSelectionSelected && b.Status == MatchingLayoutSelectionSelected &&
-		a.ReleaseID != b.ReleaseID && a.FullEdition == b.FullEdition && len(a.Choices) == len(b.Choices) &&
-		a.exactScore != nil && b.exactScore != nil && a.exactScore.Cmp(b.exactScore) == 0
+		a.ReleaseID != b.ReleaseID && a.Score == b.Score
 }
 
 type MatchingReleaseHeader = domain.MatchingReleaseHeader

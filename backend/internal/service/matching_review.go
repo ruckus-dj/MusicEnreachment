@@ -30,6 +30,7 @@ func NewMatchingReviewService(reader matchingReviewReader) *MatchingReviewServic
 }
 
 type MatchingReview struct {
+	pairThreshold                     *float64
 	Evaluated                         bool                                       `json:"evaluated"`
 	ProposalAvailable                 bool                                       `json:"proposal_available"`
 	EvaluationRevision                string                                     `json:"evaluation_revision,omitempty"`
@@ -54,18 +55,19 @@ type MatchingReviewAutomaticAssignment struct {
 	Assignments       []MatchingReviewTrackAssignment `json:"assignments"`
 }
 
-// MatchingReviewTrackAssignment is one exact saved file-to-provider-track pair.
+// MatchingReviewTrackAssignment is one exact file-to-provider-track pair.
 type MatchingReviewTrackAssignment struct {
 	FileMemberID    domain.MediaVariantID `json:"file_member_id"`
 	ProviderTrackID uuid.UUID             `json:"provider_track_id"`
 }
 
 type MatchingReviewRelease struct {
-	ProviderReleaseID uuid.UUID                      `json:"provider_release_id"`
-	ReleaseID         string                         `json:"release_id"`
-	Title             string                         `json:"title"`
-	TracklistComplete bool                           `json:"tracklist_complete"`
-	Positions         []MatchingReviewLayoutPosition `json:"positions"`
+	SuggestedAssignments []MatchingReviewTrackAssignment `json:"suggested_assignments,omitempty"`
+	ProviderReleaseID    uuid.UUID                       `json:"provider_release_id"`
+	ReleaseID            string                          `json:"release_id"`
+	Title                string                          `json:"title"`
+	TracklistComplete    bool                            `json:"tracklist_complete"`
+	Positions            []MatchingReviewLayoutPosition  `json:"positions"`
 }
 
 type MatchingReviewLayoutPosition struct {
@@ -131,7 +133,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		}
 		return MatchingReview{GroupID: groupID, AuthorityMode: mode, AuthorityRevision: snapshot.AuthorityRevision,
 			AutomaticHistory:                  snapshot.AutomaticHistory,
-			CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs, Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: []domain.MediaVariantID{}}, nil
+			CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs, Releases: []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: append([]domain.MediaVariantID{}, snapshot.Members...)}, nil
 	}
 	result := MatchingReview{Evaluated: true, GroupID: groupID, EvaluationRevision: snapshot.Header.EvaluationRevision,
 		AuthorityMode: snapshot.AuthorityMode, AuthorityRevision: snapshot.AuthorityRevision,
@@ -148,6 +150,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 	if err := json.Unmarshal(snapshot.Header.EvaluationEvidence, &envelope); err != nil {
 		return MatchingReview{}, fmt.Errorf("decode persisted matching review: %w", err)
 	}
+	result.pairThreshold = snapshot.PairThreshold
 	if len(envelope.Proposal) != 0 && !bytes.Equal(bytes.TrimSpace(envelope.Proposal), []byte("null")) {
 		decoder := json.NewDecoder(bytes.NewReader(envelope.Proposal))
 		decoder.DisallowUnknownFields()
@@ -172,8 +175,8 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 	}
 	result.AutomaticAssignment = automaticReviewAssignment(snapshot.Header.EvaluationEvidence, groupID, snapshot.Members, savedSelectedRelease)
 	if snapshot.Header.ResultKind == persistence.MatchingFallbackCurrentResultKind {
-		if snapshot.CurrentFallback != nil && savedSelectedRelease != nil {
-			candidates, err := scoreCurrentFallbackReview(ctx, result, *snapshot.CurrentFallback, selectedReleaseID)
+		if snapshot.CurrentFallback != nil {
+			candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentFallback.Captures, snapshot.CurrentFallback.Projection, nil)
 			if err != nil {
 				return MatchingReview{}, err
 			}
@@ -188,7 +191,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		if err := result.refreshReleaseTitles(&proposal, snapshot.CurrentArtist.Projection); err != nil {
 			return MatchingReview{}, err
 		}
-		candidates, err := scoreMatchingReview(result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection, nil)
+		candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection, nil)
 		if err != nil {
 			return MatchingReview{}, err
 		}

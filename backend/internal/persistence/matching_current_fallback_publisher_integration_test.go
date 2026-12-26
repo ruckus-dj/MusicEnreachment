@@ -26,7 +26,7 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 	}{
 		{name: "accepted empty stages", withSearch: true, completion: "exhausted"},
 		{name: "actual no-query plan", completion: "no_query"},
-		{name: "full edition still requires later stages", withSearch: true, completion: "full_edition", full: true},
+		{name: "full edition still requires later stages", withSearch: true, completion: "exhausted", full: true},
 		{name: "partial edition after exhaustion", withSearch: true, completion: "exhausted", partial: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,7 +175,7 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				result, err := service.CurrentFallbackTerminalResult(start.CurrentFallbackCalculationInput, layout)
 				if err != nil || result.Witness.Completion != tc.completion ||
 					len(result.Witness.ScoredStages) != len(plan.Stages) ||
-					(result.Witness.SelectedStageIndex != nil) != selected || layout.Layout.Decision.FullEdition != tc.full ||
+					(result.Witness.SelectedStageIndex != nil) != selected ||
 					selected && *result.Witness.SelectedStageIndex != 0 {
 					t.Fatalf("terminal calculation: %+v, %v", result.Witness, err)
 				}
@@ -214,7 +214,7 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 			start = readStart()
 			result = resultFor(start)
 			if tc.withSearch {
-				// Date changes only ranking, not provider queries or layout pair scores.
+				// Date affects the edition score even when the query and pairs stay unchanged.
 				exec(`UPDATE media_metadata_result
 					SET observed_tags=observed_tags || '{"DATE":["2001"]}'::jsonb,
 						tag_encoding=jsonb_insert(tag_encoding,'{automatic,entries,-1}',

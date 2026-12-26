@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
@@ -12,7 +14,7 @@ func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
 		t.Run(outcome, func(t *testing.T) {
 			groupID := uuid.New()
 			evidence, err := json.Marshal(map[string]any{"evaluation_decision": map[string]any{
-				"version": 1, "group_id": groupID,
+				"version": MatchingDecisionVersion, "group_id": groupID,
 				"outcome": outcome, "assignments": []any{},
 			}})
 			if err != nil {
@@ -29,5 +31,33 @@ func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
 				t.Fatal("manual decision accepted by automatic apply decoder")
 			}
 		})
+	}
+}
+
+func TestMatchingLayoutDecisionPartialScope(t *testing.T) {
+	members := []domain.MediaVariantID{{1}, {2}}
+	release := catalogdb.MatchingRelease{
+		ID: uuid.New(), Complete: true,
+		Tracks: []catalogdb.MatchingReleaseTrack{{ID: uuid.New()}, {ID: uuid.New()}},
+	}
+	decision := MatchingLayoutDecision{
+		SchemaVersion: MatchingDecisionVersion, PairThreshold: "0.7",
+		Status: MatchingLayoutDecisionSelected, ProviderReleaseID: &release.ID,
+		Assignments: []MatchingLayoutDecisionAssignment{{FileMemberID: members[0], ProviderTrackID: release.Tracks[0].ID}},
+	}
+	validate := func() error {
+		return decision.Validate(0.7, members, []catalogdb.MatchingRelease{release})
+	}
+	if err := validate(); err != nil {
+		t.Fatal(err)
+	}
+	decision.SchemaVersion = 1
+	if validate() == nil {
+		t.Fatal("accepted a decision made under the previous policy")
+	}
+	decision.SchemaVersion = MatchingDecisionVersion
+	decision.Assignments[0].FileMemberID = domain.MediaVariantID{3}
+	if validate() == nil {
+		t.Fatal("accepted a partial assignment outside the ready set")
 	}
 }

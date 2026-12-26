@@ -104,11 +104,15 @@ func (evaluator *MatchingEvaluationService) prepareManualSealed(
 		releasesByFile[id] = append([]string(nil), releaseKeys...)
 		searchKeysByFile[id] = MatchingSearchKeys{}
 	}
+	runtime, err := evaluator.config.ReadRuntimeSettings(ctx)
+	if err != nil {
+		return prepared, err
+	}
 	results, err := EvaluateMatchingSnapshot(ctx, MatchingEvaluationSnapshot{
 		releaseReader: evaluator.releaseReader,
 		Grouping:      grouping, Captures: captures, Provider: providerSnapshot,
 		RequestedGroupIDs: groupIDs, ReleaseKeysByFile: releasesByFile, SearchKeysByFile: searchKeysByFile,
-		allowMissingSearchKeys: true,
+		allowMissingSearchKeys: true, manual: true, layoutThreshold: &runtime.MatchingPairThreshold,
 	})
 	if err != nil {
 		return prepared, err

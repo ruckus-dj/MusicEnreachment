@@ -40,14 +40,17 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	release := matchingLayoutIncomingRelease("release", 1, `{}`)
 	captures := []persistence.IncomingGroupingCapture{capture}
 	releases := []catalogdb.MatchingRelease{release}
-	review := MatchingReview{
+	review := MatchingReview{ProposalAvailable: true,
 		Members: []domain.MediaVariantID{*capture.VariantID},
 		Releases: []MatchingReviewRelease{{
 			ReleaseID: release.ProviderKey, ProviderReleaseID: release.ID,
 			Positions: []MatchingReviewLayoutPosition{{TrackID: release.Tracks[0].ID}},
 		}},
 	}
-	input := persistence.IncomingMatchFallbackReviewInputs{
+	input := struct {
+		persistence.IncomingMatchCurrentReviewInputs
+		Fact persistence.MatchingFallbackStageFact
+	}{
 		IncomingMatchCurrentReviewInputs: persistence.IncomingMatchCurrentReviewInputs{
 			Captures: captures, Projection: persistence.ProviderMatchingSnapshot{Releases: releases},
 		},
@@ -71,7 +74,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	if selection.Releases[0].Key().ProviderID != input.Projection.Source.ProviderID {
 		t.Fatal("lost fallback provider identity")
 	}
-	edges, err := scoreCatalog(t.Context(), captures, selection, nil)
+	edges, err := reviewCatalog(t.Context(), captures, selection, matchingScoringOptions{threshold: .7})
 	if err != nil || len(edges) != 1 {
 		t.Fatalf("score fallback: %d pairs, %v", len(edges), err)
 	}
@@ -80,7 +83,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 		edge.AssignmentInput.ReleaseMusicBrainzScore != nil || edge.AssignmentInput.RecordingMusicBrainzScore != nil {
 		t.Fatal("fallback pair scores contain provider search confidence")
 	}
-	candidates, err := scoreCurrentFallbackReview(t.Context(), review, input, release.ID)
+	candidates, err := scoreMatchingReview(t.Context(), review, input.Captures, input.Projection, nil)
 	if err != nil || len(candidates) != 1 || len(candidates[0].Positions) != 1 {
 		t.Fatalf("reconstruct fallback review candidates: %+v, %v", candidates, err)
 	}
@@ -92,7 +95,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	}
 }
 
-func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
+func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 	t.Parallel()
 	capture := matchingLayoutIncomingCapture(domain.MediaVariantID{1}, uuid.New(), 1)
 	capture.Tags = json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Track 1"],"TRACKNUMBER":["1"]}`)
@@ -202,7 +205,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 			t.Fatalf("scored %d pairs, want %d", result.Layout.ScoredPairs, wantPairs)
 		}
 		terminal, err := CurrentFallbackTerminalResult(input, result)
-		if err != nil || terminal.Witness.Completion != "full_edition" || len(terminal.Witness.ScoredStages) != len(input.Stages) ||
+		if err != nil || terminal.Witness.Completion != "exhausted" || len(terminal.Witness.ScoredStages) != len(input.Stages) ||
 			terminal.Witness.SelectedStageIndex == nil || *terminal.Witness.SelectedStageIndex != 1 {
 			t.Fatalf("incorrect terminal fallback witness: %+v, %v", terminal.Witness, err)
 		}
@@ -228,6 +231,25 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		}
 	})
 
+	t.Run("empty artist recovery tie is not an automatic selection", func(t *testing.T) {
+		input := baseInput
+		input.Exhausted = true
+		input.Target.GroupID = uuid.New()
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full), makeStage(1, "track", matchingLayoutIncomingRelease("peer", 1, "{}"))}
+		input.Stages[1].Witness.Recovery = true
+		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || result.StageIndex != -1 || result.Layout.ProviderReleaseID != nil || len(result.Layout.Assignments) != 0 {
+			t.Fatalf("recovery selected a tied edition: %+v, %v", result, err)
+		}
+		terminal, err := CurrentFallbackTerminalResult(input, result)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, err := DecodeMatchingDecision(terminal.Evidence)
+		if err != nil || decision.Outcome != MatchingDecisionOutcomeTie {
+			t.Fatalf("tie outcome: %+v, %v", decision, err)
+		}
+	})
 	t.Run("missing hydration fails closed even when another stage has the edition", func(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
@@ -247,7 +269,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full)}
 		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
 		if err != nil || result.Layout.Decision.Status != MatchingLayoutSelectionSelected ||
-			result.Layout.Decision.FullEdition || result.Layout.SplitLeftovers || len(result.Layout.Assignments) != 2 {
+			len(result.Layout.Assignments) != 2 {
 			t.Fatalf("fallback mislabeled duplicate copies: %+v, %v", result, err)
 		}
 		terminal, err := CurrentFallbackTerminalResult(input, result)
@@ -256,7 +278,7 @@ func TestCurrentFallbackOnlyFullEditionStopsBeforeExhaustion(t *testing.T) {
 		}
 	})
 
-	t.Run("no qualifying assignment keeps only the last stage inventory for review", func(t *testing.T) {
+	t.Run("terminal inventory witnesses the last stage even without a winner", func(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
 		input.Target.PairThreshold = 1

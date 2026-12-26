@@ -24,6 +24,7 @@ type IncomingMembershipActivity struct {
 	ActiveMembers    []domain.IncomingMemberID
 	ActiveReady      []domain.MediaVariantID
 	ReadyCount       int
+	ReviewOnly       bool
 	DormantMembers   []domain.IncomingMemberID
 	ActiveLocations  []IncomingGroupingMemberLocation
 	DormantLocations []IncomingGroupingMemberLocation
@@ -46,6 +47,7 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 		return result, errors.New("incoming membership activity requires a group")
 	}
 	var rows []struct {
+		Reserved       bool
 		VariantID      domain.IncomingMemberID `bun:"variant_id"`
 		RootID         uuid.UUID               `bun:"source_root_id"`
 		WorkID         uuid.UUID               `bun:"work_id"`
@@ -66,10 +68,12 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 			) AS linked
 			FROM incoming_group_member member WHERE member.group_id=?
 		)
-		SELECT member.variant_id, member.ready, member.linked, location.source_root_id, location.work_id,
+		SELECT COALESCE(member.variant_id=ANY(gen.review_member_ids),false) AS reserved,
+			member.variant_id, member.ready, member.linked, location.source_root_id, location.work_id,
 			location.location_id, location.configured_path, location.inventory_path, location.relative_path,
 			location.size_bytes, location.mtime
 		FROM member_activity member
+		LEFT JOIN incoming_matching_generation gen ON gen.group_id=member.group_id
 		LEFT JOIN incoming_group_location_execution location
 			ON location.group_id=member.group_id AND location.variant_id=member.variant_id
 		ORDER BY member.variant_id, location.source_root_id, location.relative_path`, groupID).Scan(ctx, &rows); err != nil {
@@ -85,6 +89,9 @@ func ReadIncomingMembershipActivity(ctx context.Context, db bun.IDB, groupID uui
 			if location.Linked {
 				result.DormantMembers = append(result.DormantMembers, location.VariantID)
 			} else {
+				// Automatic attempts consume the whole active group. A surviving
+				// free member remains protected even if another member changes.
+				result.ReviewOnly = result.ReviewOnly || location.Reserved
 				result.ActiveMembers = append(result.ActiveMembers, location.VariantID)
 				if location.Ready {
 					id, ok := location.VariantID.MediaID()

@@ -15,7 +15,6 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	mbrepo "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
@@ -333,10 +332,10 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		input.Threshold = 1
+		input.Threshold = .9
 		result, err = recheckLocalGlobal(t.Context(), input, false)
-		if err != nil || result.Status != MatchingLayoutRecheckRetained || !result.MusicBrainz.SplitLeftovers {
-			t.Fatalf("a proved split must keep Local without retrying: %+v, %v", result, err)
+		if err != nil || result.Status != MatchingLayoutRecheckRetained || len(result.MusicBrainz.Assignments) != 2 {
+			t.Fatalf("a partial candidate must keep Local without retrying: %+v, %v", result, err)
 		}
 	})
 }
@@ -475,7 +474,21 @@ type coldDiscography struct {
 }
 
 func (c *coldDiscography) SearchArtists(context.Context, *mbcatalog.Scope, string, int, int) (musicbrainz.SearchResult, error) {
+	if c.artist == "" {
+		return musicbrainz.SearchResult{Raw: []byte(`{"artists":[],"count":0,"offset":0}`)}, nil
+	}
 	return musicbrainz.SearchResult{Raw: []byte(fmt.Sprintf(`{"artists":[{"id":%q}]}`, c.artist))}, nil
+}
+
+func (c *coldDiscography) Search(_ context.Context, _ *mbcatalog.Scope, kind, _ string, _, _ int) (musicbrainz.SearchResult, error) {
+	if kind == "provider_recording_search" {
+		return musicbrainz.SearchResult{Raw: []byte(`{"recordings":[],"count":0,"offset":0}`)}, nil
+	}
+	return musicbrainz.SearchResult{Raw: []byte(`{"releases":[],"count":0,"offset":0}`)}, nil
+}
+
+func (*coldDiscography) CheckRecoveryDependencies(context.Context, persistence.MatchingCanonicalDependencies) error {
+	return nil
 }
 
 func (c *coldDiscography) Discography(_ context.Context, key persistence.ArtistDiscographyKey, _ bool) (*persistence.ArtistDiscographySnapshot, error) {
@@ -547,14 +560,45 @@ func TestLocalDiscographyColdRecording(t *testing.T) {
 		t.Fatalf("cold recording calls=%d err=%v", cache.calls, err)
 	}
 	checkMusicBrainzPositions(t, "live", cache.source.ProviderID, result, new(0), nil, new(7))
-	edges, err := scoreCatalog(t.Context(), []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(members[0].MemberID, uuid.New(), 3)}, result, nil)
+	t.Run("identification preserves artist discovery", func(t *testing.T) {
+		identified := slices.Clone(members)
+		identified[0].Identification.Recordings = []string{cache.recording}
+		combined, err := provider.Candidates(t.Context(), identified, domain.Default)
+		if err != nil || !slices.Equal(combined.Shortlist, result.Shortlist) || len(combined.AlbumFirst) != 3 || combined.AlbumFirst[2].Artist == nil {
+			t.Fatalf("empty rid and text searches lost discography: %v, %v", combined.Shortlist, err)
+		}
+		accepted := matchingLocalRecheckRetrievalResult(combined)
+		accepted.Owner = &mbcatalog.Owner{RecheckID: uuid.New(), Due: time.Now()}
+		resume := mbcatalog.Catalog{Scope: scope, Cache: cache, Accepted: &accepted}
+		if got, err := resume.Candidates(t.Context(), identified, domain.CacheOnly); err != nil || !slices.Equal(got.Shortlist, result.Shortlist) {
+			t.Fatalf("combined resume: %v, %v", got.Shortlist, err)
+		}
+		accepted.AlbumFirst[2].ReleaseIDs = []string{}
+		if _, err := resume.Candidates(t.Context(), identified, domain.CacheOnly); !errors.Is(err, mbcatalog.ErrCacheMiss) {
+			t.Fatalf("accepted omitted discography: %v", err)
+		}
+		empty := *cache
+		empty.artist = ""
+		discovery := mbcatalog.Catalog{Scope: scope, Cache: &empty, Transport: &empty}
+		identified[0].Tags = json.RawMessage(`{"ARTIST":["Artist"],"ARTISTS":["Guest"]}`)
+		plan, err := mbcatalog.AlbumPlan(identified)
+		if err != nil || len(plan.Stages) != 3 {
+			t.Fatalf("missing artist recovery plan: %v, %v", plan, err)
+		}
+		receipt, err := discovery.DiscoverArtistCatalog(t.Context(), identified, plan.Stages[2].Query)
+		if err != nil || receipt.Artist == nil || receipt.Artist.Recovery == nil ||
+			!persistence.ValidArtistCatalogEvidence(receipt.Artist, receipt.ReleaseIDs) || mbcatalog.ValidateRecoveryTarget(identified, receipt.Artist.Recovery) != nil {
+			t.Fatalf("empty artist search lost participant recovery: %+v, %v", receipt, err)
+		}
+	})
+	edges, err := reviewCatalog(t.Context(), []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(members[0].MemberID, uuid.New(), 3)}, result, matchingScoringOptions{threshold: .7})
 	if err != nil || len(edges) != 3 {
 		t.Fatalf("score positions: pairs=%d, err=%v", len(edges), err)
 	}
-	for _, input := range []matching.MatchingScoreInput{edges[2].ReleaseScoreInput, edges[2].AssignmentInput} {
-		if input.CandidateTrack == nil || *input.CandidateTrack != 3 || input.CandidateDisc == nil || *input.CandidateDisc != 1 {
-			t.Error("scoring must use storage disc 1, track 3")
-		}
+	input := edges[2].AssignmentInput
+	if input.CandidateTrack == nil || *input.CandidateTrack != 7 || input.CandidateDisc == nil || *input.CandidateDisc != 4 ||
+		edges[1].AssignmentInput.CandidateTrack != nil || edges[0].AssignmentInput.CandidateTrack == nil || *edges[0].AssignmentInput.CandidateTrack != 0 {
+		t.Error("scoring must preserve provider numbers, including missing and pregap")
 	}
 	for _, route := range []string{"Artist", "Stages"} {
 		t.Run(route, func(t *testing.T) {

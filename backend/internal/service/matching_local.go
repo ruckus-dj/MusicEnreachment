@@ -8,8 +8,10 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 var (
@@ -73,6 +75,7 @@ type MatchingLocalRelease struct {
 }
 
 type MatchingLocalRepository interface {
+	ReadMatchingLocalSuggestionInput(context.Context, uuid.UUID, uuid.UUID) (persistence.MatchingLocalSuggestionInput, error)
 	PreviewMatchingLocal(context.Context, uuid.UUID, persistence.MatchingLocalIntent) (persistence.MatchingLocalPreview, error)
 	ConfirmMatchingLocal(context.Context, uuid.UUID, persistence.MatchingLocalIntent, string, uuid.UUID) (persistence.MatchingLocalPreview, error)
 }
@@ -81,6 +84,43 @@ type MatchingLocalService struct{ repository MatchingLocalRepository }
 
 func NewMatchingLocalService(repository MatchingLocalRepository) *MatchingLocalService {
 	return &MatchingLocalService{repository: repository}
+}
+
+func (s *MatchingLocalService) Suggestions(ctx context.Context, groupID, releaseID uuid.UUID) ([]MatchingReviewTrackAssignment, error) {
+	if s == nil || s.repository == nil {
+		return nil, errors.New("local matching is unavailable")
+	}
+	if groupID == uuid.Nil || releaseID == uuid.Nil {
+		return nil, ErrMatchingLocalInvalid
+	}
+	input, err := s.repository.ReadMatchingLocalSuggestionInput(ctx, groupID, releaseID)
+	if err != nil {
+		return nil, matchingLocalError(err)
+	}
+	if len(input.Captures) == 0 || !matchingGroupAudioReady(input.Captures) {
+		return []MatchingReviewTrackAssignment{}, nil
+	}
+	if input.Release.ID != releaseID {
+		return nil, ErrMatchingLocalConflict
+	}
+	candidates, err := (catalog.Candidates{
+		Shortlist: []string{input.Release.ProviderKey},
+		Layouts:   []catalogdb.MatchingRelease{input.Release},
+	}).Restore(uuid.Nil, catalogdb.SnapshotReader{ProviderCode: "local"})
+	if err != nil {
+		return nil, err
+	}
+	stage, _, err := calculateMatchingLayout(ctx, input.Captures, candidates, matchingScoringOptions{
+		threshold: input.Threshold, manual: true,
+	}, false)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]MatchingReviewTrackAssignment, len(stage.Assignments))
+	for i, assignment := range stage.Assignments {
+		result[i] = MatchingReviewTrackAssignment(assignment)
+	}
+	return result, nil
 }
 
 func (s *MatchingLocalService) Preview(ctx context.Context, groupID uuid.UUID, intent MatchingLocalIntent) (MatchingLocalPreview, error) {

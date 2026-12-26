@@ -294,17 +294,6 @@ func validateCurrentArtistResult(input CurrentArtistCalculationInput, result Cur
 				return nil, errors.New("publish current artist calculation: assignment outside evaluated scope")
 			}
 		}
-		if decision.SplitLeftovers != (len(decision.Assignments) < len(members)) {
-			return nil, errors.New("publish current artist calculation: assignment coverage differs from outcome")
-		}
-		if decision.SplitLeftovers {
-			if !matchingReleaseAllowsLeftovers(release) {
-				return nil, errors.New("publish current artist calculation: selected release does not support leftovers")
-			}
-			if err := matchingDecisionCoversWholeSelectedTracklist(decision, release); err != nil {
-				return nil, fmt.Errorf("publish current artist calculation: %w", err)
-			}
-		}
 		return members, nil
 	}
 	return nil, errors.New("publish current artist calculation: selected release outside evaluated shortlist")

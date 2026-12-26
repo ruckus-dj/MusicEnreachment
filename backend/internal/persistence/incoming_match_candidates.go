@@ -176,6 +176,7 @@ type IncomingMatchEvaluationHeader struct {
 }
 
 type IncomingMatchReviewSnapshot struct {
+	PairThreshold                     *float64
 	AutomaticHistory                  *IncomingMatchAutomaticHistory
 	Header                            *IncomingMatchEvaluationHeader
 	Candidates                        []IncomingMatchCandidate
@@ -184,7 +185,7 @@ type IncomingMatchReviewSnapshot struct {
 	AuthorityRevision                 int64
 	CurrentLinkedManualMediaSourceIDs []domain.MediaVariantID
 	CurrentArtist                     *IncomingMatchCurrentReviewInputs
-	CurrentFallback                   *IncomingMatchFallbackReviewInputs
+	CurrentFallback                   *IncomingMatchCurrentReviewInputs
 }
 
 // IncomingMatchCurrentReviewInputs shares the snapshot of the review header
@@ -192,13 +193,6 @@ type IncomingMatchReviewSnapshot struct {
 type IncomingMatchCurrentReviewInputs struct {
 	Captures   []IncomingGroupingCapture
 	Projection ProviderMatchingSnapshot
-}
-
-// IncomingMatchFallbackReviewInputs describe the single visible ranked
-// selection and its own accepted search stage, read with the review layout.
-type IncomingMatchFallbackReviewInputs struct {
-	IncomingMatchCurrentReviewInputs
-	Fact MatchingFallbackStageFact
 }
 
 type IncomingMatchCandidateRepository struct {
@@ -1254,6 +1248,11 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			return err
 		}
 		result.AutomaticHistory = history
+		activity, err := ReadIncomingMembershipActivity(ctx, tx, groupID)
+		if err != nil {
+			return err
+		}
+		result.Members = activity.ActiveReady
 		header, err := readIncomingMatchEvaluationHeader(ctx, tx, groupID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -1267,11 +1266,6 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 		} else if err != nil {
 			return fmt.Errorf("get incoming match review group revision: %w", err)
 		}
-		activity, err := ReadIncomingMembershipActivity(ctx, tx, groupID)
-		if err != nil {
-			return err
-		}
-		result.Members = activity.ActiveReady
 		active := incomingActiveGroupFence{
 			RawRevision: rawRevision, ActiveRevision: IncomingActiveRevision(rawRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)),
 			ActiveMembers: activity.ActiveReady,
@@ -1281,13 +1275,22 @@ func (repository *IncomingMatchCandidateRepository) GetReviewSnapshot(ctx contex
 			return err
 		}
 		if current {
+			rawThreshold, err := readMatchingLayoutPairThreshold(ctx, tx, false)
+			if err != nil {
+				return err
+			}
+			threshold, err := parseMatchingLayoutPairThreshold(rawThreshold)
+			if err != nil {
+				return err
+			}
+			result.PairThreshold = &threshold
 			switch header.ResultKind {
 			case MatchingArtistCurrentResultKind:
 				graph, err := readArtistCurrentReviewProjection(ctx, tx, header.CurrentArtistInput, nil)
 				if err != nil {
 					return err
 				}
-				header.EvaluationEvidence, err = currentArtistDisplayEvidence(header.EvaluationEvidence, graph)
+				header.EvaluationEvidence, err = currentArtistDisplayEvidence(header.EvaluationEvidence, graph, result.Members)
 				if err != nil {
 					return err
 				}

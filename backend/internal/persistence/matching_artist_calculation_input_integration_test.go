@@ -139,16 +139,15 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 	}
 	exec(`UPDATE provider_source_entity SET fields=fields || '{"release-group":{"primary-type":"Album"}}'::jsonb
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, releaseID)
-	splitEligible := read()
-	if splitEligible.Witness.EffectiveGraphSHA256 == first.Witness.EffectiveGraphSHA256 {
-		t.Fatal("edition becoming eligible for the full-edition split policy did not change the graph witness")
+	if same := read(); !reflect.DeepEqual(same.Witness, first.Witness) {
+		t.Fatal("release type changed the graph witness")
 	}
-	exec(`UPDATE provider_source_entity SET fields=fields || '{"release-group":{"primary-type":" album ","disambiguation":"ignored"}}'::jsonb
+	exec(`UPDATE provider_source_entity SET fields=fields || '{"date":"2023-01-01"}'::jsonb
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, releaseID)
-	if sameSplit := read(); !reflect.DeepEqual(sameSplit.Witness, splitEligible.Witness) {
-		t.Fatal("equivalent split policy changed the graph witness")
+	if read().Witness.EffectiveGraphSHA256 == first.Witness.EffectiveGraphSHA256 {
+		t.Fatal("release date did not change the graph witness")
 	}
-	exec(`UPDATE provider_source_entity SET fields=fields - 'release-group'
+	exec(`UPDATE provider_source_entity SET fields=fields - 'release-group' - 'date'
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, releaseID)
 	exec(`UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["changed comparison tag"]}'::jsonb`)
 	changedTarget := read()

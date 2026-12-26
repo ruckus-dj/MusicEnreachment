@@ -11,10 +11,33 @@ import (
 )
 
 type matchingLocalTestRepository struct {
+	input        persistence.MatchingLocalSuggestionInput
 	intent       persistence.MatchingLocalIntent
 	preview      persistence.MatchingLocalPreview
 	err          error
 	confirmCalls int
+}
+
+func (r *matchingLocalTestRepository) ReadMatchingLocalSuggestionInput(context.Context, uuid.UUID, uuid.UUID) (persistence.MatchingLocalSuggestionInput, error) {
+	return r.input, r.err
+}
+
+func TestMatchingLocalSuggestionsUsePairThresholdForExplicitRelease(t *testing.T) {
+	root, track := uuid.New(), uuid.New()
+	member := domain.MediaVariantID{1}
+	release := matchingLayoutRecheckRelease(uuid.NewString(), track, uuid.New(), "One", "Two")
+	release.Name = "Unrelated album"
+	repository := &matchingLocalTestRepository{input: persistence.MatchingLocalSuggestionInput{
+		Captures: []persistence.IncomingGroupingCapture{
+			matchingLayoutRecheckCapture(member, root, "One", 1),
+			matchingLayoutRecheckCapture(domain.MediaVariantID{2}, root, "Other", 2),
+		},
+		Release: release, Threshold: 1,
+	}}
+	got, err := NewMatchingLocalService(repository).Suggestions(t.Context(), uuid.New(), release.ID)
+	if err != nil || len(got) != 1 || got[0].FileMemberID != member || got[0].ProviderTrackID != track {
+		t.Fatalf("expected just the exact pair despite album mismatch, got %+v, %v", got, err)
+	}
 }
 
 func (r *matchingLocalTestRepository) PreviewMatchingLocal(_ context.Context, _ uuid.UUID, intent persistence.MatchingLocalIntent) (persistence.MatchingLocalPreview, error) {

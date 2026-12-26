@@ -2862,11 +2862,18 @@ export interface MatchingReviewLayoutPosition {
   track_id: string;
 }
 
+export interface MatchingReviewTrackAssignment {
+  file_member_id: string;
+  provider_track_id: string;
+}
+
 export interface MatchingReviewRelease {
   /** @nullable */
   positions: MatchingReviewLayoutPosition[] | null;
   provider_release_id: string;
   release_id: string;
+  /** @nullable */
+  suggested_assignments?: MatchingReviewTrackAssignment[] | null;
   title: string;
   tracklist_complete: boolean;
 }
@@ -2933,11 +2940,6 @@ export interface MatchingReturnAutomaticBody {
   expected_authority_revision: number;
   expected_group_revision: string;
   request_id: string;
-}
-
-export interface MatchingReviewTrackAssignment {
-  file_member_id: string;
-  provider_track_id: string;
 }
 
 export interface MatchingReviewAutomaticAssignment {

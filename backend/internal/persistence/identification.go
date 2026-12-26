@@ -189,7 +189,7 @@ func (g *IdentificationGroup) currentAcoustID(ctx context.Context, workID uuid.U
 }
 
 func (g *IdentificationGroup) IdentifyAcoustID(ctx context.Context, workID, previous uuid.UUID, key string, client RiverInserter,
-	options *river.InsertOpts, build AcoustIDOperationBuilder) (AcoustIDIdentification, error) {
+	options *river.InsertOpts, build AcoustIDOperationBuilder, useAccepted bool) (AcoustIDIdentification, error) {
 	var result AcoustIDIdentification
 	capture, active, err := g.currentAcoustID(ctx, workID, key)
 	if err != nil {
@@ -217,15 +217,19 @@ func (g *IdentificationGroup) IdentifyAcoustID(ctx context.Context, workID, prev
 			result.OperationID = uuid.Nil
 		case job == "cancelled":
 			result.State = domain.IdentificationCancelled
-			return result, nil
 		case state == "failed" && stage == "source_changed" && owner != workID.String():
 			// A different, still-current copy can carry this same request.
 			previous = uuid.Nil
 			result.OperationID = uuid.Nil
 		case state == "failed" || state == "queued" || state == "running":
 			result.State = domain.IdentificationFailed
-			return result, nil
 		}
+	}
+	// An explicit refresh keeps its own failed or cancelled outcome. A
+	// reconciliation waiting on it can still use an earlier accepted answer
+	// for the exact fingerprint, just like its write-side reread.
+	if result.State != "" && !useAccepted {
+		return result, nil
 	}
 	var payload string
 	err = g.tx.NewRaw(`SELECT c.payload::text FROM provider_response_cache c
@@ -240,6 +244,9 @@ func (g *IdentificationGroup) IdentifyAcoustID(ctx context.Context, workID, prev
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return result, err
+	}
+	if result.State != "" {
+		return result, nil
 	}
 	// Successful history can disappear after a retry changed the key.
 	// Only an accepted payload for our own key proves this request finished.

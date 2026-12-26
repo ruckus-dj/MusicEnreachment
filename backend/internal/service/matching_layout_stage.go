@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math/big"
 	"strings"
 
 	"github.com/google/uuid"
@@ -21,14 +22,18 @@ type MatchingLayoutStage struct {
 	Decision          MatchingLayoutSelection    `json:"decision"`
 	ProviderReleaseID *uuid.UUID                 `json:"provider_release_id,omitempty"`
 	Assignments       []MatchingLayoutAssignment `json:"assignments,omitempty"`
-	// SplitLeftovers reports that the selected full edition names every one of
-	// its positions exactly once while the group holds further source files that
-	// remain unassigned. Only the incoming two-pass selector can produce it.
-	SplitLeftovers bool `json:"split_leftovers,omitempty"`
-	ScoredPairs    int  `json:"-"`
+	ScoredPairs       int                        `json:"-"`
 }
 
 type MatchingLayoutAssignment = persistence.MatchingLayoutDecisionAssignment
+
+// Recovery requires an unambiguous winner before the stable ID tie-break.
+func (stage *MatchingLayoutStage) requireRecoveryWinner() {
+	if stage.Decision.tied {
+		stage.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionNone, tied: true, Reason: "recovery has no unambiguous edition winner"}
+		stage.ProviderReleaseID, stage.Assignments = nil, nil
+	}
+}
 
 // DurableDecision projects the calculation into the write-once result consumed
 // by continuation and apply. Diagnostic scores and coordinate strings are not
@@ -73,79 +78,70 @@ func CalculateMatchingLayoutStage(
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 	threshold float64,
 ) (MatchingLayoutStage, error) {
-	return calculateMatchingLayoutStage(ctx, captures, candidates.Shortlist, candidates.Layouts, threshold, func() ([]MatchingInput, error) {
-		return scoreCatalog(ctx, captures, candidates, acoustIDScores)
-	})
+	stage, _, err := calculateMatchingLayout(ctx, captures, candidates, matchingScoringOptions{acoustIDScores: acoustIDScores, threshold: threshold}, false)
+	return stage, err
 }
 
-func calculateMatchingLayoutStage(
-	ctx context.Context,
-	captures []persistence.IncomingGroupingCapture,
-	shortlist []string,
-	releases []catalogdb.MatchingRelease,
-	threshold float64,
-	score func() ([]MatchingInput, error),
-) (MatchingLayoutStage, error) {
-	return calculateMatchingLayoutStageWithSelection(ctx, captures, shortlist, releases, threshold, score,
-		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
-			return SelectMatchingLayout(ctx, input, threshold)
-		})
-}
-
-// calculateIncomingMatchingLayoutStage applies the incoming two-pass selector
-// and derives its conservative split policy from the accepted provider
-// evidence. The stage shape is shared with the recheck and Local selector.
-func calculateIncomingMatchingLayoutStage(
-	ctx context.Context,
-	captures []persistence.IncomingGroupingCapture,
-	shortlist []string,
-	releases []catalogdb.MatchingRelease,
-	threshold float64,
-	score func() ([]MatchingInput, error),
-) (MatchingLayoutStage, error) {
-	return calculateMatchingLayoutStageWithSelection(ctx, captures, shortlist, releases, threshold, score,
-		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
-			return SelectIncomingMatchingLayout(ctx, input, threshold, MatchingLayoutSelectionOptions{
-				SplitEligible: matchingLayoutSplitEligible(input.ReleaseLayouts, input.Inputs),
-			})
-		})
-}
-
-func calculateMatchingLayoutStageWithSelection(
-	ctx context.Context,
-	captures []persistence.IncomingGroupingCapture,
-	shortlist []string,
-	releases []catalogdb.MatchingRelease,
-	threshold float64,
-	score func() ([]MatchingInput, error),
-	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
-) (MatchingLayoutStage, error) {
-	if len(shortlist) > MatchingReleaseShortlistLimit {
-		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage shortlist size")
-	}
-	return calculateMatchingLayoutUniverse(ctx, captures, shortlist, releases, threshold, score, selectLayout)
-}
-
-// calculateMatchingLayoutUniverse validates and projects a selection over the
-// caller's exact hydrated universe. Shortlist callers enforce their cap above.
-func calculateMatchingLayoutUniverse(
-	ctx context.Context,
-	captures []persistence.IncomingGroupingCapture,
-	releaseKeys []string,
-	releases []catalogdb.MatchingRelease,
-	threshold float64,
-	score func() ([]MatchingInput, error),
-	selectLayout func(context.Context, MatchingGroupEvaluationInput) (MatchingLayoutSelection, error),
-) (MatchingLayoutStage, error) {
+func calculateMatchingLayout(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions, review bool) (MatchingLayoutStage, []MatchingInput, error) {
 	if err := ctx.Err(); err != nil {
-		return MatchingLayoutStage{}, err
-	}
-	if !validMatchingConfidence(threshold) {
-		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage threshold")
+		return MatchingLayoutStage{}, nil, err
 	}
 	view, conflicts, err := matchingLayoutStageFiles(captures)
 	if err != nil {
-		return MatchingLayoutStage{}, err
+		return MatchingLayoutStage{}, nil, err
+	}
+	stage, err := validateMatchingLayout(conflicts, candidates.Shortlist, candidates.Layouts, options.threshold)
+	if err != nil || stage.Decision.Status == MatchingLayoutSelectionIndeterminate {
+		return stage, nil, err
+	}
+	best, tied, edges, err := scoreMatchingGraph(ctx, view.Files, captures, candidates, options, review)
+	if err != nil {
+		return stage, nil, err
+	}
+	for _, release := range candidates.Layouts {
+		stage.ScoredPairs += len(view.Files) * len(release.Tracks)
+	}
+	if best == nil {
+		stage.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionNone, Reason: "no qualifying edition"}
+		return stage, edges, nil
+	}
+	stage.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: best.ID, Score: best.Score.Value,
+		Choices: make(map[string]string), exactScore: new(big.Rat), tied: tied}
+	tracks := make(map[string]uuid.UUID)
+	ids := make(map[uuid.UUID]bool)
+	for _, release := range candidates.Layouts {
+		if release.ProviderKey != best.ID {
+			continue
+		}
+		stage.ProviderReleaseID = &release.ID
+		for _, track := range release.Tracks {
+			if track.ID == uuid.Nil || ids[track.ID] {
+				return stage, nil, fmt.Errorf("missing or duplicate provider position identity")
+			}
+			ids[track.ID] = true
+			tracks[matchingLayoutChoiceID(best.ID, track.Medium, track.Position)] = track.ID
+		}
+	}
+	for _, file := range view.Files {
+		id := file.VariantID.String()
+		position, ok := best.Selected[id]
+		if !ok {
+			continue
+		}
+		choice := matchingLayoutChoiceID(best.ID, position.Medium, position.Ordinal)
+		if tracks[choice] == uuid.Nil {
+			return stage, nil, fmt.Errorf("missing selected provider position")
+		}
+		stage.Decision.Choices[id] = choice
+		stage.Decision.exactScore.Add(stage.Decision.exactScore, new(big.Rat).SetFloat64(best.PairScores[id]))
+		stage.Assignments = append(stage.Assignments, MatchingLayoutAssignment{FileMemberID: file.VariantID, ProviderTrackID: tracks[choice]})
+	}
+	return stage, edges, nil
+}
+
+func validateMatchingLayout(conflicts map[domain.MediaVariantID]bool, releaseKeys []string, releases []catalogdb.MatchingRelease, threshold float64) (MatchingLayoutStage, error) {
+	if !validMatchingConfidence(threshold) {
+		return MatchingLayoutStage{}, fmt.Errorf("invalid matching layout stage threshold")
 	}
 	result := MatchingLayoutStage{PairThreshold: threshold}
 	expected := make(map[string]bool, len(releaseKeys))
@@ -174,68 +170,11 @@ func calculateMatchingLayoutUniverse(
 		}
 		return result, nil
 	}
-	members := make([]persistence.IncomingMatchMemberFence, 0, len(view.Files))
-	for _, file := range view.Files {
-		members = append(members, persistence.IncomingMatchMemberFence{FileMemberID: file.VariantID})
-	}
-	edges, err := score()
-	if err != nil {
-		return MatchingLayoutStage{}, err
-	}
-	result.ScoredPairs = len(edges)
-	result.Decision, err = selectLayout(ctx, MatchingGroupEvaluationInput{
-		Members: members, Files: view.Files, Inputs: edges, ReleaseLayouts: releases,
-		ConflictingFingerprints: conflicts,
-	})
-	if err != nil {
-		return MatchingLayoutStage{}, err
-	}
-	if result.Decision.Status != MatchingLayoutSelectionSelected {
-		return result, nil
-	}
-	release := byKey[result.Decision.ReleaseID]
-	tracks := make(map[string]uuid.UUID, len(release.Tracks))
-	trackIDs := make(map[uuid.UUID]bool, len(release.Tracks))
-	for _, track := range release.Tracks {
-		if track.ID == uuid.Nil || trackIDs[track.ID] {
-			return MatchingLayoutStage{}, fmt.Errorf("selected matching layout has a missing or duplicate provider position identity")
+	for _, conflict := range conflicts {
+		if conflict {
+			result.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionIndeterminate, Reason: "conflicting fingerprint identities"}
+			break
 		}
-		tracks[matchingLayoutChoiceID(release.ProviderKey, track.Medium, track.Position)] = track.ID
-		trackIDs[track.ID] = true
-	}
-	result.ProviderReleaseID = &release.ID
-	result.Assignments = make([]MatchingLayoutAssignment, 0, len(members))
-	assigned := make(map[uuid.UUID]bool, len(release.Tracks))
-	duplicatePosition := false
-	leftover := false
-	for _, member := range members {
-		choice, chosen := result.Decision.Choices[member.FileMemberID.String()]
-		if !chosen {
-			// Only the incoming selector's full-edition pass may omit a source
-			// file. Every other result must assign the complete ready group.
-			if !result.Decision.FullEdition {
-				return MatchingLayoutStage{}, fmt.Errorf("selected matching layout has no provider position for file %s", member.FileMemberID)
-			}
-			leftover = true
-			continue
-		}
-		trackID := tracks[choice]
-		if trackID == uuid.Nil {
-			return MatchingLayoutStage{}, fmt.Errorf("selected matching layout has no provider position for file %s", member.FileMemberID)
-		}
-		duplicatePosition = duplicatePosition || assigned[trackID]
-		assigned[trackID] = true
-		result.Assignments = append(result.Assignments, MatchingLayoutAssignment{
-			FileMemberID: member.FileMemberID, ProviderTrackID: trackID,
-		})
-	}
-	if leftover {
-		// A proper subset is authorized only when the selection proved exact
-		// coverage: every position of the selected edition appears once.
-		if len(result.Assignments) != len(release.Tracks) || duplicatePosition || len(assigned) != len(release.Tracks) {
-			return MatchingLayoutStage{}, fmt.Errorf("selected matching layout does not cover every provider position exactly once")
-		}
-		result.SplitLeftovers = true
 	}
 	return result, nil
 }

@@ -54,17 +54,16 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	if err != nil {
 		return result, err
 	}
-	keys, releases, firstStage := candidates.Shortlist, candidates.Layouts, candidates.FirstStage
+	firstStage := candidates.FirstStage
 	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
-	layout, err := calculateMatchingLayoutUniverse(
-		ctx, captures, keys, releases, threshold,
-		func() ([]MatchingInput, error) { return scoreCatalog(ctx, captures, candidates, nil) },
-		func(ctx context.Context, input MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
-			return SelectGlobalMatchingLayout(ctx, input, threshold)
-		},
-	)
+	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, threshold)
 	if err != nil {
 		return result, err
+	}
+	if slices.ContainsFunc(input.Stages, func(stage persistence.CurrentFallbackStageInput) bool {
+		return stage.Witness.Recovery
+	}) {
+		layout.requireRecoveryWinner()
 	}
 	if layout.Decision.Status == MatchingLayoutSelectionSelected {
 		result.StageIndex = firstStage[layout.Decision.ReleaseID]
@@ -92,8 +91,6 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 		return result, fmt.Errorf("current fallback layout did not reach a terminal disposition")
 	case len(input.Stages) == 0:
 		result.Witness.Completion = "no_query"
-	case layout.Decision.FullEdition:
-		result.Witness.Completion = "full_edition"
 	default:
 		result.Witness.Completion = "exhausted"
 		last := input.Stages[len(input.Stages)-1]
@@ -129,12 +126,10 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 		if len(decision.Assignments) != len(layout.Assignments) {
 			return result, fmt.Errorf("current fallback result omitted selected assignments")
 		}
-		decision.SplitLeftovers = layout.SplitLeftovers
 	}
 	result.Evidence, err = json.Marshal(map[string]any{
 		"schema_version": 1, "group_decision": core.Decision, "decision_reason": core.Reason,
 		"selected_release_key": layout.Decision.ReleaseID, "evaluation_decision": decision,
-		"fallback_full_edition": layout.Decision.FullEdition,
 	})
 	return result, err
 }

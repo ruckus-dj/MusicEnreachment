@@ -51,6 +51,7 @@ type MatchingReleaseCredit struct {
 // LocalTrackFacts retain the unmodified recording alongside the
 // scoring projection. They never enter stored snapshots or evidence digests.
 type LocalTrackFacts struct {
+	MusicBrainz        bool
 	Credits            []domain.ArtistCredit
 	ID, ProviderID     uuid.UUID
 	Title              string
@@ -60,7 +61,10 @@ type LocalTrackFacts struct {
 }
 
 type MatchingReleaseTrack struct {
-	Local                *LocalTrackFacts `json:"-"`
+	// ScoringCredits keeps credited and embedded names together, including
+	// position-specific aliases and the original join phrases.
+	ScoringCredits       []domain.ArtistCredit `json:"-"`
+	Local                *LocalTrackFacts      `json:"-"`
 	ID                   uuid.UUID
 	Medium               int // Persisted zero-based medium ordinal.
 	Position             int // Persisted zero-based track ordinal.

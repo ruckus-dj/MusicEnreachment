@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,9 +25,9 @@ func (service *Catalog) retrieve(
 	if err != nil {
 		return retrieval{}, err
 	}
-	plan, query := Plan(tags)
+	plan, query := Plan(tags, members)
 	if query == "" {
-		return service.album(ctx, plan, scope)
+		return service.album(ctx, members, plan, scope)
 	}
 	result, err := service.retrieveMatchingArtistCatalog(ctx, members, query, scope)
 	if err != nil {
@@ -56,6 +57,54 @@ func sealLocalRecheckProviderRevision(result *retrieval) error {
 }
 
 func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, members []persistence.MatchingAcquisitionCapturedMember, query string, scope *Scope) (retrieval, error) {
+	discovery, err := service.discoverArtist(ctx, members, query, scope)
+	if err != nil {
+		return retrieval{}, err
+	}
+	result, err := service.finishLocalRecheckRetrieval(ctx, discovery.Shortlist, discovery.Discovery, discovery.Reason, scope)
+	if err != nil {
+		return retrieval{}, err
+	}
+	if len(discovery.Shortlist) != 0 {
+		if !Compatible(discovery.CanonicalDependencies, result.Snapshot.CanonicalDependencies) {
+			return retrieval{}, fmt.Errorf("%w: canonical shortlist changed during scoring snapshot", ErrIncomplete)
+		}
+		result.CanonicalScoringDependencies = result.Snapshot.CanonicalDependencies
+	}
+	result.CanonicalDependencies = discovery.CanonicalDependencies
+	return result, nil
+}
+
+// DiscoverArtistCatalog contributes the original artist shortlist to a larger
+// search. Hydration belongs to the caller, after collecting all editions.
+func (service *Catalog) DiscoverArtistCatalog(ctx context.Context, members []domain.CatalogMember, query string) (AlbumReceipt, error) {
+	result, err := service.discoverArtist(ctx, members, query, service.Scope)
+	if err != nil {
+		return AlbumReceipt{}, err
+	}
+	key := artistSearchKey(strings.TrimSpace(query))
+	payload := result.Discovery[key]
+	if result.Reason == ArtistNoResults {
+		result.Recovery, result.CanonicalDependencies, err = service.discoverRecovery(ctx, service.Scope, members, key, payload)
+		if err != nil {
+			return AlbumReceipt{}, err
+		}
+		if result.Recovery != nil {
+			if result.Recovery.Truncated {
+				return AlbumReceipt{}, ErrIncomplete
+			}
+			result.Shortlist = result.Recovery.Shortlist
+		}
+	}
+	ids := append([]string{}, result.Shortlist...)
+	slices.Sort(ids)
+	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
+	return AlbumReceipt{Key: key, Digest: digest, ReleaseIDs: ids, Artist: &policy.ArtistCatalogEvidence{
+		Key: key, Digest: digest, Reason: result.Reason, Dependencies: result.CanonicalDependencies, Recovery: result.Recovery,
+	}}, nil
+}
+
+func (service *Catalog) discoverArtist(ctx context.Context, members []domain.CatalogMember, query string, scope *Scope) (retrieval, error) {
 	searchKey := artistSearchKey(strings.TrimSpace(query))
 	response, err := service.Transport.SearchArtists(ctx, scope, query, 0, 1)
 	if err != nil {
@@ -67,16 +116,14 @@ func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, membe
 		return retrieval{}, err
 	}
 	if artistID == "" {
-		return service.finishLocalRecheckRetrieval(ctx, nil, expected, ArtistNoResults, scope)
+		return retrieval{Discovery: expected, Candidates: shared.Candidates{Reason: ArtistNoResults}}, nil
 	}
 	artistData, fits, err := service.matchingCatalogArtistFit(ctx, scope, members, artistID)
 	if err != nil {
 		return retrieval{}, err
 	}
 	if !fits {
-		result, err := service.finishLocalRecheckRetrieval(ctx, nil, expected, ArtistNotFit, scope)
-		result.CanonicalDependencies = &artistData.Dependencies
-		return result, err
+		return retrieval{Discovery: expected, Candidates: shared.Candidates{Reason: ArtistNotFit, CanonicalDependencies: &artistData.Dependencies}}, nil
 	}
 
 	key := persistence.ArtistDiscographyKey{
@@ -125,25 +172,13 @@ func (service *Catalog) retrieveMatchingArtistCatalog(ctx context.Context, membe
 		return retrieval{}, ErrIncomplete
 	}
 	if len(catalog.ReleaseKeys) == 0 {
-		result, err := service.finishLocalRecheckRetrieval(ctx, nil, expected, CatalogNoResults, scope)
-		result.CanonicalDependencies = &data.Dependencies
-		return result, err
+		return retrieval{Discovery: expected, Candidates: shared.Candidates{Reason: CatalogNoResults, CanonicalDependencies: &data.Dependencies}}, nil
 	}
 	shortlist, err := RankDiscography(members, catalog.ReleaseKeys, data.Entities)
 	if err != nil {
 		return retrieval{}, fmt.Errorf("rank MusicBrainz release shortlist: %w", err)
 	}
-	result, err := service.finishLocalRecheckRetrieval(ctx, shortlist, expected, "", scope)
-	if err != nil {
-		return retrieval{}, err
-	}
-	snapshot := result.Snapshot
-	if !Compatible(&data.Dependencies, snapshot.CanonicalDependencies) {
-		return retrieval{}, fmt.Errorf("%w: canonical shortlist changed during scoring snapshot", ErrIncomplete)
-	}
-	result.CanonicalScoringDependencies = snapshot.CanonicalDependencies
-	result.CanonicalDependencies = &data.Dependencies
-	return result, err
+	return retrieval{Discovery: expected, Candidates: shared.Candidates{Shortlist: shortlist, CanonicalDependencies: &data.Dependencies}}, nil
 }
 
 func Compatible(a, b *persistence.MatchingCanonicalDependencies) bool {
@@ -243,7 +278,7 @@ func ArtistQuery(members []persistence.MatchingAcquisitionCapturedMember) (strin
 	if err != nil {
 		return "", fmt.Errorf("project Local recheck capture tags: %w", err)
 	}
-	_, query := Plan(tags)
+	_, query := Plan(tags, members)
 	return query, nil
 }
 

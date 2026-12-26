@@ -24,21 +24,8 @@ func recheckLocalGlobal(
 		return ineligibleMatchingLayoutRecheck(reason), nil
 	}
 
-	var tied bool
-	stage, err := calculateMatchingLayoutUniverse(
-		ctx, input.Captures, input.MusicBrainz.Shortlist, input.MusicBrainz.Layouts, input.Threshold,
-		func() ([]MatchingInput, error) {
-			return scoreCatalog(ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores)
-		},
-		func(ctx context.Context, group MatchingGroupEvaluationInput) (MatchingLayoutSelection, error) {
-			if !reviewTies {
-				return SelectGlobalMatchingLayout(ctx, group, input.Threshold)
-			}
-			selection, exactTie, err := SelectGlobalMatchingLayoutWithTie(ctx, group, input.Threshold)
-			tied = exactTie
-			return selection, err
-		},
-	)
+	stage, err := CalculateMatchingLayoutStage(ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores, input.Threshold)
+	tied := reviewTies && stage.Decision.tied
 	if err != nil {
 		return MatchingLayoutRecheck{}, err
 	}
@@ -47,9 +34,9 @@ func recheckLocalGlobal(
 		result.Reason = stage.Decision.Reason
 		return result, nil
 	}
-	if stage.SplitLeftovers {
+	if len(stage.Assignments) != len(localPairs) {
 		result.Status = MatchingLayoutRecheckRetained
-		result.Reason = "MusicBrainz needs a split and cannot be compared to the full Local layout"
+		result.Reason = "MusicBrainz does not cover the current Local sources"
 		return result, nil
 	}
 	if stage.Decision.exactScore == nil {

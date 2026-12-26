@@ -14,7 +14,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
-	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -60,7 +59,7 @@ func currentFallbackReviewExec(t *testing.T, db *bun.DB) func(string, ...any) {
 	}
 }
 
-func TestCurrentFallbackTerminalInventoryIsManualOnlyPostgreSQL(t *testing.T) {
+func TestCurrentFallbackEarlierEditionIsManualOnlyPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db, fixture, repository, result, runID := currentFallbackReviewFixture(t)
@@ -69,10 +68,10 @@ func TestCurrentFallbackTerminalInventoryIsManualOnlyPostgreSQL(t *testing.T) {
 	witness := persistence.CurrentFallbackInputV1{
 		Completion: "exhausted", ActiveGroupRevision: fixture.group.Revision, TargetSHA256: digest, PlanSHA256: digest,
 		ScoredStages: []persistence.CurrentFallbackScoredStageV1{
-			{StageIndex: 0, RankedReleaseIDs: fixture.releaseKeys[1:], StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
+			{StageIndex: 0, RankedReleaseIDs: fixture.releaseKeys[:1], StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
 			{StageIndex: 1, RankedReleaseIDs: []string{}, StageFactSHA256: digest, RankInputsSHA256: digest, EffectiveGraphSHA256: digest},
 		},
-		TerminalInventory: &persistence.CurrentFallbackInventoryV1{StageIndex: 1, ReleaseIDs: fixture.releaseKeys[:1]},
+		TerminalInventory: &persistence.CurrentFallbackInventoryV1{StageIndex: 1, ReleaseIDs: []string{}},
 	}
 	raw, err := json.Marshal(witness)
 	if err != nil {
@@ -80,7 +79,7 @@ func TestCurrentFallbackTerminalInventoryIsManualOnlyPostgreSQL(t *testing.T) {
 	}
 	exec(`UPDATE incoming_match_evaluation SET result_kind=?,calc_order=nextval('incoming_match_calculation_start_seq'),
 		current_fallback_input=?::jsonb,fence_version=3,target_run_id=?,provider_fences=NULL,
-		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence='{"fallback_full_edition":false}'
+		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence='{}'
 		WHERE group_id=?`, persistence.MatchingFallbackCurrentResultKind, string(raw), runID, fixture.group.ID)
 	review, err := service.NewMatchingReviewService(repository).Get(ctx, fixture.group.ID)
 	if err != nil || !review.Evaluated || !review.ProposalAvailable || review.AutomaticAssignment != nil ||
@@ -101,7 +100,7 @@ func TestCurrentFallbackTerminalInventoryIsManualOnlyPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := repository.PreviewMatchingManual(ctx, fixture.group.ID, result.EvaluationRevision, rankedPeer, nil); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
-		t.Fatalf("a rank-only earlier edition must not become a manual choice: %v", err)
+		t.Fatalf("an edition outside the scored set must not become a manual choice: %v", err)
 	}
 	if _, err := repository.PreviewMatchingManual(ctx, fixture.group.ID, result.EvaluationRevision, fixture.releaseID, choices); !errors.Is(err, persistence.ErrMatchingManualSelectedEditionNotReady) {
 		t.Fatalf("missing chosen recording card must request selected-edition hydration: %v", err)
@@ -130,7 +129,7 @@ func saveFallbackReviewDirectCard(t *testing.T, db *bun.DB, fixture *incomingMat
 		fixture.source, fixture.provider)
 }
 
-func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePostgreSQL(t *testing.T) {
+func TestCurrentFallbackReviewScoresHydratedEditionsPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db, fixture, repository, header, runID := currentFallbackReviewFixture(t)
@@ -148,7 +147,6 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 	exec(`DELETE FROM incoming_group_member WHERE group_id=? AND variant_id=?`, fixture.group.ID, fixture.memberB)
 	exec(`DELETE FROM incoming_match_evaluation_member WHERE group_id=? AND file_member_id=?`, fixture.group.ID, fixture.memberB)
 	selected, alternative := fixture.releaseKeys[0], fixture.releaseKeys[1]
-	const recording = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 	const alternativeRecording = "aaaaaaab-dddd-4ddd-8ddd-dddddddddddd"
 	payload := json.RawMessage(`{"id":"` + alternative + `","title":"Unranked edition","artist-credit":[],"media":[{"position":1,
 		"track-count":1,"track-offset":0,"tracks":[{"id":"aaaaaaac-bbbb-4bbb-8bbb-bbbbbbbbbbbb","position":1,"title":"Alternative position","number":"1",
@@ -177,7 +175,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		},
 	}
 	decision := service.MatchingEvaluationDecision{
-		Version: 1, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique,
+		Version: persistence.MatchingDecisionVersion, GroupID: fixture.group.ID, Outcome: service.MatchingDecisionOutcomeUnique,
 		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: fixture.releaseID, ProviderReleaseKey: selected},
 		Assignments:     []service.MatchingDecisionAssignment{{FileMemberID: fixture.memberA, ProviderTrackID: fixture.trackID, Medium: 1, Position: 1}},
 	}
@@ -185,21 +183,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 		current_fallback_input=?::jsonb,fence_version=3,target_run_id=?,provider_fences=NULL,
 		provider_snapshot_revision=NULL,cache_key=NULL,cache_revision=NULL,evaluation_evidence=?::jsonb
 		WHERE group_id=?`, persistence.MatchingFallbackCurrentResultKind, encode(witness), runID,
-		encode(map[string]any{"fallback_full_edition": false, "evaluation_decision": decision}), fixture.group.ID)
-	earlier, chosen, other := 19.0, 73.0, 100.0
-	for index, fact := range []persistence.MatchingFallbackStageFact{
-		{Stage: policy.TypedFallbackQueryStage{Kind: "album", Query: "earlier album", Limit: 10},
-			Result: persistence.MatchingFallbackUniverse{Version: 1, Kind: "provider_release_search", ReleaseIDs: []string{alternative},
-				Hits: []persistence.MatchingFallbackUniverseHit{{ID: alternative, Score: &earlier, ReleaseIDs: []string{alternative}}}}},
-		{Stage: policy.TypedFallbackQueryStage{Kind: "track", Query: "selected recording", Limit: 10},
-			Result: persistence.MatchingFallbackUniverse{Version: 1, Kind: "provider_recording_search", ReleaseIDs: fixture.releaseKeys,
-				Hits: []persistence.MatchingFallbackUniverseHit{
-					{ID: recording, Score: &chosen, ReleaseIDs: []string{selected}},
-					{ID: alternativeRecording, Score: &other, ReleaseIDs: []string{alternative}},
-				}}},
-	} {
-		exec(`INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact) VALUES (?,?,?::jsonb)`, runID, index, encode(fact))
-	}
+		encode(map[string]any{"evaluation_decision": decision}), fixture.group.ID)
 	reader := service.NewMatchingReviewService(repository)
 	before, err := reader.Get(ctx, fixture.group.ID)
 	if err != nil || !before.ProposalAvailable || len(before.Releases) != 2 || before.AutomaticAssignment == nil || len(before.Candidates) != 0 {
@@ -247,7 +231,7 @@ func TestCurrentFallbackReviewScoresOnlyVisibleSelectionFromItsAcceptedStagePost
 	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks,0,position}','1')
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source, selected)
 	moved, err := reader.Get(ctx, fixture.group.ID)
-	if err != nil || !moved.ProposalAvailable || len(moved.Releases) != 2 || moved.AutomaticAssignment != nil || len(moved.Candidates) != 0 {
+	if err != nil || !moved.ProposalAvailable || len(moved.Releases) != 2 || moved.AutomaticAssignment != nil || len(moved.Candidates) != 1 {
 		t.Fatalf("obsolete selection leaked into the updated manual layouts: %+v err=%v", moved, err)
 	}
 }

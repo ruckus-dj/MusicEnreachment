@@ -347,7 +347,7 @@ func readPublicationAutoAlbumGrant(ctx context.Context, db bun.IDB, applyID, del
 	if err != nil {
 		return nil, err
 	}
-	// Regrouping can legitimately replace the evaluation of a split group. An
+	// Regrouping can replace the evaluation. An
 	// accepted apply receipt, not its replaceable review row, owns this request.
 	if row.NeedsRefresh {
 		return nil, ErrMatchingTargetNeedsRefresh

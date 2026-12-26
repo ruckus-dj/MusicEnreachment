@@ -32,9 +32,13 @@ type identificationRepository interface {
 	WithIdentificationGroup(context.Context, []domain.IdentificationFile, func(*persistence.IdentificationGroup, []persistence.IncomingGroupingCapture) error) error
 }
 
-// IdentifyGroup is experimental. Pass the last results back on re-entry.
+// IdentifyGroup accepts the last results on re-entry.
 // Any pending result defers the entire group before catalog retrieval.
 func (s *ProviderFetchService) IdentifyGroup(ctx context.Context, files []domain.IdentificationFile, previous []domain.IdentificationResult, additional ...FingerprintProvider) ([]domain.IdentificationResult, error) {
+	return s.identifyGroup(ctx, files, previous, nil, additional...)
+}
+
+func (s *ProviderFetchService) identifyGroup(ctx context.Context, files []domain.IdentificationFile, previous []domain.IdentificationResult, wait *persistence.IdentificationWait, additional ...FingerprintProvider) ([]domain.IdentificationResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -76,8 +80,17 @@ func (s *ProviderFetchService) IdentifyGroup(ctx context.Context, files []domain
 		if err != nil {
 			return err
 		}
-		provider := acoustIDIdentifier{group: group, client: s.river, source: source, keys: keys}
+		provider := acoustIDIdentifier{useAccepted: wait != nil, group: group, client: s.river, source: source, keys: keys}
+		if wait != nil {
+			previous, err = group.Resume(ctx, *wait, keys, source)
+			if err != nil {
+				return err
+			}
+		}
 		results, err = identifyVariants(ctx, files, captures, previous, append([]FingerprintProvider{provider}, additional...)...)
+		if err == nil && wait != nil {
+			return group.SaveWait(ctx, *wait, previous, results)
+		}
 		return err
 	})
 	if err != nil {
@@ -144,10 +157,11 @@ func identifyVariants(ctx context.Context, files []domain.IdentificationFile, ca
 }
 
 type acoustIDIdentifier struct {
-	group  *persistence.IdentificationGroup
-	client persistence.RiverInserter
-	source uuid.UUID
-	keys   map[domain.MediaVariantID]string
+	useAccepted bool
+	group       *persistence.IdentificationGroup
+	client      persistence.RiverInserter
+	source      uuid.UUID
+	keys        map[domain.MediaVariantID]string
 }
 
 func (acoustIDIdentifier) Name() string          { return "AcoustID" }
@@ -167,7 +181,7 @@ func (p acoustIDIdentifier) Identify(ctx context.Context, variant Identification
 		previous = variant.Previous.OperationID
 	}
 	lookup, err := p.group.IdentifyAcoustID(ctx, variant.workID, previous, key, p.client, acoustIDFetchInsertOpts(),
-		acoustIDOperationBuilder(false))
+		acoustIDOperationBuilder(false), p.useAccepted)
 	if err != nil {
 		return domain.IdentificationResult{}, err
 	}

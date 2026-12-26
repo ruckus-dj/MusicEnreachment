@@ -5,15 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"reflect"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
@@ -29,17 +26,12 @@ type MatchingAcoustIDKey struct {
 }
 
 // MatchingInput is one file/release/recording edge projected from saved
-// evidence. It contains no selected assignment or filesystem-derived data.
+// evidence. Suggestions are for manual review only.
 type MatchingInput struct {
-	FileID            domain.MediaVariantID
-	CaptureAnalysisID uuid.UUID
-	CaptureIdentity   string
-	MetadataWinner    *uuid.UUID
-	ProbeWinner       *uuid.UUID
-	ProbeResult       []byte
-
-	Fingerprint          *string
-	FingerprintWinner    *uuid.UUID
+	suggested            bool
+	FileID               domain.MediaVariantID
+	CaptureAnalysisID    uuid.UUID
+	CaptureIdentity      string
 	Diagnostics          []IncomingGroupingDiagnostic
 	SourceReleaseMBIDs   []string
 	SourceRecordingMBIDs []string
@@ -54,15 +46,14 @@ type MatchingInput struct {
 }
 
 type matchingScoringOptions struct {
-	acceptedPublication     bool
-	releaseReader           catalogdb.ReleaseReader
-	searchKeys              map[domain.MediaVariantID]MatchingSearchKeys
-	acoustIDScores          map[MatchingAcoustIDKey]float64
-	recordingArtists        map[string][]string
-	ignoreCompilationCredit bool
+	searchKeys       map[domain.MediaVariantID]MatchingSearchKeys
+	acoustIDScores   map[MatchingAcoustIDKey]float64
+	recordingArtists map[string][]string
+	threshold        float64
+	manual           bool
 }
 
-// BuildLayoutMatchingInputs scores two-stage layout pairs from frozen inputs.
+// BuildLayoutMatchingInputs scores layout pairs from frozen inputs.
 // A compilation's group credit is not a comparison with a song's performer.
 func BuildLayoutMatchingInputs(
 	captures []persistence.IncomingGroupingCapture,
@@ -70,27 +61,30 @@ func BuildLayoutMatchingInputs(
 	searchKeys map[domain.MediaVariantID]MatchingSearchKeys,
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 ) ([]MatchingInput, error) {
-	return buildMatchingInputs(captures, snapshot, matchingScoringOptions{
-		searchKeys: searchKeys, acoustIDScores: acoustIDScores,
+	return buildMatchingInputs(context.Background(), captures, snapshot, matchingScoringOptions{
+		searchKeys: searchKeys, acoustIDScores: acoustIDScores, threshold: matching.TrialThreshold,
 	})
 }
 
-func buildMatchingInputs(
+func buildMatchingInputs(ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	snapshot persistence.ProviderMatchingSnapshot,
 	options matchingScoringOptions,
 ) ([]MatchingInput, error) {
-	candidates, err := (catalog.Candidates{Layouts: snapshot.Releases, SearchScores: snapshot.SearchScores, SearchKeys: options.searchKeys}).Restore(snapshot.Source.ProviderID, options.releaseReader)
+	candidates, err := (catalog.Candidates{Layouts: snapshot.Releases, SearchScores: snapshot.SearchScores, SearchKeys: options.searchKeys}).Restore(snapshot.Source.ProviderID, catalogdb.SnapshotReader{ProviderCode: "musicbrainz"})
 	if err != nil {
 		return nil, err
 	}
-	return scoreMatchingGraph(context.Background(), captures, candidates, options)
+	return reviewCatalog(ctx, captures, candidates, options)
 }
 
-func scoreCatalog(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, acoustID map[MatchingAcoustIDKey]float64) ([]MatchingInput, error) {
-	return scoreMatchingGraph(ctx, captures, candidates, matchingScoringOptions{
-		acoustIDScores: acoustID,
-	})
+func reviewCatalog(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions) ([]MatchingInput, error) {
+	view, err := incomingFilesFromCaptures(captures)
+	if err != nil {
+		return nil, err
+	}
+	_, _, edges, err := scoreMatchingGraph(ctx, view.Files, captures, candidates, options, true)
+	return edges, err
 }
 
 func matchingAudioReady(capture persistence.IncomingGroupingCapture, technical SourceTechnicalAnalysis) bool {
@@ -108,200 +102,97 @@ func matchingGroupAudioReady(captures []persistence.IncomingGroupingCapture) boo
 	return true
 }
 
-func scoreMatchingGraph(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions) ([]MatchingInput, error) {
+func scoreMatchingGraph(ctx context.Context, files []IncomingFile, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions, review bool) (*matching.TrialResult, bool, []MatchingInput, error) {
 	if len(candidates.Releases) != len(candidates.Layouts) {
-		return nil, catalog.ErrIncomplete
+		return nil, false, nil, catalog.ErrIncomplete
 	}
-	view, err := incomingFilesFromCaptures(captures)
-	if err != nil {
-		return nil, err
+	sources, err := matchingSources(files, captures, false)
+	if err != nil || len(sources) == 0 {
+		return nil, false, nil, err
 	}
-	sourceFields := catalog.SourceFields
-	if options.acceptedPublication {
-		sourceFields = catalog.AcceptedSourceFields
+	byID := make(map[string]IncomingFile, len(files))
+	for _, file := range files {
+		byID[file.VariantID.String()] = file
 	}
-	inputs := make([]MatchingInput, 0)
-	for _, file := range view.Files {
-		capture, err := matchingCaptureForFile(captures, file.VariantID)
+	acoustic := acousticByRecording(captures, options.acoustIDScores)
+	var ranking matching.TrialRanking
+	var edges []MatchingInput
+	for i, release := range candidates.Releases {
+		if err := ctx.Err(); err != nil {
+			return nil, false, nil, err
+		}
+		row := candidates.Layouts[i]
+		card, err := matchingEdition(release, row, acoustic, options.recordingArtists)
 		if err != nil {
-			return nil, err
+			return nil, false, nil, err
 		}
-		tags, err := matchingLayoutTags(file.Tags, capture.TagEncoding)
+		if card.ID != row.ProviderKey {
+			return nil, false, nil, catalog.ErrIncomplete
+		}
+		start := len(edges)
+		var observe matching.ObservePair
+		if review {
+			counts := make(map[int]int)
+			for _, p := range card.Positions {
+				counts[p.Medium]++
+			}
+			observe = func(source matching.TrialSource, p matching.TrialPosition, score matching.ExperimentScore, factors []matching.MatchingFactor) {
+				edges = append(edges, reviewPair(byID[source.ID], source, card, p, score, factors, row.Complete, counts[p.Medium]))
+			}
+		}
+		result, err := matching.PreviewTrial(ctx, sources, card, options.threshold, 1_000_000, observe)
 		if err != nil {
-			return nil, err
+			return nil, false, nil, err
 		}
-		fields := sourceFields(tags)
-		trackNumber, trackTotal := matching.PositionAndTotal(fields["track_number"], fields["track_total"])
-		discNumber, discTotal := matching.PositionAndTotal(fields["disc_number"], fields["disc_total"])
-		technical, err := ParseSourceTechnicalAnalysis(capture.ProbeResult)
-		// Retained publication confidence uses the accepted observation even
-		// after the live analysis and its fingerprint are gone.
-		if !options.acceptedPublication && (err != nil || !matchingAudioReady(capture, technical)) {
-			return nil, nil
+		for j := start; j < len(edges); j++ {
+			position, ok := result.Selected[edges[j].FileID.String()]
+			edges[j].suggested = ok && position.Medium == edges[j].Medium && position.Ordinal == edges[j].Track
+			edges[j].ReleaseScore = matching.MatchingScore{Profile: matching.ReleaseMatchingProfile, Confidence: result.Score.Value, TotalWeight: result.Score.Weight}
 		}
-		if err != nil && !isEmptyProbe(capture.ProbeResult) {
-			return nil, fmt.Errorf("parse saved source technical analysis: %w", err)
+		albumThreshold := options.threshold
+		if options.manual {
+			albumThreshold = 0
 		}
-		var duration *float64
-		if technical.Container.DurationMS != nil {
-			value := float64(*technical.Container.DurationMS) / 1000
-			duration = &value
-		}
-		releaseMBID, recordingMBID := matchingSourceMBIDs(fields["release_mbid"]), matchingSourceMBIDs(fields["recording_mbid"])
-		mbidDiagnostics := matchingMBIDDiagnostics(file.VariantID, fields)
-		keys := candidates.SearchKeys[file.VariantID]
-		for index, release := range candidates.Releases {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			complete := candidates.Layouts[index].Complete
-			credits, err := release.ArtistCredits()
-			if err != nil {
-				return nil, err
-			}
-			tracks, err := release.Tracks()
-			if err != nil {
-				return nil, err
-			}
-			candidateArtists := make([]string, 0, len(credits))
-			for _, credit := range credits {
-				if options.acceptedPublication || (textnorm.HasNonWhitespaceRune(credit.Name) && !matching.IsVariousArtistsCredit(credit)) {
-					candidateArtists = append(candidateArtists, credit.Name)
-				}
-			}
-			variousArtists := options.acceptedPublication && options.ignoreCompilationCredit && len(candidateArtists) == 1 &&
-				strings.EqualFold(strings.TrimSpace(candidateArtists[0]), "Various Artists")
-			tracksPerMedium := make(map[int]int)
-			mediumCount := make(map[int]struct{})
-			for _, candidateTrack := range tracks {
-				tracksPerMedium[candidateTrack.Position().Medium]++
-				mediumCount[candidateTrack.Position().Medium] = struct{}{}
-			}
-			releaseScore := matchingSnapshotSearchScore(candidates.SearchScores, keys.Release, release.Key().Key)
-			for _, track := range tracks {
-				position := track.Position()
-				overrides := track.Overrides()
-				recording, err := track.Recording()
-				if err != nil {
-					return nil, err
-				}
-				recordingKey := recording.Key().Key
-				var releaseDuration *float64
-				if overrides.ReleaseLengthMS != nil {
-					value := float64(*overrides.ReleaseLengthMS) / 1000
-					releaseDuration = &value
-				}
-				// Scoring historically uses one-based storage slots, including pregaps.
-				releaseInput := matching.MatchingScoreInput{
-					Profile:                        matching.ReleaseMatchingProfile,
-					ReleaseArtist:                  matching.MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   matching.MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
-					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: releaseDuration, ReleaseMusicBrainzScore: releaseScore,
-					TrackNumber: trackNumber, DiscNumber: discNumber,
-					TrackTotal: trackTotal, DiscTotal: discTotal,
-					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
-					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
-					Evidence: matching.MatchingEvidence{ReleaseMBID: releaseMBID},
-				}
-				if options.acceptedPublication {
-					releaseInput = releaseInput.ForAcceptedPublication()
-				}
-				releaseResult, err := matching.ScoreMatching(releaseInput)
-				if err != nil {
-					return nil, fmt.Errorf("score release candidate: %w", err)
-				}
-				trackScore := matchingSnapshotSearchScore(candidates.SearchScores, keys.Recording, recordingKey)
-				var acoustID *float64
-				if score, ok := options.acoustIDScores[MatchingAcoustIDKey{FileID: file.VariantID, RecordingID: recordingKey}]; ok {
-					value := score
-					acoustID = &value
-				}
-				var recordingCreditNames []string
-				if overrides.ArtistNames != nil {
-					recordingCreditNames = *overrides.ArtistNames
-				}
-				if recordingCreditNames == nil {
-					artists, err := recording.ArtistCredits()
-					if err != nil {
-						return nil, err
-					}
-					if artists != nil {
-						recordingCreditNames = make([]string, 0, len(artists))
-						for _, artist := range artists {
-							if !options.acceptedPublication && matching.IsVariousArtistsCredit(artist) {
-								continue
-							}
-							name := artist.DisplayName()
-							if name != "" || artist.Artist == nil {
-								recordingCreditNames = append(recordingCreditNames, name)
-							}
-						}
-					}
-				}
-				if recordingCreditNames == nil {
-					recordingCreditNames = options.recordingArtists[recordingKey]
-				}
-				if !options.acceptedPublication {
-					recordingCreditNames = textnorm.ArtistValues(recordingCreditNames, nil)
-				}
-				recordingTitle := recording.Title()
-				if overrides.Title != nil {
-					recordingTitle = *overrides.Title
-				}
-				recordingLengthMS := overrides.DurationMS
-				if recordingLengthMS == nil {
-					recordingLengthMS = recording.Metadata().DurationMS
-				}
-				var recordingDuration *float64
-				if recordingLengthMS != nil {
-					value := float64(*recordingLengthMS) / 1000
-					recordingDuration = &value
-				}
-				assignmentInput := matching.MatchingScoreInput{
-					Profile:                        matching.RecordingReleaseMatchingProfile,
-					ReleaseArtist:                  matching.MatchingTextPair{Source: fields["album_artist"], Candidate: candidateArtists, Provenance: "saved metadata tags / provider release credits"},
-					ReleaseTitle:                   matching.MatchingTextPair{Source: fields["album"], Candidate: []string{release.Title()}, Provenance: "saved metadata tags / provider release title"},
-					RecordingArtist:                matching.MatchingTextPair{Source: fields["artist"], Candidate: recordingCreditNames, Provenance: "saved metadata tags / provider recording credits"},
-					RecordingTitle:                 matching.MatchingTextPair{Source: fields["title"], Candidate: []string{recordingTitle}, Provenance: "saved metadata tags / provider track title"},
-					ReleaseExpectedDurationSeconds: cloneFloat(duration), ReleaseActualDurationSeconds: cloneFloat(releaseDuration), ReleaseMusicBrainzScore: releaseScore,
-					RecordingExpectedDurationSeconds: cloneFloat(duration), RecordingActualDurationSeconds: recordingDuration,
-					RecordingMusicBrainzScore: trackScore, AcoustIDScore: acoustID,
-					TrackNumber: trackNumber, DiscNumber: discNumber,
-					TrackTotal: trackTotal, DiscTotal: discTotal,
-					CandidateTrack: intPointer(position.Ordinal + 1), CandidateDisc: intPointer(position.Medium + 1),
-					CandidateTrackTotal: matchingCompleteTotal(complete, tracksPerMedium[position.Medium]), CandidateDiscTotal: matchingCompleteTotal(complete, len(mediumCount)),
-					Evidence: matching.MatchingEvidence{ReleaseMBID: releaseMBID, RecordingMBID: recordingMBID, TrackMBID: recordingKey},
-				}
-				if variousArtists {
-					assignmentInput.ReleaseArtist = matching.MatchingTextPair{
-						Provenance: "compilation credit is not compared with the source performer",
-					}
-				}
-				if options.acceptedPublication {
-					assignmentInput = assignmentInput.ForAcceptedPublication()
-				}
-				assignmentResult, err := matching.ScoreAssignmentCandidate(assignmentInput)
-				if err != nil {
-					return nil, fmt.Errorf("score assignment candidate: %w", err)
-				}
-				inputs = append(inputs, MatchingInput{
-					FileID: file.VariantID, CaptureAnalysisID: file.CaptureAnalysisID, CaptureIdentity: file.CaptureIdentity,
-					MetadataWinner: cloneUUID(capture.MetadataWinner), ProbeWinner: cloneUUID(capture.ProbeWinner),
-					ProbeResult:          append([]byte(nil), capture.ProbeResult...),
-					Fingerprint:          cloneString(capture.Fingerprint),
-					FingerprintWinner:    cloneUUID(capture.FingerprintWinner),
-					Diagnostics:          append([]IncomingGroupingDiagnostic(nil), mbidDiagnostics...),
-					SourceReleaseMBIDs:   append([]string(nil), matchingSourceMBIDList(fields["release_mbid"])...),
-					SourceRecordingMBIDs: append([]string(nil), matchingSourceMBIDList(fields["recording_mbid"])...),
-					ReleaseID:            release.Key().Key, RecordingID: recordingKey,
-					Medium: position.Medium, Track: position.Ordinal,
-					ReleaseScoreInput: releaseInput, ReleaseScore: releaseResult,
-					AssignmentInput: assignmentInput, AssignmentScore: assignmentResult,
-				})
-			}
+		ranking.Consider(result, albumThreshold)
+	}
+	return ranking.Best, ranking.Tied, edges, ctx.Err()
+}
+
+func reviewPair(file IncomingFile, source matching.TrialSource, card matching.TrialRelease, p matching.TrialPosition, score matching.ExperimentScore, factors []matching.MatchingFactor, complete bool, count int) MatchingInput {
+	fields := catalog.SourceFields(file.Tags)
+	pair := matching.MatchingScoreInput{
+		Profile:                          matching.RecordingReleaseMatchingProfile,
+		RecordingTitle:                   matching.MatchingTextPair{Source: source.File.Tags["TITLE"], Candidate: []string{p.Track.Title}},
+		ReleaseTitle:                     matching.MatchingTextPair{Source: source.File.Tags["ALBUM"], Candidate: []string{card.Album.Title}},
+		RecordingArtist:                  matching.MatchingTextPair{Source: source.File.Tags["ARTIST"]},
+		ReleaseArtist:                    matching.MatchingTextPair{Source: source.File.Tags["ALBUMARTIST"]},
+		RecordingExpectedDurationSeconds: source.File.Duration, RecordingActualDurationSeconds: p.Track.Duration,
+		CandidateTrack: p.Track.Number, CandidateDisc: p.Track.Disc, AcoustIDScore: p.Track.AcoustID,
+		CandidateTrackTotal: matchingCompleteTotal(complete, count), CandidateDiscTotal: card.Album.DiscTotal,
+	}
+	if pair.RecordingActualDurationSeconds == nil {
+		pair.RecordingActualDurationSeconds = p.Track.RecordingDuration
+	}
+	for _, credit := range p.Track.Credits {
+		if !matching.IsVariousArtistsCredit(credit) {
+			pair.RecordingArtist.Candidate = append(pair.RecordingArtist.Candidate, credit.DisplayName())
 		}
 	}
-	return inputs, nil
+	for _, credit := range card.Album.Credits {
+		if !matching.IsVariousArtistsCredit(credit) {
+			pair.ReleaseArtist.Candidate = append(pair.ReleaseArtist.Candidate, credit.DisplayName())
+		}
+	}
+	pair.TrackNumber, pair.TrackTotal = matching.PositionAndTotal(source.File.Tags["TRACKNUMBER"], source.File.Tags["TRACKTOTAL"])
+	pair.DiscNumber, pair.DiscTotal = matching.PositionAndTotal(source.File.Tags["DISCNUMBER"], source.File.Tags["DISCTOTAL"])
+	return MatchingInput{
+		FileID: file.VariantID, CaptureAnalysisID: file.CaptureAnalysisID, CaptureIdentity: file.CaptureIdentity,
+		ReleaseID: card.ID, RecordingID: p.RecordingMBID, Medium: p.Medium, Track: p.Ordinal,
+		Diagnostics:        matchingMBIDDiagnostics(file.VariantID, fields),
+		SourceReleaseMBIDs: matchingSourceMBIDList(fields["release_mbid"]), SourceRecordingMBIDs: matchingSourceMBIDList(fields["recording_mbid"]),
+		AssignmentInput: pair, AssignmentScore: matching.MatchingScore{Profile: pair.Profile, Confidence: score.Value, TotalWeight: score.Weight, Factors: factors},
+		ReleaseScoreInput: matching.MatchingScoreInput{Profile: matching.ReleaseMatchingProfile, ReleaseArtist: pair.ReleaseArtist, ReleaseTitle: pair.ReleaseTitle},
+	}
 }
 
 func matchingCompleteTotal(complete bool, total int) *int {
@@ -319,14 +210,6 @@ func matchingLayoutTags(tags map[string][]string, saved json.RawMessage) (map[st
 		return nil, fmt.Errorf("project matching tags: %w", err)
 	}
 	return effective, nil
-}
-
-func cloneFloat(value *float64) *float64 {
-	if value == nil {
-		return nil
-	}
-	copy := *value
-	return &copy
 }
 
 func matchingCaptureForFile(captures []persistence.IncomingGroupingCapture, id domain.MediaVariantID) (persistence.IncomingGroupingCapture, error) {
@@ -376,37 +259,7 @@ func cloneUUID(value *uuid.UUID) *uuid.UUID {
 	return &copy
 }
 
-func cloneString(value *string) *string {
-	if value == nil {
-		return nil
-	}
-	copy := *value
-	return &copy
-}
-
 func isEmptyProbe(raw []byte) bool { return len(raw) == 0 || string(raw) == "{}" }
-
-func matchingSnapshotSearchScore(scores map[string]map[string]domain.MatchingSearchScore, queryKey, candidateID string) *float64 {
-	if queryKey == "" || candidateID == "" {
-		return nil
-	}
-	score, ok := scores[queryKey][candidateID]
-	if !ok || !score.Present || math.IsNaN(score.Value) || math.IsInf(score.Value, 0) {
-		return nil
-	}
-	value := score.Value
-	return &value
-}
-
-// matchingSourceFields maps source metadata aliases without splitting or
-// deduplicating observed arrays. Comparison owns stable duplicate handling.
-func matchingSourceMBIDs(values []string) string {
-	valid, _ := incomingMBIDs(values)
-	if len(valid) == 1 {
-		return valid[0]
-	}
-	return ""
-}
 
 func matchingSourceMBIDList(values []string) []string {
 	valid, _ := incomingMBIDs(values)

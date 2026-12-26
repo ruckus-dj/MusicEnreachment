@@ -70,7 +70,7 @@ func observeMatchingApply(ctx context.Context, tx bun.Tx, header IncomingMatchEv
 		row.Unavailable = "unsupported_result"
 		return row, nil
 	}
-	decision, _, err := currentAutomaticApplyDecision(header)
+	decision, err := currentAutomaticApplyDecision(header)
 	if err != nil {
 		row.Unavailable = "not_automatic"
 		return row, nil

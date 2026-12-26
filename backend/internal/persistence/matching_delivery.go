@@ -627,21 +627,8 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				if target.ReconciliationGeneration == nil || target.RequestedGeneration != *target.ReconciliationGeneration {
 					continue
 				}
-				outage, err := currentMatchingMusicBrainzOutage(ctx, tx, target.GroupID)
-				if err != nil {
+				if err := requestMatchingOutageFallback(ctx, tx, operationID, target.GroupID); err != nil {
 					return err
-				}
-				if outage != operationID {
-					continue
-				}
-				if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{target.GroupID}); err != nil {
-					return fmt.Errorf("fail matching delivery: request local fallback: %w", err)
-				}
-				if err := recordScanPipelineMatchingFollowup(ctx, tx, operationID, target.GroupID); err != nil {
-					return err
-				}
-				if _, err := tx.NewRaw(operationWriteSQL(`UPDATE operation SET stage=? WHERE id=?`), matchingLocalFallbackPendingStage, operationID).Exec(ctx); err != nil {
-					return fmt.Errorf("fail matching delivery: record local fallback obligation: %w", err)
 				}
 			}
 		}

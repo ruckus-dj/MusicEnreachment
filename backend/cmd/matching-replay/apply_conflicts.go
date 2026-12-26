@@ -97,7 +97,7 @@ func (report conflictReport) compare(ctx context.Context, row persistence.Matchi
 		count("no_longer_unique")
 	case *after.SelectedRelease != *before.SelectedRelease:
 		count("edition_changed")
-	case !maps.Equal(before.assignments, after.assignments) || before.SplitLeftovers != after.SplitLeftovers:
+	case !maps.Equal(before.assignments, after.assignments):
 		count("assignments_changed")
 	default:
 		count("same_decision")

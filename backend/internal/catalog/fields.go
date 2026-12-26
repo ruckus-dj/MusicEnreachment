@@ -15,15 +15,6 @@ func SourceFields(tags map[string][]string) map[string][]string {
 	return fields
 }
 
-// AcceptedSourceFields retains the original projection for publication confidence.
-func AcceptedSourceFields(tags map[string][]string) map[string][]string {
-	fields := observedFields(tags)
-	if !HasUsableText(fields["album_artist"]) {
-		fields["album_artist"] = append(fields["album_artist"], fields["artist"]...)
-	}
-	return fields
-}
-
 func observedFields(tags map[string][]string) map[string][]string {
 	fields := make(map[string][]string)
 	keys := make([]string, 0, len(tags))
@@ -36,6 +27,8 @@ func observedFields(tags map[string][]string) map[string][]string {
 		canonical := strings.ToUpper(strings.TrimSpace(key))
 		var target string
 		switch canonical {
+		case "DATE", "YEAR":
+			target = "date"
 		case "ALBUM":
 			target = "album"
 		case "TITLE", "TRACKTITLE":
@@ -62,13 +55,4 @@ func observedFields(tags map[string][]string) map[string][]string {
 		fields[target] = append(fields[target], values...)
 	}
 	return fields
-}
-
-func HasUsableText(values []string) bool {
-	for _, value := range values {
-		if textnorm.HasNonWhitespaceRune(value) {
-			return true
-		}
-	}
-	return false
 }

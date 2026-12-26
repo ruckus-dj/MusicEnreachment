@@ -58,6 +58,8 @@ type IncomingGroupingMemberLocation struct {
 // technical payloads are retained for later consumers; grouping itself uses only
 // captured tags and current inventory identity.
 type IncomingGroupingCapture struct {
+	Identification domain.MusicBrainzIDs `bun:"-" json:"-"`
+	AcoustIDScores map[string]float64    `bun:"-" json:"-"`
 	// WorkID falls back to the physical location until analysis is scheduled.
 	WorkID uuid.UUID
 	// VariantID comes from the current successful SHA step. MediaVariantID
@@ -924,12 +926,4 @@ func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]Incomi
 		})
 	}
 	return groups, nil
-}
-
-func insertIncomingGroupingGroup(ctx context.Context, tx bun.Tx, group IncomingGroupingGroup) error {
-	rows, err := prepareIncomingGroupingRows([]IncomingGroupingGroup{group})
-	if err != nil {
-		return err
-	}
-	return rows.insert(ctx, tx)
 }

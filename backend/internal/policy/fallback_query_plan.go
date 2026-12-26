@@ -4,15 +4,36 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
 )
 
 const TypedFallbackQueryPlanVersion = 2
+
+// ArtistCatalogStage is a composite discovery step on the MusicBrainz queue.
+// It has no single provider request or shared response cache key.
+const ArtistCatalogStage = "artist_catalog"
+
+type ArtistCatalogEvidence struct {
+	Key          string                                `json:"key"`
+	Digest       string                                `json:"digest"`
+	Reason       string                                `json:"reason,omitempty"`
+	Dependencies *domain.MatchingCanonicalDependencies `json:"dependencies,omitempty"`
+	Recovery     *RecoveryDiscovery                    `json:"recovery,omitempty"`
+}
+
+type RecoveryDiscovery struct {
+	Version   int               `json:"version"`
+	Receipts  []RecoveryReceipt `json:"receipts"`
+	Shortlist []string          `json:"shortlist"`
+	Truncated bool              `json:"truncated,omitempty"`
+}
 
 // TypedFallbackQueryPlan is an immutable, finite sequence of typed provider
 // searches. It is shared by planning and persistence so durable plans do not
@@ -37,7 +58,7 @@ func ProviderKindForFallbackStage(stageKind string) (providerKind, cachePrefix s
 		return "provider_release_lookup", "release-lookup", true
 	case "album", "artist_releases":
 		return "provider_release_search", "release-search", true
-	case "isrc", "track":
+	case "recording_id", "isrc", "track":
 		return "provider_recording_search", "recording-search", true
 	default:
 		return "", "", false
@@ -127,18 +148,42 @@ func boostedEditionQuery(query string, hints []string) string {
 // PlanFallbackQueries is the common edition-first plan. The bool selects
 // artist acquisition only for groups lacking both release ID and album.
 func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan, bool) {
+	return PlanIdentifiedQueries(tagSets, nil)
+}
+
+// PlanIdentifiedQueries extends the original text route with exact hints.
+func PlanIdentifiedQueries(tagSets []map[string][]string, members []domain.CatalogMember) (TypedFallbackQueryPlan, bool) {
 	id, titles := editionIdentity(tagSets)
 	plan := TypedFallbackQueryPlan{SchemaVersion: TypedFallbackQueryPlanVersion, Stages: make([]TypedFallbackQueryStage, 0, 5)}
-	if id == "" && len(titles) == 0 && len(artistQueryTerms(tagSets)) != 0 {
-		return plan, true
+	var releases, recordings []string
+	for _, member := range members {
+		releases = append(releases, member.Identification.Releases...)
+		recordings = append(recordings, member.Identification.Recordings...)
 	}
 	add := func(kind, query string) {
 		plan.Stages = append(plan.Stages, TypedFallbackQueryStage{Kind: kind, Query: query, Limit: 10})
 	}
 	if id != "" {
-		add("release_id", id)
+		releases = append(releases, id)
 	}
-	var byArtist string
+	slices.Sort(releases)
+	for _, release := range slices.Compact(releases) {
+		add("release_id", release)
+	}
+	slices.Sort(recordings)
+	for _, recording := range slices.Compact(recordings) {
+		add("recording_id", recordingIDQuery(recording))
+	}
+	var byArtist, catalogQuery string
+	if id == "" && len(titles) == 0 {
+		if artists := artistQueryTerms(tagSets); len(artists) != 0 {
+			if len(plan.Stages) == 0 {
+				return plan, true
+			}
+			byArtist = fallbackFieldQuery("artistname", artists)
+			catalogQuery = fallbackFieldQuery("artist", artists)
+		}
+	}
 	if len(titles) != 0 {
 		album, artist := editionQueries(titles, tagSets)
 		byArtist = artist
@@ -184,6 +229,9 @@ func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan,
 	if byArtist != "" && len(byArtist) <= 2048 {
 		add("artist_releases", byArtist)
 	}
+	if catalogQuery != "" {
+		add(ArtistCatalogStage, catalogQuery)
+	}
 	return plan, false
 }
 
@@ -191,6 +239,10 @@ func PlanFallbackQueries(tagSets []map[string][]string) (TypedFallbackQueryPlan,
 // ten hits on them or treat a missing release list as a valid empty response.
 func recordingEditionQuery(query string) string {
 	return "(" + query + ") AND reid:*"
+}
+
+func recordingIDQuery(id string) string {
+	return recordingEditionQuery(`rid:"` + id + `"`)
 }
 
 func fallbackTagValues(tags map[string][]string, aliases ...string) ([]string, bool) {
@@ -248,20 +300,31 @@ func CanonicalFallbackQueryPlan(raw json.RawMessage) (json.RawMessage, error) {
 	if err := decoder.Decode(&plan); err != nil {
 		return nil, fmt.Errorf("decode fallback query plan: %w", err)
 	}
-	ordering := map[string]int{"release_id": 0, "album": 1, "isrc": 2, "track": 3, "artist_releases": 4}
-	if plan.SchemaVersion != TypedFallbackQueryPlanVersion || len(plan.Stages) > len(ordering) {
+	ordering := map[string]int{"release_id": 0, "recording_id": 1, "album": 2, "isrc": 3, "track": 4, "artist_releases": 5, ArtistCatalogStage: 6}
+	if plan.SchemaVersion != TypedFallbackQueryPlanVersion {
 		return nil, fmt.Errorf("fallback query plan version or stage count is invalid")
 	}
 	previous := -1
-	for _, stage := range plan.Stages {
+	for i, stage := range plan.Stages {
 		order, ok := ordering[stage.Kind]
-		if stage.Kind == "release_id" {
-			id, err := uuid.Parse(stage.Query)
-			if err != nil || id == uuid.Nil || id.String() != stage.Query {
-				return nil, fmt.Errorf("invalid release identity")
+		if stage.Kind == ArtistCatalogStage && (i == 0 || ordering[plan.Stages[0].Kind] > 1) {
+			return nil, fmt.Errorf("artist catalog extension requires identification")
+		}
+		exact := stage.Kind == "release_id" || stage.Kind == "recording_id"
+		if exact {
+			key := stage.Query
+			if stage.Kind == "recording_id" {
+				key = strings.TrimSuffix(strings.TrimPrefix(key, `(rid:"`), `") AND reid:*`)
+				if recordingIDQuery(key) != stage.Query {
+					return nil, fmt.Errorf("invalid recording query")
+				}
+			}
+			id, err := uuid.Parse(key)
+			if err != nil || id == uuid.Nil || id.String() != key {
+				return nil, fmt.Errorf("invalid catalog identity")
 			}
 		}
-		if !ok || order <= previous ||
+		if !ok || order < previous || order == previous && (!exact || plan.Stages[i-1].Query >= stage.Query) ||
 			strings.TrimSpace(stage.Query) == "" || stage.Offset != 0 || stage.Limit != 10 {
 			return nil, fmt.Errorf("fallback query plan stage is invalid")
 		}

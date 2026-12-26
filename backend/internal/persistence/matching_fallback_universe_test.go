@@ -5,9 +5,33 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
+
+func TestArtistCatalogOutageRequiresExactExhaustedExecution(t *testing.T) {
+	start := time.UnixMicro(123456)
+	// Only the provider's classified unavailable error (including HTTP 503)
+	// writes this marker. Exhausting attempts alone is insufficient.
+	job := artistCatalogJob{State: "discarded", Attempt: 3, MaxAttempts: 3, AttemptedAt: &start}
+	if job.exhaustedOutage(1) {
+		t.Fatal("unclassified failure triggered Local")
+	}
+	job.Outage = json.RawMessage(`{"attempt":3,"started_us":123456,"operation_attempt":1}`)
+	if !job.exhaustedOutage(1) || job.exhaustedOutage(2) {
+		t.Fatal("outage must be scoped to the failed parent attempt")
+	}
+	job.State = "cancelled"
+	if job.exhaustedOutage(1) {
+		t.Fatal("cancelled catalog delivery triggered Local")
+	}
+	job.State = "discarded"
+	start = start.Add(time.Microsecond)
+	if job.exhaustedOutage(1) {
+		t.Fatal("reused attempt number inherited an old outage")
+	}
+}
 
 func testMatchingFallbackReleaseLookupStageProjectsDirectOutcome(t *testing.T) {
 	const id = "10000000-0000-4000-8000-000000000001"

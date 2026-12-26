@@ -174,7 +174,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err != nil {
 			return fmt.Errorf("automatic artist matching admission: read target activity: %w", err)
 		}
-		if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
+		if err := requireCurrentMatchingMembers(activity, false); err != nil {
 			return fmt.Errorf("automatic artist matching admission: %w", err)
 		}
 		// The admission fence binds the exact active-ready subset. The raw group
@@ -187,7 +187,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err != nil {
 			return err
 		}
-		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
+		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(ctx, tx, true,
 			capture, grouping.Revision, pairThreshold,
 		)
 		if err != nil {
@@ -204,7 +204,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if err := json.Unmarshal(descriptor, &request); err != nil {
 			return fmt.Errorf("automatic artist matching admission: decode artist query: %w", err)
 		}
-		if expected := policy.PlanArtistQuery(tagSets); expected == "" || expected != request.Query {
+		_, artist := policy.PlanIdentifiedQueries(tagSets, metadataCapture)
+		if expected := policy.PlanArtistQuery(tagSets); !artist || expected == "" || expected != request.Query {
 			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w", ErrIncomingMatchConflict)
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadataCapture)

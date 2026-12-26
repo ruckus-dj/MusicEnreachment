@@ -67,6 +67,8 @@ func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx 
 	return start, nil
 }
 
+var errArtistIdentificationChanged = fmt.Errorf("identified editions require a new search: %w", ErrIncomingMatchConflict)
+
 // readCurrentArtistCalculationInputTx is the write-fence counterpart of the
 // start read. The caller must take any output admission gate first and keep
 // this read's locks through the write. It must not lock evaluation rows first.
@@ -87,6 +89,15 @@ func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, groupID u
 	input, err := readCurrentMatchingCalculationTarget(ctx, tx, groupID, lock)
 	if err != nil {
 		return input, err
+	}
+	// A late identification (for example after an explicit refresh) changes
+	// the route. An artist-only delivery cannot authorize this smaller set.
+	if lock {
+		for _, capture := range input.Captures {
+			if len(capture.Identification.Recordings)+len(capture.Identification.Releases) != 0 {
+				return input, errArtistIdentificationChanged
+			}
+		}
 	}
 	err = readCurrentArtistCalculationGraph(ctx, tx, &input, releaseIDs, lock)
 	return input, err
@@ -194,11 +205,11 @@ func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtis
 	if err != nil {
 		return err
 	}
-	if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
+	if err := requireCurrentMatchingMembers(activity, allowManual); err != nil {
 		return err
 	}
 	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady))
-	return readCurrentArtistTargetCaptures(ctx, tx, input, activity.ActiveReady, activity.ActiveLocations)
+	return readCurrentArtistTargetCaptures(ctx, tx, input, activity.ActiveReady, activity.ActiveLocations, lock)
 }
 
 func readCurrentArtistTargetCaptures(
@@ -207,6 +218,7 @@ func readCurrentArtistTargetCaptures(
 	input *CurrentArtistCalculationInput,
 	memberIDs []domain.MediaVariantID,
 	locations []IncomingGroupingMemberLocation,
+	lockInputs bool,
 ) error {
 	members := make(map[domain.MediaVariantID]struct{}, len(memberIDs))
 	for _, id := range memberIDs {
@@ -227,6 +239,9 @@ func readCurrentArtistTargetCaptures(
 	}
 	captures, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locationIDs)
 	if err != nil {
+		return err
+	}
+	if err := loadMatchingIdentification(ctx, tx, captures, lockInputs); err != nil {
 		return err
 	}
 	return projectArtistTargetCaptures(input, memberIDs, locations, captures)

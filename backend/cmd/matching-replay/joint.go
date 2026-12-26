@@ -181,9 +181,6 @@ func (r *combinedReport) recordJoint(
 	}
 	r.Joint.Groups++
 	r.Joint.Files += len(stage.Assignments)
-	if !selected.FullEdition || stage.SplitLeftovers {
-		r.Joint.Partial++
-	}
 	if tied {
 		r.Joint.EqualScore++
 	}
@@ -201,6 +198,9 @@ func (r *combinedReport) recordJoint(
 	for _, snapshot := range snapshots {
 		if snapshot.Releases[0].ProviderKey != selected.ReleaseID {
 			continue
+		}
+		if len(stage.Assignments) != len(input.Tags) || !coversEdition(stage, snapshot) {
+			r.Joint.Partial++
 		}
 		audit, err := auditEdition(input, snapshot.Releases[0], stage.Assignments, edges)
 		if err != nil {
@@ -294,4 +294,12 @@ func (a editionAudit) recordingReleases(input persistence.RecoveryDiagnosticInpu
 			break
 		}
 	}
+}
+
+func coversEdition(stage service.MatchingLayoutStage, snapshot persistence.ProviderMatchingSnapshot) bool {
+	seen := make(map[string]bool)
+	for _, id := range stage.Decision.Choices {
+		seen[id] = true
+	}
+	return len(seen) == len(snapshot.Releases[0].Tracks)
 }

@@ -52,13 +52,15 @@ func appendCurrentFallbackPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID,
 }
 
 type currentFallbackGeneration struct {
-	Committed int64 `bun:"committed_current_artist_order"`
-	Owned     bool  `bun:"owned"`
+	Committed      int64 `bun:"committed_current_artist_order"`
+	Owned          bool  `bun:"owned"`
+	CurrentRequest bool  `bun:"current_request"`
 }
 
 func lockCurrentFallbackGeneration(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID) (currentFallbackGeneration, error) {
 	var generation currentFallbackGeneration
 	err := tx.NewRaw(`SELECT generation.committed_current_artist_order,
+		COALESCE(generation.requested_generation=target.reconciliation_generation,false) AS current_request,
 		COALESCE(generation.current_run_id=target.run_id AND generation.high_water=target.target_generation,false) AS owned
 		FROM incoming_matching_generation generation JOIN matching_run_target target ON target.group_id=generation.group_id
 		WHERE target.run_id=? AND target.group_id=? FOR UPDATE OF generation`, runID, groupID).Scan(ctx, &generation)
@@ -72,7 +74,7 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 	delivery CurrentFallbackCalculationDelivery, start CurrentFallbackCalculationStart, child MatchingProviderRequest,
 ) (bool, error) {
 	if client == nil || start.Order < 1 || start.Revision != delivery.Revision || start.Exhausted || start.NextStage == nil ||
-		len(start.Stages) != 1 || child.Operation == nil {
+		len(start.Stages) != 1 || (child.Operation == nil) != (start.NextStage.Kind == policy.ArtistCatalogStage) {
 		return false, errors.New("advance current fallback search: invalid nonterminal input")
 	}
 	changed := false
@@ -108,17 +110,34 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		stage := live.Stages[0]
 		index := stage.Index + 1
 		source := live.Target.Projection.Source
-		if live.NextStage == nil || *live.NextStage != *start.NextStage || !currentFallbackProviderMatches(child, source) {
+		if live.NextStage == nil || *live.NextStage != *start.NextStage {
 			return errors.New("next current fallback request has mismatched source or stage")
 		}
-		if err := validateFallbackProviderInput(*live.NextStage, child.Operation); err != nil {
-			return err
-		}
-		if err := repository.createCurrentFallbackDependency(ctx, tx, client, runID, child); err != nil {
-			return err
-		}
-		if err := registerFallbackRequest(ctx, tx, runID, index, "search", source.ID, source.ConfigurationIdentity, child.Operation); err != nil {
-			return err
+		selection := currentFallbackSelection{StageIndex: &index}
+		if live.NextStage.Kind == policy.ArtistCatalogStage {
+			inserted, err := client.InsertTx(ctx, tx.Tx, FallbackArtistCatalogArgs{RunID: runID}, MusicBrainzFetchOpts(source.Endpoint, &river.InsertOpts{MaxAttempts: 3}))
+			if err != nil {
+				return err
+			}
+			if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
+				return errors.New("missing artist catalog delivery")
+			}
+			selection.ArtistJobID = inserted.Job.ID
+			selection.ArtistOperationAttempt = delivery.Attempt
+			selection.ArtistTarget = live.Target.Witness.TargetSHA256
+		} else {
+			if !currentFallbackProviderMatches(child, source) {
+				return errors.New("next current fallback request has mismatched source")
+			}
+			if err := validateFallbackProviderInput(*live.NextStage, child.Operation); err != nil {
+				return err
+			}
+			if err := repository.createCurrentFallbackDependency(ctx, tx, client, runID, child); err != nil {
+				return err
+			}
+			if err := registerFallbackRequest(ctx, tx, runID, index, "search", source.ID, source.ConfigurationIdentity, child.Operation); err != nil {
+				return err
+			}
 		}
 		if err := recordCurrentMatchingRecordingUse(ctx, tx, runID, source, currentMatchingRecordingUse{
 			phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index, ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
@@ -129,7 +148,7 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		next := parkCurrentFallbackDelivery(runID, now)
 		next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
 			return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait,
-				currentFallbackSelection{StageIndex: &index}, nil)
+				selection, nil)
 		}
 		err = owner.transition(ctx, tx, client, next, now)
 		changed = err == nil
@@ -230,6 +249,49 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
 			return err
 		}
+		if missing.Search && selection.ArtistJobID != 0 && selection.StageIndex != nil && *selection.StageIndex == missing.StageIndex {
+			if plan.Stages[missing.StageIndex].Kind != policy.ArtistCatalogStage || selection.ArtistTarget != target.Witness.TargetSHA256 ||
+				selection.ArtistOperationAttempt != delivery.Attempt {
+				return ErrCurrentFallbackScopeChanged
+			}
+			var job artistCatalogJob
+			err := tx.NewRaw(`SELECT state,attempt,max_attempts,attempted_at,
+				CASE WHEN NOT jsonb_exists(metadata,'cancel_attempted_at') THEN metadata->'artist_catalog_outage' END AS outage
+				FROM river_job WHERE id=? AND kind=? AND queue=? AND args=jsonb_build_object('run_id',?::text) FOR UPDATE`,
+				selection.ArtistJobID, (FallbackArtistCatalogArgs{}).Kind(), MusicBrainzFetchQueue, runID).Scan(ctx, &job)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if job.exhaustedOutage(delivery.Attempt) {
+				// Transfer the exact failed execution to run-owned evidence before
+				// River can prune the job. Consume the wake and request Local atomically.
+				next := currentArtistTransition{
+					state: "failed", failure: "MusicBrainz is temporarily unavailable. Artist catalog retrieval failed.",
+					facts: deliverydiagnostic.Facts{Reason: "provider_unavailable", Role: deliverydiagnostic.RoleProviderResponse,
+						RetryCondition: deliverydiagnostic.RetryProviderAvailable, NextStep: deliverydiagnostic.NextWait},
+					advanceCursor: func(ctx context.Context, tx bun.Tx) error {
+						return appendCurrentFallbackPhase(ctx, tx, runID, route, route.Phase, selection, map[string]any{
+							"reason": "provider_unavailable", "artist_job_id": selection.ArtistJobID,
+							"attempt": job.Attempt, "attempted_at": job.AttemptedAt,
+							"operation_attempt": delivery.Attempt, "execution_epoch": delivery.Claim.ExecutionEpoch,
+						})
+					},
+				}
+				if err := owner.transition(ctx, tx, client, next, time.Now().UTC()); err != nil {
+					return err
+				}
+				changed = true
+				if generation.CurrentRequest {
+					return requestMatchingOutageFallback(ctx, tx, runID, route.GroupID)
+				}
+				return nil
+			}
+			switch job.State {
+			case "available", "scheduled", "running", "retryable", "pending":
+			default:
+				return CurrentFallbackProviderFailure{}
+			}
+		}
 		now := time.Now().UTC()
 		out, err := repository.admitCurrentFallbackLookups(ctx, tx, client, &owner.operation, source, plan, missing, children)
 		if err != nil {
@@ -324,6 +386,9 @@ func (repository *SetupManagerRepository) admitCurrentFallbackLookups(ctx contex
 	if missing.Search {
 		if missing.StageIndex < 0 || missing.StageIndex >= len(plan.Stages) {
 			return nil, errors.New("missing search is outside the current fallback plan")
+		}
+		if plan.Stages[missing.StageIndex].Kind == policy.ArtistCatalogStage {
+			return nil, nil
 		}
 		keys = append(keys, fallbackStageCacheKey(plan.Stages[missing.StageIndex]))
 	}

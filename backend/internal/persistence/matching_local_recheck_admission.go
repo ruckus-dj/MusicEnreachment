@@ -80,7 +80,7 @@ func readMatchingLocalRecheckIncumbentTx(ctx context.Context, tx bun.Tx, recheck
 	return incumbent, nil
 }
 
-// AutomaticLocalFallbackCommit is one calculated complete Local layout and the
+// AutomaticLocalFallbackCommit is one calculated Local layout and the
 // exact outage/generation evidence observed before calculation. LayoutTarget is
 // the frozen target used by the calculator; this transaction rechecks it against
 // current sources, threshold, corrections and catalog evidence instead of
@@ -106,7 +106,7 @@ type AutomaticLocalFallbackResult struct {
 	RecheckID      uuid.UUID
 }
 
-// ApplyAutomaticLocalFallback commits one complete automatic Local layout under
+// ApplyAutomaticLocalFallback commits one automatic Local layout under
 // output, source and catalog fences. It rechecks the frozen layout target, requires the exact
 // pending generation to still belong to the classified MusicBrainz outage, and
 // only then materializes assignments and the durable source veto. The observed
@@ -175,16 +175,12 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: read target activity: %w", err)
 		}
-		memberIDs := make([]domain.MediaVariantID, 0, len(intent.Assignments))
-		for _, assignment := range intent.Assignments {
-			memberIDs = append(memberIDs, assignment.FileMemberID)
-		}
-		if err := requireActiveIncomingMembers(activity, memberIDs); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: %w", err)
-		}
 		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, commit.GroupID, commit.LayoutTarget)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: recheck layout target: %w", err)
+		}
+		if err := requireAutomaticLocalFallbackActiveMembers(activity, matchingCaptureMembers(captures)); err != nil {
+			return fmt.Errorf("apply automatic Local fallback: %w", err)
 		}
 		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, commit.HeaderDigest, commit.ReleaseIDs, commit.LayoutDigest); err != nil {
 			return err
@@ -195,8 +191,13 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		}
 		if preview.GroupRevision != groupRevision || preview.AuthorityRevision != authorityRevision ||
 			preview.ProviderReleaseID != commit.ProviderReleaseID || preview.PreviewDigest == "" ||
-			len(preview.OmittedFileMemberIDs) != 0 || len(preview.Sources) != len(preview.Assignments) {
+			len(preview.Sources) != len(preview.Assignments)+len(preview.OmittedFileMemberIDs) {
 			return fmt.Errorf("apply automatic Local fallback: preview evidence changed: %w", ErrIncomingMatchConflict)
+		}
+		// Freeze only assigned sources for recheck and publication. The full
+		// target above remains the freshness witness and command identity.
+		if len(preview.OmittedFileMemberIDs) > 0 {
+			captures = assignedLocalCaptures(captures, intent.Assignments)
 		}
 		operationID := uuid.New()
 		decision := automaticLocalFallbackOperationSnapshot{
@@ -222,6 +223,11 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, decision, preview, captures, bindings)
 		if err != nil {
 			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
+		}
+		if len(preview.OmittedFileMemberIDs) > 0 {
+			if err := reserveMatchingRemainder(ctx, tx, commit.GroupID, preview.OmittedFileMemberIDs); err != nil {
+				return err
+			}
 		}
 		var due time.Time
 		if err := tx.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &due); err != nil {
@@ -260,6 +266,17 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		return AutomaticLocalFallbackResult{}, err
 	}
 	return result, nil
+}
+
+// Filter in place, retaining every location of each assigned member.
+func assignedLocalCaptures(captures []IncomingGroupingCapture, assignments []MatchingLocalAssignment) []IncomingGroupingCapture {
+	assigned := make(map[domain.MediaVariantID]bool, len(assignments))
+	for _, assignment := range assignments {
+		assigned[assignment.FileMemberID] = true
+	}
+	return slices.DeleteFunc(captures, func(c IncomingGroupingCapture) bool {
+		return c.VariantID == nil || !assigned[*c.VariantID]
+	})
 }
 
 func (commit AutomaticLocalFallbackCommit) validate() error {

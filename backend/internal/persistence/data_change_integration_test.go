@@ -1063,3 +1063,11 @@ func TestDataChangeInventoryGenerationOnlyIsNoOp(t *testing.T) {
 	}
 	listener.expectCommitted(t, db, libraryListChange())
 }
+
+func insertIncomingGroupingGroup(ctx context.Context, tx bun.Tx, group IncomingGroupingGroup) error {
+	rows, err := prepareIncomingGroupingRows([]IncomingGroupingGroup{group})
+	if err != nil {
+		return err
+	}
+	return rows.insert(ctx, tx)
+}

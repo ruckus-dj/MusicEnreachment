@@ -2,11 +2,13 @@ package jobs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
 type matchingLocalRecheckFetchRunner interface {
@@ -35,7 +37,11 @@ func (worker *MatchingLocalRecheckFetchWorker) Work(ctx context.Context, job *ri
 	if worker == nil || worker.runner == nil || job == nil {
 		return fmt.Errorf("local matching recheck provider fetch worker is unavailable")
 	}
-	return worker.runner.ExecuteMatchingLocalRecheckFetch(ctx, job.Args)
+	err := worker.runner.ExecuteMatchingLocalRecheckFetch(ctx, job.Args)
+	if errors.Is(err, service.ErrIdentificationPending) {
+		return snoozeDelivery(time.Minute, err)
+	}
+	return err
 }
 
 var _ river.Worker[persistence.MatchingLocalRecheckFetchArgs] = (*MatchingLocalRecheckFetchWorker)(nil)

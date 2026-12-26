@@ -553,6 +553,25 @@ func matchingRawObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
 	return value, true
 }
 
+func matchingScoringCredits(raw json.RawMessage, names map[string]string) []domain.ArtistCredit {
+	var values []struct {
+		Name, JoinPhrase string
+		Artist           struct{ ID, Name string }
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &values) != nil {
+		return nil
+	}
+	credits := make([]domain.ArtistCredit, 0, len(values))
+	for _, v := range values {
+		name := v.Artist.Name
+		if name == "" {
+			name = names[strings.ToLower(v.Artist.ID)]
+		}
+		credits = append(credits, domain.ArtistCredit{Name: v.Name, EmbeddedName: name, JoinPhrase: v.JoinPhrase})
+	}
+	return credits
+}
+
 // Only direct lookups can supply shared recording values. Embedded values
 // are position-specific and may supply missing evidence on that track.
 func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
@@ -581,6 +600,7 @@ func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entitie
 				hasProjection = false
 			}
 			track.RecordingTitle, track.RecordingArtists, track.RecordingLengthMS = "", nil, nil
+			track.ScoringCredits = nil
 			directArtistsPresent := false
 			if hasProjection {
 				track.RecordingTitle = projection.Name
@@ -589,6 +609,10 @@ func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entitie
 				}
 				track.RecordingArtists, directArtistsPresent = matchingRecordingArtistNames(projection.Fields, sourceArtistNames)
 				track.RecordingLengthMS = matchingRecordingLength(projection.Fields)
+				if directArtistsPresent {
+					fields, _ := matchingRawObject(projection.Fields)
+					track.ScoringCredits = matchingScoringCredits(fields["artist-credit"], sourceArtistNames)
+				}
 			}
 			if !embedded {
 				continue
@@ -610,6 +634,7 @@ func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entitie
 				track.TrackTitle = embeddedTitle
 			}
 			if normalized.ArtistCredit != nil {
+				track.ScoringCredits = matchingScoringCredits(*normalized.ArtistCredit, nil)
 				artists, _ := matchingArtistCreditNames(*normalized.ArtistCredit, sourceArtistNames)
 				if artists == nil {
 					artists = []string{}
@@ -623,6 +648,8 @@ func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entitie
 				track.TrackArtists = &artists
 			} else if embeddedArtistsPresent {
 				track.TrackArtists = &embeddedArtists
+				fields, _ := matchingRawObject(normalized.Recording)
+				track.ScoringCredits = matchingScoringCredits(fields["artist-credit"], nil)
 			} else {
 				track.TrackArtists = nil
 			}

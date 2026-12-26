@@ -426,7 +426,7 @@ func seedCurrentFallbackRetirement(t *testing.T) currentFallbackRetirementFixtur
 		JOIN incoming_match_evaluation evaluation ON evaluation.group_id=request.group_id
 			AND evaluation.evaluation_revision=request.evaluation_revision AND evaluation.target_run_id=request.parent_run_id
 		WHERE request.parent_run_id=? AND request.group_id=? AND request.schema_version=?
-			AND evaluation.result_kind=? AND evaluation.current_fallback_input->>'completion'='full_edition'`,
+			AND evaluation.result_kind=? AND evaluation.current_fallback_input->>'completion'='exhausted' AND evaluation.current_fallback_input->>'selected_stage_index' IS NOT NULL`,
 		f.runID, f.admission.GroupID, persistence.CurrentArtistApplySchemaVersion, persistence.MatchingFallbackCurrentResultKind).Scan(ctx, &childID); err != nil {
 		t.Fatalf("read current full-edition result and its schema-3 apply request: %v", err)
 	}

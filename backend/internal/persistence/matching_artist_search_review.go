@@ -175,7 +175,7 @@ func persistAutomaticArtistSearchReview(
 		return fmt.Errorf("encode review proposal: %w", err)
 	}
 	evidenceObject := map[string]any{
-		"evaluation_decision":    map[string]any{"version": 1, "group_id": target.GroupID, "outcome": "review", "selected_release": nil, "assignments": []any{}},
+		"evaluation_decision":    map[string]any{"version": MatchingDecisionVersion, "group_id": target.GroupID, "outcome": "review", "selected_release": nil, "assignments": []any{}},
 		"review_proposal":        json.RawMessage(reviewProposal),
 		"accepted_artist_search": map[string]any{"request_id": provenance.RequestID, "cache_key": provenance.CacheKey, "request": requestObject, "payload_sha256": provenance.PayloadSHA, "payload_base64": base64.StdEncoding.EncodeToString(payload)},
 	}

@@ -147,16 +147,13 @@ func wakeCurrentIncomingMatchingReconciliationWith(ctx context.Context, tx bun.I
 	return notifyIncomingMatchingOnCommit(ctx, tx)
 }
 
-// CurrentGroupHasActiveMembership reports whether the raw persisted group still
-// has any member whose canonical media identity is unlinked. A removed group and
-// an all-dormant group both report false; the caller distinguishes them through
-// the raw grouping projection before choosing the removal acknowledgement.
+// A partial apply leaves its exact remainder visible to manual review only.
 func (repository *SourceInventoryRepository) CurrentGroupHasActiveMembership(ctx context.Context, groupID uuid.UUID) (bool, error) {
 	activity, err := ReadIncomingMembershipActivity(ctx, repository.db, groupID)
 	if err != nil {
 		return false, err
 	}
-	return len(activity.ActiveMembers) > 0, nil
+	return len(activity.ActiveMembers) > 0 && !activity.ReviewOnly, nil
 }
 
 // ReadPendingCurrentRequests returns the current obligations, never a frozen
@@ -262,7 +259,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedCurrentGroup(ctx 
 
 // AcknowledgeRemovedActiveCurrentGroup acknowledges an observed request when a
 // fresh, locked grouping projection still contains the raw group but none of its
-// persisted membership remains active. It deliberately changes only the observed
+// persisted membership remains eligible for automatic matching. It deliberately changes only the observed
 // coalesced generation: the raw group and revision, publication album receipts,
 // and every queued matching run or disjoint target survive unchanged.
 func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGroup(ctx context.Context, groupID uuid.UUID, observedGeneration int64) (bool, error) {
@@ -300,7 +297,7 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 		if err != nil {
 			return fmt.Errorf("acknowledge removed active current incoming group: read membership activity: %w", err)
 		}
-		if len(activity.ActiveMembers) > 0 {
+		if len(activity.ActiveMembers) > 0 && !activity.ReviewOnly {
 			return nil
 		}
 		result, err := tx.NewRaw(`UPDATE incoming_matching_generation

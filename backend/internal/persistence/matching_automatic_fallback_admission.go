@@ -157,7 +157,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching admission: read target activity: %w", err)
 		}
-		if err := requireActiveIncomingMembers(activity, activity.ActiveReady); err != nil {
+		if err := requireCurrentMatchingMembers(activity, false); err != nil {
 			return fmt.Errorf("automatic fallback matching admission: %w", err)
 		}
 		// The admission fence binds the exact active-ready subset. The raw group
@@ -170,7 +170,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if err != nil {
 			return err
 		}
-		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(
+		layoutEvidence, readyCaptures, err := buildMatchingLayoutTargetEvidence(ctx, tx, true,
 			capture, grouping.Revision, pairThreshold,
 		)
 		if err != nil {
@@ -181,7 +181,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if err != nil {
 			return fmt.Errorf("automatic fallback matching captured tags are invalid: %w", err)
 		}
-		expectedPlan, artistBearing := policy.PlanFallbackQueries(tagSets)
+		expectedPlan, artistBearing := policy.PlanIdentifiedQueries(tagSets, metadata)
 		expectedRaw, err := json.Marshal(expectedPlan)
 		if err != nil {
 			return err

@@ -77,8 +77,12 @@ func TestAutomaticLocalFallbackTargetMembersCollapsesLocations(t *testing.T) {
 		{VariantID: &member, LocationID: uuid.New()},
 		{VariantID: &domain.MediaVariantID{2}, LocationID: uuid.New()},
 	}
-	members := automaticLocalFallbackTargetMembers(captures)
+	members := matchingCaptureMembers(captures)
 	if len(members) != 2 || members[0] != member {
 		t.Fatalf("target members = %v, want the first member once and one other", members)
+	}
+	held := assignedLocalCaptures(captures, []MatchingLocalAssignment{{FileMemberID: member}})
+	if len(held) != 2 || *held[0].VariantID != member || *held[1].VariantID != member {
+		t.Fatalf("Local recheck should hold both assigned locations only, got %v", held)
 	}
 }

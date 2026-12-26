@@ -38,6 +38,30 @@ func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(
 	if first.Artists[0].Query != want {
 		t.Fatalf("query = %q, want %q", first.Artists[0].Query, want)
 	}
+
+	// Identification and artist text contribute to one durable plan even
+	// when no album tag is available.
+	a, b := uuid.UUID{1}.String(), uuid.UUID{2}.String()
+	snapshot.Groups[0].MemberCaptures[domain.MediaMember(memberID)][0].Identification = domain.MusicBrainzIDs{
+		Recordings: []string{b, a, b}, Releases: []string{a, a},
+	}
+	identified, err := PlanIncomingMatchingReconcile(snapshot)
+	if err != nil || len(identified.Artists) != 0 || len(identified.Fallbacks) != 1 {
+		t.Fatalf("identified group: %+v, %v", identified, err)
+	}
+	plan := identified.Fallbacks[0].Plan
+	if len(plan.Stages) != 5 || plan.Stages[0].Kind != "release_id" || plan.Stages[0].Query != a ||
+		plan.Stages[1].Query != `(rid:"`+a+`") AND reid:*` || plan.Stages[2].Query != `(rid:"`+b+`") AND reid:*` ||
+		plan.Stages[3].Kind != "artist_releases" || plan.Stages[4].Kind != policy.ArtistCatalogStage || plan.Stages[4].Query != want {
+		t.Fatalf("incomplete or duplicated identified plan: %+v", plan)
+	}
+	raw, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.CanonicalFallbackQueryPlan(raw); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestPlanIncomingMatchingReconcileFallsBackWhenAlbumArtistUnusable(t *testing.T) {

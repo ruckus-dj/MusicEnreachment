@@ -143,6 +143,9 @@ func readHistoricalArtistDiagnosticInput(
 	if err != nil {
 		return input, err
 	}
+	if err := loadMatchingIdentification(ctx, tx, captures, false); err != nil {
+		return input, err
+	}
 	work := make(map[uuid.UUID]uuid.UUID, len(captures))
 	for _, capture := range captures {
 		work[capture.LocationID] = capture.WorkID

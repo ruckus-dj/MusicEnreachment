@@ -47,7 +47,7 @@ func matchingApplyEvidence(t *testing.T, fixture *incomingMatchFixture, trackID 
 			Position        int                   `json:"position"`
 		} `json:"assignments"`
 	}{
-		Version: 1, GroupID: fixture.group.ID, Outcome: "unique",
+		Version: persistence.MatchingDecisionVersion, GroupID: fixture.group.ID, Outcome: "unique",
 		SelectedRelease: struct {
 			ProviderReleaseID  uuid.UUID `json:"provider_release_id"`
 			ProviderReleaseKey string    `json:"provider_release_key"`
