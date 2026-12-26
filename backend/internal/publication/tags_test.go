@@ -3,6 +3,7 @@ package publication
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -72,21 +73,23 @@ func TestProjectTagsArtistIdentityControlsOrderedValueCollisions(t *testing.T) {
 		t.Errorf("disambiguated album artists = %#v, want %#v", resolved.Tags["ALBUMARTISTS"], want)
 	}
 
-	unresolved, err := ProjectTags(TagProjectionInput{
+	partial, err := ProjectTags(TagProjectionInput{
 		Release: ReleaseTags{Title: "Album", Artist: []librarymetadata.ArtistCredit{
-			{ArtistID: "artist-a", ArtistName: "Same", Disambiguation: "first", MBID: ptrString("mbid-a")},
-			{ArtistID: "artist-b", ArtistName: "Same", Disambiguation: "second"},
+			{ArtistID: "artist-a", ArtistName: "Same", CreditName: "One", JoinPhrase: " & ", Disambiguation: "first", MBID: ptrString("mbid-a")},
+			{ArtistID: "artist-b", ArtistName: "Same", CreditName: "Two", Disambiguation: "second"},
 		}},
-		Position: PositionTags{Title: "Song", Artist: []librarymetadata.ArtistCredit{{ArtistID: "track-artist", ArtistName: "Track Artist"}}},
+		Position: PositionTags{Title: "Song", Artist: []librarymetadata.ArtistCredit{{ArtistName: "Track Artist", MBID: ptrString("mbid-track")}}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := unresolved.Tags["ALBUMARTISTS"]; got == nil || len(got) != 0 {
-		t.Errorf("incomplete artist MBIDs emitted ordered names: %#v", got)
-	}
-	if got := unresolved.Tags["MUSICBRAINZ_ALBUMARTISTID"]; got == nil || len(got) != 0 {
-		t.Errorf("incomplete artist MBIDs emitted IDs: %#v", got)
+	for key, want := range map[string][]string{
+		"ALBUMARTIST": {"One & Two"}, "ALBUMARTISTS": {"Same (first)", "Same (second)"},
+		"MUSICBRAINZ_ALBUMARTISTID": {}, "MUSICBRAINZ_ARTISTID": {"mbid-track"},
+	} {
+		if !reflect.DeepEqual(partial.Tags[key], want) {
+			t.Errorf("%s = %#v, want %#v", key, partial.Tags[key], want)
+		}
 	}
 
 	sortCollision, err := ProjectTags(TagProjectionInput{
@@ -123,17 +126,20 @@ func TestProjectTagsUsesDistinctRecordingAndReleaseTrackIDs(t *testing.T) {
 
 func TestProjectTagsExplicitEmptyFalseCompilationAndPartialArtistIDs(t *testing.T) {
 	falseValue := false
-	a, b := uuid.NewString(), uuid.NewString()
+	a, b, albumArtist := uuid.NewString(), uuid.NewString(), uuid.NewString()
+	release, recording := uuid.New(), uuid.New()
 	result, err := ProjectTags(TagProjectionInput{
 		Release: ReleaseTags{
-			Title: "Album", Artist: []librarymetadata.ArtistCredit{{ArtistName: "Artist"}}, Compilation: &falseValue,
+			ID: &release, Title: "Album", Artist: []librarymetadata.ArtistCredit{{ArtistName: "Artist", MBID: &albumArtist}}, Compilation: &falseValue,
 			Desired: &librarymetadata.Envelope{Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopeRelease, Desired: map[string]librarymetadata.FieldValue{
 				"genre":       librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false),
 				"compilation": librarymetadata.ManualFieldValue(librarymetadata.StateValue, falseValue, true),
 			}},
 		},
-		Position: PositionTags{Title: "Song", Artist: []librarymetadata.ArtistCredit{
-			{ArtistName: "A", MBID: &a}, {ArtistName: "B", MBID: nil}, {ArtistName: "C", MBID: &b},
+		Position: PositionTags{Title: "Song", RecordingID: &recording, Artist: []librarymetadata.ArtistCredit{
+			{ArtistName: "C", CreditName: "The C", JoinPhrase: " feat. ", MBID: &a},
+			{ArtistName: "B", CreditName: "Bee", JoinPhrase: " & "},
+			{ArtistName: "A", CreditName: "A", MBID: &b},
 		}},
 	})
 	if err != nil {
@@ -145,11 +151,21 @@ func TestProjectTagsExplicitEmptyFalseCompilationAndPartialArtistIDs(t *testing.
 	if got := result.Tags["COMPILATION"]; !reflect.DeepEqual(got, []string{"0"}) {
 		t.Fatalf("false compilation = %#v", got)
 	}
-	if got, exists := result.Tags["MUSICBRAINZ_ARTISTID"]; !exists || got == nil || len(got) != 0 {
-		t.Fatalf("partial IDs did not explicitly clear the ID footprint: %#v", result.Tags["MUSICBRAINZ_ARTISTID"])
+	for key, want := range map[string][]string{
+		"ARTIST": {"The C feat. Bee & A"}, "ARTISTS": {"C", "B", "A"},
+		"MUSICBRAINZ_ARTISTID": {}, "MUSICBRAINZ_ALBUMARTISTID": {albumArtist},
+		"MUSICBRAINZ_ALBUMID": {release.String()}, "MUSICBRAINZ_TRACKID": {recording.String()},
+	} {
+		if !reflect.DeepEqual(result.Tags[key], want) {
+			t.Errorf("%s = %#v, want %#v", key, result.Tags[key], want)
+		}
 	}
-	if result.Fields["artist_credit.mbids"].Status != "unsupported" {
-		t.Fatalf("missing MBID status = %#v", result.Fields["artist_credit.mbids"])
+	if got := result.Fields["artist_credit"]; got.Status != "represented" {
+		t.Errorf("artist credit = %#v, want represented", got)
+	}
+	ids := result.Fields["artist_credit.mbids"]
+	if ids.Status != "unsupported" || !strings.Contains(ids.Reason, "MUSICBRAINZ_ARTISTID") || !slices.Contains(result.Notices, ids.Reason) {
+		t.Errorf("missing partial ID diagnostic: %#v, notices %v", ids, result.Notices)
 	}
 }
 

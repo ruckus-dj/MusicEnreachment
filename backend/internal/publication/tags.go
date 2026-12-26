@@ -252,11 +252,11 @@ func setCredits(tags map[string][]string, fields map[string]TagFieldResult, name
 		fields[name] = TagFieldResult{Status: "unsupported", Reason: "artist names remain ambiguous after disambiguation; ordered artist tags were omitted"}
 		notices = append(notices, "artist names remain ambiguous after disambiguation; ordered artist tags were omitted")
 	} else if !completeIDs {
-		tags[listKey] = []string{}
+		tags[listKey] = individual
 		tags[mbidKey] = []string{}
-		fields[name] = TagFieldResult{Status: "unsupported", Reason: "artist MBIDs are incomplete; ordered artist tags were omitted"}
-		fields[name+".mbids"] = TagFieldResult{Status: "unsupported", Reason: "artist MBIDs are incomplete; ordered per-artist alignment cannot be represented"}
-		notices = append(notices, "artist MBIDs are incomplete; ordered artist tags were omitted")
+		reason := "artist MBIDs are incomplete; " + mbidKey + " was omitted"
+		fields[name+".mbids"] = TagFieldResult{Status: "unsupported", Reason: reason}
+		notices = append(notices, reason)
 	} else {
 		tags[listKey] = individual
 		tags[mbidKey] = ids
