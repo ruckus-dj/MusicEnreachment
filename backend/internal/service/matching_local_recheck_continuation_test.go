@@ -337,6 +337,19 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		if err != nil || result.Status != MatchingLayoutRecheckRetained || len(result.MusicBrainz.Assignments) != 2 {
 			t.Fatalf("a partial candidate must keep Local without retrying: %+v, %v", result, err)
 		}
+		repo := &localContinuationRepository{target: persistence.MatchingLocalRecheckTarget{
+			Published: true, MusicBrainzPreferred: true, Local: input.CurrentLocal, Captures: input.Captures,
+			Assignments: input.CurrentLocalAssignments, Threshold: input.Threshold,
+		}}
+		input.MusicBrainz.Evidence = []persistence.MatchingProviderLayoutEvidence{{ProviderSourceID: uuid.New()}}
+		service := NewMatchingLocalRecheckService(repo, nil)
+		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil {
+			t.Fatal(err)
+		}
+		if repo.candidate == nil || *repo.candidate.ProviderReleaseID != split.ID ||
+			!slices.Equal(repo.candidate.Assignments, result.MusicBrainz.Assignments) {
+			t.Fatalf("lost partial review candidate: %+v", repo.candidate)
+		}
 	})
 }
 
@@ -346,13 +359,15 @@ type localContinuationRepository struct {
 	handoff   persistence.MatchingLocalRecheckHandoff
 	postponed bool
 	retained  bool
+	candidate *persistence.MatchingLayoutDecision
 }
 
-func (repo *localContinuationRepository) RetainMatchingLocalAssignment(_ context.Context, expected persistence.MatchingLocalRecheckTarget, evidence []persistence.MatchingProviderLayoutEvidence) error {
+func (repo *localContinuationRepository) RetainMatchingLocalAssignment(_ context.Context, expected persistence.MatchingLocalRecheckTarget, evidence []persistence.MatchingProviderLayoutEvidence, _ string) error {
 	if expected.ID != repo.target.ID || !expected.Next.Equal(repo.target.Next) || len(evidence) == 0 {
 		return errors.New("retention did not use exact target and evidence")
 	}
 	repo.retained = true
+	repo.candidate = expected.ReviewCandidate
 	return nil
 }
 

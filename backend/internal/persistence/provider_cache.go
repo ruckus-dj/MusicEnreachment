@@ -25,9 +25,14 @@ import (
 )
 
 type ProviderCacheRepository struct {
-	db             bun.IDB
-	libraryArtwork RiverInserter
-	projections    *coordination.Coordinator
+	db                bun.IDB
+	libraryArtwork    RiverInserter
+	projections       *coordination.Coordinator
+	publicationScorer PublicationMatchingScorer
+}
+
+func (repository *ProviderCacheRepository) SetPublicationMatchingScorer(scorer PublicationMatchingScorer) {
+	repository.publicationScorer = scorer
 }
 
 func (repository *ProviderCacheRepository) WithLibraryArtworkJobs(client RiverInserter) *ProviderCacheRepository {
@@ -877,7 +882,7 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				return fmt.Errorf("apply successful provider response: save graph: %w", err)
 			}
 			if beforePublication != nil {
-				if err := finishMusicBrainzPublicationCapture(ctx, tx, ticket, source, accepted, beforePublication); err != nil {
+				if err := finishMusicBrainzPublicationCapture(ctx, tx, ticket, source, accepted, beforePublication, repository.publicationScorer); err != nil {
 					return fmt.Errorf("apply successful provider response: capture publication after: %w", err)
 				}
 			}

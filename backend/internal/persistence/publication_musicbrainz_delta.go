@@ -56,8 +56,9 @@ func readPublicationMusicBrainzDeltaTx(ctx context.Context, tx bun.Tx, guard Pen
 // The caller must have validated the exact pending generation in this transaction.
 func readPublicationMusicBrainzDeltaForGeneration(ctx context.Context, tx bun.Tx, guard PendingPublicationUpdate) (*PublicationMusicBrainzDelta, error) {
 	var data []byte
-	err := tx.NewRaw(`SELECT provider_delta FROM publication_reconciliation_dirty_scope
-		WHERE output_epoch=? AND position_id=? AND scope=? AND generation<=?`,
+	err := tx.NewRaw(`SELECT d.provider_delta FROM publication_reconciliation_dirty_scope d
+		JOIN release_track r ON r.id=d.position_id JOIN local_release album ON album.id=r.release_id
+		WHERE d.output_epoch=? AND d.position_id=? AND d.scope=? AND d.generation<=? AND NOT (`+activeAlbumReviewSQL+`)`,
 		guard.OutputEpoch, guard.PositionID, musicbrainzMetadataReconciliationScope, guard.ObservedGeneration).Scan(ctx, &data)
 	if err == sql.ErrNoRows || (err == nil && len(data) == 0) {
 		return nil, nil

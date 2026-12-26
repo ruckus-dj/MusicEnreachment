@@ -80,21 +80,25 @@ func (repository *SetupManagerRepository) SetMetadataEdition(ctx context.Context
 			}
 			return nil
 		}
-		result, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
-			SELECT ?,NULLIF(?::uuid,?::uuid),p.id,b.provider_release_id,true,false
+		return pinMetadataEdition(ctx, tx, releaseID, positionID, providerReleaseID)
+	})
+}
+
+func pinMetadataEdition(ctx context.Context, tx bun.Tx, releaseID, positionID, providerReleaseID uuid.UUID) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
+		SELECT ?,NULLIF(?::uuid,?::uuid),p.id,b.provider_release_id,true,false
             FROM (`+boundEditionsSQL+`) b JOIN provider p ON p.code=b.code
             WHERE b.provider_release_id=?
             ON CONFLICT (release_id,position_id) DO UPDATE SET provider_id=excluded.provider_id,
-				provider_release_id=excluded.provider_release_id,pinned=true`,
-			releaseID, positionID, uuid.Nil, releaseID, positionID, uuid.Nil, positionID, providerReleaseID)
-		if err != nil {
-			return fmt.Errorf("pin metadata edition: %w", err)
-		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
-			return ErrPublicationAdmissionConflict
-		}
-		return nil
-	})
+			provider_release_id=excluded.provider_release_id,pinned=true`,
+		releaseID, positionID, uuid.Nil, releaseID, positionID, uuid.Nil, positionID, providerReleaseID)
+	if err != nil {
+		return fmt.Errorf("pin metadata edition: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrPublicationAdmissionConflict
+	}
+	return nil
 }
 
 // Rank the album once, independent of track coverage. A saved decision

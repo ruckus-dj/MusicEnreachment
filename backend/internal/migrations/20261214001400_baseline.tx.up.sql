@@ -714,6 +714,8 @@ CREATE TABLE public.local_recording (
 
 CREATE TABLE public.local_release (
     id uuid NOT NULL,
+    matching_review jsonb,
+    matching_review_receipt text,
     title text DEFAULT ''::text NOT NULL,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
     metadata_version integer DEFAULT 1 NOT NULL,

@@ -319,6 +319,13 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 			refresh.TrackKey != snapshot.Position.ID.String() {
 			return ErrPublicationAdmissionConflict
 		}
+		var blocked bool
+		if err := tx.NewRaw(`SELECT `+activeAlbumReviewSQL+` FROM local_release album WHERE album.id=?`, release).Scan(ctx, &blocked); err != nil {
+			return err
+		}
+		if blocked {
+			return ErrPublicationAdmissionConflict
+		}
 		var delta PublicationMusicBrainzDelta
 		var raw json.RawMessage
 		var generation int64

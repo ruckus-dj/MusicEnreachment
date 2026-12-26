@@ -20,6 +20,7 @@ type LibraryReleaseDetail struct {
 	ID                      uuid.UUID
 	Title                   string
 	CanRefreshMusicBrainz   bool
+	MatchingReview          *AlbumReview
 	MusicBrainzIssue        *MusicBrainzLookupIssue
 	Metadata                json.RawMessage
 	MetadataVersion         int
@@ -182,6 +183,10 @@ func (repository *LibraryRepository) ReadReleaseDetail(ctx context.Context, id u
 		}
 		if err != nil {
 			return fmt.Errorf("read library release: %w", err)
+		}
+		result.MatchingReview, err = readAlbumReview(ctx, tx, id)
+		if err != nil {
+			return err
 		}
 		mbid, bindingErr := musicBrainzReleaseBinding(ctx, tx, id)
 		if bindingErr != nil {

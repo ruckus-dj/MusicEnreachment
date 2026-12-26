@@ -1,0 +1,210 @@
+package persistence
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/uptrace/bun"
+)
+
+// ErrMatchingAlbumReview means the proposed replacement would lose coverage
+// or override manual authority. Retain the incumbent with the provider evidence.
+var ErrMatchingAlbumReview = errors.New("published album replacement requires review")
+
+const matchingAlbumCurrentSQL = `SELECT EXISTS (
+	SELECT 1 FROM release_track r JOIN track_publication p ON p.position_id=r.id
+	JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+	WHERE r.release_id=album.id
+) FROM local_release album WHERE album.id=?`
+
+// Freeze the set of positions and their CURRENT rows. The foreign keys
+// require a key-share lock on the parent for new rows.
+func lockMatchingAlbumCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (bool, error) {
+	for _, query := range []string{
+		`SELECT id FROM local_release WHERE id=? FOR UPDATE`,
+		`SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`,
+		`SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
+			WHERE r.release_id=? ORDER BY p.position_id FOR SHARE OF p`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, releaseID); err != nil {
+			return false, fmt.Errorf("lock matching album: %w", err)
+		}
+	}
+	var published bool
+	err := tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &published)
+	return published, err
+}
+
+func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, target *MatchingLocalRecheckTarget, lock bool) error {
+	var err error
+	if lock {
+		target.Published, err = lockMatchingAlbumCurrent(ctx, tx, releaseID)
+	} else {
+		err = tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &target.Published)
+	}
+	if err != nil || !target.Published {
+		return err
+	}
+	var pendingReview bool
+	if err := tx.NewRaw(`SELECT `+activeAlbumReviewSQL+` FROM local_release album WHERE album.id=?`, releaseID).Scan(ctx, &pendingReview); err != nil || pendingReview {
+		return err
+	}
+	if lock {
+		// Defaults have no row to lock until the first settings write.
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE catalog_policy IN SHARE MODE`); err != nil {
+			return fmt.Errorf("lock Local recheck catalog policy: %w", err)
+		}
+	}
+	var policies []CatalogPolicy
+	if err := tx.NewRaw(catalogPoliciesSQL+` ORDER BY d.code`).Scan(ctx, &policies); err != nil {
+		return err
+	}
+	if len(policies) != 2 || policies[0].Code != "local" || policies[1].Code != "musicbrainz" {
+		return ErrIncomingMatchConflict
+	}
+	target.MusicBrainzPreferred = matchingAlbumPrefersMusicBrainz(policies[1], policies[0])
+	return nil
+}
+
+func matchingAlbumPrefersMusicBrainz(mb, local CatalogPolicy) bool {
+	return mb.Enabled && mb.Priority <= local.Priority
+}
+
+type matchingAlbumSource struct {
+	PositionID uuid.UUID
+	Source     domain.MediaVariantID
+}
+
+type matchingAlbumCurrent struct {
+	PositionID uuid.UUID             `bun:"position_id"`
+	Source     domain.MediaVariantID `bun:"source_sha256"`
+	Manual     bool                  `bun:"manual"`
+}
+
+func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot,
+	observation MatchingRecheckObservation, decision MatchingLayoutDecision, snapshot ProviderMatchingSnapshot,
+) error {
+	albums := []uuid.UUID{incumbent.LocalReleaseID}
+	if id := observation.DestinationLocalReleaseID; id != uuid.Nil && id != incumbent.LocalReleaseID {
+		albums = append(albums, id)
+		// A second published album is outside the incumbent coverage proof.
+		published, err := lockMatchingAlbumCurrent(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if published {
+			return ErrMatchingAlbumReview
+		}
+	}
+	// Protect absent pins through their binding FK, and existing automatic
+	// choices against a concurrent ON CONFLICT update to a manual pin.
+	for _, query := range []string{
+		`SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
+		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
+		`SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_release_id FOR UPDATE`,
+		`SELECT release_id FROM metadata_edition WHERE release_id IN (?) ORDER BY release_id,position_id FOR UPDATE`,
+		`SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
+			return fmt.Errorf("lock album replacement authority: %w", err)
+		}
+	}
+	var manual bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM metadata_edition WHERE release_id IN (?) AND pinned
+		UNION ALL SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
+			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected
+		UNION ALL SELECT 1 FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) AND a.mode='manual'
+	)`, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &manual); err != nil {
+		return err
+	}
+	if manual {
+		return ErrMatchingAlbumReview
+	}
+	var current []matchingAlbumCurrent
+	if err := tx.NewRaw(`SELECT p.position_id,p.source_sha256,
+		EXISTS (SELECT 1 FROM (VALUES (album.metadata),(r.metadata),(t.metadata),(c.metadata)) AS owner(data)
+			WHERE owner.data->'manual_matching_override'->'title_override' IS NOT NULL
+				OR owner.data->'manual_matching_override'->'artist_overrides' IS NOT NULL
+				OR EXISTS (SELECT 1 FROM jsonb_each(owner.data->'local_metadata'->'desired') AS field
+					WHERE field.value->>'authority'='manual')) AS manual
+		FROM track_publication p JOIN release_track r ON r.id=p.position_id
+		JOIN local_release album ON album.id=r.release_id JOIN local_track t ON t.id=r.track_id
+		LEFT JOIN local_recording c ON c.id=r.recording_id
+		WHERE r.release_id=? AND p.epoch=?`,
+		incumbent.LocalReleaseID, observation.Epoch).Scan(ctx, &current); err != nil {
+		return err
+	}
+	if len(current) == 0 {
+		return ErrIncomingMatchConflict
+	}
+	slots := make(map[uuid.UUID]MatchingRecheckSlot)
+	for _, release := range snapshot.Releases {
+		if release.ID == *decision.ProviderReleaseID {
+			for _, track := range release.Tracks {
+				slots[track.ID] = MatchingRecheckSlot{Medium: track.Medium, Position: track.Position}
+			}
+		}
+	}
+	return validateMatchingAlbumCoverage(current, incumbent.Sources, decision.Assignments, slots, observation.DestinationSlots)
+}
+
+func validateMatchingAlbumCoverage(current []matchingAlbumCurrent, sources []matchingLocalRecheckSnapshotSource,
+	assignments []MatchingLayoutDecisionAssignment, slots map[uuid.UUID]MatchingRecheckSlot, existing map[MatchingRecheckSlot]uuid.UUID,
+) error {
+	destinations := make(map[domain.MediaVariantID]MatchingRecheckSlot, len(assignments))
+	for _, assignment := range assignments {
+		slot, ok := slots[assignment.ProviderTrackID]
+		if !ok {
+			return ErrIncomingMatchConflict
+		}
+		destinations[assignment.FileMemberID] = slot
+	}
+	covered := make(map[matchingAlbumSource]MatchingRecheckSlot, len(sources))
+	for _, source := range sources {
+		if source.Capture.VariantID == nil {
+			return ErrIncomingMatchConflict
+		}
+		slot, ok := destinations[*source.Capture.VariantID]
+		key := matchingAlbumSource{PositionID: source.ReleaseTrackID, Source: source.MediaVariantID}
+		if previous, found := covered[key]; !ok || found && previous != slot {
+			return ErrMatchingAlbumReview
+		}
+		covered[key] = slot
+	}
+	owners := make(map[MatchingRecheckSlot]uuid.UUID, len(current))
+	for _, position := range current {
+		slot, ok := covered[matchingAlbumSource{PositionID: position.PositionID, Source: position.Source}]
+		if !ok || owners[slot] != uuid.Nil && owners[slot] != position.PositionID {
+			return ErrMatchingAlbumReview
+		}
+		// In-place reconciliation preserves manual fields. A move would
+		// leave them behind on the previous library owners.
+		if position.Manual && existing[slot] != position.PositionID {
+			return ErrMatchingAlbumReview
+		}
+		owners[slot] = position.PositionID
+	}
+	return nil
+}
+
+func selectMatchingAlbumEdition(ctx context.Context, tx bun.Tx, releaseID, providerReleaseID uuid.UUID) error {
+	result, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition AS e(release_id,provider_id,provider_release_id,pinned,admitted)
+		SELECT b.local_release_id,b.provider_id,b.provider_release_id,false,true
+		FROM provider_local_release b JOIN provider p ON p.id=b.provider_id AND p.code='musicbrainz'
+		WHERE b.local_release_id=? AND b.provider_release_id=?
+		ON CONFLICT (release_id,position_id) DO UPDATE SET provider_id=excluded.provider_id,
+			provider_release_id=excluded.provider_release_id WHERE NOT e.pinned`, releaseID, providerReleaseID)
+	if err != nil {
+		return fmt.Errorf("select replacement album edition: %w", err)
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return ErrIncomingMatchConflict
+	}
+	return nil
+}

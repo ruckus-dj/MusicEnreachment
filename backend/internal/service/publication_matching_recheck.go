@@ -25,7 +25,7 @@ import (
 // when to bind it to a durable owner.
 type matchingRecheckPublicationRepository interface {
 	ReadLibraryPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryPublicationContext, error)
-	ReadPublicationProviderTagContextForPosition(context.Context, uuid.UUID, uuid.UUID, string, string) (*persistence.PublicationProviderTagContext, error)
+	ReadRecheckProviderTags(context.Context, uuid.UUID, uuid.UUID, string, string) (*persistence.PublicationProviderTagContext, error)
 	GetInstallation(context.Context, uuid.UUID) (*persistence.ToolInstallation, error)
 }
 
@@ -87,11 +87,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 			Assets: current.Assets.Clone(), Tags: cloneTagMap(current.Metadata.Tags),
 		},
 	}
-	providerContext, err := repository.ReadPublicationProviderTagContextForPosition(ctx, localReleaseID, positionID, musicBrainzEndpoint(configuration), configuration.Identity)
-	if errors.Is(err, persistence.ErrLocalEditionSelected) {
-		proof.LocalEdition = true
-		return &persistence.MatchingRecheckPublicationPreparation{NoOp: proof}, nil
-	}
+	providerContext, err := repository.ReadRecheckProviderTags(ctx, localReleaseID, positionID, musicBrainzEndpoint(configuration), configuration.Identity)
 	if err != nil {
 		return nil, err
 	}

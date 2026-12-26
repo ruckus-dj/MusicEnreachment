@@ -258,6 +258,7 @@ func Run(ctx context.Context, config Config) error {
 	operationService, apiOperations, riverSlot := newOperationServices(setupManagerRepository, riverSlot, sourceAnalysis)
 	genreCatalog.WithOperations(operationService)
 	providerCache := persistence.NewProviderCacheRepository(db).WithLibraryArtworkJobs(riverSlot)
+	providerCache.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
 	providerFetch := service.NewProviderFetchService(registry, providerFactory, providerCache).WithDurableOperations(setupManagerRepository, riverSlot)
 	matchingReconcileDispatcher := incomingMatchingReconcileDispatcher{
 		repository: sourceInventory, matchingRuntime: setupManagerRepository,

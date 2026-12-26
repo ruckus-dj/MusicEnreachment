@@ -195,7 +195,7 @@ func readMatchingRecheckObservationTx(ctx context.Context, tx bun.Tx, incumbent 
 	return observation, nil
 }
 
-// ApplyMatchingLocalRecheck applies a strictly winning comparison calculated by
+// ApplyMatchingLocalRecheck applies a winning comparison calculated by
 // the recovery worker. The accepted provider projection and exact incumbent are
 // rechecked before materializing anything. Same-position CURRENT publications
 // are admitted with their prepared provider-tag rewrites (or exact no-op proofs)
@@ -242,36 +242,29 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
+		if target.Published && !target.MusicBrainzPreferred {
+			return ErrIncomingMatchConflict
+		}
 		threshold, err := observeMatchingRecheckThreshold(ctx, tx, target.Threshold)
 		if err != nil {
 			return err
 		}
 		last := evidence[len(evidence)-1]
-		keys, err := validateMatchingProviderLayoutEvidence(last)
+		snapshot, err := matchingRecheckDecisionSnapshot(ctx, tx, target, last, decision)
 		if err != nil {
 			return err
-		}
-		var snapshot ProviderMatchingSnapshot
-		if last.CanonicalScoringDependencies != nil {
-			snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
-		} else {
-			snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
-		}
-		if err != nil {
-			return err
-		}
-		ready := make([]domain.MediaVariantID, 0, len(target.Assignments))
-		for _, assignment := range target.Assignments {
-			ready = append(ready, assignment.FileMemberID)
 		}
 		// A replacement must preserve every already linked Local source.
-		if len(decision.Assignments) != len(ready) {
+		if len(decision.Assignments) != len(target.Assignments) {
+			if target.Published {
+				return ErrMatchingAlbumReview
+			}
 			return ErrIncomingMatchConflict
 		}
-		if err := decision.Validate(target.Threshold, ready, snapshot.Releases); err != nil {
-			return fmt.Errorf("validate musicbrainz recovery decision: %w", err)
-		}
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
+			if target.Published && errors.Is(err, ErrMatchingManualProtection) {
+				return ErrMatchingAlbumReview
+			}
 			return err
 		}
 		var epoch uuid.UUID
@@ -290,6 +283,11 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		incumbentSlots, err := readMatchingRecheckPublicationSlots(ctx, tx, positions)
 		if err != nil {
 			return err
+		}
+		if target.Published {
+			if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, plan.Observation, decision, snapshot); err != nil {
+				return err
+			}
 		}
 		bindings := make(matchingBindingChanges)
 		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, bindings, transition)
@@ -324,8 +322,12 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := transition.validateDestinationSlots(ctx, tx); err != nil {
 			return err
 		}
-		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, epoch, plan); err != nil {
-			return fmt.Errorf("validate matching recheck publication plan: %w", err)
+		// Validate the projection against the proposed choice. A failed
+		// proof rolls the choice back together with the entire transition.
+		if target.Published {
+			if err := selectMatchingAlbumEdition(ctx, tx, transition.releaseID, *decision.ProviderReleaseID); err != nil {
+				return err
+			}
 		}
 		moves, err := readMatchingRecheckMovesTx(ctx, tx, incumbent, destinations, epoch)
 		if err != nil {
@@ -367,6 +369,24 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 			if err := admitMatchingRecheckMoveTx(ctx, tx, manager, target.ID, move, plan.PrepareMove, client); err != nil {
 				return err
 			}
+		}
+		// Keep ordinary predecessor writes possible during move planning.
+		// Fence the whole album and repeat the proof before committing any
+		// transfer, including when a first CURRENT appeared during planning.
+		var final MatchingLocalRecheckTarget
+		if err := readMatchingAlbumPolicy(ctx, tx, incumbent.LocalReleaseID, &final, true); err != nil {
+			return err
+		}
+		if final.Published != target.Published || final.MusicBrainzPreferred != target.MusicBrainzPreferred {
+			return ErrIncomingMatchConflict
+		}
+		if final.Published {
+			if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, plan.Observation, decision, snapshot); err != nil {
+				return err
+			}
+		}
+		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, epoch, plan); err != nil {
+			return fmt.Errorf("validate matching recheck publication plan: %w", err)
 		}
 		publishing := len(prepared) > 0 || len(moves) > 0
 		if publishing {
@@ -540,6 +560,32 @@ func lockMatchingRecheckManualAuthority(ctx context.Context, tx bun.Tx, incumben
 		return ErrMatchingManualProtection
 	}
 	return nil
+}
+
+func matchingRecheckDecisionSnapshot(ctx context.Context, tx bun.Tx, target *MatchingLocalRecheckTarget,
+	last MatchingProviderLayoutEvidence, decision MatchingLayoutDecision,
+) (ProviderMatchingSnapshot, error) {
+	keys, err := validateMatchingProviderLayoutEvidence(last)
+	if err != nil {
+		return ProviderMatchingSnapshot{}, err
+	}
+	var snapshot ProviderMatchingSnapshot
+	if last.CanonicalScoringDependencies != nil {
+		snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
+	} else {
+		snapshot, err = readMusicBrainzMatchingSnapshot(ctx, tx, last.Endpoint, last.ConfigurationIdentity, last.ReleaseKeys, keys, false)
+	}
+	if err != nil {
+		return ProviderMatchingSnapshot{}, err
+	}
+	ready := make([]domain.MediaVariantID, 0, len(target.Assignments))
+	for _, assignment := range target.Assignments {
+		ready = append(ready, assignment.FileMemberID)
+	}
+	if err := decision.Validate(target.Threshold, ready, snapshot.Releases); err != nil {
+		return ProviderMatchingSnapshot{}, fmt.Errorf("validate musicbrainz recovery decision: %w", err)
+	}
+	return snapshot, nil
 }
 
 func lockMatchingLocalRecheckEvidence(ctx context.Context, tx bun.Tx, evidence []MatchingProviderLayoutEvidence) error {

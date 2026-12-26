@@ -1,3 +1,4 @@
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DataChange,
@@ -5,10 +6,12 @@ import {
 } from "../../api/client/operations";
 import {
   applyLibraryManualLyrics,
+  confirmAlbumReview,
   getGetLibraryReleaseCoverImageUrl,
   getLibraryPositionMetadata,
   getLibraryPublication,
   getLibraryRelease,
+  getMetadataEdition,
   patchLibraryPositionMetadata,
   refreshLibraryReleaseMusicbrainz,
   retryPublicationSourceCleanup,
@@ -181,6 +184,43 @@ export function useProductionLibraryReleaseModel(
   const publicationPreview = useReleasePublicationPreviewState(releaseId);
   const [release, setRelease] = useState<LibraryReleaseDetailResponse>();
   const [loadedReleaseID, setLoadedReleaseID] = useState("");
+  const review =
+    !positionId && loadedReleaseID === releaseId
+      ? release?.matching_review
+      : undefined;
+  const editions = useQuery({
+    queryKey: ["album-review", releaseId, review?.token],
+    enabled: Boolean(review),
+    staleTime: Infinity,
+    queryFn: async ({ signal }) => {
+      const response = await getMetadataEdition(releaseId, undefined, {
+        cache: "no-store",
+        signal,
+      });
+      if (response.status !== 200)
+        throw errorMessage(response.data, response.status);
+      const bound = (response.data.editions ?? []).filter(
+        ({ code, provider_release_id }) =>
+          code === "musicbrainz" ||
+          provider_release_id === response.data.selected_provider_release_id,
+      );
+      return bound.map(({ provider_release_id: id, code, title }) => {
+        const duplicate = bound.some(
+          (other) =>
+            other.provider_release_id !== id &&
+            other.code === code &&
+            other.title === title,
+        );
+        return {
+          id,
+          label: duplicate
+            ? `${code} · ${title} · ${id}`
+            : `${code} · ${title}`,
+          current: id === response.data.selected_provider_release_id,
+        };
+      });
+    },
+  });
   const [positions, setPositions] = useState<Record<string, PositionData>>({});
   const [selectedCover, setSelectedCover] = useState<{
     scope: typeof scope.current;
@@ -1637,6 +1677,39 @@ export function useProductionLibraryReleaseModel(
     currentRefresh && (musicBrainzRefresh.pending || musicBrainzRefresh.active);
   const issue = release.musicbrainz_issue;
   const providerRefresh: TrackProviderRefreshModel = {
+    albumReview: review
+      ? {
+          revision: review.token,
+          reason: review.reason,
+          positions: (review.position_ids ?? []).map((id) => ({
+            id,
+            label: positionLabels.get(id) ?? id,
+          })),
+          editions: editions.data,
+          loadFailed: editions.isError,
+          onConfirm: async (editionId) => {
+            const response = await confirmAlbumReview(releaseId, {
+              token: review.token,
+              ...(editionId ? { provider_release_id: editionId } : {}),
+            });
+            if (response.status === 409) {
+              return response.data?.detail === "local_output_unconfirmed"
+                ? "localOutputUnconfirmed"
+                : "conflict";
+            }
+            if (response.status !== 204)
+              throw errorMessage(response.data, response.status);
+            return "confirmed";
+          },
+          onRefresh: async () => {
+            const detail = await refreshReleaseDetail(releaseRenderScope);
+            if (!detail) throw new Error("Release refresh superseded");
+            if (detail.matching_review?.token === review.token) {
+              await editions.refetch({ throwOnError: true });
+            }
+          },
+        }
+      : undefined,
     rematch,
     issue:
       issue?.status === "not_found"

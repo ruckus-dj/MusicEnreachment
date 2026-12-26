@@ -30,6 +30,7 @@ type LibraryReleaseDetail struct {
 	MetadataVersion       int
 	MetadataRevision      int64
 	CanRefreshMusicBrainz bool
+	MatchingReview        *persistence.AlbumReview
 	MusicBrainzIssue      *persistence.MusicBrainzLookupIssue
 	PrimaryArtist         LibraryArtistResolution
 	Artists               []LibraryArtistCredit
@@ -167,6 +168,7 @@ func (service *LibraryReleaseDetails) Read(ctx context.Context, id uuid.UUID) (L
 	result := LibraryReleaseDetail{
 		ID: detail.ID, Title: detail.Title, Metadata: detail.Metadata, MetadataVersion: detail.MetadataVersion, MetadataRevision: detail.MetadataRevision,
 		CanRefreshMusicBrainz: detail.CanRefreshMusicBrainz,
+		MatchingReview:        detail.MatchingReview,
 		MusicBrainzIssue:      detail.MusicBrainzIssue,
 		PrimaryArtist:         resolveLibraryArtist(detail.PrimaryArtistID, detail.PrimaryArtistCandidates, detail.PrimaryArtistMBIDs),
 		Artists:               make([]LibraryArtistCredit, 0, len(detail.Artists)), Media: make([]LibraryReleaseMediumDetail, 0, len(detail.Media)), Tracks: make([]LibraryReleaseTrackDetail, 0, len(detail.Tracks)),

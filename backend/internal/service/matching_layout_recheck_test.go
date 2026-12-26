@@ -60,6 +60,15 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 		}
 	})
 
+	t.Run("published album follows catalog priority despite equal sums", func(t *testing.T) {
+		published := input
+		published.Published = true
+		got, err := RecheckMatchingLayout(t.Context(), published)
+		if err != nil || got.Status != MatchingLayoutRecheckMusicBrainz {
+			t.Fatalf("published album = %+v, %v", got, err)
+		}
+	})
+
 	t.Run("strict win with the same provider positions", func(t *testing.T) {
 		win := input
 		win.CurrentLocal = matchingLayoutRecheckRelease(

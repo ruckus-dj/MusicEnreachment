@@ -1,0 +1,74 @@
+package persistence
+
+import (
+	"slices"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+)
+
+func TestMusicBrainzAlbumReviewBeforeDeltas(t *testing.T) {
+	base := map[string]string{"ALBUM_NAME": "Latest", "TRACK_NAME": "Manual"}
+	old := reviewedPathTokens(base, map[string][]string{"ALBUM": {"Published"}, "TITLE": {"Old"}}, []string{"TITLE"})
+	if old["ALBUM_NAME"] != "Published" || old["TRACK_NAME"] != "Manual" || base["ALBUM_NAME"] != "Latest" {
+		t.Fatalf("path before confirmation = %v, live = %v", old, base)
+	}
+	positions := []uuid.UUID{uuid.New(), uuid.New(), uuid.New()}
+	tracks := []catalogdb.MatchingReleaseTrack{
+		{ID: uuid.New(), RecordingProviderKey: "a"},
+		{ID: uuid.New(), Position: 1, RecordingProviderKey: "b"},
+		{ID: uuid.New(), Position: 2, RecordingProviderKey: "c"},
+	}
+	next := slices.Clone(tracks)
+	next[0].RecordingTitle = "Edited"
+	releaseID := uuid.New()
+	capture := musicBrainzPublicationCapture{
+		root:      ProviderSourceEntity{Kind: "release", ProviderKey: "release"},
+		positions: make(map[uuid.UUID]musicBrainzPublicationBefore),
+		current:   make(map[uuid.UUID][]musicBrainzAlbumCurrent),
+	}
+	updates := make(map[uuid.UUID]*PublicationProviderTagContext)
+	for i, id := range positions {
+		capture.current[releaseID] = append(capture.current[releaseID], musicBrainzAlbumCurrent{id, uuid.New()})
+		capture.positions[id] = musicBrainzPublicationBefore{
+			context: &PublicationProviderTagContext{
+				Release: catalogdb.MatchingRelease{ProviderKey: "release", Tracks: tracks}, Position: tracks[i],
+			},
+		}
+		updates[id] = &PublicationProviderTagContext{Release: catalogdb.MatchingRelease{ProviderKey: "release", Tracks: next}, Position: next[i]}
+	}
+	check := func(want string, calls int, wantIDs ...uuid.UUID) {
+		t.Helper()
+		var seen []uuid.UUID
+		reason, ids, err := capture.albumReviewReason(releaseID, updates, func(id, generation uuid.UUID, provider *PublicationProviderTagContext) (bool, error) {
+			before := capture.positions[id]
+			if generation != capture.current[releaseID][len(seen)].generation || provider.Position.ID != before.context.Position.ID {
+				t.Fatal("scored a different generation or track")
+			}
+			seen = append(seen, id)
+			return id == positions[0], nil
+		})
+		if err != nil || reason != want || !slices.Equal(ids, wantIDs) || !slices.Equal(seen, positions[:calls]) {
+			t.Fatalf("review = %q, IDs %v, scored %v, error %v", reason, ids, seen, err)
+		}
+	}
+	check("", 0)
+	// A pending projection after acceptance cannot authorize a sibling delta.
+	second := updates[positions[1]]
+	updates[positions[1]] = nil
+	check("assignment_unconfirmed", 0, positions[1])
+	updates[positions[1]] = second
+	next[0].RecordingProviderKey = "replacement"
+	updates[positions[0]].Position = next[0]
+	check("assignment_unconfirmed", 3, positions[1:]...)
+	delete(updates, positions[2])
+	check("track_missing", 2, positions[1:]...)
+	delete(updates, positions[1])
+	check("track_missing", 1, positions[1:]...)
+	// A pending graph or binding conflict before acceptance left no projection
+	// to compare, but both CURRENTs still belong to the album.
+	delete(capture.positions, positions[1])
+	delete(capture.positions, positions[2])
+	check("assignment_unconfirmed", 1, positions[1:]...)
+}

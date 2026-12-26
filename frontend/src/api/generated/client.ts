@@ -25,6 +25,7 @@ import type {
 
 import type {
   AbandonMatchingRecheckInputBody,
+  AlbumReviewConfirmation,
   ApplyManualLyricsInputBody,
   BackgroundLoadSettings,
   BackgroundLoadSettingsUpdate,
@@ -7568,6 +7569,146 @@ export function usePreviewLibraryReleaseDeletion<TData = Awaited<ReturnType<type
 
 
 
+
+export type confirmAlbumReviewResponse204 = {
+  data: void
+  status: 204
+}
+
+export type confirmAlbumReviewResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmAlbumReviewResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmAlbumReviewResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmAlbumReviewResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmAlbumReviewResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmAlbumReviewResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmAlbumReviewResponseSuccess = (confirmAlbumReviewResponse204) & {
+  headers: Headers;
+};
+export type confirmAlbumReviewResponseError = (confirmAlbumReviewResponse400 | confirmAlbumReviewResponse404 | confirmAlbumReviewResponse409 | confirmAlbumReviewResponse422 | confirmAlbumReviewResponse500 | confirmAlbumReviewResponse503) & {
+  headers: Headers;
+};
+
+export type confirmAlbumReviewResponse = (confirmAlbumReviewResponseSuccess | confirmAlbumReviewResponseError)
+
+export const getConfirmAlbumReviewUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/matching-review`
+}
+
+/**
+ * @summary Confirm the current album or pin a bound edition
+ */
+export const confirmAlbumReview = async (releaseId: string,
+    albumReviewConfirmation: NonReadonly<AlbumReviewConfirmation>, options?: RequestInit): Promise<confirmAlbumReviewResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmAlbumReviewUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(albumReviewConfirmation)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmAlbumReviewResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as confirmAlbumReviewResponse
+}
+
+
+
+
+
+export const getConfirmAlbumReviewMutationKey = () => ['confirmAlbumReview'] as const;
+
+export const getConfirmAlbumReviewMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmAlbumReview>>, TError,ConfirmAlbumReviewMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmAlbumReview>>, TError,ConfirmAlbumReviewMutationVariables, TContext> => {
+
+const mutationKey = getConfirmAlbumReviewMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmAlbumReview>>, ConfirmAlbumReviewMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  confirmAlbumReview(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmAlbumReviewMutationResult = NonNullable<Awaited<ReturnType<typeof confirmAlbumReview>>>
+    export type ConfirmAlbumReviewMutationBody = NonReadonly<AlbumReviewConfirmation>
+    export type ConfirmAlbumReviewMutationError = ErrorModel
+    export type ConfirmAlbumReviewMutationVariables = {releaseId: string;data: NonReadonly<AlbumReviewConfirmation>}
+
+    /**
+ * @summary Confirm the current album or pin a bound edition
+ */
+export const useConfirmAlbumReview = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmAlbumReview>>, TError,ConfirmAlbumReviewMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmAlbumReview>>,
+        TError,
+        ConfirmAlbumReviewMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmAlbumReviewMutationOptions(options), queryClient);
+    }
 
 export type getLibraryReleaseMetadataResponse200 = {
   data: LibraryReleaseMetadataGetResponse

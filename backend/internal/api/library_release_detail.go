@@ -10,6 +10,7 @@ import (
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -50,6 +51,7 @@ type LibraryReleaseDetailResponse struct {
 	MetadataVersion       int                             `json:"metadata_version"`
 	MetadataRevision      int64                           `json:"metadata_revision"`
 	CanRefreshMusicBrainz bool                            `json:"can_refresh_musicbrainz"`
+	MatchingReview        *persistence.AlbumReview        `json:"matching_review,omitempty"`
 	MusicBrainzIssue      *MusicBrainzLookupIssueResponse `json:"musicbrainz_issue,omitempty"`
 	PrimaryArtist         service.LibraryArtistResolution `json:"primary_artist"`
 	Artists               []LibraryArtistCreditResponse   `json:"artists"`
@@ -231,6 +233,7 @@ func libraryReleaseDetailResponse(detail service.LibraryReleaseDetail) LibraryRe
 		ID: detail.ID, Title: detail.Title, Metadata: detail.Metadata, MetadataVersion: detail.MetadataVersion,
 		MetadataRevision: detail.MetadataRevision, PrimaryArtist: detail.PrimaryArtist,
 		CanRefreshMusicBrainz: detail.CanRefreshMusicBrainz,
+		MatchingReview:        detail.MatchingReview,
 		MusicBrainzIssue:      libraryMusicBrainzIssue(detail.MusicBrainzIssue),
 		Artists:               make([]LibraryArtistCreditResponse, 0, len(detail.Artists)),
 		Media:                 make([]LibraryReleaseMediumResponse, 0, len(detail.Media)),

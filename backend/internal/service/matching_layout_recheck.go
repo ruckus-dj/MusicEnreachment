@@ -12,18 +12,14 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// MatchingLayoutRecheckStatus reports whether a recovered MusicBrainz layout
-// has a strictly higher exact pair sum than the current automatic Local
-// assignment on the same saved file set.
+// MatchingLayoutRecheckStatus reports whether a recovered layout may proceed
+// to transactional validation against the current album.
 type MatchingLayoutRecheckStatus string
 
 const (
 	// MatchingLayoutRecheckRetained keeps the current Local assignment.
 	MatchingLayoutRecheckRetained MatchingLayoutRecheckStatus = "retained"
-	// MatchingLayoutRecheckMusicBrainz reports a strictly higher exact
-	// MusicBrainz sum, including when it uses the same provider coordinates as
-	// the current Local assignment. It is a calculation result, not publication
-	// authorization.
+	// MatchingLayoutRecheckMusicBrainz still requires publication authorization.
 	MatchingLayoutRecheckMusicBrainz MatchingLayoutRecheckStatus = "musicbrainz"
 	// MatchingLayoutRecheckIneligible cannot compare safely and never authorizes
 	// a replacement.
@@ -39,6 +35,7 @@ const (
 // a pair is now below Threshold. Manual authority is never eligible.
 type MatchingLayoutRecheckInput struct {
 	AuthorityMode string
+	Published     bool
 
 	Captures []persistence.IncomingGroupingCapture
 
@@ -69,13 +66,8 @@ type matchingLayoutRecheckEdgeKey struct {
 	position int
 }
 
-// RecheckMatchingLayout decides whether a newly selected MusicBrainz layout is
-// strictly better than the current automatic Local assignment on the same file
-// set. Both providers receive the shared BuildLayoutMatchingInputs projection
-// of the exact saved captures. The current Local assignment is scored at its
-// recorded provider tracks, not re-solved, so actual coordinates are never
-// replaced merely to improve a score. The function performs no I/O and never
-// writes links, enqueues work, or activates the result.
+// RecheckMatchingLayout checks the same saved files for both editions.
+// Published albums have already passed the catalog priority check.
 func RecheckMatchingLayout(ctx context.Context, input MatchingLayoutRecheckInput) (MatchingLayoutRecheck, error) {
 	if err := ctx.Err(); err != nil {
 		return MatchingLayoutRecheck{}, err

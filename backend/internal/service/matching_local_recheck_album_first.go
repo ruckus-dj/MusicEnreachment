@@ -39,6 +39,15 @@ func recheckLocalGlobal(
 		result.Reason = "MusicBrainz does not cover the current Local sources"
 		return result, nil
 	}
+	if tied {
+		result.Status = MatchingLayoutRecheckRetained
+		result.Reason = "equally scored MusicBrainz recovery editions need manual review"
+		return result, nil
+	}
+	if input.Published {
+		result.Status = MatchingLayoutRecheckMusicBrainz
+		return result, nil
+	}
 	if stage.Decision.exactScore == nil {
 		return MatchingLayoutRecheck{}, ErrMatchingLocalRecheckMusicBrainzIncomplete
 	}
@@ -71,10 +80,6 @@ func recheckLocalGlobal(
 	result.CurrentLocalScore = localScore.RatString()
 	result.MusicBrainzScore = stage.Decision.exactScore.RatString()
 	result.Status = MatchingLayoutRecheckRetained
-	if tied {
-		result.Reason = "equally scored MusicBrainz recovery editions need manual review"
-		return result, nil
-	}
 	if matchingLayoutRecheckStrictlyBetter(stage.Decision.exactScore, localScore) {
 		result.Status = MatchingLayoutRecheckMusicBrainz
 		return result, nil

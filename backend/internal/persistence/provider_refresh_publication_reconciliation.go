@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -28,6 +29,7 @@ func requestProviderRefreshPublicationReconciliation(context.Context, bun.Tx, Pr
 }
 
 type musicBrainzPublicationBefore struct {
+	reviewOnly bool
 	context    *PublicationProviderTagContext
 	base       map[string]string
 	protected  []string
@@ -36,12 +38,18 @@ type musicBrainzPublicationBefore struct {
 	extension  string
 }
 
+type musicBrainzAlbumCurrent struct {
+	position   uuid.UUID
+	generation uuid.UUID
+}
+
 type musicBrainzPublicationCapture struct {
 	edges     []catalogEdgeObservation
 	epoch     uuid.UUID
 	root      ProviderSourceEntity
 	template  string
 	positions map[uuid.UUID]musicBrainzPublicationBefore
+	current   map[uuid.UUID][]musicBrainzAlbumCurrent
 }
 
 // Both position-owned credits and the recording embedded at that position
@@ -77,6 +85,15 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	if len(positions) == 0 {
 		return capture, nil
 	}
+	var refreshedRelease uuid.UUID
+	if root.Kind == "release" {
+		err := tx.NewRaw(`SELECT id FROM provider_release WHERE provider_id=? AND provider_key=?`,
+			ticket.ProviderID, root.ProviderKey).Scan(ctx, &refreshedRelease)
+		if err != nil {
+			return nil, err
+		}
+		capture.current = make(map[uuid.UUID][]musicBrainzAlbumCurrent)
+	}
 	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`,
 		appsettings.PublicationPathTemplateKey).Scan(ctx, &capture.template)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -84,31 +101,51 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 	} else if err != nil {
 		return nil, err
 	}
+	var pendingTracks []catalogdb.MatchingReleaseTrack
 	for _, position := range positions {
-		var releaseID uuid.UUID
+		var releaseID, generation uuid.UUID
 		var audioRaw, inputsRaw []byte
 		var currentPath string
-		err := tx.NewRaw(`SELECT position.release_id,publication.actual_audio,
-			COALESCE(publication.relative_path, ''), COALESCE(attempt.current_first_start->'inputs', attempt.frozen_inputs)
+		var reviewing bool
+		err := tx.NewRaw(`SELECT position.release_id,COALESCE(publication.generation, ?::uuid),publication.actual_audio,
+			COALESCE(publication.relative_path, ''), COALESCE(attempt.current_first_start->'inputs', attempt.frozen_inputs),
+			`+activeAlbumReviewSQL+`
 			FROM release_track position
+			JOIN local_release album ON album.id=position.release_id
 			LEFT JOIN track_publication publication ON publication.position_id=position.id AND publication.epoch=?
 			LEFT JOIN track_publication_attempt attempt
 				ON attempt.position_id=position.id AND attempt.epoch=? AND attempt.expected_generation IS NULL
-			WHERE position.id=?`, epoch, epoch, position).Scan(ctx, &releaseID, &audioRaw, &currentPath, &inputsRaw)
+			WHERE position.id=?`, uuid.Nil, epoch, epoch, position).Scan(ctx, &releaseID, &generation, &audioRaw, &currentPath, &inputsRaw, &reviewing)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
+		choice, err := readMetadataEdition(ctx, tx, releaseID, position)
+		if err != nil {
+			return nil, err
+		}
+		if choice.Code != "musicbrainz" {
+			continue
+		}
+		// CURRENT membership survives a pending graph or a conflicting track binding.
+		if root.Kind == "release" && generation != uuid.Nil && choice.ProviderReleaseID == refreshedRelease {
+			capture.current[releaseID] = append(capture.current[releaseID], musicBrainzAlbumCurrent{position, generation})
+		} else if reviewing {
+			continue
+		}
 		var container publication.AudioContainer
 		var extension string
+		var reviewOnly bool
 		if len(audioRaw) != 0 {
 			var audio PublicationCurrentAudio
-			if decodeStrictJSON(audioRaw, &audio) != nil {
+			reviewOnly = decodeStrictJSON(audioRaw, &audio) != nil
+			if !reviewOnly {
+				container, extension = audio.Facts.Container, strings.TrimPrefix(path.Ext(currentPath), ".")
+			} else if root.Kind != "release" || generation == uuid.Nil {
 				continue
 			}
-			container, extension = audio.Facts.Container, strings.TrimPrefix(path.Ext(currentPath), ".")
 		} else if len(inputsRaw) != 0 {
 			input, err := DecodePublicationInputs(inputsRaw)
 			if err != nil || input.Audio == nil {
@@ -126,16 +163,37 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 			// filtering. Only the eventual CURRENT determines output format.
 			extension = "audio"
 		}
-		choice, err := readMetadataEdition(ctx, tx, releaseID, position)
-		if err != nil {
-			return nil, err
-		}
-		if choice.Code != "musicbrainz" {
-			continue
-		}
 		var provider *PublicationProviderTagContext
 		var pending bool
 		err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, position, source.Endpoint, ticket.ConfigurationIdentity, &provider, &pending)
+		if pending && root.Kind == "release" && generation != uuid.Nil && choice.ProviderReleaseID == refreshedRelease {
+			// Restoring missing graph evidence alone does not change a track.
+			// Retain only the previous structural facts for comparison. Without
+			// an accepted before projection this position cannot emit a delta.
+			if pendingTracks == nil {
+				if err := tx.NewRaw(`SELECT t.track_id AS id,t.medium,t.position,r.provider_key AS recording_provider_key
+					FROM provider_source_release_track t JOIN provider_recording r ON r.id=t.recording_id
+					WHERE t.provider_source_id=? AND t.release_id=? AND t.present
+					ORDER BY t.medium,t.position,t.track_id`, source.ID, refreshedRelease).Scan(ctx, &pendingTracks); err != nil {
+					return nil, err
+				}
+			}
+			var track uuid.UUID
+			if err := tx.NewRaw(`SELECT t.provider_track_id FROM release_track r
+				JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.binding_release_id=?
+				WHERE r.id=?`, refreshedRelease, position).Scan(ctx, &track); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
+			for _, prior := range pendingTracks {
+				if prior.ID == track {
+					capture.positions[position] = musicBrainzPublicationBefore{reviewOnly: true, context: &PublicationProviderTagContext{
+						ReleaseOwner: PublicationProviderTagOwner{ID: releaseID},
+						Release:      catalogdb.MatchingRelease{ProviderKey: root.ProviderKey, Tracks: pendingTracks}, Position: prior,
+					}}
+					break
+				}
+			}
+		}
 		if pending || errors.Is(err, ErrPublicationAdmissionConflict) {
 			continue
 		}
@@ -143,6 +201,12 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 			return nil, err
 		}
 		if provider == nil {
+			continue
+		}
+		// An unreadable output format prevents a delta, but CURRENT still
+		// participates in the album decision through its original capture.
+		if reviewOnly || reviewing {
+			capture.positions[position] = musicBrainzPublicationBefore{reviewOnly: true, context: provider}
 			continue
 		}
 		provider.OutputContainer = container
@@ -208,7 +272,7 @@ func (capture *musicBrainzPublicationCapture) observeBindings(ctx context.Contex
 	ORDER BY scope,owner_id`, ticket.ProviderID, ticket.ProviderSourceID, capture.root.Kind, capture.root.ProviderKey, ticket.ProviderSourceID).Scan(ctx, &capture.edges)
 }
 
-func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, source ProviderSource, accepted acceptedProviderSourceChanges, capture *musicBrainzPublicationCapture) error {
+func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, source ProviderSource, accepted acceptedProviderSourceChanges, capture *musicBrainzPublicationCapture, scorer PublicationMatchingScorer) error {
 	var changed bool
 	switch capture.root.Kind {
 	case "release":
@@ -229,6 +293,7 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		positions = append(positions, position)
 	}
 	sort.Slice(positions, func(i, j int) bool { return positions[i].String() < positions[j].String() })
+	updates := make(map[uuid.UUID]*PublicationProviderTagContext, len(positions))
 	for _, position := range positions {
 		before := capture.positions[position]
 		var stillBound bool
@@ -243,6 +308,8 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		if !stillBound {
 			continue
 		}
+		// A present edge without usable projection is unconfirmed, not lost.
+		updates[position] = nil
 		choice, err := readMetadataEdition(ctx, tx, before.context.ReleaseOwner.ID, position)
 		if err != nil {
 			return err
@@ -260,7 +327,51 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		if err != nil {
 			return err
 		}
-		if after == nil {
+		updates[position] = after
+	}
+	var threshold *float64
+	confirm := func(position, generation uuid.UUID, provider *PublicationProviderTagContext) (bool, error) {
+		if scorer == nil {
+			return false, nil
+		}
+		if threshold == nil {
+			raw, err := readMatchingLayoutPairThreshold(ctx, tx, false)
+			if err != nil {
+				return false, err
+			}
+			value, err := parseMatchingLayoutPairThreshold(raw)
+			if err != nil {
+				return false, err
+			}
+			threshold = &value
+		}
+		input := PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: generation}}
+		original, err := publicationMatchingCapture(ctx, tx, position, input)
+		if err != nil || original == nil {
+			return false, err
+		}
+		score, err := scorer(*original, *provider)
+		return score != nil && *score >= *threshold && *score <= 1, err
+	}
+	blocked := make(map[uuid.UUID]bool)
+	for _, releaseID := range slices.SortedFunc(maps.Keys(capture.current), func(a, b uuid.UUID) int {
+		return strings.Compare(a.String(), b.String())
+	}) {
+		reason, ids, err := capture.albumReviewReason(releaseID, updates, confirm)
+		if err != nil {
+			return err
+		}
+		if reason != "" {
+			if err := recordAlbumReview(ctx, tx, releaseID, reason, ids...); err != nil {
+				return err
+			}
+			blocked[releaseID] = true
+		}
+	}
+	for _, position := range positions {
+		before := capture.positions[position]
+		after := updates[position]
+		if after == nil || before.reviewOnly || blocked[before.context.ReleaseOwner.ID] {
 			continue
 		}
 		after.OutputContainer = before.context.OutputContainer
@@ -270,56 +381,107 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		after.RecordingOwner = before.context.RecordingOwner
 		after.RecordingBound = before.context.RecordingBound
 		after.ArtistFacts = before.context.ArtistFacts
-		projection, err := BuildMusicBrainzRefreshTagProjection(*after)
-		if err != nil {
-			return err
-		}
-		afterPath := BuildMusicBrainzPublicationPathTokens(after, before.base, before.protected)
-		delta := PublicationMusicBrainzDelta{
-			ProviderSourceID: ticket.ProviderSourceID, Endpoint: source.Endpoint, ConfigurationIdentity: ticket.ConfigurationIdentity,
-			ReleaseKey: before.context.Release.ProviderKey, TrackKey: before.context.Position.ID.String(),
-			BeforeTags: map[string][]string{}, AfterTags: map[string][]string{},
-			BeforePathTokens: map[string]string{}, AfterPathTokens: map[string]string{},
-		}
-		protected := make(map[string]bool, len(before.protected))
-		for _, key := range before.protected {
-			protected[key] = true
-		}
-		for key, value := range projection.Tags {
-			old, present := before.tags[key]
-			if protected[key] || (present && reflect.DeepEqual(old, value)) {
-				continue
-			}
-			if present {
-				delta.BeforeTags[key] = old
-			}
-			delta.AfterTags[key] = value
-		}
-		if !reflect.DeepEqual(before.pathTokens, afterPath) {
-			oldPath, oldErr := publication.RenderPathFromTokens(capture.template, before.extension, before.pathTokens)
-			newPath, newErr := publication.RenderPathFromTokens(capture.template, before.extension, afterPath)
-			if oldErr == nil && newErr == nil && !slices.Equal(oldPath, newPath) {
-				delta.PathTemplate = capture.template
-				for key, value := range afterPath {
-					if before.pathTokens[key] != value {
-						delta.BeforePathTokens[key], delta.AfterPathTokens[key] = before.pathTokens[key], value
-					}
-				}
-				for key, value := range before.pathTokens {
-					if _, present := afterPath[key]; !present && value != "" {
-						delta.BeforePathTokens[key], delta.AfterPathTokens[key] = value, ""
-					}
-				}
-			}
-		}
-		if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
-			continue
-		}
-		if err := writeMusicBrainzPublicationDelta(ctx, tx, capture.epoch, position, delta); err != nil {
+		if err := reconcileMusicBrainzProjection(ctx, tx, capture.epoch, position, source, capture.template, before, after); err != nil {
 			return err
 		}
 	}
 	return advanceCatalogEdgeRevisions(ctx, tx, capture.edges)
+}
+
+func reconcileMusicBrainzProjection(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, source ProviderSource,
+	template string, before musicBrainzPublicationBefore, after *PublicationProviderTagContext,
+) error {
+	projection, err := BuildMusicBrainzRefreshTagProjection(*after)
+	if err != nil {
+		return err
+	}
+	afterPath := BuildMusicBrainzPublicationPathTokens(after, before.base, before.protected)
+	delta := PublicationMusicBrainzDelta{
+		ProviderSourceID: source.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+		ReleaseKey: before.context.Release.ProviderKey, TrackKey: before.context.Position.ID.String(),
+		BeforeTags: map[string][]string{}, AfterTags: map[string][]string{},
+		BeforePathTokens: map[string]string{}, AfterPathTokens: map[string]string{},
+	}
+	protected := make(map[string]bool, len(before.protected))
+	for _, key := range before.protected {
+		protected[key] = true
+	}
+	for key, value := range projection.Tags {
+		old, present := before.tags[key]
+		if protected[key] || (present && reflect.DeepEqual(old, value)) {
+			continue
+		}
+		if present {
+			delta.BeforeTags[key] = old
+		}
+		delta.AfterTags[key] = value
+	}
+	if !reflect.DeepEqual(before.pathTokens, afterPath) {
+		oldPath, oldErr := publication.RenderPathFromTokens(template, before.extension, before.pathTokens)
+		newPath, newErr := publication.RenderPathFromTokens(template, before.extension, afterPath)
+		if oldErr == nil && newErr == nil && !slices.Equal(oldPath, newPath) {
+			delta.PathTemplate = template
+			for key, value := range afterPath {
+				if before.pathTokens[key] != value {
+					delta.BeforePathTokens[key], delta.AfterPathTokens[key] = before.pathTokens[key], value
+				}
+			}
+			for key, value := range before.pathTokens {
+				if _, present := afterPath[key]; !present && value != "" {
+					delta.BeforePathTokens[key], delta.AfterPathTokens[key] = value, ""
+				}
+			}
+		}
+	}
+	if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
+		return nil
+	}
+	return writeMusicBrainzPublicationDelta(ctx, tx, epoch, position, delta)
+}
+
+func (capture *musicBrainzPublicationCapture) albumReviewReason(releaseID uuid.UUID, updates map[uuid.UUID]*PublicationProviderTagContext, confirm func(uuid.UUID, uuid.UUID, *PublicationProviderTagContext) (bool, error)) (string, []uuid.UUID, error) {
+	// Each projection includes the same full tracklist, ordered by medium,
+	// position and ID. Check it once, even when only a sibling moved.
+	var compared, changed, missing bool
+	var ids []uuid.UUID
+	for _, current := range capture.current[releaseID] {
+		before := capture.positions[current.position]
+		after, bound := updates[current.position]
+		if before.context == nil || before.context.Release.ProviderKey != capture.root.ProviderKey {
+			ids = append(ids, current.position)
+			continue
+		}
+		if after == nil {
+			missing = missing || !bound
+			ids = append(ids, current.position)
+			continue
+		}
+		if !compared {
+			changed = !slices.EqualFunc(before.context.Release.Tracks, after.Release.Tracks, func(a, b catalogdb.MatchingReleaseTrack) bool {
+				return a.ID == b.ID && a.Medium == b.Medium && a.Position == b.Position && a.RecordingProviderKey == b.RecordingProviderKey
+			})
+			compared = true
+		}
+		if changed {
+			ok, err := confirm(current.position, current.generation, after)
+			if err != nil {
+				return "", nil, err
+			}
+			// A restored graph can prove that nothing moved. When it did
+			// change, scoring alone cannot authorize a rewrite without the
+			// accepted prior projection. Confirm against CURRENT in review.
+			if !ok || before.reviewOnly {
+				ids = append(ids, current.position)
+			}
+		}
+	}
+	if missing {
+		return "track_missing", ids, nil
+	}
+	if len(ids) != 0 {
+		return "assignment_unconfirmed", ids, nil
+	}
+	return "", nil, nil
 }
 
 func publicationDeltaTagsEqual(left, right []string) bool {
@@ -463,12 +625,11 @@ func providerRefreshPotentialPublicationPositions(ctx context.Context, tx bun.Tx
 		args  []any
 	}{
 		{
-			query: `SELECT DISTINCT position.id FROM provider_source_entity refreshed
-				JOIN provider_release release ON release.provider_id=refreshed.provider_id AND release.provider_key=refreshed.provider_key
+			query: `SELECT DISTINCT position.id FROM provider_release release
 				JOIN provider_local_release binding ON binding.provider_id=release.provider_id AND binding.provider_release_id=release.id
 				JOIN release_track position ON position.release_id=binding.local_release_id
-				WHERE refreshed.provider_source_id=? AND refreshed.provider_id=? AND refreshed.entity_kind='release' AND refreshed.provider_key IN (?)`,
-			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(releaseKeys)},
+				WHERE release.provider_id=? AND release.provider_key IN (?)`,
+			args: []any{ticket.ProviderID, bun.List(releaseKeys)},
 		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_source_release_track source_track

@@ -1101,6 +1101,104 @@ it("shows the selected recording issue on its position", async () => {
   ).toBeVisible();
 });
 
+it("reviews a published album without an MBID and renews a stale choice", async () => {
+  const detail = release(true);
+  const original = "a".repeat(64);
+  const renewed = "b".repeat(64);
+  const local = "11111111-1111-4111-8111-111111111111";
+  const edition = "22222222-2222-4222-8222-222222222222";
+  const confirmations: unknown[] = [];
+  installReleaseHandlers(detail);
+  server.use(
+    http.get("*/api/library/releases/:releaseId", () =>
+      HttpResponse.json({
+        ...detail,
+        matching_review:
+          confirmations.length < 3
+            ? {
+                reason: "track_missing",
+                token: confirmations.length ? renewed : original,
+                position_ids: [positionID],
+              }
+            : undefined,
+      }),
+    ),
+    http.get("*/api/library/releases/:releaseId/metadata-edition", () =>
+      HttpResponse.json({
+        disabled: false,
+        selected_provider_release_id: local,
+        editions: [
+          { code: "local", title: "Original", provider_release_id: local },
+          {
+            code: "local",
+            title: "Deluxe",
+            provider_release_id: "33333333-3333-4333-8333-333333333333",
+          },
+          {
+            code: "musicbrainz",
+            title: "Deluxe",
+            provider_release_id: edition,
+          },
+        ],
+      }),
+    ),
+    http.post(
+      "*/api/library/releases/:releaseId/matching-review",
+      async ({ request }) => {
+        confirmations.push(await request.json());
+        if (confirmations.length === 1)
+          return HttpResponse.json({}, { status: 409 });
+        if (confirmations.length === 2)
+          return HttpResponse.json(
+            { detail: "local_output_unconfirmed" },
+            { status: 409 },
+          );
+        return new HttpResponse(null, { status: 204 });
+      },
+    ),
+  );
+  renderScreen(releaseID);
+  const panel = await screen.findByRole("region", {
+    name: "Review album matching",
+  });
+  expect(panel).toHaveTextContent("A track is missing");
+  expect(panel).toHaveTextContent("1. Position One");
+  await within(panel).findByRole("combobox");
+  fireEvent.click(within(panel).getByText("Confirm matching"));
+  expect(await within(panel).findByRole("alert")).toHaveTextContent(
+    "The album changed",
+  );
+  expect(confirmations).toEqual([{ token: original }]);
+  fireEvent.click(within(panel).getByText("Refresh release"));
+  await waitFor(() => expect(panel).not.toBeInTheDocument());
+  const select = await screen.findByRole("combobox", { name: "Album edition" });
+  const renewedPanel = within(
+    screen.getByRole("region", { name: "Review album matching" }),
+  );
+  expect(select).toHaveDisplayValue(
+    "Keep previous matching · local · Original",
+  );
+  expect(
+    within(select).queryByRole("option", { name: "local · Deluxe" }),
+  ).not.toBeInTheDocument();
+  fireEvent.click(renewedPanel.getByText("Confirm matching"));
+  expect(await renewedPanel.findByRole("alert")).toHaveTextContent(
+    "We couldn’t verify that the published tags or file path match the Local edition. The review remains open.",
+  );
+  expect(select).toBeEnabled();
+  fireEvent.change(select, { target: { value: edition } });
+  expect(select).toHaveDisplayValue("musicbrainz · Deluxe");
+  expect(confirmations).toEqual([{ token: original }, { token: renewed }]);
+  fireEvent.click(screen.getByText("Pin this edition for the album"));
+  await waitFor(() =>
+    expect(screen.queryByText("Review album matching")).not.toBeInTheDocument(),
+  );
+  expect(confirmations[2]).toEqual({
+    token: renewed,
+    provider_release_id: edition,
+  });
+});
+
 it.each([
   ["not_found", "provider_entity_not_found", false],
   ["replacement_pending", "provider_entity_replacement_pending", true],

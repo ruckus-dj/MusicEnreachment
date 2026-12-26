@@ -19,12 +19,15 @@ import (
 )
 
 // MatchingLocalRecheckTarget is the incumbent for comparison, even after its
-// incoming group has ceased to exist. Publication authority is not part of it.
+// incoming group has ceased to exist. Policy flags are revalidated on settlement.
 type MatchingLocalRecheckTarget struct {
 	ID          uuid.UUID
 	Next        time.Time
 	Local       catalogdb.MatchingRelease
 	LocalDigest string
+	// MusicBrainzPreferred only governs replacement of a published album.
+	Published            bool
+	MusicBrainzPreferred bool
 	// CaptureDigest covers the current analysis inputs of the exact held sources.
 	CaptureDigest string
 	Assignments   []MatchingLayoutDecisionAssignment
@@ -34,6 +37,8 @@ type MatchingLocalRecheckTarget struct {
 	// An empty value is only current while no MusicBrainz configuration is saved.
 	ProviderConfigurationIdentity string
 	HandoffID                     uuid.UUID
+	// ReviewCandidate is only a proposal for a published album. It grants no admission.
+	ReviewCandidate *MatchingLayoutDecision `json:"-"`
 }
 
 func (repository *IncomingMatchCandidateRepository) ReadDueMatchingLocalRecheck(ctx context.Context, id uuid.UUID) (*MatchingLocalRecheckTarget, error) {
@@ -165,7 +170,7 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 	return readMatchingLocalRecheckTargetTx(ctx, tx, id, lock, lock)
 }
 
-func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UUID, lockCatalog, lockThreshold bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
+func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UUID, lockCatalog, lockSettings bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
 	var incumbent matchingLocalRecheckSnapshot
 	var row struct {
 		Snapshot  json.RawMessage `bun:"incumbent_snapshot"`
@@ -198,7 +203,7 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 	if len(local.Releases) != 1 || local.Releases[0].ID != incumbent.ProviderReleaseID {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
-	thresholdText, err := readMatchingLayoutPairThreshold(ctx, tx, lockThreshold)
+	thresholdText, err := readMatchingLayoutPairThreshold(ctx, tx, lockSettings)
 	if err != nil {
 		return nil, incumbent, err
 	}
@@ -255,6 +260,9 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 	}
 	target.CaptureDigest, err = matchingLocalRecheckCaptureDigest(target.Captures)
 	if err != nil {
+		return nil, incumbent, err
+	}
+	if err := readMatchingAlbumPolicy(ctx, tx, incumbent.LocalReleaseID, target, lockSettings); err != nil {
 		return nil, incumbent, err
 	}
 	return target, incumbent, nil
@@ -334,7 +342,7 @@ func (repository *IncomingMatchCandidateRepository) PostponeMatchingLocalRecheck
 // Provider, Local catalog and source facts are fenced before releasing the
 // automatic cleanup veto.
 func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignment(
-	ctx context.Context, expected MatchingLocalRecheckTarget, provider []MatchingProviderLayoutEvidence,
+	ctx context.Context, expected MatchingLocalRecheckTarget, provider []MatchingProviderLayoutEvidence, reviewReason string,
 ) error {
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -343,22 +351,41 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 		if err := lockMatchingRecheckSources(ctx, tx, expected.ID, false); err != nil {
 			return err
 		}
-		if err := lockMatchingLocalRecheckEvidence(ctx, tx, provider); err != nil {
+		// A policy-only retain needs no provider result. The target lock
+		// below must still prove that MusicBrainz cannot win.
+		if len(provider) == 0 && expected.Published && !expected.MusicBrainzPreferred {
+			if err := lockToolsMoveGateShared(ctx, tx); err != nil {
+				return err
+			}
+		} else if err := lockMatchingLocalRecheckEvidence(ctx, tx, provider); err != nil {
 			return err
 		}
-		_, incumbent, err := lockMatchingLocalRecheckTarget(ctx, tx, expected)
+		target, incumbent, err := lockMatchingLocalRecheckTarget(ctx, tx, expected)
 		if err != nil {
 			return err
 		}
 		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, expected.ID, incumbent); err != nil {
 			return err
 		}
-		err = lockMatchingRecheckManualAuthority(ctx, tx, incumbent)
-		if errors.Is(err, ErrMatchingManualProtection) {
-			return retireMatchingLocalRecheckTx(ctx, tx, expected.ID, incumbent.LocalApplyOperationID)
+		authorityErr := lockMatchingRecheckManualAuthority(ctx, tx, incumbent)
+		if authorityErr != nil && !errors.Is(authorityErr, ErrMatchingManualProtection) {
+			return authorityErr
 		}
-		if err != nil {
-			return err
+		if target.Published && reviewReason != "" {
+			if err := recordAlbumReview(ctx, tx, incumbent.LocalReleaseID, reviewReason); err != nil {
+				return err
+			}
+			if candidate := expected.ReviewCandidate; candidate != nil {
+				if len(provider) == 0 || !target.MusicBrainzPreferred || candidate.Status != MatchingLayoutDecisionSelected {
+					return ErrIncomingMatchConflict
+				}
+				if err := retainMatchingAlbumCandidate(ctx, tx, target, incumbent, provider[len(provider)-1], *candidate, authorityErr == nil); err != nil {
+					return err
+				}
+			}
+		}
+		if authorityErr != nil {
+			return retireMatchingLocalRecheckTx(ctx, tx, expected.ID, incumbent.LocalApplyOperationID)
 		}
 		if _, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck WHERE id=? AND state='waiting'`, expected.ID); err != nil {
 			return fmt.Errorf("release Local matching recheck veto: %w", err)
@@ -371,7 +398,7 @@ func lockMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, expected Mat
 	return lockMatchingLocalRecheckTargetTx(ctx, tx, expected, true)
 }
 
-func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected MatchingLocalRecheckTarget, lockThreshold bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
+func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected MatchingLocalRecheckTarget, lockSettings bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
 	var incumbent matchingLocalRecheckSnapshot
 	var next time.Time
 	err := tx.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck
@@ -393,11 +420,14 @@ func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected M
 			return nil, incumbent, ErrIncomingMatchConflict
 		}
 	}
-	current, incumbent, err := readMatchingLocalRecheckTargetTx(ctx, tx, expected.ID, true, lockThreshold)
+	current, incumbent, err := readMatchingLocalRecheckTargetTx(ctx, tx, expected.ID, true, lockSettings)
 	if err != nil {
 		return nil, incumbent, err
 	}
 	if current == nil || current.LocalDigest != expected.LocalDigest || current.Threshold != expected.Threshold || current.CaptureDigest != expected.CaptureDigest {
+		return nil, incumbent, ErrIncomingMatchConflict
+	}
+	if current.Published != expected.Published || current.Published && current.MusicBrainzPreferred != expected.MusicBrainzPreferred {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
 	if !slices.Equal(current.Assignments, expected.Assignments) ||

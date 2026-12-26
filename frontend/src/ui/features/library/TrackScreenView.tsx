@@ -17,6 +17,7 @@ import {
   type ContextPublicationPreviewSource,
 } from "../publication/ContextPublicationPreview";
 import { PublicationMetadataChanges } from "../publication/PublicationInspector";
+import type { AlbumReviewModel } from "./AlbumReviewView";
 import {
   type EntityRematchModel,
   EntityRematchView,
@@ -407,6 +408,7 @@ export type TrackScreenNotFoundView = {
 };
 
 export type TrackProviderRefreshModel = {
+  albumReview?: AlbumReviewModel;
   issue?: string;
   rematch?: ReleaseRematchModel;
   action?: {

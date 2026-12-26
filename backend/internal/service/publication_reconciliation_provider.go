@@ -17,6 +17,7 @@ import (
 
 type reconciliationProviderRepository interface {
 	matchingRecheckPublicationRepository
+	ReadPublicationProviderTagContextForPosition(context.Context, uuid.UUID, uuid.UUID, string, string) (*persistence.PublicationProviderTagContext, error)
 	ReadLibraryFirstPublicationContext(context.Context, uuid.UUID, uuid.UUID) (*persistence.LibraryFirstPublicationContext, error)
 	AdmitPublicationProviderTagsFromReconciliation(context.Context, persistence.PublicationAdmission, persistence.PendingPublicationUpdate, persistence.RiverInserter) (uuid.UUID, error)
 }

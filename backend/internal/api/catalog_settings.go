@@ -15,6 +15,7 @@ type CatalogSettingsRepository interface {
 	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
+	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
 	SetMetadataEdition(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
 }
 
@@ -42,6 +43,11 @@ type metadataEditionInput struct {
 
 type metadataEditionPin struct {
 	ProviderReleaseID uuid.UUID `json:"provider_release_id"`
+}
+
+type albumReviewConfirmation struct {
+	Token             string     `json:"token" minLength:"64" maxLength:"64"`
+	ProviderReleaseID *uuid.UUID `json:"provider_release_id,omitempty"`
 }
 
 type metadataEditionOutput struct {
@@ -100,6 +106,38 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		}
 		if err := store.SetCatalogPolicy(ctx, input.Code, input.Body.Priority, input.Body.Enabled); err != nil {
 			return nil, huma.Error500InternalServerError("failed to save catalog policy")
+		}
+		return nil, nil
+	})
+
+	huma.Register(api, huma.Operation{
+		OperationID: "confirm-album-review", Method: http.MethodPost, Path: "/library/releases/{release_id}/matching-review",
+		Summary: "Confirm the current album or pin a bound edition", Tags: []string{"Library"},
+		DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *struct {
+		ReleaseID uuid.UUID `path:"release_id"`
+		Body      albumReviewConfirmation
+	}) (*struct{}, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		var edition uuid.UUID
+		if input.Body.ProviderReleaseID != nil {
+			edition = *input.Body.ProviderReleaseID
+			if edition == uuid.Nil {
+				return nil, huma.Error400BadRequest("invalid provider release ID")
+			}
+		}
+		err := store.ConfirmAlbumReview(ctx, input.ReleaseID, input.Body.Token, edition)
+		switch {
+		case errors.Is(err, persistence.ErrLocalOutputUnconfirmed):
+			return nil, huma.Error409Conflict("local_output_unconfirmed")
+		case errors.Is(err, sql.ErrNoRows):
+			return nil, huma.Error404NotFound("release not found")
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			return nil, huma.Error409Conflict("album changed or edition does not cover every published position")
+		case err != nil:
+			return nil, huma.Error500InternalServerError("failed to confirm album review")
 		}
 		return nil, nil
 	})

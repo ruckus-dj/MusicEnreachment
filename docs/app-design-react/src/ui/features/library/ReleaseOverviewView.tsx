@@ -5,6 +5,7 @@ import { meloTrovePaths } from "../../app/MeloTroveRoute";
 import { AppButton } from "../../components/AppButton";
 import { AppIcon } from "../../components/AppIcon";
 import type { Locale } from "../../i18n/types";
+import { AlbumReviewView } from "./AlbumReviewView";
 import { type CatalogueMessage, catalogueMessage } from "./catalogueMessages";
 import { catalogueStyles } from "./catalogueStyles";
 import {
@@ -473,6 +474,13 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
       )}
       {props.metadataSource && (
         <MetadataSource locale={locale} model={props.metadataSource} />
+      )}
+      {providerRefresh?.albumReview && (
+        <AlbumReviewView
+          key={providerRefresh.albumReview.revision}
+          locale={locale}
+          review={providerRefresh.albumReview}
+        />
       )}
       {hasDetails && (
         <section className={detailsClass} aria-label={t("details")}>

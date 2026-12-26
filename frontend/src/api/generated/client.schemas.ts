@@ -11,6 +11,33 @@ export interface AbandonMatchingRecheckInputBody {
   revision: string;
 }
 
+export type AlbumReviewReason = typeof AlbumReviewReason[keyof typeof AlbumReviewReason];
+
+
+export const AlbumReviewReason = {
+  track_missing: 'track_missing',
+  assignment_unconfirmed: 'assignment_unconfirmed',
+  replacement_blocked: 'replacement_blocked',
+} as const;
+
+export interface AlbumReview {
+  /** @nullable */
+  position_ids: string[] | null;
+  reason: AlbumReviewReason;
+  token: string;
+}
+
+export interface AlbumReviewConfirmation {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  provider_release_id?: string;
+  /**
+     * @minLength 64
+     * @maxLength 64
+     */
+  token: string;
+}
+
 export interface ApplyManualLyricsInputBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2201,6 +2228,7 @@ export interface LibraryReleaseDetailResponse {
   artists: LibraryArtistCreditResponse[] | null;
   can_refresh_musicbrainz: boolean;
   id: string;
+  matching_review?: AlbumReview;
   /** @nullable */
   media?: LibraryReleaseMediumResponse[] | null;
   metadata: unknown;

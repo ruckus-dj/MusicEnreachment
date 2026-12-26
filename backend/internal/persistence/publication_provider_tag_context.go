@@ -120,7 +120,15 @@ func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPo
 	return result, nil
 }
 
-var ErrLocalEditionSelected = fmt.Errorf("local edition selected: %w", ErrPublicationAdmissionConflict)
+// ReadRecheckProviderTags projects the proposed MusicBrainz binding even
+// while Local remains selected. Only ApplyMatchingLocalRecheck can switch it.
+func (repository *SetupManagerRepository) ReadRecheckProviderTags(ctx context.Context, releaseID, positionID uuid.UUID, endpoint, identity string) (*PublicationProviderTagContext, error) {
+	var result *PublicationProviderTagContext
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, identity, &result, nil)
+	})
+	return result, err
+}
 
 // readPublicationProviderTagContextForPositionTx derives the provider keys from
 // the selected local bindings inside the caller's transaction without taking
@@ -129,9 +137,6 @@ func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.
 	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
 	if err != nil {
 		return err
-	}
-	if choice.Code == "local" {
-		return ErrLocalEditionSelected
 	}
 	if choice.Code != "musicbrainz" {
 		return ErrPublicationAdmissionConflict
