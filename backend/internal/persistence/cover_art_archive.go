@@ -446,7 +446,8 @@ func writeStandaloneReleaseFront(ctx context.Context, db bun.IDB, mbid string, d
 			front_sha256=EXCLUDED.front_sha256, front_size_bytes=EXCLUDED.front_size_bytes,
 			front_checked_at=now(), front_error=NULL, front_absence_providers=NULL, updated_at=now(),
 			front_apple_music_url=EXCLUDED.front_apple_music_url
-		WHERE cover_art_archive_release.front_apple_music_url IS NULL`,
+		WHERE cover_art_archive_release.front_apple_music_url IS NULL
+			OR EXCLUDED.front_apple_music_url IS NOT NULL`,
 		mbid, data, mime, digest, size, appleMusicURL).Exec(ctx)
 }
 

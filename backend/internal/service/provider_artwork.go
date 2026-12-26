@@ -106,6 +106,7 @@ type releaseArtworkRequester interface {
 const cachedProviderFrontCandidateID = "provider-front"
 
 type providerArtworkFlight struct {
+	mode domain.CatalogMode
 	done chan struct{}
 	err  error
 }
@@ -191,13 +192,15 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 		return err
 	}
 	service.cleanupArtworkResumes(ctx)
-	return service.once(ctx, "front:"+mbid, func() error {
+	refresh := mode == domain.ForceRefresh
+	return service.once(ctx, "front:"+mbid, mode, func() error {
 		state, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
-		if err != nil || state.FrontStatus == persistence.CoverArtArchiveFrontPresent {
+		hadFront := state.FrontStatus == persistence.CoverArtArchiveFrontPresent
+		if err != nil || !refresh && hadFront {
 			return err
 		}
 		order, err := service.coverOrder(ctx)
-		if err != nil || len(order) == 0 || mode != domain.ForceRefresh && !shouldCheckProviderFront(state, order, time.Now()) {
+		if err != nil || len(order) == 0 || !refresh && !shouldCheckProviderFront(state, order, time.Now()) {
 			return err
 		}
 		var unresolved error
@@ -211,7 +214,7 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 			case "apple_music":
 				found, lookupErr, err = service.ensureAppleMusicFront(ctx, mbid, mode)
 			case "caa":
-				found, lookupErr, err = service.ensureArchiveFront(ctx, mbid, observe)
+				found, lookupErr, err = service.ensureArchiveFront(ctx, mbid, hadFront, observe)
 			default:
 				return errors.New("unknown cover provider")
 			}
@@ -230,7 +233,7 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 	})
 }
 
-func (service *ProviderArtwork) ensureArchiveFront(ctx context.Context, mbid string, observe func(coverart.CanonicalOriginal)) (found bool, unresolved, writeErr error) {
+func (service *ProviderArtwork) ensureArchiveFront(ctx context.Context, mbid string, hadFront bool, observe func(coverart.CanonicalOriginal)) (found bool, unresolved, writeErr error) {
 	ctx, cancel := artworkOriginalWorkContext(ctx)
 	defer cancel()
 	data, result, err := service.download(ctx, func(destination io.Writer) (coverart.Result, error) {
@@ -250,7 +253,7 @@ func (service *ProviderArtwork) ensureArchiveFront(ctx context.Context, mbid str
 		err = ctx.Err()
 	}
 	if err != nil {
-		if ctx.Err() == nil && result.OriginalRequest == nil && artworkOriginalAdmissionDenied(err) {
+		if !hadFront && ctx.Err() == nil && result.OriginalRequest == nil && artworkOriginalAdmissionDenied(err) {
 			// Another worker can commit the front between our initial read
 			// and admission, even before a redirect proves a numbered image.
 			current, readErr := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
@@ -322,7 +325,7 @@ func (service *ProviderArtwork) EnsureEditionGallery(ctx context.Context, mbid s
 		return err
 	}
 	service.cleanupArtworkResumes(ctx)
-	return service.once(ctx, "gallery:"+mbid, func() error {
+	return service.once(ctx, "gallery:"+mbid, domain.Default, func() error {
 		ctx, cancel := artworkOriginalWorkContext(ctx)
 		defer cancel()
 		eligible, err := service.store.CoverArtArchiveGalleryEligible(ctx, mbid)
@@ -755,7 +758,7 @@ func (service *ProviderArtwork) Thumbnail(ctx context.Context, mbid, imageID str
 	return releaseCoverThumbnail(ctx, data)
 }
 
-func (service *ProviderArtwork) once(ctx context.Context, key string, run func() error) error {
+func (service *ProviderArtwork) once(ctx context.Context, key string, mode domain.CatalogMode, run func() error) error {
 	var flight *providerArtworkFlight
 	for {
 		if err := ctx.Err(); err != nil {
@@ -764,7 +767,7 @@ func (service *ProviderArtwork) once(ctx context.Context, key string, run func()
 		service.mu.Lock()
 		existing := service.flights[key]
 		if existing == nil {
-			flight = &providerArtworkFlight{done: make(chan struct{})}
+			flight = &providerArtworkFlight{mode: mode, done: make(chan struct{})}
 			service.flights[key] = flight
 			service.mu.Unlock()
 			break
@@ -772,6 +775,9 @@ func (service *ProviderArtwork) once(ctx context.Context, key string, run func()
 		service.mu.Unlock()
 		select {
 		case <-existing.done:
+			if existing.mode != mode {
+				continue
+			}
 			// Only a standalone deferral is local to the other delivery.
 			// A joined failure must not replay failing originals for waiters.
 			if existing.err != coverart.ErrOriginalDeferred {

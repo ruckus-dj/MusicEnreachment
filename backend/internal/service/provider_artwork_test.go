@@ -120,6 +120,29 @@ type artworkPublicationStoreFixture struct {
 	cover persistence.ReleaseCover
 }
 
+func newManualArtworkStore(t *testing.T) *artworkPublicationStoreFixture {
+	t.Helper()
+	manual := providerArtworkPNG(t, color.Gray{Y: 128})
+	generation, mime := uuid.New(), "image/png"
+	selected := generation
+	store := &artworkPublicationStoreFixture{
+		providerArtworkStoreFixture: newProviderArtworkStoreFixture(),
+		mbid:                        uuid.NewString(),
+		cover: persistence.ReleaseCover{
+			ReleaseID: uuid.New(), Mode: "manual", Revision: 2,
+			SelectedGeneration: &selected, SelectedBytes: bytes.Clone(manual), SelectedMIME: &mime,
+		},
+	}
+	t.Cleanup(func() {
+		cover := store.cover
+		if cover.Mode != "manual" || cover.Revision != 2 || cover.SelectedGeneration == nil ||
+			*cover.SelectedGeneration != generation || !bytes.Equal(cover.SelectedBytes, manual) {
+			t.Error("front acquisition changed the manual selection or generation")
+		}
+	})
+	return store
+}
+
 func (store *artworkPublicationStoreFixture) ReadReleaseMusicBrainzReleaseID(context.Context, uuid.UUID) (string, bool, error) {
 	return store.mbid, true, nil
 }
@@ -854,8 +877,8 @@ func TestProviderArtworkEnsureFrontPersistsAuthoritativeAbsence(t *testing.T) {
 
 func TestProviderArtworkEnsureFrontTransientFailureNeverRecordsAbsence(t *testing.T) {
 	ctx := context.Background()
-	mbid := uuid.NewString()
-	store := newProviderArtworkStoreFixture()
+	store := newManualArtworkStore(t)
+	mbid := store.mbid
 	client := newProviderArtworkClientFixture()
 	client.setFront(mbid, providerArtworkDownload{err: errors.New("cover art archive unavailable")})
 	service := newProviderArtwork(store, client)
@@ -897,6 +920,21 @@ func TestProviderArtworkEnsureFrontTransientFailureNeverRecordsAbsence(t *testin
 	}
 	if !front.Checked || !front.Found || !bytes.Equal(front.Data, png) {
 		t.Fatalf("cached front checked=%v found=%v dataMismatch=%v", front.Checked, front.Found, !bytes.Equal(front.Data, png))
+	}
+
+	for _, failure := range []error{
+		errors.New("refresh unavailable"),
+		persistence.ErrCoverArtOriginalRequestBusy,
+		persistence.ErrCoverArtOriginalRequestNotDue,
+	} {
+		client.setFront(mbid, providerArtworkDownload{err: failure})
+		if err := service.RefreshFront(ctx, mbid); !errors.Is(err, failure) {
+			t.Fatalf("refresh error = %v, want %v", err, failure)
+		}
+		front, err := store.ReadCoverArtArchiveFront(ctx, mbid)
+		if err != nil || !front.Found || !bytes.Equal(front.Data, png) || len(store.markAbsent()) != 0 {
+			t.Fatalf("refresh failure %v lost the present front: %v", failure, err)
+		}
 	}
 }
 
@@ -1345,6 +1383,42 @@ func TestProviderArtworkRejectsInvalidMBIDBeforeProviderAccess(t *testing.T) {
 	if calls := client.listCallCount(); calls != 0 {
 		t.Fatalf("invalid MBID triggered %d listings", calls)
 	}
+}
+
+func TestProviderArtworkRefreshFrontDuringDefault(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newManualArtworkStore(t)
+		ctx, mbid := t.Context(), store.mbid
+		client := newProviderArtworkClientFixture()
+		service := newProviderArtwork(store, client)
+		initial := providerArtworkPNG(t, color.White)
+		updated := providerArtworkPNG(t, color.Black)
+		started, release := make(chan struct{}), make(chan struct{})
+		client.frontHook = func(dst io.Writer) (coverart.Result, error) {
+			if client.frontCallCount() == 1 {
+				close(started)
+				<-release
+				return providerArtworkDownload{data: initial, mime: "image/png"}.write(dst)
+			}
+			return providerArtworkDownload{data: updated, mime: "image/png"}.write(dst)
+		}
+		results := make(chan error, 2)
+		go func() { results <- service.EnsureFront(ctx, mbid) }()
+		<-started
+		go func() { results <- service.RefreshFront(ctx, mbid) }()
+		synctest.Wait()
+		if calls := client.frontCallCount(); calls != 1 {
+			t.Errorf("downloads before Default completed = %d, want 1", calls)
+		}
+		close(release)
+		if err := errors.Join(<-results, <-results); err != nil {
+			t.Fatal(err)
+		}
+		front, err := store.ReadCoverArtArchiveFront(ctx, mbid)
+		if err != nil || !front.Found || !bytes.Equal(front.Data, updated) || client.frontCallCount() != 2 {
+			t.Fatalf("concurrent refresh: downloads=%d, updated=%v, err=%v", client.frontCallCount(), bytes.Equal(front.Data, updated), err)
+		}
+	})
 }
 
 func TestProviderArtworkEnsureFrontCoalescesConcurrentAttempts(t *testing.T) {

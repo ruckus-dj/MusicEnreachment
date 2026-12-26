@@ -98,11 +98,10 @@ func TestDisabledCoversAllowPublicationWithoutCertifyingAbsence(t *testing.T) {
 func TestCoverOrderKeepsBackgroundGalleryIndependent(t *testing.T) {
 	ctx := t.Context()
 	png := providerArtworkPNG(t, color.White)
+	updated := providerArtworkPNG(t, color.Black)
 	for _, first := range []string{"apple_music", "caa"} {
 		t.Run(first, func(t *testing.T) {
-			store := &imageStoreFixture{artworkPublicationStoreFixture: &artworkPublicationStoreFixture{
-				providerArtworkStoreFixture: newProviderArtworkStoreFixture(), mbid: uuid.NewString(),
-			}}
+			store := &imageStoreFixture{artworkPublicationStoreFixture: newManualArtworkStore(t)}
 			store.eligible[store.mbid] = true
 			client := newProviderArtworkClientFixture()
 			client.list = []coverart.Image{{ID: "7", Back: true}}
@@ -120,15 +119,49 @@ func TestCoverOrderKeepsBackgroundGalleryIndependent(t *testing.T) {
 					return []musicbrainz.URLRelation{{URL: "https://music.apple.com/us/album/42"}}, nil
 				}),
 				appleMusicAlbumFixture(func(context.Context, string) (applemusic.Image, error) {
-					return applemusic.Image{Data: png, MIME: "image/png"}, nil
+					return applemusic.Image{Data: download.data, MIME: download.mime}, nil
 				}),
 			)
 			service.policy = &imagePolicyFixture{policy: domain.MediaPolicy{Covers: order, ArtistImages: []string{"apple_music"}}}
+			var modes []domain.CatalogMode
+			service.findApple = func(ctx context.Context, key string, mode domain.CatalogMode) ([]domain.Cover, error) {
+				modes = append(modes, mode)
+				return service.appleMusic.FindCovers(ctx, key)
+			}
 			if err := service.EnsureFront(ctx, store.mbid); err != nil {
 				t.Fatal(err)
 			}
 			if (appleCalls == 1) != (first == "apple_music") || appleCalls+client.frontCallCount() != 1 || client.imageCallCount() != 0 {
 				t.Fatal("front acquisition ignored priority or fetched gallery originals")
+			}
+			initialAppleCalls := appleCalls
+			download.data = updated
+			client.setFront(store.mbid, download)
+			if err := service.EnsureFront(ctx, store.mbid); err != nil || appleCalls+client.frontCallCount() != 1 {
+				t.Fatalf("Default queried providers for a present front or failed: %v", err)
+			}
+			front, err := store.ReadCoverArtArchiveFront(ctx, store.mbid)
+			if err != nil || !front.Found || !slices.Equal(front.Data, png) {
+				t.Fatalf("Default did not retain the cached front: %v", err)
+			}
+			if err := service.RefreshFront(ctx, store.mbid); err != nil {
+				t.Fatal(err)
+			}
+			if appleCalls != 2*initialAppleCalls || appleCalls+client.frontCallCount() != 2 || client.imageCallCount() != 0 {
+				t.Fatalf("refresh with %s first: Apple=%d CAA=%d gallery=%d", first, appleCalls, client.frontCallCount(), client.imageCallCount())
+			}
+			front, err = store.ReadCoverArtArchiveFront(ctx, store.mbid)
+			if err != nil || !front.Found || !slices.Equal(front.Data, updated) {
+				t.Fatalf("ForceRefresh did not replace the cached front: %v", err)
+			}
+			if first == "apple_music" {
+				if !slices.Equal(modes, []domain.CatalogMode{domain.Default, domain.ForceRefresh}) {
+					t.Fatalf("Apple lookup modes = %v", modes)
+				}
+				slices.Reverse(order)
+				if err := service.RefreshFront(ctx, store.mbid); err != nil || client.frontCallCount() != 1 || appleCalls != 2 {
+					t.Fatalf("CAA first after cached Apple front: CAA=%d Apple=%d err=%v", client.frontCallCount(), appleCalls, err)
+				}
 			}
 			if err := service.EnsureGallery(ctx, store.mbid); err != nil || client.imageCallCount() != 1 {
 				t.Fatalf("background gallery: %v", err)

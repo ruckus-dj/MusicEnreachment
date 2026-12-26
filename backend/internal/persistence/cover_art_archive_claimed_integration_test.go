@@ -317,6 +317,9 @@ func TestCoverArtOriginalRequestClaimedFrontRollsBackWhenAppleWins(t *testing.T)
 	defer func() { _ = tx.Rollback() }()
 	var pid int
 	requireCoverArtSave(t, tx.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid))
+	previous := []byte("previous apple front")
+	previousDigest := sha256.Sum256(previous)
+	requireCoverArtSave(t, upsertStandaloneReleaseFront(ctx, tx, release.String(), previous, prefix.MIME, previousDigest[:], int64(len(previous)), &appleURL))
 	requireCoverArtSave(t, upsertStandaloneReleaseFront(ctx, tx, release.String(), apple, prefix.MIME, appleDigest[:], int64(len(apple)), &appleURL))
 
 	original := []byte("CAA original")
