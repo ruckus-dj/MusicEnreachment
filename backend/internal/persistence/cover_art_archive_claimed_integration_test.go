@@ -312,6 +312,23 @@ func TestCoverArtOriginalRequestClaimedFrontRollsBackWhenAppleWins(t *testing.T)
 	apple := []byte("apple front")
 	appleDigest := sha256.Sum256(apple)
 	appleURL := "https://example.test/cover"
+	appleFirst, caaFirst := []string{"apple_music", "caa"}, []string{"caa", "apple_music"}
+	setOrder := func(order []string) {
+		t.Helper()
+		raw, err := json.Marshal(map[string][]string{"covers": order})
+		requireCoverArtSave(t, err)
+		f.exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('media_provider_policy',?)
+			ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, string(raw))
+	}
+	lookup := func(order []string, refresh bool) context.Context {
+		t.Helper()
+		state, err := repository.ReadCoverArtArchiveRelease(ctx, release.String())
+		requireCoverArtSave(t, err)
+		guarded, err := state.WithFrontGuard(ctx, order, refresh)
+		requireCoverArtSave(t, err)
+		return guarded
+	}
+	fallback := lookup(appleFirst, false)
 	tx, err := f.db.BeginTx(ctx, nil)
 	requireCoverArtSave(t, err)
 	defer func() { _ = tx.Rollback() }()
@@ -334,12 +351,74 @@ func TestCoverArtOriginalRequestClaimedFrontRollsBackWhenAppleWins(t *testing.T)
 		t.Fatalf("unproven front bypassed preferred Apple front: applied=%v, err=%v", got, err)
 	}
 
+	rejectCAA := func(request context.Context) {
+		t.Helper()
+		applied, err := repository.SaveClaimedCoverArtArchiveFront(request, release, prefix.ImageID, token, original, prefix.MIME, &observed)
+		if applied || !errors.Is(err, ErrCoverFrontStale) {
+			t.Fatalf("stale CAA acceptance: applied=%v, err=%v", applied, err)
+		}
+	}
+	rejectCAA(fallback)
+	appleRequest := lookup(appleFirst, true)
+	rejectCAA(appleRequest) // Apple-first fallback cannot replace a present Apple front.
+	setOrder(caaFirst)
+	if err := repository.SaveAppleMusicReleaseFront(appleRequest, release.String(), appleURL, previous, prefix.MIME); !errors.Is(err, ErrCoverFrontStale) {
+		t.Fatalf("late Apple write after switching to CAA: %v", err)
+	}
+	rejectCAA(lookup(caaFirst, false))
+	caaRequest := lookup(caaFirst, true)
+	setOrder(appleFirst)
+	applied, err := repository.FinishCoverArtOriginalRequestFailure(caaRequest, release, prefix.ImageID, token, &observed, true, nil)
+	if applied || !errors.Is(err, ErrCoverFrontStale) {
+		t.Fatalf("late failure after policy change: applied=%v, err=%v", applied, err)
+	}
+	rejectCAA(caaRequest)
+	setOrder(caaFirst)
+	rejectCAA(caaRequest) // Same order again, different settings version.
+
+	// Hold a newer Apple version uncommitted so the snapshot check passes
+	// and only the conditional UPDATE can reject the stale CAA write.
+	caaRequest = lookup(caaFirst, true)
+	winner, err := f.db.BeginTx(ctx, nil)
+	requireCoverArtSave(t, err)
+	defer func() { _ = winner.Rollback() }()
+	requireCoverArtSave(t, winner.NewRaw(`SELECT pg_backend_pid()`).Scan(ctx, &pid))
+	newURL := "https://example.test/new-cover"
+	requireCoverArtSave(t, upsertStandaloneReleaseFront(ctx, winner, release.String(), apple, prefix.MIME, appleDigest[:], int64(len(apple)), &newURL))
+	done = startRejectedCoverArtWrite(func() (bool, error) {
+		return repository.SaveClaimedCoverArtArchiveFront(caaRequest, release, prefix.ImageID, token, original, prefix.MIME, &observed)
+	})
+	waitForPublicationNamespaceBlocker(t, ctx, f.db, pid, done)
+	var caaPID int
+	requireCoverArtSave(t, f.db.NewRaw(`SELECT pid FROM pg_stat_activity
+		WHERE datname=current_database() AND ?=ANY(pg_blocking_pids(pid))
+		AND query ILIKE '%UPDATE cover_art_archive_release%'`, pid).Scan(ctx, &caaPID))
+
+	// The settings writer must wait for CAA's shared gate until the CAS finishes.
+	settingsDone := make(chan error, 1)
+	go func() {
+		settingsDone <- NewSettingsRepository(f.db).Set(ctx, "media_provider_policy", `{"covers":["apple_music","caa"]}`)
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, f.db, caaPID, settingsDone)
+	requireCoverArtSave(t, winner.Commit())
+	writeErr := <-done
+	requireCoverArtSave(t, <-settingsDone)
+	if !errors.Is(writeErr, ErrCoverFrontStale) {
+		t.Fatalf("CAA write after concurrent Apple update: %v", writeErr)
+	}
+
 	front, err := repository.ReadCoverArtArchiveFront(ctx, release.String())
 	if err != nil || !bytes.Equal(front.Data, apple) {
 		t.Fatalf("preferred front changed: %+v, %v", front, err)
 	}
+	var storedURL string
+	requireCoverArtSave(t, f.db.NewRaw(`SELECT front_apple_music_url FROM cover_art_archive_release WHERE release_mbid=?`, release).Scan(ctx, &storedURL))
+	if storedURL != newURL {
+		t.Fatalf("winning Apple URL = %q, want %q", storedURL, newURL)
+	}
 	_, err = repository.ReadCoverArtArchiveImage(ctx, release.String(), prefix.ImageID)
-	if !errors.Is(err, ErrCoverArtArchiveImageNotFound) || requireCoverArtCheckpoint(t, repository, release, prefix).Witness() != observed {
+	checkpoint := requireCoverArtCheckpoint(t, repository, release, prefix)
+	if !errors.Is(err, ErrCoverArtArchiveImageNotFound) || checkpoint.Witness() != observed || !bytes.Equal(checkpoint.Data, prefix.Data) {
 		t.Fatalf("Apple-winning transaction changed image or checkpoint: %v", err)
 	}
 	requireCoverArtWakeCount(t, f.db, 0)

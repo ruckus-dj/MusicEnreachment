@@ -203,6 +203,10 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 		if err != nil || len(order) == 0 || !refresh && !shouldCheckProviderFront(state, order, time.Now()) {
 			return err
 		}
+		ctx, err := state.WithFrontGuard(ctx, order, refresh)
+		if err != nil {
+			return err
+		}
 		var unresolved error
 		for _, code := range order {
 			if err := ctx.Err(); err != nil {
@@ -268,7 +272,7 @@ func (service *ProviderArtwork) ensureArchiveFront(ctx context.Context, mbid str
 			errors.Is(err, persistence.ErrCoverArtOriginalRequestNotDue) {
 			return false, nil, err
 		}
-		if errors.Is(err, errArtworkOriginalNotApplied) {
+		if errors.Is(err, errArtworkOriginalNotApplied) || errors.Is(err, persistence.ErrCoverFrontStale) {
 			return false, nil, err
 		}
 		finishErr := service.finishArtworkDownloadFailure(ctx, mbid, data, result, errors.Is(err, errProviderArtworkInvalidOriginal), err)

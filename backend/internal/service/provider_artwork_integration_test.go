@@ -145,6 +145,21 @@ func TestProviderArtworkGalleryResumesVerifiedOriginalWithPostgreSQL(t *testing.
 	}
 }
 
+func seedAppleFrontForCAARefresh(t *testing.T, db *bun.DB, provider *ProviderArtwork, mbid string) {
+	t.Helper()
+	ctx := t.Context()
+	if err := persistence.NewLibraryRepository(db).SaveAppleMusicReleaseFront(ctx, mbid,
+		"https://music.apple.com/us/album/42", providerArtworkPNG(t, color.White), "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO app_setting(setting_name,setting_value)
+		VALUES ('media_provider_policy','{"covers":["caa","apple_music"]}')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`); err != nil {
+		t.Fatal(err)
+	}
+	provider.policy = &imagePolicyFixture{policy: domain.MediaPolicy{Covers: []string{"caa", "apple_music"}}}
+}
+
 // TestProviderArtworkRestoredFrontReusesGalleryOriginalWithPostgreSQL covers the
 // reverse order: the exact front endpoint fails first, the numeric gallery
 // original is downloaded later, and a restored front request proves identity
@@ -203,24 +218,31 @@ func TestProviderArtworkRestoredFrontReusesGalleryOriginalWithPostgreSQL(t *test
 	frontBefore := transport.countURL(transport.frontURL())
 
 	restarted := NewProviderArtwork(repository, coverart.NewClient(&http.Client{Transport: transport}), nil)
-	if err := restarted.EnsureFront(ctx, mbid); err != nil {
-		t.Fatalf("restore front from cached original: %v", err)
+	for _, mode := range []domain.CatalogMode{domain.Default, domain.ForceRefresh} {
+		run := restarted.EnsureFront
+		if mode == domain.ForceRefresh {
+			seedAppleFrontForCAARefresh(t, db, restarted, mbid)
+			run = restarted.RefreshFront
+		}
+		if err := run(ctx, mbid); err != nil {
+			t.Fatalf("reuse cached original in mode %v: %v", mode, err)
+		}
+		front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
+		if err != nil || !front.Found || !bytes.Equal(front.Data, originalPNG) || front.ImageID == nil || *front.ImageID != "1001" {
+			t.Fatalf("restored front in mode %v = %#v, %v", mode, front, err)
+		}
 	}
 	if got := transport.countURL(transport.archiveURL("1001")); got != archiveBefore {
 		t.Fatalf("restored front fetched archive.org body: transfers %d -> %d", archiveBefore, got)
 	}
-	if got := transport.countURL(transport.frontURL()); got != frontBefore+1 {
-		t.Fatalf("front endpoint requests after restore = %d, want %d", got, frontBefore+1)
+	if got := transport.countURL(transport.frontURL()); got != frontBefore+2 {
+		t.Fatalf("front endpoint requests after restore and refresh = %d, want %d", got, frontBefore+2)
 	}
 	after, found, err := repository.ReadCoverArtArchiveResume(ctx, mbid, "1001", "image/jpeg")
 	if err != nil || !found || after.Generation != before.Generation {
 		t.Fatalf("cache reuse changed the checkpoint: found=%v error=%v", found, err)
 	}
 
-	front, err = repository.ReadCoverArtArchiveFront(ctx, mbid)
-	if err != nil || !front.Found || !bytes.Equal(front.Data, originalPNG) || front.ImageID == nil || *front.ImageID != "1001" {
-		t.Fatalf("restored front = %#v, %v", front, err)
-	}
 	var releaseFrontData []byte
 	if err := db.NewRaw(`SELECT front_data FROM cover_art_archive_release WHERE release_mbid=?`, mbid).Scan(ctx, &releaseFrontData); err != nil {
 		t.Fatalf("read release front bytes: %v", err)

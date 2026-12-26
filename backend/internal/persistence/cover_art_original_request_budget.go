@@ -277,10 +277,13 @@ func (repository *LibraryRepository) FinishCoverArtOriginalRequestObservedFailur
 	if err := validateCoverArtArchiveResumeWitness(observed, originalID, partial.MIME); err != nil {
 		return false, fmt.Errorf("finish cover art original request: %w", err)
 	}
-	if prefix == nil && (!invalidate || observed == nil) {
-		return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, nil, retryAfter, failure)
+	if prefix == nil && (!invalidate || observed == nil) && !guardedFront(ctx) {
+		return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, nil, retryAfter, failure, frontGuard{})
 	}
 	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, CoverArtOriginalRequestConsumed, func(ctx context.Context, tx bun.Tx) (bool, error) {
+		if err := guardFrontWrite(ctx, tx, release.String()); err != nil {
+			return false, err
+		}
 		if invalidate {
 			if err := deleteObservedCoverArtArchiveResume(ctx, tx, release, observed); err != nil {
 				return false, err
@@ -290,7 +293,7 @@ func (repository *LibraryRepository) FinishCoverArtOriginalRequestObservedFailur
 			return false, nil
 		}
 		return recordCoverArtOriginalRequestPrefix(ctx, tx, release, token, partial, true, observed)
-	}, retryAfter, failure)
+	}, retryAfter, failure, currentFrontGuard(ctx))
 }
 
 var errCoverArtOriginalNotApplied = errors.New("cover art original was not applied")
@@ -298,10 +301,10 @@ var errCoverArtOriginalNotApplied = errors.New("cover art original was not appli
 // A payload callback runs after a live-claim read. Its edits commit only if
 // the conditional settlement still owns the claim after all payload writes.
 func (repository *LibraryRepository) finishCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error)) (bool, error) {
-	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, disposition, payload, nil, nil)
+	return repository.settleCoverArtOriginalRequest(ctx, release, originalID, token, disposition, payload, nil, nil, frontGuard{})
 }
 
-func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error), retryAfter *time.Duration, failure *CoverArtOriginalFailure) (bool, error) {
+func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, disposition CoverArtOriginalRequestDisposition, payload func(context.Context, bun.Tx) (bool, error), retryAfter *time.Duration, failure *CoverArtOriginalFailure, failureGuard frontGuard) (bool, error) {
 	if err := validateCoverArtOriginalRequestKey(release, originalID, token); err != nil {
 		return false, fmt.Errorf("finish cover art original request: %w", err)
 	}
@@ -392,6 +395,11 @@ func (repository *LibraryRepository) settleCoverArtOriginalRequest(ctx context.C
 			// A competing settlement or expiry (even while this UPDATE waits)
 			// must roll back every payload edit.
 			return errCoverArtOriginalClaimLost
+		}
+		// A checkpoint or claim write may have waited behind another writer.
+		// Recheck after both edits so a changed front rolls them back together.
+		if err == nil && failureGuard.version != "" {
+			err = failureGuard.checkSnapshot(ctx, tx)
 		}
 		applied = err == nil
 		return err

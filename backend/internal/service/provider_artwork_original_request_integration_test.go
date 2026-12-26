@@ -142,12 +142,14 @@ func (roundTrip claimedArtworkRoundTripper) RoundTrip(req *http.Request) (*http.
 func TestProviderArtworkAcceptsFrontAndSettlesClaimAtomically(t *testing.T) {
 	t.Parallel()
 	for _, tt := range []struct {
-		name     string
-		rollback bool
-		cancel   bool
+		name           string
+		rollback       bool
+		identicalApple bool
+		cancel         bool
 	}{
 		{name: "committed despite ambiguous reply"},
 		{name: "rolled back with failed settlement", rollback: true},
+		{name: "rolled back over identical Apple front", rollback: true, identicalApple: true},
 		{name: "committed despite ambiguous reply to cancelled caller", cancel: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -160,6 +162,9 @@ func TestProviderArtworkAcceptsFrontAndSettlesClaimAtomically(t *testing.T) {
 			edition := uuid.New()
 			const id = "1001"
 			png := providerArtworkPNG(t, color.RGBA{R: 80, A: 255})
+			if tt.identicalApple {
+				png = providerArtworkPNG(t, color.White) // Same bytes as seedAppleFrontForCAARefresh.
+			}
 			if err := repository.SaveCoverArtArchiveResume(ctx, edition.String(), persistence.CoverArtArchiveResume{
 				ImageID: id, MIME: "image/png", ETag: `"original"`, TotalSizeBytes: int64(len(png)), Data: png[:24],
 			}); err != nil {
@@ -184,15 +189,32 @@ func TestProviderArtworkAcceptsFrontAndSettlesClaimAtomically(t *testing.T) {
 				}
 				provider.originals = store
 			}
-			if err := provider.EnsureFront(callCtx, edition.String()); (err != nil) != (tt.rollback || tt.cancel) ||
-				tt.cancel && !errors.Is(err, context.Canceled) {
+			run := provider.EnsureFront
+			if tt.identicalApple || !tt.rollback && !tt.cancel {
+				seedAppleFrontForCAARefresh(t, db, provider, edition.String())
+				run = provider.RefreshFront
+			}
+			err := run(callCtx, edition.String())
+			if (err != nil) != (tt.rollback || tt.cancel) || tt.cancel && !errors.Is(err, context.Canceled) {
 				t.Fatalf("front completion returned %v; rollback=%v cancelled=%v", err, tt.rollback, tt.cancel)
 			}
+			if tt.rollback && !strings.Contains(err.Error(), "injected budget success failure") {
+				t.Fatalf("expected settlement trigger failure, got %v", err)
+			}
 			front, err := repository.ReadCoverArtArchiveFront(ctx, edition.String())
-			if err != nil || front.Found == tt.rollback || !tt.rollback && !bytes.Equal(front.Data, png) {
+			wantFront := !tt.rollback || tt.identicalApple
+			if err != nil || front.Found != wantFront || wantFront && !bytes.Equal(front.Data, png) {
 				t.Fatalf("front cache found=%v, error=%v; rollback=%v", front.Found, err, tt.rollback)
 			}
-			if _, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, "image/png"); err != nil || found != tt.rollback {
+			if tt.identicalApple {
+				var apple bool
+				if err := db.NewRaw(`SELECT front_apple_music_url IS NOT NULL FROM cover_art_archive_release WHERE release_mbid=?`,
+					edition).Scan(ctx, &apple); err != nil || !apple {
+					t.Fatalf("rollback lost Apple front: %v", err)
+				}
+			}
+			prefix, found, err := repository.ReadCoverArtArchiveResume(ctx, edition.String(), id, "image/png")
+			if err != nil || found != tt.rollback || found && !bytes.Equal(prefix.Data, png[:24]) {
 				t.Fatalf("checkpoint found=%v, error=%v; rollback=%v", found, err, tt.rollback)
 			}
 			state := "succeeded"

@@ -286,14 +286,19 @@ func (service *ProviderArtwork) commitArtworkDownload(ctx context.Context, mbid,
 	if err == nil && applied {
 		return ctx.Err()
 	}
-	if errors.Is(err, persistence.ErrReleaseArtworkExecutionStale) {
+	if errors.Is(err, persistence.ErrReleaseArtworkExecutionStale) || errors.Is(err, persistence.ErrCoverFrontStale) {
 		return err
 	}
-	// A connection error can hide a committed transaction. A stale claim or
+	// A rejected front claim did not write the observed version, even if
+	// another provider saved identical bytes.
+	if front && err == nil {
+		return errArtworkOriginalNotApplied
+	}
+	// A connection error can hide a committed transaction. A stale gallery claim or
 	// an immutable cache can also coexist with a matching stored result. Read
 	// the authoritative cache once; don't retry the write, settle again, or
 	// fetch any more bytes.
-	match, readErr := service.matchesArtworkDownload(ctx, mbid, galleryID, data, result)
+	match, readErr := service.matchesArtworkDownload(ctx, request, galleryID, data, result)
 	if match {
 		return ctx.Err()
 	}
@@ -303,16 +308,20 @@ func (service *ProviderArtwork) commitArtworkDownload(ctx context.Context, mbid,
 	return errors.Join(ctx.Err(), fmt.Errorf("complete cover art original request: %w", err), readErr)
 }
 
-func (service *ProviderArtwork) matchesArtworkDownload(ctx context.Context, mbid, galleryID string, data []byte, result coverart.Result) (bool, error) {
+func (service *ProviderArtwork) matchesArtworkDownload(ctx context.Context, request *artworkOriginalRequest, galleryID string, data []byte, result coverart.Result) (bool, error) {
 	readCtx, cancel := resumeStoreContext(ctx)
 	defer cancel()
 	digest := sha256.Sum256(data)
 	if galleryID == "" {
-		front, err := service.store.ReadCoverArtArchiveFront(readCtx, mbid)
-		return err == nil && front.Found && front.MIME != nil && *front.MIME == result.MIME &&
-			(front.ImageID == nil || *front.ImageID == result.OriginalID) && bytes.Equal(front.SHA256, digest[:]), err
+		store, ok := service.store.(interface {
+			ConfirmClaimedCoverArtArchiveFront(context.Context, uuid.UUID, string, uuid.UUID, string, []byte) (bool, error)
+		})
+		if !ok {
+			return false, nil
+		}
+		return store.ConfirmClaimedCoverArtArchiveFront(readCtx, request.releaseID, request.originalID, request.token, result.MIME, digest[:])
 	}
-	image, err := service.store.ReadCoverArtArchiveImage(readCtx, mbid, galleryID)
+	image, err := service.store.ReadCoverArtArchiveImage(readCtx, request.releaseID.String(), galleryID)
 	if errors.Is(err, persistence.ErrCoverArtArchiveImageNotFound) {
 		return false, nil
 	}

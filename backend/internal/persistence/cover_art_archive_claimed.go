@@ -11,6 +11,22 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// ConfirmClaimedCoverArtArchiveFront resolves a lost commit response. The
+// same transaction must have settled this token and written the current front.
+func (repository *LibraryRepository) ConfirmClaimedCoverArtArchiveFront(ctx context.Context, release uuid.UUID, originalID string, token uuid.UUID, mime string, digest []byte) (bool, error) {
+	var committed bool
+	err := repository.db.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM cover_art_original_request_budget b
+		JOIN cover_art_archive_release r ON r.release_mbid=b.release_mbid AND r.xmin=b.xmin
+		LEFT JOIN cover_art_archive_image i ON i.release_mbid=r.release_mbid AND i.image_id=r.front_image_id
+		WHERE b.release_mbid=? AND b.original_id=? AND b.claim_token=? AND b.claim_expires_at IS NULL
+			AND r.front_status='present' AND r.front_apple_music_url IS NULL
+			AND (r.front_image_id IS NULL OR r.front_image_id=b.original_id)
+			AND COALESCE(r.front_mime, i.mime)=? AND COALESCE(r.front_sha256, i.sha256)=?
+	)`, release, originalID, token, mime, digest).Scan(ctx, &committed)
+	return committed, err
+}
+
 // SaveClaimedCoverArtArchiveFront atomically accepts a verified front and
 // settles its exact claim. It returns false for a stale claim or an original
 // that could not be accepted.

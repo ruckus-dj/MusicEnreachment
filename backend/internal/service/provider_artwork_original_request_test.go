@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"image/color"
 	"image/png"
 	"io"
 	"net/http"
@@ -46,6 +47,28 @@ func TestProviderArtworkFrontCacheReadFailureIsNotAnAdmissionWait(t *testing.T) 
 				t.Fatalf("front returned %v, want ordinary retry for the cache read failure", err)
 			}
 		})
+	}
+}
+
+func TestProviderArtworkRejectedFrontWithIdenticalBytes(t *testing.T) {
+	ctx, edition := t.Context(), uuid.New()
+	data := providerArtworkPNG(t, color.White)
+	store := &originalDeadlineStore{providerArtworkStoreFixture: newProviderArtworkStoreFixture()}
+	if err := store.SaveCoverArtArchiveFront(ctx, edition.String(), "", data, "image/png"); err != nil {
+		t.Fatal(err)
+	}
+	service := newProviderArtwork(store, newProviderArtworkClientFixture())
+	result := coverart.Result{OriginalID: "42", MIME: "image/png", OriginalRequest: &artworkOriginalRequest{
+		store: store, releaseID: edition, originalID: "42", token: uuid.New(), settleBy: time.Now().Add(time.Minute),
+	}}
+	for _, tt := range []struct{ writeErr, want error }{
+		{nil, errArtworkOriginalNotApplied},
+		{persistence.ErrCoverFrontStale, persistence.ErrCoverFrontStale},
+	} {
+		store.write = func(context.Context) error { return tt.writeErr }
+		if err := service.commitArtworkDownload(ctx, edition.String(), "", data, result); !errors.Is(err, tt.want) {
+			t.Fatalf("identical front returned %v, want %v", err, tt.want)
+		}
 	}
 }
 
