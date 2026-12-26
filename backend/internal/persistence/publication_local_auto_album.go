@@ -95,9 +95,15 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 	if err != nil {
 		return fmt.Errorf("automatic Local album target threshold is invalid: %w", ErrIncomingMatchConflict)
 	}
-	if generation.CurrentRunID == nil || *generation.CurrentRunID != commit.OutageRunID ||
-		generation.RequestedGeneration != commit.ObservedRequestGeneration || generation.HighWater < 0 {
+	if commit.ObservedRequestGeneration < 1 || generation.RequestedGeneration != commit.ObservedRequestGeneration {
 		return fmt.Errorf("automatic Local album generation changed: %w", ErrIncomingMatchConflict)
+	}
+	var highWater int64
+	if commit.OutageRunID != uuid.Nil {
+		if generation.CurrentRunID == nil || *generation.CurrentRunID != commit.OutageRunID || generation.HighWater < 0 {
+			return fmt.Errorf("automatic Local album outage changed: %w", ErrIncomingMatchConflict)
+		}
+		highWater = generation.HighWater
 	}
 	selected, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{commit.ProviderReleaseID})
 	if err != nil {
@@ -198,7 +204,7 @@ func (repository *IncomingMatchCandidateRepository) requestLocalAutoAlbumPublica
 		AuthorityRevision:         target.Target.AuthorityRevision,
 		OutageRunID:               commit.OutageRunID,
 		ObservedRequestGeneration: commit.ObservedRequestGeneration,
-		HighWater:                 generation.HighWater,
+		HighWater:                 highWater,
 		ProviderReleaseID:         commit.ProviderReleaseID,
 		LocalReleaseID:            incumbent.LocalReleaseID,
 		DecisionDigest:            decisionDigest,
@@ -262,7 +268,7 @@ func decodePublicationLocalLayout(raw json.RawMessage) (publicationAutoAlbumLoca
 	}
 	if layout.Version != publicationAutoAlbumLocalLayoutVersion || layout.LocalApplyOperationID == uuid.Nil ||
 		layout.GroupID == uuid.Nil || layout.GroupRevision == "" || layout.AuthorityRevision < 0 ||
-		layout.OutageRunID == uuid.Nil || layout.ObservedRequestGeneration < 1 || layout.HighWater < 0 ||
+		layout.ObservedRequestGeneration < 1 || layout.HighWater < 0 ||
 		layout.ProviderReleaseID == uuid.Nil || layout.LocalReleaseID == uuid.Nil ||
 		layout.DecisionDigest == "" ||
 		!publicationLocalCatalogDigest(layout.CatalogDigest) || !jsonObject(layout.LayoutTarget) || len(layout.Sources) == 0 {
@@ -391,7 +397,7 @@ func publicationLocalSourceForPosition(
 
 // readPublicationLocalAutoAlbum returns the Local grant only while the exact
 // succeeded Local operation, current group revision, automatic authority,
-// outage generation and output epoch still describe it. A retained Local
+// catalog receipt or outage, and output epoch still describe it. A retained Local
 // recheck is deliberately not required: its own row is deleted after a proved
 // non-winning comparison while this grant remains valid.
 func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, delivery uuid.UUID) (*PublicationAutoAlbumRequest, error) {
@@ -423,6 +429,14 @@ func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, del
 	return &request, nil
 }
 
+// Ordinary Local grants follow the persisted catalog decision across MB runs.
+const publicationLocalReceiptSQL = `
+	generation.catalog_apply_receipt @> jsonb_build_object(
+		'code','local','generation',album.local_layout->'observed_request_generation',
+		'local_release_id',album.release_id,'operation_id',album.apply_operation_id)
+	AND album.local_layout->>'local_apply_operation_id'=album.apply_operation_id::text
+	AND album.local_layout->>'local_release_id'=album.release_id::text`
+
 func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request PublicationAutoAlbumRequest, layout publicationAutoAlbumLocalLayout) (bool, error) {
 	if layout.LocalApplyOperationID != request.ApplyOperationID || layout.LocalReleaseID != request.ReleaseID {
 		return false, nil
@@ -432,7 +446,6 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 		JOIN incoming_group current_group ON current_group.id=? AND current_group.revision=? AND NOT current_group.manual
 		JOIN incoming_grouping_state grouping ON grouping.singleton
 		JOIN incoming_matching_generation generation ON generation.group_id=current_group.id
-			AND generation.current_run_id=? AND generation.high_water=?
 			AND generation.requested_generation>=?
 		JOIN publication_namespace_state namespace ON namespace.singleton AND namespace.output_epoch=?
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=current_group.id
@@ -442,8 +455,20 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 		AND NOT EXISTS (SELECT 1 FROM matching_local_recheck WHERE local_apply_operation_id=op.id AND state='publishing')`
 	var snapshot string
 	var needsRefresh, reconciled bool
-	err := db.NewRaw(query, layout.GroupID, layout.GroupRevision, layout.OutageRunID, layout.HighWater,
-		layout.ObservedRequestGeneration, request.OutputEpoch, request.ApplyOperationID, layout.AuthorityRevision).Scan(ctx, &snapshot, &needsRefresh, &reconciled)
+	args := []any{layout.GroupID, layout.GroupRevision, layout.ObservedRequestGeneration,
+		request.OutputEpoch, request.ApplyOperationID, layout.AuthorityRevision}
+	if layout.OutageRunID == uuid.Nil {
+		query += ` AND EXISTS (SELECT 1 FROM publication_automatic_album album
+			WHERE album.apply_operation_id=op.id AND album.release_id=?
+			AND album.local_layout->'observed_request_generation'=to_jsonb(?::bigint)
+			AND album.local_layout->>'outage_run_id'='00000000-0000-0000-0000-000000000000'
+			AND ` + publicationLocalReceiptSQL + `)`
+		args = append(args, request.ReleaseID, layout.ObservedRequestGeneration)
+	} else {
+		query += ` AND generation.current_run_id=? AND generation.high_water=?`
+		args = append(args, layout.OutageRunID, layout.HighWater)
+	}
+	err := db.NewRaw(query, args...).Scan(ctx, &snapshot, &needsRefresh, &reconciled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -457,11 +482,12 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 		stored.ProviderReleaseID != layout.ProviderReleaseID || stored.DecisionDigest != layout.DecisionDigest {
 		return false, nil
 	}
-	// Reconciliation is requested globally. Wait for it to settle; the original
-	// outage and unchanged group/run fences, not the latest wake number, identify
-	// this grant. Admission also recaptures the exact layout and source bindings.
+	// A global reconciliation can advance the wake number without changing the decision.
 	if needsRefresh || !reconciled {
 		return false, ErrMatchingTargetNeedsRefresh
+	}
+	if layout.OutageRunID == uuid.Nil {
+		return true, nil
 	}
 	outageRunID, err := currentMatchingMusicBrainzOutageFallback(ctx, db, layout.GroupID, layout.ObservedRequestGeneration)
 	return outageRunID == layout.OutageRunID, err

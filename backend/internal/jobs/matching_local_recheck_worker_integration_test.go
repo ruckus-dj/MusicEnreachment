@@ -54,6 +54,8 @@ const (
 	localRecheckPinAfterAdmission
 	localRecheckProviderMoveRestart
 	localRecheckProviderSamePathRestart
+	localOnlyFirstPublication
+	localPreferredFirstPublication
 )
 
 func TestMatchingLocalRecheckPublicationRejectsLostAuthorityPostgreSQL(t *testing.T) {
@@ -100,6 +102,8 @@ func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
 		mode           localRecheckProviderMode
 	}{
 		{"without CURRENT", "without CURRENT", localRecheckProviderHealthy},
+		{"preferred Local before MusicBrainz responds", "without CURRENT", localPreferredFirstPublication},
+		{"first Local publication with MusicBrainz disabled", "without CURRENT", localOnlyFirstPublication},
 		{"same position", "same position", localRecheckProviderHealthy},
 		{"same position pinned Local", "same position", localRecheckPinnedLocal},
 		{"different position", "different position", localRecheckProviderHealthy},
@@ -344,10 +348,11 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	inserter := &incomingMatchingReconcileInserterSlot{}
 	operations := service.NewOperationsWithRiver(fixture.setup, inserter)
+	localCatalog := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
+		Repository: persistence.NewMatchingLocalCatalogRepository(db),
+	})
 	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, fetch, fixture.setup, inserter, fixture.inventory).
-		WithLocalFallback(fallback, service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
-			Repository: persistence.NewMatchingLocalCatalogRepository(db),
-		}))
+		WithLocalFallback(fallback, localCatalog)
 	reconcileWorker := NewIncomingMatchingReconcileWorker(fixture.inventory, reconcile)
 	evaluator := service.NewMatchingEvaluationService(groups, grouping, providerCache, candidates, fixture.registry)
 	matchingWorker := NewMatchingEvaluationWorker(fixture.setup, evaluator, operations).
@@ -367,6 +372,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	client, pool, err := PrepareWithWorkers(ctx, fixture.databaseURL, db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, reconcileWorker)
 		river.AddWorker(workers, matchingWorker)
+		river.AddWorker(workers, &CurrentArtistCalculationWorker{})
+		river.AddWorker(workers, NewMatchingApplyWorker(fixture.setup, operations))
 		river.AddWorker(workers, providerWorker)
 		river.AddWorker(workers, NewProviderArtistCardWorker(fetch))
 		river.AddWorker(workers, NewMatchingLocalRecheckDueWorker(localRecheck))
@@ -417,6 +424,63 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if mode == localOnlyFirstPublication || mode == localPreferredFirstPublication {
+		if err := fixture.setup.SetCatalogPolicy(ctx, "musicbrainz", 10, mode == localPreferredFirstPublication); err != nil {
+			t.Fatal(err)
+		}
+		if err := fixture.setup.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+			t.Fatal(err)
+		}
+		if err := deliverReconciliation(eventID); err != nil {
+			t.Fatal(err)
+		}
+		var groupID uuid.UUID
+		var generation int64
+		var admitted bool
+		if err := db.NewRaw(`SELECT group_id,requested_generation,
+			EXISTS (SELECT 1 FROM matching_provider_dependency)
+			FROM incoming_matching_generation WHERE requested_generation=reconciled_generation
+			AND catalog_apply_receipt->>'code'='local'`).Scan(ctx, &groupID, &generation, &admitted); err != nil || admitted != (mode == localPreferredFirstPublication) {
+			t.Fatalf("first Local publication MB admitted=%v, err=%v", admitted, err)
+		}
+		verifyLocalFirstPublication(t, ctx, fixture, client, groupID, generation)
+		if mode == localPreferredFirstPublication {
+			var runID, applyID uuid.UUID
+			if err := db.NewRaw(`SELECT d.parent_run_id,(g.catalog_apply_receipt->>'operation_id')::uuid
+				FROM incoming_matching_generation g JOIN matching_provider_dependency d ON d.parent_run_id=g.current_run_id
+				JOIN operation o ON o.id=d.request_id
+				WHERE g.group_id=? AND o.kind='provider_artist_search' AND d.terminal_outcome IS NULL`,
+				groupID).Scan(ctx, &runID, &applyID); err != nil {
+				t.Fatalf("read pending MusicBrainz search after Local apply: %v", err)
+			}
+			if _, err := fixture.setup.ReadCurrentArtistCalculationStart(ctx, uuid.New(), groupID, nil); !errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) {
+				t.Fatalf("another run must not recover the Local winner's inputs: %v", err)
+			}
+			healthy.Store(true)
+			deliverLateMusicBrainzEvaluation(t, ctx, db, runID, providerWorker, matchingWorker,
+				NewCurrentArtistCalculationWorker(fixture.setup, client, operations))
+			var preserved bool
+			if err := db.NewRaw(`SELECT EXISTS (SELECT FROM incoming_match_evaluation e
+				JOIN incoming_matching_generation g ON g.group_id=e.group_id
+				WHERE e.group_id=? AND e.target_run_id=? AND e.result_kind=?
+				AND e.current_artist_input->'release_ids'=jsonb_build_array(?::text)
+				AND e.evaluation_evidence#>>'{evaluation_decision,outcome}'='unique'
+				AND e.evaluation_evidence#>>'{evaluation_decision,selected_release,provider_release_key}'=?
+				AND jsonb_array_length(e.evaluation_evidence#>'{evaluation_decision,assignments}')=1
+				AND g.current_run_id=e.target_run_id
+				AND g.local_catalog_result->>'generation'=g.requested_generation::text
+				AND g.local_catalog_result#>>'{evidence,evaluation_decision,selected_release,provider_release_id}'=?
+				AND g.requested_generation=? AND g.reconciled_generation=g.requested_generation
+				AND g.catalog_apply_receipt->>'code'='local' AND g.catalog_apply_receipt->>'operation_id'=?)
+				AND NOT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=?)
+				AND (SELECT count(*)=1 AND bool_and(apply_operation_id=?) FROM publication_automatic_album)`,
+				groupID, runID, persistence.MatchingArtistCurrentResultKind, releaseMBID, releaseMBID, localEdition.ID.String(), generation, applyID.String(),
+				runID, applyID).Scan(ctx, &preserved); err != nil || !preserved {
+				t.Fatalf("late MusicBrainz run %s must save its evaluation and preserve the sole Local grant: %v", runID, err)
+			}
+		}
+		return
 	}
 	if err := deliverReconciliation(eventID); err != nil {
 		t.Fatal(err)
@@ -1417,6 +1481,98 @@ func verifyManualLocalDecisionBeforeFallbackApply(
 	var snooze *river.JobSnoozeError
 	if !errors.As(deliveryErr, &snooze) {
 		t.Fatalf("stale automatic Local fallback delivery = %v; want the deferred snooze boundary", deliveryErr)
+	}
+}
+
+func deliverLateMusicBrainzEvaluation(t *testing.T, ctx context.Context, db *bun.DB, runID uuid.UUID,
+	provider *ProviderFetchWorker, matching *MatchingEvaluationWorker, calculation *CurrentArtistCalculationWorker,
+) {
+	t.Helper()
+	// This single-release fixture has one provider request per acquisition phase.
+	for range 16 {
+		var operationID uuid.UUID
+		var jobID int64
+		var kind string
+		if err := db.NewRaw(`SELECT pending.operation_id,j.id,j.kind FROM (
+				SELECT o.id AS operation_id,o.river_job_id FROM matching_provider_dependency d
+				JOIN operation o ON o.id=d.request_id WHERE d.parent_run_id=? AND d.terminal_outcome IS NULL
+				UNION ALL
+				SELECT run_id,river_job_id FROM matching_delivery WHERE run_id=? AND consumed_at IS NULL
+			) pending JOIN river_job j ON j.id=pending.river_job_id
+			ORDER BY pending.operation_id=?,j.id DESC LIMIT 1`, runID, runID, runID).Scan(ctx, &operationID, &jobID, &kind); err != nil {
+			t.Fatalf("read next MusicBrainz delivery: %v", err)
+		}
+		setMatchingRiverJobRunning(t, ctx, db, jobID)
+		row := &rivertype.JobRow{ID: jobID, Attempt: 1}
+		var err error
+		switch kind {
+		case (service.ProviderFetchOperationArgs{}).Kind():
+			err = provider.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
+				JobRow: row, Args: service.ProviderFetchOperationArgs{OperationID: operationID},
+			})
+		case (service.MatchingEvaluationOperationArgs{}).Kind():
+			err = matching.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
+				JobRow: row, Args: service.MatchingEvaluationOperationArgs{OperationID: runID},
+			})
+		case (persistence.CurrentArtistCalculationJobArgs{}).Kind():
+			if err := calculation.Work(ctx, &river.Job[persistence.CurrentArtistCalculationJobArgs]{
+				JobRow: row, Args: persistence.CurrentArtistCalculationJobArgs{OperationID: runID},
+			}); err != nil {
+				t.Fatalf("calculate late MusicBrainz evaluation: %v", err)
+			}
+			return
+		default:
+			t.Fatalf("unexpected MusicBrainz delivery %q", kind)
+		}
+		if err != nil {
+			t.Fatalf("deliver %s job %d: %v", kind, jobID, err)
+		}
+	}
+	t.Fatalf("MusicBrainz run %s did not reach calculation", runID)
+}
+
+func verifyLocalFirstPublication(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, client persistence.RiverInserter, groupID uuid.UUID, generation int64) {
+	t.Helper()
+	db := fixture.database
+	candidates := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(client).
+		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
+	var applyID uuid.UUID
+	if err := db.NewRaw(`SELECT (catalog_apply_receipt->>'operation_id')::uuid FROM incoming_matching_generation
+		WHERE group_id=? AND requested_generation=?`,
+		groupID, generation).Scan(ctx, &applyID); err != nil {
+		t.Fatalf("read first Local admission: %v", err)
+	}
+	delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, applyID)
+	if err := candidates.ResolveCatalogSelection(ctx, groupID, generation); err != nil {
+		t.Fatalf("replay Local selection: %v", err)
+	}
+	var preserved bool
+	if err := db.NewRaw(`SELECT (SELECT count(*) FROM publication_automatic_album)=1
+		AND NOT EXISTS (SELECT FROM matching_local_recheck)
+		AND EXISTS (SELECT FROM incoming_matching_generation g
+			JOIN scan_pipeline_match_admission a ON a.group_id=g.group_id
+			JOIN publication_automatic_album album ON album.apply_operation_id=(g.catalog_apply_receipt->>'operation_id')::uuid
+			WHERE g.group_id=? AND a.generation=? AND album.apply_operation_id=? AND album.local_layout IS NOT NULL
+			AND (a.run_id=album.apply_operation_id OR EXISTS (SELECT 1 FROM scan_pipeline_publication p
+				WHERE p.parent_operation_id=a.run_id AND p.operation_id=album.apply_operation_id))
+			AND g.catalog_apply_receipt->>'code'='local'
+			AND (g.catalog_apply_receipt->>'generation')::bigint=a.generation
+			AND (g.catalog_apply_receipt->>'local_release_id')::uuid=album.release_id)`,
+		groupID, generation, applyID).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("replay must preserve one Local grant and its admission without a recheck: preserved=%t err=%v", preserved, err)
+	}
+	album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, applyID, delivery)
+	if err != nil || album == nil || album.ApplyOperationID != applyID || len(album.Scope) != 1 ||
+		!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
+		t.Fatalf("read original Local grant after replay: %+v, %v", album, err)
+	}
+	position := album.Scope[0].PositionID
+	snapshot, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, album.ReleaseID, position)
+	if err != nil || snapshot == nil || len(snapshot.Sources) != 1 {
+		t.Fatalf("read first Local publication source: %+v, %v", snapshot, err)
+	}
+	if err := fixture.setup.VerifyAutomaticAlbumPrerequisites(ctx, *album, position, snapshot.Sources[0].Selection); err != nil {
+		t.Fatalf("first publication rejected Local grant without recheck: %v", err)
 	}
 }
 

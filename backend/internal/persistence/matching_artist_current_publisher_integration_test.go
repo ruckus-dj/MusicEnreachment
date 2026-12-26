@@ -145,7 +145,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	}
 	read := func() persistence.CurrentArtistCalculationStart {
 		t.Helper()
-		start, err := setup.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, fixture.releaseKeys[:1])
+		start, err := setup.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, fixture.releaseKeys[:1])
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -400,7 +400,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 
 	// A genuinely evaluated empty shortlist still saves every active member.
 	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, fixture.group.ID)
-	empty, err := setup.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, nil)
+	empty, err := setup.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -414,6 +414,9 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	}
 	publish(automatic, empty, claim, true, nil)
 	assertCommitted(automatic, empty)
+	if err := setup.ValidateCatalogMissForTest(ctx, fixture.group.ID, automatic.runID); err != nil {
+		t.Fatalf("fresh artist miss should permit Local: %v", err)
+	}
 	control("no_candidate", 1)
 	var replaced int
 	if err := persistence.ReadMatchingApplyDiagnostics(ctx, db, func(row persistence.MatchingApplyDiagnostic) {
@@ -436,6 +439,10 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 
 	// Admit the requested recalculation under the new threshold.
 	last := newDelivery("automatic")
+	// The current child can arrive after ACK. Bind it to the real request
+	// generation so the worker must record its winner in the same commit.
+	exec(`UPDATE matching_run_target target SET reconciliation_generation=g.requested_generation
+		FROM incoming_matching_generation g WHERE target.group_id=g.group_id AND target.run_id=?`, last.runID)
 	lastStart := read()
 	result = calculateUnique(lastStart)
 	publish(last, lastStart, claim, true, nil)
@@ -516,6 +523,13 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	exec(`UPDATE matching_run SET state='waiting_provider' WHERE id=?`, last.runID)
 	exec(`UPDATE operation SET state='running',stage='waiting_provider',finished_at=NULL WHERE id=?`, last.runID)
 	runCurrentArtistApplyJobs(t, db, setup, newest.runID, last.runID, fixture.provider, fixture.releaseID)
+	var appliedOnce bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM incoming_matching_generation
+		WHERE group_id=? AND catalog_apply_receipt->>'code'='musicbrainz'
+		AND catalog_apply_receipt->>'generation'=requested_generation::text
+		AND requested_generation=reconciled_generation)`, fixture.group.ID).Scan(ctx, &appliedOnce); err != nil || !appliedOnce {
+		t.Fatalf("missing MusicBrainz receipt after ACK and replay: %v", err)
+	}
 	applied := control("applied", 1)
 	if applied.Count("assignment") != 2 || applied.Count("local_recording") != 1 || applied.Count("local_release") != 1 || applied.Count("local_position") != 2 || applied.Count("position_content") != 2 {
 		t.Fatal("control lost applied identities")
@@ -688,7 +702,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 	}
 }
 
-func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, runID, groupID uuid.UUID) {
+func claimAcknowledgedMatchingApply(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, runID, groupID uuid.UUID) (uuid.UUID, int64, int64, int64) {
 	t.Helper()
 	ctx := t.Context()
 	var id uuid.UUID
@@ -708,6 +722,13 @@ func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence
 	if err != nil || !claimed {
 		t.Fatalf("claim apply: claimed=%v err=%v", claimed, err)
 	}
+	return id, jobID, epoch, before
+}
+
+func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, runID, groupID uuid.UUID) {
+	t.Helper()
+	ctx := t.Context()
+	id, jobID, epoch, before := claimAcknowledgedMatchingApply(t, db, setup, runID, groupID)
 	calls := 0
 	calculate := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
 		calls++

@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -15,10 +16,55 @@ type reconcileOutageFallbackStub struct {
 	runID         uuid.UUID
 	generation    int64
 	target        persistence.MatchingLayoutTarget
+	mbDisabled    bool
+	localFirst    bool
+	onCapture     func()
+	requests      *reconcileCurrentRequestsStub
+	saveErr       error
+	saveCalls     int
+	resolutions   int
+	localResult   persistence.LocalCatalogResult
 	applyErr      error
 	settlementErr error
 	commits       []persistence.AutomaticLocalFallbackCommit
 	settlements   []persistence.AutomaticLocalFallbackSettlement
+}
+
+func (stub *reconcileOutageFallbackStub) ResolveCatalogSelection(ctx context.Context, groupID uuid.UUID, generation int64) error {
+	stub.resolutions++
+	request := stub.requests.requests[0]
+	if request.GroupID != groupID || request.RequestedGeneration != generation || len(stub.localResult.Evidence) == 0 || len(stub.requests.acked) > 0 {
+		return errors.New("catalog selection outside the pending generation")
+	}
+	return stub.requests.AcknowledgeCurrentRequest(ctx, groupID, generation)
+}
+
+func (stub *reconcileOutageFallbackStub) ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error) {
+	priority := 20
+	if stub.localFirst {
+		priority = 5
+	}
+	return []persistence.CatalogPolicy{
+		{Code: "musicbrainz", Priority: 10, Enabled: !stub.mbDisabled},
+		{Code: "local", Priority: priority, Enabled: true},
+	}, nil
+}
+
+func (stub *reconcileOutageFallbackStub) ReadLocalCatalogResult(context.Context, uuid.UUID, int64, json.RawMessage) (persistence.LocalCatalogResult, error) {
+	return stub.localResult, nil
+}
+
+func (stub *reconcileOutageFallbackStub) SaveLocalCatalogResult(_ context.Context, groupID uuid.UUID, generation int64, result persistence.LocalCatalogResult) error {
+	stub.saveCalls++
+	request := stub.requests.requests[0]
+	if groupID != request.GroupID || generation != request.RequestedGeneration || len(stub.requests.acked) != 0 {
+		return fmt.Errorf("unexpected Local save for %s generation %d, acknowledgements=%v", groupID, generation, stub.requests.acked)
+	}
+	if stub.saveErr != nil {
+		return stub.saveErr
+	}
+	stub.localResult = result
+	return nil
 }
 
 func (stub *reconcileOutageFallbackStub) CurrentMatchingMusicBrainzOutageFallback(_ context.Context, _ uuid.UUID, generation int64) (uuid.UUID, error) {
@@ -29,6 +75,9 @@ func (stub *reconcileOutageFallbackStub) CurrentMatchingMusicBrainzOutageFallbac
 }
 
 func (stub *reconcileOutageFallbackStub) CaptureMatchingLayoutTarget(context.Context, uuid.UUID) (persistence.MatchingLayoutTarget, error) {
+	if stub.onCapture != nil {
+		stub.onCapture()
+	}
 	return stub.target, nil
 }
 
@@ -55,18 +104,19 @@ func (stub reconcileLocalLayoutStub) CalculateLayout(context.Context, []persiste
 
 // TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission
 // protects the continuation boundary: an outage-specific generation must never
-// also admit MusicBrainz, a later generation must continue to ordinary
-// admission, and a proved absence must settle as fenced manual review without
-// partial application.
+// also admit MusicBrainz. A later generation must save Local evidence and
+// resolve both catalogs before acknowledgement.
 func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t *testing.T) {
 	delivery := IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9}
-	releaseID := uuid.New()
+	releaseID, trackID := uuid.New(), uuid.New()
+	memberID := domain.MediaVariantID{1}
 	selected := MatchingLocalLayoutStage{
 		Stage: MatchingLayoutStage{
-			Decision:          MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected},
+			Decision:          MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: releaseID.String()},
 			ProviderReleaseID: &releaseID,
-			Assignments:       []MatchingLayoutAssignment{{FileMemberID: domain.MediaVariantID{10}, ProviderTrackID: uuid.New()}},
+			Assignments:       []MatchingLayoutAssignment{{FileMemberID: memberID, ProviderTrackID: trackID}},
 		},
+		Assignments:  []MatchingDecisionAssignment{{FileMemberID: memberID, ProviderTrackID: trackID, Medium: 1, Position: 1}},
 		HeaderDigest: "headers",
 		ReleaseIDs:   []uuid.UUID{releaseID},
 		LayoutDigest: "layout",
@@ -78,6 +128,7 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 	newReconciler := func(groupID uuid.UUID, requestGeneration int64, outage *reconcileOutageFallbackStub, layout MatchingLocalLayoutStage) (*IncomingMatchingReconciliation, *reconcileProviderStub, *reconcileAdmissionStub, *reconcileCurrentRequestsStub) {
 		provider, admission := &reconcileProviderStub{}, &reconcileAdmissionStub{}
 		requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{GroupID: groupID, RequestedGeneration: requestGeneration}}}
+		outage.requests = requests
 		reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{reconcileTestSnapshot(t, map[uuid.UUID]string{groupID: "Artist"}, nil)}, provider, admission, reconcileRiverStub{}, requests).
 			WithLocalFallback(outage, reconcileLocalLayoutStub{layout: layout})
 		return reconciler, provider, admission, requests
@@ -93,23 +144,122 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		if len(provider.queries) != 0 || len(admission.groups) != 0 || len(requests.acked) != 0 {
 			t.Fatalf("queries=%v admissions=%v acknowledgements=%#v", provider.queries, admission.groups, requests.acked)
 		}
-		if len(outage.commits) != 1 || outage.commits[0].GroupID != groupID || outage.commits[0].OutageRunID != runID || outage.commits[0].ObservedRequestGeneration != 8 {
-			t.Fatalf("commits=%#v", outage.commits)
+		if outage.saveCalls != 0 || len(outage.commits) != 1 || outage.commits[0].GroupID != groupID || outage.commits[0].OutageRunID != runID || outage.commits[0].ObservedRequestGeneration != 8 {
+			t.Fatalf("Local saves=%d commits=%#v", outage.saveCalls, outage.commits)
 		}
 	})
 
-	t.Run("later generation continues to artist admission", func(t *testing.T) {
+	t.Run("later generation saves Local and admits MusicBrainz before acknowledgement", func(t *testing.T) {
 		groupID := uuid.New()
-		outage := &reconcileOutageFallbackStub{runID: uuid.New(), generation: 4}
+		target := persistence.MatchingLayoutTarget{Evidence: []byte(`{"schema_version":1}`), Threshold: 0.8}
+		outage := &reconcileOutageFallbackStub{runID: uuid.New(), generation: 4, target: target}
 		reconciler, provider, admission, requests := newReconciler(groupID, 8, outage, selected)
 		if err := reconciler.ReconcileCurrent(context.Background(), delivery); err != nil {
 			t.Fatal(err)
 		}
-		if len(provider.queries) != 1 || len(admission.groups) != 1 || admission.groups[0] != groupID || len(outage.commits) != 0 {
-			t.Fatalf("queries=%v admissions=%v commits=%#v", provider.queries, admission.groups, outage.commits)
+		if len(provider.queries) != 1 || len(admission.groups) != 1 || admission.groups[0] != groupID {
+			t.Fatalf("queries=%v admissions=%v", provider.queries, admission.groups)
+		}
+		if len(outage.commits) != 0 || len(outage.settlements) != 0 {
+			t.Fatalf("commits=%#v settlements=%#v", outage.commits, outage.settlements)
+		}
+		result := outage.localResult
+		decision, decodeErr := DecodeMatchingDecision(result.Evidence)
+		if outage.saveCalls != 1 || outage.resolutions != 1 || string(result.LayoutTarget) != string(target.Evidence) ||
+			decodeErr != nil || decision.SelectedRelease == nil || decision.SelectedRelease.ProviderReleaseID != releaseID ||
+			len(decision.Assignments) != 1 || decision.Assignments[0].FileMemberID != memberID || decision.Assignments[0].ProviderTrackID != trackID {
+			t.Fatalf("Local saves=%d result=%#v", outage.saveCalls, result)
 		}
 		if len(requests.acked) != 1 || requests.acked[0].GroupID != groupID || requests.acked[0].RequestedGeneration != 8 {
 			t.Fatalf("acknowledgements=%#v", requests.acked)
+		}
+
+		// A new reconciler must consume the saved decision without calculating
+		// again. The empty layout would fail validation if it were reached.
+		outage = &reconcileOutageFallbackStub{target: target, localResult: result}
+		reconciler, _, _, requests = newReconciler(groupID, 8, outage, MatchingLocalLayoutStage{})
+		if err := reconciler.ReconcileCurrent(context.Background(), delivery); err != nil || outage.saveCalls != 0 || len(requests.acked) != 1 {
+			t.Fatalf("resume: error=%v saves=%d acknowledgements=%v", err, outage.saveCalls, requests.acked)
+		}
+
+		outage = &reconcileOutageFallbackStub{runID: outage.runID, generation: 4, target: target, saveErr: errors.New("Local save failed")}
+		reconciler, _, _, requests = newReconciler(groupID, 8, outage, selected)
+		err := reconciler.ReconcileCurrent(context.Background(), delivery)
+		if err == nil || outage.saveCalls != 1 || len(requests.acked) != 0 {
+			t.Fatalf("error=%v Local saves=%d acknowledgements=%#v", err, outage.saveCalls, requests.acked)
+		}
+	})
+
+	t.Run("restart after MusicBrainz applied resumes only Local", func(t *testing.T) {
+		store := &reconcileOutageFallbackStub{}
+		reconciler, provider, admission, requests := newReconciler(uuid.New(), 8, store, selected)
+		requests.inactiveGroup = true
+		requests.requests[0].ResumeLocal = true
+		store.saveErr = persistence.ErrIncomingMatchingTargetInactive
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || len(requests.acked) != 0 {
+			t.Fatalf("missing evidence must keep Local pending: err=%v ack=%v", err, requests.acked)
+		}
+		store.saveErr = nil
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+			t.Fatal(err)
+		}
+		if store.saveCalls != 2 || store.resolutions != 0 || len(requests.acked) != 1 || len(requests.inactiveAck) != 0 ||
+			len(provider.queries) != 0 || len(admission.groups) != 0 {
+			t.Fatalf("recovery saves=%d resolutions=%d ack=%v inactive=%v queries=%v admissions=%v",
+				store.saveCalls, store.resolutions, requests.acked, requests.inactiveAck, provider.queries, admission.groups)
+		}
+	})
+
+	t.Run("obsolete Local target cannot delay an applied MusicBrainz generation", func(t *testing.T) {
+		store := &reconcileOutageFallbackStub{saveErr: persistence.ErrLateLocalTargetChanged}
+		reconciler, _, _, requests := newReconciler(uuid.New(), 8, store, selected)
+		requests.requests[0].ResumeLocal = true
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil || len(requests.acked) != 1 || store.resolutions != 0 {
+			t.Fatalf("obsolete Local recovery err=%v ack=%v resolutions=%d", err, requests.acked, store.resolutions)
+		}
+	})
+
+	t.Run("missing MB configuration blocks only a lower priority Local", func(t *testing.T) {
+		for _, localFirst := range []bool{false, true} {
+			store := &reconcileOutageFallbackStub{localFirst: localFirst}
+			reconciler, provider, _, requests := newReconciler(uuid.New(), 8, store, selected)
+			provider.err = ErrMusicBrainzConfigurationMissing
+			err := reconciler.ReconcileCurrent(t.Context(), delivery)
+			if localFirst {
+				if err != nil || store.resolutions != 1 || len(requests.acked) != 1 {
+					t.Fatalf("preferred Local: err=%v resolutions=%d ack=%v", err, store.resolutions, requests.acked)
+				}
+			} else if !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || store.resolutions != 0 || len(requests.acked) != 0 {
+				t.Fatalf("pending MB: err=%v resolutions=%d ack=%v", err, store.resolutions, requests.acked)
+			}
+		}
+	})
+
+	t.Run("overlapping events resolve Local once when MusicBrainz is disabled", func(t *testing.T) {
+		store := &reconcileOutageFallbackStub{
+			mbDisabled: true,
+			target:     persistence.MatchingLayoutTarget{Evidence: []byte(`{"schema_version":1}`), Threshold: 0.8},
+		}
+		reconciler, provider, admission, requests := newReconciler(uuid.New(), 8, store, selected)
+		other := delivery
+		other.EventID, other.RiverJobID = uuid.New(), delivery.RiverJobID+1
+		var otherErr error
+		captures := 0
+		store.onCapture = func() {
+			captures++
+			if captures == 1 {
+				otherErr = reconciler.ReconcileCurrent(t.Context(), other)
+			}
+		}
+		err := reconciler.ReconcileCurrent(t.Context(), delivery)
+		if err != nil || !errors.Is(otherErr, ErrIncomingMatchingReconciliationDeferred) || !errors.Is(otherErr, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("first event=%v overlapping event=%v", err, otherErr)
+		}
+		if len(provider.queries) != 0 || captures != 1 || store.saveCalls != 1 || len(store.localResult.Evidence) == 0 {
+			t.Fatalf("queries=%v captures=%d saves=%d result=%#v", provider.queries, captures, store.saveCalls, store.localResult)
+		}
+		if len(admission.groups) != 0 || len(requests.acked) != 1 || store.resolutions != 1 || len(store.commits) != 0 || len(store.settlements) != 0 {
+			t.Fatalf("admissions=%v acknowledgements=%v commits=%v settlements=%v", admission.groups, requests.acked, store.commits, store.settlements)
 		}
 	})
 
@@ -127,8 +277,8 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		if len(requests.acked) != 0 {
 			t.Fatalf("negative settlement bypassed the fenced repository: acknowledgements=%#v", requests.acked)
 		}
-		if len(outage.settlements) != 1 {
-			t.Fatalf("settlements=%#v", outage.settlements)
+		if outage.saveCalls != 0 || len(outage.settlements) != 1 {
+			t.Fatalf("Local saves=%d settlements=%#v", outage.saveCalls, outage.settlements)
 		}
 		settlement := outage.settlements[0]
 		if settlement.GroupID != groupID || settlement.OutageRunID != runID || settlement.ObservedRequestGeneration != 8 ||

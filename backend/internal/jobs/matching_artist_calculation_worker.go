@@ -13,7 +13,7 @@ import (
 
 type currentArtistCalculationRepository interface {
 	ClaimCurrentArtistCalculationDelivery(context.Context, uuid.UUID, int64, int) (*persistence.CurrentArtistCalculationDelivery, error)
-	ReadCurrentArtistCalculationStart(context.Context, uuid.UUID, []string) (persistence.CurrentArtistCalculationStart, error)
+	ReadCurrentArtistCalculationStart(context.Context, uuid.UUID, uuid.UUID, []string) (persistence.CurrentArtistCalculationStart, error)
 	PublishCurrentArtistCalculationForDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, persistence.CurrentArtistCalculationStart, persistence.CurrentArtistCalculationResult) (bool, error)
 	SettleCurrentArtistCalculationWithoutResult(context.Context, persistence.RiverInserter, uuid.UUID, int64, persistence.CurrentArtistCalculationDelivery, error, bool) (bool, error)
 }
@@ -39,7 +39,7 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 	if err != nil || delivery == nil {
 		return err
 	}
-	start, err := worker.repository.ReadCurrentArtistCalculationStart(ctx, delivery.GroupID, delivery.ReleaseIDs)
+	start, err := worker.repository.ReadCurrentArtistCalculationStart(ctx, runID, delivery.GroupID, delivery.ReleaseIDs)
 	if err != nil {
 		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, false)
 	}

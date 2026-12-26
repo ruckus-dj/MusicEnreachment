@@ -50,3 +50,11 @@ func (repository *SetupManagerRepository) MaterializeCurrentArtistOperationForTe
 	})
 	return outcome, err
 }
+
+// Reuse the real publisher fixtures to exercise the negative evidence fence
+// without constructing an unrelated Local album in each fixture.
+func (repository *SetupManagerRepository) ValidateCatalogMissForTest(ctx context.Context, groupID, runID uuid.UUID) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return validateCatalogMusicBrainzMiss(ctx, tx, groupID, runID)
+	})
+}

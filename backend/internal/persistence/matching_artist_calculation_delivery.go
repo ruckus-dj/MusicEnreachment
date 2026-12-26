@@ -369,7 +369,7 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		}
 		// Keep input locks in publication order, before making owner writes.
 		// Retain the locks through the enqueue; discard all read values.
-		_, inputErr := readCurrentArtistCalculationInputTx(ctx, tx, phase.GroupID, selection.ReleaseIDs)
+		_, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, phase.GroupID, selection.ReleaseIDs, true)
 		now := time.Now().UTC()
 		var next currentArtistTransition
 		switch {

@@ -149,7 +149,7 @@ func TestCanonicalArtistEmptySearchReviewHasExplicitEmptyDependencies(t *testing
 	if err != nil || delivery == nil || delivery.RecoveryVersion != policy.RecoveryPlanVersion || len(delivery.ReleaseIDs) != 1 || delivery.ReleaseIDs[0] != recovered.source.releaseKeys[0] {
 		t.Fatalf("claim recovery calculation: delivery=%+v err=%v", delivery, err)
 	}
-	start, err := recovered.repository.ReadCurrentArtistCalculationStart(recovered.ctx, delivery.GroupID, delivery.ReleaseIDs)
+	start, err := recovered.repository.ReadCurrentArtistCalculationStart(recovered.ctx, uuid.Nil, delivery.GroupID, delivery.ReleaseIDs)
 	if err != nil {
 		t.Fatal(err)
 	}

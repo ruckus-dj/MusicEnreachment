@@ -162,11 +162,10 @@ func TestIncomingMatchingCurrentReconciliationCompletesWhenObsoleteQuiescenceFai
 }
 
 func TestIncomingMatchingCurrentReconciliationDefersWithoutArtistsAfterProcessingPlannedGroups(t *testing.T) {
-	// Current reconciliation visits pending generations in group-ID order. Use
-	// fixed IDs so the artist-bearing group is processed before the artistless
-	// fallback defers the delivery.
-	plannedID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	deferredID := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	// Current reconciliation visits pending generations in group-ID order. A deferred
+	// catalog must not starve a later group in the same delivery.
+	deferredID := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	plannedID := uuid.MustParse("00000000-0000-4000-8000-000000000002")
 	snapshot := reconcileTestSnapshot(t, map[uuid.UUID]string{plannedID: "Artist", deferredID: ""}, nil)
 	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{
 		{GroupID: plannedID, RequestedGeneration: 2}, {GroupID: deferredID, RequestedGeneration: 3},

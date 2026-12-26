@@ -84,7 +84,7 @@ func observeMatchingApply(ctx context.Context, tx bun.Tx, header IncomingMatchEv
 		return row, nil
 	}
 	row.AuthorityChanged = authority.Revision != header.MatchingAuthorityRevision
-	input, err := readCurrentArtistCalculationInput(ctx, tx, header.GroupID, saved.ReleaseIDs, false)
+	input, err := readCurrentArtistCalculationInput(ctx, tx, uuid.Nil, header.GroupID, saved.ReleaseIDs, false)
 	switch {
 	case errors.Is(err, ErrMatchingCanonicalGraphUnavailable), errors.Is(err, ErrMatchingRecordingCardsUnavailable):
 		row.Unavailable = "graph_unavailable"

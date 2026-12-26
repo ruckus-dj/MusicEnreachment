@@ -344,6 +344,7 @@ func Run(ctx context.Context, config Config) error {
 	}
 	libraryPublications.WithPublicationCommands(publicationCommands)
 	setupManagerRepository.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
+	setupManagerRepository.SetLocalAlbumScorer(service.ScorePublicationMatchingLayoutCapture)
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)

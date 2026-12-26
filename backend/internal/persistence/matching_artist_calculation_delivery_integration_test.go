@@ -664,7 +664,7 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					fixture.group.ID).Scan(ctx, &stalePublished); err != nil || stalePublished {
 					t.Fatalf("displaced calculation published: published=%v err=%v", stalePublished, err)
 				}
-				live, err := repository.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, releases)
+				live, err := repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, releases)
 				if err != nil {
 					t.Fatal(err)
 				}

@@ -14,6 +14,7 @@ import (
 // in the transaction that consumes the decision.
 type MatchingLocalLayoutStage struct {
 	Stage        MatchingLayoutStage
+	Assignments  []MatchingDecisionAssignment
 	HeaderDigest string
 	ReleaseIDs   []uuid.UUID
 	LayoutDigest string
@@ -42,6 +43,7 @@ func (service *MatchingLocalCatalogSnapshotService) CalculateLayout(
 	}
 	return MatchingLocalLayoutStage{
 		Stage:        stage,
+		Assignments:  matchingLayoutReviewAssignments(candidates.Layouts, stage),
 		HeaderDigest: candidates.Local.HeaderDigest,
 		ReleaseIDs:   candidates.Local.ReleaseIDs,
 		LayoutDigest: candidates.Local.LayoutDigest,

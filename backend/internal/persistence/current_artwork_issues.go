@@ -161,8 +161,14 @@ AND NOT EXISTS (
 				WHERE op.id=album.apply_operation_id AND op.kind='matching_evaluation_v1'
 					AND op.state='succeeded' AND op.stage='local_fallback_applied'
 					AND NOT current_group.manual AND current_group.revision=album.local_layout->>'group_revision'
-					AND generation.current_run_id::text=album.local_layout->>'outage_run_id'
-					AND to_jsonb(generation.high_water)=album.local_layout->'high_water'
+					AND CASE WHEN album.local_layout->>'outage_run_id'='00000000-0000-0000-0000-000000000000' THEN
+						jsonb_typeof(album.local_layout->'observed_request_generation')='number'
+						AND album.local_layout->'observed_request_generation'>'0'::jsonb
+						AND ` + publicationLocalReceiptSQL + `
+					ELSE
+						generation.current_run_id::text=album.local_layout->>'outage_run_id'
+						AND to_jsonb(generation.high_water)=album.local_layout->'high_water'
+					END
 					AND generation.requested_generation>=CASE
 						WHEN pg_input_is_valid(album.local_layout->>'observed_request_generation','bigint')
 						THEN (album.local_layout->>'observed_request_generation')::bigint END

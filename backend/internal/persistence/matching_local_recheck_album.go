@@ -53,8 +53,7 @@ func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		return err
 	}
 	if lock {
-		// Defaults have no row to lock until the first settings write.
-		if _, err := tx.ExecContext(ctx, `LOCK TABLE catalog_policy IN SHARE MODE`); err != nil {
+		if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
 			return fmt.Errorf("lock Local recheck catalog policy: %w", err)
 		}
 	}
@@ -99,32 +98,8 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 			return ErrMatchingAlbumReview
 		}
 	}
-	// Protect absent pins through their binding FK, and existing automatic
-	// choices against a concurrent ON CONFLICT update to a manual pin.
-	for _, query := range []string{
-		`SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
-		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
-		`SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_release_id FOR UPDATE`,
-		`SELECT release_id FROM metadata_edition WHERE release_id IN (?) ORDER BY release_id,position_id FOR UPDATE`,
-		`SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
-			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
-			return fmt.Errorf("lock album replacement authority: %w", err)
-		}
-	}
-	var manual bool
-	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM metadata_edition WHERE release_id IN (?) AND pinned
-		UNION ALL SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
-			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected
-		UNION ALL SELECT 1 FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
-			WHERE r.release_id IN (?) AND a.mode='manual'
-	)`, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &manual); err != nil {
+	if err := guardMatchingAlbumAuthority(ctx, tx, albums); err != nil {
 		return err
-	}
-	if manual {
-		return ErrMatchingAlbumReview
 	}
 	var current []matchingAlbumCurrent
 	if err := tx.NewRaw(`SELECT p.position_id,p.source_sha256,
@@ -152,6 +127,44 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 		}
 	}
 	return validateMatchingAlbumCoverage(current, incumbent.Sources, decision.Assignments, slots, observation.DestinationSlots)
+}
+
+// Defaults have no row to lock until the first settings write.
+func lockMatchingCatalogPolicies(ctx context.Context, tx bun.Tx) error {
+	_, err := tx.ExecContext(ctx, `LOCK TABLE catalog_policy IN SHARE MODE`)
+	return err
+}
+
+func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
+	// Protect absent pins through their binding FK, and existing automatic
+	// choices against a concurrent ON CONFLICT update to a manual pin.
+	for _, query := range []string{
+		`SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR UPDATE`,
+		`SELECT id FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
+		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
+		`SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_release_id FOR UPDATE`,
+		`SELECT release_id FROM metadata_edition WHERE release_id IN (?) ORDER BY release_id,position_id FOR UPDATE`,
+		`SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
+			return fmt.Errorf("lock album replacement authority: %w", err)
+		}
+	}
+	var manual bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM metadata_edition WHERE release_id IN (?) AND pinned
+		UNION ALL SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
+			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected
+		UNION ALL SELECT 1 FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) AND a.mode='manual'
+	)`, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &manual); err != nil {
+		return err
+	}
+	if manual {
+		return ErrMatchingAlbumReview
+	}
+	return nil
 }
 
 func validateMatchingAlbumCoverage(current []matchingAlbumCurrent, sources []matchingLocalRecheckSnapshotSource,

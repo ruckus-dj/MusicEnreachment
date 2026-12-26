@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -46,7 +47,7 @@ type CurrentArtistCalculationStart struct {
 
 // ReadCurrentArtistCalculationStart reads a coherent snapshot for scoring.
 // Publication rechecks that evidence against live inputs under its write fences.
-func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx context.Context, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationStart, error) {
+func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx context.Context, runID, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationStart, error) {
 	var start CurrentArtistCalculationStart
 	// nextval allocates the ordering token, so this transaction cannot be
 	// read-only even though it doesn't change any matching inputs.
@@ -54,7 +55,7 @@ func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx 
 		if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
 			return fmt.Errorf("allocate current artist calculation order: %w", err)
 		}
-		input, err := readCurrentArtistCalculationInput(ctx, tx, groupID, releaseIDs, false)
+		input, err := readCurrentArtistCalculationInput(ctx, tx, runID, groupID, releaseIDs, false)
 		if err != nil {
 			return err
 		}
@@ -73,10 +74,10 @@ var errArtistIdentificationChanged = fmt.Errorf("identified editions require a n
 // start read. The caller must take any output admission gate first and keep
 // this read's locks through the write. It must not lock evaluation rows first.
 func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationInput, error) {
-	return readCurrentArtistCalculationInput(ctx, tx, groupID, releaseIDs, true)
+	return readCurrentArtistCalculationInput(ctx, tx, uuid.Nil, groupID, releaseIDs, true)
 }
 
-func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string, lock bool) (CurrentArtistCalculationInput, error) {
+func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID, releaseIDs []string, lock bool) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: groupID}
 	if groupID == uuid.Nil || len(releaseIDs) > MatchingReleaseShortlistLimit || !slices.IsSorted(releaseIDs) {
 		return input, errors.New("current artist calculation requires a group and a bounded sorted shortlist")
@@ -86,7 +87,7 @@ func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, groupID u
 			return input, errors.New("current artist calculation has invalid release identities")
 		}
 	}
-	input, err := readCurrentMatchingCalculationTarget(ctx, tx, groupID, lock)
+	input, err := readCurrentMatchingCalculationTarget(ctx, tx, runID, groupID, lock)
 	if err != nil {
 		return input, err
 	}
@@ -128,11 +129,11 @@ func readCurrentArtistCalculationGraph(ctx context.Context, tx bun.Tx, input *Cu
 	return err
 }
 
-func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (CurrentArtistCalculationInput, error) {
-	return readCurrentMatchingCalculationTarget(ctx, tx, groupID, true)
+func readCurrentMatchingCalculationTargetTx(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID) (CurrentArtistCalculationInput, error) {
+	return readCurrentMatchingCalculationTarget(ctx, tx, runID, groupID, true)
 }
 
-func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, groupID uuid.UUID, lock bool) (CurrentArtistCalculationInput, error) {
+func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID, lock bool) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: groupID}
 	if lock {
 		if err := requireMatchingLayoutEvidenceReadCommitted(ctx, tx); err != nil {
@@ -153,7 +154,7 @@ func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, groupI
 	if err != nil {
 		return input, err
 	}
-	if err := readCurrentArtistTarget(ctx, tx, &input, false, lock); err != nil {
+	if err := readCurrentArtistTarget(ctx, tx, &input, runID, false, lock); err != nil {
 		return input, err
 	}
 	input.Witness.TargetSHA256, input.ScoringCaptures, err = projectCurrentArtistTarget(input, threshold)
@@ -161,10 +162,10 @@ func readCurrentMatchingCalculationTarget(ctx context.Context, tx bun.Tx, groupI
 }
 
 func readCurrentArtistTargetWithAuthorityTx(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual bool) error {
-	return readCurrentArtistTarget(ctx, tx, input, allowManual, true)
+	return readCurrentArtistTarget(ctx, tx, input, uuid.Nil, allowManual, true)
 }
 
-func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, allowManual, lock bool) error {
+func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, runID uuid.UUID, allowManual, lock bool) error {
 	lockClause := ""
 	if lock {
 		// Scope locks to the same group/root rows as the layout target reader.
@@ -206,7 +207,23 @@ func readCurrentArtistTarget(ctx context.Context, tx bun.Tx, input *CurrentArtis
 		return err
 	}
 	if err := requireCurrentMatchingMembers(activity, allowManual); err != nil {
-		return err
+		if runID == uuid.Nil || !errors.Is(err, ErrIncomingMatchingTargetInactive) {
+			return err
+		}
+		late, err := lateCatalogTarget(ctx, tx, input.GroupID, runID, "local", lock)
+		if err != nil {
+			return err
+		}
+		var saved matchingLayoutTargetEvidence
+		if err := json.Unmarshal(late.Evidence, &saved); err != nil {
+			return err
+		}
+		input.Witness.ActiveGroupRevision = saved.Target.ActiveGroupRevision
+		input.Captures = late.Captures
+		for _, member := range saved.Target.Members {
+			input.Locations = append(input.Locations, member.Locations...)
+		}
+		return nil
 	}
 	input.Witness.ActiveGroupRevision = IncomingActiveRevision(input.GroupRevision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady))
 	return readCurrentArtistTargetCaptures(ctx, tx, input, activity.ActiveReady, activity.ActiveLocations, lock)

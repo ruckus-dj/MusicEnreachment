@@ -20,6 +20,117 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
+	t.Run("catalog apply receipt survives ACK", func(t *testing.T) {
+		inventory := NewSourceInventoryRepository(db)
+		for _, winner := range []string{"musicbrainz", "local"} {
+			t.Run(winner+" first", func(t *testing.T) {
+				ctx := t.Context()
+				groupID := uuid.New()
+				providerReleaseID := uuid.New()
+				commit := AutomaticLocalFallbackCommit{
+					GroupID: groupID, OutageRunID: uuid.New(), ObservedRequestGeneration: 1,
+					ProviderReleaseID: providerReleaseID, ReleaseIDs: []uuid.UUID{providerReleaseID},
+					HeaderDigest: "header", LayoutDigest: "layout",
+					Assignments: []MatchingLocalAssignment{{FileMemberID: domain.MediaVariantID{1}, ProviderTrackID: uuid.New()}},
+					LayoutTarget: mustJSON(matchingLayoutTargetEvidence{
+						SchemaVersion: matchingLayoutTargetEvidenceVersion,
+						Target:        automaticArtistTargetCapture{GroupID: groupID, GroupRevision: "revision"},
+					}),
+				}
+				decision, err := automaticLocalFallbackDecisionDigest(commit.LayoutTarget, commit.ProviderReleaseID, commit.Assignments)
+				if err != nil {
+					t.Fatal(err)
+				}
+				digest, err := digestCurrentArtistValues("matching:catalog:local", []string{commit.OutageRunID.String(), decision})
+				if err != nil {
+					t.Fatal(err)
+				}
+				first := catalogApplyReceipt{Generation: 1, Code: "musicbrainz", Digest: "mb", LocalReleaseID: uuid.New()}
+				late := catalogApplyReceipt{Generation: 1, Code: "local", Digest: digest, LocalReleaseID: uuid.New(), RecheckID: uuid.New()}
+				if winner == "local" {
+					first, late = late, first
+				}
+				request := func() {
+					t.Helper()
+					if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						return RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID})
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				apply := func(receipt catalogApplyReceipt) error {
+					return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						return markCatalogApplied(ctx, tx, groupID, receipt)
+					})
+				}
+				// Recover from committed JSONB alone, without recheck or run history.
+				assertReceipt := func(generation int64, want catalogApplyReceipt) {
+					t.Helper()
+					var got catalogApplyReceipt
+					err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						var err error
+						got, err = readCatalogApplyReceipt(ctx, tx, groupID, generation)
+						return err
+					})
+					if err != nil || got != want {
+						t.Fatalf("generation %d receipt = %+v, want %+v, err=%v", generation, got, want, err)
+					}
+				}
+
+				request()
+				if err := apply(first); err != nil {
+					t.Fatal(err)
+				}
+				if err := inventory.AcknowledgeCurrentRequest(ctx, groupID, first.Generation); err != nil {
+					t.Fatal(err)
+				}
+				got, err := NewIncomingMatchCandidateRepository(db).ApplyAutomaticLocalFallback(ctx, commit)
+				if winner == "local" {
+					want := AutomaticLocalFallbackResult{Replayed: true, LocalReleaseID: first.LocalReleaseID, RecheckID: first.RecheckID}
+					if err != nil || got != want {
+						t.Fatalf("Local replay after ACK = %+v, want %+v, err=%v", got, want, err)
+					}
+				} else if !errors.Is(err, ErrIncomingMatchConflict) || got.Applied || got.Replayed {
+					t.Fatalf("Local after MusicBrainz ACK = %+v, err=%v, want conflict", got, err)
+				}
+				if err := apply(late); !errors.Is(err, ErrIncomingMatchConflict) {
+					t.Fatalf("late apply after ACK: got %v, want conflict", err)
+				}
+				assertReceipt(first.Generation, first)
+
+				request()
+				late.Generation++
+				assertReceipt(late.Generation, catalogApplyReceipt{})
+				// Separate transactions race for the next generation. Only one
+				// may materialize its result, even for an identical decision.
+				firstTx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = firstTx.Rollback() }()
+				if err := markCatalogApplied(ctx, firstTx, groupID, late); err != nil {
+					t.Fatal(err)
+				}
+				secondTx, err := db.BeginTx(ctx, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = secondTx.Rollback() }()
+				// The second transaction still sees no committed winner.
+				if got, err := readCatalogApplyReceipt(ctx, secondTx, groupID, late.Generation); err != nil || got.Generation != 0 {
+					t.Fatalf("uncommitted winner visible: %+v, %v", got, err)
+				}
+				done := make(chan error, 1)
+				go func() { done <- markCatalogApplied(ctx, secondTx, groupID, late) }()
+				commitErr := firstTx.Commit()
+				if err := <-done; commitErr != nil || !errors.Is(err, ErrIncomingMatchConflict) {
+					t.Fatalf("competing transactions: %v, %v", commitErr, err)
+				}
+				assertReceipt(late.Generation, late)
+			})
+		}
+	})
+
 	repository := NewMatchingLocalCatalogRepository(db)
 	validate := func(headerDigest string, releaseIDs []uuid.UUID, layoutDigest string) error {
 		t.Helper()

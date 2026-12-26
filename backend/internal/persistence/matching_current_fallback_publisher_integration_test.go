@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -58,8 +59,10 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				t.Fatal("fixture must leave another logical stage after the selected one")
 			}
 			selected := tc.full || tc.partial
+			var inserter persistence.RiverInserter
 			if selected {
-				f.repository.SetRiverInserter(openScanEnqueueRiver(t, f.db))
+				inserter = openScanEnqueueRiver(t, f.db)
+				f.repository.SetRiverInserter(inserter)
 			}
 			phaseInput, err := json.Marshal(map[string]any{"stage_index": stageIndex})
 			if err != nil {
@@ -225,8 +228,52 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				result = resultFor(start)
 			}
 			exec(`UPDATE incoming_group SET revision=revision || '-refreshed' WHERE id=?`, start.Target.GroupID)
+			if tc.full {
+				// The lower-priority MB result must survive until Local finishes.
+				exec(`UPDATE incoming_matching_generation SET requested_generation=1, reconciled_generation=0 WHERE group_id=?`, start.Target.GroupID)
+				exec(`UPDATE matching_run_target SET reconciliation_generation=1 WHERE run_id=?`, f.runID)
+				if err := f.repository.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+					t.Fatal(err)
+				}
+			}
 			publish(start, result, true, nil)
 			publish(start, result, false, nil)
+			if tc.full {
+				groupID := start.Target.GroupID
+				var queued bool
+				if err := f.db.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_apply_request WHERE parent_run_id=?)`, f.runID).Scan(ctx, &queued); err != nil || queued {
+					t.Fatalf("MB admitted before preferred Local: %v, %v", queued, err)
+				}
+				local := persistence.NewIncomingMatchCandidateRepository(f.db).WithRiverInserter(inserter)
+				if err := local.ResolveCatalogSelection(ctx, groupID, 1); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+					t.Fatalf("acknowledged without a Local answer: %v", err)
+				}
+				target, err := local.CaptureMatchingLayoutTarget(ctx, groupID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				catalog, err := persistence.NewMatchingLocalCatalogRepository(f.db).ReadMatchingLocalSelection(ctx,
+					func([]catalogdb.MatchingLocalSelectionHeader) ([]uuid.UUID, error) { return nil, nil })
+				if err != nil {
+					t.Fatal(err)
+				}
+				evidence, err := json.Marshal(map[string]any{"evaluation_decision": service.MatchingEvaluationDecision{
+					Version: persistence.MatchingDecisionVersion, GroupID: groupID, Outcome: service.MatchingDecisionOutcomeInfeasible,
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := local.SaveLocalCatalogResult(ctx, groupID, 1, persistence.LocalCatalogResult{
+					LayoutTarget: target.Evidence, Evidence: evidence, HeaderDigest: catalog.HeaderDigest,
+				}); err != nil {
+					t.Fatal(err)
+				}
+				for range 2 {
+					if err := local.ResolveCatalogSelection(ctx, groupID, 1); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			assertCurrentFallbackPublished(t, f, start, selected)
 			if selected {
 				var used, independent, truthful bool
@@ -268,6 +315,9 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				}
 			}
 			if tc.withSearch && !selected {
+				if err := f.repository.ValidateCatalogMissForTest(ctx, start.Target.GroupID, f.runID); err != nil {
+					t.Fatalf("fresh fallback miss should permit Local: %v", err)
+				}
 				// A recording hit with no associated releases still produces the
 				// same exhausted decision, but it is not an empty search.
 				exec(`UPDATE matching_fallback_stage_fact
@@ -282,6 +332,9 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				if history.Status != "review" || len(history.Stages) != searches ||
 					history.Stages[0].Reason != "no_candidates" || history.Stages[0].Count == nil || *history.Stages[0].Count != 1 {
 					t.Fatalf("recording hit without releases: %+v", history)
+				}
+				if err := f.repository.ValidateCatalogMissForTest(ctx, start.Target.GroupID, f.runID); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+					t.Fatalf("changed stage fact must invalidate the miss before Local: %v", err)
 				}
 			}
 			if selected {
@@ -299,6 +352,28 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				last := history.Stages[len(history.Stages)-1]
 				if history.Status != want || last.Stage != "apply" || last.Reason != want || last.Count != nil {
 					t.Fatalf("fallback apply history: %+v; want %s", history, want)
+				}
+				if tc.full {
+					// Deliver the queued fallback after Local has won and its
+					// recheck and operation history are no longer available.
+					exec(`DELETE FROM matching_apply_receipt WHERE group_id=?`, start.Target.GroupID)
+					exec(`UPDATE incoming_matching_generation SET requested_generation=1, reconciled_generation=1,
+						catalog_apply_receipt=jsonb_build_object('generation',1,'code','local','digest','local',
+							'local_release_id',?::uuid,'recheck_id',?::uuid) WHERE group_id=?`, uuid.New(), uuid.New(), start.Target.GroupID)
+					id, job, epoch, _ := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, start.Target.GroupID)
+					for _, wantChange := range []bool{true, false} {
+						changed, err := f.repository.ApplyMatchingOperation(ctx, id, job, epoch, service.RecalculateMatchingApply)
+						if err != nil || changed != wantChange {
+							t.Fatalf("late fallback delivery changed=%v want=%v err=%v", changed, wantChange, err)
+						}
+					}
+					var rejected bool
+					if err := f.db.NewRaw(`SELECT r.outcome='stale' AND g.catalog_apply_receipt->>'code'='local'
+						AND NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)
+						FROM matching_apply_receipt r JOIN incoming_matching_generation g USING(group_id)
+						WHERE r.apply_operation_id=?`, id, id).Scan(ctx, &rejected); err != nil || !rejected {
+						t.Fatalf("late fallback did not preserve the Local winner: %v", err)
+					}
 				}
 			}
 		})

@@ -71,7 +71,7 @@ func readMatchingDiagnosticDatabaseRow(ctx context.Context, tx bun.Tx, group uui
 	if row.Kind != MatchingArtistCurrentResultKind || saved == nil || saved.ReleaseIDs == nil || len(row.Members) == 0 {
 		return row, nil
 	}
-	input, err := readCurrentArtistCalculationInput(ctx, tx, group, saved.ReleaseIDs, false)
+	input, err := readCurrentArtistCalculationInput(ctx, tx, uuid.Nil, group, saved.ReleaseIDs, false)
 	if err == nil && input.Witness.ActiveGroupRevision == saved.ActiveGroupRevision &&
 		artistDiagnosticWitnessMatches(input, header) {
 		input.Witness.Recovery = saved.Recovery

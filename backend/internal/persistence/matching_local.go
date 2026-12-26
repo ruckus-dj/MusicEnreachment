@@ -449,10 +449,12 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 		}
 		members[source.FileMemberID] = true
 	}
+	var variants []domain.MediaVariantID
 	for _, assignment := range preview.Assignments {
 		if !members[assignment.FileMemberID] || assignment.ProviderTrackID == uuid.Nil {
 			return uuid.Nil, nil, ErrIncomingMatchConflict
 		}
+		variants = append(variants, previewSourceIDs(preview.Sources, assignment.FileMemberID)...)
 		delete(members, assignment.FileMemberID)
 	}
 	for _, id := range preview.OmittedFileMemberIDs {
@@ -460,6 +462,9 @@ func materializeAutomaticMatchingLocalTx(ctx context.Context, tx bun.Tx, preview
 			return uuid.Nil, nil, ErrIncomingMatchConflict
 		}
 		delete(members, id)
+	}
+	if err := guardMatchingFirstPublication(ctx, tx, localProviderID, preview.ProviderReleaseID, variants); err != nil {
+		return uuid.Nil, nil, err
 	}
 	decisionOrigin := DecisionOriginLocalFallback
 	authority := materializationAuthority{method: "automatic", decisionOrigin: &decisionOrigin, reuseManualLocalCatalog: true, bindings: bindings}

@@ -121,6 +121,9 @@ func lockAutomaticLocalFallbackEvidence(
 	if err != nil {
 		return generation, err
 	}
+	if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
+		return generation, err
+	}
 	if generation.CurrentRunID == nil || *generation.CurrentRunID != outageRunID {
 		return generation, fmt.Errorf("%s: current run is not the observed outage: %w", operation, ErrIncomingMatchConflict)
 	}

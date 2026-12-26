@@ -18,10 +18,11 @@ import (
 type MatchingApplyCalculator func(context.Context, CurrentArtistCalculationInput, IncomingMatchEvaluationHeader) (json.RawMessage, error)
 
 type matchingApplyCheck struct {
-	header    IncomingMatchEvaluationHeader
-	witness   CurrentArtistInputV1
-	confirmed bool
-	cards     map[graphIdentity]struct{}
+	generation int64
+	header     IncomingMatchEvaluationHeader
+	witness    CurrentArtistInputV1
+	confirmed  bool
+	cards      map[graphIdentity]struct{}
 }
 
 // Use the entire accepted scope, including editions that had no qualifying pair.
@@ -41,7 +42,7 @@ func readApplyInputs(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluat
 		keys = slices.Compact(keys)
 	}
 	lock := cards != nil
-	input, err := readCurrentMatchingCalculationTarget(ctx, tx, header.GroupID, lock)
+	input, err := readCurrentMatchingCalculationTarget(ctx, tx, uuid.Nil, header.GroupID, lock)
 	if err != nil {
 		return input, err
 	}
@@ -122,13 +123,13 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 
 // Re-read all competitors under the same source, settings and catalog fences
 // as publication. Hold the generation lock until the receipt commits.
-func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent, check matchingApplyCheck) (CurrentArtistCalculationInput, bool, error) {
+func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent, check *matchingApplyCheck) (CurrentArtistCalculationInput, bool, error) {
 	var input CurrentArtistCalculationInput
 	var err error
 	if check.confirmed {
 		input, err = readApplyInputs(ctx, tx, check.header, check.cards)
 	} else if check.header.GroupID != uuid.Nil {
-		input, err = readCurrentMatchingCalculationTargetTx(ctx, tx, intent.GroupID)
+		input, err = readCurrentMatchingCalculationTargetTx(ctx, tx, uuid.Nil, intent.GroupID)
 	}
 	if errors.Is(err, ErrIncomingMatchingTargetInactive) {
 		return input, false, nil
@@ -152,12 +153,14 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 		maps.Equal(check.cards, applyCardKeys(input)) && input.Witness.TargetSHA256 == check.witness.TargetSHA256 && input.Witness.EffectiveGraphSHA256 == check.witness.EffectiveGraphSHA256 &&
 		input.Projection.Source.ID == check.header.ProviderSourceID && input.Projection.Source.ConfigurationIdentity == check.header.ProviderConfigurationIdentity
 	var generation struct {
+		Applied   bool
 		Pending   bool
 		Requested int64
 		Admitted  *int64
 		RunID     *uuid.UUID
 	}
 	err = tx.NewRaw(`SELECT g.requested_generation>g.reconciled_generation AS pending,
+		COALESCE((g.catalog_apply_receipt->>'generation')::bigint=g.requested_generation,false) AS applied,
 		g.requested_generation AS requested, target.reconciliation_generation AS admitted, g.current_run_id AS run_id
 		FROM incoming_matching_generation g
 		LEFT JOIN matching_run_target target ON target.group_id=g.group_id AND target.run_id=?
@@ -174,7 +177,7 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 	if generation.Pending && !sameRequest {
 		return input, false, recordScanPipelineMatchingFollowup(ctx, tx, intent.ParentRunID, intent.GroupID)
 	}
-	if generation.Admitted != nil && !sameRequest {
+	if generation.Admitted != nil && (generation.Applied || !sameRequest) {
 		return input, false, nil
 	}
 	if generation.RunID != nil && *generation.RunID != intent.ParentRunID {
@@ -192,6 +195,19 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 	}
 	if !current || !reflect.DeepEqual(header.CurrentArtistInput, check.header.CurrentArtistInput) || !reflect.DeepEqual(header.CurrentFallbackInput, check.header.CurrentFallbackInput) || !slices.Equal(header.EvaluationEvidence, check.header.EvaluationEvidence) {
 		return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+	}
+	if sameRequest {
+		choice, err := readCatalogSelection(ctx, tx, intent.GroupID)
+		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+			return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+		}
+		if err != nil {
+			return input, false, err
+		}
+		if choice.code != "musicbrainz" || choice.runID != intent.ParentRunID || choice.revision != intent.EvaluationRevision {
+			return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+		}
+		check.generation = generation.Requested
 	}
 	return input, true, nil
 }

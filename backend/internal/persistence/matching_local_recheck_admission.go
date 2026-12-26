@@ -36,6 +36,9 @@ func (repository *IncomingMatchCandidateRepository) CaptureMatchingLayoutTarget(
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		target.Evidence, target.Captures, target.Threshold, err = CaptureMatchingLayoutTargetTx(ctx, tx, groupID)
+		if errors.Is(err, ErrIncomingMatchingTargetInactive) {
+			target, err = lateCatalogTarget(ctx, tx, groupID, uuid.Nil, "musicbrainz", true)
+		}
 		return err
 	})
 	if err != nil {
@@ -52,32 +55,11 @@ func applyAutomaticLocalFallbackTx(ctx context.Context, tx bun.Tx, operationID u
 	if err != nil {
 		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, err
 	}
-	recheckID, err := createMatchingLocalRecheckTx(ctx, tx, matchingLocalRecheckAdmission{
+	incumbent, recheckID, err := captureAutomaticLocalSourcesTx(ctx, tx, matchingLocalRecheckAdmission{
 		ApplyDecision: decision, OperationID: operationID, ProviderReleaseID: preview.ProviderReleaseID, LocalReleaseID: localReleaseID,
 		Captures: captures, Sources: sources,
 	})
-	if err != nil {
-		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, err
-	}
-	incumbent, err := readMatchingLocalRecheckIncumbentTx(ctx, tx, recheckID)
-	if err != nil {
-		return uuid.Nil, uuid.Nil, matchingLocalRecheckSnapshot{}, err
-	}
-	return localReleaseID, recheckID, incumbent, nil
-}
-
-func readMatchingLocalRecheckIncumbentTx(ctx context.Context, tx bun.Tx, recheckID uuid.UUID) (matchingLocalRecheckSnapshot, error) {
-	var incumbent matchingLocalRecheckSnapshot
-	var encoded string
-	if err := tx.NewRaw(`SELECT incumbent_snapshot::text FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &encoded); err != nil {
-		return incumbent, fmt.Errorf("read Local recheck incumbent: %w", err)
-	}
-	if err := json.Unmarshal([]byte(encoded), &incumbent); err != nil || incumbent.Version != 1 ||
-		incumbent.LocalApplyOperationID == uuid.Nil || incumbent.ProviderReleaseID == uuid.Nil ||
-		incumbent.LocalReleaseID == uuid.Nil || len(incumbent.Sources) == 0 {
-		return incumbent, errors.New("invalid Local recheck incumbent")
-	}
-	return incumbent, nil
+	return localReleaseID, recheckID, incumbent, err
 }
 
 // AutomaticLocalFallbackCommit is one calculated Local layout and the
@@ -120,7 +102,7 @@ type AutomaticLocalFallbackResult struct {
 //
 // Assignments are per ready member, not per capture. A member backed by several
 // captures still produces one preview source with all media variants, while
-// createMatchingLocalRecheckTx expands every current capture into its own
+// captureAutomaticLocalSourcesTx expands every current capture into its own
 // immutable source witness.
 func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 	ctx context.Context, commit AutomaticLocalFallbackCommit,
@@ -133,102 +115,137 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 	}
 	var result AutomaticLocalFallbackResult
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
-		generation, err := lockAutomaticLocalFallbackEvidence(ctx, tx, "apply automatic Local fallback",
+		return repository.applyLocalCatalogTx(ctx, tx, commit, automaticLocalFallbackGeneration{}, &result)
+	})
+	if err != nil {
+		return AutomaticLocalFallbackResult{}, err
+	}
+	return result, nil
+}
+
+// Normal catalog selection supplies the locked generation. The dedicated
+// outage continuation must prove its own generation before it can apply.
+func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx context.Context, tx bun.Tx,
+	commit AutomaticLocalFallbackCommit, generation automaticLocalFallbackGeneration, result *AutomaticLocalFallbackResult,
+) error {
+	groupRevision, authorityRevision, err := automaticLocalFallbackTargetRevisions(commit.LayoutTarget)
+	if err != nil {
+		return err
+	}
+	intent, err := canonicalMatchingLocalIntent(MatchingLocalIntent{
+		ProviderReleaseID:         commit.ProviderReleaseID,
+		ExpectedGroupRevision:     groupRevision,
+		ExpectedAuthorityRevision: authorityRevision,
+		Assignments:               append([]MatchingLocalAssignment(nil), commit.Assignments...),
+	})
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: intent is invalid: %w", err)
+	}
+	decisionDigest, err := automaticLocalFallbackDecisionDigest(commit.LayoutTarget, intent.ProviderReleaseID, intent.Assignments)
+	if err != nil {
+		return err
+	}
+	digest, err := digestCurrentArtistValues("matching:catalog:local", []string{commit.OutageRunID.String(), decisionDigest})
+	if err != nil {
+		return err
+	}
+	if commit.OutageRunID != uuid.Nil {
+		// Exact replay remains possible after the recheck and operation history
+		// are gone. A concurrent winner is checked again after taking the lock.
+		replay := func() (bool, error) {
+			receipt, err := readCatalogApplyReceipt(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration)
+			if err != nil || receipt.Generation == 0 {
+				return false, err
+			}
+			if receipt.Code != "local" || receipt.Digest != digest || receipt.LocalReleaseID == uuid.Nil || receipt.RecheckID == uuid.Nil {
+				return false, ErrIncomingMatchConflict
+			}
+			*result = AutomaticLocalFallbackResult{Replayed: true, LocalReleaseID: receipt.LocalReleaseID, RecheckID: receipt.RecheckID}
+			return true, nil
+		}
+		if done, err := replay(); done || err != nil {
+			return err
+		}
+		generation, err = lockAutomaticLocalFallbackEvidence(ctx, tx, "apply automatic Local fallback",
 			commit.GroupID, commit.OutageRunID, commit.ObservedRequestGeneration)
 		if err != nil {
 			return err
 		}
-		groupRevision, authorityRevision, err := automaticLocalFallbackTargetRevisions(commit.LayoutTarget)
-		if err != nil {
+		if done, err := replay(); done || err != nil {
 			return err
 		}
-		intent, err := canonicalMatchingLocalIntent(MatchingLocalIntent{
-			ProviderReleaseID:         commit.ProviderReleaseID,
-			ExpectedGroupRevision:     groupRevision,
-			ExpectedAuthorityRevision: authorityRevision,
-			Assignments:               append([]MatchingLocalAssignment(nil), commit.Assignments...),
-		})
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: intent is invalid: %w", err)
-		}
-		decisionDigest, err := automaticLocalFallbackDecisionDigest(commit.LayoutTarget, intent.ProviderReleaseID, intent.Assignments)
-		if err != nil {
+	}
+	var active bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_local_recheck
+		WHERE state IN ('waiting','publishing') AND incumbent_snapshot->'apply_decision'->>'group_id'=?)`,
+		commit.GroupID.String()).Scan(ctx, &active); err != nil {
+		return err
+	}
+	if active {
+		return ErrIncomingMatchConflict
+	}
+	if commit.OutageRunID != uuid.Nil && generation.ReconciledGeneration >= commit.ObservedRequestGeneration {
+		return fmt.Errorf("apply automatic Local fallback: generation was already acknowledged: %w", ErrIncomingMatchConflict)
+	}
+	activity, err := ReadIncomingMembershipActivity(ctx, tx, commit.GroupID)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: read target activity: %w", err)
+	}
+	captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, commit.GroupID, commit.LayoutTarget)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: recheck layout target: %w", err)
+	}
+	if err := requireAutomaticLocalFallbackActiveMembers(activity, matchingCaptureMembers(captures)); err != nil {
+		return fmt.Errorf("apply automatic Local fallback: %w", err)
+	}
+	if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, commit.HeaderDigest, commit.ReleaseIDs, commit.LayoutDigest); err != nil {
+		return err
+	}
+	preview, err := previewMatchingLocalTx(ctx, tx, commit.GroupID, intent, false)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: validate layout preview: %w", err)
+	}
+	if preview.GroupRevision != groupRevision || preview.AuthorityRevision != authorityRevision ||
+		preview.ProviderReleaseID != commit.ProviderReleaseID || preview.PreviewDigest == "" ||
+		len(preview.Sources) != len(preview.Assignments)+len(preview.OmittedFileMemberIDs) {
+		return fmt.Errorf("apply automatic Local fallback: preview evidence changed: %w", ErrIncomingMatchConflict)
+	}
+	// Freeze only assigned sources for recheck and publication. The full
+	// target above remains the freshness witness and command identity.
+	if len(preview.OmittedFileMemberIDs) > 0 {
+		captures = assignedLocalCaptures(captures, intent.Assignments)
+	}
+	operationID := uuid.New()
+	decision := automaticLocalFallbackOperationSnapshot{
+		SchemaVersion:             1,
+		GroupID:                   commit.GroupID,
+		OutageRunID:               commit.OutageRunID,
+		ObservedRequestGeneration: commit.ObservedRequestGeneration,
+		ProviderReleaseID:         commit.ProviderReleaseID,
+		DecisionDigest:            decisionDigest,
+	}
+	snapshot, err := json.Marshal(decision)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: encode operation snapshot: %w", err)
+	}
+	snapshot, err = canonicalMatchingJSON(snapshot)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: canonicalize operation snapshot: %w", err)
+	}
+	if _, err := tx.NewRaw(operationWriteSQL(`INSERT INTO operation (id,kind,state,stage,input_snapshot,finished_at) VALUES (?, 'matching_evaluation_v1','succeeded','local_fallback_applied',?::jsonb,now())`), operationID, string(snapshot)).Exec(ctx); err != nil {
+		return fmt.Errorf("apply automatic Local fallback: create apply operation: %w", err)
+	}
+	bindings := make(matchingBindingChanges)
+	localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, decision, preview, captures, bindings)
+	if err != nil {
+		return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
+	}
+	if len(preview.OmittedFileMemberIDs) > 0 {
+		if err := reserveMatchingRemainder(ctx, tx, commit.GroupID, preview.OmittedFileMemberIDs); err != nil {
 			return err
 		}
-		replay, replayReleaseID, replayRecheckID, err := matchingLocalFallbackExactReplay(ctx, tx, commit, decisionDigest)
-		if err != nil {
-			return err
-		}
-		if replay {
-			if generation.ReconciledGeneration < commit.ObservedRequestGeneration {
-				if err := NewSourceInventoryRepository(repository.db).AcknowledgeCurrentRequestWith(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration); err != nil {
-					return fmt.Errorf("apply automatic Local fallback: acknowledge exact replay: %w", err)
-				}
-			}
-			result = AutomaticLocalFallbackResult{Replayed: true, LocalReleaseID: replayReleaseID, RecheckID: replayRecheckID}
-			return nil
-		}
-		if generation.ReconciledGeneration >= commit.ObservedRequestGeneration {
-			return fmt.Errorf("apply automatic Local fallback: generation was already acknowledged: %w", ErrIncomingMatchConflict)
-		}
-		activity, err := ReadIncomingMembershipActivity(ctx, tx, commit.GroupID)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: read target activity: %w", err)
-		}
-		captures, err := RecheckMatchingLayoutTargetTx(ctx, tx, commit.GroupID, commit.LayoutTarget)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: recheck layout target: %w", err)
-		}
-		if err := requireAutomaticLocalFallbackActiveMembers(activity, matchingCaptureMembers(captures)); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: %w", err)
-		}
-		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, commit.HeaderDigest, commit.ReleaseIDs, commit.LayoutDigest); err != nil {
-			return err
-		}
-		preview, err := previewMatchingLocalTx(ctx, tx, commit.GroupID, intent, false)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: validate layout preview: %w", err)
-		}
-		if preview.GroupRevision != groupRevision || preview.AuthorityRevision != authorityRevision ||
-			preview.ProviderReleaseID != commit.ProviderReleaseID || preview.PreviewDigest == "" ||
-			len(preview.Sources) != len(preview.Assignments)+len(preview.OmittedFileMemberIDs) {
-			return fmt.Errorf("apply automatic Local fallback: preview evidence changed: %w", ErrIncomingMatchConflict)
-		}
-		// Freeze only assigned sources for recheck and publication. The full
-		// target above remains the freshness witness and command identity.
-		if len(preview.OmittedFileMemberIDs) > 0 {
-			captures = assignedLocalCaptures(captures, intent.Assignments)
-		}
-		operationID := uuid.New()
-		decision := automaticLocalFallbackOperationSnapshot{
-			SchemaVersion:             1,
-			GroupID:                   commit.GroupID,
-			OutageRunID:               commit.OutageRunID,
-			ObservedRequestGeneration: commit.ObservedRequestGeneration,
-			ProviderReleaseID:         commit.ProviderReleaseID,
-			DecisionDigest:            decisionDigest,
-		}
-		snapshot, err := json.Marshal(decision)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: encode operation snapshot: %w", err)
-		}
-		snapshot, err = canonicalMatchingJSON(snapshot)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: canonicalize operation snapshot: %w", err)
-		}
-		if _, err := tx.NewRaw(operationWriteSQL(`INSERT INTO operation (id,kind,state,stage,input_snapshot,finished_at) VALUES (?, 'matching_evaluation_v1','succeeded','local_fallback_applied',?::jsonb,now())`), operationID, string(snapshot)).Exec(ctx); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: create apply operation: %w", err)
-		}
-		bindings := make(matchingBindingChanges)
-		localReleaseID, recheckID, incumbent, err := applyAutomaticLocalFallbackTx(ctx, tx, operationID, decision, preview, captures, bindings)
-		if err != nil {
-			return fmt.Errorf("apply automatic Local fallback: materialize layout and source veto: %w", err)
-		}
-		if len(preview.OmittedFileMemberIDs) > 0 {
-			if err := reserveMatchingRemainder(ctx, tx, commit.GroupID, preview.OmittedFileMemberIDs); err != nil {
-				return err
-			}
-		}
+	}
+	if recheckID != uuid.Nil {
 		var due time.Time
 		if err := tx.NewRaw(`SELECT next_recheck_at FROM matching_local_recheck WHERE id=?`, recheckID).Scan(ctx, &due); err != nil {
 			return fmt.Errorf("read new Local recheck due: %w", err)
@@ -236,36 +253,51 @@ func (repository *IncomingMatchCandidateRepository) ApplyAutomaticLocalFallback(
 		if err := enqueueMatchingLocalRecheckDueTx(ctx, tx, repository.riverInserter, recheckID, due); err != nil {
 			return err
 		}
-		if err := enqueueLibraryReleaseArtworkTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+	}
+	if err := enqueueLibraryReleaseArtworkTx(ctx, tx, repository.riverInserter, localReleaseID); err != nil {
+		return err
+	}
+	if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {
+		return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
+	}
+	positions := make([]uuid.UUID, 0, len(incumbent.Sources))
+	var addedTracks []uuid.UUID
+	for _, source := range incumbent.Sources {
+		positions = append(positions, source.ReleaseTrackID)
+		if source.TrackSourceInserted {
+			addedTracks = append(addedTracks, source.LocalTrackID)
+		}
+	}
+	if err := bindings.requestWithSources(ctx, tx, positions, addedTracks); err != nil {
+		return err
+	}
+	// Keep the admitted MB run in the scan lineage even if its response
+	// arrives after ACK. The Local publication then belongs to that run.
+	var parent uuid.UUID
+	if err := tx.NewRaw(`SELECT COALESCE((SELECT run_id FROM scan_pipeline_match_admission
+		WHERE group_id=? AND generation=?),?::uuid)`, commit.GroupID, commit.ObservedRequestGeneration, uuid.Nil).Scan(ctx, &parent); err != nil {
+		return err
+	}
+	if parent != uuid.Nil && commit.OutageRunID == uuid.Nil {
+		if err := recordScanPipelinePublication(ctx, tx, parent, operationID); err != nil {
 			return err
 		}
-		if err := repository.requestLocalAutoAlbumPublication(ctx, tx, operationID, commit, generation, incumbent, decisionDigest); err != nil {
-			return fmt.Errorf("apply automatic Local fallback: request automatic album publication: %w", err)
-		}
-		positions := make([]uuid.UUID, 0, len(incumbent.Sources))
-		var addedTracks []uuid.UUID
-		for _, source := range incumbent.Sources {
-			positions = append(positions, source.ReleaseTrackID)
-			if source.TrackSourceInserted {
-				addedTracks = append(addedTracks, source.LocalTrackID)
-			}
-		}
-		if err := bindings.requestWithSources(ctx, tx, positions, addedTracks); err != nil {
-			return err
-		}
-		if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {
-			return err
-		}
+	} else if err := recordScanPipelineMatchingAdmission(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration, operationID); err != nil {
+		return err
+	}
+	if commit.OutageRunID != uuid.Nil {
 		if err := NewSourceInventoryRepository(repository.db).AcknowledgeCurrentRequestWith(ctx, tx, commit.GroupID, commit.ObservedRequestGeneration); err != nil {
 			return fmt.Errorf("apply automatic Local fallback: acknowledge observed request: %w", err)
 		}
-		result = AutomaticLocalFallbackResult{Applied: true, LocalReleaseID: localReleaseID, RecheckID: recheckID}
-		return nil
-	})
-	if err != nil {
-		return AutomaticLocalFallbackResult{}, err
 	}
-	return result, nil
+	if err := markCatalogApplied(ctx, tx, commit.GroupID, catalogApplyReceipt{
+		OperationID: operationID, Generation: commit.ObservedRequestGeneration, Code: "local", Digest: digest,
+		LocalReleaseID: localReleaseID, RecheckID: recheckID,
+	}); err != nil {
+		return err
+	}
+	*result = AutomaticLocalFallbackResult{Applied: true, LocalReleaseID: localReleaseID, RecheckID: recheckID}
+	return nil
 }
 
 // Filter in place, retaining every location of each assigned member.
@@ -319,47 +351,6 @@ type automaticLocalFallbackOperationSnapshot struct {
 	ObservedRequestGeneration int64     `json:"observed_request_generation"`
 	ProviderReleaseID         uuid.UUID `json:"provider_release_id"`
 	DecisionDigest            string    `json:"decision_digest"`
-}
-
-// matchingLocalFallbackExactReplay accepts only the same committed operation.
-// An old recheck for the same group never authorizes a new acknowledgement.
-func matchingLocalFallbackExactReplay(
-	ctx context.Context, tx bun.Tx, commit AutomaticLocalFallbackCommit, decisionDigest string,
-) (bool, uuid.UUID, uuid.UUID, error) {
-	var rows []struct {
-		RecheckID          uuid.UUID `bun:"recheck_id"`
-		LocalReleaseIDText string    `bun:"local_release_id"`
-		Snapshot           []byte    `bun:"input_snapshot"`
-	}
-	if err := tx.NewRaw(`SELECT recheck.id AS recheck_id,
-			COALESCE(recheck.incumbent_snapshot->>'local_release_id','') AS local_release_id,
-			recheck.incumbent_snapshot->'apply_decision' AS input_snapshot
-		FROM matching_local_recheck recheck
-		WHERE recheck.state IN ('waiting','publishing')
-		AND recheck.incumbent_snapshot->'apply_decision'->>'group_id'=?`, commit.GroupID.String()).Scan(ctx, &rows); err != nil {
-		return false, uuid.Nil, uuid.Nil, fmt.Errorf("apply automatic Local fallback: read existing rechecks: %w", err)
-	}
-	found := false
-	var localReleaseID, recheckID uuid.UUID
-	for _, row := range rows {
-		var stored automaticLocalFallbackOperationSnapshot
-		if err := json.Unmarshal(row.Snapshot, &stored); err != nil ||
-			stored.SchemaVersion != 1 || stored.GroupID != commit.GroupID ||
-			stored.OutageRunID != commit.OutageRunID ||
-			stored.ObservedRequestGeneration != commit.ObservedRequestGeneration ||
-			stored.ProviderReleaseID != commit.ProviderReleaseID ||
-			stored.DecisionDigest != decisionDigest ||
-			found {
-			return false, uuid.Nil, uuid.Nil, fmt.Errorf("apply automatic Local fallback: existing recheck is not an exact replay: %w", ErrIncomingMatchConflict)
-		}
-		parsedReleaseID, err := uuid.Parse(row.LocalReleaseIDText)
-		if err != nil || parsedReleaseID == uuid.Nil {
-			return false, uuid.Nil, uuid.Nil, fmt.Errorf("apply automatic Local fallback: existing recheck release identity is invalid: %w", ErrIncomingMatchConflict)
-		}
-		found = true
-		localReleaseID, recheckID = parsedReleaseID, row.RecheckID
-	}
-	return found, localReleaseID, recheckID, nil
 }
 
 func automaticLocalFallbackTargetRevisions(layoutTarget json.RawMessage) (string, int64, error) {
@@ -486,23 +477,17 @@ type matchingLocalRecheckChild struct {
 	unlinkTarget     string
 }
 
-// createMatchingLocalRecheckTx writes the durable source veto for one automatic
-// Local layout. It persists evidence only; it never schedules, enqueues or
-// otherwise activates a recheck.
-//
-// The caller must already hold the output admission gate, the source mutation
-// gate and the provider/catalog locks. The supplied captures must be the
-// current prevalidated matching captures; this function re-reads them by
-// location and refuses any scope or fact drift.
-func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matchingLocalRecheckAdmission) (uuid.UUID, error) {
+// Capture the same physical sources for every automatic Local publication.
+// Only recovery from an outage needs durable source holds and a recheck job.
+func captureAutomaticLocalSourcesTx(ctx context.Context, tx bun.Tx, input matchingLocalRecheckAdmission) (matchingLocalRecheckSnapshot, uuid.UUID, error) {
 	if err := ctx.Err(); err != nil {
-		return uuid.Nil, err
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, err
 	}
 	if input.OperationID == uuid.Nil || input.ProviderReleaseID == uuid.Nil || input.LocalReleaseID == uuid.Nil {
-		return uuid.Nil, errors.New("create Local recheck: operation and release identities are required")
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, errors.New("create Local recheck: operation and release identities are required")
 	}
 	if len(input.Captures) == 0 || len(input.Sources) == 0 {
-		return uuid.Nil, errors.New("create Local recheck: sources and captures are required")
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, errors.New("create Local recheck: sources and captures are required")
 	}
 
 	sourceByKey := make(map[matchingLocalRecheckSourceIdentity]matchingLocalMaterializedSource, len(input.Sources))
@@ -510,17 +495,17 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	for _, source := range input.Sources {
 		if source.ProviderTrackID == uuid.Nil ||
 			source.LocalTrackID == uuid.Nil || source.ReleaseTrackID == uuid.Nil || source.TrackSourceID == uuid.Nil {
-			return uuid.Nil, errors.New("create Local recheck: materialized source identity is invalid")
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, errors.New("create Local recheck: materialized source identity is invalid")
 		}
 		key := matchingLocalRecheckSourceIdentity{FileMemberID: source.FileMemberID, MediaVariantID: source.MediaVariantID}
 		if _, exists := sourceByKey[key]; exists {
-			return uuid.Nil, errors.New("create Local recheck: materialized sources are ambiguous")
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, errors.New("create Local recheck: materialized sources are ambiguous")
 		}
 		sourceByKey[key] = source
 		variantIDs = append(variantIDs, source.MediaVariantID)
 	}
 	if err := validateMatchingLocalRecheckHoldVariants(ctx, tx, variantIDs); err != nil {
-		return uuid.Nil, err
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, err
 	}
 
 	locationIDs := make([]uuid.UUID, 0, len(input.Captures))
@@ -529,10 +514,10 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	for _, capture := range input.Captures {
 		identity, ok := matchingLocalRecheckCaptureIdentityOf(capture)
 		if !ok {
-			return uuid.Nil, fmt.Errorf("create Local recheck: capture identity is incomplete: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: capture identity is incomplete: %w", ErrIncomingMatchConflict)
 		}
 		if _, exists := requested[identity]; exists {
-			return uuid.Nil, fmt.Errorf("create Local recheck: capture scope is ambiguous: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: capture scope is ambiguous: %w", ErrIncomingMatchConflict)
 		}
 		requested[identity] = capture
 		if !seenLocations[capture.LocationID] {
@@ -543,10 +528,10 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 
 	loaded, err := loadIncomingGroupingCapturesForLocations(ctx, tx, locationIDs)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("create Local recheck: read current captures: %w", err)
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: read current captures: %w", err)
 	}
 	if len(loaded) == 0 {
-		return uuid.Nil, fmt.Errorf("create Local recheck: current capture scope is empty: %w", ErrIncomingMatchConflict)
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: current capture scope is empty: %w", ErrIncomingMatchConflict)
 	}
 	authoritative := make(map[matchingLocalRecheckCaptureIdentity]IncomingGroupingCapture, len(loaded))
 	for _, capture := range loaded {
@@ -555,18 +540,18 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 			continue
 		}
 		if _, exists := authoritative[identity]; exists {
-			return uuid.Nil, fmt.Errorf("create Local recheck: current capture scope is ambiguous: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: current capture scope is ambiguous: %w", ErrIncomingMatchConflict)
 		}
 		authoritative[identity] = capture
 	}
 	if err := validateMatchingLocalRecheckReleaseBinding(ctx, tx, input.ProviderReleaseID, input.LocalReleaseID); err != nil {
-		return uuid.Nil, err
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, err
 	}
 	validatedSources := make(map[matchingLocalRecheckSourceIdentity]matchingLocalRecheckValidatedSource, len(sourceByKey))
 	for key, source := range sourceByKey {
 		validated, err := validateMatchingLocalRecheckSourceBinding(ctx, tx, input.ProviderReleaseID, input.LocalReleaseID, source)
 		if err != nil {
-			return uuid.Nil, err
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, err
 		}
 		validatedSources[key] = validated
 	}
@@ -577,11 +562,11 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	for _, expected := range input.Captures {
 		identity, ok := matchingLocalRecheckCaptureIdentityOf(expected)
 		if !ok {
-			return uuid.Nil, fmt.Errorf("create Local recheck: capture identity is incomplete: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: capture identity is incomplete: %w", ErrIncomingMatchConflict)
 		}
 		current, ok := authoritative[identity]
 		if !ok || !matchingLocalRecheckCaptureEqual(expected, current) {
-			return uuid.Nil, fmt.Errorf("create Local recheck: current capture facts changed: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: current capture facts changed: %w", ErrIncomingMatchConflict)
 		}
 		sourceKey := matchingLocalRecheckSourceIdentity{
 			FileMemberID:   *current.VariantID,
@@ -589,33 +574,33 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 		}
 		validated, ok := validatedSources[sourceKey]
 		if !ok {
-			return uuid.Nil, fmt.Errorf("create Local recheck: capture has no materialized source: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: capture has no materialized source: %w", ErrIncomingMatchConflict)
 		}
 		usedSources[sourceKey] = true
 
 		unlinkTarget, err := matchingLocalRecheckUnlinkTarget(current.ConfiguredPath, current.RelativePath)
 		if err != nil {
-			return uuid.Nil, fmt.Errorf("create Local recheck: resolve unlink target: %w", err)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: resolve unlink target: %w", err)
 		}
 		if unlinkTarget == "" {
-			return uuid.Nil, errors.New("create Local recheck: unlink target is empty")
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, errors.New("create Local recheck: unlink target is empty")
 		}
 		owned, err := matchingLocalRecheckCleanupOwnerExists(ctx, tx, current.WorkID, current.LocationID, unlinkTarget)
 		if err != nil {
-			return uuid.Nil, fmt.Errorf("create Local recheck: check cleanup owner: %w", err)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: check cleanup owner: %w", err)
 		}
 		if owned {
-			return uuid.Nil, fmt.Errorf("create Local recheck: source is owned by cleanup: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: source is owned by cleanup: %w", ErrIncomingMatchConflict)
 		}
 		var completed bool
 		if err := tx.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM source_cleanup_completion
 			WHERE work_id=? AND source_root_id=? AND source_location_id=? AND media_variant_id=?
 		)`, current.WorkID, current.RootID, current.LocationID, *current.MediaVariantID).Scan(ctx, &completed); err != nil {
-			return uuid.Nil, fmt.Errorf("create Local recheck: check completed cleanup: %w", err)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: check completed cleanup: %w", err)
 		}
 		if completed {
-			return uuid.Nil, fmt.Errorf("create Local recheck: source cleanup already completed: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: source cleanup already completed: %w", ErrIncomingMatchConflict)
 		}
 
 		children = append(children, matchingLocalRecheckChild{
@@ -643,7 +628,7 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 	}
 	for key := range sourceByKey {
 		if !usedSources[key] {
-			return uuid.Nil, fmt.Errorf("create Local recheck: materialized source has no current capture: %w", ErrIncomingMatchConflict)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: materialized source has no current capture: %w", ErrIncomingMatchConflict)
 		}
 	}
 
@@ -655,25 +640,28 @@ func createMatchingLocalRecheckTx(ctx context.Context, tx bun.Tx, input matching
 		LocalReleaseID:        input.LocalReleaseID,
 		Sources:               snapshotSources,
 	}
+	if input.ApplyDecision.OutageRunID == uuid.Nil {
+		return snapshot, uuid.Nil, nil
+	}
 	encoded, err := json.Marshal(snapshot)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("create Local recheck: encode incumbent snapshot: %w", err)
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: encode incumbent snapshot: %w", err)
 	}
 	recheckID := uuid.New()
 	if _, err := tx.NewRaw(`INSERT INTO matching_local_recheck
 		(id,local_apply_operation_id,state,next_recheck_at,incumbent_snapshot)
 		VALUES (?,?,'waiting',now(),?::jsonb)`, recheckID, input.OperationID, string(encoded)).Exec(ctx); err != nil {
-		return uuid.Nil, fmt.Errorf("create Local recheck: insert incumbent: %w", err)
+		return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: insert incumbent: %w", err)
 	}
 	for _, child := range children {
 		if _, err := tx.NewRaw(`INSERT INTO matching_local_recheck_source
 			(recheck_id,work_id,source_location_id,source_root_id,media_variant_id,unlink_target)
 			VALUES (?,?,?,?,?,?)`,
 			recheckID, child.workID, child.sourceLocationID, child.sourceRootID, child.mediaVariantID, child.unlinkTarget).Exec(ctx); err != nil {
-			return uuid.Nil, fmt.Errorf("create Local recheck: insert source hold: %w", err)
+			return matchingLocalRecheckSnapshot{}, uuid.Nil, fmt.Errorf("create Local recheck: insert source hold: %w", err)
 		}
 	}
-	return recheckID, nil
+	return snapshot, recheckID, nil
 }
 
 // matching_local_recheck_source has no FK to media_variant. Check that the

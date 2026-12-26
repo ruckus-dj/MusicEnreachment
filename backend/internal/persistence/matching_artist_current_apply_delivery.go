@@ -111,7 +111,7 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 		return false, fmt.Errorf("read current artist apply receipt: %w", err)
 	}
 	if outcome == "" {
-		input, current, err := verifyMatchingApply(ctx, tx, intent, check)
+		input, current, err := verifyMatchingApply(ctx, tx, intent, &check)
 		if err != nil {
 			return false, err
 		}
@@ -130,6 +130,17 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 			return false, fmt.Errorf("persist current artist apply receipt: %w", err)
 		}
 		if outcome == "applied" {
+			if check.generation > 0 {
+				digest, err := digestCurrentArtistValues("matching:catalog:musicbrainz", intent)
+				if err != nil {
+					return false, err
+				}
+				if err := markCatalogApplied(ctx, tx, intent.GroupID, catalogApplyReceipt{
+					Generation: check.generation, Code: "musicbrainz", Digest: digest,
+				}); err != nil {
+					return false, err
+				}
+			}
 			if err := repository.requestAutoAlbumPublication(ctx, tx, operation.ID, intent.ParentRunID, intent.GroupID); err != nil {
 				return false, err
 			}

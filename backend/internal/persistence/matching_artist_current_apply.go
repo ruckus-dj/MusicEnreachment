@@ -236,6 +236,17 @@ func planCurrentArtistApply(input CurrentArtistCalculationInput, evaluated []dom
 
 func materializeCurrentArtistApply(ctx context.Context, tx bun.Tx, client RiverInserter, plan currentArtistApplyPlan, origin, projectionRevision string, bindings matchingBindingChanges) ([]uuid.UUID, error) {
 	source, release := plan.source, plan.release
+	var variants []domain.MediaVariantID
+	for _, assignment := range plan.assignments {
+		variants = slices.AppendSeq(variants, maps.Keys(assignment.sources))
+	}
+	if err := guardMatchingFirstPublication(ctx, tx, source.ProviderID, release.ID, variants); err != nil {
+		if errors.Is(err, ErrMatchingAlbumReview) {
+			// Current artist delivery rolls conflicts back to its review savepoint.
+			return nil, errors.Join(matchConflict("apply_published_album"), err)
+		}
+		return nil, err
+	}
 	authority := materializationAuthority{method: "automatic", decisionOrigin: &origin, bindings: bindings}
 	writeTitle := func(table string, id uuid.UUID, key string, provenance *FrozenFieldSource) error {
 		field := "title"

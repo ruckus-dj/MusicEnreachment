@@ -86,6 +86,9 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current fallback calculation: lock output gate: %w", err)
 		}
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{start.Target.GroupID}, true, false); err != nil {
+			return err
+		}
 		live, inputErr := readCurrentFallbackCalculationForCommitTx(ctx, tx, runID, start)
 		var missing CurrentFallbackInputMissing
 		inputUnavailable := errors.As(inputErr, &missing) || errors.Is(inputErr, ErrMatchingCanonicalGraphUnavailable) ||
@@ -124,7 +127,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		publication := currentMatchingPublication{
 			kind: MatchingFallbackCurrentResultKind, order: start.Order, live: live.Target, members: members,
 			evidence: result.Evidence, fallbackWitness: encoded,
-			admitApply: !reviewOnly && outcome.Outcome == "unique",
+			reviewOnly: reviewOnly, outcome: outcome.Outcome,
 		}
 		for _, stage := range live.Stages {
 			publication.recordingUse = append(publication.recordingUse, currentMatchingRecordingUse{

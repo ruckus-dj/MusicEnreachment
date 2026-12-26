@@ -25,6 +25,58 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 
 	run, settlement := prepareAutomaticLocalFallbackSettlement(t)
 	candidates := persistence.NewIncomingMatchCandidateRepository(run.db)
+	// Reuse the pending generation to exercise the JSONB write and rollback
+	// of a competing stale result before the original delivery acknowledges.
+	evidence, err := json.Marshal(map[string]any{"evaluation_decision": map[string]any{
+		"version": persistence.MatchingDecisionVersion, "group_id": settlement.GroupID, "outcome": "infeasible",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := persistence.LocalCatalogResult{
+		LayoutTarget: settlement.LayoutTarget, HeaderDigest: settlement.HeaderDigest, Evidence: evidence,
+	}
+	save := func() error {
+		return candidates.SaveLocalCatalogResult(run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration, local)
+	}
+	if err := save(); err != nil {
+		t.Fatal(err)
+	}
+	local.HeaderDigest = "stale"
+	if err := save(); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("stale Local save: %v", err)
+	}
+	local.HeaderDigest = settlement.HeaderDigest
+	var staleTarget map[string]json.RawMessage
+	if err := json.Unmarshal(settlement.LayoutTarget, &staleTarget); err != nil {
+		t.Fatal(err)
+	}
+	staleTarget["pair_threshold"] = json.RawMessage(`"0.12345"`)
+	local.LayoutTarget, err = json.Marshal(staleTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := save(); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("stale Local threshold: %v", err)
+	}
+	local.LayoutTarget = settlement.LayoutTarget
+	restarted := persistence.NewIncomingMatchCandidateRepository(run.db)
+	resume := func(generation int64) json.RawMessage {
+		t.Helper()
+		saved, err := restarted.ReadLocalCatalogResult(run.ctx, settlement.GroupID, generation, settlement.LayoutTarget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return saved.Evidence
+	}
+	var restored struct {
+		Decision struct {
+			Outcome string `json:"outcome"`
+		} `json:"evaluation_decision"`
+	}
+	if err := json.Unmarshal(resume(settlement.ObservedRequestGeneration), &restored); err != nil || restored.Decision.Outcome != "infeasible" {
+		t.Fatalf("resume pending Local result: %v, %v", restored, err)
+	}
 	restore := func(t *testing.T, query string, args ...any) {
 		t.Helper()
 		t.Cleanup(func() {
@@ -76,6 +128,9 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		}
 		restore(t, `UPDATE incoming_matching_generation SET requested_generation=? WHERE group_id=?`,
 			settlement.ObservedRequestGeneration, settlement.GroupID)
+		if err := save(); !errors.Is(err, persistence.ErrIncomingMatchConflict) || resume(settlement.ObservedRequestGeneration+1) != nil {
+			t.Fatalf("Local result crossed generation: %v", err)
+		}
 		reject(t, persistence.ErrIncomingMatchConflict)
 	})
 
@@ -127,11 +182,33 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		reject(t, persistence.ErrIncomingMatchConflict)
 	})
 
-	// Only this case consumes the generation. It also proves that the
+	// Only this case consumes the outage generation. It also proves that the
 	// preceding refusals left the original settlement usable.
 	t.Run("settles proved absence as manual review", func(t *testing.T) {
 		if err := candidates.SettleAutomaticLocalFallbackManual(run.ctx, settlement); err != nil {
 			t.Fatalf("settle manual fallback: %v", err)
+		}
+		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
+		if _, err := restarted.ReadLocalCatalogResult(run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration, settlement.LayoutTarget); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("acknowledged generation allowed another Local search: %v", err)
+		}
+	})
+
+	t.Run("Local miss without a MusicBrainz run also records review", func(t *testing.T) {
+		if err := persistence.NewSetupManagerRepository(run.db).SetCatalogPolicy(run.ctx, "musicbrainz", 10, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{settlement.GroupID})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		settlement.ObservedRequestGeneration++
+		if err := save(); err != nil {
+			t.Fatal(err)
+		}
+		if err := restarted.ResolveCatalogSelection(run.ctx, settlement.GroupID, settlement.ObservedRequestGeneration); err != nil {
+			t.Fatal(err)
 		}
 		assertAutomaticLocalFallbackManualSettlement(t, run, settlement, true)
 	})

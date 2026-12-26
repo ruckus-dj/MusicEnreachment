@@ -36,7 +36,7 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 	exec(`INSERT INTO app_setting(setting_name,setting_value)
 		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://musicbrainz.example')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
-	if _, err := repository.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, []string{releaseID}); !errors.Is(err, persistence.ErrMatchingRecordingCardsUnavailable) {
+	if _, err := repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, []string{releaseID}); !errors.Is(err, persistence.ErrMatchingRecordingCardsUnavailable) {
 		t.Fatalf("embedded-only recording should not admit a start: %v", err)
 	}
 	saveRecording := func(title, annotation string) {
@@ -64,7 +64,7 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 	}
 	read := func() persistence.CurrentArtistCalculationStart {
 		t.Helper()
-		start, err := repository.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, []string{releaseID})
+		start, err := repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, []string{releaseID})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +94,7 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 		}
 		readCtx, cancel := context.WithTimeout(ctx, analysisRaceTimeout)
 		defer cancel()
-		start, err := repository.ReadCurrentArtistCalculationStart(readCtx, fixture.group.ID, []string{releaseID})
+		start, err := repository.ReadCurrentArtistCalculationStart(readCtx, uuid.Nil, fixture.group.ID, []string{releaseID})
 		if err != nil || !reflect.DeepEqual(start.Witness, first.Witness) {
 			t.Fatalf("calculate from snapshot while a legacy writer holds the source gate: %+v, %v", start.Witness, err)
 		}
@@ -165,7 +165,7 @@ func TestCurrentArtistCalculationStartReadsEffectiveValuesPostgreSQL(t *testing.
 		newer.Witness.EffectiveGraphSHA256 != first.Witness.EffectiveGraphSHA256 {
 		t.Fatalf("live pair threshold did not affect just the target: threshold=%v witness=%+v", newer.PairThreshold, newer.Witness)
 	}
-	empty, err := repository.ReadCurrentArtistCalculationStart(ctx, fixture.group.ID, nil)
+	empty, err := repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, fixture.group.ID, nil)
 	if err != nil || !empty.Witness.ConfirmedEmpty() ||
 		empty.Witness.EffectiveGraphSHA256 == first.Witness.EffectiveGraphSHA256 {
 		t.Fatalf("empty shortlist was not witnessed explicitly: %+v, %v", empty.Witness, err)

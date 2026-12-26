@@ -75,7 +75,10 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current artist calculation: lock output gate: %w", err)
 		}
-		live, inputErr := readCurrentArtistCalculationInputTx(ctx, tx, start.GroupID, start.Witness.ReleaseIDs)
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{start.GroupID}, true, false); err != nil {
+			return err
+		}
+		live, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, start.GroupID, start.Witness.ReleaseIDs, true)
 		inputUnavailable := errors.Is(inputErr, ErrMatchingCanonicalGraphUnavailable) || errors.Is(inputErr, ErrMatchingRecordingCardsUnavailable) ||
 			(live.AuthorityMode == "automatic" && errors.Is(inputErr, ErrIncomingMatchConflict))
 		if errors.Is(inputErr, ErrMatchingTargetNeedsRefresh) {
@@ -133,7 +136,7 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		publication := currentMatchingPublication{
 			kind: MatchingArtistCurrentResultKind, order: start.Order, live: live, members: members,
 			evidence: result.Evidence, artistWitness: witness,
-			admitApply:   !reviewOnly && outcome.Outcome == "unique",
+			reviewOnly: reviewOnly, outcome: outcome.Outcome,
 			recordingUse: []currentMatchingRecordingUse{{phase: MatchingAcquisitionArtistRecordingHydration, ids: slices.Sorted(maps.Keys(live.RecordingIDs))}},
 		}
 		if err := repository.commitCurrentMatchingResult(ctx, tx, operation, riverJobID, claim, publication); err != nil {
@@ -323,7 +326,8 @@ type currentMatchingPublication struct {
 	evidence        json.RawMessage
 	artistWitness   json.RawMessage
 	fallbackWitness json.RawMessage
-	admitApply      bool
+	reviewOnly      bool
+	outcome         string
 	recordingUse    []currentMatchingRecordingUse
 }
 
@@ -345,7 +349,32 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 		publication.order, groupID).Exec(ctx); err != nil {
 		return fmt.Errorf("publish current matching calculation: update committed order: %w", err)
 	}
-	if publication.admitApply {
+	var admitted int64
+	if err := tx.NewRaw(`SELECT COALESCE(reconciliation_generation,0) FROM matching_run_target
+		WHERE run_id=? AND group_id=?`, operation.ID, groupID).Scan(ctx, &admitted); err != nil {
+		return err
+	}
+	if admitted > 0 {
+		generation, err := lockAutomaticLocalFallbackGeneration(ctx, tx, "publish matching result", groupID, admitted)
+		if err != nil {
+			return err
+		}
+		if generation.CurrentRunID == nil || *generation.CurrentRunID != operation.ID {
+			return ErrIncomingMatchConflict
+		}
+		candidates := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter).
+			WithAutomaticAlbumPublicationScorer(repository.localAlbumScorer)
+		err = repository.resolveCatalogSelectionTx(ctx, tx, candidates, groupID, generation, false)
+		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+			// Local evidence changed after admission. Keep the MB result and
+			// arrange a fresh decision even if the request was already ACKed.
+			err = requestMatchingRunRefresh(ctx, tx, operation.ID, groupID)
+		}
+		if err != nil {
+			return err
+		}
+	} else if !publication.reviewOnly && publication.outcome == "unique" {
+		// Explicit refreshes have no reconciliation generation or Local branch.
 		if err := repository.enqueueCurrentMatchingApplyTx(ctx, tx, operation.ID, groupID, revision, publication.kind); err != nil {
 			return err
 		}

@@ -3,13 +3,17 @@
 package persistence
 
 import (
+	"context"
+	"errors"
 	"maps"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(t *testing.T) {
@@ -90,4 +94,47 @@ func TestMatchingLocalRecheckPreflightObservesPositionsWithoutCurrentPostgreSQL(
 		destinationZero:   0,
 		destinationAbsent: absentPublicationRequestGeneration,
 	})
+
+	// Use the same positions to test the first-publication fence. A CURRENT
+	// on any position protects the entire album, even without track_source.
+	guard := func(release uuid.UUID, source domain.MediaVariantID) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			return guardMatchingFirstPublication(ctx, tx, provider, release, []domain.MediaVariantID{source})
+		})
+	}
+	if err := guard(providerRelease, variant); err != nil {
+		t.Fatalf("unpublished destination: %v", err)
+	}
+	seedBindingReconciliationCurrent(t, NewSetupManagerRepository(db), epoch, destinationAbsent, uuid.New())
+	if err := guard(providerRelease, variant); !errors.Is(err, ErrMatchingAlbumReview) {
+		t.Fatalf("published destination: %v", err)
+	}
+	var publishedSource domain.MediaVariantID
+	if err := db.NewRaw(`SELECT source_sha256 FROM track_publication WHERE position_id=?`, destinationAbsent).Scan(ctx, &publishedSource); err != nil {
+		t.Fatal(err)
+	}
+	if err := guard(uuid.New(), publishedSource); !errors.Is(err, ErrMatchingAlbumReview) {
+		t.Fatalf("published source with a new destination: %v", err)
+	}
+
+	// Changing selected on an existing link takes no FK lock on local_track.
+	// Probe the actual row from another connection while the guard is held.
+	link := uuid.New()
+	exec(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method)
+		VALUES (?,?,?,false,true,'manual')`, link, track, publishedSource)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := guardMatchingAlbumAuthority(ctx, tx, []uuid.UUID{destinationRelease}); err != nil {
+			return err
+		}
+		_, err := db.ExecContext(ctx, `SELECT id FROM track_source WHERE id=? FOR NO KEY UPDATE NOWAIT`, link)
+		if deliverydiagnostic.SQLStateOf(err) != "55P03" {
+			t.Errorf("concurrent selection should be locked, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }

@@ -22,6 +22,12 @@ const matchingLocalFallbackPendingStage = "local_fallback_pending"
 // The caller holds the generation lock and has checked that no newer request
 // supersedes the failed run's reconciliation generation.
 func requestMatchingOutageFallback(ctx context.Context, tx bun.Tx, operationID, groupID uuid.UUID) error {
+	// A lower-priority outage cannot start another publication generation.
+	var applied bool
+	if err := tx.NewRaw(`SELECT COALESCE(catalog_apply_receipt->>'generation'=requested_generation::text,false)
+		FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, groupID).Scan(ctx, &applied); err != nil || applied {
+		return err
+	}
 	outage, err := currentMatchingMusicBrainzOutage(ctx, tx, groupID)
 	if err != nil || outage != operationID {
 		return err

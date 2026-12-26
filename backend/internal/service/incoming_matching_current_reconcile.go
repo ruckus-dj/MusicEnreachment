@@ -155,6 +155,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		groups[group.Group.ID] = group
 	}
 	deferred := false
+	var conflict error
 	for _, groupID := range requestOrder {
 		request := requested[groupID]
 		group, exists := groups[groupID]
@@ -176,6 +177,26 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			}
 			// Manual ownership is not an automatic admission and remains pending
 			// until an explicit return-to-automatic action issues a new request.
+			continue
+		}
+		if request.ResumeLocal && service.localFallback != nil && service.localCatalog != nil {
+			// A previous delivery applied MB before Local finished. Never
+			// readmit MB or change the winner while recovering that answer.
+			_, _, err := service.searchLocalCatalog(ctx, groupID, request.RequestedGeneration, true)
+			switch {
+			case err == nil, errors.Is(err, persistence.ErrCatalogDisabled), errors.Is(err, persistence.ErrLateLocalTargetChanged):
+				// Only this observed generation is settled. A changed target
+				// cannot supply evidence for the original publication.
+			case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh), errors.Is(err, persistence.ErrMatchingLocalCatalogLocked),
+				errors.Is(err, persistence.ErrIncomingMatchingTargetInactive), errors.Is(err, persistence.ErrIncomingMatchConflict):
+				deferred = true
+				continue
+			default:
+				return err
+			}
+			if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
+				return err
+			}
 			continue
 		}
 		active, err := service.currentRequests.CurrentGroupHasActiveMembership(ctx, groupID)
@@ -218,112 +239,78 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			}
 			continue
 		}
-		wait := persistence.IdentificationWait{ID: groupID, Generation: request.RequestedGeneration}
-		identified, err := identifyMatchingGroup(ctx, service.providers, captures, wait)
-		if err != nil {
-			if errors.Is(err, ErrIdentificationPending) || errors.Is(err, persistence.ErrSourceAnalysisStale) {
-				deferred = true
-				continue
-			}
-			return fmt.Errorf("identify automatic matching group %s: %w", groupID, err)
-		}
-		if handled, err := service.reconcileOutageFallback(ctx, groupID, request.RequestedGeneration); err != nil {
-			if errors.Is(err, persistence.ErrCatalogDisabled) {
-				deferred = true
-				continue
-			}
-			return fmt.Errorf("reconcile automatic Local fallback for group %s: %w", groupID, err)
-		} else if handled {
+		err = service.searchCurrentCatalogs(ctx, group, captures, delivery, request.RequestedGeneration)
+		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			// A competing delivery can finish immediately. Keep processing
+			// other groups and preserve the worker's short conflict retry.
+			conflict = err
 			continue
 		}
-		for _, observations := range group.MemberCaptures {
-			for i, capture := range observations {
-				if capture.VariantID != nil {
-					observations[i].Identification = identified[*capture.VariantID]
-				}
+		if errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) {
+			acknowledged, ackErr := service.acknowledgeInactiveCurrentTarget(ctx, groupID, request.RequestedGeneration)
+			if ackErr != nil {
+				return ackErr
 			}
-		}
-		plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{
-			Groups: []persistence.IncomingMatchingReconcileGroup{group},
-		})
-		if err != nil {
-			return err
-		}
-		if len(plan.Fallbacks) != 0 {
-			if err := service.admitFallback(ctx, plan.Fallbacks[0], delivery, request.RequestedGeneration); err != nil {
-				if errors.Is(err, persistence.ErrCatalogDisabled) {
-					deferred = true
-					continue
-				}
-				if errors.Is(err, ErrIncomingMatchingReconciliationDeferred) {
-					return err
-				}
-				if errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) {
-					acknowledged, ackErr := service.acknowledgeInactiveCurrentTarget(ctx, groupID, request.RequestedGeneration)
-					if ackErr != nil {
-						return ackErr
-					}
-					if acknowledged {
-						continue
-					}
-					deferred = true
-					continue
-				}
-				return fmt.Errorf("admit current automatic fallback matching for group %s: %w", groupID, err)
-			}
-			quiescenceGroups[groupID] = struct{}{}
-			if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
-				return fmt.Errorf("acknowledge current automatic fallback matching for group %s: %w", groupID, err)
+			if !acknowledged {
+				deferred = true
 			}
 			continue
 		}
-		if len(plan.Artists) == 0 {
+		if errors.Is(err, ErrIdentificationPending) || errors.Is(err, persistence.ErrSourceAnalysisStale) ||
+			errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || errors.Is(err, persistence.ErrCatalogDisabled) ||
+			errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) ||
+			errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
+			deferred = true
 			continue
 		}
-		target := plan.Artists[0]
-		providerOperation, err := target.Prepare(ctx, service.providers)
-		if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
-			return ErrIncomingMatchingReconciliationDeferred
-		}
 		if err != nil {
-			return fmt.Errorf("prepare current automatic artist search for group %s: %w", groupID, err)
-		}
-		parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: "waiting_provider"}
-		admission := persistence.AutomaticArtistMatchingAdmission{
-			Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID},
-			Provider: persistence.MatchingProviderRequest{Operation: providerOperation, Args: ProviderFetchOperationArgs{OperationID: providerOperation.ID}},
-			GroupID:  groupID, ExpectedGroupRevision: target.GroupRevision,
-			ArtistQueryPlanVersion: mbcatalog.ArtistQueryPlanVersion,
-			QueryDescriptor:        append([]byte(nil), providerOperation.InputSnapshot...),
-			EventID:                delivery.EventID, EventRiverJobID: delivery.RiverJobID,
-			EventRiverAttempt: delivery.RiverAttempt, EventDeliveryEpoch: delivery.Epoch,
-			RequestGeneration: request.RequestedGeneration,
-		}
-		if _, err := service.admissions.AdmitAutomaticArtistMatchingRun(ctx, service.river, admission); err != nil {
-			if errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) {
-				acknowledged, ackErr := service.acknowledgeInactiveCurrentTarget(ctx, groupID, request.RequestedGeneration)
-				if ackErr != nil {
-					return ackErr
-				}
-				if acknowledged {
-					continue
-				}
-				deferred = true
-				continue
-			}
-			if errors.Is(err, persistence.ErrCatalogDisabled) {
-				deferred = true
-				continue
-			}
-			return fmt.Errorf("admit current automatic artist matching for group %s: %w", groupID, err)
+			return fmt.Errorf("search automatic catalogs for group %s: %w", groupID, err)
 		}
 		quiescenceGroups[groupID] = struct{}{}
-		if err := service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, request.RequestedGeneration); err != nil {
-			return fmt.Errorf("acknowledge current automatic artist matching for group %s: %w", groupID, err)
-		}
+	}
+	if conflict != nil {
+		return errors.Join(ErrIncomingMatchingReconciliationDeferred, conflict)
 	}
 	if deferred {
 		return ErrIncomingMatchingReconciliationDeferred
 	}
 	return nil
+}
+
+// MusicBrainz acquisition continues in River. Admission is not a completed search.
+func (service *IncomingMatchingReconciliation) admitCurrentMusicBrainz(ctx context.Context, group persistence.IncomingMatchingReconcileGroup, delivery IncomingMatchingReconcileDelivery, generation int64) error {
+	groupID := group.Group.ID
+	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{
+		Groups: []persistence.IncomingMatchingReconcileGroup{group},
+	})
+	if err != nil {
+		return err
+	}
+	if len(plan.Fallbacks) != 0 {
+		return service.admitFallback(ctx, plan.Fallbacks[0], delivery, generation)
+	}
+	if len(plan.Artists) == 0 {
+		return ErrIncomingMatchingReconciliationDeferred
+	}
+	target := plan.Artists[0]
+	providerOperation, err := target.Prepare(ctx, service.providers)
+	if errors.Is(err, ErrMusicBrainzConfigurationMissing) {
+		return ErrIncomingMatchingReconciliationDeferred
+	}
+	if err != nil {
+		return fmt.Errorf("prepare current automatic artist search for group %s: %w", groupID, err)
+	}
+	parent := &persistence.Operation{ID: uuid.New(), Kind: "matching_evaluation_v1", State: "queued", Stage: "waiting_provider"}
+	admission := persistence.AutomaticArtistMatchingAdmission{
+		Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID},
+		Provider: persistence.MatchingProviderRequest{Operation: providerOperation, Args: ProviderFetchOperationArgs{OperationID: providerOperation.ID}},
+		GroupID:  groupID, ExpectedGroupRevision: target.GroupRevision,
+		ArtistQueryPlanVersion: mbcatalog.ArtistQueryPlanVersion,
+		QueryDescriptor:        append([]byte(nil), providerOperation.InputSnapshot...),
+		EventID:                delivery.EventID, EventRiverJobID: delivery.RiverJobID,
+		EventRiverAttempt: delivery.RiverAttempt, EventDeliveryEpoch: delivery.Epoch,
+		RequestGeneration: generation,
+	}
+	_, err = service.admissions.AdmitAutomaticArtistMatchingRun(ctx, service.river, admission)
+	return err
 }

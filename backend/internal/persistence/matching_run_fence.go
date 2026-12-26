@@ -316,6 +316,17 @@ func checkMatchingRunFence(ctx context.Context, tx bun.Tx, runID uuid.UUID, fenc
 	if err != nil {
 		return fmt.Errorf("validate matching target fence: read target activity: %w", err)
 	}
+	if manualContext == nil && target.RequestGeneration != nil && (activity.ReviewOnly || len(activity.ActiveReady) == 0) {
+		_, err := lateCatalogEvidence(ctx, tx, target.GroupID, runID, "local")
+		if err == nil {
+			activity.ActiveReady = nil
+			for _, member := range original.Members {
+				activity.ActiveReady = append(activity.ActiveReady, member.VariantID)
+			}
+		} else if !errors.Is(err, ErrIncomingMatchingTargetInactive) {
+			return err
+		}
+	}
 	if len(activity.ActiveReady) == 0 {
 		return matchConflict("target_no_active_ready_members", slog.String("group_id", target.GroupID.String()), slog.Int("ready_count", activity.ReadyCount))
 	}

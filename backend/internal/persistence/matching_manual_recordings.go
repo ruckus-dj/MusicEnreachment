@@ -145,7 +145,7 @@ func (repository *IncomingMatchCandidateRepository) MatchingManualRecordingData(
 func readManualEditionMissingRecordings(ctx context.Context, tx bun.Tx, groupID uuid.UUID, revision string, releaseID uuid.UUID, lock bool) (ProviderSource, []string, error) {
 	var source ProviderSource
 	target := CurrentArtistCalculationInput{GroupID: groupID}
-	if err := readCurrentArtistTarget(ctx, tx, &target, true, lock); err != nil {
+	if err := readCurrentArtistTarget(ctx, tx, &target, uuid.Nil, true, lock); err != nil {
 		if errors.Is(err, ErrMatchingTargetNeedsRefresh) || errors.Is(err, ErrIncomingMatchingTargetInactive) {
 			return source, nil, ErrIncomingMatchConflict
 		}

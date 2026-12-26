@@ -123,6 +123,7 @@ type SetupManagerRepository struct {
 	db                *bun.DB
 	riverInserter     RiverInserter
 	publicationScorer PublicationMatchingScorer
+	localAlbumScorer  PublicationLayoutMatchingScorer
 }
 
 const existingSourceAnalysisArtifactCleanupOperationKind = SourceAnalysisArtifactCleanupOperationKind

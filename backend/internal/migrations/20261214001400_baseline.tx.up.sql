@@ -522,6 +522,8 @@ CREATE TABLE public.incoming_matching_automatic_admission (
 CREATE TABLE public.incoming_matching_generation (
     group_id uuid NOT NULL,
     identification_pending jsonb,
+    local_catalog_result jsonb,
+    catalog_apply_receipt jsonb,
     high_water bigint DEFAULT 0 NOT NULL,
     current_run_id uuid,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,

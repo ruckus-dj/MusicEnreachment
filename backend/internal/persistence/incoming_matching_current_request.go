@@ -15,6 +15,7 @@ import (
 // current projection for one group. Generations are independent of run
 // high-water marks and immutable source-event history.
 type IncomingMatchingCurrentRequest struct {
+	ResumeLocal          bool      `bun:"resume_local"`
 	GroupID              uuid.UUID `bun:"group_id"`
 	RequestedGeneration  int64     `bun:"requested_generation"`
 	ReconciledGeneration int64     `bun:"reconciled_generation"`
@@ -156,11 +157,18 @@ func (repository *SourceInventoryRepository) CurrentGroupHasActiveMembership(ctx
 	return len(activity.ActiveMembers) > 0 && !activity.ReviewOnly, nil
 }
 
+// An applied MB edition hides the group before a concurrent Local search
+// can save its answer. Keep that search recoverable until ACK.
+const pendingLocalSearchSQL = `COALESCE(catalog_apply_receipt->>'code'='musicbrainz'
+	AND catalog_apply_receipt->>'generation'=requested_generation::text
+	AND local_catalog_result->>'generation' IS DISTINCT FROM requested_generation::text
+	AND NOT EXISTS (SELECT 1 FROM catalog_policy WHERE code='local' AND NOT enabled),false)`
+
 // ReadPendingCurrentRequests returns the current obligations, never a frozen
 // source-event snapshot.
 func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx context.Context) ([]IncomingMatchingCurrentRequest, error) {
 	requests := make([]IncomingMatchingCurrentRequest, 0)
-	if err := repository.db.NewRaw(`SELECT group_id, requested_generation, reconciled_generation
+	if err := repository.db.NewRaw(`SELECT group_id, requested_generation, reconciled_generation, `+pendingLocalSearchSQL+` AS resume_local
 		FROM incoming_matching_generation WHERE requested_generation > reconciled_generation
 		ORDER BY group_id`).Scan(ctx, &requests); err != nil {
 		return nil, fmt.Errorf("read pending current incoming matching requests: %w", err)
@@ -302,7 +310,8 @@ func (repository *SourceInventoryRepository) AcknowledgeRemovedActiveCurrentGrou
 		}
 		result, err := tx.NewRaw(`UPDATE incoming_matching_generation
 				SET reconciled_generation=GREATEST(reconciled_generation, ?), updated_at=now()
-				WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?`,
+				WHERE group_id=? AND requested_generation >= ? AND reconciled_generation < ?
+				AND NOT (`+pendingLocalSearchSQL+`)`,
 			observedGeneration, groupID, observedGeneration, observedGeneration).Exec(ctx)
 		if err != nil {
 			return fmt.Errorf("acknowledge removed active current incoming group: %w", err)

@@ -20,8 +20,16 @@ const catalogPoliciesSQL = `SELECT d.code,COALESCE(c.priority,d.priority) AS pri
         LEFT JOIN catalog_policy c USING(code)`
 
 func (repository *SetupManagerRepository) ReadCatalogPolicies(ctx context.Context) ([]CatalogPolicy, error) {
+	return readCatalogPolicies(ctx, repository.db)
+}
+
+func (repository *IncomingMatchCandidateRepository) ReadCatalogPolicies(ctx context.Context) ([]CatalogPolicy, error) {
+	return readCatalogPolicies(ctx, repository.db)
+}
+
+func readCatalogPolicies(ctx context.Context, db bun.IDB) ([]CatalogPolicy, error) {
 	var policies []CatalogPolicy
-	err := repository.db.NewRaw(catalogPoliciesSQL+` ORDER BY priority,d.code='local'`).Scan(ctx, &policies)
+	err := db.NewRaw(catalogPoliciesSQL+` ORDER BY priority,d.code='local'`).Scan(ctx, &policies)
 	if err != nil {
 		return nil, fmt.Errorf("read catalog policies: %w", err)
 	}

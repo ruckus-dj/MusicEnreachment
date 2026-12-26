@@ -209,7 +209,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err != nil || owner == nil {
 			return err
 		}
-		target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
+		target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, runID, route.GroupID)
 		if err != nil {
 			return err
 		}

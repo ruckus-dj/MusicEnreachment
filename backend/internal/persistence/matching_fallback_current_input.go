@@ -358,7 +358,7 @@ func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, release
 }
 
 func readFallbackTarget(ctx context.Context, tx bun.Tx, runID uuid.UUID, route currentFallbackCalculationRoute, intent MatchingAcquisitionIntent, plan policy.TypedFallbackQueryPlan) (CurrentArtistCalculationInput, error) {
-	target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, route.GroupID)
+	target, err := readCurrentMatchingCalculationTargetTx(ctx, tx, runID, route.GroupID)
 	if err != nil {
 		return target, err
 	}

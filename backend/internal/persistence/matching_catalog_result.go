@@ -1,0 +1,152 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/google/uuid"
+	"github.com/uptrace/bun"
+)
+
+// ErrLateLocalTargetChanged means the admitted inputs no longer describe
+// the group after MusicBrainz applied. Retrying that same snapshot cannot help.
+var ErrLateLocalTargetChanged = fmt.Errorf("late Local target changed: %w", ErrIncomingMatchConflict)
+
+type LocalCatalogResult struct {
+	LayoutTarget json.RawMessage `json:"layout_target"`
+	Evidence     json.RawMessage `json:"evidence"`
+	HeaderDigest string          `json:"header_digest"`
+	ReleaseIDs   []uuid.UUID     `json:"release_ids"`
+	LayoutDigest string          `json:"layout_digest"`
+}
+
+// SaveLocalCatalogResult records evidence without selecting an edition or acknowledging the request.
+func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
+	ctx context.Context, groupID uuid.UUID, generation int64, result LocalCatalogResult,
+) error {
+	payload, err := json.Marshal(struct {
+		Generation int64 `json:"generation"`
+		LocalCatalogResult
+	}{generation, result})
+	if err != nil {
+		return fmt.Errorf("encode Local catalog result: %w", err)
+	}
+	// This is evidence only. Do not lock authority before generation (the
+	// concurrent MusicBrainz admission takes those locks in the opposite order)
+	// or invalidate the artist search revision. Apply rechecks the full target.
+	outcome, err := decodeMatchingApplyOutcome(result.Evidence)
+	if err != nil || outcome.GroupID != groupID {
+		return ErrIncomingMatchConflict
+	}
+	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		write, err := tx.NewRaw(`UPDATE incoming_matching_generation g
+			SET local_catalog_result=?::jsonb
+			WHERE g.group_id=? AND requested_generation=? AND reconciled_generation<requested_generation`,
+			string(payload), groupID, generation).Exec(ctx)
+		if err != nil {
+			return fmt.Errorf("save Local catalog result: %w", err)
+		}
+		if n, err := write.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return ErrIncomingMatchConflict
+		}
+		// The generation row serializes deliveries. A stale catalog snapshot
+		// must roll back even when another delivery has not acknowledged yet.
+		current, _, err := readMatchingLayoutTarget(ctx, tx, groupID, nil, false)
+		var encoded []byte
+		if errors.Is(err, ErrIncomingMatchingTargetInactive) {
+			var late MatchingLayoutTarget
+			late, err = lateCatalogTarget(ctx, tx, groupID, uuid.Nil, "musicbrainz", false)
+			encoded = late.Evidence
+		} else if err == nil {
+			encoded, err = json.Marshal(current)
+		}
+		if err != nil {
+			return err
+		}
+		if !matchingJSONEqual(encoded, result.LayoutTarget) {
+			return ErrIncomingMatchConflict
+		}
+		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest)
+	})
+}
+
+// ReadLocalCatalogResult resumes a delivery interrupted between save and ACK.
+// A changed target or Local catalog requires a new calculation.
+func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
+	ctx context.Context, groupID uuid.UUID, generation int64, target json.RawMessage,
+) (LocalCatalogResult, error) {
+	var result LocalCatalogResult
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		var raw string
+		// A stale delivery can still hold a snapshot from before another
+		// worker acknowledged the group. Only a pending request may miss.
+		err := tx.NewRaw(`SELECT CASE WHEN local_catalog_result->>'generation'=requested_generation::text
+			AND local_catalog_result->'layout_target'=?::jsonb THEN local_catalog_result::text ELSE '' END
+			FROM incoming_matching_generation WHERE group_id=? AND requested_generation=?
+			AND reconciled_generation<requested_generation`, string(target), groupID, generation).Scan(ctx, &raw)
+		if err != nil || raw == "" {
+			return err
+		}
+		if err := json.Unmarshal([]byte(raw), &result); err != nil {
+			return fmt.Errorf("decode Local catalog result: %w", err)
+		}
+		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return LocalCatalogResult{}, ErrIncomingMatchConflict
+	}
+	if errors.Is(err, ErrIncomingMatchConflict) {
+		return LocalCatalogResult{}, nil
+	}
+	if err != nil {
+		return LocalCatalogResult{}, err
+	}
+	return result, nil
+}
+
+// A winner's own links hide the original files from new searches. Only the
+// other branch of the same admitted run may finish on the frozen membership.
+// This supplies evidence for scoring, never authority to apply assignments.
+func lateCatalogEvidence(ctx context.Context, tx bun.Tx, groupID, runID uuid.UUID, winner string) (json.RawMessage, error) {
+	var raw string
+	err := tx.NewRaw(`SELECT (a.intent->'layout_target')::text
+		FROM incoming_matching_generation g
+		JOIN matching_run_target t ON t.group_id=g.group_id AND t.run_id=g.current_run_id
+			AND t.reconciliation_generation=g.requested_generation AND t.target_generation=g.high_water
+		JOIN matching_run r ON r.id=t.run_id AND r.quiesced_at IS NULL
+		JOIN matching_acquisition a ON a.run_id=r.id
+		WHERE g.group_id=? AND (?::uuid=?::uuid OR r.id=?)
+			AND g.catalog_apply_receipt->>'generation'=g.requested_generation::text
+			AND g.catalog_apply_receipt->>'code'=?
+			AND ((?='local' AND r.state IN ('queued','running','waiting_provider','waiting_policy'))
+				OR (?='musicbrainz' AND g.reconciled_generation<g.requested_generation))
+			AND jsonb_typeof(a.intent->'layout_target')='object'`,
+		groupID, runID, uuid.Nil, runID, winner, winner, winner).Scan(ctx, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrIncomingMatchingTargetInactive
+	}
+	return json.RawMessage(raw), err
+}
+
+func lateCatalogTarget(ctx context.Context, tx bun.Tx, groupID, runID uuid.UUID, winner string, lock bool) (MatchingLayoutTarget, error) {
+	var target MatchingLayoutTarget
+	var err error
+	target.Evidence, err = lateCatalogEvidence(ctx, tx, groupID, runID, winner)
+	if err != nil {
+		return target, err
+	}
+	target.Captures, err = recheckMatchingLayoutTarget(ctx, tx, groupID, target.Evidence, lock)
+	if winner == "musicbrainz" && errors.Is(err, ErrIncomingMatchConflict) && !errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+		return target, ErrLateLocalTargetChanged
+	}
+	if err != nil {
+		return target, err
+	}
+	_, target.Threshold, err = DecodeMatchingLayoutTarget(target.Evidence, groupID)
+	return target, err
+}

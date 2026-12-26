@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -9,10 +10,11 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// incomingMatchingOutageFallbackRepository is the narrow persistence boundary
-// for the outage-specific Local fallback. The lookup is fenced by the explicit
-// failure marker and the dedicated generation, never by provider health alone.
 type incomingMatchingOutageFallbackRepository interface {
+	ResolveCatalogSelection(context.Context, uuid.UUID, int64) error
+	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
+	ReadLocalCatalogResult(context.Context, uuid.UUID, int64, json.RawMessage) (persistence.LocalCatalogResult, error)
+	SaveLocalCatalogResult(context.Context, uuid.UUID, int64, persistence.LocalCatalogResult) error
 	CurrentMatchingMusicBrainzOutageFallback(context.Context, uuid.UUID, int64) (uuid.UUID, error)
 	CaptureMatchingLayoutTarget(context.Context, uuid.UUID) (persistence.MatchingLayoutTarget, error)
 	ApplyAutomaticLocalFallback(context.Context, persistence.AutomaticLocalFallbackCommit) (persistence.AutomaticLocalFallbackResult, error)
@@ -25,90 +27,49 @@ type incomingMatchingLocalLayoutCalculator interface {
 	CalculateLayout(context.Context, []persistence.IncomingGroupingCapture, float64) (MatchingLocalLayoutStage, error)
 }
 
-// WithLocalFallback enables the outage-specific Local fallback path in current
-// reconciliation. Both parts are required: the fenced evidence/commit boundary
-// and the read-only Local layout calculator.
+// WithLocalFallback registers Local search and its fenced publication path.
 func (service *IncomingMatchingReconciliation) WithLocalFallback(repository incomingMatchingOutageFallbackRepository, calculator incomingMatchingLocalLayoutCalculator) *IncomingMatchingReconciliation {
 	service.localFallback = repository
 	service.localCatalog = calculator
 	return service
 }
 
-// reconcileOutageFallback handles one pending current generation that is exactly
-// the dedicated generation written by a fenced MusicBrainz outage failure. It
-// returns false when this generation has no outage-specific obligation and must
-// therefore continue through ordinary reconciliation.
-//
-// Apply the selected Local pairs atomically. Unassigned files stay in the
-// group for manual review. Missing catalog data never authorizes a write.
-func (service *IncomingMatchingReconciliation) reconcileOutageFallback(ctx context.Context, groupID uuid.UUID, requestedGeneration int64) (bool, error) {
-	if service.localFallback == nil || service.localCatalog == nil {
-		return false, nil
-	}
-	outageRunID, err := service.localFallback.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, requestedGeneration)
-	if err != nil {
-		return true, fmt.Errorf("read MusicBrainz outage fallback evidence: %w", err)
-	}
-	if outageRunID == uuid.Nil {
-		return false, nil
-	}
-	target, err := service.localFallback.CaptureMatchingLayoutTarget(ctx, groupID)
-	if err != nil {
-		if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			return true, ErrIncomingMatchingReconciliationDeferred
+// A proved terminal outage also needs the durable source hold for M18.
+func (service *IncomingMatchingReconciliation) settleLocalSearch(ctx context.Context, groupID uuid.UUID, requestedGeneration int64, outageRunID uuid.UUID, local persistence.LocalCatalogResult, state MatchingGroupDecision) error {
+	if state == MatchingDecisionSelected {
+		intent, err := local.LocalIntent(groupID)
+		if err != nil {
+			return err
 		}
-		return true, fmt.Errorf("capture outage fallback layout target: %w", err)
-	}
-	layout, err := service.localCatalog.CalculateLayout(ctx, target.Captures, target.Threshold)
-	if err != nil {
-		return true, fmt.Errorf("calculate outage fallback layout: %w", err)
-	}
-	if layout.Stage.Decision.Status != MatchingLayoutSelectionSelected {
-		// No qualifying layout for the observed generation. The settlement
-		// transaction rechecks the frozen target and catalog evidence before it
-		// acknowledges this generation as manual review.
-		err := service.localFallback.SettleAutomaticLocalFallbackManual(ctx, persistence.AutomaticLocalFallbackSettlement{
+		_, err = service.localFallback.ApplyAutomaticLocalFallback(ctx, persistence.AutomaticLocalFallbackCommit{
 			GroupID:                   groupID,
 			OutageRunID:               outageRunID,
 			ObservedRequestGeneration: requestedGeneration,
-			LayoutTarget:              target.Evidence,
-			HeaderDigest:              layout.HeaderDigest,
-			ReleaseIDs:                layout.ReleaseIDs,
-			LayoutDigest:              layout.LayoutDigest,
+			ProviderReleaseID:         intent.ProviderReleaseID,
+			Assignments:               intent.Assignments,
+			LayoutTarget:              local.LayoutTarget,
+			HeaderDigest:              local.HeaderDigest,
+			ReleaseIDs:                local.ReleaseIDs,
+			LayoutDigest:              local.LayoutDigest,
 		})
-		if err != nil {
-			if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) ||
-				errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
-				return true, ErrIncomingMatchingReconciliationDeferred
-			}
-			return true, fmt.Errorf("settle outage fallback layout for group %s: %w", groupID, err)
+		if err == nil {
+			return nil
 		}
-		return true, nil
+		if !errors.Is(err, persistence.ErrMatchingAlbumReview) && !errors.Is(err, persistence.ErrMatchingManualProtection) {
+			return fmt.Errorf("apply automatic Local fallback for group %s: %w", groupID, err)
+		}
+	} else if state != MatchingDecisionReview {
+		return ErrIncomingMatchingReconciliationDeferred
 	}
-	if layout.Stage.ProviderReleaseID == nil || *layout.Stage.ProviderReleaseID == uuid.Nil || len(layout.Stage.Assignments) == 0 {
-		return true, fmt.Errorf("selected outage fallback layout is incomplete for group %s", groupID)
-	}
-	assignments := make([]persistence.MatchingLocalAssignment, 0, len(layout.Stage.Assignments))
-	for _, assignment := range layout.Stage.Assignments {
-		assignments = append(assignments, persistence.MatchingLocalAssignment(assignment))
-	}
-	_, err = service.localFallback.ApplyAutomaticLocalFallback(ctx, persistence.AutomaticLocalFallbackCommit{
+	// The attempted apply rolled back. Settle only if the same evidence
+	// still belongs to this outage and generation.
+	return service.localFallback.SettleAutomaticLocalFallbackManual(ctx, persistence.AutomaticLocalFallbackSettlement{
 		GroupID:                   groupID,
 		OutageRunID:               outageRunID,
 		ObservedRequestGeneration: requestedGeneration,
-		ProviderReleaseID:         *layout.Stage.ProviderReleaseID,
-		Assignments:               assignments,
-		LayoutTarget:              target.Evidence,
-		HeaderDigest:              layout.HeaderDigest,
-		ReleaseIDs:                layout.ReleaseIDs,
-		LayoutDigest:              layout.LayoutDigest,
+		LayoutTarget:              local.LayoutTarget,
+		HeaderDigest:              local.HeaderDigest,
+		ReleaseIDs:                local.ReleaseIDs,
+		LayoutDigest:              local.LayoutDigest,
 	})
-	if err != nil {
-		if errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh) || errors.Is(err, persistence.ErrIncomingMatchConflict) ||
-			errors.Is(err, persistence.ErrMatchingLocalCatalogLocked) {
-			return true, ErrIncomingMatchingReconciliationDeferred
-		}
-		return true, fmt.Errorf("apply automatic Local fallback for group %s: %w", groupID, err)
-	}
-	return true, nil
 }

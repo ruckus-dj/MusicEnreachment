@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -46,6 +47,7 @@ type IncomingMatchingReconcileDelivery struct {
 // IncomingMatchingReconciliation admits idempotent artist matching runs from
 // the persisted inventory projection. Provider preparation performs no HTTP.
 type IncomingMatchingReconciliation struct {
+	searching       sync.Map // group ID -> struct{} while a delivery owns the search
 	groups          incomingMatchingReconcileRefresher
 	snapshots       incomingMatchingReconcileSnapshotReader
 	providers       incomingMatchingProviderPreparer

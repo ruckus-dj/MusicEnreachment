@@ -27,6 +27,20 @@ func TestDecodeMatchingApplyOutcomeAllowsManualReviewDecisions(t *testing.T) {
 			if decision.GroupID != groupID || decision.Outcome != outcome {
 				t.Fatalf("decoded outcome = %#v", decision)
 			}
+			policies := []CatalogPolicy{{Code: "musicbrainz", Enabled: true}, {Code: "local", Priority: 1, Enabled: true}}
+			local := CatalogOutcome{Outcome: "unique"}
+			publication := currentMatchingPublication{outcome: decision.Outcome}
+			want := ""
+			if outcome == "infeasible" {
+				want = "local"
+			}
+			if code, pending := publication.catalogChoice(policies, local); pending || code != want {
+				t.Fatalf("catalog after %s = %q, pending=%v, want %q", outcome, code, pending, want)
+			}
+			publication.reviewOnly = true
+			if code, pending := publication.catalogChoice(policies, local); pending || code != "" {
+				t.Fatalf("review-only refresh admitted %q, pending=%v", code, pending)
+			}
 			if _, err := decodePersistedMatchingDecision(evidence); err == nil {
 				t.Fatal("manual decision accepted by automatic apply decoder")
 			}

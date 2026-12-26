@@ -72,13 +72,13 @@ func identifyMatchingGroup(ctx context.Context, provider any, captures []persist
 	if err != nil {
 		return nil, err
 	}
+	if !identificationComplete(results) {
+		return nil, ErrIdentificationPending
+	}
 	identified := make(map[domain.MediaVariantID]domain.MusicBrainzIDs)
 	for _, result := range results {
 		if result.CacheKey != keys[result.VariantID] {
 			return nil, persistence.ErrSourceAnalysisStale
-		}
-		if result.State == domain.IdentificationPending {
-			return nil, ErrIdentificationPending
 		}
 		ids := identified[result.VariantID]
 		for _, hit := range result.Candidates {
