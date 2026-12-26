@@ -9,7 +9,18 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
+
+// RecordingBrowseReleases estimates the wave without reserving or fetching cards.
+func RecordingBrowseReleases(layouts []catalogdb.MatchingRelease, missing []string) []string {
+	batches, _ := planRecordingRequests(layouts, missing)
+	var releases []string
+	for _, batch := range batches {
+		releases = append(releases, batch.releaseMBID)
+	}
+	return releases
+}
 
 type RecordingCardsReader interface {
 	ReadMatchingRequiredRecordingCards(context.Context, persistence.MatchingCanonicalScope, []string) (persistence.MatchingCanonicalDependencies, []string, error)
@@ -32,6 +43,21 @@ func (acquisition Acquisition) hydrateArtistRecordings(ctx context.Context, snap
 	_, missing, err := reader.ReadMatchingRequiredRecordingCards(ctx, candidates.CanonicalDependencies.Scope, required)
 	if err != nil {
 		return AcquisitionStep{}, err
+	}
+	// A redelivered browse may now have just one outstanding target.
+	// Check its durable probe before admitting any direct lookups.
+	if releases := RecordingBrowseReleases(candidates.Releases, missing); len(releases) != 0 || acquisition.BrowseRecordings != nil && len(missing) > 0 {
+		if acquisition.BrowseRecordings == nil {
+			return AcquisitionStep{Action: RouteRecordingBrowse}, nil
+		}
+		scope := candidates.CanonicalDependencies.Scope
+		if err := acquisition.BrowseRecordings(ctx, scope, releases, missing); err != nil {
+			return AcquisitionStep{}, err
+		}
+		_, missing, err = reader.ReadMatchingRequiredRecordingCards(ctx, scope, required)
+		if err != nil {
+			return AcquisitionStep{}, err
+		}
 	}
 	lookups := make([]persistence.MatchingRecordingLookup, 0, len(missing))
 	operations, err := PrepareHydration(ctx, acquisition.Operations, nil, missing)

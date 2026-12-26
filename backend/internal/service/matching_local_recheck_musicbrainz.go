@@ -133,10 +133,13 @@ type MatchingLocalRecheckContinuationOwner = mbcatalog.Owner
 
 var ErrMatchingLocalRecheckMusicBrainzIncomplete = mbcatalog.ErrIncomplete
 
-type catalogTransport struct{ service *ProviderFetchService }
+type catalogTransport struct {
+	service  *ProviderFetchService
+	recovery bool
+}
 
 func (service *ProviderFetchService) musicBrainzCatalog(scope *mbcatalog.Scope) *mbcatalog.Catalog {
-	return &mbcatalog.Catalog{Scope: scope, Cache: service.cache, Transport: catalogTransport{service}}
+	return &mbcatalog.Catalog{Scope: scope, Cache: service.cache, Transport: catalogTransport{service: service}}
 }
 
 func (service *ProviderFetchService) ResumeMatchingLocalRecheckMusicBrainz(ctx context.Context, source persistence.AutomaticFallbackProviderSource, captures []persistence.IncomingGroupingCapture, result mbcatalog.Continuation) (catalog.Candidates, error) {

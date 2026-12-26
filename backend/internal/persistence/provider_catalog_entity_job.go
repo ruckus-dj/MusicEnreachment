@@ -14,6 +14,9 @@ type MusicBrainzCatalogEntityArgs struct {
 	ConfigurationIdentity string    `json:"configuration_identity" river:"unique"`
 	EntityKind            string    `json:"entity_kind" river:"unique"`
 	MBID                  string    `json:"mbid" river:"unique"`
+	RecordingIDs          []string  `json:"recording_ids,omitempty" river:"unique"`
+	Manual                bool      `json:"manual,omitempty" river:"unique"`
+	TTL                   bool      `json:"ttl,omitempty" river:"unique"`
 }
 
 // MarshalJSON ensures River's ByArgs uniqueness uses the canonical MBID.

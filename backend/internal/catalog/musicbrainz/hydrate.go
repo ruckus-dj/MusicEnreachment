@@ -10,7 +10,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
-// HydrateShortlist fills the selected layouts and their direct
+// HydrateShortlist fills the selected layouts and their independent
 // recording cards in the same provider scope used for discovery.
 func (service *Catalog) HydrateShortlist(
 	ctx context.Context,
@@ -74,7 +74,7 @@ func (service *Catalog) hydrateRecoveryUniverse(
 	}
 
 	// Use only the selected layouts to discover required IDs. This preliminary
-	// read does not supply scoring evidence: some direct cards may still be missing.
+	// read does not supply scoring evidence: some recording cards may still be missing.
 	layout, err := service.Cache.GetMusicBrainzMatchingSnapshot(ctx, scope.Source.Endpoint, scope.Config.Identity, ids, nil)
 	if err != nil {
 		return empty, fmt.Errorf("read recovery release layouts: %w", err)
@@ -97,21 +97,32 @@ func (service *Catalog) hydrateRecoveryUniverse(
 	if err != nil {
 		return empty, fmt.Errorf("read canonical recovery recordings: %w", err)
 	}
-	direct := make(map[string]bool, len(recordingIDs))
+	cards := make(map[string]bool, len(recordingIDs))
 	for _, entity := range layout.ProjectionEntities {
-		if entity.IsDirectRecording() {
-			direct[entity.ProviderKey] = true
+		if entity.IsStoredRecording() {
+			cards[entity.ProviderKey] = true
 		}
 	}
 	missing := make(map[persistence.MatchingCanonicalKey]bool, len(recordings.Missing))
 	for _, key := range recordings.Missing {
 		missing[key] = true
 	}
+	var needed []string
 	for _, key := range recordingKeys {
-		if !service.force && direct[key.MBID] && !missing[key] {
-			continue
+		if service.force || !cards[key.MBID] || missing[key] {
+			needed = append(needed, key.MBID)
 		}
-		if err := service.fetchRecoveryCard(ctx, scope, key); err != nil {
+	}
+	if browser, ok := service.Transport.(interface {
+		BrowseMissingRecordings(context.Context, persistence.MatchingCanonicalScope, []string, []string, bool) ([]string, error)
+	}); ok && len(needed) > 0 {
+		needed, err = browser.BrowseMissingRecordings(ctx, canonicalScope, ids, needed, service.force)
+		if err != nil {
+			return empty, err
+		}
+	}
+	for _, id := range needed {
+		if err := service.fetchRecoveryCard(ctx, scope, persistence.MatchingCanonicalKey{Kind: "recording", MBID: id}); err != nil {
 			return empty, err
 		}
 	}
@@ -183,7 +194,7 @@ func requireRecordingCards(snapshot persistence.ProviderMatchingSnapshot) error 
 	for _, release := range snapshot.Releases {
 		for _, track := range release.Tracks {
 			if !present[track.RecordingProviderKey] {
-				return fmt.Errorf("%w: missing direct recording %q", ErrIncomplete, track.RecordingProviderKey)
+				return fmt.Errorf("%w: missing recording %q", ErrIncomplete, track.RecordingProviderKey)
 			}
 		}
 	}

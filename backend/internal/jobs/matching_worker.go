@@ -43,7 +43,7 @@ func (worker *MatchingEvaluationWorker) WithAcquisition(acquisition *service.Mat
 }
 
 func (*MatchingEvaluationWorker) Timeout(job *river.Job[service.MatchingEvaluationOperationArgs]) time.Duration {
-	if job != nil && job.Args.RecoveryVersion != 0 {
+	if job != nil && (job.Args.RecoveryVersion != 0 || job.JobRow != nil && job.Queue == persistence.MusicBrainzFetchQueue) {
 		return 30 * time.Minute
 	}
 	return 0
@@ -65,6 +65,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 	}
 	if worker.acquisition != nil {
 		handled, changed, err := worker.acquisition.ContinueCurrentFallbackWake(ctx, operation.ID, job.ID, job.Attempt)
+		if handled && job.Queue == persistence.MusicBrainzFetchQueue && errors.Is(err, persistence.ErrCatalogDisabled) {
+			return snoozeDelivery(time.Second, err)
+		}
 		if changed {
 			worker.operations.Notify(operation.ID)
 		}
@@ -207,6 +210,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 			}
 			var safeError string
 			switch {
+			case !claim.RecordingDeadline.IsZero() && errors.Is(err, persistence.ErrCatalogDisabled):
+				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, err)
 			case errors.Is(err, persistence.ErrMatchingAcquisitionValidationContention):
 				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
 					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,

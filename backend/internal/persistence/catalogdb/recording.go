@@ -59,6 +59,14 @@ func (a ArtistRow) ProviderCode() string   { return a.Code }
 // FieldEvidence ranks one accepted projection field. Persistence assigns
 // FetchOrder from the refresh ticket.
 type FieldEvidence struct {
-	Authority  int   `json:"authority"`
-	FetchOrder int64 `json:"fetch_order"`
+	Authority  int                      `json:"authority"`
+	FetchOrder int64                    `json:"fetch_order"`
+	Browse     *RecordingBrowseEvidence `json:"browse,omitempty"`
+}
+
+type RecordingBrowseEvidence struct {
+	ReleaseID string `json:"release_id"`
+	Offset    int    `json:"offset"`
+	Index     int    `json:"index"`
+	Count     int    `json:"count"`
 }

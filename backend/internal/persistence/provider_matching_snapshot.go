@@ -31,7 +31,7 @@ type ProviderMatchingSnapshot struct {
 	ProjectionEntities         []MatchingProjectionEntity
 	CanonicalDependencies      *MatchingCanonicalDependencies `json:",omitempty"`
 	// ReleaseProjectionVersion 1 owns the release and its track layout only.
-	// Direct recording cards are read after the selected releases settle.
+	// Independent recording cards are read after the selected releases settle.
 	ReleaseProjectionVersion int `json:",omitempty"`
 	// ObservedProjection retains the live graph before evaluation substitutes
 	// immutable accepted releases. It is not part of a persisted snapshot.
@@ -138,7 +138,7 @@ func readCanonicalMatchingProjection(ctx context.Context, tx bun.Tx, endpoint, e
 			if err != nil {
 				return ProviderMatchingSnapshot{}, err
 			}
-			if present && !matchingDirectRecordingMarker(entity.FieldEvidence) {
+			if present && !storedRecordingMarker(entity.FieldEvidence) {
 				return ProviderMatchingSnapshot{}, matchingCanonicalGraphUnavailableError{fmt.Errorf("canonical recording %q is not direct", key.MBID)}
 			}
 		}
@@ -288,7 +288,7 @@ func canonicalMatchingReleaseCredits(release *catalogdb.MatchingRelease) {
 }
 
 func applyCanonicalMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
-	applyCanonicalTracks(releases, entities, directMatchingRecordings(entities))
+	applyCanonicalTracks(releases, entities, storedMatchingRecordings(entities))
 }
 
 func applyCanonicalTracks(
@@ -470,12 +470,12 @@ func readMatchingProjectionRows(ctx context.Context, tx bun.Tx, endpoint, expect
 	return snapshot, nil
 }
 
-// HasMatchingCards checks the detached release layouts and their direct recording evidence.
+// HasMatchingCards checks the detached release layouts and their independent recording evidence.
 func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
-	direct := make(map[string]bool)
+	cards := make(map[string]bool)
 	for _, entity := range snapshot.ProjectionEntities {
-		if entity.IsDirectRecording() && strings.TrimSpace(entity.ProviderKey) != "" && strings.TrimSpace(entity.Name) != "" {
-			direct[entity.ProviderKey] = true
+		if entity.IsStoredRecording() && strings.TrimSpace(entity.ProviderKey) != "" && strings.TrimSpace(entity.Name) != "" {
+			cards[entity.ProviderKey] = true
 		}
 	}
 	for _, release := range snapshot.Releases {
@@ -483,7 +483,7 @@ func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
 			return false
 		}
 		for _, track := range release.Tracks {
-			if !direct[track.RecordingProviderKey] || strings.TrimSpace(track.RecordingTitle) == "" {
+			if !cards[track.RecordingProviderKey] || strings.TrimSpace(track.RecordingTitle) == "" {
 				return false
 			}
 		}
@@ -491,9 +491,14 @@ func (snapshot ProviderMatchingSnapshot) HasMatchingCards() bool {
 	return true
 }
 
+// IsStoredRecording reports whether the projection proves an independent recording card.
+func (entity MatchingProjectionEntity) IsStoredRecording() bool {
+	return entity.Kind == "recording" && storedRecordingMarker(entity.FieldEvidence)
+}
+
 // IsDirectRecording reports whether a stored projection proves a direct lookup.
 func (entity MatchingProjectionEntity) IsDirectRecording() bool {
-	return entity.Kind == "recording" && matchingDirectRecordingMarker(entity.FieldEvidence)
+	return entity.Kind == "recording" && storedRecordingSource(entity.FieldEvidence) == DirectRecordingLookupEvidence
 }
 
 // Use exact keys at both levels. Struct decoding would also accept case variants.
@@ -506,10 +511,38 @@ func directRecordingMarker(fieldEvidence json.RawMessage) map[string]json.RawMes
 	return marker
 }
 
-func matchingDirectRecordingMarker(fieldEvidence json.RawMessage) bool {
-	raw, ok := directRecordingMarker(fieldEvidence)["fetch_order"]
+func storedRecordingMarker(fieldEvidence json.RawMessage) bool {
+	return storedRecordingSource(fieldEvidence) != ""
+}
+
+func storedRecordingSource(fieldEvidence json.RawMessage) string {
+	evidence, _ := matchingRawObject(fieldEvidence)
+	if marker, _ := matchingRawObject(evidence[DirectRecordingLookupEvidence]); validStoredRecordingMarker(marker) {
+		return DirectRecordingLookupEvidence
+	}
+	if marker, _ := matchingRawObject(evidence[RecordingBrowseEvidence]); validStoredRecordingMarker(marker) && validRecordingBrowse(marker["browse"]) {
+		return RecordingBrowseEvidence
+	}
+	return ""
+}
+
+func validStoredRecordingMarker(marker map[string]json.RawMessage) bool {
 	var order int64
-	return ok && json.Unmarshal(raw, &order) == nil && order > 0
+	return string(marker["authority"]) == "3" && json.Unmarshal(marker["fetch_order"], &order) == nil && order > 0
+}
+
+func validRecordingBrowse(raw json.RawMessage) bool {
+	page, _ := matchingRawObject(raw)
+	var releaseID string
+	if json.Unmarshal(page["release_id"], &releaseID) != nil || !validCanonicalID(releaseID) {
+		return false
+	}
+	// Missing and null coordinates must not decode as the first item.
+	offset, index := int64(-1), int64(-1)
+	var count int64
+	return json.Unmarshal(page["offset"], &offset) == nil && offset >= 0 &&
+		json.Unmarshal(page["index"], &index) == nil && index >= 0 && index < 100 &&
+		json.Unmarshal(page["count"], &count) == nil && count > offset && index < count-offset
 }
 
 func matchingHasEmbeddedRecording(raw json.RawMessage) bool {
@@ -583,16 +616,16 @@ func matchingScoringCredits(raw json.RawMessage, names map[string]string) []doma
 	return credits
 }
 
-// Only direct lookups can supply shared recording values. Embedded values
+// Only independent cards can supply shared recording values. Embedded values
 // are position-specific and may supply missing evidence on that track.
 func applyMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
-	applyProjectedTracks(releases, entities, directMatchingRecordings(entities))
+	applyProjectedTracks(releases, entities, storedMatchingRecordings(entities))
 }
 
-func directMatchingRecordings(entities []MatchingProjectionEntity) map[string]MatchingProjectionEntity {
+func storedMatchingRecordings(entities []MatchingProjectionEntity) map[string]MatchingProjectionEntity {
 	recordings := make(map[string]MatchingProjectionEntity)
 	for _, entity := range entities {
-		if entity.IsDirectRecording() {
+		if entity.IsStoredRecording() {
 			recordings[entity.ProviderKey] = entity
 		}
 	}

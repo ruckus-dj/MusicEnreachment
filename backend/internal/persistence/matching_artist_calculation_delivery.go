@@ -52,6 +52,7 @@ type currentArtistDeliveryPhase struct {
 }
 
 type currentArtistWait struct {
+	RecordingWave         *int64     `json:"recording_wave,omitempty"`
 	Deadline              *time.Time `json:"reconsider_until,omitempty"`
 	InterruptedWakeReused bool       `json:"interrupted_wake_reused,omitempty"`
 	InputDisplacements    int        `json:"input_displacements,omitempty"`
@@ -146,8 +147,8 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 			if err != nil {
 				return err
 			}
-			var wait currentArtistWait
-			if err := json.Unmarshal(phase.Output, &wait); err != nil {
+			wait, err := phase.calculationWait()
+			if err != nil {
 				return fmt.Errorf("park current artist delivery: decode wait: %w", err)
 			}
 			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, true)
@@ -218,6 +219,7 @@ type currentArtistDispatch struct {
 	Attempt      int
 	Revision     int64
 	Recovery     bool
+	FallbackWake bool
 }
 
 // DispatchCurrentArtistCalculationForHydration is the explicit handoff from
@@ -339,11 +341,9 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		if err != nil {
 			return err
 		}
-		var wait currentArtistWait
-		if !fromHydration {
-			if err := json.Unmarshal(phase.Output, &wait); err != nil {
-				return fmt.Errorf("dispatch current artist calculation: decode wait: %w", err)
-			}
+		wait, err := phase.calculationWait()
+		if err != nil {
+			return fmt.Errorf("dispatch current artist calculation: decode wait: %w", err)
 		}
 		if dispatch.Recovery {
 			// Don't reread inputs to settle exhausted work: the very same
@@ -369,16 +369,21 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		}
 		// Keep input locks in publication order, before making owner writes.
 		// Retain the locks through the enqueue; discard all read values.
-		_, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, phase.GroupID, selection.ReleaseIDs, true)
+		live, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, phase.GroupID, selection.ReleaseIDs, true)
 		now := time.Now().UTC()
+		var unavailable currentArtistRecordingUnavailable
+		if errors.As(inputErr, &unavailable) && wait.Deadline != nil && wait.RecordingWave != nil {
+			changed, err = route.failRequiredRecordingOutage(ctx, tx, client, phase.GroupID, live.Projection.Source.ID,
+				unavailable.missing, nil, *wait.Deadline)
+			if changed || err != nil {
+				return err
+			}
+		}
 		var next currentArtistTransition
 		switch {
 		case inputErr == nil:
 			next = currentArtistTransition{
 				state: "queued", stage: "evaluation_queued", job: CurrentArtistCalculationJobArgs{OperationID: runID},
-			}
-			if fromHydration {
-				next.phase, next.selection = &wait, selection
 			}
 		case currentArtistInputIncomplete(inputErr):
 			if route.extraWake() {
@@ -400,6 +405,13 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 			next = currentArtistTransition{state: "succeeded"}
 		default:
 			return fmt.Errorf("dispatch current artist calculation: read current inputs: %w", inputErr)
+		}
+		if next.state == "queued" && wait.RecordingWave != nil {
+			wait.RecordingWave = nil
+			next.phase, next.selection = &wait, selection
+		}
+		if fromHydration && next.job != nil && next.phase == nil {
+			next.phase, next.selection = &wait, selection
 		}
 		err = route.transition(ctx, tx, client, next, now)
 		changed = err == nil
@@ -490,6 +502,28 @@ func enqueueCurrentArtistDelivery(
 		return fmt.Errorf("replace current artist operation delivery: %w", err)
 	}
 	return nil
+}
+
+func (phase currentArtistDeliveryPhase) calculationWait() (currentArtistWait, error) {
+	var wait currentArtistWait
+	switch phase.Name {
+	case MatchingAcquisitionArtistRecordingHydration:
+		var manifest MatchingRecordingHydrationWaitManifest
+		if err := json.Unmarshal(phase.Output, &manifest); err != nil {
+			return wait, err
+		}
+		wait.Deadline = manifest.RecordingHydrationDeadline
+		// The first wake can be waiting on the target or release graph.
+		// Keep the manifest until a live read can decide which cards are missing.
+		if manifest.RecordingLookups != nil && len(*manifest.RecordingLookups) != 0 {
+			wait.RecordingWave = &phase.Revision
+		}
+	case MatchingAcquisitionCurrentArtistCalculation:
+		if err := json.Unmarshal(phase.Output, &wait); err != nil {
+			return wait, err
+		}
+	}
+	return wait, nil
 }
 
 func reconsiderCurrentArtistDelivery(

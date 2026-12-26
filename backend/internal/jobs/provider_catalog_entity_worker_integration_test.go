@@ -120,15 +120,27 @@ func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
 					`fields=f || '{"normalized_tracks":{}}'`,
 					`fields=f,field_evidence=e || '{"media":null}'`,
 					`field_evidence=e || '{"normalized_tracks":{"authority":3,"fetch_order":0}}'`,
-					"field_evidence=e-'__tracks'",
 				} {
 					set(change)
 					assertMissing(change)
 				}
-				if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != 2 {
-					t.Fatalf("equal lookup calls=%d err=%v", calls.Load(), err)
+				if _, err := db.ExecContext(ctx, `DELETE FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_mbid=?`, source.ID, id); err != nil {
+					t.Fatal(err)
 				}
-				assertMissing("equal lookup")
+				for _, change := range []string{"fields=f,field_evidence=e-'__tracks'", "fields=f,field_evidence=e-'media'"} {
+					set(change)
+					assertMissing(change)
+					before := calls.Load()
+					if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != before+1 {
+						t.Fatalf("%s: equal lookup calls=%d err=%v", change, calls.Load(), err)
+					}
+					assertMissing("equal lookup " + change)
+					var intent bool
+					if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_mbid=?)`,
+						source.ID, id).Scan(ctx, &intent); err != nil || intent {
+						t.Fatalf("%s: equal lookup intent=%v err=%v", change, intent, err)
+					}
+				}
 				set("field_evidence=e")
 			}
 			before := calls.Load()

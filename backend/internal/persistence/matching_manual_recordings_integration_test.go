@@ -132,6 +132,24 @@ func TestMatchingManualSelectedEditionRecordingRecoveryPostgreSQL(t *testing.T) 
 		t.Fatalf("out-of-scope edition admitted: %v", err)
 	}
 	check("incomplete", false, recording)
+	// A batch can outlive all but one of its missing targets. Polling a lost
+	// manual delivery must not recreate it with fresh probe metadata.
+	batch := persistence.MusicBrainzCatalogEntityArgs{
+		SourceID: fixture.source, ConfigurationIdentity: config.Identity, EntityKind: "recording",
+		MBID: fixture.releaseKeys[0], RecordingIDs: []string{recording, uuid.NewString()}, Manual: true,
+	}
+	inserted, err := client.Insert(ctx, batch, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("pending", false, recording)
+	exec(`DELETE FROM river_job WHERE id=?`, inserted.Job.ID)
+	check("incomplete", false, recording)
+	var pending int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE queue=?`, persistence.MusicBrainzFetchQueue).Scan(ctx, &pending); err != nil || pending != 0 || len(wirePaths) != 0 {
+		t.Fatalf("status after lost manual batch: jobs=%d GET=%d err=%v", pending, len(wirePaths), err)
+	}
+	t.Logf("status after lost manual batch: jobs=%d GET=%d", pending, len(wirePaths))
 	t.Run("status does not take the source gate", func(t *testing.T) {
 		holder, err := db.BeginTx(ctx, nil)
 		if err != nil {

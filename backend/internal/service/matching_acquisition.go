@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -64,8 +65,7 @@ type matchingDeliveryReleaseHydrationStarter interface {
 	StartMatchingReleaseHydrationForDelivery(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64, persistence.MatchingAcquisitionPhase, []persistence.MatchingProviderRequest) (bool, error)
 }
 
-// MatchingAcquisitionService advances only from accepted cached provider
-// responses. It never performs network I/O inside a matching delivery.
+// MatchingAcquisitionService keeps network acquisition on provider deliveries.
 type MatchingAcquisitionService struct {
 	repository matchingAcquisitionRepository
 	providers  matchingAcquisitionProvider
@@ -138,6 +138,11 @@ func (acquisition *MatchingAcquisitionService) AdvanceDelivery(ctx context.Conte
 		Read:    acquisition.artistResponse,
 		Capture: acquisition.validatedCapture, RetrievalCapture: acquisition.artistRetrievalCapture,
 	}
+	if !claim.RecordingDeadline.IsZero() {
+		planner.BrowseRecordings = func(ctx context.Context, scope persistence.MatchingCanonicalScope, releases, needed []string) error {
+			return acquisition.browseMissingRecordings(ctx, claim.RecordingDeadline, scope, releases, needed)
+		}
+	}
 	for range 3 {
 		planner.Operations = &acquisitionBatch{provider: acquisition.providers}
 		step, err := planner.Next(ctx, snapshot, runID, recoveryVersion != 0)
@@ -162,6 +167,14 @@ func (acquisition *MatchingAcquisitionService) commitStep(ctx context.Context, s
 		children[i] = persistence.MatchingProviderRequest{Operation: op, Args: ProviderFetchOperationArgs{OperationID: op.ID, Discography: step.Discography}}
 	}
 	switch step.Action {
+	case mbcatalog.RouteRecordingBrowse:
+		router, ok := acquisition.repository.(interface {
+			RouteArtistRecordingBrowse(context.Context, persistence.RiverInserter, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, int64) (bool, error)
+		})
+		if !ok {
+			return false, errors.New("artist recording browse delivery is unavailable")
+		}
+		return router.RouteArtistRecordingBrowse(ctx, acquisition.river, runID, attempt, jobID, claim, snapshot.Revision)
 	case mbcatalog.Recover:
 		return acquisition.routeRecovery(ctx, snapshot, runID, attempt, jobID, claim, step.Phase, step.InitialPayload, recoveryVersion)
 	case mbcatalog.Park:
@@ -177,6 +190,25 @@ func (acquisition *MatchingAcquisitionService) commitStep(ctx context.Context, s
 	default:
 		return false, fmt.Errorf("unsupported acquisition action")
 	}
+}
+
+func (acquisition *MatchingAcquisitionService) browseMissingRecordings(ctx context.Context, deadline time.Time,
+	scope persistence.MatchingCanonicalScope, releases, needed []string,
+) error {
+	fetch, ok := acquisition.providers.(*ProviderFetchService)
+	if !ok {
+		return errors.New("recording browse provider is unavailable")
+	}
+	if !time.Now().Before(deadline) {
+		return ErrMatchingAcquisitionRecordingCardsUnavailable
+	}
+	bounded, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	_, err := fetch.browseRecordingCards(bounded, scope, releases, needed, recordingMissing)
+	if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
+		return ErrMatchingAcquisitionRecordingCardsUnavailable
+	}
+	return err
 }
 
 func (acquisition *MatchingAcquisitionService) artistResponse(ctx context.Context, runID, requestID uuid.UUID) (*persistence.MatchingArtistResponse, error) {

@@ -38,6 +38,9 @@ func (service *ProviderFetchService) ExecuteCatalogEntity(ctx context.Context, a
 	if source.ID != args.SourceID {
 		return ErrCatalogEntityStale
 	}
+	if len(args.RecordingIDs) != 0 {
+		return service.executeRecordingBatch(ctx, args)
+	}
 	key := args.EntityKind + "-lookup:" + args.MBID
 	_, err = fetchProviderResponsePinnedAcceptedMissingOnly(service, ctx, config, source, key,
 		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {

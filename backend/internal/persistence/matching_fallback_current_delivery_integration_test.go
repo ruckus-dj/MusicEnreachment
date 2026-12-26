@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -177,6 +178,14 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 }
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
+	runCurrentFallbackRecording(t, false)
+}
+
+func TestCurrentFallbackRecordingOutageAfterAck(t *testing.T) {
+	runCurrentFallbackRecording(t, true)
+}
+
+func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 	t.Parallel()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
@@ -262,6 +271,60 @@ func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testin
 	saveCard(releaseKey, release, graph, &hydrationFence)
 	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
 		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
+	}
+	if recordingOutage {
+		wake() // Admit D through the current stage's recording manifest.
+		failCurrentFallbackRecording(t, f, service.NewOperationsWithRiver(f.repository, client), recordingID)
+		wake()
+		countScorers(0)
+		groupID := f.admission.GroupID
+		pending, err := persistence.NewSourceInventoryRepository(f.db).ReadPendingCurrentRequests(ctx)
+		if err != nil || len(pending) != 1 || pending[0].GroupID != groupID ||
+			pending[0].ReconciledGeneration != 1 || pending[0].RequestedGeneration != 2 {
+			t.Fatalf("expected one request after ACK 1: %+v, %v", pending, err)
+		}
+		candidates := persistence.NewIncomingMatchCandidateRepository(f.db)
+		outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, 2)
+		if err != nil || outage != f.runID {
+			t.Fatalf("required recording outage owner=%s, want %s: %v", outage, f.runID, err)
+		}
+		// At exhaustion the last cursor can require a new lookup for stage zero.
+		if _, err := f.db.ExecContext(ctx, `UPDATE matching_acquisition_phase p SET input=jsonb_set(p.input,'{stage_index}',to_jsonb(?::int))
+			FROM matching_acquisition a WHERE a.run_id=? AND p.run_id=a.run_id AND p.revision=a.revision`, len(plan.Stages)-1, f.runID); err != nil {
+			t.Fatal(err)
+		}
+		if outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, 2); err != nil || outage != f.runID {
+			t.Fatalf("earlier recording stage at final cursor: owner=%s, err=%v", outage, err)
+		}
+		// Keep the failed child and its attribution intact. Attempt two alone cannot prove exhaustion.
+		var id uuid.UUID
+		if err := f.db.NewRaw(`UPDATE operation_delivery_diagnostic diag SET river_attempt=2
+			FROM operation child JOIN matching_provider_dependency d ON d.request_id=child.id
+			WHERE d.parent_run_id=? AND d.terminal_outcome='failed' AND child.kind='provider_recording_lookup'
+			AND child.state='failed' AND child.stage=? AND diag.operation_id=child.id
+			AND diag.operation_attempt=child.attempt AND diag.provider_execution_epoch=child.provider_execution_epoch
+			AND diag.river_job_id=child.river_job_id AND diag.river_attempt=3 AND diag.business_failed AND diag.terminal_failure
+			RETURNING child.id`, f.runID, persistence.MusicBrainzUnavailableStage).Scan(ctx, &id); err != nil {
+			t.Fatalf("missing confirmed third delivery: %v", err)
+		}
+		if outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, 2); err != nil || outage != uuid.Nil {
+			t.Fatalf("second delivery of %s authorized fallback: %s, %v", id, outage, err)
+		}
+		if _, err := f.db.ExecContext(ctx, `UPDATE operation_delivery_diagnostic SET river_attempt=3,
+			facts=jsonb_set(facts,'{delivery_reason}','"http_deadline"') WHERE operation_id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		if outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, 2); err != nil || outage != uuid.Nil {
+			t.Fatalf("local HTTP timeout authorized fallback: %s, %v", outage, err)
+		}
+		if _, err := f.db.ExecContext(ctx, `UPDATE operation_delivery_diagnostic
+			SET facts=facts || '{"delivery_reason":"http_status","delivery_http_status":429}'::jsonb WHERE operation_id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		if outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, groupID, 2); err != nil || outage != uuid.Nil {
+			t.Fatalf("rate limit authorized fallback: %s, %v", outage, err)
+		}
+		return
 	}
 	// Lose the last registration write after the missing recording has
 	// already provisionally acquired its operation, dependency and job.
@@ -407,6 +470,45 @@ func readFallbackFixturePlan(t *testing.T, f fallbackSQLRun) policy.TypedFallbac
 		t.Fatalf("read current fallback plan: %v", err)
 	}
 	return plan
+}
+
+func failCurrentFallbackRecording(t *testing.T, f fallbackSQLRun, operations *service.Operations, recordingID string) {
+	t.Helper()
+	// The startup fixture has no reconciliation generation. Model ACK without a catalog apply.
+	if _, err := f.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=1,reconciled_generation=1
+		WHERE group_id=? AND catalog_apply_receipt IS NULL`, f.admission.GroupID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.NewRaw(`UPDATE matching_run_target SET reconciliation_generation=1 WHERE run_id=?`, f.runID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	var id uuid.UUID
+	if err := f.db.NewRaw(`SELECT d.request_id FROM matching_provider_dependency d
+		JOIN matching_acquisition a ON a.run_id=d.parent_run_id
+		JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision AND p.phase=a.current_phase
+		WHERE a.run_id=? AND p.input->>'stage_index'='0' AND p.output->>'stage_index'='0'
+		AND p.output->'recording_lookups' @> jsonb_build_array(jsonb_build_object('request_id',d.request_id,'recording_id',?::text))`,
+		f.runID, recordingID).Scan(f.ctx, &id); err != nil {
+		t.Fatalf("missing current stage recording lookup: %v", err)
+	}
+	op, err := f.repository.GetOperation(f.ctx, id)
+	if err != nil || op == nil || op.Kind != "provider_recording_lookup" || op.RiverJobID == nil {
+		t.Fatalf("read required lookup: %+v, %v", op, err)
+	}
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: *op.RiverJobID, Attempt: 3}
+	if err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now()
+		WHERE id=? RETURNING attempted_at`, stamp.Attempt, stamp.JobID).Scan(f.ctx, &stamp.AttemptedAt); err != nil {
+		t.Fatal(err)
+	}
+	ctx := deliverydiagnostic.WithExecutionStamp(f.ctx, stamp)
+	epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, id, op.Attempt, stamp.JobID)
+	if err != nil || !claimed {
+		t.Fatalf("claim required lookup: %t, %v", claimed, err)
+	}
+	if err := operations.FailForProviderDelivery(ctx, op, epoch, persistence.MusicBrainzUnavailableStage,
+		"Provider is unavailable.", deliverydiagnostic.NewOutcome("provider_unavailable", 0)); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func acceptFallbackFixtureSearch(t *testing.T, f fallbackSQLRun, cache *persistence.ProviderCacheRepository, index int, releaseID, recordingID string) *persistence.Operation {

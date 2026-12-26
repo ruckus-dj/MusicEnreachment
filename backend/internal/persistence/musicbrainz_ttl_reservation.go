@@ -139,16 +139,18 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 			fresh = canonical
 		case MusicBrainzReserveRematchCandidate:
 			if canonical && card.Authority == 3 && card.Checked.Valid && !due {
+				browsed := kind == "recording" && storedRecordingSource(card.Evidence) == RecordingBrowseEvidence
 				var payload []byte
-				err := tx.NewRaw(`SELECT c.payload FROM provider_response_cache c
-				JOIN provider_source_entity e ON e.provider_source_id=c.provider_source_id AND e.provider_id=c.provider_id
-					AND e.entity_kind=? AND e.provider_key=?
-				WHERE c.provider_source_id=? AND c.provider_id=? AND c.cache_key=?
-					AND c.accepted_generation IS NOT NULL AND c.accepted_configuration_identity=?
-					AND e.raw_source=c.payload
-					AND ((?='release' AND EXISTS (SELECT 1 FROM provider_release p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key))
-						OR (?='artist' AND EXISTS (SELECT 1 FROM provider_artist p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key))
-						OR (?='recording' AND EXISTS (SELECT 1 FROM provider_recording p WHERE p.provider_id=c.provider_id AND p.provider_key=e.provider_key)))
+				err := tx.NewRaw(`SELECT CASE WHEN ? THEN e.raw_source ELSE c.payload END
+				FROM provider_source_entity e
+				LEFT JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=e.provider_id
+					AND c.cache_key=? AND c.accepted_generation IS NOT NULL
+					AND c.accepted_configuration_identity=? AND c.payload=e.raw_source
+				WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind=? AND e.provider_key=?
+					AND (? OR c.payload IS NOT NULL)
+					AND ((?='release' AND EXISTS (SELECT 1 FROM provider_release p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key))
+						OR (?='artist' AND EXISTS (SELECT 1 FROM provider_artist p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key))
+						OR (?='recording' AND EXISTS (SELECT 1 FROM provider_recording p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key)))
 					AND NOT EXISTS (
 					SELECT 1 FROM musicbrainz_lookup_issue i
 					WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.entity_kind=?
@@ -156,12 +158,16 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 				) AND NOT EXISTS (
 					SELECT 1 FROM musicbrainz_accepted_alias a
 					WHERE a.provider_id=? AND a.entity_kind=? AND a.old_mbid=?::uuid
-				)`, kind, mbid, sourceID, source.ProviderID, kind+"-lookup:"+mbid, identity,
+				)`, browsed, kind+"-lookup:"+mbid, identity, sourceID, source.ProviderID, kind, mbid, browsed,
 					kind, kind, kind, sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return fmt.Errorf("reserve MusicBrainz card: read candidate proof: %w", err)
 				}
-				fresh = err == nil && musicbrainz.ValidateLookupPayload(kind, mbid, payload) == nil
+				if browsed {
+					fresh = err == nil && musicbrainz.ValidateBrowsedRecording(mbid, payload)
+				} else {
+					fresh = err == nil && musicbrainz.ValidateLookupPayload(kind, mbid, payload) == nil
+				}
 			}
 		}
 		if fresh {

@@ -71,6 +71,17 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCatalogGraph(t, provider, selection, "musicbrainz", "MusicBrainz")
+	t.Run("cache only accepts a stored browse without a lookup", func(t *testing.T) {
+		projection := input.Projection
+		projection.ProjectionEntities = slices.Clone(projection.ProjectionEntities)
+		projection.ProjectionEntities[0].FieldEvidence = json.RawMessage(`{"__release_recording_browse":{"authority":3,"fetch_order":1,
+			"browse":{"release_id":"10000000-0000-4000-8000-000000000001","offset":0,"index":0,"count":1}}}`)
+		cached := mbcatalog.Catalog{Transport: struct{ mbcatalog.Transport }{}, Stages: []persistence.CurrentFallbackStageInput{{Fact: input.Fact, Projection: projection}}}
+		got, err := cached.Candidates(t.Context(), persistence.MatchingMembersFromCaptures(captures), domain.CacheOnly)
+		if err != nil || len(got.Releases) != 1 || got.Releases[0].Key() != selection.Releases[0].Key() {
+			t.Fatalf("cached browse selection: %v, releases=%d", err, len(got.Releases))
+		}
+	})
 	if selection.Releases[0].Key().ProviderID != input.Projection.Source.ProviderID {
 		t.Fatal("lost fallback provider identity")
 	}

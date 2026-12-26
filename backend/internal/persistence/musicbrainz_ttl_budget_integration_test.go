@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
@@ -63,6 +65,38 @@ func TestMusicBrainzTTLOutstandingBudgetPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 		return items
+	}
+	// Both releases and the direct lookup share one recording.
+	scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+	ids := []string{uuid.NewString(), uuid.NewString(), uuid.NewString()}
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, targets := range [][]string{ids[:2], ids[1:]} {
+		if err := cache.EnqueueDueRecordingBrowse(ctx, client, scope, uuid.NewString(), targets); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lookupID := uuid.New()
+	if _, err := db.ExecContext(ctx, `INSERT INTO operation(id,kind,state,stage,input_snapshot,
+		provider_source_id,provider_configuration_identity,provider_cache_key)
+		VALUES (?,'provider_recording_lookup','queued','queued','{"ttl_refresh":true}',?,?,?)`,
+		lookupID, source.ID, source.ConfigurationIdentity, "recording-lookup:"+ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(0); len(got) != 32-len(ids) {
+		t.Fatalf("remaining budget with active browse: %d", len(got))
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE kind=? AND args->>'ttl'='true'`,
+		(persistence.MusicBrainzCatalogEntityArgs{}).Kind()); err != nil {
+		t.Fatal(err)
+	}
+	if got := list(0); len(got) != 31 {
+		t.Fatalf("remaining budget with direct lookup alone: %d", len(got))
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE operation SET state='succeeded',stage='succeeded',finished_at=? WHERE id=?`, now, lookupID); err != nil {
+		t.Fatal(err)
 	}
 	first := list(0)
 	if len(first) != 32 {

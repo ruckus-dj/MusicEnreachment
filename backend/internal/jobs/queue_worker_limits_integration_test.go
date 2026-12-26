@@ -280,10 +280,11 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	requiredStarted := make(chan pipelineDelivery, 1)
 	catalogStarted := make(chan pipelineDelivery, 4)
 	release := make(chan struct{})
-	client, listener, err := PrepareWithWorkersAndCapacity(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+	limits := NewQueueWorkerLimits(WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
+	client, listener, err := PrepareWithWorkerLimits(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: requiredStarted, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.MusicBrainzCatalogEntityArgs]{started: catalogStarted, release: release})
-	}, WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
+	}, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,6 +300,8 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	if _, err := client.Insert(ctx, service.MusicBrainzTTLBackgroundArgs{OperationID: uuid.New()}, nil); err != nil {
 		t.Fatal(err)
 	}
+	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
+	defer unsubscribe()
 	if err := client.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -320,4 +323,32 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("required lookup could not start while the catalog was blocked")
 	}
+
+	// Priority chooses the next eligible job, without granting the reserved slot.
+	// Release two of three workers, then drain both survivors in single-slot mode.
+	for _, single := range []bool{false, true} {
+		limits.SetMusicBrainzSelfHosted(!single)
+		args := persistence.MusicBrainzCatalogEntityArgs{
+			SourceID: sourceID, ConfigurationIdentity: "test", EntityKind: "recording",
+			MBID: uuid.NewString(), RecordingIDs: []string{uuid.NewString(), uuid.NewString()}, Manual: true,
+		}
+		opts := args.InsertOpts()
+		opts.Priority = 1
+		manual, err := client.Insert(ctx, args, &opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		completeQueueJob(t, ctx, release, events, persistence.MusicBrainzFetchQueue)
+		waitForBlockedFetch(t, ctx, client, limits, persistence.MusicBrainzFetchQueue, catalogStarted)
+		completeQueueJob(t, ctx, release, events, persistence.MusicBrainzFetchQueue)
+		select {
+		case started := <-catalogStarted:
+			if started.id != manual.Job.ID {
+				t.Fatalf("single=%t: got job %d before manual browse %d", single, started.id, manual.Job.ID)
+			}
+		case <-ctx.Done():
+			t.Fatalf("single=%t: manual browse blocked after capacity returned", single)
+		}
+	}
+	completeQueueJob(t, ctx, release, events, persistence.MusicBrainzFetchQueue)
 }

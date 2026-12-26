@@ -917,7 +917,7 @@ func firstPublicationAcceptedMBEntity(ctx context.Context, tx bun.IDB, providerI
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("read accepted MusicBrainz linked %s: %w", kind, err)
 	}
-	if kind == "recording" && !matchingDirectRecordingMarker(json.RawMessage(evidenceRaw)) {
+	if kind == "recording" && !storedRecordingMarker(json.RawMessage(evidenceRaw)) {
 		return nil, nil, false, nil
 	}
 	fields, err := decodeFrozenObject(json.RawMessage(fieldsRaw))

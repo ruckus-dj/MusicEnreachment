@@ -303,7 +303,7 @@ func (facts *firstPublicationProviderFacts) readMusicBrainzPosition(
 		}
 		if err == nil {
 			facts.RecordingID = firstPublicationProviderUUID(edge.RecordingKey)
-			if len(record.Fields) != 0 && matchingDirectRecordingMarker(record.Evidence) {
+			if len(record.Fields) != 0 && storedRecordingMarker(record.Evidence) {
 				fields, decodeErr := decodeFrozenObject(record.Fields)
 				if decodeErr != nil {
 					return nil, fmt.Errorf("decode accepted provider recording fields: %w", decodeErr)

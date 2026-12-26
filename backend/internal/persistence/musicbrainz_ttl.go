@@ -356,6 +356,11 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 					AND e.last_successful_check_at <= ?
 			)
 		GROUP BY i.entity_kind, i.replacement_mbid
+	), active_browse AS (
+		SELECT DISTINCT 'recording-lookup:' || jsonb_array_elements_text(args->'recording_ids') AS cache_key
+		FROM river_job
+		WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
+			AND args->>'ttl'='true' AND state IN ('available','pending','running','retryable','scheduled')
 	), eligible AS (
 	SELECT c.kind, c.mbid, c.checked_at, cd.cooldown_until
 	FROM candidates c
@@ -366,6 +371,7 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 		AND o.provider_configuration_identity=? AND o.provider_cache_key=c.cache_key
 		AND o.state IN ('queued','running') AND `+musicBrainzTTLIntentSQL("o")+`
 	)
+		AND NOT EXISTS (SELECT 1 FROM active_browse b WHERE b.cache_key=c.cache_key)
 		AND (cd.cooldown_until IS NULL OR cd.cooldown_until <= ?)
 		AND NOT EXISTS (
 			SELECT 1 FROM provider_source s JOIN musicbrainz_accepted_alias a ON a.provider_id=s.provider_id
@@ -380,15 +386,19 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 	)
 	SELECT kind, mbid, checked_at FROM ordered
 	ORDER BY min(eligible_at) OVER (PARTITION BY cycle_kind, mbid), cycle_kind, mbid, kind
-	LIMIT GREATEST(0, ? - (
+	-- Reserve each browse target once, including during handoff to a direct lookup.
+	LIMIT GREATEST(0, ? - (SELECT count(*) FROM active_browse) - (
 		SELECT count(*) FROM operation active
 		WHERE active.provider_source_id=? AND active.provider_configuration_identity=?
 		AND active.state IN ('queued','running')
 		AND `+musicBrainzTTLIntentSQL("active")+`
 		AND active.kind IN ('provider_artist_lookup','provider_release_lookup',
 			'provider_recording_lookup','provider_artist_release_browse')
+		AND (active.kind<>'provider_recording_lookup' OR NOT EXISTS (
+			SELECT 1 FROM active_browse b WHERE b.cache_key=active.provider_cache_key))
 	))`,
 		configurationIdentity, sourceID, sourceID, configurationIdentity, now, ttl.Microseconds(), sourceID, configurationIdentity, now.Add(-ttl),
+		(MusicBrainzCatalogEntityArgs{}).Kind(), MusicBrainzFetchQueue, sourceID.String(), configurationIdentity,
 		sourceID, configurationIdentity, now.Add(-ttl), sourceID, configurationIdentity,
 		now, sourceID, ttl.Microseconds(), limit, sourceID, configurationIdentity).Scan(ctx, &candidates)
 	if err != nil {

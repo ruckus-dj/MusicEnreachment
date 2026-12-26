@@ -10,7 +10,7 @@ import (
 )
 
 // readCurrentArtistMatchingProjection reads the selected release layouts and
-// their exact required direct recording cards. Neither response-cache rows nor
+// their required independent recording cards. Neither response-cache rows nor
 // delivery outcomes establish presence. The caller must provide a coherent
 // view: a repeatable-read snapshot, or the configuration and provider source
 // locks shared with projection writers.
@@ -50,10 +50,10 @@ func readCurrentArtistMatchingProjection(ctx context.Context, tx bun.Tx, source 
 	return snapshot, nil
 }
 
-type currentArtistRecordingUnavailable struct{ id string }
+type currentArtistRecordingUnavailable struct{ missing []string }
 
 func (err currentArtistRecordingUnavailable) Error() string {
-	return fmt.Sprintf("recording %q has no usable direct card: %s", err.id, ErrMatchingRecordingCardsUnavailable)
+	return fmt.Sprintf("recording %q has no usable card: %s", err.missing[0], ErrMatchingRecordingCardsUnavailable)
 }
 
 func (currentArtistRecordingUnavailable) Unwrap() error { return ErrMatchingRecordingCardsUnavailable }
@@ -64,7 +64,7 @@ func readCurrentArtistMatchingRecordings(ctx context.Context, tx bun.IDB, source
 		return nil, err
 	}
 	if len(missing) != 0 {
-		return nil, currentArtistRecordingUnavailable{missing[0]}
+		return nil, currentArtistRecordingUnavailable{missing}
 	}
 	return recordings, nil
 }

@@ -15,6 +15,8 @@ import (
 type MatchingDeliveryClaim struct {
 	ExecutionEpoch int64
 	RiverAttempt   int
+	// Only an ID-only MusicBrainz wake for recording hydration grants HTTP.
+	RecordingDeadline time.Time
 }
 
 type MatchingDeliveryClaimOutcome int
@@ -94,10 +96,14 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 			return nil
 		}
 		var river struct {
-			State   string `bun:"state"`
-			Attempt int    `bun:"attempt"`
+			State       string
+			Attempt     int
+			AttemptedAt *time.Time
+			Browse      bool
 		}
-		if err := tx.NewRaw(`SELECT state, attempt FROM river_job WHERE id=? FOR UPDATE`, riverJobID).Scan(ctx, &river); err != nil {
+		if err := tx.NewRaw(`SELECT state, attempt, attempted_at,
+			queue=? AND kind='matching_evaluation_v1' AND args=jsonb_build_object('operation_id',?::text) AS browse
+			FROM river_job WHERE id=? FOR UPDATE`, MusicBrainzFetchQueue, operationID, riverJobID).Scan(ctx, &river); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return nil
 			}
@@ -106,12 +112,14 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if river.State != "running" || riverAttempt < 1 || river.Attempt != riverAttempt {
 			return nil
 		}
-		var registered bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_delivery WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL)`, operationID, riverJobID, attempt).Scan(ctx, &registered); err != nil {
+		var registeredAt time.Time
+		if err := tx.NewRaw(`SELECT registered_at FROM matching_delivery
+			WHERE run_id=? AND river_job_id=? AND operation_attempt=? AND consumed_at IS NULL`,
+			operationID, riverJobID, attempt).Scan(ctx, &registeredAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
 			return fmt.Errorf("claim matching delivery: validate registration: %w", err)
-		}
-		if !registered {
-			return nil
 		}
 		operation, err := repository.GetOperationForUpdate(ctx, tx, operationID)
 		if err != nil {
@@ -138,6 +146,21 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		if acquisitionPhase == MatchingAcquisitionCurrentArtistCalculation || acquisitionPhase == MatchingAcquisitionCurrentFallbackCalculation ||
 			acquisitionPhase == MatchingAcquisitionCurrentFallbackWait {
 			return nil
+		}
+		// A late release wake cannot replace the registered browse and reset
+		// the recording deadline, even when its River row has gone missing.
+		if river.Browse != (operation.Stage == artistRecordingBrowseStage) {
+			return nil
+		}
+		if river.Browse {
+			if acquisitionPhase != MatchingAcquisitionReleaseHydration || run.CurrentRiverJobID == nil || *run.CurrentRiverJobID != riverJobID {
+				return nil
+			}
+			if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok &&
+				(!stamp.Valid() || stamp.JobID != riverJobID || stamp.Attempt != riverAttempt ||
+					river.AttemptedAt == nil || !stamp.AttemptedAt.Equal(*river.AttemptedAt)) {
+				return nil
+			}
 		}
 		if run.ActiveRiverJobID != nil && run.ActiveRiverAttempt != nil {
 			var activeState string
@@ -215,6 +238,10 @@ func (repository *SetupManagerRepository) ClaimMatchingDelivery(ctx context.Cont
 		operation.State, operation.RiverJobID, operation.UpdatedAt = "running", &riverJobID, now
 		if operation.StartedAt == nil {
 			operation.StartedAt = &now
+		}
+		if river.Browse {
+			// River retries retain the original browse registration, including queue time.
+			claim.RecordingDeadline = claim.artistRecordingDeadline(registeredAt)
 		}
 		if _, err := execMatchingDispatchOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
 			Column("state", "river_job_id", "started_at", "updated_at").WherePK()); err != nil {

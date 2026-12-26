@@ -50,20 +50,26 @@ type MatchingRecordingLookup struct {
 	RequestID   uuid.UUID `json:"request_id"`
 }
 
-func scheduleMatchingRecordingHydrationDeadline(ctx context.Context, tx bun.Tx, client RiverInserter, runID uuid.UUID, attempt int, now time.Time) (time.Time, error) {
-	deadline := now.UTC().Truncate(time.Microsecond).Add(matchingRecordingHydrationTimeout)
+func (claim MatchingDeliveryClaim) artistRecordingDeadline(admittedAt time.Time) time.Time {
+	if !claim.RecordingDeadline.IsZero() {
+		return claim.RecordingDeadline
+	}
+	return admittedAt.UTC().Truncate(time.Microsecond).Add(matchingRecordingHydrationTimeout)
+}
+
+func scheduleMatchingRecordingHydrationDeadline(ctx context.Context, tx bun.Tx, client RiverInserter, runID uuid.UUID, attempt int, deadline time.Time) error {
 	inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: runID}, &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: deadline})
 	if err != nil {
-		return time.Time{}, fmt.Errorf("enqueue required recording deadline wake: %w", err)
+		return fmt.Errorf("enqueue required recording deadline wake: %w", err)
 	}
 	if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 {
-		return time.Time{}, errors.New("required recording deadline wake has no River job")
+		return errors.New("required recording deadline wake has no River job")
 	}
 	if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`,
 		runID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
-		return time.Time{}, fmt.Errorf("register required recording deadline wake: %w", err)
+		return fmt.Errorf("register required recording deadline wake: %w", err)
 	}
-	return deadline, nil
+	return nil
 }
 
 type MatchingRecordingHydrationWait struct {
@@ -131,13 +137,17 @@ func readMatchingRecordingHydrationWait(ctx context.Context, database bun.IDB, r
 			return MatchingRecordingHydrationWait{}, err
 		}
 		return MatchingRecordingHydrationWait{
-			Pending: true, Expired: !row.CheckedAt.Before(*manifest.HandoffRecheckDeadline), RecordingID: unavailable.id,
+			Pending: true, Expired: !row.CheckedAt.Before(*manifest.HandoffRecheckDeadline), RecordingID: unavailable.missing[0],
 		}, nil
 	}
-	if manifest.RecordingLookups == nil || manifest.RecordingHydrationDeadline == nil || len(*manifest.RecordingLookups) == 0 {
+	if manifest.RecordingLookups == nil || manifest.RecordingHydrationDeadline == nil {
 		return MatchingRecordingHydrationWait{Failed: true}, nil
 	}
 	lookups := *manifest.RecordingLookups
+	if len(lookups) == 0 {
+		// The deadline still bounds handoff when browse covered every recording.
+		return MatchingRecordingHydrationWait{}, nil
+	}
 	ids := make([]string, 0, len(lookups))
 	for _, lookup := range lookups {
 		ids = append(ids, lookup.RecordingID)
@@ -151,7 +161,7 @@ func readMatchingRecordingHydrationWait(ctx context.Context, database bun.IDB, r
 	return readMatchingRecordingWave(ctx, database, runID, source, lookups, *manifest.RecordingHydrationDeadline, row.CheckedAt, cards.fetched)
 }
 
-// Each exact, in-budget direct card satisfies its manifest entry, regardless
+// Each exact, in-budget recording card satisfies its manifest entry, regardless
 // of the nominated request's outcome. Keep the delivery ledger truthful; only
 // entries without proof still depend on that request's pending/terminal state.
 func readMatchingRecordingWave(ctx context.Context, database bun.IDB, runID uuid.UUID, source ProviderSource, lookups []MatchingRecordingLookup, deadline, checkedAt time.Time, fetched map[string]time.Time) (MatchingRecordingHydrationWait, error) {

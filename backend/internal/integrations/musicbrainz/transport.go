@@ -35,6 +35,7 @@ var (
 type requestCollectorKey struct{}
 type preWireCheckKey struct{}
 type durableLookupRetryKey struct{}
+type recordingProbeKey struct{}
 type mandatoryArtistSearchDispatchKey struct{}
 
 // WithMandatoryArtistSearchDispatch limits SearchArtists to at most one HTTP
@@ -47,6 +48,12 @@ func WithMandatoryArtistSearchDispatch(ctx context.Context) context.Context {
 func mandatoryArtistSearchDispatch(ctx context.Context) bool {
 	collector, _ := ctx.Value(requestCollectorKey{}).(*responseCollector)
 	return collector != nil && collector.mandatoryArtistSearch
+}
+
+// WithRecordingProbe uses the governed single-dispatch path for the one
+// direct request allowed after a failed recording browse.
+func WithRecordingProbe(ctx context.Context) context.Context {
+	return context.WithValue(WithDurableLookupRetries(ctx), recordingProbeKey{}, true)
 }
 
 // WithDurableLookupRetries makes River the sole retry owner for an exact
@@ -554,7 +561,8 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	if native, ok := base.(*http.Transport); mandatory && ok {
+	_, recordingProbe := parent.Value(recordingProbeKey{}).(bool)
+	if native, ok := base.(*http.Transport); (mandatory || recordingProbe) && ok {
 		// Native HTTP/1 can replay a GET on a reused connection, and HTTP/2
 		// has its own retry loop. Use an empty, one-request HTTP/1 pool
 		// without adding a Connection header or changing the shared transport.

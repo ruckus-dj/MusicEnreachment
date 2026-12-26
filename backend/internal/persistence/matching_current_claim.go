@@ -60,7 +60,8 @@ func writeCurrentMatchingAuthorityRow(
 type currentClaimObservation struct {
 	runID                                         uuid.UUID
 	jobID                                         int64
-	kind                                          string
+	queue, kind                                   string
+	startedAt                                     *time.Time
 	riverAttempt                                  int
 	attemptedAt, previousStart                    *time.Time
 	attempt                                       int
@@ -77,7 +78,7 @@ func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int
 		return nil, nil
 	}
 	o := &currentClaimObservation{runID: id, jobID: jobID, kind: kind, riverAttempt: attempt}
-	err := tx.NewRaw(`SELECT j.attempted_at, op.attempt,op.state,op.stage,r.state,r.current_river_job_id,
+	err := tx.NewRaw(`SELECT j.queue,op.started_at,j.attempted_at, op.attempt,op.state,op.stage,r.state,r.current_river_job_id,
 		r.execution_epoch,r.active_river_job_id,r.active_river_attempt,r.active_execution_epoch,
 		d.id,d.claimed_execution_epoch,d.claimed_attempted_at,parked.id,parked.claimed_execution_epoch,parked.claimed_attempted_at
 		FROM matching_run r JOIN operation op ON op.id=r.operation_id
@@ -90,9 +91,10 @@ func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int
 			AND (r.active_river_job_id IS NULL OR r.active_river_job_id=j.id)
 			AND (r.current_river_job_id=j.id OR (? AND r.state='waiting_provider'
 				AND r.active_river_job_id IS NULL AND parked.id IS NOT NULL))
-			AND j.id=? AND j.kind=? AND j.queue=? AND j.state='running' AND j.attempt=?
-			AND j.args=jsonb_build_object('operation_id',op.id::text)`, id, allowParked, jobID, kind, MatchingLocalQueue, attempt).
-		Scan(ctx, &o.attemptedAt, &o.attempt, &o.state, &o.stage, &o.runState, &o.current, &o.epoch,
+			AND j.id=? AND j.kind=? AND (j.queue=? OR (? AND j.queue=? AND j.id=r.current_river_job_id))
+			AND j.state='running' AND j.attempt=?
+			AND j.args=jsonb_build_object('operation_id',op.id::text)`, id, allowParked, jobID, kind, MatchingLocalQueue, allowParked, MusicBrainzFetchQueue, attempt).
+		Scan(ctx, &o.queue, &o.startedAt, &o.attemptedAt, &o.attempt, &o.state, &o.stage, &o.runState, &o.current, &o.epoch,
 			&o.activeJob, &o.activeAttempt, &o.activeEpoch, &o.registration, &o.previousClaim, &o.previousStart,
 			&o.parked, &o.parkedClaim, &o.parkedStart)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -123,7 +125,7 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 	}
 	if err := write("execution", `UPDATE river_job SET metadata=jsonb_set(metadata,'{melotrove_matching_epoch}',to_jsonb(?::bigint),true)
 		WHERE id=? AND kind=? AND queue=? AND state='running' AND attempt=? AND attempted_at IS NOT DISTINCT FROM ?
-		AND args=jsonb_build_object('operation_id',?::text)`, claim.ExecutionEpoch, o.jobID, o.kind, MatchingLocalQueue, o.riverAttempt, o.attemptedAt, o.runID); err != nil {
+		AND args=jsonb_build_object('operation_id',?::text)`, claim.ExecutionEpoch, o.jobID, o.kind, o.queue, o.riverAttempt, o.attemptedAt, o.runID); err != nil {
 		return MatchingDeliveryClaim{}, err
 	}
 	if err := writeCurrentMatchingOperationBeforeRun(ctx, tx, "claim matching operation",
@@ -159,6 +161,12 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 			now, *o.parked, o.runID, o.current, o.attempt, o.parkedClaim, o.parkedStart); err != nil {
 			return MatchingDeliveryClaim{}, err
 		}
+	}
+	if o.queue == MusicBrainzFetchQueue {
+		if phase != MatchingAcquisitionCurrentFallbackWait || o.startedAt == nil {
+			return MatchingDeliveryClaim{}, errMatchingClaimLost
+		}
+		claim.RecordingDeadline = o.startedAt.Add(matchingRecordingHydrationTimeout)
 	}
 	return claim, nil
 }

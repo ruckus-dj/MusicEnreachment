@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -44,6 +46,86 @@ func requestMatchingOutageFallback(ctx context.Context, tx bun.Tx, operationID, 
 	return nil
 }
 
+// A failed browse or an expired wait is not a provider verdict. Only the
+// terminal execution of a required direct lookup in the current manifest
+// qualifies. Keep the same proof when reading the fallback after River cleanup.
+const requiredRecordingOutageSQL = `child.kind='provider_recording_lookup'
+	AND child.provider_cache_key=dependency.cache_key
+	AND dependency.cache_key='recording-lookup:' || (child.input_snapshot->>'mbid')
+	AND NOT dependency.current_calculation_recording_used
+	AND NOT EXISTS (SELECT 1 FROM catalog_policy WHERE code='musicbrainz' AND NOT enabled)
+	AND EXISTS (SELECT 1 FROM operation_delivery_diagnostic diagnostic
+		WHERE diagnostic.operation_id=child.id AND diagnostic.operation_attempt=child.attempt
+		AND diagnostic.river_job_id=child.river_job_id AND diagnostic.provider_execution_epoch=child.provider_execution_epoch
+		AND diagnostic.business_failed AND diagnostic.terminal_failure AND diagnostic.river_attempt>=?
+		AND ((diagnostic.facts->>'delivery_reason' IN ('provider_unavailable','network_error')
+				AND COALESCE(diagnostic.facts->>'delivery_http_status','0')='0')
+			OR (diagnostic.facts->>'delivery_reason'='http_status'
+				AND diagnostic.facts->>'delivery_http_status' IN ('500','502','503','504'))))
+	AND EXISTS (SELECT 1 FROM matching_acquisition_phase phase
+		JOIN matching_acquisition_phase cursor_phase ON cursor_phase.run_id=phase.run_id
+		WHERE phase.run_id=run.id AND cursor_phase.revision=acquisition.revision AND cursor_phase.phase=acquisition.current_phase
+		AND ((acquisition.intent_version=2 AND phase.phase='artist_recording_hydration'
+				AND (phase.revision=acquisition.revision OR (cursor_phase.phase='artist_current_calculation'
+					AND cursor_phase.output->'recording_wave'=to_jsonb(phase.revision)
+					AND cursor_phase.output->'reconsider_until'=phase.output->'recording_hydration_deadline')))
+			OR (acquisition.intent_version=3 AND phase.phase='fallback_current_wait' AND phase.revision=acquisition.revision
+				-- At the final cursor the live read revisits every earlier stage.
+				-- The output identifies the stage that actually required this lookup.
+				AND phase.output->>'stage_index' ~ '^(0|[1-9][0-9]*)$'
+				AND (phase.input->'stage_index'=phase.output->'stage_index'
+					OR (phase.input->'stage_index'=to_jsonb(jsonb_array_length(acquisition.intent#>'{fallback_query_plan,stages}')-1)
+						AND phase.output->'stage_index'<phase.input->'stage_index'))))
+		AND phase.output->'recording_lookups' @> jsonb_build_array(
+			jsonb_build_object('request_id',child.id,'recording_id',child.input_snapshot->>'mbid')))`
+
+// Both callers hold the current source and target locks and have just re-read
+// the missing cards. Attribute the failure and issue N+1 in the same commit.
+func (owner *currentArtistRoute) failRequiredRecordingOutage(ctx context.Context, tx bun.Tx, client RiverInserter,
+	groupID, sourceID uuid.UUID, missing []string, stage *int, deadline time.Time,
+) (bool, error) {
+	runID := owner.operation.ID
+	var requestID uuid.UUID
+	var recordingID string
+	err := tx.NewRaw(`SELECT child.id,child.input_snapshot->>'mbid'
+		FROM matching_run run JOIN matching_acquisition acquisition ON acquisition.run_id=run.id
+		JOIN matching_provider_dependency dependency ON dependency.parent_run_id=run.id
+		JOIN operation child ON child.id=dependency.request_id
+		WHERE run.id=? AND run.provider_source_id=? AND acquisition.revision=? AND acquisition.current_phase=?
+		AND child.provider_source_id=run.provider_source_id AND child.provider_configuration_identity=run.provider_configuration_identity
+		AND child.state='failed' AND child.stage=? AND dependency.terminal_outcome='failed'
+		AND dependency.parent_failure_at IS NULL AND dependency.settled_at<=?
+		AND child.input_snapshot->>'mbid' IN (?) AND `+matchingUnreplacedProviderDependency+`
+		AND `+requiredRecordingOutageSQL+`
+		AND (?::int IS NULL OR EXISTS (SELECT 1 FROM matching_acquisition_phase phase
+			WHERE phase.run_id=run.id AND phase.revision=acquisition.revision AND phase.output->'stage_index'=to_jsonb(?::int)))
+		ORDER BY child.id LIMIT 1`, runID, sourceID, owner.cursor.revision, owner.cursor.phase,
+		MusicBrainzUnavailableStage, deadline, bun.List(missing), MusicBrainzLookupAttemptLimit, stage, stage).Scan(ctx, &requestID, &recordingID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, groupID)
+	if err != nil || !generation.Owned || !generation.CurrentRequest {
+		return false, err
+	}
+	now := time.Now().UTC()
+	next := currentArtistTransition{state: "failed", failure: matchingRecordingFailureMessage(recordingID, ""),
+		facts: deliverydiagnostic.Facts{Reason: "provider_unavailable", Role: deliverydiagnostic.RoleProviderResponse,
+			RetryCondition: deliverydiagnostic.RetryProviderAvailable, NextStep: deliverydiagnostic.NextWait}}
+	if err := owner.transition(ctx, tx, client, next, now); err != nil {
+		return false, err
+	}
+	if err := writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchDependencyMutation, "attribute required recording outage",
+		`UPDATE matching_provider_dependency SET parent_failure_at=? WHERE parent_run_id=? AND request_id=?
+		AND terminal_outcome='failed' AND parent_failure_at IS NULL`, now, runID, requestID); err != nil {
+		return false, err
+	}
+	return true, requestMatchingOutageFallback(ctx, tx, runID, groupID)
+}
+
 // currentMatchingMusicBrainzOutage identifies the failed automatic run that
 // owns this group's request. Only terminal failures of registered MusicBrainz
 // deliveries can establish an outage, not missing configuration or empty hits.
@@ -66,7 +148,6 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 			AND generation.high_water=target.target_generation
 			AND run.immutable_plan->>'mode'='automatic'
 			AND run.state='failed' AND parent.state='failed' AND run.quiesced_at IS NULL
-			AND acquisition.current_phase <> ?
 			AND (EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
 				JOIN operation child ON child.id=dependency.request_id
@@ -76,8 +157,11 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 					AND child.state='failed' AND child.stage=?
 					AND child.provider_source_id=run.provider_source_id
 					AND child.provider_configuration_identity=run.provider_configuration_identity
-					AND (acquisition.current_phase<>'fallback_current_wait'
-						OR (dependency.parent_failure_at IS NOT NULL AND child.kind IN ('provider_release_search','provider_recording_search','provider_release_lookup')))
+					AND ((child.kind<>'provider_recording_lookup' AND acquisition.current_phase<>?
+						AND (acquisition.current_phase<>'fallback_current_wait'
+							OR (dependency.parent_failure_at IS NOT NULL AND child.kind IN ('provider_release_search','provider_recording_search','provider_release_lookup'))))
+						OR (dependency.parent_failure_at=parent.finished_at AND parent.stage IN ('failed','local_fallback_pending')
+							AND `+requiredRecordingOutageSQL+`))
 			) OR EXISTS (
 				SELECT 1 FROM matching_acquisition_phase phase
 				WHERE phase.run_id=run.id AND phase.revision=acquisition.revision
@@ -98,8 +182,8 @@ func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID u
 					AND dependency.terminal_outcome='failed'
 					AND `+matchingUnreplacedProviderDependency+`
 					AND (child.stage IS DISTINCT FROM ? OR child.state IS DISTINCT FROM 'failed')
-			)`, groupID, MatchingAcquisitionArtistRecordingHydration,
-		MusicBrainzUnavailableStage, MusicBrainzUnavailableStage).Scan(ctx, &runID)
+			)`, groupID, MusicBrainzUnavailableStage, MatchingAcquisitionArtistRecordingHydration,
+		MusicBrainzLookupAttemptLimit, MusicBrainzUnavailableStage).Scan(ctx, &runID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, nil
 	}

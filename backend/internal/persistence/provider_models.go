@@ -125,6 +125,9 @@ type ProviderSourceEntity struct {
 // DirectRecordingLookupEvidence marks an independent recording lookup.
 const DirectRecordingLookupEvidence = "__direct_recording_lookup"
 
+// RecordingBrowseEvidence marks a top-level recording from a release browse.
+const RecordingBrowseEvidence = "__release_recording_browse"
+
 type ProviderCachedResponse struct {
 	ProviderSourceID uuid.UUID       `bun:"provider_source_id,type:uuid"`
 	ProviderID       uuid.UUID       `bun:"provider_id,type:uuid"`
@@ -146,6 +149,8 @@ type ProviderRefreshTicket struct {
 }
 
 type ProviderSuccessfulResponse struct {
+	RecordingProbe              *RecordingProbe
+	Browse                      *RecordingBrowseObservation
 	Ticket                      ProviderRefreshTicket
 	FetchedAt                   time.Time
 	Revision                    string

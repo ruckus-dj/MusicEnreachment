@@ -315,7 +315,7 @@ func resolvePublicationPositionRecording(context PublicationProviderTagContext, 
 	}
 	result.direct = context.RecordingBound && context.Recording != nil &&
 		context.Recording.Kind == "recording" &&
-		matchingDirectRecordingMarker(context.Recording.FieldEvidence)
+		storedRecordingMarker(context.Recording.FieldEvidence)
 	result.identity = result.direct && strings.EqualFold(context.Recording.ProviderKey, context.Position.RecordingProviderKey)
 	return result, nil
 }
@@ -363,7 +363,7 @@ func BuildPublicationProviderCanonicalTagProjection(context PublicationProviderT
 }
 
 func (context PublicationProviderTagContext) forGenres() PublicationProviderTagContext {
-	if context.Recording != nil && !matchingDirectRecordingMarker(context.Recording.FieldEvidence) {
+	if context.Recording != nil && !storedRecordingMarker(context.Recording.FieldEvidence) {
 		context.Recording = nil
 	}
 	return context

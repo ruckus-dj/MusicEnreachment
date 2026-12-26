@@ -28,6 +28,7 @@ const (
 	requestRecordingSearch
 	requestArtistReleaseBrowse
 	requestGroupReleaseBrowse
+	requestReleaseRecordingBrowse
 	requestGenrePage
 	requestConnectivity
 )
@@ -50,6 +51,8 @@ func (k requestKind) label() string {
 		return "artist_release_browse"
 	case requestGroupReleaseBrowse:
 		return "release_group_browse"
+	case requestReleaseRecordingBrowse:
+		return "release_recording_browse"
 	case requestGenrePage:
 		return "genre_page"
 	case requestConnectivity:

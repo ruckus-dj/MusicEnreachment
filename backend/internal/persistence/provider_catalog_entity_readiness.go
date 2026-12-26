@@ -33,14 +33,40 @@ const directReleaseTracksSQL = `complete
 	AND field_evidence->'media'=field_evidence->'__tracks'
 	AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'`
 
-// catalogEntityReady reads only the directly accepted, versioned projection.
+// Guard numeric casts with CASE so malformed JSON cannot abort a catalog read.
+// Subtract only after bounding both operands, as in validRecordingBrowse.
+const browseRecordingMarkerSQL = `(
+	SELECT CASE WHEN jsonb_typeof(marker) = 'object'
+		AND jsonb_typeof(marker->'authority') = 'number' AND marker->>'authority' = '3'
+		AND jsonb_typeof(marker->'fetch_order') = 'number'
+		AND marker->>'fetch_order' ~ '^[1-9][0-9]*$'
+		AND marker->'fetch_order' <= '9223372036854775807'::jsonb
+		AND jsonb_typeof(page) = 'object'
+		AND jsonb_typeof(page->'release_id') = 'string'
+		AND page->>'release_id' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+		AND page->>'release_id' <> '00000000-0000-0000-0000-000000000000'
+		AND jsonb_typeof(page->'offset') = 'number' AND page->>'offset' ~ '^[0-9]+$'
+		AND page->'offset' <= '9223372036854775807'::jsonb
+		AND jsonb_typeof(page->'index') = 'number' AND page->>'index' ~ '^[0-9]+$'
+		AND page->'index' < '100'::jsonb
+		AND jsonb_typeof(page->'count') = 'number' AND page->>'count' ~ '^[1-9][0-9]*$'
+		AND page->'count' <= '9223372036854775807'::jsonb
+	THEN (page->>'index')::bigint < (page->>'count')::bigint - (page->>'offset')::bigint
+	ELSE false END
+	FROM (VALUES (field_evidence->'` + RecordingBrowseEvidence + `',
+		field_evidence->'` + RecordingBrowseEvidence + `'->'browse')) AS proof(marker,page)
+)`
+
+const storedRecordingMarkerSQL = "(" + directRecordingMarkerSQL + " OR " + browseRecordingMarkerSQL + ")"
+
+// catalogEntityReady reads only the accepted, versioned projection.
 func catalogEntityReady(ctx context.Context, db bun.IDB, sourceID uuid.UUID, kind, mbid string) (bool, error) {
 	var ready bool
 	err := db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM provider_source_entity
 		WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision>0
 		AND ((entity_kind='release' AND `+directReleaseTracksSQL+`)
-		  OR (entity_kind='recording' AND `+directRecordingMarkerSQL+`))
+		  OR (entity_kind='recording' AND `+storedRecordingMarkerSQL+`))
 	)`, sourceID, kind, mbid).Scan(ctx, &ready)
 	return ready, err
 }

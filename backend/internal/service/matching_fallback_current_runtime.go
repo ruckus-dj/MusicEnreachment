@@ -85,10 +85,38 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	}
 	observed, err := repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	var missing persistence.CurrentFallbackInputMissing
+	// The final cursor revisits earlier stages. A complete browse can expose
+	// another stage; a partial one leaves the same stage for direct lookups.
+	lastBrowse := -1
+	for errors.As(err, &missing) && observed.Revision == delivery.Revision && missing.StageIndex > lastBrowse {
+		releases := mbcatalog.RecordingBrowseReleases(missing.Layouts, missing.Unqueued)
+		if delivery.Claim.RecordingDeadline.IsZero() {
+			missing.Browse = len(releases) != 0
+			break
+		}
+		if len(missing.Unqueued) == 0 || len(releases) == 0 && lastBrowse >= 0 {
+			break
+		}
+		lastBrowse = missing.StageIndex
+		source := observed.Target.Projection.Source
+		scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, missing.Unqueued)
+		if err != nil {
+			if errors.Is(err, ErrMatchingAcquisitionRecordingCardsUnavailable) {
+				err = persistence.CurrentFallbackProviderFailure{Recording: true}
+			} else if errors.Is(err, mbcatalog.ErrSourceChanged) {
+				err = persistence.ErrCurrentFallbackScopeChanged
+			}
+			break
+		}
+		observed, err = repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
+	}
 	var changed bool
 	switch {
 	case err == nil:
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
+	case missing.Browse:
+		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, nil)
 	case errors.As(err, &missing):
 		operations, prepareErr := mbcatalog.PrepareHydration(ctx, acquisition.providers, missing.Releases, missing.Recordings)
 		if prepareErr != nil {

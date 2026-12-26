@@ -249,6 +249,24 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
 			return err
 		}
+		if len(missing.Recordings) > 0 && owner.operation.StartedAt != nil && route.Phase == MatchingAcquisitionCurrentFallbackWait {
+			changed, err = owner.failRequiredRecordingOutage(ctx, tx, client, route.GroupID, source.ID,
+				missing.Recordings, &missing.StageIndex, owner.operation.StartedAt.Add(matchingRecordingHydrationTimeout))
+			if changed || err != nil {
+				return err
+			}
+		}
+		if missing.Browse {
+			if owner.jobQueue != MatchingLocalQueue || len(missing.Recordings) < 2 || len(children) != 0 {
+				return errors.New("invalid fallback recording browse transition")
+			}
+			if owner.operation.StartedAt == nil || time.Since(*owner.operation.StartedAt) >= matchingRecordingHydrationTimeout {
+				return CurrentFallbackProviderFailure{Recording: true}
+			}
+			err = recordingBrowseTransition(ctx, tx, client, owner, source)
+			changed = err == nil
+			return err
+		}
 		if missing.Search && selection.ArtistJobID != 0 && selection.StageIndex != nil && *selection.StageIndex == missing.StageIndex {
 			if plan.Stages[missing.StageIndex].Kind != policy.ArtistCatalogStage || selection.ArtistTarget != target.Witness.TargetSHA256 ||
 				selection.ArtistOperationAttempt != delivery.Attempt {

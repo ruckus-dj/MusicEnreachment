@@ -185,9 +185,9 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		}
 		normalizedTrack, normalizedPresent := acceptedNormalizedTrackRecord(releaseFields["normalized_tracks"], track.Medium, track.Position, assignment.RecordingKey)
 		recordingEntity, _ := findProjectionEntity(snapshot.ProjectionEntities, "recording", assignment.RecordingKey)
-		directRecording := recordingEntity != nil && matchingDirectRecordingMarker(recordingEntity.FieldEvidence)
-		if !directRecording {
-			// Only a directly observed recording projection may supply shared
+		storedRecording := recordingEntity != nil && storedRecordingMarker(recordingEntity.FieldEvidence)
+		if !storedRecording {
+			// Only a separately observed recording projection may supply shared
 			// recording title or credits. Rank alone does not identify provenance,
 			// and a pre-upgrade release cache may still hold an unmarked merged
 			// projection; it must never mint provider-wide values for a new apply.
@@ -204,7 +204,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 			}
 		}
 
-		// Shared recording evidence comes only from a direct observation. A
+		// Shared recording evidence comes only from an independent observation. A
 		// release-nested recording is position-scoped and must never mint a
 		// provider-wide recording title or credit set.
 		recordingTitle := ""

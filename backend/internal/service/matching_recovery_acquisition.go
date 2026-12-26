@@ -51,6 +51,7 @@ func (a *MatchingAcquisitionService) routeRecovery(ctx context.Context, snapshot
 		return false, err
 	}
 	provider := fetch.musicBrainzCatalog(scope)
+	provider.Transport = catalogTransport{service: fetch, recovery: true}
 	provider.Initial = &mbcatalog.InitialSearch{Key: intent.InitialProviderInputs[0].CacheKey, Payload: initial}
 	candidates, err := provider.Candidates(ctx, members, domain.Default)
 	if err != nil {

@@ -439,33 +439,52 @@ func setNormalizedReleaseTracks(
 	return fmt.Errorf("normalized MusicBrainz release entity is missing")
 }
 
-// normalizeRecording records a recording projection. Only a direct
-// /ws/2/recording/{id} observation may publish the provider-wide identity
-// details or an accepted recording source projection. Embedded and search
-// recordings contribute an identity row and identity-only artist rows.
+func normalizeBrowsedRecording(item musicbrainz.BrowsedRecording) (persistence.ProviderGraph, error) {
+	var graph persistence.ProviderGraph
+	proof := &catalogdb.RecordingBrowseEvidence{
+		ReleaseID: item.ReleaseID, Offset: item.Offset, Index: item.Index, Count: item.Count,
+	}
+	err := normalizeRecordingCard(item.Raw, &graph, 3, true, proof)
+	return graph, err
+}
+
+// Embedded and search recordings contribute only identities. Browse cards
+// enter through normalizeBrowsedRecording with their own evidence.
 func normalizeRecording(data json.RawMessage, graph *persistence.ProviderGraph, authority int, direct bool) error {
+	return normalizeRecordingCard(data, graph, authority, direct, nil)
+}
+
+func normalizeRecordingCard(data json.RawMessage, graph *persistence.ProviderGraph, authority int, card bool, proof *catalogdb.RecordingBrowseEvidence) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("decode MusicBrainz recording: %w", err)
 	}
 	id, title := stringField(raw, "id"), stringField(raw, "title")
-	if !validMBIDString(id) || (direct && title == "") {
+	if !validMBIDString(id) || (card && title == "") {
 		return fmt.Errorf("MusicBrainz recording is missing a valid id or title")
 	}
 	recording := persistence.ProviderRecording{
 		ID:          uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:recording:"+strings.ToLower(id))),
 		ProviderKey: strings.ToLower(id),
 	}
-	if direct {
+	if card {
 		recording.Title = title
 		recording.RawSource = cloneJSON(data)
+		if proof != nil {
+			delete(raw, "releases")
+		}
 		if err := appendSourceEntity(graph, "recording", id, title, raw, authority, false); err != nil {
 			return err
 		}
 		for i := range graph.Entities {
 			entity := &graph.Entities[i]
 			if entity.Kind == "recording" && entity.ProviderKey == recording.ProviderKey {
-				entity.FieldEvidence[persistence.DirectRecordingLookupEvidence] = catalogdb.FieldEvidence{Authority: authority}
+				marker := persistence.DirectRecordingLookupEvidence
+				if proof != nil {
+					marker = persistence.RecordingBrowseEvidence
+					entity.RawSource = cloneJSON(data)
+				}
+				entity.FieldEvidence[marker] = catalogdb.FieldEvidence{Authority: authority, Browse: proof}
 				break
 			}
 		}

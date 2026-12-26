@@ -830,7 +830,9 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 		if phase.Phase == MatchingAcquisitionArtistCardLookup && !canonicalArtistSearch {
 			return fmt.Errorf("advance matching acquisition: artist card requires canonical artist admission")
 		}
+		var recordingDeadline time.Time
 		if recordingHydration {
+			recordingDeadline = claim.artistRecordingDeadline(time.Now())
 			if err := validateArtistRecordingHydrationAdmission(ctx, tx, operationID, previous, phase, provenance, sourceFence, children); err != nil {
 				return err
 			}
@@ -884,16 +886,20 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 				return fmt.Errorf("advance matching acquisition: register provider child: %w", err)
 			}
 		}
-		if recordingHydration && len(children) > 0 {
+		if recordingHydration && (len(children) > 0 || !claim.RecordingDeadline.IsZero()) {
 			var output map[string]json.RawMessage
 			if err := json.Unmarshal(phase.Output, &output); err != nil {
 				return fmt.Errorf("advance matching acquisition: decode required recording wait: %w", err)
 			}
-			deadline, err := scheduleMatchingRecordingHydrationDeadline(ctx, tx, client, operationID, attempt, time.Now())
-			if err != nil {
-				return err
+			if len(children) > 0 {
+				if !time.Now().Before(recordingDeadline) {
+					return ErrMatchingRecordingCardsUnavailable
+				}
+				if err := scheduleMatchingRecordingHydrationDeadline(ctx, tx, client, operationID, attempt, recordingDeadline); err != nil {
+					return err
+				}
 			}
-			output["recording_hydration_deadline"], err = json.Marshal(deadline)
+			output["recording_hydration_deadline"], err = json.Marshal(recordingDeadline)
 			if err != nil {
 				return fmt.Errorf("advance matching acquisition: encode required recording deadline: %w", err)
 			}
@@ -923,6 +929,7 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 			return fmt.Errorf("advance matching acquisition: parent delivery is no longer registered")
 		}
 		runState, operationStage := "waiting_provider", "waiting_provider"
+		var readyJobID *int64
 		switch phase.Phase {
 		case "artist_release_headers", MatchingAcquisitionArtistRecordingHydration:
 			if len(children) == 0 {
@@ -936,16 +943,26 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 				if _, err := artistSearchWrite(tx, artistSearchRunChildMutation, `INSERT INTO matching_delivery(run_id, river_job_id, operation_attempt) VALUES (?, ?, ?)`, operationID, inserted.Job.ID, attempt).Exec(ctx); err != nil {
 					return fmt.Errorf("advance matching acquisition: register ready %s wake: %w", phase.Phase, err)
 				}
+				if recordingHydration {
+					// Recovery must own the ready wake even before its first claim.
+					readyJobID = &inserted.Job.ID
+				}
 				runState, operationStage = "queued", "waiting_provider"
 			}
 		}
-		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state=?, active_river_job_id=NULL,
+		if _, err := artistSearchWrite(tx, artistSearchRunMutation, `UPDATE matching_run SET state=?,
+			current_river_job_id=COALESCE(?, current_river_job_id), active_river_job_id=NULL,
 			active_river_attempt=NULL, active_execution_epoch=NULL, updated_at=?
-			WHERE id=? AND execution_epoch=?`, runState, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
+			WHERE id=? AND execution_epoch=?`, runState, readyJobID, now, operationID, claim.ExecutionEpoch).Exec(ctx); err != nil {
 			return fmt.Errorf("advance matching acquisition: park matching run: %w", err)
 		}
 		operation.Stage, operation.UpdatedAt = operationStage, now
-		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()); err != nil {
+		update := tx.NewUpdate().Model(operation).Column("stage", "updated_at").WherePK()
+		if readyJobID != nil {
+			operation.RiverJobID = readyJobID
+			update.Column("river_job_id")
+		}
+		if _, err := execOperationUpdate(ctx, tx, update); err != nil {
 			return fmt.Errorf("advance matching acquisition: park parent operation: %w", err)
 		}
 		changed = true

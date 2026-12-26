@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/riverqueue/river"
@@ -24,18 +25,26 @@ func TestProviderCatalogEntityWorker(t *testing.T) {
 	}{
 		{name: "success"},
 		{name: "transient", err: transient},
+		{name: "paused", err: persistence.ErrCatalogDisabled},
 		{name: "invalid", err: service.ErrCatalogEntityInvalid},
 		{name: "stale", err: service.ErrCatalogEntityStale},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			args := persistence.MusicBrainzCatalogEntityArgs{MBID: "test"}
+			args := persistence.MusicBrainzCatalogEntityArgs{MBID: "test", RecordingIDs: []string{"a", "b"}}
 			worker := NewProviderCatalogEntityWorker(catalogEntityExecutorFunc(func(_ context.Context, got persistence.MusicBrainzCatalogEntityArgs) error {
-				if got != args {
+				if !reflect.DeepEqual(got, args) {
 					t.Fatalf("args = %+v, want %+v", got, args)
 				}
 				return tc.err
 			}))
 			err := worker.Work(context.Background(), &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args})
+			if errors.Is(tc.err, persistence.ErrCatalogDisabled) {
+				var snooze *river.JobSnoozeError
+				if !errors.As(err, &snooze) {
+					t.Fatalf("paused browse consumed an attempt: %v", err)
+				}
+				return
+			}
 			if !errors.Is(err, tc.err) {
 				t.Fatalf("error = %v, want %v", err, tc.err)
 			}

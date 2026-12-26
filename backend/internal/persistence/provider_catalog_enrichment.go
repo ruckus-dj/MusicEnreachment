@@ -159,11 +159,9 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 			WHERE l.group_mbid=? AND l.content_revision=? AND l.last_verified_at IS NOT NULL FOR SHARE OF l`,
 			source.ID, source.ConfigurationIdentity, intent.MBID, intent.Revision).Scan(ctx, &length, &valid)
 	case musicBrainzEnrichmentRelease:
-		err = tx.NewRaw(`SELECT CASE WHEN complete AND content_revision=? AND field_evidence->'__tracks'->>'authority'='3'
-   AND field_evidence->'normalized_tracks'=field_evidence->'__tracks' AND jsonb_typeof(fields->'normalized_tracks')='array'
+		err = tx.NewRaw(`SELECT CASE WHEN content_revision=? AND `+directReleaseTracksSQL+`
    THEN jsonb_array_length(fields->'normalized_tracks') ELSE 0 END,
-   COALESCE(complete AND content_revision=? AND field_evidence->'__tracks'->>'authority'='3'
-   AND field_evidence->'normalized_tracks'=field_evidence->'__tracks' AND jsonb_typeof(fields->'normalized_tracks')='array',false)
+   COALESCE(content_revision=? AND `+directReleaseTracksSQL+`,false)
    FROM provider_source_entity WHERE provider_source_id=? AND provider_id=? AND entity_kind='release' AND provider_key=? FOR SHARE`,
 			intent.Revision, intent.Revision, source.ID, source.ProviderID, intent.MBID.String()).Scan(ctx, &length, &valid)
 	}
@@ -191,7 +189,7 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	if current.Deliveries == nil {
 		current.Deliveries = make(map[string]int64)
 	}
-	inserted, repaired, err := repairCatalogEnrichmentDeliveries(ctx, tx, client, source, entityKind, current.Deliveries, limit-active)
+	inserted, repaired, err := repairCatalogEnrichmentDeliveries(ctx, tx, client, source, entityKind, current.Deliveries, active, limit)
 	if err != nil {
 		return 0, false, false, err
 	}
@@ -217,6 +215,59 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	}
 	offset := intent.Offset
 	awaitingTerminal := false
+	if intent.Kind == musicBrainzEnrichmentRelease && !current.Settled && intent.Offset == 0 && length > 1 {
+		var targets []string
+		err := tx.NewRaw(`SELECT DISTINCT track->>'recording_provider_key' AS id
+			FROM provider_source_entity e CROSS JOIN LATERAL jsonb_array_elements(e.fields->'normalized_tracks') track
+			WHERE e.provider_source_id=? AND e.entity_kind='release' AND e.provider_key=?
+			AND NOT EXISTS (SELECT 1 FROM provider_source_entity WHERE provider_source_id=e.provider_source_id
+				AND entity_kind='recording' AND provider_key=track->>'recording_provider_key'
+				AND content_revision>0 AND `+storedRecordingMarkerSQL+`)
+			ORDER BY id`, source.ID, intent.MBID.String()).Scan(ctx, &targets)
+		if err != nil {
+			return 0, false, false, err
+		}
+		if recordingBrowseSavesRequests(length, len(targets)) {
+			var pending []string
+			for _, id := range targets {
+				if !validCanonicalID(id) {
+					continue
+				}
+				args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: id}
+				job, final, err := activeCatalogEnrichmentJob(ctx, tx, args)
+				if err != nil {
+					return 0, false, false, err
+				}
+				if final {
+					return inserted, repaired, false, nil
+				}
+				if job != 0 {
+					current.Deliveries[id] = job
+				} else {
+					pending = append(pending, id)
+				}
+			}
+			browse := recordingBrowseSavesRequests(length, len(pending))
+			if browse && active+inserted >= limit {
+				// Keep the full layout eligible once the budget frees up.
+				items = nil
+			} else if browse {
+				args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity,
+					EntityKind: entityKind, MBID: intent.MBID.String(), RecordingIDs: pending}
+				job, enqueued, final, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
+				if err != nil || final {
+					return inserted, repaired, false, err
+				}
+				if enqueued {
+					inserted++
+				}
+				for _, id := range pending {
+					current.Deliveries[id] = job
+				}
+				offset, items = length, nil
+			}
+		}
+	}
 	for _, item := range items {
 		key := strings.ToLower(item.Key)
 		if !catalogEnrichmentMBID.MatchString(key) {
@@ -275,8 +326,8 @@ func activeCatalogEnrichmentJob(ctx context.Context, tx bun.Tx, args MusicBrainz
 	var final bool
 	err := tx.NewRaw(`SELECT id, state='running' AND attempt>=max_attempts
 		FROM river_job WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
-		AND args->>'entity_kind'=? AND args->>'mbid'=? AND state IN ('available','pending','running','retryable','scheduled')
-		ORDER BY id DESC LIMIT 1 FOR SHARE`, args.Kind(), MusicBrainzFetchQueue, args.SourceID.String(), args.ConfigurationIdentity, args.EntityKind, args.MBID).
+		AND args->>'entity_kind'=? AND (CASE WHEN args->'recording_ids' IS NULL THEN args->>'mbid'=? ELSE jsonb_exists(args->'recording_ids',?) END) AND state IN ('available','pending','running','retryable','scheduled')
+		ORDER BY id DESC LIMIT 1 FOR SHARE`, args.Kind(), MusicBrainzFetchQueue, args.SourceID.String(), args.ConfigurationIdentity, args.EntityKind, args.MBID, args.MBID).
 		Scan(ctx, &id, &final)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
@@ -284,13 +335,21 @@ func activeCatalogEnrichmentJob(ctx context.Context, tx bun.Tx, args MusicBrainz
 	return id, final, err
 }
 
-func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, entityKind string, deliveries map[string]int64, budget int) (int, bool, error) {
+func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, entityKind string, deliveries map[string]int64, active, limit int) (int, bool, error) {
 	inserted, changed := 0, false
 	for _, key := range slices.Sorted(maps.Keys(deliveries)) {
 		var state string
-		err := tx.NewRaw(`SELECT state FROM river_job WHERE id=?`, deliveries[key]).Scan(ctx, &state)
+		var finishedBrowse bool
+		err := tx.NewRaw(`SELECT state,jsonb_exists(args,'recording_ids')
+			AND NOT jsonb_exists(args,'manual') AND NOT jsonb_exists(args,'ttl')
+			AND (state='completed' OR (state='discarded' AND attempt>=max_attempts
+				AND COALESCE(errors[array_upper(errors,1)]->>'error','') NOT IN ('delivery:cancelled','delivery:deadline_exceeded')
+				AND NOT COALESCE(`+currentDeliveryOutputMatches+` AND metadata#>>'{output,delivery_reason}' IN ('cancelled','deadline_exceeded'),false)))
+			FROM river_job job WHERE id=?`, deliveries[key]).Scan(ctx, &state, &finishedBrowse)
 		switch {
-		case errors.Is(err, sql.ErrNoRows):
+		// A browse spends no direct retry budget. Transfer only
+		// unresolved obligations to independent jobs under the same limit.
+		case errors.Is(err, sql.ErrNoRows), err == nil && finishedBrowse:
 			ready, err := catalogEntityReady(ctx, tx, source.ID, entityKind, key)
 			if err != nil {
 				return 0, false, err
@@ -300,18 +359,41 @@ func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client Ri
 				changed = true
 				continue
 			}
-			if inserted >= budget {
-				continue
-			}
 			args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, EntityKind: entityKind, MBID: key}
-			id, enqueued, finalAttemptRunning, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
-			if err != nil {
-				return 0, false, err
+			var id int64
+			var final, enqueued bool
+			if finishedBrowse {
+				id, final, err = activeCatalogEnrichmentJob(ctx, tx, args)
+				if err != nil {
+					return 0, false, err
+				}
 			}
-			if finalAttemptRunning {
+			if id == 0 {
+				// Probe serially after exhausted browse retries. A provider outage
+				// must not immediately fill every free slot with direct requests.
+				if active+inserted >= limit || state == "discarded" && active+inserted > 0 {
+					continue
+				}
+				id, enqueued, final, err = enqueueCatalogEnrichmentTx(ctx, tx, client, args)
+				if err != nil {
+					return 0, false, err
+				}
+			}
+			if final {
 				// Do not consume a lost obligation by adopting somebody
 				// else's already-running final attempt.
 				continue
+			}
+			if finishedBrowse {
+				// Releases sharing this browse must share the direct retry budget
+				// even if the new job finishes before the next dispatch.
+				if _, err := tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment
+					SET outstanding_deliveries=jsonb_set(outstanding_deliveries,ARRAY[?::text],to_jsonb(?::bigint))
+					WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind='release'
+					AND outstanding_deliveries <> '{}'::jsonb AND outstanding_deliveries ->> (?::text) = ?::text`,
+					key, id, source.ID, source.ConfigurationIdentity, key, deliveries[key]); err != nil {
+					return 0, false, err
+				}
 			}
 			deliveries[key] = id
 			if enqueued {

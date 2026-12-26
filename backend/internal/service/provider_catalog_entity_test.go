@@ -9,6 +9,21 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func TestRecordingProbeAllowed(t *testing.T) {
+	for _, code := range []string{"network_failure", "http_status", "cancelled", "http_deadline", "admission_deadline", ""} {
+		for _, status := range []int{0, 400, 401, 403, 404, 408, 429, 500, 501, 502, 503, 504} {
+			want := code == "network_failure" && status == 0
+			switch status {
+			case 500, 502, 503, 504:
+				want = code == "http_status"
+			}
+			if recordingProbeAllowed(code, status) != want {
+				t.Fatalf("probe eligibility for %q HTTP %d: want %t", code, status, want)
+			}
+		}
+	}
+}
+
 func TestExecuteCatalogEntityRejectsInvalidBeforeDependencies(t *testing.T) {
 	valid := persistence.MusicBrainzCatalogEntityArgs{
 		SourceID: uuid.New(), ConfigurationIdentity: "identity", EntityKind: "release",

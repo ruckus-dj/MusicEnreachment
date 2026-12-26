@@ -329,7 +329,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		}
 		positionValues.MediumTitle, positionValues.MediumFormat = acceptedReleaseMediumValues(releaseProjection["media"], releaseFieldEvidence, medium, trackAuthority, trackFetchOrder)
 		normalizedTrack, hasNormalized := acceptedNormalizedTrackRecord(releaseProjection["normalized_tracks"], medium, position, recordingKey)
-		direct := matchingDirectRecordingMarker(json.RawMessage(recordingEvidence))
+		hasCard := storedRecordingMarker(json.RawMessage(recordingEvidence))
 		ownTitle := acceptedTrackTitle(json.RawMessage(releaseFields), medium, position, recordingKey)
 		var embeddedTitle string
 		var embeddedCredits []acceptedArtistCredit
@@ -347,7 +347,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 				}
 			}
 		}
-		if !direct {
+		if !hasCard {
 			recordingTitle, recordingEvidence = "", ""
 		}
 		trackTitle := ownTitle
@@ -373,7 +373,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		if err != nil {
 			return nil, err
 		}
-		if !direct {
+		if !hasCard {
 			recordingCredits = nil
 		}
 		if recordingCreated {
@@ -396,7 +396,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 		trackCreditOverride := ownCredits != nil
 		switch {
 		case credits != nil:
-		case direct && recordingCredits != nil:
+		case hasCard && recordingCredits != nil:
 			credits = recordingCredits
 			trackCreditOverride = false
 		case embeddedCreditsPresent:

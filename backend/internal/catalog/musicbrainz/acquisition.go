@@ -22,6 +22,7 @@ const (
 	Park
 	Recover
 	StartHydration
+	RouteRecordingBrowse
 )
 
 // AcquisitionStep describes one atomic transition. Only delivery owns the claim
@@ -40,6 +41,7 @@ type Acquisition struct {
 	Operations       OperationPreparer
 	Canonical        CanonicalReader
 	Recordings       RecordingCardsReader
+	BrowseRecordings func(context.Context, persistence.MatchingCanonicalScope, []string, []string) error
 	Read             func(context.Context, uuid.UUID, uuid.UUID) (*persistence.MatchingArtistResponse, error)
 	Capture          func(context.Context, uuid.UUID, string) ([]persistence.MatchingAcquisitionCapturedMember, error)
 	RetrievalCapture func(context.Context, persistence.MatchingAcquisitionSnapshot, uuid.UUID) ([]persistence.MatchingAcquisitionCapturedMember, error)

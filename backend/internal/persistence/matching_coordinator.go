@@ -210,9 +210,11 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			return fmt.Errorf("retry matching evaluation: current delivery ownership is missing or changed")
 		}
 		jobID := *locked.RiverJobID
-		var state string
-		err = tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind='matching_evaluation_v1'
-			AND queue=? AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`, jobID, MatchingLocalQueue, id.String()).Scan(ctx, &state)
+		var state, queue string
+		err = tx.NewRaw(`SELECT state, queue FROM river_job WHERE id=? AND kind='matching_evaluation_v1'
+			AND (queue=? OR (queue=? AND EXISTS (SELECT 1 FROM matching_acquisition WHERE run_id=? AND current_phase=?)))
+			AND args=jsonb_build_object('operation_id', ?::text) FOR UPDATE`, jobID, MatchingLocalQueue, MusicBrainzFetchQueue,
+			id, MatchingAcquisitionReleaseHydration, id.String()).Scan(ctx, &state, &queue)
 		missing := errors.Is(err, sql.ErrNoRows)
 		if err != nil && !missing {
 			return fmt.Errorf("retry matching evaluation: lock original River job: %w", err)
@@ -220,7 +222,6 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		if !missing && state != "completed" && state != "discarded" && state != "cancelled" {
 			return fmt.Errorf("retry matching evaluation: original River delivery is not terminal")
 		}
-		var result sql.Result
 		if missing {
 			// A mismatched live row is not a missing delivery. The immutable
 			// registration is enough to replace an actually pruned row.
@@ -231,6 +232,11 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			if present {
 				return fmt.Errorf("retry matching evaluation: current River delivery has a different owner")
 			}
+		}
+		// Explicit retry starts locally. Keep the browse probe and deadline on the failed attempt.
+		replace := missing || queue == MusicBrainzFetchQueue
+		var result sql.Result
+		if replace {
 			result, err = artistSearchWrite(tx, artistSearchRunChildMutation, `UPDATE matching_delivery SET consumed_at=COALESCE(consumed_at,now())
 				WHERE run_id=? AND river_job_id=? AND operation_attempt=?`, id, jobID, locked.Attempt).Exec(ctx)
 		} else {
@@ -249,10 +255,10 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 		if err := repository.retryMatchingArtistHeaders(ctx, tx, client, id); err != nil {
 			return err
 		}
-		if missing {
+		if replace {
 			inserted, err := client.InsertTx(ctx, tx.Tx, MatchingEvaluationWakeArgs{OperationID: id}, nil)
 			if err != nil {
-				return fmt.Errorf("retry matching evaluation: replace missing River job: %w", err)
+				return fmt.Errorf("retry matching evaluation: replace River job: %w", err)
 			}
 			if inserted == nil || inserted.Job == nil || inserted.Job.ID < 1 || inserted.Job.ID == jobID {
 				return fmt.Errorf("retry matching evaluation: River returned an invalid replacement")

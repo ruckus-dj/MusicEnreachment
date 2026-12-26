@@ -955,6 +955,8 @@ CREATE TABLE public.matching_delivery (
     operation_attempt integer NOT NULL,
     claimed_execution_epoch bigint,
     claimed_attempted_at timestamp with time zone,
+    recording_probe_mbid uuid,
+    recording_probe_accepted boolean DEFAULT false NOT NULL,
     CONSTRAINT matching_delivery_attempt_positive CHECK ((operation_attempt > 0)),
     CONSTRAINT matching_delivery_check CHECK (((claimed_attempted_at IS NULL) OR (claimed_execution_epoch IS NOT NULL))),
     CONSTRAINT matching_delivery_claimed_execution_epoch_check CHECK ((claimed_execution_epoch > 0))

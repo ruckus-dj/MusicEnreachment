@@ -31,7 +31,18 @@ func (worker *ProviderCatalogEntityWorker) Work(ctx context.Context, job *river.
 	if worker == nil || worker.fetch == nil || job == nil {
 		return errors.New("catalog entity worker is not configured")
 	}
+	if job.Args.Manual && len(job.Args.RecordingIDs) != 0 && job.JobRow != nil {
+		bounded, cancel := context.WithDeadline(ctx, persistence.ManualRecordingDeadline(job.CreatedAt))
+		defer cancel()
+		if bounded.Err() != nil {
+			return river.JobCancel(bounded.Err())
+		}
+		ctx = bounded
+	}
 	err := worker.fetch.ExecuteCatalogEntity(ctx, job.Args)
+	if len(job.Args.RecordingIDs) > 0 && errors.Is(err, persistence.ErrCatalogDisabled) {
+		return snoozeDelivery(time.Second, err)
+	}
 	if errors.Is(err, service.ErrCatalogEntityInvalid) || errors.Is(err, service.ErrCatalogEntityStale) {
 		return river.JobCancel(err)
 	}

@@ -260,7 +260,7 @@ func (repository *ProviderCacheRepository) GetCachedResponse(ctx context.Context
 	if sourceID != officialAcoustIDSourceID() {
 		response := new(ProviderCachedResponse)
 		err := repository.db.NewRaw(`SELECT provider_source_id, provider_id, cache_key, payload, fetched_at, revision, generation, fetch_order
-			FROM provider_response_cache WHERE provider_source_id = ? AND cache_key = ?`, sourceID, cacheKey).Scan(ctx, response)
+			FROM provider_response_cache WHERE provider_source_id = ? AND cache_key = ? AND (cache_key NOT LIKE 'recording-lookup:%' OR accepted_generation IS NOT NULL)`, sourceID, cacheKey).Scan(ctx, response)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -673,7 +673,15 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			return fmt.Errorf("apply successful provider response: MusicBrainz discovery is request-owned")
 		}
 		var directEntity *ProviderSourceEntity
-		if providerCode == "musicbrainz" {
+		if response.Browse != nil {
+			if !musicBrainzSource || kind != "recording" {
+				return musicbrainz.ErrInvalidResponse
+			}
+			if err := validateRecordingBrowse(ctx, tx, source, response); err != nil {
+				return err
+			}
+			directEntity = &response.Graph.Entities[0]
+		} else if providerCode == "musicbrainz" {
 			for _, kind := range []string{"artist", "release", "recording"} {
 				if key, ok := strings.CutPrefix(ticket.CacheKey, kind+"-lookup:"); ok {
 					id, err := uuid.Parse(key)
@@ -715,9 +723,9 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 					}
 				}
 			}
-		}
-		if err := validateDirectRecordingObservation(response, providerCode, deliveryKind); err != nil {
-			return err
+			if err := validateDirectRecordingObservation(response, providerCode, deliveryKind); err != nil {
+				return err
+			}
 		}
 		var currentGeneration, currentFetchOrder int64
 		var acceptedGeneration sql.NullInt64
@@ -761,11 +769,26 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		equal := !replayed && directEntity != nil && !decision.Changed
-		if equal && len(cachedPayload) == 0 {
+		reuse := equal
+		if equal && kind == "recording" {
+			var err error
+			reuse, err = reusableRecordingProof(ctx, tx, ticket, mbid, response.Browse != nil)
+			if err != nil {
+				return err
+			}
+		}
+		if reuse && response.Browse == nil && len(cachedPayload) == 0 {
 			return fmt.Errorf("apply successful provider response: equal content has no accepted payload")
 		}
 		if !replayed {
-			claimErr := claimProviderSuccess(ctx, tx, response, wireHash[:], equal, directEntity != nil)
+			var claimErr error
+			if response.Browse != nil {
+				if err := claimRecordingBrowse(ctx, tx, ticket, reuse); err != nil {
+					return err
+				}
+			} else {
+				claimErr = claimProviderSuccess(ctx, tx, response, wireHash[:], reuse, directEntity != nil)
+			}
 			if errors.Is(claimErr, errProviderReservationSettled) {
 				// A concurrent identical delivery may have won after our read.
 				// Reuse its accepted content, never the losing wire payload.
@@ -792,12 +815,22 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 					// all share this lookup key and its pre-response observation.
 					cards.markChanged(kind, mbid)
 				}
-				if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil, &cards); err != nil {
-					return err
+				if response.Browse == nil {
+					if err := reconcileMusicBrainzLookupIssueOnSuccess(ctx, tx, ticket, directEntity != nil, &cards); err != nil {
+						return err
+					}
 				}
 			}
 		}
-		if replayed || equal {
+		if probe := response.RecordingProbe; probe != nil {
+			if replayed || response.Browse != nil || !musicBrainzSource || kind != "recording" || directEntity == nil {
+				return errMatchingClaimLost
+			}
+			if err := probe.accept(ctx, tx, ticket, mbid); err != nil {
+				return err
+			}
+		}
+		if replayed || reuse && response.Browse == nil {
 			response.Payload = cachedPayload
 			response.Revision = cachedRevision.String
 		}
@@ -828,7 +861,7 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		var accepted acceptedProviderSourceChanges
-		if !replayed && !equal {
+		if !replayed && !reuse {
 			if directEntity != nil && decision.PreviousRevision == 0 {
 				// Discovery-only fields are not a direct-lookup baseline.
 				var wakes providerLibraryChanges
@@ -901,9 +934,8 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				if _, ok := accepted.TracksReleaseKeys[directEntity.ProviderKey]; ok || equal {
 					var directTracks bool
 					var revision int64
-					if err := tx.NewRaw(`SELECT COALESCE(complete AND field_evidence->'__tracks'->>'authority'='3'
-						AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'
-						AND (? OR (field_evidence->'__tracks'->>'fetch_order')::bigint=?),false),
+					if err := tx.NewRaw(`SELECT COALESCE(`+directReleaseTracksSQL+`
+						AND (? OR field_evidence#>>'{__tracks,fetch_order}'=?::text),false),
 						content_revision
 						FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
 						equal, ticket.FetchOrder, ticket.ProviderSourceID, directEntity.ProviderKey).Scan(ctx, &directTracks, &revision); err != nil {
@@ -1037,7 +1069,7 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 	if err != nil {
 		return nil, err
 	}
-	if direct && musicBrainzSource {
+	if direct && musicBrainzSource && response.Browse == nil {
 		slog.DebugContext(ctx, "musicbrainz direct write completed", "kind", kind, "mbid", mbid, "transaction_duration_ms", time.Since(started).Milliseconds())
 	}
 	return acceptedPayload, nil
@@ -1105,6 +1137,9 @@ func validateDirectRecordingObservation(response ProviderSuccessfulResponse, pro
 	invalid := errors.New("apply successful provider response: recording evidence requires its direct lookup")
 	directKey := ""
 	for _, entity := range response.Graph.Entities {
+		if _, browse := entity.FieldEvidence[RecordingBrowseEvidence]; browse {
+			return invalid
+		}
 		marker, marked := entity.FieldEvidence[DirectRecordingLookupEvidence]
 		if entity.Kind != "recording" && !marked {
 			continue
@@ -1275,9 +1310,15 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 		if err := json.Unmarshal([]byte(currentEvidence), &storedEvidence); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
-		direct, marked := entity.FieldEvidence[DirectRecordingLookupEvidence]
-		if marked {
-			storedEvidence[DirectRecordingLookupEvidence] = catalogdb.FieldEvidence{Authority: direct.Authority, FetchOrder: ticket.FetchOrder}
+		if entity.Kind == "recording" {
+			delete(storedEvidence, DirectRecordingLookupEvidence)
+			delete(storedEvidence, RecordingBrowseEvidence)
+			for _, key := range []string{DirectRecordingLookupEvidence, RecordingBrowseEvidence} {
+				if marker, ok := entity.FieldEvidence[key]; ok {
+					marker.FetchOrder = ticket.FetchOrder
+					storedEvidence[key] = marker
+				}
+			}
 		}
 		incomingFields := map[string]json.RawMessage{}
 		if err := json.Unmarshal(json.RawMessage(fields), &incomingFields); err != nil {

@@ -178,4 +178,33 @@ func TestMatchingRuntimeRecoversEarlyLostDeliveryAtomicallyPostgreSQL(t *testing
 		retried.Attempt != before.Attempt+1 || !reflect.DeepEqual(retried.InputSnapshot, before.InputSnapshot) {
 		t.Fatalf("explicit retry did not replace the pruned job without changing its intent: %+v %v", retried, err)
 	}
+
+	// A terminal Artist browse still has a River row and an attempt-scoped probe.
+	currentJobID = *retried.RiverJobID
+	setTerminalDelivery(persistence.MusicBrainzFetchQueue, fmt.Sprintf(`{"operation_id":%q}`, f.runID))
+	if _, err := f.db.NewRaw(`UPDATE matching_acquisition SET current_phase=? WHERE run_id=?;
+		UPDATE operation SET stage='artist_recording_browse' WHERE id=?;
+		UPDATE matching_delivery SET recording_probe_mbid=run_id,registered_at=now()-interval '1 day'
+		WHERE run_id=? AND river_job_id=?`, persistence.MatchingAcquisitionReleaseHydration,
+		f.runID, f.runID, f.runID, currentJobID).Exec(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(f.ctx, client, currentJobID); err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.repository.RetryMatchingEvaluationOperationAndEnqueue(f.ctx, f.runID, client,
+		persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil)
+	if err != nil || next == nil || next.RiverJobID == nil || next.Attempt != retried.Attempt+1 {
+		t.Fatalf("retry terminal browse: %+v %v", next, err)
+	}
+	var fresh bool
+	if err := f.db.NewRaw(`SELECT prior.operation_attempt=? AND prior.consumed_at IS NOT NULL AND prior.recording_probe_mbid=prior.run_id
+		AND d.operation_attempt=? AND d.consumed_at IS NULL AND d.recording_probe_mbid IS NULL
+		AND d.registered_at>prior.registered_at AND j.queue=?
+		FROM matching_delivery prior JOIN matching_delivery d ON d.run_id=prior.run_id
+		JOIN river_job j ON j.id=d.river_job_id
+		WHERE prior.run_id=? AND prior.river_job_id=? AND d.river_job_id=?`,
+		retried.Attempt, next.Attempt, persistence.MatchingLocalQueue, f.runID, currentJobID, *next.RiverJobID).Scan(f.ctx, &fresh); err != nil || !fresh {
+		t.Fatalf("browse retry did not preserve the old registration and start locally: fresh=%v err=%v", fresh, err)
+	}
 }

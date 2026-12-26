@@ -794,8 +794,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	}
 	retryReason := musicbrainz.UnavailableReason(err)
 	// Only direct lookups have fenced recovery when River discards a delivery.
-	const maxLookupAttempts = 3
-	if ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(maxLookupAttempts, riverMaxAttempts) {
+	if ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(persistence.MusicBrainzLookupAttemptLimit, riverMaxAttempts) {
 		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
 			return err
 		}

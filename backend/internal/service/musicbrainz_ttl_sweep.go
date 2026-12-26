@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,32 +57,31 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	var due []string
 	for _, candidate := range candidates {
-		kind, limit := candidate.Kind+"_lookup", 0
-		if candidate.Kind == "artist_discography" {
-			kind, limit = "artist_discography", mbcatalog.ArtistDiscographyPageSize
+		if candidate.Kind == "recording" {
+			due = append(due, candidate.MBID)
 		}
-		operation, err := sweep.fetch.PrepareOperation(ctx, kind, candidate.MBID, 0, limit, false)
+	}
+	if len(due) > 1 {
+		scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+		layouts, _, err := sweep.fetch.cache.RecordingBrowseLayouts(ctx, scope, nil, due)
 		if err != nil {
-			return fmt.Errorf("prepare MusicBrainz TTL operation: %w", err)
+			return err
 		}
-		// PrepareOperation re-reads configuration; do not admit a candidate
-		// selected from a source that changed between the two reads.
-		if *operation.ProviderSourceID != source.ID || *operation.ProviderConfigurationIdentity != source.ConfigurationIdentity {
-			return errors.New("MusicBrainz configuration changed during TTL sweep")
-		}
-		var intent providerFetchIntent
-		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
-			return fmt.Errorf("decode MusicBrainz TTL intent: %w", err)
-		}
-		intent.TTLRefresh = true
-		operation.InputSnapshot, err = json.Marshal(intent)
+		due, err = mbcatalog.BrowseRecordingTargets(ctx, layouts, due, func(ctx context.Context, id string, _, targets []string) ([]string, error) {
+			return targets, sweep.fetch.cache.EnqueueDueRecordingBrowse(ctx, sweep.river, scope, id, targets)
+		})
 		if err != nil {
-			return fmt.Errorf("encode MusicBrainz TTL intent: %w", err)
+			return err
 		}
-		args := ProviderFetchOperationArgs{OperationID: operation.ID, Discography: intent.Discography}
-		if _, err := sweep.repository.AdmitMusicBrainzTTL(ctx, operation, sweep.river, MusicBrainzTTLBackgroundArgs(args), ttl, now, 4); err != nil {
-			return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
+	}
+	for _, candidate := range candidates {
+		if candidate.Kind == "recording" && !slices.Contains(due, candidate.MBID) {
+			continue
+		}
+		if err := sweep.admit(ctx, source, candidate, ttl, now); err != nil {
+			return err
 		}
 	}
 	cutoff := now.Add(-ttl)
@@ -89,4 +89,34 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 		return err
 	}
 	return sweep.fetch.cache.EnqueueDueGroups(ctx, sweep.river, source.ID, source.ConfigurationIdentity, now, cutoff)
+}
+
+func (sweep *MusicBrainzTTLSweep) admit(ctx context.Context, source persistence.AutomaticFallbackProviderSource, candidate persistence.MusicBrainzTTLCandidate, ttl time.Duration, now time.Time) error {
+	kind, limit := candidate.Kind+"_lookup", 0
+	if candidate.Kind == "artist_discography" {
+		kind, limit = "artist_discography", mbcatalog.ArtistDiscographyPageSize
+	}
+	operation, err := sweep.fetch.PrepareOperation(ctx, kind, candidate.MBID, 0, limit, false)
+	if err != nil {
+		return fmt.Errorf("prepare MusicBrainz TTL operation: %w", err)
+	}
+	// PrepareOperation re-reads configuration; do not admit a candidate
+	// selected from a source that changed between the two reads.
+	if *operation.ProviderSourceID != source.ID || *operation.ProviderConfigurationIdentity != source.ConfigurationIdentity {
+		return errors.New("MusicBrainz configuration changed during TTL sweep")
+	}
+	var intent providerFetchIntent
+	if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
+		return fmt.Errorf("decode MusicBrainz TTL intent: %w", err)
+	}
+	intent.TTLRefresh = true
+	operation.InputSnapshot, err = json.Marshal(intent)
+	if err != nil {
+		return fmt.Errorf("encode MusicBrainz TTL intent: %w", err)
+	}
+	args := ProviderFetchOperationArgs{OperationID: operation.ID, Discography: intent.Discography}
+	if _, err := sweep.repository.AdmitMusicBrainzTTL(ctx, operation, sweep.river, MusicBrainzTTLBackgroundArgs(args), ttl, now, 4); err != nil {
+		return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
+	}
+	return nil
 }

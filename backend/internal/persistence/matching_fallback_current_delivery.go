@@ -118,6 +118,7 @@ func observeCurrentFallbackDeliveryOwner(
 	}
 	owner, err := observeCurrentArtistRoute(ctx, tx, runID, currentArtistDispatch{
 		JobID: delivery.JobID, RiverAttempt: delivery.Claim.RiverAttempt, Attempt: delivery.Attempt, Claim: &delivery.Claim,
+		FallbackWake: route.Phase == MatchingAcquisitionCurrentFallbackWait && !delivery.Claim.RecordingDeadline.IsZero(),
 	}, kind)
 	if err != nil || owner == nil {
 		return owner, err

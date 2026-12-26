@@ -86,18 +86,20 @@ func readMatchingArtistRecordingCards(ctx context.Context, tx bun.IDB, scope Mat
 	}
 	type entityRow struct {
 		MatchingProjectionEntity
-		Revision  int64     `bun:"content_revision"`
-		Payload   []byte    `bun:"payload"`
-		FetchedAt time.Time `bun:"fetched_at"`
+		Revision  int64        `bun:"content_revision"`
+		Payload   []byte       `bun:"payload"`
+		FetchedAt sql.NullTime `bun:"fetched_at"`
+		CheckedAt sql.NullTime `bun:"last_successful_check_at"`
 	}
 	var rows []entityRow
 	if err := tx.NewRaw(`SELECT entity.entity_kind AS kind,entity.provider_key,entity.name,entity.fields,entity.field_evidence,
-			entity.raw_source,entity.authority,entity.fetch_order,entity.complete,entity.content_revision,cache.payload,cache.fetched_at
+			entity.raw_source,entity.authority,entity.fetch_order,entity.complete,entity.content_revision,
+			entity.last_successful_check_at,cache.payload,cache.fetched_at
 		FROM provider_source_entity entity
 		JOIN provider_source source ON source.id=entity.provider_source_id AND source.provider_id=entity.provider_id
 		JOIN provider ON provider.id=source.provider_id AND provider.code='musicbrainz'
 		JOIN app_setting config ON config.setting_name='musicbrainz_config_identity' AND config.setting_value=source.configuration_identity
-		JOIN provider_response_cache cache ON cache.provider_source_id=entity.provider_source_id AND cache.provider_id=entity.provider_id
+		LEFT JOIN provider_response_cache cache ON cache.provider_source_id=entity.provider_source_id AND cache.provider_id=entity.provider_id
 			AND cache.cache_key=('recording-lookup:' || entity.provider_key) AND cache.accepted_generation IS NOT NULL
 			AND cache.accepted_configuration_identity=source.configuration_identity AND cache.payload=entity.raw_source
 		WHERE entity.provider_source_id=? AND entity.provider_id=? AND entity.entity_kind='recording'
@@ -109,7 +111,19 @@ func readMatchingArtistRecordingCards(ctx context.Context, tx bun.IDB, scope Mat
 	present, artists := make(map[string]bool), make(map[string]bool)
 	cards.fetched = make(map[string]time.Time, len(rows))
 	for _, row := range rows {
-		if musicbrainz.ValidateLookupPayload("recording", row.ProviderKey, row.Payload) != nil {
+		var fetched time.Time
+		switch storedRecordingSource(row.FieldEvidence) {
+		case DirectRecordingLookupEvidence:
+			if !row.FetchedAt.Valid || musicbrainz.ValidateLookupPayload("recording", row.ProviderKey, row.Payload) != nil {
+				continue
+			}
+			fetched = row.FetchedAt.Time
+		case RecordingBrowseEvidence:
+			if !row.CheckedAt.Valid || !musicbrainz.ValidateBrowsedRecording(row.ProviderKey, row.RawSource) {
+				continue
+			}
+			fetched = row.CheckedAt.Time
+		default:
 			continue
 		}
 		fields, usable, err := canonicalMatchingDirectFields("recording", row.Name, row.Fields, row.FieldEvidence, row.Complete)
@@ -120,7 +134,7 @@ func readMatchingArtistRecordingCards(ctx context.Context, tx bun.IDB, scope Mat
 			continue
 		}
 		present[row.ProviderKey] = true
-		cards.fetched[row.ProviderKey] = row.FetchedAt
+		cards.fetched[row.ProviderKey] = fetched
 		cards.deps.Entities = append(cards.deps.Entities, MatchingCanonicalEntityRef{Kind: "recording", MBID: row.ProviderKey, ContentRevision: row.Revision})
 		cards.entities = append(cards.entities, row.MatchingProjectionEntity)
 		for _, key := range canonicalMatchingRecordingArtistKeys(fields) {
@@ -183,7 +197,7 @@ func (repository *ProviderCacheRepository) CanReuseRecordingLookupForMatching(ct
 	}
 	scope := MatchingCanonicalScope{ProviderSourceID: response.ProviderSourceID, ConfigurationIdentity: identity}
 	cards, err := readMatchingArtistRecordingCards(ctx, repository.db, scope, response.ProviderID, []string{id}, false)
-	return len(cards.missing) == 0, err
+	return len(cards.entities) == 1 && cards.entities[0].IsDirectRecording(), err
 }
 
 func validateArtistRecordingHydrationAdmission(ctx context.Context, tx bun.Tx, runID uuid.UUID, previous, phase MatchingAcquisitionPhase, provenance []matchingAcquisitionResponseProvenance, source matchingAcquisitionSourceFence, children []MatchingProviderRequest) error {

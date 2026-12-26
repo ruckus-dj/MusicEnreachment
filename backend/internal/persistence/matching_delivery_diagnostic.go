@@ -21,10 +21,10 @@ func writeMatchingFailureDiagnosticTx(ctx context.Context, tx bun.Tx, op *Operat
 	}
 	var checked int64
 	if err := tx.NewRaw(`SELECT id FROM river_job WHERE id=? AND state='running'
-		AND attempt=? AND attempted_at=? AND queue=?
+		AND attempt=? AND attempted_at=? AND (queue=? OR (queue=? AND kind='matching_evaluation_v1'))
 		AND kind IN ('matching_evaluation_v1','matching_artist_calculation_v1','matching_fallback_calculation_v1')
 		AND args=jsonb_build_object('operation_id', ?::text)`,
-		stamp.JobID, stamp.Attempt, stamp.AttemptedAt, MatchingLocalQueue, op.ID.String()).Scan(ctx, &checked); err != nil {
+		stamp.JobID, stamp.Attempt, stamp.AttemptedAt, MatchingLocalQueue, MusicBrainzFetchQueue, op.ID.String()).Scan(ctx, &checked); err != nil {
 		return fmt.Errorf("verify matching failure diagnostic execution: %w", err)
 	}
 	facts = facts.Safe()

@@ -21,3 +21,6 @@ func MusicBrainzFetchOpts(endpoint string, options *river.InsertOpts) *river.Ins
 	routed.Queue = MusicBrainzFetchQueue
 	return &routed
 }
+
+// MusicBrainzLookupAttemptLimit bounds transient failures on a direct lookup.
+const MusicBrainzLookupAttemptLimit = 3

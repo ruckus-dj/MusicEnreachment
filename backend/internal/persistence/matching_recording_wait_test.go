@@ -1,8 +1,11 @@
 package persistence
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestMatchingRecordingWaitState(t *testing.T) {
@@ -31,5 +34,30 @@ func TestMatchingRecordingWaitState(t *testing.T) {
 				t.Fatalf("readiness = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestArtistRecordingDeadlineSurvivesBrowseAndHandoff(t *testing.T) {
+	t.Parallel()
+	admitted := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	want := admitted.Add(30 * time.Minute)
+	claim := MatchingDeliveryClaim{RiverAttempt: 2}
+	claim.RecordingDeadline = claim.artistRecordingDeadline(admitted)
+	deadline := claim.artistRecordingDeadline(admitted.Add(20 * time.Minute))
+	output, err := json.Marshal(MatchingRecordingHydrationWaitManifest{RecordingHydrationDeadline: &deadline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	phase := currentArtistDeliveryPhase{Name: MatchingAcquisitionArtistRecordingHydration, Output: output}
+	wait, err := phase.calculationWait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := reconsiderCurrentArtistDelivery(uuid.Nil, currentArtistSelection{}, wait, want.Add(-time.Second), false)
+	if next.opts == nil || !next.opts.ScheduledAt.Equal(want) {
+		t.Fatalf("handoff wake = %+v, want %v", next.opts, want)
+	}
+	if next := reconsiderCurrentArtistDelivery(uuid.Nil, currentArtistSelection{}, wait, want, true); next.state != "failed" {
+		t.Fatalf("displaced calculation at deadline = %s, want failed", next.state)
 	}
 }

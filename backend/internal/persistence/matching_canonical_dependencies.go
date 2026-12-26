@@ -67,9 +67,9 @@ func canonicalKeyLess(a, b MatchingCanonicalKey) bool {
 }
 
 // canonicalMatchingDirectFields keeps only fields proven to originate in a
-// direct lookup. Empty arrays remain present; absent fields remain unknown.
+// top-level card. Empty arrays remain present; absent fields remain unknown.
 func canonicalMatchingDirectFields(kind, name string, fieldsJSON, evidenceJSON []byte, complete bool) (json.RawMessage, bool, error) {
-	if kind == "recording" && !matchingDirectRecordingMarker(evidenceJSON) {
+	if kind == "recording" && !storedRecordingMarker(evidenceJSON) {
 		return nil, false, nil
 	}
 	var fields map[string]json.RawMessage

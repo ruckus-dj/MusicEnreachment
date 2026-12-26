@@ -30,6 +30,7 @@ type currentArtistRoute struct {
 	cursor            currentMatchingCursor
 	incoming, owned   currentArtistRegistration
 	jobKind, jobState string
+	jobQueue          string
 	jobAttempt        int
 	jobStart          *time.Time
 	jobMissing        bool
@@ -55,8 +56,8 @@ func observeCurrentArtistRoute(
 		r.execution_epoch,r.active_river_job_id,r.active_river_attempt,r.active_execution_epoch,r.provider_wake_generation,
 		d.id,d.claimed_execution_epoch,d.claimed_attempted_at,
 		owned.id,owned.claimed_execution_epoch,owned.claimed_attempted_at,
-		j.id IS NULL,COALESCE(j.kind,''),COALESCE(j.state::text,''),COALESCE(j.attempt,0),j.attempted_at,
-		COALESCE(j.queue=? AND j.args=jsonb_build_object('operation_id',op.id::text),false)
+		j.id IS NULL,COALESCE(j.queue,''),COALESCE(j.kind,''),COALESCE(j.state::text,''),COALESCE(j.attempt,0),j.attempted_at,
+		COALESCE((j.queue=? OR (? AND j.queue=? AND j.id=r.current_river_job_id)) AND j.args=jsonb_build_object('operation_id',op.id::text),false)
 		FROM matching_run r JOIN operation op ON op.id=r.operation_id
 		JOIN matching_delivery d ON d.run_id=r.id AND d.operation_attempt=op.attempt
 			AND d.river_job_id=? AND d.consumed_at IS NULL
@@ -66,12 +67,12 @@ func observeCurrentArtistRoute(
 		WHERE r.id=? AND op.id=r.id AND op.kind='matching_evaluation_v1' AND op.state IN ('queued','running')
 			AND r.current_river_job_id=op.river_job_id AND r.quiesced_at IS NULL
 			AND (r.active_river_job_id IS NULL OR r.active_river_job_id=d.river_job_id)`,
-		MatchingLocalQueue, jobID, id).
+		MatchingLocalQueue, dispatch.FallbackWake, MusicBrainzFetchQueue, jobID, id).
 		Scan(ctx, &o.operation.Attempt, &o.operation.State, &o.operation.Stage, &o.operation.StartedAt, &o.run.State, &o.owned.jobID,
 			&o.run.ExecutionEpoch, &o.run.ActiveRiverJobID, &o.run.ActiveRiverAttempt, &o.run.ActiveEpoch, &o.run.ProviderWakeGeneration,
 			&o.incoming.id, &o.incoming.epoch, &o.incoming.start,
 			&o.owned.id, &o.owned.epoch, &o.owned.start,
-			&o.jobMissing, &o.jobKind, &o.jobState, &o.jobAttempt, &o.jobStart, &jobExact)
+			&o.jobMissing, &o.jobQueue, &o.jobKind, &o.jobState, &o.jobAttempt, &o.jobStart, &jobExact)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -161,6 +162,11 @@ func (o *currentArtistRoute) transition(
 		return err
 	}
 	newJobID := o.owned.jobID
+	if next.state == "failed" && o.extraWake() {
+		// The expedited wake proved the failure. Both registrations are
+		// consumed below, but only the running execution owns its diagnostic.
+		newJobID = o.incoming.jobID
+	}
 	if next.job != nil {
 		job, err := client.InsertTx(ctx, tx.Tx, next.job, next.opts)
 		if err != nil {
@@ -192,6 +198,9 @@ func (o *currentArtistRoute) transition(
 		}
 	}
 	if next.facts != (deliverydiagnostic.Facts{}) {
+		if next.state == "failed" && o.extraWake() {
+			o.operation.RiverJobID = &newJobID
+		}
 		if err := writeMatchingFailureDiagnosticTx(ctx, tx, &o.operation, o.incoming.jobID, next.facts); err != nil {
 			return err
 		}
@@ -223,7 +232,7 @@ func (o *currentArtistRoute) markExecutionConsumed(ctx context.Context, tx bun.T
 		`UPDATE river_job SET metadata=jsonb_set(metadata,'{melotrove_matching_consumed}',to_jsonb(?::bigint),true)
 		WHERE id=? AND kind=? AND queue=? AND state=? AND attempt=? AND attempted_at IS NOT DISTINCT FROM ?
 		AND args=jsonb_build_object('operation_id',?::text)`,
-		o.incoming.id, o.incoming.jobID, o.jobKind, MatchingLocalQueue, o.jobState, o.jobAttempt, o.jobStart, o.operation.ID)
+		o.incoming.id, o.incoming.jobID, o.jobKind, o.jobQueue, o.jobState, o.jobAttempt, o.jobStart, o.operation.ID)
 }
 
 const currentArtistOperationOwner = `id=? AND kind='matching_evaluation_v1' AND attempt=? AND river_job_id=? AND state=? AND stage=?
@@ -240,8 +249,8 @@ func (o *currentArtistRoute) updateOperation(
 	args := []any{next.stage, newJobID, now}
 	switch next.state {
 	case "failed":
-		set = "state='failed',stage='failed',safe_error=?,finished_at=?,updated_at=?"
-		args = []any{next.failure, now, now}
+		set = "state='failed',stage='failed',safe_error=?,finished_at=?,updated_at=?,river_job_id=?"
+		args = []any{next.failure, now, now, newJobID}
 	case "succeeded":
 		set = "state='succeeded',stage='stale',safe_error=NULL,provider_delivery_claimed_at=NULL,finished_at=?,updated_at=?"
 		args = []any{now, now}

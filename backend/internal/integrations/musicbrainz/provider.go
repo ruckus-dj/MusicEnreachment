@@ -154,7 +154,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	previousRedirect := copyClient.CheckRedirect
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok &&
-			(collector.directLookup || collector.mandatoryArtistSearch) {
+			(collector.directLookup || collector.mandatoryArtistSearch || collector.kind == requestReleaseRecordingBrowse) {
 			return http.ErrUseLastResponse
 		}
 		if previousRedirect != nil {

@@ -6,11 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
+
+func ManualRecordingDeadline(createdAt time.Time) time.Time {
+	return createdAt.Add(matchingRecordingHydrationTimeout)
+}
 
 const (
 	manualRecordingLookupKind = "provider_recording_lookup"
@@ -109,6 +114,34 @@ func (repository *IncomingMatchCandidateRepository) MatchingManualRecordingData(
 				// Don't duplicate a live delivery even when it outlives the
 				// status deadline. A terminal/lost delivery permits exact retry.
 				return ErrMatchingManualRecordingOverdue
+			}
+		}
+		var targets []string
+		for _, id := range missing {
+			if !active["recording-lookup:"+id] {
+				targets = append(targets, id)
+			}
+		}
+		if len(targets) > 1 {
+			var releaseKey string
+			var count int
+			if err := tx.NewRaw(`SELECT r.provider_key,CASE WHEN e.content_revision>0 AND `+directReleaseTracksSQL+`
+				THEN jsonb_array_length(e.fields->'normalized_tracks') ELSE 0 END
+				FROM provider_release r JOIN provider_source_entity e ON e.provider_key=r.provider_key
+				AND e.provider_id=r.provider_id AND e.provider_source_id=? AND e.entity_kind='release'
+				WHERE r.id=?`, source.ID, releaseID).Scan(ctx, &releaseKey, &count); err != nil {
+				return err
+			}
+			if recordingBrowseSavesRequests(count, len(targets)) {
+				args := MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity,
+					EntityKind: "recording", MBID: releaseKey, RecordingIDs: targets, Manual: true}
+				opts := args.InsertOpts()
+				opts.Priority = 1
+				if _, err := repository.riverInserter.InsertTx(ctx, tx.Tx, args, &opts); err != nil {
+					return err
+				}
+				result.State = "pending"
+				return nil
 			}
 		}
 		setup := NewSetupManagerRepository(repository.db)
@@ -243,6 +276,23 @@ func readManualEditionActiveLookups(ctx context.Context, tx bun.Tx, source Provi
 	active := make(map[string]bool, len(deliveries))
 	for _, delivery := range deliveries {
 		active[delivery.CacheKey] = delivery.Recent
+	}
+	var batches []struct {
+		IDs    []string `bun:"ids,type:jsonb"`
+		Recent bool
+	}
+	if err := tx.NewRaw(`SELECT args->'recording_ids' AS ids, created_at > statement_timestamp() - (? * interval '1 second') AS recent
+		FROM river_job WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
+		AND args->>'manual'='true' AND state IN ('available','pending','scheduled','running','retryable')`,
+		int(matchingRecordingHydrationTimeout.Seconds()), (MusicBrainzCatalogEntityArgs{}).Kind(), MusicBrainzFetchQueue,
+		source.ID.String(), source.ConfigurationIdentity).Scan(ctx, &batches); err != nil {
+		return nil, err
+	}
+	for _, batch := range batches {
+		for _, id := range batch.IDs {
+			key := "recording-lookup:" + id
+			active[key] = active[key] || batch.Recent
+		}
 	}
 	return active, nil
 }

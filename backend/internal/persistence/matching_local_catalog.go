@@ -110,7 +110,7 @@ func loadMatchingProviderReleases(ctx context.Context, db bun.IDB, ids []uuid.UU
 				WHERE a.id IN (?) AND e.provider_source_id=? AND e.entity_kind IN ('release','recording')
 				AND COALESCE((e.field_evidence->'artist-credit'->>'authority')::int,0)>=3
 				AND ((e.entity_kind='release' AND e.complete=true) OR
-					(e.entity_kind='recording' AND `+directRecordingMarkerSQL+`))
+					(e.entity_kind='recording' AND `+storedRecordingMarkerSQL+`))
 				AND lower(c.value#>>'{artist,id}')=lower(a.provider_key)
 			) candidate WHERE candidate.name IS NOT NULL
 			ORDER BY id,candidate.rank,candidate.field_fetch_order DESC,candidate.entity_kind,candidate.provider_key,candidate.position`,
@@ -200,7 +200,7 @@ func loadMatchingProviderRecordingData(ctx context.Context, db bun.IDB, ids []uu
 	// Lock only the winning projection for each distinct recording.
 	projection := `SELECT provider_source_id,fields,field_evidence FROM provider_source_entity
 		WHERE provider_id=r.provider_id AND provider_key=r.provider_key AND entity_kind='recording'
-		AND (catalog.code<>'musicbrainz' OR ` + directRecordingMarkerSQL + `)
+		AND (catalog.code<>'musicbrainz' OR ` + storedRecordingMarkerSQL + `)
 		AND (jsonb_exists(field_evidence,'artist-credit') OR jsonb_exists(field_evidence,'length'))
 		ORDER BY authority DESC NULLS LAST,fetch_order DESC NULLS LAST,provider_source_id LIMIT 1`
 	if locking {

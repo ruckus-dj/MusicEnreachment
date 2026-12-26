@@ -74,16 +74,22 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 		t.Fatal(err)
 	}
 	const release = "10000000-0000-4000-8000-000000000001"
-	const fields = `{"normalized_tracks":[{"recording_provider_key":"20000000-0000-4000-8000-000000000001"},{"recording_provider_key":"20000000-0000-4000-8000-000000000002"},{"recording_provider_key":"20000000-0000-4000-8000-000000000003"}]}`
+	// Resume a partially delivered page. The remaining individual inserts
+	// must still roll back together when the second insertion fails.
+	const fields = `{"media":[{"tracks":[
+		{"recording":{"id":"20000000-0000-4000-8000-000000000005"}},
+		{"recording":{"id":"20000000-0000-4000-8000-000000000001"}},
+		{"recording":{"id":"20000000-0000-4000-8000-000000000002"}},
+		{"recording":{"id":"20000000-0000-4000-8000-000000000003"}}]}],"normalized_tracks":[{"recording_provider_key":"20000000-0000-4000-8000-000000000005"},{"recording_provider_key":"20000000-0000-4000-8000-000000000001"},{"recording_provider_key":"20000000-0000-4000-8000-000000000002"},{"recording_provider_key":"20000000-0000-4000-8000-000000000003"}]}`
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
 		(provider_source_id,provider_id,entity_kind,provider_key,fields,field_evidence,authority,complete,fetch_order,content_revision,last_successful_check_at)
-		VALUES (?,?,'release',?,?::jsonb,'{"__tracks":{"authority":3,"fetch_order":1},"normalized_tracks":{"authority":3,"fetch_order":1}}',3,true,1,1,now())`,
+		VALUES (?,?,'release',?,?::jsonb,'{"__tracks":{"authority":3,"fetch_order":1},"media":{"authority":3,"fetch_order":1},"normalized_tracks":{"authority":3,"fetch_order":1}}',3,true,1,1,now())`,
 		source.ID, provider.ID, release, fields); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_musicbrainz_enrichment
-		(provider_source_id,configuration_identity,predecessor_kind,predecessor_mbid,content_revision)
-		VALUES (?,'config','release',?,1)`, source.ID, release); err != nil {
+		(provider_source_id,configuration_identity,predecessor_kind,predecessor_mbid,content_revision,next_offset)
+		VALUES (?,'config','release',?,1,1)`, source.ID, release); err != nil {
 		t.Fatal(err)
 	}
 	failing := &failSecondEnrichmentInsert{RiverInserter: client}
@@ -94,7 +100,7 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	var offset, jobs, predecessors int
 	var settled bool
 	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment
-		WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=? AND content_revision=1`, source.ID, release).Scan(ctx, &offset, &settled); err != nil || offset != 0 || settled {
+		WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=? AND content_revision=1`, source.ID, release).Scan(ctx, &offset, &settled); err != nil || offset != 1 || settled {
 		t.Fatalf("rolled-back intent: offset=%d settled=%v err=%v", offset, settled, err)
 	}
 	if err := db.NewRaw(`SELECT count(*) FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=? AND complete AND content_revision=1 AND fields=?::jsonb`, source.ID, release, fields).Scan(ctx, &predecessors); err != nil || predecessors != 1 {
@@ -107,7 +113,7 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	if err != nil || n != 2 {
 		t.Fatalf("retry dispatch: inserted=%d err=%v", n, err)
 	}
-	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID).Scan(ctx, &offset, &settled); err != nil || offset != 2 || settled {
+	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID).Scan(ctx, &offset, &settled); err != nil || offset != 3 || settled {
 		t.Fatalf("retried intent: offset=%d settled=%v err=%v", offset, settled, err)
 	}
 	var keys []string
@@ -121,7 +127,7 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	if err != nil || n != 1 {
 		t.Fatalf("final dispatch: inserted=%d err=%v", n, err)
 	}
-	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID).Scan(ctx, &offset, &settled); err != nil || offset != 3 || !settled {
+	if err := db.NewRaw(`SELECT next_offset, settled_at IS NOT NULL FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID).Scan(ctx, &offset, &settled); err != nil || offset != 4 || !settled {
 		t.Fatalf("final intent: offset=%d settled=%v err=%v", offset, settled, err)
 	}
 	if err := db.NewRaw(`SELECT args->>'mbid' FROM river_job WHERE kind=? AND state='available'`, (MusicBrainzCatalogEntityArgs{}).Kind()).Scan(ctx, &keys); err != nil || fmt.Sprint(keys) != "[20000000-0000-4000-8000-000000000003]" {
@@ -162,7 +168,7 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=?::jsonb,content_revision=2
 		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
-		fmt.Sprintf(`{"normalized_tracks":[{"recording_provider_key":"%s"}]}`, prior.MBID), source.ID, release); err != nil {
+		fmt.Sprintf(`{"media":[{"tracks":[{"recording":{"id":"%[1]s"}}]}],"normalized_tracks":[{"recording_provider_key":"%[1]s"}]}`, prior.MBID), source.ID, release); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET content_revision=2,next_offset=0,settled_at=NULL
@@ -191,6 +197,124 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 		Scan(ctx, &oldDiscarded, &newAvailable); err != nil || !oldDiscarded || !newAvailable {
 		t.Fatalf("old delivery retained=%v, replacement available=%v: %v", oldDiscarded, newAvailable, err)
 	}
+
+	// A new complete layout should admit one River delivery for all four IDs.
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE state='available'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=?::jsonb,content_revision=3
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fields, source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET content_revision=3,next_offset=0,settled_at=NULL
+		WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	// With the first position already in flight and no free slot, the cursor
+	// must not skip the full-layout decision on the next dispatch.
+	first := prior
+	first.MBID = "20000000-0000-4000-8000-000000000005"
+	busy, err := client.Insert(ctx, first, &opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 1); err != nil || n != 0 {
+		t.Fatalf("saturated dispatch: inserted=%d err=%v", n, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, busy.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	dispatch := func(want int) {
+		t.Helper()
+		if n, err := repo.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 2); err != nil || n != want {
+			t.Fatalf("dispatch: inserted=%d want=%d err=%v", n, want, err)
+		}
+	}
+	discard := func(reason string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',attempt=max_attempts,finalized_at=now(),
+			errors=ARRAY[jsonb_build_object('error',?::text)] WHERE kind=? AND state='available'`, reason, prior.Kind()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dispatch(1)
+	var batchID int64
+	var targets int
+	if err := db.NewRaw(`SELECT id,jsonb_array_length(args->'recording_ids') FROM river_job
+		WHERE kind=? AND args->>'mbid'=? AND state='available'`, prior.Kind(), release).Scan(ctx, &batchID, &targets); err != nil || targets != 4 {
+		t.Fatalf("batch targets=%d err=%v", targets, err)
+	}
+
+	// The larger MBID leaves the first release in charge of all four direct retries.
+	const secondRelease = "10000000-0000-4000-8000-000000000002"
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
+		(provider_source_id,provider_id,entity_kind,provider_key,fields,field_evidence,authority,complete,fetch_order,content_revision,last_successful_check_at)
+		SELECT provider_source_id,provider_id,entity_kind,?,fields,field_evidence,authority,complete,fetch_order,content_revision,last_successful_check_at
+		FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		secondRelease, source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_musicbrainz_enrichment
+		(provider_source_id,configuration_identity,predecessor_kind,predecessor_mbid,content_revision,next_offset,settled_at,outstanding_deliveries)
+		SELECT provider_source_id,configuration_identity,predecessor_kind,?,content_revision,next_offset,settled_at,outstanding_deliveries
+		FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=?`,
+		secondRelease, source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exhausted browse retries allow one direct probe at a time, even with two slots.
+	discard("unavailable")
+	policy := NewSetupManagerRepository(db)
+	if err := policy.SetCatalogPolicy(ctx, "musicbrainz", 10, false); err != nil {
+		t.Fatal(err)
+	}
+	dispatch(0)
+	if err := policy.SetCatalogPolicy(ctx, "musicbrainz", 10, true); err != nil {
+		t.Fatal(err)
+	}
+	for range targets {
+		dispatch(1)
+		dispatch(0)
+		discard("unavailable")
+	}
+	dispatch(0) // Close the first release's last direct delivery.
+	dispatch(0) // The second release must reuse the exhausted retry budget.
+	if err := db.NewRaw(`DELETE FROM provider_musicbrainz_enrichment
+		WHERE provider_source_id=? AND predecessor_kind='release' AND predecessor_mbid=?
+		RETURNING settled_at IS NOT NULL AND outstanding_deliveries='{}'::jsonb`, source.ID, secondRelease).Scan(ctx, &settled); err != nil || !settled {
+		t.Fatalf("shared browse: second release settled with empty ledger=%v err=%v", settled, err)
+	}
+	var distinct int
+	if err := db.NewRaw(`SELECT count(*),count(DISTINCT args->>'mbid') FILTER (WHERE args->'recording_ids' IS NULL
+			AND jsonb_exists((SELECT args->'recording_ids' FROM river_job WHERE id=?),args->>'mbid'))
+		FROM river_job WHERE kind=? AND id>?`, batchID, prior.Kind(), batchID).Scan(ctx, &jobs, &distinct); err != nil || jobs != targets || distinct != targets {
+		t.Fatalf("direct jobs=%d distinct targets=%d err=%v", jobs, distinct, err)
+	}
+
+	resetCursor := func() {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment SET next_offset=0,settled_at=NULL
+			WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, reason := range []string{"delivery:deadline_exceeded", "delivery:cancelled"} {
+		resetCursor()
+		dispatch(1)
+		discard(reason)
+		dispatch(0)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=fields-'media'
+		WHERE provider_source_id=? AND entity_kind='release'`, source.ID); err != nil {
+		t.Fatal(err)
+	}
+	resetCursor()
+	dispatch(0)
+	if err := db.NewRaw(`SELECT settled_at IS NOT NULL AND outstanding_deliveries='{}'::jsonb
+		FROM provider_musicbrainz_enrichment WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID).Scan(ctx, &settled); err != nil || !settled {
+		t.Fatalf("missing media: settled=%v err=%v", settled, err)
+	}
+	dispatch(0)
 }
 
 func TestProviderCatalogEnrichmentReconcilesBoundedAcceptedData(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
 
 // ErrCurrentFallbackScopeChanged means the current provider or logical query
@@ -113,6 +114,9 @@ type CurrentFallbackInputMissing struct {
 	Search     bool
 	Releases   []string
 	Recordings []string
+	Layouts    []catalogdb.MatchingRelease
+	Unqueued   []string
+	Browse     bool
 	factSHA256 string
 	rankSHA256 string
 	required   []string
@@ -280,8 +284,31 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 			return input, err
 		}
 		if len(missing) != 0 {
-			return input, CurrentFallbackInputMissing{StageIndex: i, Recordings: missing, factSHA256: stage.Witness.StageFactSHA256,
+			gap := CurrentFallbackInputMissing{StageIndex: i, Recordings: missing, factSHA256: stage.Witness.StageFactSHA256,
 				rankSHA256: stage.Witness.RankInputsSHA256, required: required}
+			if route.Phase == MatchingAcquisitionCurrentFallbackWait {
+				// Recovery can resume on the local queue with only one missing
+				// card. It must not bypass an unconfirmed probe by admitting D.
+				var blocked bool
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_delivery d
+					JOIN operation op ON op.id=d.run_id AND op.attempt=d.operation_attempt
+					WHERE d.run_id=? AND d.recording_probe_mbid IS NOT NULL AND NOT d.recording_probe_accepted)`,
+					runID).Scan(ctx, &blocked); err != nil {
+					return input, err
+				}
+				if blocked {
+					return input, CurrentFallbackProviderFailure{Recording: true}
+				}
+				// Periodic wakes must not browse again while D owns the remainder.
+				gap.Layouts = stage.Projection.Releases
+				if err := tx.NewRaw(`SELECT id FROM unnest(?::text[]) AS targets(id)
+					WHERE NOT EXISTS (SELECT 1 FROM matching_provider_dependency
+						WHERE parent_run_id=? AND cache_key='recording-lookup:' || targets.id)
+					ORDER BY id`, pgdialect.Array(missing), runID).Scan(ctx, &gap.Unqueued); err != nil {
+					return input, err
+				}
+			}
+			return input, gap
 		}
 		applyCanonicalMatchingTrackProjections(stage.Projection.Releases, recordings)
 		stage.Projection.ProjectionEntities = recordings

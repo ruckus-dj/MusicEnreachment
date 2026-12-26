@@ -108,6 +108,7 @@ func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		owner, err := observeCurrentArtistRoute(ctx, tx, candidate.RunID, currentArtistDispatch{
 			JobID: *candidate.CurrentJob, Recovery: true, Attempt: candidate.Attempt,
+			FallbackWake: candidate.Phase == MatchingAcquisitionCurrentFallbackWait,
 		}, kind)
 		if err != nil || owner == nil {
 			return err
@@ -160,11 +161,11 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 		}
 		operationID := candidate.RunID.String()
 		err := tx.NewRaw(`SELECT state,kind=? AND (
-				(queue=? AND args=jsonb_build_object('operation_id',?::text)) OR
+				((queue=? OR (? AND queue=?)) AND args=jsonb_build_object('operation_id',?::text)) OR
 				(queue=? AND args=jsonb_build_object('operation_id',?::text,'recovery_version',?::integer))
 			) AS exact FROM river_job WHERE id=? FOR UPDATE`,
 			(MatchingEvaluationWakeArgs{}).Kind(),
-			MatchingLocalQueue, operationID,
+			MatchingLocalQueue, candidate.Phase == MatchingAcquisitionReleaseHydration, MusicBrainzFetchQueue, operationID,
 			MusicBrainzFetchQueue, operationID, policy.RecoveryPlanVersion,
 			jobID,
 		).Scan(ctx, &job)
@@ -220,6 +221,20 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 				}
 			}
 			return failCurrentArtistDelivery(ctx, tx, operation, jobID, "Matching evaluation delivery ended before completion; retry the operation.")
+		}
+		if phase == MatchingAcquisitionReleaseHydration && operation.Stage == artistRecordingBrowseStage {
+			// A lost job changes only the delivery ID, not the admission time.
+			if err := replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID,
+				MatchingEvaluationWakeArgs{OperationID: operation.ID}, MusicBrainzFetchOpts(operation.ProviderEndpoint, nil),
+				"queued", artistRecordingBrowseStage, time.Now().UTC()); err != nil {
+				return err
+			}
+			return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "retain recording browse admission",
+				`UPDATE matching_delivery replacement SET registered_at=prior.registered_at
+				FROM matching_delivery prior WHERE prior.run_id=? AND prior.river_job_id=? AND prior.operation_attempt=?
+				AND replacement.run_id=prior.run_id AND replacement.operation_attempt=prior.operation_attempt
+				AND replacement.river_job_id=? AND replacement.consumed_at IS NULL`,
+				operation.ID, jobID, operation.Attempt, *operation.RiverJobID)
 		}
 		return replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID,
 			MatchingEvaluationWakeArgs{OperationID: operation.ID}, nil, "queued", "evaluation_queued", time.Now().UTC())
