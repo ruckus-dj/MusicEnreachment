@@ -47,8 +47,9 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read MusicBrainz metadata TTL: %w", err)
 	}
-	ttl, now := time.Duration(hours)*time.Hour, time.Now().UTC()
-	candidates, err := sweep.repository.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, ttl, now, musicBrainzTTLSweepBudget)
+	ttl, now := time.Duration(hours)*time.Hour, sweep.fetch.now().UTC()
+	// Reserve one of the outstanding TTL slots for compilation lists.
+	candidates, err := sweep.repository.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, ttl, now, musicBrainzTTLSweepBudget-1)
 	if errors.Is(err, persistence.ErrCatalogDisabled) {
 		return nil
 	}
@@ -83,5 +84,9 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 			return fmt.Errorf("admit MusicBrainz TTL operation: %w", err)
 		}
 	}
-	return sweep.fetch.cache.ReconcileMusicBrainzReplacements(ctx, source, now.Add(-ttl))
+	cutoff := now.Add(-ttl)
+	if err := sweep.fetch.cache.ReconcileMusicBrainzReplacements(ctx, source, cutoff); err != nil {
+		return err
+	}
+	return sweep.fetch.cache.EnqueueDueGroups(ctx, sweep.river, source.ID, source.ConfigurationIdentity, now, cutoff)
 }

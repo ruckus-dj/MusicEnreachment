@@ -1791,6 +1791,7 @@ CREATE TABLE public.provider_artist_discography (
     release_count integer NOT NULL,
     completed_at timestamp with time zone NOT NULL,
     release_mbids jsonb NOT NULL,
+    pending_release_mbids jsonb DEFAULT '[]' NOT NULL CHECK (jsonb_typeof(pending_release_mbids) = 'array'),
     release_hints jsonb NOT NULL,
     content_revision bigint NOT NULL,
     last_verified_at timestamp with time zone NOT NULL,
@@ -7137,6 +7138,21 @@ ALTER TABLE ONLY public.provider_artist_discography_lease
 
 ALTER TABLE ONLY public.provider_artist_discography
     ADD CONSTRAINT provider_artist_discography_provider_id_provider_source_id_fkey FOREIGN KEY (provider_id, provider_source_id) REFERENCES public.provider_source(provider_id, id) ON DELETE CASCADE;
+
+-- Scheduling a walk does not establish a successful (even empty) list.
+CREATE TABLE public.provider_release_group_list (
+    provider_source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
+    configuration_identity text NOT NULL CHECK (btrim(configuration_identity) <> ''),
+    group_mbid uuid NOT NULL,
+    last_job_id bigint NOT NULL,
+    last_verified_at timestamptz,
+    content_revision bigint DEFAULT 0 NOT NULL,
+    release_mbids jsonb DEFAULT '[]' NOT NULL CHECK (jsonb_typeof(release_mbids) = 'array'),
+    pending_release_mbids jsonb DEFAULT '[]' NOT NULL CHECK (jsonb_typeof(pending_release_mbids) = 'array'),
+    PRIMARY KEY (provider_source_id, configuration_identity, group_mbid),
+    CHECK ((last_verified_at IS NULL AND content_revision = 0 AND release_mbids = '[]' AND pending_release_mbids = '[]')
+        OR (last_verified_at IS NOT NULL AND content_revision > 0))
+);
 
 
 --

@@ -46,7 +46,7 @@ DECLARE
         'provider_artist_discography', 'provider_artist_discography_lease', 'provider_local_artist',
         'provider_local_recording', 'provider_local_release', 'provider_local_track',
         'provider_musicbrainz_enrichment', 'provider_musicbrainz_ttl_cooldown', 'provider_recording',
-        'provider_release', 'provider_release_artist_credit', 'provider_release_track',
+        'provider_release', 'provider_release_artist_credit', 'provider_release_group_list', 'provider_release_track',
         'provider_response_cache', 'provider_source', 'provider_source_entity',
         'provider_source_entity_change', 'provider_source_release_artist_credit', 'provider_source_release_track',
         'publication_attempt_cover_input', 'publication_automatic_album', 'publication_automatic_album_cover_demand',
@@ -178,6 +178,7 @@ BEGIN
         IF EXISTS (
             SELECT 1 FROM public.river_job
             WHERE kind IN ('musicbrainz_artist_card_v1', 'musicbrainz_catalog_entity_v1', 'musicbrainz_catalog_scan_v1',
+                'musicbrainz_release_group_v1',
                 'operation_v1', 'analyze_source_v1', 'scan_source_v1', 'source_analysis_root_wake_v1',
                 'publish_track_v1', 'prepare_publication_assets_v1', 'prepare_publication_lyrics_v1',
                 'publication_source_cleanup_request_v1', 'cleanup_publication_sources_v1', 'retry_publication_sources_v1',

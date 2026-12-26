@@ -459,6 +459,11 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 		if source.ProviderID != completion.ProviderID || source.ConfigurationIdentity != completion.ConfigurationIdentity {
 			return fmt.Errorf("complete artist discography: source configuration changed")
 		}
+		if providerCode == "musicbrainz" {
+			if err := CheckCatalogEnabled(ctx, tx, providerCode); err != nil {
+				return err
+			}
+		}
 		key := ArtistDiscographyKey{ProviderSourceID: completion.ProviderSourceID, ConfigurationIdentity: completion.ConfigurationIdentity, ArtistMBID: artist.String()}
 		if err := observeArtistDiscographyClaim(ctx, tx, completion.Claim, *completion.Owner, key); err != nil {
 			return err
@@ -514,6 +519,25 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 	return err
 }
 
+// Only previously processed IDs are excluded. Iterating the new list drops
+// vanished candidates and keeps pending IDs in canonical order.
+func pendingReleaseMBIDs(previous, pending, current []string) []string {
+	processed := make(map[string]bool, len(previous))
+	for _, id := range previous {
+		processed[id] = true
+	}
+	for _, id := range pending {
+		delete(processed, id)
+	}
+	next := make([]string, 0)
+	for _, id := range current {
+		if !processed[id] {
+			next = append(next, id)
+		}
+	}
+	return next
+}
+
 func saveDiscographyMembership(ctx context.Context, tx bun.Tx, completion ArtistDiscographyCompletion, artist uuid.UUID, sortedKeys []string, sortedHints []ArtistDiscographyReleaseHint) (int64, error) {
 	if len(sortedKeys) != completion.ReleaseCount || len(sortedHints) != len(sortedKeys) {
 		return 0, errors.New("discography membership count mismatch")
@@ -532,18 +556,38 @@ func saveDiscographyMembership(ctx context.Context, tx bun.Tx, completion Artist
 	if err != nil {
 		return 0, err
 	}
+	// Consuming the exclusive walk lease serializes first publication. Lock
+	// existing lists against acknowledgements from the candidate consumer.
+	var old struct {
+		Keys    []string `bun:"release_mbids"`
+		Pending []string `bun:"pending_release_mbids"`
+	}
+	err = tx.NewRaw(`SELECT release_mbids,pending_release_mbids FROM provider_artist_discography
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? FOR UPDATE`,
+		completion.ProviderSourceID, completion.ConfigurationIdentity, artist).Scan(ctx, &old)
+	pending := []string{}
+	if err == nil {
+		pending = pendingReleaseMBIDs(old.Keys, old.Pending, sortedKeys)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("read previous discography: %w", err)
+	}
+	rawPending, err := json.Marshal(pending)
+	if err != nil {
+		return 0, err
+	}
 	var revision int64
 	var changed bool
 	err = tx.NewRaw(`INSERT INTO provider_artist_discography
-			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, content_revision, last_verified_at)
-			VALUES (?, ?, ?, ?, ?, now(), ?::jsonb, ?::jsonb, 1, now())
+			(provider_source_id, provider_id, configuration_identity, artist_mbid, release_count, completed_at, release_mbids, release_hints, pending_release_mbids, content_revision, last_verified_at)
+			VALUES (?, ?, ?, ?, ?, now(), ?::jsonb, ?::jsonb, ?::jsonb, 1, now())
 			ON CONFLICT (provider_source_id, configuration_identity, artist_mbid) DO UPDATE
 			SET provider_id=EXCLUDED.provider_id, release_count=EXCLUDED.release_count,
 			completed_at=CASE WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN EXCLUDED.completed_at ELSE provider_artist_discography.completed_at END,
 			content_revision=CASE WHEN provider_artist_discography.release_mbids IS NULL THEN 1 WHEN provider_artist_discography.release_mbids IS DISTINCT FROM EXCLUDED.release_mbids THEN provider_artist_discography.content_revision+1 ELSE provider_artist_discography.content_revision END,
-			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints, last_verified_at=EXCLUDED.last_verified_at
+			release_mbids=EXCLUDED.release_mbids, release_hints=EXCLUDED.release_hints,
+			pending_release_mbids=EXCLUDED.pending_release_mbids, last_verified_at=EXCLUDED.last_verified_at
 			RETURNING new.content_revision, old.content_revision IS DISTINCT FROM new.content_revision OR old.provider_id IS DISTINCT FROM new.provider_id`,
-		completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints)).Scan(ctx, &revision, &changed)
+		completion.ProviderSourceID, completion.ProviderID, completion.ConfigurationIdentity, artist, completion.ReleaseCount, string(rawKeys), string(rawHints), string(rawPending)).Scan(ctx, &revision, &changed)
 	if err != nil {
 		return 0, fmt.Errorf("complete artist discography: save completion: %w", err)
 	}

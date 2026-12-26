@@ -28,9 +28,12 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 		WHERE n.nspname='public' AND c.relkind='r' AND c.relname NOT LIKE 'bun\_%' ESCAPE '\'`).Scan(ctx, &tableCount); err != nil {
 		t.Fatal(err)
 	}
-	const currentApplicationTables = 174
+	const currentApplicationTables = 175
 	if tableCount != currentApplicationTables {
 		t.Fatalf("current schema contains %d application tables, want %d", tableCount, currentApplicationTables)
+	}
+	if relationName(t, database, "provider_release_group_list") == nil {
+		t.Fatal("baseline missing release group lists")
 	}
 	if relationName(t, database, "matching_run_retirement_authorization") != nil {
 		t.Fatal("baseline contains obsolete matching retirement authorization table")
@@ -74,6 +77,9 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	if _, err := migrations.RollbackLastGroup(ctx, database); err != nil {
 		t.Fatalf("roll back empty current application schema alongside River: %v", err)
 	}
+	if relationName(t, database, "provider_release_group_list") != nil {
+		t.Fatal("rollback retained release group lists")
+	}
 	if relationName(t, database, "publication_namespace_parent_revision") != nil {
 		t.Fatal("rollback retained publication namespace parent revisions")
 	}
@@ -99,7 +105,7 @@ func TestBaselineRollbackRefusesLiveRecoveryJobs(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	db := testpostgres.OpenMigratedWithRiver(t)
-	for _, kind := range []string{"musicbrainz_catalog_entity_v1", "publish_track_v1", "cleanup_publication_sources_v1"} {
+	for _, kind := range []string{"musicbrainz_catalog_entity_v1", "musicbrainz_release_group_v1", "publish_track_v1", "cleanup_publication_sources_v1"} {
 		var jobID int64
 		if err := db.NewRaw(`INSERT INTO river_job(kind,args) VALUES (?, '{}') RETURNING id`, kind).Scan(ctx, &jobID); err != nil {
 			t.Fatal(err)

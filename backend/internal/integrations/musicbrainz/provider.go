@@ -457,21 +457,50 @@ var ErrInvalidArtistBrowseResponse = errors.New("invalid musicbrainz artist brow
 // BrowseReleasesByArtist returns one provider page of lightweight release
 // summaries for an artist. It intentionally does not request tracklists.
 func (p *Provider) BrowseReleasesByArtist(ctx context.Context, artistID string, offset, limit int) (SearchResult, error) {
-	ctx, cancel, collector := p.callContext(ctx, requestArtistReleaseBrowse)
+	return p.browseReleases(ctx, requestArtistReleaseBrowse, artistID, offset, limit)
+}
+
+// BrowseReleasesByGroup reads membership independently of artist credits.
+func (p *Provider) BrowseReleasesByGroup(ctx context.Context, groupID string, offset, limit int) (SearchResult, error) {
+	return p.browseReleases(ctx, requestGroupReleaseBrowse, groupID, offset, limit)
+}
+
+func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id string, offset, limit int) (SearchResult, error) {
+	ctx, cancel, collector := p.callContext(ctx, kind)
 	defer cancel()
-	if !validRequestedMBID(artistID) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
-		return SearchResult{}, errors.New("invalid musicbrainz artist browse parameters")
+	if !validRequestedMBID(id) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
+		return SearchResult{}, errors.New("invalid musicbrainz release browse parameters")
 	}
 	params := pageQuery(offset, limit)
-	params.Set("artist", artistID)
-	params.Set("inc", "artist-credits labels release-groups")
+	if kind == requestGroupReleaseBrowse {
+		params.Set("release-group", id)
+		params.Set("inc", "release-groups")
+	} else {
+		params.Set("artist", id)
+		params.Set("inc", "artist-credits labels release-groups")
+	}
 	var result mb.BrowseReleasesResult
 	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
 	projected, err := projectBrowseReleases(collector.last(), result.Count, result.Offset, offset, result.Releases)
 	if err != nil {
-		return SearchResult{}, fmt.Errorf("%w: %v", ErrInvalidArtistBrowseResponse, err)
+		if kind == requestArtistReleaseBrowse {
+			return SearchResult{}, fmt.Errorf("%w: %v", ErrInvalidArtistBrowseResponse, err)
+		}
+		return SearchResult{}, fmt.Errorf("%w: %v", ErrInvalidResponse, err)
+	}
+	if kind == requestGroupReleaseBrowse {
+		for _, item := range projected.Items {
+			var release struct {
+				Group struct {
+					ID string `json:"id"`
+				} `json:"release-group"`
+			}
+			if json.Unmarshal(item.Raw, &release) != nil || !strings.EqualFold(release.Group.ID, id) {
+				return SearchResult{}, fmt.Errorf("%w: unexpected release group", ErrInvalidResponse)
+			}
+		}
 	}
 	projected.Raw = cloneRaw(collector.last())
 	return projected, nil

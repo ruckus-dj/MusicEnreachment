@@ -427,6 +427,7 @@ func Run(ctx context.Context, config Config) error {
 		registerPublicationSourceCleanupWorkers(workers, publicationSourceCleanupWorkers)
 		river.AddWorker(workers, providerFetchWorker)
 		river.AddWorker(workers, jobs.NewMusicBrainzTTLSweepWorker(service.NewMusicBrainzTTLSweep(providerFetch, setupManagerRepository, riverSlot)))
+		river.AddWorker(workers, &jobs.MusicBrainzGroupWorker{Fetch: providerFetch})
 		river.AddWorker(workers, jobs.NewProviderCatalogEntityWorker(providerFetch))
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(providerFetch))
 		river.AddWorker(workers, publicationAutoAlbumWorker)

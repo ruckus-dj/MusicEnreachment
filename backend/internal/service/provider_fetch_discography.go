@@ -34,7 +34,7 @@ func validateDiscographyPage(result musicbrainz.SearchResult, offset, total int,
 	pageSeen := make(map[string]struct{}, len(result.Items))
 	for _, entity := range result.Items {
 		parsed, err := uuid.Parse(entity.ID)
-		if err != nil || !strings.EqualFold(entity.ID, parsed.String()) {
+		if err != nil || parsed == uuid.Nil || !strings.EqualFold(entity.ID, parsed.String()) {
 			return false, fmt.Errorf("%w: accepted release id is invalid", ErrInvalidArtistDiscographyEvidence)
 		}
 		key := parsed.String()
