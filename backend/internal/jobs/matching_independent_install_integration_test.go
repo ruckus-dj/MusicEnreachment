@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -125,7 +126,24 @@ func installIndependentFirstPublication(t *testing.T, ctx context.Context, fixtu
 	if err != nil || !ok {
 		t.Fatalf("output root: %q, %t, %v", root, ok, err)
 	}
-	if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(relative))); err != nil || !info.Mode().IsRegular() {
+	path := filepath.Join(root, filepath.FromSlash(relative))
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("committed output %q: %v", relative, err)
+	}
+	capture, err := (metadata.Reader{}).Read(ctx, path, metadata.ReadRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string][]string{
+		"ALBUM":               {"Fixture Album"},
+		"ARTIST":              {"Fixture Artist"},
+		"TITLE":               {"Fixture Track"},
+		"MUSICBRAINZ_TRACKID": {"66666666-6666-4666-8666-666666666666"},
+		"CATALOGNUMBER":       nil, // Only the unselected Local edition supplies this field.
+		"MUSICBRAINZ_ALBUMID": nil, // Explicitly cleared before cover preparation.
+	} {
+		if !slices.Equal(capture.Tags[key], want) {
+			t.Fatalf("installed %s=%q, want %q", key, capture.Tags[key], want)
+		}
 	}
 }

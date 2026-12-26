@@ -181,8 +181,37 @@ func runLocalFallbackAndMusicBrainzRecoveryMode(t *testing.T, scenario string, m
 	runLocalFallbackAndMusicBrainzRecoveryWithHook(t, scenario, mode, failureDelay, nil)
 }
 
-// Keep the same artist and folder, with no eligible pair for the extra file.
-func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analysisDispatchFixture) uuid.UUID {
+func createMatchingLocalEdition(t *testing.T, ctx context.Context, db *bun.DB, album string, edition *service.LocalProviderEdition, titles ...string) service.LocalProviderItem {
+	t.Helper()
+	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
+		local.NewRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
+	artist, err := catalog.Create(ctx, "artist", service.LocalProviderItem{Name: "Fixture Artist"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credits := []service.LocalProviderCredit{{ArtistID: artist.ID, Name: "Fixture Artist"}}
+	tracks := make([]service.LocalProviderTrack, 0, len(titles))
+	for _, title := range titles {
+		recording, err := catalog.Create(ctx, "recording", service.LocalProviderItem{Title: title, Credits: credits})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tracks = append(tracks, service.LocalProviderTrack{RecordingID: recording.ID})
+	}
+	release, err := catalog.Create(ctx, "release", service.LocalProviderItem{
+		Title: album, ReleaseGroupTitle: album, Credits: credits, Tracks: tracks, Edition: edition,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if edition != nil && (release.Edition == nil || release.Edition.CatalogNumber != edition.CatalogNumber) {
+		t.Fatalf("Local edition lost its catalog number: %+v", release.Edition)
+	}
+	return release
+}
+
+// Keep the same artist and folder but give the extra file a distinct title.
+func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, number string) uuid.UUID {
 	t.Helper()
 	const path = "album/bonus.flac"
 	writeScanDispatchFile(t, filepath.Join(fixture.source, path), "bonus audio")
@@ -202,8 +231,8 @@ func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analys
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE media_metadata_result
-		SET observed_tags='{"ARTIST":["Fixture Artist"],"TITLE":["ZZZZ"],"TRACKNUMBER":["99"]}'
-		WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`, fixture.work.ID); err != nil {
+		SET observed_tags=jsonb_set(observed_tags,'{TITLE}','["ZZZZ"]') || jsonb_build_object('TRACKNUMBER',jsonb_build_array(?::text))
+		WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`, number, fixture.work.ID); err != nil {
 		t.Fatal(err)
 	}
 	return fixture.work.ID
@@ -227,7 +256,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	var freeWork uuid.UUID
 	if scenario == "without CURRENT" && mode == localRecheckProviderHealthy {
-		freeWork = addLocalFallbackRemainder(t, ctx, fixture)
+		freeWork = addLocalFallbackRemainder(t, ctx, fixture, "99")
 	}
 	stopRiverClient(t, fixture.client)
 	if scenario != "same position" && scenario != "manual decision before apply" {
@@ -311,25 +340,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		t.Fatal(err)
 	}
 	db := fixture.database
-	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(db,
-		local.NewRepository(db), mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource)), nil)
-	artist, err := catalog.Create(ctx, "artist", service.LocalProviderItem{Name: "Fixture Artist"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	credits := []service.LocalProviderCredit{{ArtistID: artist.ID, Name: "Fixture Artist"}}
 	// Local is eligible, but the exact MusicBrainz track title scores higher.
-	recording, err := catalog.Create(ctx, "recording", service.LocalProviderItem{Title: "Fixture Tracks", Credits: credits})
-	if err != nil {
-		t.Fatal(err)
-	}
-	localEdition, err := catalog.Create(ctx, "release", service.LocalProviderItem{
-		Title: "Fixture Album", ReleaseGroupTitle: "Fixture Album", Credits: credits,
-		Tracks: []service.LocalProviderTrack{{RecordingID: recording.ID}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	localEdition := createMatchingLocalEdition(t, ctx, db, "Fixture Album", nil, "Fixture Tracks")
 	grouping := persistence.NewIncomingGroupingRepository(db)
 	groups := service.NewIncomingGroups(grouping)
 	if err := groups.Refresh(ctx); err != nil {

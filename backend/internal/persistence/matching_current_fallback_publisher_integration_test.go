@@ -9,10 +9,13 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
+	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
+	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
 
@@ -69,24 +72,29 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				t.Fatal(err)
 			}
 			const revision = 2
-			phase := persistence.MatchingAcquisitionCurrentFallbackCalculation
-			exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
-				VALUES (?,?,?,?::jsonb,'{}','[]')`, f.runID, revision, phase, string(phaseInput))
-			exec(`UPDATE matching_acquisition SET current_phase=?,revision=? WHERE run_id=?`, phase, revision, f.runID)
-			jobKind := (persistence.CurrentFallbackCalculationJobArgs{}).Kind()
-			var jobID int64
-			if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt)
-				VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1) RETURNING id`,
-				jobKind, persistence.MatchingLocalQueue, f.runID.String()).Scan(ctx, &jobID); err != nil {
-				t.Fatal(err)
+			claimCalculation := func() *persistence.CurrentFallbackCalculationDelivery {
+				t.Helper()
+				phase := persistence.MatchingAcquisitionCurrentFallbackCalculation
+				exec(`INSERT INTO matching_acquisition_phase(run_id,revision,phase,input,output,response_provenance)
+					VALUES (?,?,?,?::jsonb,'{}','[]')`, f.runID, revision, phase, string(phaseInput))
+				exec(`UPDATE matching_acquisition SET current_phase=?,revision=? WHERE run_id=?`, phase, revision, f.runID)
+				jobKind := (persistence.CurrentFallbackCalculationJobArgs{}).Kind()
+				var jobID int64
+				if err := f.db.NewRaw(`INSERT INTO river_job(kind,queue,args,state,attempt)
+					VALUES (?,?,jsonb_build_object('operation_id',?::text),'running',1) RETURNING id`,
+					jobKind, persistence.MatchingLocalQueue, f.runID.String()).Scan(ctx, &jobID); err != nil {
+					t.Fatal(err)
+				}
+				exec(`UPDATE operation SET state='queued',river_job_id=? WHERE id=?`, jobID, f.runID)
+				exec(`UPDATE matching_run SET state='queued',current_river_job_id=? WHERE id=?`, jobID, f.runID)
+				exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) SELECT id,?,attempt FROM operation WHERE id=?`, jobID, f.runID)
+				delivery, err := f.repository.ClaimCurrentFallbackCalculationDelivery(ctx, f.runID, jobID, 1)
+				if err != nil || delivery == nil {
+					t.Fatalf("claim fallback scoring delivery: %+v, %v", delivery, err)
+				}
+				return delivery
 			}
-			exec(`UPDATE operation SET state='queued',river_job_id=? WHERE id=?`, jobID, f.runID)
-			exec(`UPDATE matching_run SET state='queued',current_river_job_id=? WHERE id=?`, jobID, f.runID)
-			exec(`INSERT INTO matching_delivery(run_id,river_job_id,operation_attempt) SELECT id,?,attempt FROM operation WHERE id=?`, jobID, f.runID)
-			delivery, err := f.repository.ClaimCurrentFallbackCalculationDelivery(ctx, f.runID, jobID, 1)
-			if err != nil || delivery == nil {
-				t.Fatalf("claim fallback scoring delivery: %+v, %v", delivery, err)
-			}
+			delivery := claimCalculation()
 			readStart := func() persistence.CurrentFallbackCalculationStart {
 				t.Helper()
 				start, err := f.repository.ReadCurrentFallbackCalculationStart(ctx, f.runID, service.RankCurrentFallbackReleases)
@@ -376,7 +384,129 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					}
 				}
 			}
+			if !tc.full {
+				return
+			}
+
+			// Admit the refreshed target for the opposite completion order.
+			// Reuse the accepted stages and cached cards from the first run.
+			groupID := start.Target.GroupID
+			previous := f.runID
+			f.runID = uuid.New()
+			admission := f.admission
+			admission.RequestGeneration = 2
+			admission.ExpectedGroupRevision += "-refreshed"
+			admission.Parent = &persistence.Operation{ID: f.runID, Kind: "matching_evaluation_v1", State: "queued", Stage: "queued", Attempt: 1}
+			admission.ParentArgs = persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}
+			provider := *admission.Provider.Operation
+			provider.ID, provider.RiverJobID = uuid.New(), nil
+			admission.Provider = persistence.MatchingProviderRequest{Operation: &provider, Args: service.ProviderFetchOperationArgs{OperationID: provider.ID}}
+			// The SQL fixture seeds the SHA step directly. Local preview also
+			// needs the work identity normally recorded on analysis completion.
+			exec(`INSERT INTO source_work_variant_identity(work_id,media_variant_id)
+				SELECT l.work_id,s.success_sha_variant_id FROM incoming_group_location_execution l
+				JOIN source_analysis_step s ON s.work_id=l.work_id AND s.step='sha256'
+				WHERE l.group_id=?`, groupID)
+			exec(`UPDATE incoming_matching_generation SET requested_generation=2 WHERE group_id=?`, groupID)
+			admitted, err := f.repository.AdmitAutomaticFallbackMatchingRun(ctx, inserter, admission)
+			if err != nil || admitted.AlreadyAdmitted {
+				t.Fatalf("admit second fallback: %+v, %v", admitted, err)
+			}
+			exec(`INSERT INTO matching_fallback_stage_fact(run_id,stage_index,fact)
+				SELECT ?,stage_index,fact FROM matching_fallback_stage_fact WHERE run_id=?`, f.runID, previous)
+			delivery = claimCalculation()
+			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_auto_complete_albums','true')
+				ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+			applyPreferredLocalEdition(t, f, inserter, admission.RequestGeneration)
+			var receipt, localResult string
+			if err := f.db.NewRaw(`SELECT catalog_apply_receipt::text,local_catalog_result::text
+				FROM incoming_matching_generation g JOIN publication_automatic_album a
+					ON a.apply_operation_id=(g.catalog_apply_receipt->>'operation_id')::uuid
+				WHERE g.group_id=? AND catalog_apply_receipt->>'code'='local'
+				AND catalog_apply_receipt->>'generation'='2' AND local_catalog_result->>'generation'='2'
+				AND local_catalog_result#>>'{evidence,evaluation_decision,outcome}'='unique'`, groupID).Scan(ctx, &receipt, &localResult); err != nil {
+				t.Fatalf("Local did not win before fallback: %v", err)
+			}
+			start = readStart()
+			result = resultFor(start)
+			for _, changed := range []bool{true, false} {
+				publish(start, result, changed, nil)
+				var preserved bool
+				if err := f.db.NewRaw(`SELECT g.catalog_apply_receipt=?::jsonb AND g.local_catalog_result=?::jsonb
+					AND g.requested_generation=2 AND g.reconciled_generation=2
+					AND e.result_kind=? AND e.calc_order=? AND e.current_fallback_input IS NOT NULL
+					AND e.evaluation_evidence#>>'{evaluation_decision,outcome}'='unique'
+					AND e.evaluation_evidence#>>'{evaluation_decision,selected_release,provider_release_key}'=?
+					AND NOT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=e.target_run_id)
+					AND (SELECT count(*)=1 AND bool_and(apply_operation_id=(g.catalog_apply_receipt->>'operation_id')::uuid)
+						FROM publication_automatic_album)
+					FROM incoming_matching_generation g JOIN incoming_match_evaluation e USING(group_id)
+					WHERE g.group_id=? AND g.current_run_id=? AND e.target_run_id=g.current_run_id`,
+					receipt, localResult, persistence.MatchingFallbackCurrentResultKind, start.Order, releaseID, groupID, f.runID).
+					Scan(ctx, &preserved); err != nil || !preserved {
+					t.Fatalf("late fallback changed=%v must preserve both results and the sole Local publication: %v", changed, err)
+				}
+			}
 		})
+	}
+}
+
+func applyPreferredLocalEdition(t *testing.T, f fallbackSQLRun, inserter persistence.RiverInserter, generation int64) {
+	t.Helper()
+	ctx, groupID := f.ctx, f.admission.GroupID
+	catalog := service.NewLocalProviderCatalog(persistence.NewLocalProviderRepository(f.db,
+		local.NewRepository(f.db), mbprovider.NewRecordingRepository(f.db, persistence.CatalogMusicBrainzSource)), nil)
+	artist, err := catalog.Create(ctx, "artist", service.LocalProviderItem{Name: "Local Artist"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credits := []service.LocalProviderCredit{{ArtistID: artist.ID, Name: artist.Name}}
+	recording, err := catalog.Create(ctx, "recording", service.LocalProviderItem{Title: "Fallback Track", Credits: credits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	edition, err := catalog.Create(ctx, "release", service.LocalProviderItem{
+		Title: "Fixture Album", ReleaseGroupTitle: "Fixture Album", Credits: credits,
+		Tracks: []service.LocalProviderTrack{{RecordingID: recording.ID}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	matches := persistence.NewIncomingMatchCandidateRepository(f.db).WithRiverInserter(inserter).
+		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
+	// Creating the edition during an admitted search registers it for this
+	// generation. Consume that exact change together with the Local result.
+	changes, err := matches.ReadLocalEditionChanges(ctx, groupID, generation, false)
+	if err != nil || changes == nil || len(changes.IDs) != 1 || changes.IDs[0] != edition.ID || changes.Unpublishable[edition.ID] {
+		t.Fatalf("expected the new Local edition in the pending search: %v", err)
+	}
+	target, err := matches.CaptureMatchingLayoutTarget(ctx, groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calculator := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
+		Repository: persistence.NewMatchingLocalCatalogRepository(f.db),
+	})
+	layout, err := calculator.CalculateLayout(ctx, target.Captures, target.Threshold)
+	if err != nil || layout.Stage.ProviderReleaseID == nil || *layout.Stage.ProviderReleaseID != edition.ID || len(layout.Assignments) != 1 {
+		t.Fatalf("Local layout: %+v, %v", layout.Stage, err)
+	}
+	evidence, err := json.Marshal(map[string]any{"evaluation_decision": service.MatchingEvaluationDecision{
+		Version: persistence.MatchingDecisionVersion, GroupID: groupID, Outcome: service.MatchingDecisionOutcomeUnique,
+		SelectedRelease: &service.MatchingDecisionSelectedRelease{ProviderReleaseID: edition.ID, ProviderReleaseKey: layout.Stage.Decision.ReleaseID},
+		Assignments:     layout.Assignments,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := matches.SaveLocalCatalogResult(ctx, groupID, generation, persistence.LocalCatalogResult{
+		Changes: changes, LayoutTarget: target.Evidence, Evidence: evidence, HeaderDigest: layout.HeaderDigest,
+		ReleaseIDs: layout.ReleaseIDs, LayoutDigest: layout.LayoutDigest,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := matches.ResolveCatalogSelection(ctx, groupID, generation); err != nil {
+		t.Fatal(err)
 	}
 }
 

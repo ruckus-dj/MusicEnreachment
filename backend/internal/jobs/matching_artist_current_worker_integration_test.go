@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -33,6 +34,7 @@ import (
 
 type currentArtistAcquisitionScenario struct {
 	wireOnly, notFit, emptyCatalog, independentAnalysis, recoveredRecording, supersededApply bool
+	lateLocal                                                                                bool
 	headerRetry                                                                              string
 }
 
@@ -62,7 +64,7 @@ func TestMatchingCanonicalArtistEmptyCatalogReviewPostgreSQL(t *testing.T) {
 }
 
 func TestMatchingCanonicalArtistWireOnlyRefreshPreviewApplyPostgreSQL(t *testing.T) {
-	runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{wireOnly: true})
+	runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{wireOnly: true, lateLocal: true})
 }
 
 func TestMatchingCurrentArtistApplyCannotOverwriteNewerResultPostgreSQL(t *testing.T) {
@@ -236,6 +238,17 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	// matching does; no hand-written source rows or provider graph fixtures.
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
+	var remainder, localEdition uuid.UUID
+	wantMembers := 1
+	if independentAnalysis {
+		// The lower-priority edition can place both files, MusicBrainz only one.
+		remainder = addLocalFallbackRemainder(t, ctx, fixture, "2")
+		wantMembers = 2
+		localEdition = createMatchingLocalEdition(t, ctx, database, "Local Album",
+			&service.LocalProviderEdition{CatalogNumber: "LOCAL-ONLY-17"}, "Fixture Tracks", "ZZZZ").ID
+	} else if options.lateLocal {
+		localEdition = createMatchingLocalEdition(t, ctx, database, "Local Album", nil, "Fixture Tracks").ID
+	}
 	// Stop the analysis fixture's River client so it cannot claim the provider
 	// and matching deliveries driven manually below. The helper is idempotent,
 	// so the fixture can still stop the client and close the pool in cleanup.
@@ -248,8 +261,8 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(groupSnapshot.Groups) != 1 || len(groupSnapshot.Groups[0].Members) != 1 {
-		t.Fatalf("staged groups = %+v; want one ready group with one member", groupSnapshot.Groups)
+	if len(groupSnapshot.Groups) != 1 || len(groupSnapshot.Groups[0].Members) != wantMembers {
+		t.Fatalf("staged groups = %+v; want one ready group with %d members", groupSnapshot.Groups, wantMembers)
 	}
 	group := groupSnapshot.Groups[0]
 	var assertPendingAnalysis func()
@@ -321,6 +334,34 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		t.Fatalf("same-version admission replay = %+v, err=%v", replayed, err)
 	}
 	parentID = admitted.OriginalRunID
+	// Rebuild the worker dependencies from durable state at the point where
+	// this delivery resumes. Admission of the same MB run must be idempotent.
+	resumeCatalogs := func() {
+		t.Helper()
+		store := persistence.NewIncomingGroupingRepository(database)
+		candidates := persistence.NewIncomingMatchCandidateRepository(database).WithRiverInserter(client).
+			WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
+		calculator := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
+			Repository: persistence.NewMatchingLocalCatalogRepository(database),
+		})
+		reconcile := service.NewIncomingMatchingReconciliation(service.NewIncomingGroups(store), store, fetch,
+			repository, client, persistence.NewSourceInventoryRepository(database)).WithLocalFallback(candidates, calculator)
+		if err := reconcile.ReconcileCurrent(ctx, service.IncomingMatchingReconcileDelivery{
+			EventID: event.ID, RiverJobID: *event.RegisteredJobID, RiverAttempt: 1, Epoch: eventEpoch,
+		}); err != nil {
+			t.Fatalf("resume catalog search: %v", err)
+		}
+	}
+	if independentAnalysis {
+		resumeCatalogs()
+		var waiting bool
+		if err := database.NewRaw(`SELECT catalog_apply_receipt IS NULL AND current_run_id=?
+			AND jsonb_array_length(local_catalog_result#>'{evidence,evaluation_decision,assignments}')=2
+			AND NOT EXISTS (SELECT FROM matching_apply_request)
+			FROM incoming_matching_generation WHERE group_id=?`, parentID, group.ID).Scan(ctx, &waiting); err != nil || !waiting {
+			t.Fatalf("complete Local result must await MusicBrainz: %v", err)
+		}
+	}
 	var admittedMode string
 	if err := database.NewRaw(`SELECT COALESCE(output->>'canonical_mode','') FROM matching_acquisition_phase WHERE run_id=? AND revision=0`, parentID).Scan(ctx, &admittedMode); err != nil || admittedMode != "canonical_artist_v1" {
 		t.Fatalf("production admitted canonical mode = %q, err=%v", admittedMode, err)
@@ -1091,6 +1132,13 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		apply.ID, group.ID).Scan(ctx, &outcome); err != nil || outcome != wantOutcome {
 		t.Fatalf("current artist automatic apply receipt=%q err=%v; want %s", outcome, err, wantOutcome)
 	}
+	if options.lateLocal {
+		pending, err := inventory.ReadPendingCurrentRequests(ctx)
+		if err != nil || len(pending) != 1 || pending[0].GroupID != group.ID || !pending[0].ResumeLocal {
+			t.Fatalf("missing Local continuation after MB apply: %+v, %v", pending, err)
+		}
+		resumeCatalogs()
+	}
 	if providerRequests.Load() != beforeApplyRequests {
 		t.Fatalf("manual preview or automatic apply fetched from the provider: %d → %d", beforeApplyRequests, providerRequests.Load())
 	}
@@ -1119,6 +1167,47 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		installIndependentFirstPublication(t, ctx, fixture, client, album.Scope[0].PositionID)
 		assertPendingAnalysis()
 		assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
+	}
+	if localEdition != uuid.Nil {
+		restart := persistence.NewIncomingMatchCandidateRepository(database).WithRiverInserter(client)
+		if err := restart.ResolveCatalogSelection(ctx, group.ID, request.RequestGeneration); err != nil {
+			t.Fatalf("replay completed catalog selection: %v", err)
+		}
+		var preserved bool
+		err := database.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_generation g
+			JOIN incoming_match_evaluation e ON e.group_id=g.group_id AND e.target_run_id=g.current_run_id
+			WHERE g.group_id=? AND g.current_run_id=? AND g.requested_generation=? AND g.reconciled_generation=g.requested_generation
+			AND g.catalog_apply_receipt->>'code'='musicbrainz'
+			AND g.catalog_apply_receipt->>'generation'=g.requested_generation::text
+			AND g.local_catalog_result->>'generation'=g.requested_generation::text
+			AND g.local_catalog_result#>>'{evidence,evaluation_decision,outcome}'='unique'
+			AND g.local_catalog_result#>>'{evidence,evaluation_decision,selected_release,provider_release_id}'=?
+			AND jsonb_array_length(g.local_catalog_result#>'{evidence,evaluation_decision,assignments}')=?
+			AND e.evaluation_revision=? AND jsonb_array_length(e.evaluation_evidence#>'{evaluation_decision,assignments}')=1)
+			AND (SELECT count(*)=1 AND bool_and(apply_operation_id=?) FROM matching_apply_request)
+			AND (SELECT count(*)=1 FROM track_source)`,
+			group.ID, parentID, request.RequestGeneration, localEdition.String(), wantMembers, header.EvaluationRevision, apply.ID).Scan(ctx, &preserved)
+		if err != nil || !preserved {
+			t.Fatalf("catalog replay lost evidence or changed the MB assignment: %v", err)
+		}
+	}
+	if independentAnalysis {
+		activity, err := persistence.ReadIncomingMembershipActivity(ctx, database, group.ID)
+		if err != nil || !activity.ReviewOnly || len(activity.ActiveLocations) != 1 || activity.ActiveLocations[0].WorkID != remainder {
+			t.Fatalf("expected only the bonus track for review: %+v, %v", activity, err)
+		}
+		var solePublication bool
+		if err := database.NewRaw(`SELECT EXISTS (SELECT FROM automatic_publication_outcome a
+			JOIN publication_result_receipt r ON r.operation_id=a.publication_operation_id
+				AND r.position_id=a.position_id AND r.output_epoch=a.output_epoch
+			JOIN track_publication p ON p.position_id=r.position_id AND p.epoch=r.output_epoch AND p.generation=r.generation
+			WHERE a.apply_operation_id=? AND a.state='admitted')
+			AND NOT EXISTS (SELECT FROM publication_automatic_album)
+			AND (SELECT count(*)=1 FROM publication_result_receipt)
+			AND (SELECT count(*)=1 FROM operation WHERE kind=?)
+			AND (SELECT count(*)=1 FROM track_publication)`, apply.ID, (publication.TrackArgs{}).Kind()).Scan(ctx, &solePublication); err != nil || !solePublication {
+			t.Fatalf("expected a single MB publication after replay: %v", err)
+		}
 	}
 }
 
