@@ -785,9 +785,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 			projection.Generation = attempt.CandidateGeneration
 			if input.checkProviderLyrics() && attempt.PreparedLyrics.WarningCode != "" {
-				// A transport failure is not a new successful lookup.
-				projection.ResolutionWarningCode = attempt.PreparedLyrics.WarningCode
-				projection.LookupKey = ""
+				projection.retainLyricsWithWarning(attempt.PreparedLyrics.WarningCode)
 			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
 		}

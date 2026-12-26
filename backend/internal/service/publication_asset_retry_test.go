@@ -418,7 +418,7 @@ func TestPrepareProviderTagLyrics(t *testing.T) {
 	})
 	t.Run("confirmed absence", func(t *testing.T) {
 		fixture := newProviderTagLyricsFixture(t)
-		fixture.lookup.result = lrclib.LookupResult{}
+		fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupNotFound}
 		current := fixture.repository.capture.Current
 		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
 			Mode: "synced", Source: "none", LookupKey: persistence.PublicationLyricsKey(current.LyricsMatch, current.LyricsMode),
@@ -428,8 +428,34 @@ func TestPrepareProviderTagLyrics(t *testing.T) {
 		fixture := newProviderTagLyricsFixture(t)
 		fixture.repository.capture.Current.LyricsMatch.Title = ""
 		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
-			Mode: "synced", Source: "none", WarningCode: "lyrics_lookup_metadata_incomplete",
+			Source: "none", KeepCurrent: true, WarningCode: "lyrics_lookup_metadata_incomplete",
 		}, 0, 0)
+	})
+	t.Run("empty reply is not a negative answer", func(t *testing.T) {
+		fixture := newProviderTagLyricsFixture(t)
+		fixture.repository.capture.MaxAttempts = 1
+		fixture.lookup.result = lrclib.LookupResult{}
+		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
+			Source: "none", KeepCurrent: true, WarningCode: "lyrics_lookup_failed",
+		}, 0, 1)
+	})
+	t.Run("empty fallback after instrumental preserves CURRENT", func(t *testing.T) {
+		fixture := newProviderTagLyricsFixture(t)
+		fixture.repository.capture.MaxAttempts = 1
+		match := &fixture.repository.capture.Current.LyricsMatch
+		match.Artist, match.FallbackArtist = "A; B", "A feat. B"
+		fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}
+		load := fixture.service.lyrics.provider.Load
+		fixture.service.lyrics.provider.Load = func(ctx context.Context, query lrclib.Metadata, mode domain.CatalogMode) (lrclib.LookupResult, error) {
+			reply, err := load(ctx, query, mode)
+			if query.Artist == match.FallbackArtist {
+				return lrclib.LookupResult{}, err
+			}
+			return reply, err
+		}
+		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
+			Source: "none", KeepCurrent: true, WarningCode: "lyrics_lookup_failed",
+		}, 0, 2)
 	})
 	t.Run("network failure retries then preserves CURRENT without a new key", func(t *testing.T) {
 		fixture := newProviderTagLyricsFixture(t)

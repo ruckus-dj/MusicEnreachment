@@ -137,14 +137,81 @@ func TestProviderLyricsReceipt(t *testing.T) {
 	if err != nil || len(tags["LYRICS"]) != 1 || tags["LYRICS"][0] != receipt.Lyrics || assets.Lyrics.SHA256 != receipt.SHA256 || input.DesiredTags["LYRICS"][0] != "old" {
 		t.Fatalf("new lyrics = %v, %v, %v", tags, assets, err)
 	}
+	empty := PublicationPreparedLyrics{Source: "none", InputDigest: receipt.InputDigest}
+	if _, _, err := input.ProviderOutput(&empty); err == nil || before.acceptsProviderLyrics(&empty) {
+		t.Fatal("empty receipt authorized removal")
+	}
+	empty.KeepCurrent, empty.WarningCode = true, "lyrics_lookup_metadata_incomplete"
+	if tags, _, err := input.ProviderOutput(&empty); err != nil || !before.acceptsProviderLyrics(&empty) || tags["LYRICS"][0] != "old" {
+		t.Fatalf("skipped lookup lost CURRENT: %v, %v", tags, err)
+	}
+	absence := PublicationPreparedLyrics{Source: "none", LookupKey: receipt.LookupKey}
+	if tags, _, err := input.ProviderOutput(&absence); err != nil || !before.acceptsProviderLyrics(&absence) || len(tags["LYRICS"]) != 0 {
+		t.Fatalf("confirmed absence retained stale lyrics: %v, %v", tags, err)
+	}
 	after := before
+	after.LyricsLookupKey = absence.LookupKey
+	if after.acceptsProviderLyrics(&absence) {
+		t.Fatal("same key authorized removal")
+	}
+	after = before
 	after.LyricsMatch.Album = "Other"
 	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest {
 		t.Fatal("late lyrics still current")
 	}
 	after = before
 	after.KeepLyrics = true
-	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest {
+	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest || after.acceptsProviderLyrics(&absence) {
 		t.Fatal("manual authority did not revoke acquisition")
+	}
+}
+
+func TestKeepProviderLyrics(t *testing.T) {
+	current := PublicationCurrentWitness{Tags: map[string][]string{"LYRICS": {"old"}}}
+	current.Assets.Lyrics = PublicationLyricsOutcome{State: PublicationAssetEmbedded, SHA256: testAssetDigest("old")}
+	prior := PublicationInitialLyricsProjection{Source: "lrclib", Authority: "automatic", SHA256: current.Assets.Lyrics.SHA256,
+		Outcome: PublicationOptionalLyricsExactRoundTrip, LookupKey: strings.Repeat("a", 64)}
+	if keepProviderLyrics(current, prior, nil) {
+		t.Fatal("verified automatic lyrics protected from a new answer")
+	}
+	for _, desired := range []*librarymetadata.FieldValue{
+		{Authority: librarymetadata.AuthorityManual},
+		{State: librarymetadata.StateExplicitEmpty},
+	} {
+		if !keepProviderLyrics(current, prior, desired) {
+			t.Fatal("manual decision lost")
+		}
+	}
+	for _, source := range []string{"manual", "source", "unknown", ""} {
+		saved := prior
+		saved.Source, saved.LookupKey = source, ""
+		if !keepProviderLyrics(current, saved, nil) {
+			t.Fatalf("unproven lyrics replaceable: %q", source)
+		}
+	}
+	// The receipt remains strict. Only the previous successful answer
+	// survives a later failure in the stored projection.
+	currentInput := PublicationAssetCurrentInput{LyricsMode: "any", LRCLIBEnabled: true,
+		LyricsMatch: lrclib.Metadata{Title: "Old", Artist: "Artist", Duration: 180}}
+	oldKey := PublicationLyricsKey(currentInput.LyricsMatch, currentInput.LyricsMode)
+	prior.Version, prior.Source, prior.LookupKey = PublicationInitialLyricsVersion, "current", oldKey
+	prior.retainLyricsWithWarning("lyrics_lookup_failed")
+	if prior.LookupKey != oldKey || prior.ResolutionWarningCode != "lyrics_lookup_failed" ||
+		!validPublicationInitialLyricsProjection(prior, current.Generation) || keepProviderLyrics(current, prior, nil) ||
+		validLyricsLookupKey(oldKey, prior.Source, prior.ResolutionWarningCode) {
+		t.Fatal("failed refresh lost or reassigned the previous answer")
+	}
+	currentInput.LyricsLookupKey = prior.LookupKey
+	if currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: oldKey}) {
+		t.Fatal("unnecessary replacement at the previous key")
+	}
+	currentInput.LyricsMatch.Title = "New"
+	next := PublicationLyricsKey(currentInput.LyricsMatch, currentInput.LyricsMode)
+	if !currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: next}) {
+		t.Fatal("failed refresh prevented retry at the new key")
+	}
+	prior.SHA256 = testAssetDigest("different")
+	if !keepProviderLyrics(current, prior, nil) || !keepProviderLyrics(current, PublicationInitialLyricsProjection{}, nil) {
+		t.Fatal("recovered or mismatched lyrics replaceable")
 	}
 }

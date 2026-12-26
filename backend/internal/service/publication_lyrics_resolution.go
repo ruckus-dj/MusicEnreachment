@@ -67,6 +67,30 @@ func NewCachedPublicationLyricsResolver(registry *settings.Registry, client *lrc
 	return resolver
 }
 
+// Check each reply before fallback selection can hide a failed lookup
+// behind an earlier instrumental match.
+func (resolver *PublicationLyricsResolver) withConfirmedReplies() *PublicationLyricsResolver {
+	if resolver == nil {
+		return nil
+	}
+	confirmed := *resolver
+	if load := resolver.provider.Load; load != nil {
+		confirmed.provider.Load = func(ctx context.Context, query lrclib.Metadata, mode domain.CatalogMode) (lrclib.LookupResult, error) {
+			reply, err := load(ctx, query, mode)
+			if err != nil || reply.Found || reply.Track.Instrumental {
+				return reply, err
+			}
+			switch reply.Outcome {
+			case lrclib.LookupFound, lrclib.LookupNotFound, lrclib.LookupNoSyncedLyrics, lrclib.LookupInstrumental:
+				return reply, nil
+			default:
+				return reply, errors.New("unconfirmed LRCLIB response")
+			}
+		}
+	}
+	return &confirmed
+}
+
 func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request PublicationLyricsResolutionRequest) (PublicationLyricsResolution, error) {
 	capturedEnabled := request.capturedEnabled
 	if err := ctx.Err(); err != nil {

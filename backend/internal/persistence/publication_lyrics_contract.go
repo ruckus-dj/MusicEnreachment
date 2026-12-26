@@ -54,8 +54,24 @@ func validLyricsLookupKey(key, source, warning string) bool {
 		source == "none" && (warning == "" || warning == "lyrics_instrumental")
 }
 
+// A failed refresh did not acquire new lyrics. Keep the key of the
+// embedded text so a later lookup can distinguish reuse from a retry.
+func (projection *PublicationInitialLyricsProjection) retainLyricsWithWarning(warning string) {
+	projection.ResolutionWarningCode = warning
+	if !projection.hasProviderText() {
+		projection.LookupKey = ""
+	}
+}
+
+func (projection PublicationInitialLyricsProjection) hasProviderText() bool {
+	return (projection.Source == "lrclib" || projection.Source == "current") &&
+		projection.Outcome == PublicationOptionalLyricsExactRoundTrip && validSHA256(projection.LookupKey)
+}
+
 func validPublicationInitialLyricsProjection(projection PublicationInitialLyricsProjection, generation uuid.UUID) bool {
-	if !validLyricsLookupKey(projection.LookupKey, projection.Source, projection.ResolutionWarningCode) {
+	// Only the persisted summary may carry a warning about a later lookup.
+	// An acquisition receipt must still be a definitive answer for its key.
+	if !validLyricsLookupKey(projection.LookupKey, projection.Source, projection.ResolutionWarningCode) && !projection.hasProviderText() {
 		return false
 	}
 	if projection.LookupKey != "" {

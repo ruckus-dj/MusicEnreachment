@@ -16,7 +16,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
-	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -258,8 +257,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 			return current, ErrPublicationAssetPreparationConflict
 		}
 		current.LyricsLookupKey = projection.LookupKey
-		current.KeepLyrics = !enabled || projection.Source == "manual" || projection.Source == "source" ||
-			desired != nil && (desired.Authority == librarymetadata.AuthorityManual || desired.Provenance.Kind == librarymetadata.ProvenanceManual || desired.State == librarymetadata.StateExplicitEmpty)
+		current.KeepLyrics = !enabled || keepProviderLyrics(input.ProviderTags.Current, projection, desired)
 		if current.LyricsLookupKey == "" && projection.ResolutionWarningCode == "" && sameLyricsTags(input.DesiredTags, input.ProviderTags.Current.Tags) {
 			// Legacy output without a provider answer must not start a search on a genre-only edit.
 			current.KeepLyrics = true
@@ -424,8 +422,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
 		}
-		if input.checkProviderLyrics() && (current.KeepLyrics && !prepared.KeepCurrent || prepared.Source != "none" && prepared.Source != "lrclib" ||
-			!prepared.KeepCurrent && current.LyricsMatch.Duration > 0 && prepared.LookupKey != "" && prepared.LookupKey != PublicationLyricsKey(current.LyricsMatch, current.LyricsMode)) {
+		if input.checkProviderLyrics() && !current.acceptsProviderLyrics(&prepared) {
 			return ErrPublicationAssetInputsChanged
 		}
 		prepared.InputDigest = PublicationFirstLyricsInputDigest(current)

@@ -141,7 +141,7 @@ type matchingRecheckHashCommands struct{}
 type matchingRecheckNoLyrics struct{}
 
 func (matchingRecheckNoLyrics) Lookup(context.Context, lrclib.Metadata) (lrclib.LookupResult, error) {
-	return lrclib.LookupResult{}, nil
+	return lrclib.LookupResult{Outcome: lrclib.LookupNotFound}, nil
 }
 
 type captureLocalFallbackCommit struct {

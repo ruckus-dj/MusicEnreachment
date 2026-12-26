@@ -88,15 +88,19 @@ func (service *PublicationAssetPreparer) prepareProviderTagLyrics(
 	if persistence.PublicationLyricsKey(request.Metadata, current.LyricsMode) == current.LyricsLookupKey {
 		return keep, nil
 	}
-	resolved, err := service.lyrics.ResolveWithEnabled(ctx, request, current.LRCLIBEnabled)
+	resolved, err := service.lyrics.withConfirmedReplies().ResolveWithEnabled(ctx, request, current.LRCLIBEnabled)
 	if err != nil {
 		return persistence.PublicationPreparedLyrics{}, fmt.Errorf("resolve provider tag lyrics: %w", err)
 	}
-	if publicationLyricsLookupRetryable(resolved.WarningCode) {
-		if capture.Guard.RiverAttempt < capture.MaxAttempts {
-			return persistence.PublicationPreparedLyrics{}, errors.New("provider tag lyrics lookup failed")
-		}
+	if publicationLyricsLookupRetryable(resolved.WarningCode) && capture.Guard.RiverAttempt < capture.MaxAttempts {
+		return persistence.PublicationPreparedLyrics{}, errors.New("provider tag lyrics lookup failed")
+	}
+	// A skipped or failed request says nothing about the previous text.
+	if resolved.LookupKey == "" {
 		keep.WarningCode = resolved.WarningCode
+		if keep.WarningCode == "" {
+			keep.WarningCode = "lyrics_lookup_failed"
+		}
 		return keep, nil
 	}
 	return persistence.PublicationPreparedLyrics{

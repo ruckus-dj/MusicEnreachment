@@ -23,6 +23,9 @@ func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx
 	if err != nil {
 		return false, err
 	}
+	if input.checkProviderLyrics() && !current.acceptsProviderLyrics(attempt.PreparedLyrics) {
+		return false, nil
+	}
 	return attempt.PreparedLyrics != nil && attempt.PreparedLyrics.InputDigest == PublicationFirstLyricsInputDigest(current), nil
 }
 
