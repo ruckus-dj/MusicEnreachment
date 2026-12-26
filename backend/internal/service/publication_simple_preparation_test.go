@@ -236,12 +236,17 @@ func TestSimplePreparationInitialLyricsConsumesPreparedReceipt(t *testing.T) {
 					ConfiguredRootPath: filepath.Dir(filepath.Dir(inputPath)), InventoryRootPath: filepath.Dir(filepath.Dir(inputPath)),
 					RelativePath: "album/track.flac", SizeBytes: info.Size(), MTime: info.ModTime().UTC().Truncate(time.Microsecond),
 					AnalysisPolicyVersion: 1, FFProbeVersion: "test", AudioFacts: persistence.PersistedAudioFacts{StreamIndex: 2, Codec: "flac", Lossless: &lossless, Container: "flac", SupportedSourceContainer: true},
+					LyricsMatch:      lrclib.Metadata{Artist: "Current Artist", Title: "Current Title"},
 					AnalysedMetadata: &persistence.PublicationAnalysedMetadata{Tags: map[string][]string{"ARTIST": {"Frozen Artist"}, "TITLE": {"Frozen Title"}, "ALBUM": {"Frozen Album"}}, DurationSeconds: &frozenDuration, MetadataResultID: uuid.New(), WinningResultID: uuid.New()},
 				},
 			}
 			receipt := tc.prepared
 			if receipt == nil {
-				read := func(string) (*persistence.PublicationFirstLyricsResult, error) {
+				read := func(key string) (*persistence.PublicationFirstLyricsResult, error) {
+					want := lrclib.Metadata{Artist: "Current Artist", Title: "Current Title", Duration: frozenDuration}
+					if key != persistence.PublicationLyricsKey(want, "plain") {
+						t.Fatalf("unexpected explicit lookup key %q", key)
+					}
 					if tc.desired != nil {
 						t.Fatal("manual authority must bypass the stored provider result")
 					}

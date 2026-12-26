@@ -18,6 +18,7 @@ const (
 type PublicationInitialLyricsProjection struct {
 	Version                    int       `json:"version"`
 	Generation                 uuid.UUID `json:"generation"`
+	LookupKey                  string    `json:"lookup_key,omitempty"`
 	Source                     string    `json:"source"`
 	SHA256                     string    `json:"sha256"`
 	Outcome                    string    `json:"outcome"`
@@ -34,13 +35,38 @@ type PublicationInitialLyricsProjection struct {
 type PublicationInitialLyricsAcquisitionRecord struct {
 	Version     int                           `json:"version"`
 	Authority   PublicationInitialLyricsInput `json:"authority"`
+	LookupKey   string                        `json:"lookup_key,omitempty"`
 	Source      string                        `json:"source"`
 	Lyrics      string                        `json:"lyrics"`
 	SHA256      string                        `json:"sha256"`
 	WarningCode string                        `json:"warning_code"`
 }
 
+// A lookup key identifies a definitive provider answer, including absence.
+func validLyricsLookupKey(key, source, warning string) bool {
+	if key == "" {
+		return true
+	}
+	if !validSHA256(key) {
+		return false
+	}
+	return (source == "lrclib" || source == "current") && warning == "" ||
+		source == "none" && (warning == "" || warning == "lyrics_instrumental")
+}
+
 func validPublicationInitialLyricsProjection(projection PublicationInitialLyricsProjection, generation uuid.UUID) bool {
+	if !validLyricsLookupKey(projection.LookupKey, projection.Source, projection.ResolutionWarningCode) {
+		return false
+	}
+	if projection.LookupKey != "" {
+		if projection.Source == "none" {
+			if projection.Outcome != PublicationInitialLyricsNotRequested && projection.Outcome != PublicationAutomaticLyricsRetryNoResult {
+				return false
+			}
+		} else if projection.Outcome != PublicationOptionalLyricsExactRoundTrip {
+			return false
+		}
+	}
 	validSource := projection.Source == "none" && projection.SHA256 == "" ||
 		(projection.Source == "source" || projection.Source == "lrclib" || projection.Source == "manual" || projection.Source == "current") && validSHA256(projection.SHA256) ||
 		projection.Outcome == PublicationInitialLyricsObservedAfterInterruption && projection.Source == "unknown" && (projection.SHA256 == "" || validSHA256(projection.SHA256))

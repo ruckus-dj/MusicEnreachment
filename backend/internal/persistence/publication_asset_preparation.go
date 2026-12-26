@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"time"
 	"unicode/utf8"
 
@@ -44,12 +43,16 @@ type PublicationPreparedLyrics struct {
 	Lyrics      string `json:"lyrics"`
 	SHA256      string `json:"sha256"`
 	WarningCode string `json:"warning_code"`
+	LookupKey   string `json:"lookup_key,omitempty"`
 	InputDigest string `json:"input_digest,omitempty"`
 }
 
 // Validate enforces source provenance, the bounded LRC envelope, and an exact
 // digest without normalizing lyric bytes.
 func (prepared PublicationPreparedLyrics) Validate() error {
+	if !validLyricsLookupKey(prepared.LookupKey, prepared.Source, prepared.WarningCode) {
+		return errors.New("prepared lyrics lookup key is invalid")
+	}
 	if prepared.InputDigest != "" && !validSHA256(prepared.InputDigest) {
 		return errors.New("prepared lyrics input digest is invalid")
 	}
@@ -99,16 +102,29 @@ type PublicationAssetCurrentInput struct {
 	LyricsMode    string
 }
 
-// PublicationFirstLyricsInputDigest binds a preflight result to its effective
-// lyrics authority, analysed source and provider policy, not unrelated fields
-// of the position.
+// PublicationFirstLyricsInputDigest binds preflight to the resolver inputs.
+// Source identity and the full publication revision are checked separately.
 func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) string {
-	if current.InitialLyrics != nil {
-		authority := *current.InitialLyrics
-		authority.ExpectedMetadataRevision = 0
-		current.InitialLyrics = &authority
+	audio := PublicationAudioInput{AnalysedMetadata: current.Metadata, LyricsMatch: current.LyricsMatch}
+	input := struct {
+		Initial   *PublicationInitialLyricsInput
+		Lookup    lrclib.Metadata
+		Enabled   bool
+		Mode      string
+		Embedded  string
+		Ambiguous bool
+	}{
+		Lookup:  audio.LyricsLookupMetadata(),
+		Enabled: current.LRCLIBEnabled,
+		Mode:    current.LyricsMode,
 	}
-	digest := sha256.Sum256(mustPublicationJSON(current))
+	if current.InitialLyrics != nil {
+		input.Initial = &PublicationInitialLyricsInput{Desired: current.InitialLyrics.Desired}
+	}
+	if current.Metadata != nil {
+		input.Embedded, input.Ambiguous = lrclib.SourceLyrics(current.Metadata.Tags, current.LyricsMode)
+	}
+	digest := sha256.Sum256(mustPublicationJSON(input))
 	return hex.EncodeToString(digest[:])
 }
 
@@ -196,12 +212,10 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 	var revision int64
 	var generation, epoch *uuid.UUID
 	var releaseID uuid.UUID
-	var recordingID *uuid.UUID
-	var medium, ordinal int
-	if err := tx.NewRaw(`SELECT p.metadata,p.metadata_revision,c.generation,n.output_epoch,p.release_id,p.recording_id,p.medium,p.position
+	if err := tx.NewRaw(`SELECT p.metadata,p.metadata_revision,c.generation,n.output_epoch,p.release_id
 		FROM release_track p CROSS JOIN publication_namespace_state n
 		LEFT JOIN track_publication c ON c.position_id=p.id
-		WHERE p.id=? AND n.singleton`, attempt.PositionID).Scan(ctx, &raw, &revision, &generation, &epoch, &releaseID, &recordingID, &medium, &ordinal); err != nil {
+		WHERE p.id=? AND n.singleton`, attempt.PositionID).Scan(ctx, &raw, &revision, &generation, &epoch, &releaseID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return current, ErrPublicationAssetPreparationConflict
 		}
@@ -215,16 +229,6 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		return current, err
 	}
 	current.LRCLIBEnabled, current.LyricsMode = enabled, mode
-	if enabled && input.Audio != nil && attempt.CurrentFirstScope == nil {
-		// A matching move retains its admitted edition across later rebindings.
-		current.LyricsMatch = input.Audio.LyricsMatch
-	} else if enabled {
-		facts, err := readPublicationLyricsMatchFacts(ctx, tx, releaseID, attempt.PositionID, medium, ordinal, recordingID)
-		if err != nil {
-			return current, err
-		}
-		current.LyricsMatch = facts.lyricsMatch()
-	}
 	desired, ok := decodePublicationLyricsAuthority(raw)
 	if !ok {
 		return current, ErrPublicationAssetPreparationConflict
@@ -233,6 +237,38 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		if revision != retry.ExpectedMetadataRevision ||
 			!sameJSONValue(json.RawMessage(mustJSON(desired)), json.RawMessage(mustJSON(retry.Desired))) {
 			return current, ErrPublicationAssetPreparationConflict
+		}
+	}
+	if enabled && input.Audio != nil && attempt.CurrentFirstScope == nil {
+		// A matching move retains the admitted tags across later rebindings.
+		match := input.Audio.LyricsMatch
+		current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, match.Duration, match)
+	} else if enabled {
+		metadata, err := decodePositionPublicationMetadata(raw, revision)
+		if err != nil {
+			return current, err
+		}
+		snapshot := &LibraryFirstPublicationContext{
+			Library:        &LibraryPublicationContext{ReleaseID: releaseID, PositionID: attempt.PositionID, Metadata: metadata},
+			TemplateTokens: make(map[string]string),
+		}
+		var position firstPublicationPosition
+		if err := readFirstPublicationTagsTx(ctx, tx, snapshot, &position); err != nil {
+			// A recovered CURRENT can lack a binding for the original credits.
+			// Use its ARTIST verbatim when there is no reliable split.
+			if input.AutomaticLyricsRetry != nil && errors.Is(err, ErrIncomingMatchConflict) {
+				current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, 0, lrclib.Metadata{})
+				return current, nil
+			}
+			return current, err
+		}
+		if input.AutomaticLyricsRetry != nil {
+			current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, 0, lyricsArtistVariants(snapshot.Tags.Position.Artist))
+		} else {
+			current.LyricsMatch, err = position.readLyricsMatch(ctx, tx, snapshot)
+			if err != nil {
+				return current, err
+			}
 		}
 	}
 	if input.InitialLyrics == nil {
@@ -349,11 +385,10 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
 		}
-		if !reflect.DeepEqual(observed, current) || prepared.Source != "manual" && prepared.Lyrics != "" && !lrclib.AllowedFormat(current.LyricsMode, lrclib.LyricsFormat(prepared.Lyrics)) {
+		prepared.InputDigest = PublicationFirstLyricsInputDigest(current)
+		if prepared.InputDigest != PublicationFirstLyricsInputDigest(observed) ||
+			prepared.Source != "manual" && prepared.Lyrics != "" && !lrclib.AllowedFormat(current.LyricsMode, lrclib.LyricsFormat(prepared.Lyrics)) {
 			return ErrPublicationAssetInputsChanged
-		}
-		if input.InitialLyrics != nil {
-			prepared.InputDigest = PublicationFirstLyricsInputDigest(current)
 		}
 		encoded, err := json.Marshal(prepared)
 		if err != nil {
@@ -415,7 +450,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return err
 		}
-		if !reflect.DeepEqual(current, latest) {
+		if prepared.InputDigest != PublicationFirstLyricsInputDigest(latest) {
 			return ErrPublicationAssetInputsChanged
 		}
 		changed = true

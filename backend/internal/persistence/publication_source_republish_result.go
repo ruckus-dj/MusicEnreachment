@@ -230,7 +230,7 @@ func publicationTagIsLyrics(key string) bool {
 }
 
 func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, generation uuid.UUID, actual PublicationLyricsOutcome, outcome PublicationSourceRepublishLyricsOutcome) (*PublicationInitialLyricsProjection, error) {
-	if input == nil || input.Lyrics.WarningCode == "" && input.Lyrics.State != "value" {
+	if input == nil || input.Lyrics.LookupKey == "" && input.Lyrics.WarningCode == "" && input.Lyrics.State != "value" {
 		return nil, nil
 	}
 	if outcome == PublicationSourceRepublishLyricsObservedAfterInterruption {
@@ -274,6 +274,9 @@ func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, gen
 		AuthorityMetadataRevision: input.LyricsAuthority.ExpectedMetadataRevision,
 		AuthorityState:            string(librarymetadata.StateAbsent), Authority: string(librarymetadata.AuthorityAutomatic),
 		AuthorityProvenance: string(librarymetadata.ProvenanceSourceMetadata),
+	}
+	if outcome != PublicationSourceRepublishLyricsRebuiltWithoutLyrics {
+		projection.LookupKey = input.Lyrics.LookupKey
 	}
 	if desired := input.LyricsAuthority.Desired; desired != nil {
 		projection.AuthorityState = string(desired.State)

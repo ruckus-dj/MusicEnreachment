@@ -5,7 +5,64 @@ import (
 	"encoding/hex"
 	"strings"
 	"testing"
+
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
+
+func TestPublicationFirstLyricsInputDigest(t *testing.T) {
+	measured := 182.5
+	current := PublicationAssetCurrentInput{
+		InitialLyrics: &PublicationInitialLyricsInput{ExpectedMetadataRevision: 1},
+		Metadata: &PublicationAnalysedMetadata{
+			Tags:            map[string][]string{"GENRE": {"Rock"}, "TITLE": {"Original"}},
+			DurationSeconds: &measured,
+		},
+		LyricsMatch:   lrclib.Metadata{Title: "Final", Artist: "A; B", FallbackArtist: "A & B", Duration: 180},
+		LRCLIBEnabled: true,
+		LyricsMode:    "any",
+	}
+	digest := PublicationFirstLyricsInputDigest(current)
+	current.InitialLyrics.ExpectedMetadataRevision++
+	current.Metadata.Tags["GENRE"] = []string{"Jazz"}
+	current.Metadata.Tags["TITLE"] = []string{"Still overridden"}
+	measured = 180
+	if PublicationFirstLyricsInputDigest(current) != digest {
+		t.Fatal("unrelated metadata invalidated the prepared lookup")
+	}
+	current.LyricsMatch.Duration = 0
+	if PublicationFirstLyricsInputDigest(current) != digest {
+		t.Fatal("same effective duration invalidated the prepared lookup")
+	}
+
+	requireChange := func(field string) {
+		t.Helper()
+		next := PublicationFirstLyricsInputDigest(current)
+		if next == digest {
+			t.Fatalf("missed change to %s", field)
+		}
+		digest = next
+	}
+	measured++
+	requireChange("measured duration")
+	current.LyricsMatch.Title = ""
+	requireChange("projected title")
+	current.LyricsMatch.FallbackArtist = "A feat. B"
+	requireChange("fallback artist")
+	current.LyricsMode = "plain"
+	requireChange("mode")
+	current.Metadata.Tags["lyrics"] = []string{"one", "two"}
+	requireChange("ambiguous embedded lyrics")
+	current.Metadata.Tags["lyrics"] = []string{"one"}
+	requireChange("embedded lyrics")
+	manual := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "[00:01]one", true)
+	current.InitialLyrics.Desired = &manual
+	requireChange("manual authority")
+	manual.Value = "[00:01]two"
+	requireChange("manual text")
+	manual = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+	requireChange("explicit absence")
+}
 
 func TestPublicationPreparedLyricsValidation(t *testing.T) {
 	lyrics := "[00:01.00]hello\n[00:02.50]world\n"
@@ -44,10 +101,10 @@ func TestPublicationPreparedLyricsValidation(t *testing.T) {
 func TestFirstLyricsSelectsExactStoredVariant(t *testing.T) {
 	synced, plain := "[00:01]line", "line\r\n"
 	a, b := sha256.Sum256([]byte(synced)), sha256.Sum256([]byte(plain))
-	result := PublicationFirstLyricsResult{Outcome: "found", Lyrics: &synced, LyricsSHA256: a[:], PlainLyrics: &plain, PlainSHA256: b[:]}
+	result := PublicationFirstLyricsResult{LookupKey: testAssetDigest("query"), Outcome: "found", Lyrics: &synced, LyricsSHA256: a[:], PlainLyrics: &plain, PlainSHA256: b[:]}
 	for mode, want := range map[string]string{"synced": synced, "any": synced, "plain": plain} {
 		got, err := result.Prepared(mode)
-		if err != nil || got.Lyrics != want {
+		if err != nil || got.Lyrics != want || got.LookupKey != result.LookupKey {
 			t.Fatalf("%s: %+v, %v", mode, got, err)
 		}
 	}
@@ -56,7 +113,7 @@ func TestFirstLyricsSelectsExactStoredVariant(t *testing.T) {
 		t.Fatal("accepted plain text in the synced field of a found result")
 	}
 	result.Outcome, result.Lyrics, result.LyricsSHA256 = "no_synced_lyrics", nil, nil
-	if got, err := result.Prepared("synced"); err != nil || got.Source != "none" {
+	if got, err := result.Prepared("synced"); err != nil || got.Source != "none" || got.LookupKey != result.LookupKey {
 		t.Fatalf("plain leaked into synced publication: %+v, %v", got, err)
 	}
 	if got, err := result.Prepared("any"); err != nil || got.Lyrics != plain {

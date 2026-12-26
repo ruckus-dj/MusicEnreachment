@@ -128,7 +128,7 @@ func (repository *SetupManagerRepository) CheckPublicationResultCurrent(ctx cont
 			return nil
 		}
 		if input.AutomaticLyricsRetry != nil {
-			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt.PositionID, *input.AutomaticLyricsRetry)
+			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
 			if err != nil {
 				return fmt.Errorf("check publication result freshness: validate automatic lyrics authority: %w", err)
 			}

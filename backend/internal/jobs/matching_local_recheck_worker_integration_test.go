@@ -1688,8 +1688,8 @@ func verifyCurrentLocalAlbumSelectsUnselectedSource(t *testing.T, ctx context.Co
 	if err := db.NewRaw(`SELECT scope::text FROM publication_automatic_album WHERE apply_operation_id=?`, album.ApplyOperationID).Scan(ctx, &oldScope); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO publication_first_lyrics_result(position_id,outcome)
-		VALUES (?,'not_found')`, lookup.PositionID); err != nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO publication_first_lyrics_result(position_id,lookup_key,outcome)
+		VALUES (?,?,'not_found')`, lookup.PositionID, lookup.LookupKey); err != nil {
 		t.Fatal(err)
 	}
 	injected := errors.New("roll back current FIRST after selecting the source")

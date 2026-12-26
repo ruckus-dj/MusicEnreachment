@@ -27,6 +27,7 @@ type PublicationAutoAlbumArgs struct {
 	// FirstLyricsPosition distinguishes durable result signals from dispatchers
 	// that may have read before the result committed.
 	FirstLyricsPosition *uuid.UUID `json:"first_lyrics_position,omitempty"`
+	FirstLyricsVersion  int64      `json:"first_lyrics_version,omitempty"`
 }
 
 // ErrPublicationAlbumDeliveryStale means the durable album request belongs to a

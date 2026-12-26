@@ -134,7 +134,7 @@ func (repository *SetupManagerRepository) ReadLibraryFirstPublicationContext(ctx
 // readLibraryFirstPublicationContextTx reads the same factual inputs as the
 // public snapshot reader, but allows admission to consume them in its existing
 // transaction rather than opening a nested transaction.
-func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, out **LibraryFirstPublicationContext) error {
+func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, out **LibraryFirstPublicationContext) error {
 	var library *LibraryPublicationContext
 	if err := readLibraryPublicationContextTx(ctx, tx, releaseID, positionID, &library); err != nil {
 		return err
@@ -148,14 +148,6 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		}
 		result.NamespaceClaims = claims
 	}
-	var release struct {
-		ID              uuid.UUID       `bun:"id,type:uuid"`
-		PrimaryArtistID *uuid.UUID      `bun:"primary_artist_id,type:uuid"`
-		Title           string          `bun:"title"`
-		Metadata        json.RawMessage `bun:"metadata,type:jsonb"`
-		Revision        int64           `bun:"metadata_revision"`
-		ArtworkMBID     *uuid.UUID      `bun:"artwork_mbid,type:uuid"`
-	}
 	cover, err := readEffectiveReleaseCoverSummary(ctx, tx, releaseID)
 	if err != nil {
 		return fmt.Errorf("read first publication effective cover: %w", err)
@@ -166,6 +158,46 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		return fmt.Errorf("read first publication effective cover input: %w", err)
 	}
 	result.EffectiveCoverInput = coverInput
+	var position firstPublicationPosition
+	if err := readFirstPublicationTagsTx(ctx, tx, result, &position); err != nil {
+		return err
+	}
+	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
+		return err
+	}
+	lyricsMatch, err := position.readLyricsMatch(ctx, tx, result)
+	if err != nil {
+		return err
+	}
+	for i := range result.Sources {
+		result.Sources[i].Input.LyricsMatch = lyricsMatch
+	}
+	*out = result
+	return nil
+}
+
+type firstPublicationPosition struct {
+	PositionID      uuid.UUID  `bun:"id,type:uuid"`
+	PrimaryArtistID *uuid.UUID `bun:"primary_artist_id,type:uuid"`
+	TrackID         uuid.UUID  `bun:"track_id,type:uuid"`
+	RecordingID     *uuid.UUID `bun:"recording_id,type:uuid"`
+	Medium          int        `bun:"medium"`
+	Ordinal         int        `bun:"position"`
+}
+
+// Asset preparation needs the same effective tags without rereading sources,
+// namespace claims or artwork. CURRENT retries only use the artist credits.
+func readFirstPublicationTagsTx(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, position *firstPublicationPosition) error {
+	library := result.Library
+	releaseID, positionID := library.ReleaseID, library.PositionID
+	var release struct {
+		ID              uuid.UUID       `bun:"id,type:uuid"`
+		PrimaryArtistID *uuid.UUID      `bun:"primary_artist_id,type:uuid"`
+		Title           string          `bun:"title"`
+		Metadata        json.RawMessage `bun:"metadata,type:jsonb"`
+		Revision        int64           `bun:"metadata_revision"`
+		ArtworkMBID     *uuid.UUID      `bun:"artwork_mbid,type:uuid"`
+	}
 	if err := tx.NewRaw(`SELECT id,primary_artist_id,title,metadata,metadata_revision,
 		(`+releaseMusicBrainzEditionQuery+`local_release.id) AS artwork_mbid FROM local_release WHERE id=?`, releaseID).Scan(ctx, &release); err != nil {
 		return fmt.Errorf("read first publication release metadata: %w", err)
@@ -173,15 +205,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	if release.ArtworkMBID != nil {
 		result.ArtworkEditionMBID = *release.ArtworkMBID
 	}
-	var position struct {
-		PositionID      uuid.UUID  `bun:"id,type:uuid"`
-		PrimaryArtistID *uuid.UUID `bun:"primary_artist_id,type:uuid"`
-		TrackID         uuid.UUID  `bun:"track_id,type:uuid"`
-		RecordingID     *uuid.UUID `bun:"recording_id,type:uuid"`
-		Medium          int        `bun:"medium"`
-		Ordinal         int        `bun:"position"`
-	}
-	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id,recording_id,medium,position FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, &position); err != nil {
+	if err := tx.NewRaw(`SELECT id,primary_artist_id,track_id,recording_id,medium,position FROM release_track WHERE id=? AND release_id=?`, positionID, releaseID).Scan(ctx, position); err != nil {
 		return fmt.Errorf("read first publication position: %w", err)
 	}
 	var track struct {
@@ -201,21 +225,9 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	releaseProjection := releaseEnv.ForPublication()
 	releaseEnv = &releaseProjection
 	result.Tags.Release.Desired = releaseEnv
-	txValue, ok := tx.(bun.Tx)
-	if !ok {
-		return errors.New("first publication release identifiers require a transaction")
-	}
-	if err := readFirstPublicationProviderRelease(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
+	if err := readFirstPublicationProviderRelease(ctx, tx, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
 		return err
 	}
-	lyricsFacts := result.providerFacts
-	if result.MetadataEdition != "musicbrainz" {
-		lyricsFacts, err = readPublicationLyricsMatchFacts(ctx, txValue, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID)
-		if err != nil {
-			return err
-		}
-	}
-	lyricsMatch := lyricsFacts.lyricsMatch()
 	facts := result.providerFacts
 	var manualTitle *string
 	if result.MetadataEdition != "" {
@@ -355,17 +367,10 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 	}
 	applyFirstPublicationProviderFacts(result)
 	applyFirstPublicationPathTokens(result)
-	if err := resolveFirstPublicationGenres(ctx, txValue, result, releaseID, positionID); err != nil {
+	if err := resolveFirstPublicationGenres(ctx, tx, result, releaseID, positionID); err != nil {
 		return err
 	}
 	result.Metadata = rawMetadata
-	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
-		return err
-	}
-	for i := range result.Sources {
-		result.Sources[i].Input.LyricsMatch = lyricsMatch
-	}
-	*out = result
 	return nil
 }
 

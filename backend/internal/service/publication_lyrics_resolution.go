@@ -7,6 +7,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/mediacache"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
@@ -40,6 +41,7 @@ type PublicationLyricsResolutionRequest struct {
 // PublicationLyricsResolution is acquisition evidence, not a publication receipt.
 // The stage writer still must validate the actual embedded bytes independently.
 type PublicationLyricsResolution struct {
+	LookupKey   string
 	Source      string
 	Lyrics      string
 	SHA256      string
@@ -130,13 +132,16 @@ func (resolver *PublicationLyricsResolver) Resolve(ctx context.Context, request 
 	if err != nil {
 		return PublicationLyricsResolution{Source: "none", WarningCode: "lyrics_lookup_failed"}, nil
 	}
+	resolved := PublicationLyricsResolution{Source: "none"}
 	if result.Instrumental {
-		return PublicationLyricsResolution{Source: "none", WarningCode: "lyrics_instrumental"}, nil
+		resolved.WarningCode = "lyrics_instrumental"
+	} else if result.Text != "" {
+		resolved = resolvedPublicationLyrics(result.Provider, result.Text)
 	}
-	if result.Text == "" {
-		return PublicationLyricsResolution{Source: "none"}, nil
+	if len(providers) == 1 {
+		resolved.LookupKey = persistence.PublicationLyricsKey(metadata, mode)
 	}
-	return resolvedPublicationLyrics(result.Provider, result.Text), nil
+	return resolved, nil
 }
 
 // ResolveWithEnabled applies the resolver policy using a setting captured by

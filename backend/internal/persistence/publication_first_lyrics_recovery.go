@@ -68,7 +68,7 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstLyricsDeliveries(
 				}
 				// Only a terminal job without a definitive result exhausts
 				// the lookup. Never clear a concurrently admitted successor.
-				if err := retireAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, *lookup, present && fact == nil); err != nil {
+				if err := retireAutomaticFirstLyricsLookup(ctx, tx, row, position.PositionID, *lookup, present && fact.forKey(lookup.Key) == nil); err != nil {
 					return err
 				}
 				active, err = automaticFirstLyricsDeliveryActive(ctx, tx, owner.ApplyID, position.PositionID, lookup)

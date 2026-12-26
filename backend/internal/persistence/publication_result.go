@@ -619,7 +619,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		}
 		if !orderedOrdinaryInstall && input.AutomaticLyricsRetry != nil {
-			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt.PositionID, *input.AutomaticLyricsRetry)
+			matches, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
 			if err != nil {
 				return fmt.Errorf("commit publication result: validate automatic lyrics authority: %w", err)
 			}
@@ -740,6 +740,9 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		}
 		if sourceRepublish {
 			if sourceLyricsProjection != nil {
+				if !validPublicationInitialLyricsProjection(*sourceLyricsProjection, attempt.CandidateGeneration) {
+					return errors.New("commit publication result: invalid source republish lyrics summary")
+				}
 				publication.InitialLyrics = mustPublicationJSON(*sourceLyricsProjection)
 			}
 		} else if result.InitialLyrics != nil {
@@ -748,8 +751,19 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if !validPublicationInitialLyricsProjection(projection, attempt.CandidateGeneration) {
 				return errors.New("commit publication result: invalid lyrics summary")
 			}
+			if projection.LookupKey != "" {
+				receipt := attempt.PreparedLyrics
+				if attempt.CurrentFirstStart != nil {
+					receipt = &attempt.CurrentFirstStart.Lyrics
+				}
+				if receipt == nil || receipt.LookupKey != projection.LookupKey || receipt.Source != projection.Source ||
+					receipt.SHA256 != projection.SHA256 || receipt.WarningCode != projection.ResolutionWarningCode ||
+					assets.Lyrics.SHA256 != projection.SHA256 {
+					return errors.New("commit publication result: lyrics summary does not match acquisition")
+				}
+			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
-		} else if previous != nil && len(previous.InitialLyrics) != 0 &&
+		} else if previous != nil && len(previous.InitialLyrics) != 0 && input.AutomaticLyricsRetry == nil &&
 			(upgrade || input.ManualLyrics == nil && (!plainTagOnlyRewrite(input) || plainRewriteLyricsUnchanged(*previous, observation, assets))) {
 			var projection PublicationInitialLyricsProjection
 			if err := decodeStrictJSON(previous.InitialLyrics, &projection); err != nil || !validPublicationInitialLyricsProjection(projection, previous.Generation) {

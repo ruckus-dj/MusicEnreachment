@@ -399,8 +399,8 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 		Audio: *admitted.Audio, SourceMode: admitted.SourceAuthorityMode, Format: admitted.Format,
 		PreparedLyrics: attempt.PreparedLyrics,
 	}
-	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot.library, intent, func(string) (*PublicationFirstLyricsResult, error) {
-		return snapshot.lyrics, nil
+	plan, err := (*guard.PlanCurrentFirst)(ctx, *scope, snapshot.library, intent, func(key string) (*PublicationFirstLyricsResult, error) {
+		return snapshot.lyrics.forKey(key), nil
 	})
 	if err != nil || plan == nil {
 		return nil, err

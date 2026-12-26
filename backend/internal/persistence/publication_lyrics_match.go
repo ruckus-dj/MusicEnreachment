@@ -4,75 +4,84 @@ import (
 	"context"
 	"strings"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
-// A Local output edition can still have an exact MusicBrainz track binding.
-func readPublicationLyricsMatchFacts(
-	ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID,
-) (*firstPublicationProviderFacts, error) {
-	accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
-	if err != nil || accepted == nil {
-		return nil, err
+func (position firstPublicationPosition) readLyricsMatch(ctx context.Context, tx bun.Tx, snapshot *LibraryFirstPublicationContext) (lrclib.Metadata, error) {
+	facts := snapshot.providerFacts
+	// A Local edition may still have an exact MusicBrainz duration.
+	if snapshot.MetadataEdition != "musicbrainz" {
+		releaseID := snapshot.Library.ReleaseID
+		accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
+		if err != nil {
+			return lrclib.Metadata{}, err
+		}
+		if accepted != nil {
+			facts, err = newFirstPublicationProviderFacts().readMusicBrainzPosition(ctx, tx, accepted,
+				releaseID, position.PositionID, position.Medium, position.Ordinal, position.RecordingID)
+			if err != nil {
+				return lrclib.Metadata{}, err
+			}
+		}
 	}
-	facts := newFirstPublicationProviderFacts()
-	facts.ReleaseTitle = accepted.title()
-	return facts.readMusicBrainzPosition(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
+	return snapshot.lyricsMatch(facts), nil
 }
 
-func (facts *firstPublicationProviderFacts) lyricsMatch() lrclib.Metadata {
-	if facts == nil || facts.MusicBrainzTrackID == uuid.Nil {
+func (snapshot *LibraryFirstPublicationContext) lyricsMatch(facts *firstPublicationProviderFacts) lrclib.Metadata {
+	projection, err := publication.ProjectTags(WithFirstPublicationTitle(snapshot).Tags)
+	if err != nil {
+		// Preview reports invalid tags as blockers. Keep the snapshot readable.
 		return lrclib.Metadata{}
 	}
-	match := lrclib.Metadata{Album: facts.ReleaseTitle, Title: facts.TrackTitle}
-	if strings.TrimSpace(match.Title) == "" {
-		match.Title = facts.RecordingTitle
-	}
-	var artist strings.Builder
-	var names []string
-	for _, credit := range facts.PositionCredits {
-		name := credit.CreditName
-		if strings.TrimSpace(name) == "" {
-			name = credit.ArtistName
-		}
-		if strings.TrimSpace(name) == "" {
-			artist.Reset()
-			names = nil
-			break
-		}
-		names = append(names, name)
-		artist.WriteString(name)
-		artist.WriteString(credit.JoinPhrase)
-	}
-	match.Artist = strings.Join(names, "; ")
-	if len(names) > 1 && match.Artist != artist.String() {
-		match.FallbackArtist = artist.String()
-	}
+	var duration float64
 	for _, length := range []*int64{facts.TrackLengthMS, facts.RecordingLengthMS} {
 		if length != nil && *length > 0 {
-			match.Duration = float64(*length) / 1000
+			duration = float64(*length) / 1000
 			break
 		}
+	}
+	return LyricsMatchForTags(projection.Tags, duration, lyricsArtistVariants(snapshot.Tags.Position.Artist))
+}
+
+func lyricsArtistVariants(credits []librarymetadata.ArtistCredit) lrclib.Metadata {
+	if len(credits) < 2 {
+		return lrclib.Metadata{}
+	}
+	var artist strings.Builder
+	names := make([]string, len(credits))
+	for i, credit := range credits {
+		if strings.TrimSpace(credit.CreditName) == "" {
+			return lrclib.Metadata{}
+		}
+		names[i] = credit.CreditName
+		artist.WriteString(credit.CreditName)
+		artist.WriteString(credit.JoinPhrase)
+	}
+	return lrclib.Metadata{Artist: strings.Join(names, "; "), FallbackArtist: artist.String()}
+}
+
+// LyricsMatchForTags uses credit variants only when their original spelling
+// exactly reproduces the projected, frozen or observed ARTIST.
+func LyricsMatchForTags(tags map[string][]string, duration float64, variants lrclib.Metadata) lrclib.Metadata {
+	match := lrclib.Metadata{
+		Title:    exactSingleAnalysedTag(tags, "TITLE"),
+		Artist:   exactSingleAnalysedTag(tags, "ARTIST"),
+		Album:    exactSingleAnalysedTag(tags, "ALBUM"),
+		Duration: duration,
+	}
+	if match.Artist != "" && match.Artist == variants.FallbackArtist && variants.Artist != "" && variants.Artist != match.Artist {
+		match.Artist, match.FallbackArtist = variants.Artist, match.Artist
 	}
 	return match
 }
 
-// LyricsLookupMetadata keeps a matched position's names together. Only an
-// unmatched source uses file tags. A probe supplies missing duration in seconds.
+// LyricsLookupMetadata uses source analysis only for missing duration.
 func (audio PublicationAudioInput) LyricsLookupMetadata() lrclib.Metadata {
 	match := audio.LyricsMatch
-	metadata := audio.AnalysedMetadata
-	if metadata == nil {
-		return match
-	}
-	if match == (lrclib.Metadata{}) {
-		match.Artist = exactSingleAnalysedTag(metadata.Tags, "ARTIST")
-		match.Title = exactSingleAnalysedTag(metadata.Tags, "TITLE")
-		match.Album = exactSingleAnalysedTag(metadata.Tags, "ALBUM")
-	}
-	if match.Duration == 0 && metadata.DurationSeconds != nil {
+	if metadata := audio.AnalysedMetadata; match.Duration == 0 && metadata != nil && metadata.DurationSeconds != nil {
 		match.Duration = *metadata.DurationSeconds
 	}
 	return match

@@ -292,7 +292,7 @@ func (service *LibraryPublications) AdmitSourceRepublishRetainingSelection(
 			if planErr != nil {
 				tagErr = planErr
 			} else {
-				tagInput := withFirstPublicationTitle(transactionContext).Tags
+				tagInput := persistence.WithFirstPublicationTitle(transactionContext).Tags
 				tagInput.OutputContainer = transactionPlan.OutputContainer
 				var sourceTags map[string][]string
 				if transactionSource.Input.AnalysedMetadata != nil {
@@ -728,6 +728,14 @@ func (service *LibraryPublications) prepareRetainedSourceRepublish(
 		capability.ReasonCodes = []string{firstPublicationLyricsWarningPending}
 		preview.Warnings = append(preview.Warnings, firstPublicationLyricsWarningPending)
 	case sourceRepublishIsUnchanged(preview, selected, current, format):
+		// No rewrite advances CURRENT here. Allow an explicit retry of the
+		// failed delivery even though the retained bytes already match.
+		if lyricsPlan.WarningCode == "lyrics_lookup_failed" {
+			capability.Status = "preparation_required"
+			capability.ReasonCodes = []string{firstPublicationLyricsWarningPending}
+			preview.Warnings = append(preview.Warnings, lyricsPlan.WarningCode)
+			break
+		}
 		capability.Status = "unchanged"
 		capability.ReasonCodes = []string{"content_unchanged"}
 	}
@@ -750,6 +758,7 @@ func publicationRepublishLyrics(plan FirstPublicationLyricsPlan) persistence.Pub
 	if plan.State == firstPublicationLyricsStatePending {
 		return lyrics
 	}
+	lyrics.LookupKey = plan.LookupKey
 	lyrics.WarningCode = plan.WarningCode
 	if plan.State == "value" {
 		lyrics.State, lyrics.Origin, lyrics.Text, lyrics.SHA256 = plan.State, plan.Origin, plan.Lyrics, plan.SHA256

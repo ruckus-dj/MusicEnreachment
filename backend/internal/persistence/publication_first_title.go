@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 
@@ -13,6 +14,30 @@ import (
 type FirstPublicationPositionTitle struct {
 	Baseline string
 	Desired  *librarymetadata.FieldValue
+}
+
+// WithFirstPublicationTitle applies the new-file title without modifying the
+// saved envelopes used by retained rewrites and preview freshness checks.
+func WithFirstPublicationTitle(snapshot *LibraryFirstPublicationContext) *LibraryFirstPublicationContext {
+	if snapshot == nil || snapshot.Library == nil || snapshot.FirstPositionTitle == nil {
+		return snapshot
+	}
+	title := snapshot.FirstPositionTitle
+	contextWithTitle := *snapshot
+	contextWithTitle.Tags.Position.Title = title.Baseline
+	if title.Desired != nil {
+		envelope := librarymetadata.Envelope{Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopePosition}
+		if desired := contextWithTitle.Tags.Position.Desired; desired != nil {
+			envelope = *desired
+			envelope.Desired = maps.Clone(desired.Desired)
+		}
+		if envelope.Desired == nil {
+			envelope.Desired = make(map[string]librarymetadata.FieldValue)
+		}
+		envelope.Desired["title"] = *title.Desired
+		contextWithTitle.Tags.Position.Desired = &envelope
+	}
+	return &contextWithTitle
 }
 
 const positionTitleOriginOverride = "position_override"

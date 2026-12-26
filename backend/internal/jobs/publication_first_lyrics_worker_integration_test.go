@@ -47,7 +47,7 @@ func TestFirstLyricsSiblingSettlementsAreIndependentPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	firstLookup := persistence.AutomaticAlbumFirstLyricsArgs{
-		ApplyOperationID: apply, Delivery: delivery, PositionID: first, LookupKey: lrclib.Metadata{Title: "first"}.ExactLookupKey(),
+		ApplyOperationID: apply, Delivery: delivery, PositionID: first, LookupKey: persistence.PublicationLyricsKey(lrclib.Metadata{Title: "first"}, "any"),
 	}
 	secondLookup := firstLookup
 	secondLookup.PositionID = second
@@ -225,7 +225,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		}
 	}
 	lookup := lrclib.Metadata{Artist: "Artist", Title: "Exact lookup track", Duration: 321.5}
-	args := persistence.AutomaticAlbumFirstLyricsArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: posID, LookupKey: lookup.ExactLookupKey()}
+	args := persistence.AutomaticAlbumFirstLyricsArgs{ApplyOperationID: applyID, Delivery: delivery, PositionID: posID, LookupKey: persistence.PublicationLyricsKey(lookup, "any")}
 	sibling := args
 	sibling.PositionID = siblingID
 	request := persistence.PublicationAutoAlbumRequest{ApplyOperationID: applyID, Delivery: delivery, ReleaseID: releaseID,
@@ -336,7 +336,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	read := func() *persistence.PublicationFirstLyricsResult {
 		t.Helper()
-		result, err := repository.ReadPublicationFirstLyricsResult(ctx, posID)
+		result, _, err := repository.ReadPublicationFirstLyricsResult(ctx, posID, args.LookupKey)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -362,9 +362,6 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 			Tags: map[string][]string{"ARTIST": {"Artist"}, "TITLE": {"Exact lookup track"}},
 		},
 	}
-	if err := db.NewRaw(`SELECT metadata_revision FROM release_track WHERE id=?`, posID).Scan(ctx, &witness.MetadataRevision); err != nil {
-		t.Fatal(err)
-	}
 	noMatch := persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupNotFound}
 	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, noMatch, prerequisiteFailInserter{}); err == nil {
 		t.Fatal("expected dispatcher insertion failure")
@@ -378,7 +375,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}{
 		{"manual lyrics", `UPDATE release_track SET metadata='{"local_metadata":{"desired":{"synced_lyrics":{"authority":"manual"}}}}' WHERE id=?`,
 			`UPDATE release_track SET metadata='{}' WHERE id=?`, posID},
-		{"changed source artist", `UPDATE media_metadata_result SET observed_tags=jsonb_set(observed_tags,'{ARTIST}','["Different"]') WHERE id=?`,
+		{"embedded lyrics", `UPDATE media_metadata_result SET observed_tags=jsonb_set(observed_tags,'{ LyRiCs }','["embedded"]') WHERE id=?`,
 			`UPDATE media_metadata_result SET observed_tags='` + sourceTags + `' WHERE id=?`, metadataID},
 		{"incompatible association", `UPDATE track_source SET compatible=false WHERE id=?`,
 			`UPDATE track_source SET compatible=true WHERE id=?`, sourceID},
@@ -386,7 +383,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		if _, err := db.ExecContext(ctx, step.change, step.id); err != nil {
 			t.Fatal(err)
 		}
-		if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, noMatch, prerequisiteFailInserter{}); err != nil || read() != nil {
+		if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, noMatch, prerequisiteFailInserter{}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || read() != nil {
 			t.Fatalf("%s allowed a provider write or wake: %v", step.name, err)
 		}
 		if _, err := db.ExecContext(ctx, step.undo, step.id); err != nil {
@@ -395,7 +392,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	}
 	deleted := args
 	deleted.PositionID = uuid.New()
-	if err := repository.SavePublicationFirstLyricsResult(ctx, deleted, witness, noMatch, prerequisiteFailInserter{}); err != nil {
+	if err := repository.SavePublicationFirstLyricsResult(ctx, deleted, witness, noMatch, prerequisiteFailInserter{}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
 		t.Fatalf("missing position was not a no-op: %v", err)
 	}
 
@@ -434,6 +431,10 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := lock.ExecContext(ctx, `UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, posID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result
+		SET observed_tags='{"GENRE":["Rock"],"ARTIST":["Different"],"TITLE":["Other"],"ALBUM":["Album"]}' WHERE id=?`, metadataID); err != nil {
 		t.Fatal(err)
 	}
 	writeCtx, cancelWrite := context.WithTimeout(ctx, 3*time.Second)
@@ -505,21 +506,89 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	assertNoPublication()
 	text := "[00:01.00] Different answer"
 	digest := sha256.Sum256([]byte(text))
-	different := persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupFound, Lyrics: &text, LyricsSHA256: digest[:]}
+	plain := "Different answer"
+	plainDigest := sha256.Sum256([]byte(plain))
+	different := persistence.PublicationFirstLyricsResult{
+		Outcome: lrclib.LookupFound, Lyrics: &text, LyricsSHA256: digest[:],
+		PlainLyrics: &plain, PlainSHA256: plainDigest[:],
+	}
 	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, different, prerequisiteFailInserter{}); err != nil {
 		t.Fatal(err)
 	}
 	if result := read(); result == nil || result.Outcome != lrclib.LookupNotFound || result.Lyrics != nil {
 		t.Fatalf("different writer overwrote the committed fact: %+v", result)
 	}
+	// The same HTTP inputs can require another fallback under a different mode.
+	enqueue := func(next persistence.AutomaticAlbumFirstLyricsArgs) {
+		t.Helper()
+		if ok, err := repository.EnqueueAutomaticAlbumFirstLyrics(ctx, request, []persistence.AutomaticAlbumFirstLyricsArgs{next}, client); err != nil || !ok {
+			t.Fatalf("dispatch changed lookup: %t, %v", ok, err)
+		}
+	}
+	changed := args
+	changed.LookupKey = persistence.PublicationLyricsKey(lookup, "synced")
+	miss, version, err := repository.ReadPublicationFirstLyricsResult(ctx, posID, changed.LookupKey)
+	if err != nil || miss != nil || version != 1 {
+		t.Fatalf("mode change reused old result: %+v, version=%d, %v", miss, version, err)
+	}
+	enqueue(changed)
+	changedJob := makeRunning(changed)
+	settleTestRiverJob(t, ctx, db.DB, changedJob.ID, rivertype.JobStateDiscarded)
+	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, changedJob.ID, client); err != nil {
+		t.Fatal(err)
+	}
+	var exhausted bool
+	if err := db.NewRaw(`SELECT exhausted FROM publication_automatic_album_lyrics_demand
+		WHERE apply_operation_id=? AND position_id=? AND lookup_key=?`, applyID, posID, changed.LookupKey).Scan(ctx, &exhausted); err != nil || !exhausted {
+		t.Fatalf("old result masked failed new lookup: exhausted=%t, %v", exhausted, err)
+	}
 	lookup.Duration++
-	args.LookupKey = lookup.ExactLookupKey()
-	if err := repository.SavePublicationFirstLyricsResult(ctx, args, witness, different, prerequisiteFailInserter{}); err != nil {
-		t.Fatalf("a different lookup witness tried to insert or wake again: %v", err)
+	retry := changed
+	retry.LookupKey = persistence.PublicationLyricsKey(lookup, "synced")
+	enqueue(retry)
+	enqueue(retry)
+	retryJob := makeRunning(retry)
+	nextWitness := witness
+	nextWitness.ExpectedVersion = version
+	if err := repository.SavePublicationFirstLyricsResult(ctx, retry, nextWitness, different, prerequisiteFailInserter{}); err == nil || read() == nil {
+		t.Fatalf("failed wake did not roll back replacement: %v", err)
 	}
-	if result := read(); result == nil || result.Outcome != lrclib.LookupNotFound {
-		t.Fatalf("a different lookup witness overwrote position result: %+v", result)
+	if err := repository.SavePublicationFirstLyricsResult(ctx, retry, nextWitness, different, client); err != nil {
+		t.Fatal(err)
 	}
+	assertWakeCount(parallelApply, 2)
+	if err := repository.SavePublicationFirstLyricsResult(ctx, changed, nextWitness, noMatch, prerequisiteFailInserter{}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+		t.Fatalf("late writer with superseded version: %v", err)
+	}
+	got, revision, err := repository.ReadPublicationFirstLyricsResult(ctx, posID, retry.LookupKey)
+	if err != nil || got == nil || got.Outcome != lrclib.LookupFound || revision != 2 || read() != nil {
+		t.Fatalf("replacement lost or old result still readable: %+v, version=%d, %v", got, revision, err)
+	}
+	settleTestRiverJob(t, ctx, db.DB, retryJob.ID, rivertype.JobStateCompleted)
+	if err := repository.RecoverAutomaticFirstLyricsDeliveries(ctx, retryJob.ID, client); err != nil {
+		t.Fatal(err)
+	}
+	enqueue(retry)
+	var jobs int
+	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'lookup_key'=?`, retry.Kind(), retry.LookupKey).Scan(ctx, &jobs); err != nil || jobs != 1 {
+		t.Fatalf("unchanged lookup dispatched %d times: %v", jobs, err)
+	}
+	if err := db.NewRaw(`SELECT exhausted FROM publication_automatic_album_lyrics_demand
+		WHERE apply_operation_id=? AND position_id=? AND lookup_key IS NULL AND job_id IS NULL`, applyID, posID).Scan(ctx, &exhausted); err != nil || exhausted {
+		t.Fatalf("matching answer did not release recovery demand: exhausted=%t, %v", exhausted, err)
+	}
+
+	// Returning to the original key requires a new answer and a fresh wake.
+	// A confirmed miss must clear both text variants in the same row.
+	nextWitness.ExpectedVersion = revision
+	if err := repository.SavePublicationFirstLyricsResult(ctx, args, nextWitness, noMatch, client); err != nil {
+		t.Fatal(err)
+	}
+	if result := read(); result == nil || result.Version != 3 || result.Outcome != lrclib.LookupNotFound ||
+		result.Lyrics != nil || result.PlainLyrics != nil || len(result.LyricsSHA256) != 0 || len(result.PlainSHA256) != 0 {
+		t.Fatalf("new miss inherited previous lyrics: %+v", result)
+	}
+	assertWakeCount(parallelApply, 3)
 
 	// An exhausted delivery must retain its exact warning witness without
 	// closing the position or manufacturing a definitive provider answer.
@@ -533,7 +602,7 @@ func TestFirstLyricsResultCommitsWithDispatcherWakePostgreSQL(t *testing.T) {
 	if err != nil || len(outcomes) != 0 {
 		t.Fatalf("exhausted lookup blocked publication: %+v, %v", outcomes, err)
 	}
-	if result, err := repository.ReadPublicationFirstLyricsResult(ctx, siblingID); err != nil || result != nil {
+	if result, _, err := repository.ReadPublicationFirstLyricsResult(ctx, siblingID, sibling.LookupKey); err != nil || result != nil {
 		t.Fatalf("terminal sibling became fabricated absence: result=%+v, err=%v", result, err)
 	}
 }

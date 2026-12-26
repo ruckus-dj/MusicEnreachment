@@ -118,8 +118,8 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	defer unblock()
 	select {
 	case metadata := <-lookup.started:
-		if metadata.Artist != "Artist" || metadata.Title != "Title" || metadata.Duration != 12.25 {
-			t.Fatalf("lookup did not use current saved metadata: %+v", metadata)
+		if metadata.Artist != "Pinned artist" || metadata.Title != "Pinned title" || metadata.Album != "" || metadata.Duration != 12.25 {
+			t.Fatalf("lookup did not use frozen tags and measured duration: %+v", metadata)
 		}
 	case event := <-events:
 		t.Fatalf("asset delivery returned before querying LRCLIB: %s, %+v", event.Kind, event.Job.Errors)
@@ -138,11 +138,11 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	if count := countJobs(publication.Queue) + countJobs(publication.PreparationQueue); count != 0 {
 		t.Fatalf("publication jobs while lyrics are pending = %d; want 0", count)
 	}
-	// Changing the applicable metadata while HTTP is running must not block.
-	// The receipt from the old lookup cannot be handed off.
-	if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags='{"TITLE":["New title"],"ARTIST":["Artist"]}'
-		WHERE id=(SELECT step.success_metadata_result_id FROM publication_source_hold h
-			JOIN source_analysis_step step ON step.work_id=h.work_id AND step.step='metadata' WHERE h.operation_id=?)`, operationID); err != nil {
+	// A new measured duration invalidates the in-flight lookup, while the
+	// matching move retains its admitted tags.
+	if _, err := db.ExecContext(ctx, `UPDATE media_probe_result SET ffprobe_json='{"format":{"duration":"13.5"}}'
+		WHERE id=(SELECT step.success_probe_result_id FROM publication_source_hold h
+			JOIN source_analysis_step step ON step.work_id=h.work_id AND step.step='probe' WHERE h.operation_id=?)`, operationID); err != nil {
 		t.Fatal(err)
 	}
 	unrelated := uuid.New()
@@ -160,7 +160,7 @@ func TestPublicationAssetWaitDoesNotOccupyPublicationQueuePostgreSQL(t *testing.
 	unblock()
 	select {
 	case metadata := <-lookup.started:
-		if metadata.Title != "New title" {
+		if metadata.Title != "Pinned title" || metadata.Duration != 13.5 {
 			t.Fatalf("retry reused stale lookup metadata: %+v", metadata)
 		}
 	case <-ctx.Done():
@@ -213,7 +213,7 @@ func seedWaitingPublicationAsset(t *testing.T, ctx context.Context, db *bun.DB, 
 	inputs, err := json.Marshal(persistence.PublicationInputs{
 		Version: persistence.PublicationInputsVersion, QualityPolicyVersion: publication.QualityPolicyVersion,
 		IntentKind: "audio", InitialLyrics: &persistence.PublicationInitialLyricsInput{ExpectedMetadataRevision: 1}, Format: publication.AudioFormatSource,
-		DesiredTags: map[string][]string{},
+		DesiredTags: map[string][]string{"TITLE": {"Pinned title"}, "ARTIST": {"Pinned artist"}, "ALBUM": {}},
 		Tools: []persistence.SourceAnalysisToolSelection{
 			{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "ffmpeg/1", Executable: "ffmpeg", Version: "1", VersionBanner: "ffmpeg version 1"},
 			{PackageKind: "ffmpeg", InstallationID: installationID, RelativePath: "ffmpeg/1", Executable: "ffprobe", Version: "1", VersionBanner: "ffprobe version 1"},

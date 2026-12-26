@@ -79,7 +79,7 @@ func (executor *PublicationExecutor) planCurrentSourceRepublish(ctx context.Cont
 	if err != nil || confirmedErr != nil || transform.Extension != confirmedTransform.Extension {
 		return nil, nil
 	}
-	tags := withFirstPublicationTitle(track).Tags
+	tags := persistence.WithFirstPublicationTitle(track).Tags
 	tags.OutputContainer = transform.OutputContainer
 	audio := audioInputCopy(&selected.Input)
 	var sourceTags map[string][]string

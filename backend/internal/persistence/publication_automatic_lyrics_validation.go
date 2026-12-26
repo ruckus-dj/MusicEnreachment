@@ -13,8 +13,17 @@ import (
 	"github.com/uptrace/bun"
 )
 
-func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, authority PublicationAutomaticLyricsRetryInput) (bool, error) {
-	return validatePublicationLyricsCurrentAuthority(ctx, tx, positionID, authority.ExpectedMetadataRevision, authority.Desired)
+func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (bool, error) {
+	// CURRENT identity pins the file and measured duration. Recheck the
+	// authority, credit variants and mode captured before contacting LRCLIB.
+	current, err := readPublicationAssetCurrentInput(ctx, tx, attempt, input)
+	if errors.Is(err, ErrPublicationAssetPreparationConflict) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return attempt.PreparedLyrics != nil && attempt.PreparedLyrics.InputDigest == PublicationFirstLyricsInputDigest(current), nil
 }
 
 func validatePublicationLyricsCurrentAuthority(ctx context.Context, tx bun.Tx, positionID uuid.UUID, expectedRevision int64, desired *librarymetadata.FieldValue) (bool, error) {

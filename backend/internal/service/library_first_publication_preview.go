@@ -7,14 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"sort"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
-	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -322,14 +320,14 @@ func buildFirstPublicationPreviewSelected(contextSnapshot *persistence.LibraryFi
 }
 
 func buildFirstPublicationPreviewSelectedMode(contextSnapshot *persistence.LibraryFirstPublicationContext, runtimeSettings settings.RuntimeSettings, selectedTools []persistence.SourceAnalysisToolSelection, releaseID, positionID uuid.UUID, choice *FirstPublicationSourceChoice, mode string) (FirstPublicationPreview, error) {
-	return buildFirstPublicationPreviewSelectedModeWithPolicy(withFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, mode, false, false)
+	return buildFirstPublicationPreviewSelectedModeWithPolicy(persistence.WithFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, mode, false, false)
 }
 
 func buildFirstPublicationRepublishPreviewSelectedMode(contextSnapshot *persistence.LibraryFirstPublicationContext, runtimeSettings settings.RuntimeSettings, selectedTools []persistence.SourceAnalysisToolSelection, releaseID, positionID uuid.UUID, choice *FirstPublicationSourceChoice, mode string) (FirstPublicationPreview, error) {
 	if contextSnapshot == nil || contextSnapshot.Library == nil || contextSnapshot.Library.Current == nil {
 		return FirstPublicationPreview{}, persistence.ErrPublicationAdmissionConflict
 	}
-	return buildFirstPublicationPreviewSelectedModeWithPolicy(withFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, mode, true, false)
+	return buildFirstPublicationPreviewSelectedModeWithPolicy(persistence.WithFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, mode, true, false)
 }
 
 // buildFirstPublicationPreviewFromMatchingReceipt plans only the association
@@ -337,33 +335,7 @@ func buildFirstPublicationRepublishPreviewSelectedMode(contextSnapshot *persiste
 // source choice; callers must supply an explicit stream or let the sole eligible
 // stream be resolved by the preview entry point.
 func buildFirstPublicationPreviewFromMatchingReceipt(contextSnapshot *persistence.LibraryFirstPublicationContext, runtimeSettings settings.RuntimeSettings, selectedTools []persistence.SourceAnalysisToolSelection, releaseID, positionID uuid.UUID, choice *FirstPublicationSourceChoice) (FirstPublicationPreview, error) {
-	return buildFirstPublicationPreviewSelectedModeWithPolicy(withFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, firstPublicationPreviewModeOrdinary, false, true)
-}
-
-// Bind the effective new-file TITLE through the existing context digest. First
-// publication and source-backed republish share this exact resolution so an
-// unchanged position cannot acquire a different title. Retained rewrites and
-// recheck moves plan against the unmodified snapshot.
-func withFirstPublicationTitle(snapshot *persistence.LibraryFirstPublicationContext) *persistence.LibraryFirstPublicationContext {
-	if snapshot == nil || snapshot.Library == nil || snapshot.FirstPositionTitle == nil {
-		return snapshot
-	}
-	title := snapshot.FirstPositionTitle
-	contextWithTitle := *snapshot
-	contextWithTitle.Tags.Position.Title = title.Baseline
-	if title.Desired != nil {
-		envelope := librarymetadata.Envelope{Version: librarymetadata.EnvelopeVersion, Scope: librarymetadata.ScopePosition}
-		if desired := contextWithTitle.Tags.Position.Desired; desired != nil {
-			envelope = *desired
-			envelope.Desired = maps.Clone(desired.Desired)
-		}
-		if envelope.Desired == nil {
-			envelope.Desired = make(map[string]librarymetadata.FieldValue)
-		}
-		envelope.Desired["title"] = *title.Desired
-		contextWithTitle.Tags.Position.Desired = &envelope
-	}
-	return &contextWithTitle
+	return buildFirstPublicationPreviewSelectedModeWithPolicy(persistence.WithFirstPublicationTitle(contextSnapshot), runtimeSettings, selectedTools, releaseID, positionID, choice, firstPublicationPreviewModeOrdinary, false, true)
 }
 
 func buildFirstPublicationPreviewSelectedModeWithPolicy(contextSnapshot *persistence.LibraryFirstPublicationContext, runtimeSettings settings.RuntimeSettings, selectedTools []persistence.SourceAnalysisToolSelection, releaseID, positionID uuid.UUID, choice *FirstPublicationSourceChoice, mode string, allowExistingCurrent, matchingReceiptScoped bool) (FirstPublicationPreview, error) {

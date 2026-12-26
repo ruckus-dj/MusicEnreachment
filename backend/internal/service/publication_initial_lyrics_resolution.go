@@ -37,6 +37,7 @@ func resolveInitialPublicationLyricsWithSetting(
 	if err != nil {
 		return persistence.PublicationInitialLyricsAcquisitionRecord{}, err
 	}
+	record.LookupKey = resolution.LookupKey
 	record.Source = resolution.Source
 	record.Lyrics = resolution.Lyrics
 	record.SHA256 = resolution.SHA256

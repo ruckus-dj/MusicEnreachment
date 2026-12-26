@@ -185,7 +185,7 @@ const scanPipelinePublicationWorkloadCTEs = `
 			AND child.args->>'delivery'=pos.album_delivery::text AND child.args->>'position_id'=pos.position_id::text
 			AND (child.state<>'running' OR child.attempt>0)
 		LEFT JOIN publication_automatic_album_lyrics_demand lyrics USING (apply_operation_id,album_delivery,position_id)
-		LEFT JOIN publication_first_lyrics_result result ON result.position_id=pos.position_id
+		LEFT JOIN publication_first_lyrics_result result ON result.position_id=pos.position_id AND result.lookup_key=lyrics.lookup_key
 		LEFT JOIN river_job lyrics_job ON lyrics_job.id=lyrics.job_id AND lyrics.demanded AND NOT lyrics.exhausted
 			AND result.position_id IS NULL AND lyrics_job.kind='automatic_album_first_lyrics_v1' AND lyrics_job.queue='provider-lrclib'
 			AND lyrics_job.args->>'apply_operation_id'=pos.apply_operation_id::text

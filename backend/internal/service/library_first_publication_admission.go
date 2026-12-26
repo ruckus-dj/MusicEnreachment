@@ -450,7 +450,7 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				if err != nil {
 					return nil, err
 				}
-				if lookup != nil && lookup.ExactLookupKey() == currentLyricsKey && transactionSettings.LyricsMode == runtimeSettings.LyricsMode {
+				if lookup != nil && persistence.PublicationLyricsKey(*lookup, transactionSettings.LyricsMode) == currentLyricsKey {
 					// Reprove the exact query for the result or exhausted budget.
 					lyrics, ready = preparedAlbum.position.Lyrics, true
 				}

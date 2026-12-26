@@ -167,7 +167,7 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err := db.NewRaw(`SELECT state FROM publication_lyrics_lookup WHERE lookup_key=?`, lookup.Key).Scan(ctx, &beforeAttempt); err != nil || beforeAttempt != persistence.PublicationLyricsLookupRunning {
 			t.Fatalf("stale terminal transition changed row state=%q err=%v", beforeAttempt, err)
 		}
-		remote := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Found: true, Lyrics: resolved}}
+		remote := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}}
 		workerPublications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, tools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH}).
 			WithLyricsResolver(NewPublicationLyricsResolver(registry, remote)).
 			WithPublicationCommands(audioDeliveryTestCommands{})
@@ -197,9 +197,51 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		}
 		testPublicationLyricsFailureDiagnostic(t, ctx, db, publications, operation)
 		exhausted, err := publications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
-		if err != nil || exhausted.LyricsPlan.State != "absent" || exhausted.LyricsPlan.WarningCode != "lyrics_lookup_failed" {
+		if err != nil || exhausted.LyricsLookupKey != changed.LyricsLookupKey ||
+			exhausted.LyricsPlan.State != "absent" || exhausted.LyricsPlan.WarningCode != "lyrics_lookup_failed" {
 			t.Fatalf("exhausted lyrics lookup: %+v, %v", exhausted.LyricsPlan, err)
 		}
+		// With no audio or tag changes, confirmation must retry the failed key
+		// without admitting a rewrite. A successful instrumental result is final.
+		retryConfirmation := changedConfirmation
+		retryConfirmation.PreviewDigest = exhausted.Preview.ContextDigest
+		id, err := workerPublications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, retryConfirmation)
+		var retry *PublicationLyricsPendingError
+		if id != uuid.Nil || !errors.As(err, &retry) || retry.OperationID == uuid.Nil || retry.OperationID == operation.ID {
+			t.Fatalf("retry failed lyrics lookup = %s, %v, comparison = %+v", id, err, exhausted.Preview.CurrentComparison)
+		}
+		retried, err := manager.ReadPublicationLyricsLookup(ctx, changed.LyricsLookupKey)
+		if err != nil || retried == nil || retried.State != persistence.PublicationLyricsLookupQueued || retried.OperationID != retry.OperationID {
+			t.Fatalf("requeued lyrics lookup = %+v, %v", retried, err)
+		}
+		retryOperation, err := manager.GetOperation(ctx, retry.OperationID)
+		if err != nil || retryOperation == nil || retryOperation.RiverJobID == nil {
+			t.Fatalf("read lyrics retry operation: %+v, %v", retryOperation, err)
+		}
+		deliver := func(op *persistence.Operation) {
+			t.Helper()
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, *op.RiverJobID); err != nil {
+				t.Fatal(err)
+			}
+			if err := workerPublications.PreparePublicationLyricsDelivery(ctx, op.ID, *op.RiverJobID, 1); err != nil {
+				t.Fatalf("execute lyrics preparation delivery: %v", err)
+			}
+		}
+		deliver(retryOperation)
+		unchanged, err := workerPublications.prepareRetainedSourceRepublish(ctx, releaseID, current.PositionID, firstPublicationPreviewModeOrdinary)
+		if err != nil || unchanged.LyricsLookupKey != changed.LyricsLookupKey ||
+			unchanged.LyricsPlan.State != "absent" || unchanged.LyricsPlan.WarningCode != "lyrics_instrumental" {
+			t.Fatalf("successful retry preview = %+v, %v", unchanged.LyricsPlan, err)
+		}
+		retryConfirmation.PreviewDigest = unchanged.Preview.ContextDigest
+		if _, err := workerPublications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, retryConfirmation); !errors.Is(err, errSourceRepublishUnchanged) {
+			t.Fatalf("confirm unchanged instrumental result: %v", err)
+		}
+		want := lrclib.Metadata{Artist: "Artist", Title: "Published track", Album: "preparation fixture", Duration: 2}
+		if len(remote.metadata) != 1 || remote.metadata[0] != want {
+			t.Fatalf("lyrics requests after retry and reuse = %+v, want only %+v", remote.metadata, want)
+		}
+		remote.result = lrclib.LookupResult{Found: true, Lyrics: resolved}
 		setDuration("1.000000")
 		_, err = publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, current.PositionID, confirmation)
 		replacement = nil
@@ -269,12 +311,7 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err != nil || operation == nil || operation.RiverJobID == nil || *operation.RiverJobID == missingJobID || operation.Attempt != 2 {
 			t.Fatalf("recover deleted lyrics delivery: %+v, %v", operation, err)
 		}
-		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, *operation.RiverJobID); err != nil {
-			t.Fatal(err)
-		}
-		if err := workerPublications.PreparePublicationLyricsDelivery(ctx, lookup.OperationID, *operation.RiverJobID, 1); err != nil {
-			t.Fatalf("execute replacement lyrics preparation delivery: %v", err)
-		}
+		deliver(operation)
 		var settled struct {
 			State   string `bun:"state"`
 			Source  string `bun:"source"`
@@ -328,8 +365,9 @@ func TestRetainedSourceRepublishDefersLyricsLookupUntilPreviewResolves(t *testin
 		if err != nil || admitted == uuid.Nil {
 			t.Fatalf("admit resolved lyrics republish = %s, %v", admitted, err)
 		}
-		if len(remote.metadata) != 1 {
-			t.Fatalf("lyrics provider requests after reuse = %d, want 1", len(remote.metadata))
+		want.Duration = 1
+		if len(remote.metadata) != 2 || remote.metadata[1] != want {
+			t.Fatalf("lyrics requests after reuse = %+v, want one additional request for %+v", remote.metadata, want)
 		}
 		attempt, err := manager.ReadPublicationAttempt(ctx, admitted)
 		if err != nil || attempt == nil {

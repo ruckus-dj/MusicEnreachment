@@ -43,6 +43,7 @@ type FirstPublicationLyricsPlan struct {
 	CurrentLyrics              []string            `json:"current_lyrics"`
 	CurrentLyricsFields        map[string][]string `json:"current_lyrics_fields"`
 	CurrentComparisonAvailable bool                `json:"current_comparison_available"`
+	LookupKey                  string              `json:"-"`
 	SemanticAuthority          string              `json:"-"`
 }
 
@@ -110,18 +111,22 @@ func planFirstPublicationLyrics(
 		savedLyrics, _ := lrclib.SourceLyrics(plan.CurrentLyricsFields, "any")
 		savedValid := savedLyrics != "" && firstPublicationCurrentLyricsAssetMatches(current, savedLyrics)
 		savedUsable := savedValid && lrclib.AllowedFormat(mode, lrclib.LyricsFormat(savedLyrics))
-		tied := savedUsable && firstPublicationCurrentLyricsTiedToSource(current, selected, savedLyrics)
-		// A retained CURRENT value survived a failed lookup. The next explicit
-		// republish can prepare a new lookup for this generation.
-		retry := tied && lookupKey != "" && current.InitialLyrics != nil &&
-			current.InitialLyrics.Generation == current.Record.Generation &&
-			current.InitialLyrics.ResolutionWarningCode == "lyrics_lookup_failed"
+		key := persistence.PublicationLyricsKey(lookupMetadata, mode)
+		reuse := current != nil && current.InitialLyrics != nil && current.InitialLyrics.Generation == current.Record.Generation &&
+			current.InitialLyrics.LookupKey == key && current.SourceAuthority != nil && current.SourceAuthority.Status == "present" &&
+			selected != nil && current.SourceAuthority.SourceLocationID == selected.Selection.LocationID &&
+			current.SourceAuthority.MediaVariantID == selected.Selection.MediaVariantID
 		warning := sourceWarning
 		if warning == "" {
 			warning = firstPublicationLyricsProviderReason(enabled, lookupMetadata)
 		}
-		if prepared != nil && lookupKey != "" && prepared.LookupKey == lookupKey &&
-			prepared.State == persistence.PublicationLyricsLookupFailed {
+		// The delivery key also binds CURRENT and the selected source. Only
+		// the provider query and mode survive a change of generation.
+		if prepared != nil && (lookupKey == "" || prepared.LookupKey != lookupKey || !prepared.Lookup.Enabled ||
+			persistence.PublicationLyricsKey(publicationLyricsLookupMetadata(prepared.Lookup), prepared.Lookup.Mode) != key) {
+			prepared = nil
+		}
+		if prepared != nil && prepared.State == persistence.PublicationLyricsLookupFailed {
 			switch prepared.SafeError {
 			case "lyrics_lookup_failed", "lyrics_lookup_delivery_ended":
 				warning = "lyrics_lookup_failed"
@@ -132,14 +137,18 @@ func planFirstPublicationLyrics(
 		switch {
 		case sourceLyrics != "":
 			plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "value", "source", sourceLyrics, lyricsSHA256(sourceLyrics)
-		case (!tied || retry) && enabled && warning == "":
-			if !applyPreparedPublicationLyrics(&plan, prepared, lookupKey, mode) {
+		case reuse && warning == "" && savedUsable && current.InitialLyrics.SHA256 == current.Assets.Lyrics.SHA256 &&
+			current.InitialLyrics.Outcome == persistence.PublicationOptionalLyricsExactRoundTrip:
+			plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "value", firstPublicationLyricsOriginCurrent, savedLyrics, current.InitialLyrics.SHA256
+			plan.LookupKey = key
+		case enabled && reuse && warning == "" && !plan.CurrentPresent && current.Assets.Lyrics.State == persistence.PublicationAssetAbsent &&
+			current.InitialLyrics.Source == "none":
+			plan.LookupKey, plan.WarningCode = key, current.InitialLyrics.ResolutionWarningCode
+		case enabled && warning == "":
+			if !applyPreparedPublicationLyrics(&plan, prepared, mode) {
 				plan.State, plan.Origin, plan.WarningCode = firstPublicationLyricsStatePending, "lrclib", firstPublicationLyricsWarningPending
-			} else if retry && plan.State == "absent" {
-				plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "value", firstPublicationLyricsOriginCurrent, savedLyrics, lyricsSHA256(savedLyrics)
-				if plan.WarningCode == "lyrics_instrumental" {
-					plan.WarningCode = ""
-				}
+			} else if plan.Origin == "lrclib" || plan.Origin == "none" {
+				plan.LookupKey = key
 			}
 		case savedUsable:
 			plan.State, plan.Origin, plan.Lyrics, plan.SHA256 = "value", firstPublicationLyricsOriginCurrent, savedLyrics, lyricsSHA256(savedLyrics)
@@ -228,26 +237,6 @@ func firstPublicationCurrentLyricsAssetMatches(current *persistence.LibraryPubli
 	return asset.State == persistence.PublicationAssetEmbedded && asset.SHA256 == lyricsSHA256(lyrics)
 }
 
-// firstPublicationCurrentLyricsTiedToSource reports whether saved CURRENT
-// lyrics are the exact result of resolving the same selected source bytes. The
-// publication projection digest must also match when it is present.
-func firstPublicationCurrentLyricsTiedToSource(current *persistence.LibraryPublicationCurrent, selected *persistence.FirstPublicationSource, lyrics string) bool {
-	if current == nil || selected == nil || current.SourceAuthority == nil || current.SourceAuthority.Status != "present" {
-		return false
-	}
-	authority := current.SourceAuthority
-	if authority.SourceLocationID != selected.Selection.LocationID || authority.MediaVariantID != selected.Selection.MediaVariantID {
-		return false
-	}
-	if authority.MediaVariantID != selected.Selection.MediaVariantID {
-		return false
-	}
-	if projection := current.InitialLyrics; projection != nil && projection.SHA256 != "" && projection.SHA256 != lyricsSHA256(lyrics) {
-		return false
-	}
-	return true
-}
-
 // firstPublicationLyricsProviderReason returns the safe warning explaining why
 // no provider lookup may run, or an empty string when the request is complete.
 func firstPublicationLyricsProviderReason(enabled bool, lookup lrclib.Metadata) string {
@@ -261,8 +250,8 @@ func firstPublicationLyricsProviderReason(enabled bool, lookup lrclib.Metadata) 
 	return ""
 }
 
-func applyPreparedPublicationLyrics(plan *FirstPublicationLyricsPlan, prepared *persistence.PublicationLyricsLookup, lookupKey, mode string) bool {
-	if prepared == nil || prepared.State != persistence.PublicationLyricsLookupReady || lookupKey == "" || prepared.LookupKey != lookupKey {
+func applyPreparedPublicationLyrics(plan *FirstPublicationLyricsPlan, prepared *persistence.PublicationLyricsLookup, mode string) bool {
+	if prepared == nil || prepared.State != persistence.PublicationLyricsLookupReady {
 		return false
 	}
 	receipt := prepared.Prepared()

@@ -418,6 +418,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if err != nil {
 			return PublicationSimplePreparationResult{}, err
 		}
+		projection.LookupKey = acquisition.LookupKey
 		prepared.InitialLyrics = projection
 		prepared.LyricsResolution = &PublicationLyricsResolution{Source: acquisition.Source, SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode}
 		deleteTag(tags, "LYRICS")
@@ -457,6 +458,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if err != nil {
 			return PublicationSimplePreparationResult{}, err
 		}
+		projection.LookupKey = resolved.LookupKey
 		prepared.InitialLyrics = projection
 	}
 	nativeFlacOutput := input.Format == publication.AudioFormatSource && facts.Container == publication.AudioContainerFLAC
@@ -506,6 +508,7 @@ func (preparation PublicationSimplePreparation) Prepare(
 		if prepared.InitialLyrics != nil {
 			prepared.InitialLyrics.Outcome = persistence.PublicationOptionalLyricsRebuiltWithoutLyrics
 			prepared.InitialLyrics.OutcomeWarningCode = "readback_mismatch"
+			prepared.InitialLyrics.LookupKey = ""
 		}
 	}
 	if input.ManualCover == nil {

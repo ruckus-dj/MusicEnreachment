@@ -20,7 +20,6 @@ import (
 type firstPublicationProviderFacts struct {
 	ReleaseTitle, TrackTitle, RecordingTitle string
 	ReleaseCredits, PositionCredits          []librarymetadata.ArtistCredit
-	MusicBrainzTrackID                       uuid.UUID
 	TrackLengthMS, RecordingLengthMS         *int64
 	PositionOverride                         bool
 	LocalExternalRecording                   bool
@@ -243,7 +242,6 @@ func (facts *firstPublicationProviderFacts) readMusicBrainzPosition(
 		ID: edge.TrackID, Medium: edge.Medium, Position: edge.Position, RecordingProviderKey: edge.RecordingKey,
 		Authority: edge.Authority, FetchOrder: edge.FetchOrder,
 	}
-	facts.MusicBrainzTrackID = edge.TrackID
 	facts.DiscNumber = firstPublicationIntPointer(edge.Medium + 1)
 	facts.TrackNumber = acceptedPublicationTrackNumber(accepted.fields, typedEvidence, providerPosition)
 	if publicationPositionEvidence(typedEvidence, providerPosition, "media") {

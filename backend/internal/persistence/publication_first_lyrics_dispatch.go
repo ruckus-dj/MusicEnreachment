@@ -72,7 +72,7 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			if err != nil {
 				return err
 			}
-			if result != nil {
+			if result.forKey(lookup.LookupKey) != nil {
 				continue
 			}
 			position := automaticAlbumLyricsDemandAt(scope, lookup.PositionID)
@@ -195,10 +195,11 @@ func (repository *SetupManagerRepository) automaticAlbumLyricsDemandOwned(ctx co
 			if err := tx.NewRaw(`SELECT EXISTS (
 				SELECT 1 FROM publication_first_lyrics_result result
 				JOIN river_job j ON j.args->>'first_lyrics_position'=result.position_id::text
-				WHERE result.position_id=? AND j.kind=? AND j.queue=?
+				WHERE result.position_id=? AND result.lookup_key=?
+					AND j.args->>'first_lyrics_version'=result.result_version::text AND j.kind=? AND j.queue=?
 					AND j.args->>'apply_operation_id'=? AND j.args->>'delivery'=?
 					AND j.state NOT IN ('cancelled','discarded'))`,
-				position.PositionID, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue,
+				position.PositionID, lookup.LookupKey, (PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue,
 				row.ApplyOperationID.String(), row.Delivery.String()).Scan(ctx, &woken); err != nil {
 				return fmt.Errorf("read concurrent automatic album lyrics wake: %w", err)
 			}
@@ -266,10 +267,10 @@ func replaceAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *auto
 				AND d.apply_operation_id=? AND d.album_delivery=? AND d.position_id=?
 				AND album.release_id=? AND album.output_epoch=?
 				AND d.lookup_key=? AND COALESCE(d.job_id,0)=? AND COALESCE(d.job_delivery,?::uuid)=?::uuid AND d.exhausted=?
-				AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id)
+				AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id AND lookup_key=?)
 				AND `+automaticAlbumDispatchPositionAvailableSQL,
 			next.Key, next.JobID, next.JobDelivery, row.ApplyOperationID, row.Delivery, positionID, row.ReleaseID, row.OutputEpoch,
-			previous.Key, previous.JobID, uuid.Nil, previous.JobDelivery, previous.Exhausted).Exec(ctx)
+			previous.Key, previous.JobID, uuid.Nil, previous.JobDelivery, previous.Exhausted, next.Key).Exec(ctx)
 		return checkAutomaticAlbumDispatchWrite(result, err, "replace automatic first lyrics lookup")
 	}
 	// A released lookup keeps its demand row but has no lookup key or job.
@@ -279,13 +280,13 @@ func replaceAutomaticFirstLyricsLookup(ctx context.Context, tx bun.Tx, row *auto
 		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
 		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
 		WHERE album.release_id=? AND album.output_epoch=? AND `+automaticAlbumDispatchPositionAvailableSQL+`
-			AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id)
+			AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=d.position_id AND lookup_key=?)
 		ON CONFLICT (apply_operation_id,album_delivery,position_id) DO UPDATE SET
 			demanded=true,lookup_key=EXCLUDED.lookup_key,job_id=EXCLUDED.job_id,
 			job_delivery=EXCLUDED.job_delivery,exhausted=false
 		WHERE demand.lookup_key IS NULL AND demand.job_id IS NULL AND demand.job_delivery IS NULL AND NOT demand.exhausted`,
 		next.Key, next.JobID, next.JobDelivery, row.ApplyOperationID, row.Delivery, positionID,
-		row.ReleaseID, row.OutputEpoch).Exec(ctx)
+		row.ReleaseID, row.OutputEpoch, next.Key).Exec(ctx)
 	return checkAutomaticAlbumDispatchWrite(result, err, "register automatic first lyrics lookup")
 }
 
@@ -334,11 +335,11 @@ func (repository *SetupManagerRepository) finishAutomaticAlbumFirstLyrics(ctx co
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		// The payload can predate a redispatch, but the demand must still own
 		// that exact job and belong to the live grant for this position.
-		writeArgs := []any{exhausted, args.PositionID, args.ApplyOperationID, args.PositionID,
+		writeArgs := []any{exhausted, args.PositionID, args.LookupKey, args.ApplyOperationID, args.PositionID,
 			args.LookupKey, execution.ID, args.Delivery}
 		var positionID uuid.UUID
 		err := tx.NewRaw(`WITH decision AS (
-			SELECT ? AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=?) AS exhausted
+			SELECT ? AND NOT EXISTS (SELECT 1 FROM publication_first_lyrics_result WHERE position_id=? AND lookup_key=?) AS exhausted
 		)
 		UPDATE publication_automatic_album_lyrics_demand d
 		SET exhausted=decision.exhausted,lookup_key=CASE WHEN decision.exhausted THEN d.lookup_key END,
@@ -424,10 +425,10 @@ func wakeAutomaticAlbumFirstLyricsDispatcher(ctx context.Context, tx bun.Tx, arg
 	if client == nil || args.ApplyOperationID == uuid.Nil || args.PositionID == uuid.Nil {
 		return errors.New("wake automatic album after first lyrics: missing dependencies")
 	}
-	return wakeFirstLyricsConsumers(ctx, tx, args.ApplyOperationID, args.PositionID, uuid.Nil, client)
+	return wakeFirstLyricsConsumers(ctx, tx, args.ApplyOperationID, args.PositionID, uuid.Nil, 0, client)
 }
 
-func wakeFirstLyricsConsumers(ctx context.Context, tx bun.Tx, applyID, positionID, epoch uuid.UUID, client RiverInserter) error {
+func wakeFirstLyricsConsumers(ctx context.Context, tx bun.Tx, applyID, positionID, epoch uuid.UUID, version int64, client RiverInserter) error {
 	var demands []struct {
 		ApplyID  uuid.UUID `bun:"apply_operation_id"`
 		Delivery uuid.UUID `bun:"album_delivery"`
@@ -443,13 +444,13 @@ func wakeFirstLyricsConsumers(ctx context.Context, tx bun.Tx, applyID, positionI
 				SELECT 1 FROM river_job job WHERE job.kind=? AND job.queue=?
 					AND job.args->>'apply_operation_id'=album.apply_operation_id::text
 					AND job.args->>'delivery'=album.album_delivery::text
-					AND job.args->>'first_lyrics_position'=?
+					AND job.args->>'first_lyrics_position'=? AND job.args->>'first_lyrics_version'=?::text
 					AND job.state NOT IN ('cancelled','discarded')
 			))
 		ORDER BY apply_operation_id`,
 		applyID, uuid.Nil, applyID, epoch, uuid.Nil, epoch,
 		positionID.String(), positionID, epoch, uuid.Nil,
-		(PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue, positionID.String()).Scan(ctx, &demands)
+		(PublicationAutoAlbumArgs{}).Kind(), PublicationAutoAlbumQueue, positionID.String(), version).Scan(ctx, &demands)
 	if err != nil {
 		return fmt.Errorf("wake automatic album after first lyrics: read demand: %w", err)
 	}
@@ -460,6 +461,7 @@ func wakeFirstLyricsConsumers(ctx context.Context, tx bun.Tx, applyID, positionI
 		options := &river.InsertOpts{Queue: PublicationAutoAlbumQueue}
 		if epoch != uuid.Nil {
 			args.FirstLyricsPosition = &positionID
+			args.FirstLyricsVersion = version
 			options.UniqueOpts.ByArgs = true
 		}
 		job, err := client.InsertTx(ctx, tx.Tx, args, options)

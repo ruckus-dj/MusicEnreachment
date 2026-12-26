@@ -145,7 +145,7 @@ func (service *PublicationAssetPreparer) prepareAutomaticLyricsRetry(
 	}
 	prepared := persistence.PublicationPreparedLyrics{
 		Mode: capture.Current.LyricsMode, Source: resolved.Source, Lyrics: resolved.Lyrics,
-		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode,
+		SHA256: resolved.SHA256, WarningCode: resolved.WarningCode, LookupKey: resolved.LookupKey,
 	}
 	if err := prepared.Validate(); err != nil {
 		return zero, fmt.Errorf("validate prepared automatic lyrics: %w", err)

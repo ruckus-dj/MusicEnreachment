@@ -68,7 +68,7 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 		}
 		result = persistence.PublicationPreparedLyrics{
 			Mode: capture.Current.LyricsMode, Source: acquisition.Source, Lyrics: acquisition.Lyrics,
-			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode,
+			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode, LookupKey: acquisition.LookupKey,
 		}
 	case input.AutomaticLyricsRetry != nil:
 		result, err = service.prepareAutomaticLyricsRetry(ctx, capture)

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -21,9 +22,17 @@ func TestPublicationLyricsLookupKeyBindsExactIntent(t *testing.T) {
 		SourceAuthority: &persistence.CurrentSourceAuthority{Status: "present", Revision: revision},
 	}
 	duration := 120.5
-	lookup := persistence.PublicationRepublishLyricsLookup{
-		Enabled: true, MetadataResultID: uuid.New(), WinningResultID: uuid.New(),
-		Artist: "Artist", Album: "Album", Track: "Track", DurationSeconds: &duration,
+	selected.Input = persistence.PublicationAudioInput{
+		LyricsMatch: lrclib.Metadata{Artist: "A; B", FallbackArtist: "A & B", Title: "Edited"},
+		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{
+			MetadataResultID: uuid.New(), WinningResultID: uuid.New(), DurationSeconds: &duration,
+			Tags: map[string][]string{"ARTIST": {"Source"}, "TITLE": {"Original"}, "ALBUM": {"Original"}},
+		},
+	}
+	lookup := publicationRepublishLyricsLookup(&selected.Input, true, "any")
+	if !lookup.Enabled || lookup.Artist != "A; B" || lookup.FallbackArtist != "A & B" || lookup.Track != "Edited" ||
+		lookup.Album != "" || lookup.DurationSeconds == nil || *lookup.DurationSeconds != duration {
+		t.Fatalf("republish lookup = %+v", lookup)
 	}
 	first, err := publicationLyricsLookupKey(releaseID, positionID, current, selected, lookup)
 	if err != nil || len(first) != 64 {

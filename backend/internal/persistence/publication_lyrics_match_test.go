@@ -7,35 +7,61 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
-func TestPublicationLyricsMatchPreservesMusicBrainzCreditAndLength(t *testing.T) {
+func TestPublicationLyricsMatchUsesProjectedTagsAndDuration(t *testing.T) {
 	trackMS, recordingMS := int64(123456), int64(120001)
-	facts := firstPublicationProviderFacts{
-		MusicBrainzTrackID: uuid.New(),
-		ReleaseTitle:       "Release",
-		TrackTitle:         "Track",
-		RecordingTitle:     "Recording",
-		TrackLengthMS:      &trackMS,
-		RecordingLengthMS:  &recordingMS,
-		PositionCredits: []librarymetadata.ArtistCredit{
-			{ArtistName: "Canonical", CreditName: "Z", JoinPhrase: " feat. "},
-			{ArtistName: "A", JoinPhrase: " & "},
-			{CreditName: "B"},
-		},
+	facts := &firstPublicationProviderFacts{
+		ReleaseTitle: domain.ReleaseTitle("Provider album", "Deluxe"), TrackTitle: "Provider track",
+		TrackLengthMS: &trackMS, RecordingLengthMS: &recordingMS,
 	}
-	want := lrclib.Metadata{Artist: "Z; A; B", FallbackArtist: "Z feat. A & B", Title: "Track", Album: "Release", Duration: 123.456}
-	if got := facts.lyricsMatch(); got != want {
-		t.Fatalf("track lookup = %+v, want %+v", got, want)
+	clear := librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+	title := librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Edited", true)
+	snapshot := firstPublicationProviderTestContext(nil, nil)
+	snapshot.Tags.Release.Title = facts.ReleaseTitle
+	snapshot.Library = &LibraryPublicationContext{}
+	snapshot.FirstPositionTitle = &FirstPublicationPositionTitle{Baseline: "Track"}
+	snapshot.Tags.Position.Artist = []librarymetadata.ArtistCredit{
+		{ArtistName: "Canonical", CreditName: "Z", JoinPhrase: " feat. "},
+		{CreditName: "A", JoinPhrase: " & "},
+		{CreditName: "B"},
 	}
-	facts.TrackTitle, facts.TrackLengthMS = "", nil
-	want.Title, want.Duration = "Recording", 120.001
-	if got := facts.lyricsMatch(); got != want {
-		t.Fatalf("recording lookup = %+v, want %+v", got, want)
+	want := lrclib.Metadata{Artist: "Z; A; B", FallbackArtist: "Z feat. A & B", Title: "Track", Album: "Provider album (Deluxe)", Duration: 123.456}
+	if got := snapshot.lyricsMatch(facts); got != want {
+		t.Fatalf("unmodified album lookup = %+v, want %+v", got, want)
+	}
+	snapshot.FirstPositionTitle.Desired = &title
+	snapshot.Tags.Release.Desired.Desired["title"] = librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Edited album", true)
+	want.Title, want.Album = "Edited", "Edited album"
+	if got := snapshot.lyricsMatch(facts); got != want {
+		t.Fatalf("manual album lookup = %+v, want %+v", got, want)
+	}
+	snapshot.Tags.Release.Desired.Desired["title"] = clear
+	want.Album = ""
+	if got := snapshot.lyricsMatch(facts); got != want {
+		t.Fatalf("projected lookup = %+v, want %+v", got, want)
+	}
+	facts.TrackLengthMS = nil
+	snapshot.FirstPositionTitle.Desired = &clear
+	snapshot.Tags.Position.Artist = nil
+	if got := snapshot.lyricsMatch(facts); got != (lrclib.Metadata{Duration: 120.001}) {
+		t.Fatalf("cleared tags or recording duration lost: %+v", got)
+	}
+	facts.RecordingLengthMS = nil
+	duration := 119.25
+	audio := PublicationAudioInput{LyricsMatch: snapshot.lyricsMatch(facts), AnalysedMetadata: &PublicationAnalysedMetadata{
+		Tags: map[string][]string{"ARTIST": {"Original"}, "TITLE": {"Original"}, "ALBUM": {"Original"}}, DurationSeconds: &duration,
+	}}
+	if got := audio.LyricsLookupMetadata(); got != (lrclib.Metadata{Duration: duration}) {
+		t.Fatalf("source names restored after clearing: %+v", got)
+	}
+	snapshot.FirstPositionTitle.Desired = &title
+	snapshot.Tags.Release.Title = ""
+	if got := snapshot.lyricsMatch(facts); got != (lrclib.Metadata{}) {
+		t.Fatalf("invalid projection supplied lookup metadata: %+v", got)
 	}
 }
 
@@ -45,18 +71,16 @@ func (transport lyricsTransport) RoundTrip(req *http.Request) (*http.Response, e
 	return transport(req)
 }
 
-func TestMusicBrainzLyricsCreditExactRequests(t *testing.T) {
+func TestPublicationLyricsCreditExactRequests(t *testing.T) {
 	const title = "Живи без остатка"
 	const primary, credit = "Noize MC; Монеточка", "Noize MC feat. Монеточка"
 	length := int64(212589)
-	facts := firstPublicationProviderFacts{
-		MusicBrainzTrackID: uuid.New(), TrackTitle: title, ReleaseTitle: title,
-		RecordingID: firstPublicationProviderUUID("f3df8e0c-abbb-487f-843a-32b2dfb10c48"), RecordingLengthMS: &length,
-		PositionCredits: []librarymetadata.ArtistCredit{
-			{CreditName: "Noize MC", JoinPhrase: " feat. "}, {CreditName: "Монеточка"},
-		},
+	snapshot := firstPublicationProviderTestContext(nil, nil)
+	snapshot.Tags.Release.Title, snapshot.Tags.Position.Title = title, title
+	snapshot.Tags.Position.Artist = []librarymetadata.ArtistCredit{
+		{CreditName: "Noize MC", JoinPhrase: " feat. "}, {CreditName: "Монеточка"},
 	}
-	match := facts.lyricsMatch()
+	match := snapshot.lyricsMatch(&firstPublicationProviderFacts{RecordingLengthMS: &length})
 	if match.Artist != primary || match.FallbackArtist != credit {
 		t.Fatalf("artist variants = %+v", match)
 	}

@@ -11,6 +11,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 type publicationLyricsSettingsFixture struct {
@@ -82,16 +83,22 @@ func TestAutomaticLyricsRetryUsesFractionalProbeDurationAndNeverCurrentLyrics(t 
 	capture := metadata.Capture{Tags: map[string][]string{
 		"ARTIST": {"Artist"}, "TITLE": {"Title"}, "ALBUM": {"Album"}, "LYRICS": {"old current lyrics"},
 	}}
-	match := lrclib.Metadata{Artist: "Z feat. A", Title: "Matched track", Album: "Matched release"}
+	match := lrclib.Metadata{Artist: "Z; A", FallbackArtist: "Z feat. A", Title: "Other", Album: "Other", Duration: 90}
 	tags, exact := automaticLyricsRetryLookupInputs(capture, 123.456789, match)
 	if _, present := tags["LYRICS"]; present {
 		t.Fatal("current publication lyrics leaked into retry source tags")
 	}
 	result, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{SelectedSourceTags: tags, Metadata: exact})
-	want := match
-	want.Duration = 123.456789
-	if err != nil || result.Source != "lrclib" || len(lookup.metadata) != 1 || lookup.metadata[0] != want {
+	want := lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123.456789}
+	if err != nil || result.Source != "lrclib" || result.LookupKey != persistence.PublicationLyricsKey(want, "synced") || len(lookup.metadata) != 1 || lookup.metadata[0] != want {
 		t.Fatalf("retry lookup request = %#v, result=%#v err=%v", lookup.metadata, result, err)
+	}
+	capture.Tags["ARTIST"] = []string{"Z feat. A"}
+	delete(capture.Tags, "ALBUM")
+	_, exact = automaticLyricsRetryLookupInputs(capture, 123.456789, match)
+	want.Artist, want.FallbackArtist, want.Album = "Z; A", "Z feat. A", ""
+	if exact != want {
+		t.Fatalf("matching CURRENT credits = %+v, want %+v", exact, want)
 	}
 }
 
@@ -116,7 +123,11 @@ func TestPublicationLyricsResolverReportsOptionalFailuresWithoutInventingText(t 
 		t.Run(test.name, func(t *testing.T) {
 			resolver := NewPublicationLyricsResolver(&test.settings, &test.lookup)
 			result, err := resolver.Resolve(context.Background(), PublicationLyricsResolutionRequest{Metadata: test.metadata})
-			if err != nil || result.Source != "none" || result.Lyrics != "" || result.SHA256 != "" || result.WarningCode != test.warning {
+			var key string
+			if test.warning == "" || test.warning == "lyrics_instrumental" {
+				key = persistence.PublicationLyricsKey(test.metadata, "synced")
+			}
+			if err != nil || result.Source != "none" || result.Lyrics != "" || result.SHA256 != "" || result.WarningCode != test.warning || result.LookupKey != key {
 				t.Fatalf("optional acquisition failure = %+v, %v", result, err)
 			}
 		})

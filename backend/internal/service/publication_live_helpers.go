@@ -46,9 +46,5 @@ func automaticLyricsRetryLookupInputs(capture metadata.Capture, probedDuration f
 			delete(tags, name)
 		}
 	}
-	audio := persistence.PublicationAudioInput{
-		LyricsMatch:      match,
-		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{Tags: tags, DurationSeconds: &probedDuration},
-	}
-	return tags, audio.LyricsLookupMetadata()
+	return tags, persistence.LyricsMatchForTags(tags, probedDuration, match)
 }

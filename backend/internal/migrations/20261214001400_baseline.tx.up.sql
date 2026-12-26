@@ -2324,6 +2324,8 @@ CREATE TABLE public.publication_execution_claim (
 --
 
 CREATE TABLE public.publication_first_lyrics_result (
+    lookup_key text NOT NULL CHECK (lookup_key ~ '^[0-9a-f]{64}$'),
+    result_version bigint DEFAULT 1 NOT NULL CHECK (result_version > 0),
     position_id uuid NOT NULL,
     outcome text NOT NULL,
     lyrics text,

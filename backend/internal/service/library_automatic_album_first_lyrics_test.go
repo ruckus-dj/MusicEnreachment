@@ -13,11 +13,15 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
-type currentAlbumFirstLyricsSettings struct{ firstPreviewSettings }
+type currentAlbumFirstLyricsSettings struct {
+	firstPreviewSettings
+	mode *string
+}
 
 func (runtime currentAlbumFirstLyricsSettings) ReadPublicationPlanningSettings(ctx context.Context) (settings.RuntimeSettings, error) {
 	value, err := runtime.firstPreviewSettings.ReadPublicationPlanningSettings(ctx)
 	value.LRCLIBEnabled = true
+	value.LyricsMode = *runtime.mode
 	return value, err
 }
 
@@ -36,12 +40,12 @@ type currentAlbumFirstLyricsFixture struct {
 	wakes   int
 }
 
-func (r *currentAlbumFirstLyricsFixture) ReadPublicationFirstLyricsResult(_ context.Context, id uuid.UUID) (*persistence.PublicationFirstLyricsResult, error) {
-	result, ok := r.results[id]
-	if !ok {
-		return nil, nil
+func (r *currentAlbumFirstLyricsFixture) ReadPublicationFirstLyricsResult(_ context.Context, id uuid.UUID, key string) (*persistence.PublicationFirstLyricsResult, int64, error) {
+	result := r.results[id]
+	if result.LookupKey != key {
+		return nil, result.Version, nil
 	}
-	return &result, nil
+	return &result, result.Version, nil
 }
 
 func (r *currentAlbumFirstLyricsFixture) EnqueueAutomaticAlbumFirstLyrics(_ context.Context, _ persistence.PublicationAutoAlbumRequest, lookups []persistence.AutomaticAlbumFirstLyricsArgs, _ persistence.RiverInserter) (bool, error) {
@@ -53,11 +57,13 @@ func (r *currentAlbumFirstLyricsFixture) ReadAutomaticAlbumFirstLyricsRequest(co
 	return &r.request, nil
 }
 
-func (r *currentAlbumFirstLyricsFixture) SavePublicationFirstLyricsResult(_ context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, _ persistence.PublicationFirstLyricsWriteWitness, result persistence.PublicationFirstLyricsResult, _ persistence.RiverInserter) error {
-	r.wakes++
-	if _, exists := r.results[args.PositionID]; !exists {
-		r.results[args.PositionID] = result
+func (r *currentAlbumFirstLyricsFixture) SavePublicationFirstLyricsResult(_ context.Context, args persistence.AutomaticAlbumFirstLyricsArgs, witness persistence.PublicationFirstLyricsWriteWitness, result persistence.PublicationFirstLyricsResult, _ persistence.RiverInserter) error {
+	if r.results[args.PositionID].Version != witness.ExpectedVersion {
+		return persistence.ErrPublicationAdmissionConflict
 	}
+	r.wakes++
+	result.LookupKey, result.Version = args.LookupKey, witness.ExpectedVersion+1
+	r.results[args.PositionID] = result
 	return nil
 }
 
@@ -94,7 +100,7 @@ func newCurrentAlbumFirstLyricsFixture(t *testing.T) (*currentAlbumFirstLyricsFi
 	snapshot.EffectiveCover = persistence.EffectiveReleaseCoverSummary{Revision: 1, Mode: "automatic", State: "absent"}
 	snapshot.EffectiveCoverInput = persistence.PublicationAttemptCoverInput{ReleaseID: release, Revision: 1, Mode: "automatic", State: "absent"}
 	snapshot.Sources[0].Input.LyricsMatch = lrclib.Metadata{
-		Artist: "Zeta feat. Alpha & Beta", Title: "Matched track", Album: "Matched release", Duration: 121.25,
+		Artist: "Zeta feat. Alpha & Beta", Title: "Projected track", Album: "Projected release", Duration: 121.25,
 	}
 	duration := 119.5
 	snapshot.Sources[0].Input.AnalysedMetadata = &persistence.PublicationAnalysedMetadata{
@@ -110,7 +116,8 @@ func newCurrentAlbumFirstLyricsFixture(t *testing.T) (*currentAlbumFirstLyricsFi
 			Scope: []persistence.PublicationAutoAlbumPosition{{PositionID: position, WorkIDs: []uuid.UUID{snapshot.Sources[0].Input.WorkID}}},
 		},
 	}, results: make(map[uuid.UUID]persistence.PublicationFirstLyricsResult)}
-	return fixture, currentAlbumFirstLyricsSettings{runtime}
+	mode := "any"
+	return fixture, currentAlbumFirstLyricsSettings{runtime, &mode}
 }
 
 func TestAutomaticAlbumFirstWithoutLyrics(t *testing.T) {
@@ -120,13 +127,19 @@ func TestAutomaticAlbumFirstWithoutLyrics(t *testing.T) {
 		warning string
 	}{
 		{"provider miss", func(f *currentAlbumFirstLyricsFixture) {
-			f.results[f.snapshot.Library.PositionID] = persistence.PublicationFirstLyricsResult{Outcome: lrclib.LookupNotFound}
+			f.results[f.snapshot.Library.PositionID] = persistence.PublicationFirstLyricsResult{
+				LookupKey: persistence.PublicationLyricsKey(f.snapshot.Sources[0].Input.LyricsLookupMetadata(), "any"),
+				Outcome:   lrclib.LookupNotFound, Version: 1,
+			}
 		}, ""},
 		{"no analysis", func(f *currentAlbumFirstLyricsFixture) {
 			f.snapshot.Sources[0].Input.AnalysedMetadata = nil
 		}, ""},
-		{"missing match", func(f *currentAlbumFirstLyricsFixture) {
-			f.snapshot.Sources[0].Input.LyricsMatch = lrclib.Metadata{}
+		{"cleared title", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Sources[0].Input.LyricsMatch.Title = ""
+		}, "lyrics_lookup_metadata_incomplete"},
+		{"cleared artist", func(f *currentAlbumFirstLyricsFixture) {
+			f.snapshot.Sources[0].Input.LyricsMatch.Artist = ""
 		}, "lyrics_lookup_metadata_incomplete"},
 		{"ambiguous synced lyrics", func(f *currentAlbumFirstLyricsFixture) {
 			f.snapshot.Sources[0].Input.AnalysedMetadata.Tags["LYRICS"] = []string{"[00:01]one", "[00:02]two"}
@@ -137,7 +150,7 @@ func TestAutomaticAlbumFirstWithoutLyrics(t *testing.T) {
 			}
 		}, ""},
 		{"exhausted exact lookup", func(f *currentAlbumFirstLyricsFixture) {
-			f.request.ExhaustedLyrics = map[uuid.UUID]string{f.snapshot.Library.PositionID: f.snapshot.Sources[0].Input.LyricsMatch.ExactLookupKey()}
+			f.request.ExhaustedLyrics = map[uuid.UUID]string{f.snapshot.Library.PositionID: persistence.PublicationLyricsKey(f.snapshot.Sources[0].Input.LyricsLookupMetadata(), "any")}
 		}, "lyrics_lookup_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -195,9 +208,9 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	if err := failedWriter.PrepareAutomaticAlbumFirstLyrics(ctx, args, execution); !errors.Is(err, outage) || len(fixture.results) != 0 || fixture.wakes != 0 {
 		t.Fatalf("an outage produced a result or dispatcher wake: %+v, %v", fixture, err)
 	}
-	want := lrclib.Metadata{Artist: "Zeta feat. Alpha & Beta", Title: "Matched track", Album: "Matched release", Duration: 121.25}
-	if len(failedLookup.metadata) != 1 || failedLookup.metadata[0] != want || want.ExactLookupKey() != args.LookupKey {
-		t.Fatalf("lookup did not use the matched track query: %+v", failedLookup.metadata)
+	want := lrclib.Metadata{Artist: "Zeta feat. Alpha & Beta", Title: "Projected track", Album: "Projected release", Duration: 121.25}
+	if len(failedLookup.metadata) != 1 || failedLookup.metadata[0] != want || persistence.PublicationLyricsKey(want, "any") != args.LookupKey {
+		t.Fatalf("lookup did not use the projected tags: %+v", failedLookup.metadata)
 	}
 	localTags := snapshot.Sources[0].Input.AnalysedMetadata.Tags
 	snapshot.Sources[0].Input.AnalysedMetadata.Tags = map[string][]string{
@@ -234,7 +247,6 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	if next.LookupKey == args.LookupKey || len(fixture.dispatched) != 0 || fixture.admissionWrites != 0 {
 		t.Fatalf("stale query unlocked publication: %+v", fixture)
 	}
-	associationID := snapshot.Sources[0].AssociationID
 	desired := snapshot.Metadata.Position.Envelope.Desired
 	for _, step := range []struct {
 		name   string
@@ -242,16 +254,9 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 		undo   func()
 	}{
 		{
-			name: "same query under a replaced association",
-			change: func() {
-				replacement := uuid.New()
-				snapshot.Sources[0].AssociationID = replacement
-				snapshot.SourceAssociations[0].ID = replacement
-			},
-			undo: func() {
-				snapshot.Sources[0].AssociationID = associationID
-				snapshot.SourceAssociations[0].ID = associationID
-			},
+			name:   "same query under a different mode",
+			change: func() { *planning.mode = "plain" },
+			undo:   func() { *planning.mode = "any" },
 		},
 		{
 			name: "manual lyrics selected during lookup",
@@ -279,14 +284,32 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 			}
 		})
 	}
-	result := &publicationLyricsLookupFixture{result: lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}}
+	// A stored miss for a different mode cannot satisfy this demand.
+	fixture.results[position] = persistence.PublicationFirstLyricsResult{
+		LookupKey: persistence.PublicationLyricsKey(snapshot.Sources[0].Input.LyricsLookupMetadata(), "plain"),
+		Outcome:   lrclib.LookupNotFound, Version: 1,
+	}
+	dispatch()
+	if len(fixture.dispatched) != 0 || len(fixture.lookups) != 1 || fixture.lookups[0] != next {
+		t.Fatal("wrong-mode result unlocked publication")
+	}
+	calls := 0
+	result := firstLyricsLookupFunc(func(_ context.Context, _ lrclib.Metadata) (lrclib.LookupResult, error) {
+		calls++
+		replacement := uuid.New()
+		snapshot.Sources[0].AssociationID = replacement
+		snapshot.SourceAssociations[0].ID = replacement
+		snapshot.Sources[0].Input.AnalysedMetadata.Tags["GENRE"] = []string{"Rock"}
+		snapshot.Metadata.Position.Revision++
+		return lrclib.LookupResult{Outcome: lrclib.LookupInstrumental}, nil
+	})
 	freshWriter := NewPublicationAssetPreparer(fixture, client, NewPublicationLyricsResolver(nil, result), planning, tools.Platform{}, nil)
-	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(fixture.results) != 1 || fixture.wakes != 4 {
+	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || fixture.results[position].Version != 2 || fixture.wakes != 4 {
 		t.Fatalf("replacement input has no definitive absence: %+v, %v", fixture, err)
 	}
 	snapshot.Library.ActiveAttempt = &persistence.LibraryPublicationOperation{ID: owner}
-	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || len(result.metadata) != 1 || fixture.wakes != 5 {
-		t.Fatalf("settled lyrics should release duplicate demand even during publication: %+v, %v", result.metadata, err)
+	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil || calls != 1 || fixture.wakes != 5 {
+		t.Fatalf("settled lyrics should release duplicate demand even during publication: %d, %v", calls, err)
 	}
 	snapshot.Library.ActiveAttempt = nil
 	dispatch()
@@ -308,7 +331,7 @@ func TestAutomaticAlbumFirstLyricsDispatcherUsesPositionResult(t *testing.T) {
 	}
 	snapshot.SourceAssociations[0].DecisionMethod = "manual"
 	if err := freshWriter.PrepareAutomaticAlbumFirstLyrics(ctx, next, execution); err != nil ||
-		fixture.wakes != 6 || len(result.metadata) != 1 {
+		fixture.wakes != 6 || calls != 1 {
 		t.Fatalf("manual source did not wake the dispatcher without querying provider: %+v, %v", fixture, err)
 	}
 	if err := publications.AdmitAutomaticAlbum(ctx, fixture.request); !errors.Is(err, ErrAutomaticAlbumCurrentManualSourceRequired) {

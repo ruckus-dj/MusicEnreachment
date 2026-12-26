@@ -62,9 +62,10 @@ type PublicationRepublishAssociation struct {
 
 // PublicationRepublishLyrics is the exact selected lyrics value or absence.
 type PublicationRepublishLyrics struct {
+	LookupKey   string `json:"lookup_key,omitempty"`
 	WarningCode string `json:"warning_code,omitempty"`
 	State       string `json:"state"`  // value | absent
-	Origin      string `json:"origin"` // manual | source | lrclib | none
+	Origin      string `json:"origin"` // manual | source | lrclib | current | none
 	Text        string `json:"text,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
 }
@@ -118,6 +119,9 @@ func (input PublicationSourceRepublishInput) Validate(audio PublicationAudioInpu
 	}
 	if err := input.Lyrics.Validate(); err != nil {
 		return err
+	}
+	if input.Lyrics.LookupKey != "" && input.Lyrics.LookupKey != PublicationLyricsKey(audio.LyricsLookupMetadata(), input.LyricsLookup.Mode) {
+		return errors.New("source republish lyrics lookup key changed")
 	}
 	if input.LyricsAuthority.ExpectedMetadataRevision < 0 {
 		return errors.New("source republish lyrics authority revision is invalid")
@@ -204,6 +208,9 @@ func uniqueAnalysedLyrics(tags map[string][]string, mode string) string {
 }
 
 func (lyrics PublicationRepublishLyrics) Validate() error {
+	if !validLyricsLookupKey(lyrics.LookupKey, lyrics.Origin, lyrics.WarningCode) {
+		return errors.New("invalid republish lyrics lookup key")
+	}
 	if !validInitialLyricsWarning(lyrics.WarningCode) {
 		return errors.New("invalid republish lyrics warning")
 	}

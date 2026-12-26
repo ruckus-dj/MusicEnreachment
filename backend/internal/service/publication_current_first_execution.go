@@ -95,7 +95,7 @@ func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Conte
 	}
 	var lookupKey string
 	if lookup != nil {
-		lookupKey = lookup.ExactLookupKey()
+		lookupKey = persistence.PublicationLyricsKey(*lookup, runtime.LyricsMode)
 		result, err := readLyrics(lookupKey)
 		switch {
 		case err != nil:
@@ -166,7 +166,7 @@ func (executor *PublicationExecutor) planExplicitFirstExecution(ctx context.Cont
 	if err != nil {
 		return nil, nil
 	}
-	tags := withFirstPublicationTitle(snapshot.Context).Tags
+	tags := persistence.WithFirstPublicationTitle(snapshot.Context).Tags
 	tags.OutputContainer = transform.OutputContainer
 	audio := audioInputCopy(&selected.Input)
 	var sourceTags map[string][]string
@@ -230,7 +230,7 @@ func planExplicitFirstLyrics(ctx context.Context, authority *persistence.Publica
 		empty.WarningCode = "lyrics_source_ambiguous"
 		return empty, "", true, nil
 	}
-	key := lookup.ExactLookupKey()
+	key := persistence.PublicationLyricsKey(lookup, mode)
 	result, err := readLyrics(key)
 	if err != nil {
 		return empty, "", false, err

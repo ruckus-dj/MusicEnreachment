@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
@@ -89,6 +90,7 @@ func TestFirstAndRepeatPublicationSourceLyrics(t *testing.T) {
 func TestFirstPublicationLyricsPlanDefersProviderLookupWithoutNetwork(t *testing.T) {
 	duration := 123.5
 	withoutLyrics := &persistence.FirstPublicationSource{
+		Input:         persistence.PublicationAudioInput{LyricsMatch: lrclib.Metadata{Artist: "A", Title: "T"}},
 		AssociationID: uuid.New(),
 		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{
 			Tags: map[string][]string{"ARTIST": {"A"}, "TITLE": {"T"}, "ALBUM": {"B"}}, DurationSeconds: &duration,
@@ -124,6 +126,7 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 	duration := 60.0
 	canonical := sha256.Sum256([]byte("source bytes"))
 	selected := &persistence.FirstPublicationSource{
+		Input:         persistence.PublicationAudioInput{LyricsMatch: lrclib.Metadata{Artist: "A", Title: "T"}},
 		AssociationID: uuid.New(),
 		Selection:     persistence.PublicationSourceSelection{LocationID: uuid.New(), MediaVariantID: canonical},
 		AnalysedMetadata: &persistence.PublicationAnalysedMetadata{
@@ -139,11 +142,19 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 			Status: "present", SourceLocationID: selected.Selection.LocationID, MediaVariantID: selected.Selection.MediaVariantID,
 		},
 	}
+	selected.Input.AnalysedMetadata = selected.AnalysedMetadata
+	current.Record.Generation = uuid.New()
+	key := persistence.PublicationLyricsKey(selected.Input.LyricsLookupMetadata(), "synced")
+	current.InitialLyrics = &persistence.PublicationInitialLyricsProjection{
+		Generation: current.Record.Generation, Source: "lrclib", SHA256: lyricsSHA256(saved),
+		Outcome: persistence.PublicationOptionalLyricsExactRoundTrip, LookupKey: key,
+	}
+	selected.AnalysedMetadata.Tags["GENRE"] = []string{"Rock"}
 	tied, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "lookup-key", nil)
 	if err != nil || tied.State != "value" || tied.Origin != firstPublicationLyricsOriginCurrent || tied.Lyrics != saved {
 		t.Fatalf("tied CURRENT lyrics = %#v, %v", tied, err)
 	}
-	if tied.CurrentStatus != "matches" {
+	if tied.CurrentStatus != "matches" || publicationRepublishLyrics(tied).LookupKey != key {
 		t.Fatalf("tied CURRENT comparison = %#v", tied)
 	}
 
@@ -153,25 +164,42 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 		t.Fatalf("untied CURRENT lyrics must require exact lookup: %#v, %v", pending, err)
 	}
 
+	current.SourceAuthority.MediaVariantID = selected.Selection.MediaVariantID
+	selected.Input.LyricsMatch.Title = "Edited"
+	lookup := publicationRepublishLyricsLookup(&selected.Input, true, "synced")
+	newKey := persistence.PublicationLyricsKey(selected.Input.LyricsLookupMetadata(), "synced")
+	pending, err = planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "lookup-key", nil)
+	if err != nil || pending.State != firstPublicationLyricsStatePending {
+		t.Fatalf("same source reused lyrics for a changed title: %+v, %v", pending, err)
+	}
 	failed := &persistence.PublicationLyricsLookup{
-		LookupKey: "lookup-key", State: persistence.PublicationLyricsLookupFailed, SafeError: "lyrics_lookup_failed",
+		LookupKey: "lookup-key", Lookup: lookup, State: persistence.PublicationLyricsLookupFailed, SafeError: "lyrics_lookup_failed",
 	}
 	preserved, err := planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "lookup-key", failed)
 	if err != nil || preserved.State != "value" || preserved.Origin != firstPublicationLyricsOriginCurrent ||
-		preserved.Lyrics != saved || preserved.WarningCode != failed.SafeError {
+		preserved.Lyrics != saved || preserved.WarningCode != failed.SafeError || publicationRepublishLyrics(preserved).LookupKey != "" {
 		t.Fatalf("exhausted lookup lost verified CURRENT lyrics: %+v, %v", preserved, err)
 	}
 
 	prepared := &persistence.PublicationLyricsLookup{
 		LookupKey: "lookup-key", State: persistence.PublicationLyricsLookupReady,
-		Source: "lrclib", Lyrics: saved, SHA256: lyricsSHA256(saved),
+		Lookup: lookup, Source: "lrclib", Lyrics: saved, SHA256: lyricsSHA256(saved),
 	}
 	resolved, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced", current, "lookup-key", prepared)
-	if err != nil || resolved.State != "value" || resolved.Origin != "lrclib" || resolved.Lyrics != saved || resolved.CurrentStatus != "matches" {
+	if err != nil || resolved.State != "value" || resolved.Origin != "lrclib" || resolved.Lyrics != saved || resolved.CurrentStatus != "matches" || resolved.LookupKey != newKey {
 		t.Fatalf("resolved CURRENT lyrics = %#v, %v", resolved, err)
 	}
 
-	current.SourceAuthority.MediaVariantID = selected.Selection.MediaVariantID
+	selected.Input.LyricsMatch.Album = "New album"
+	changed, err := planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "lookup-key", prepared)
+	if err != nil || changed.State != firstPublicationLyricsStatePending {
+		t.Fatalf("accepted in-flight answer for previous album: %+v, %v", changed, err)
+	}
+	selected.Input.LyricsMatch.Album = ""
+	changed, err = planFirstPublicationLyrics(t.Context(), selected, nil, true, "any", current, "lookup-key", prepared)
+	if err != nil || changed.State != firstPublicationLyricsStatePending {
+		t.Fatalf("accepted in-flight answer for previous mode: %+v, %v", changed, err)
+	}
 	current.Record.Generation = uuid.New()
 	current.InitialLyrics = &persistence.PublicationInitialLyricsProjection{
 		Generation: current.Record.Generation, Source: "current", SHA256: preserved.SHA256,
@@ -183,15 +211,21 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 	}
 
 	absent := &persistence.PublicationLyricsLookup{
-		LookupKey: "lookup-key", State: persistence.PublicationLyricsLookupReady, Source: "none",
+		LookupKey: "lookup-key", Lookup: lookup, State: persistence.PublicationLyricsLookupReady, Source: "none",
 	}
 	retained, err := planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "lookup-key", absent)
-	if err != nil || retained.Origin != "current" || retained.Lyrics != saved || retained.WarningCode != "" {
-		t.Fatalf("empty retry lost verified CURRENT lyrics: %+v, %v", retained, err)
+	if err != nil || retained.State != "absent" || retained.Lyrics != "" || retained.CurrentStatus != "differs" ||
+		publicationRepublishLyrics(retained).LookupKey != newKey {
+		t.Fatalf("confirmed absence inherited previous lyrics: %+v, %v", retained, err)
 	}
-	absentPlan, err := planFirstPublicationLyrics(context.Background(), selected, nil, true, "synced",
-		&persistence.LibraryPublicationCurrent{Metadata: persistence.PublicationCommitMetadata{Tags: map[string][]string{}}}, "lookup-key", absent)
-	if err != nil || absentPlan.State != "absent" || absentPlan.CurrentStatus != "matches" {
+	current.Metadata.Tags = map[string][]string{}
+	current.Assets.Lyrics = persistence.PublicationLyricsOutcome{State: persistence.PublicationAssetAbsent}
+	current.InitialLyrics = &persistence.PublicationInitialLyricsProjection{
+		Generation: current.Record.Generation, Source: "none", LookupKey: newKey,
+		Outcome: persistence.PublicationAutomaticLyricsRetryNoResult, ResolutionWarningCode: "lyrics_instrumental",
+	}
+	absentPlan, err := planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "next-generation", nil)
+	if err != nil || absentPlan.State != "absent" || absentPlan.CurrentStatus != "matches" || absentPlan.WarningCode != "lyrics_instrumental" || absentPlan.LookupKey != newKey {
 		t.Fatalf("resolved absence plan = %#v, %v", absentPlan, err)
 	}
 }

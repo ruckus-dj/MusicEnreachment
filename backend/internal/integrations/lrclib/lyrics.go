@@ -35,7 +35,7 @@ func (p Provider) Lookup(ctx context.Context, query Metadata, mode domain.Catalo
 		return first, err
 	}
 	selected, err := first.Select(kind)
-	if err != nil || selected.Text != "" || selected.Instrumental {
+	if err != nil || selected.Text != "" {
 		return first, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -43,10 +43,22 @@ func (p Provider) Lookup(ctx context.Context, query Metadata, mode domain.Catalo
 	}
 	query.Artist = fallback
 	second, err := p.Load(ctx, query, mode)
-	if err == nil && second.Outcome == LookupNotFound {
+	if err != nil {
+		return second, err
+	}
+	if second.Outcome == LookupNotFound {
 		return first, nil
 	}
-	return second, err
+	if selected.Instrumental {
+		alternative, err := second.Select(kind)
+		if err != nil {
+			return second, err
+		}
+		if alternative.Text == "" {
+			return first, nil
+		}
+	}
+	return second, nil
 }
 
 func (reply LookupResult) Select(kind domain.LyricsType) (domain.Lyrics, error) {
