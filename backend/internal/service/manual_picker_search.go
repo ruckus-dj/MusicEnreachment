@@ -102,7 +102,19 @@ func (service *ManualPickerSearchService) Result(ctx context.Context, groupID, o
 	if service == nil || service.repository == nil || groupID == uuid.Nil || operationID == uuid.Nil {
 		return nil, fmt.Errorf("manual picker search result is unavailable")
 	}
-	return service.repository.GetManualPickerSearchResult(ctx, groupID, operationID)
+	result, err := service.repository.GetManualPickerSearchResult(ctx, groupID, operationID)
+	if err != nil || result == nil || result.Kind == "artist_search" {
+		return result, err
+	}
+	payload, changed := releasePayload(result.Kind, result.Payload)
+	if !changed {
+		return result, nil
+	}
+	// The API digest describes the returned bytes. Keep the frozen evidence intact.
+	view := *result
+	view.Payload = payload
+	view.PayloadSHA256 = fmt.Sprintf("%x", sha256.Sum256(payload))
+	return &view, nil
 }
 
 var _ river.JobArgs = ProviderFetchOperationArgs{}

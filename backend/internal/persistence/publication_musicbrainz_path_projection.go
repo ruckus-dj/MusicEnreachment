@@ -34,9 +34,9 @@ func BuildMusicBrainzPublicationPathTokens(context *PublicationProviderTagContex
 			tokens["TRACK_NUMBER"] = strconv.Itoa(*number)
 		}
 	}
-	if !protected["ALBUM"] && hasProviderFieldEvidence(context.Release.FieldEvidence, "title") {
-		if title, present, err := acceptedProviderString(fields, "title"); err == nil && present && strings.TrimSpace(title) != "" {
-			tokens["ALBUM_NAME"] = title
+	if !protected["ALBUM"] {
+		if title, err := acceptedAlbumTitle(fields, context.Release.FieldEvidence); err == nil && title != nil {
+			tokens["ALBUM_NAME"] = *title
 		}
 	}
 	if !protected["RELEASEDATE"] && hasProviderFieldEvidence(context.Release.FieldEvidence, "date") {

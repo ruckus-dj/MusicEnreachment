@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	mb "go.uploadedlobster.com/musicbrainzws2"
 	"golang.org/x/time/rate"
 )
@@ -322,7 +323,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (_ LookupResult
 	mediaComplete := !isMissingOrNull(mediaRaw) && json.Unmarshal(mediaRaw, &media) == nil
 	slog.DebugContext(ctx, "musicbrainz direct lookup completed", append([]any{"kind", "release", "mbid", id, "lookup_parse_duration_ms", time.Since(started).Milliseconds()}, directLookupLogAttrs(ctx)...)...)
 	return LookupResult{
-		Entity: projectEntity(raw, rawBody, string(release.ID), release.Title, "", release.Score),
+		Entity: projectEntity(raw, rawBody, string(release.ID), projectedReleaseTitle(release.Title, raw), "", release.Score),
 		Raw:    cloneRaw(rawBody), ReleaseMediaComplete: mediaComplete,
 	}, nil
 }
@@ -701,6 +702,12 @@ func validateSearchEnvelope(envelope map[string]json.RawMessage, count, offset i
 	return nil
 }
 
+func projectedReleaseTitle(title string, fields map[string]json.RawMessage) string {
+	var comment string
+	_ = json.Unmarshal(fields["disambiguation"], &comment)
+	return domain.ReleaseTitle(title, comment)
+}
+
 func projectBrowseReleases(data []byte, count, offset, requestedOffset int, typed []mb.Release) (SearchResult, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(data, &envelope); err != nil || len(envelope) == 0 {
@@ -718,7 +725,7 @@ func projectBrowseReleases(data []byte, count, offset, requestedOffset int, type
 		return SearchResult{}, errors.New("musicbrainz release browse response projection mismatch")
 	}
 	items := make([]Entity, 0, len(raws))
-	for _, raw := range raws {
+	for index, raw := range raws {
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil || len(fields) == 0 {
 			return SearchResult{}, errors.New("invalid musicbrainz release browse entity")
@@ -730,12 +737,13 @@ func projectBrowseReleases(data []byte, count, offset, requestedOffset int, type
 		if unmarshalString(fields["title"], &title) != nil {
 			return SearchResult{}, errors.New("invalid musicbrainz release browse entity title")
 		}
-		items = append(items, Entity{ID: id, Title: title, Raw: cloneRaw(raw), ArtistCredit: cloneRaw(fields["artist-credit"]), ReleaseEvents: cloneRaw(fields["release-events"]), Labels: cloneRaw(fields["label-info"])})
-	}
-	for index, release := range typed {
-		if items[index].ID != string(release.ID) || items[index].Title != release.Title {
+		if id != string(typed[index].ID) || title != typed[index].Title {
 			return SearchResult{}, errors.New("musicbrainz release browse response projection mismatch")
 		}
+		items = append(items, Entity{
+			ID: id, Title: projectedReleaseTitle(title, fields), Raw: cloneRaw(raw),
+			ArtistCredit: cloneRaw(fields["artist-credit"]), ReleaseEvents: cloneRaw(fields["release-events"]), Labels: cloneRaw(fields["label-info"]),
+		})
 	}
 	return SearchResult{Count: count, Offset: offset, Items: items}, nil
 }
@@ -795,6 +803,9 @@ func projectSearch[T any](data []byte, key string, count, offset int, created ti
 		score, scoreSet, err := parseScore(fields["score"])
 		if err != nil {
 			return SearchResult{}, err
+		}
+		if key == "releases" {
+			title = projectedReleaseTitle(title, fields)
 		}
 		entity := Entity{
 			ID: id, Title: title, Name: name, Raw: append(json.RawMessage(nil), raw...),

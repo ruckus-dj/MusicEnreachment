@@ -891,6 +891,7 @@ func readMatchingReleasesWithProfile(
 		if err := json.Unmarshal(row.FieldEvidence, &release.FieldEvidence); err != nil {
 			return err
 		}
+		release.Name = release.FullTitle()
 		*releases = append(*releases, release)
 		byKey[row.ProviderKey] = len(*releases) - 1
 	}

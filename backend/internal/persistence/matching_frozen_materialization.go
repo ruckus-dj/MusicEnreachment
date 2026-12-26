@@ -102,7 +102,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 	if err != nil {
 		return FrozenMaterialization{}, fmt.Errorf("%w: decode selected release fields: %v", errInvalidFrozenMaterialization, err)
 	}
-	releaseTitle := selected.Name
+	releaseTitle := selected.FullTitle()
 	result := FrozenMaterialization{
 		SchemaVersion: 2,
 		Release: FrozenSelectedRelease{
@@ -112,7 +112,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		},
 		Tracks: make([]FrozenRecordingTrack, 0, len(assignments)),
 	}
-	for _, field := range []string{"title", "artist-credit", "date", "label-info"} {
+	for _, field := range []string{"title", "disambiguation", "artist-credit", "date", "label-info"} {
 		if _, present := releaseFields[field]; present {
 			if evidence, ok := selected.FieldEvidence[field]; ok {
 				result.Release.FieldSources[field] = frozenFieldSource("release", selected.ProviderKey, field, evidence)

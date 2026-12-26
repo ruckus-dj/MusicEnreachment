@@ -18,9 +18,7 @@ func readPublicationLyricsMatchFacts(
 		return nil, err
 	}
 	facts := newFirstPublicationProviderFacts()
-	if _, ok := accepted.evidence["title"]; ok {
-		facts.ReleaseTitle = jsonString(accepted.fields["title"])
-	}
+	facts.ReleaseTitle = accepted.title()
 	return facts.readMusicBrainzPosition(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
 }
 

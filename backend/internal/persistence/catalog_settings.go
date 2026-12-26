@@ -64,7 +64,25 @@ func (repository *SetupManagerRepository) ReadMetadataEditionSettings(ctx contex
 		if choice.ProviderReleaseID != uuid.Nil {
 			result.Selected = &choice.ProviderReleaseID
 		}
-		return tx.NewRaw(boundEditionsSQL+` ORDER BY p.code,r.id`, releaseID, positionID, uuid.Nil, positionID).Scan(ctx, &result.Editions)
+		if err := tx.NewRaw(boundEditionsSQL+` ORDER BY p.code,r.id`, releaseID, positionID, uuid.Nil, positionID).Scan(ctx, &result.Editions); err != nil {
+			return err
+		}
+		for i := range result.Editions {
+			edition := &result.Editions[i]
+			if edition.Code != "musicbrainz" {
+				continue
+			}
+			accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
+			if err != nil {
+				return err
+			}
+			if accepted != nil {
+				if title := accepted.title(); title != "" {
+					edition.Title = title
+				}
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		return MetadataEditionSettings{}, fmt.Errorf("read metadata edition settings: %w", err)

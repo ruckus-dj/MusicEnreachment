@@ -24,6 +24,20 @@ type MatchingRelease struct {
 	Tracks        []MatchingReleaseTrack
 }
 
+// FullTitle also handles snapshots captured before Name included the edition.
+func (r MatchingRelease) FullTitle() string {
+	if _, ok := r.FieldEvidence["disambiguation"]; !ok {
+		return r.Name
+	}
+	var fields struct {
+		Title, Disambiguation string
+	}
+	if json.Unmarshal(r.Fields, &fields) != nil || fields.Title == "" {
+		return r.Name
+	}
+	return domain.ReleaseTitle(fields.Title, fields.Disambiguation)
+}
+
 type MatchingReleaseCredit struct {
 	Artist            *ArtistRow `json:"-"`
 	Position          int

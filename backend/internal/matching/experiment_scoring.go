@@ -118,6 +118,7 @@ type albumFile struct {
 }
 
 type ExperimentAlbum struct {
+	Disambiguation  string
 	Title           string
 	Credits         []domain.ArtistCredit
 	Year, DiscTotal *int
@@ -167,7 +168,7 @@ type albumFactors [5]albumMean
 
 func (a *albumFactors) collect(entry albumFile, album ExperimentAlbum) error {
 	tags := entry.File.Tags
-	title, err := TextFactor(MatchingReleaseTitle, MatchingTextPair{Source: tags["ALBUM"], Candidate: []string{album.Title}})
+	title, err := TextFactor(MatchingReleaseTitle, MatchingTextPair{Source: tags["ALBUM"], Candidate: []string{domain.ReleaseTitle(album.Title, album.Disambiguation)}})
 	if err != nil {
 		return err
 	}

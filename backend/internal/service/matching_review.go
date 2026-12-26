@@ -143,12 +143,12 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 	}
 	selectedReleaseID := uuid.Nil
 	selectedDisplayNumbers := make(map[[2]int]string)
+	var proposal reviewProposal
 	var savedSelectedRelease *reviewProposalRelease
 	if err := json.Unmarshal(snapshot.Header.EvaluationEvidence, &envelope); err != nil {
 		return MatchingReview{}, fmt.Errorf("decode persisted matching review: %w", err)
 	}
 	if len(envelope.Proposal) != 0 && !bytes.Equal(bytes.TrimSpace(envelope.Proposal), []byte("null")) {
-		var proposal reviewProposal
 		decoder := json.NewDecoder(bytes.NewReader(envelope.Proposal))
 		decoder.DisallowUnknownFields()
 		if err := decoder.Decode(&proposal); err == nil && proposal.Version == 1 && proposal.GroupID == groupID && validateReviewProposal(proposal, snapshot.Members) == nil {
@@ -185,6 +185,9 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		if snapshot.CurrentArtist == nil {
 			return MatchingReview{}, fmt.Errorf("current artist review inputs are missing")
 		}
+		if err := result.refreshReleaseTitles(&proposal, snapshot.CurrentArtist.Projection); err != nil {
+			return MatchingReview{}, err
+		}
 		candidates, err := scoreMatchingReview(result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection, nil)
 		if err != nil {
 			return MatchingReview{}, err
@@ -193,7 +196,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		return result, nil
 	}
 	if reader, ok := s.reader.(matchingReviewInputReader); ok {
-		candidates, err := readScoredMatchingReview(ctx, reader, result, snapshot.Header.EvaluationEvidence)
+		candidates, err := readScoredMatchingReview(ctx, reader, &result, &proposal, snapshot.Header.EvaluationEvidence)
 		if err != nil {
 			return MatchingReview{}, err
 		}

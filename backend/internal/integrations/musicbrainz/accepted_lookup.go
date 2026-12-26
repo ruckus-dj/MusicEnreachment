@@ -24,6 +24,9 @@ func ProjectAcceptedLookup(kind, mbid string, data []byte) (LookupResult, error)
 	if err := unmarshalString(fields[field], value); err != nil {
 		return LookupResult{}, errors.New("invalid musicbrainz lookup name or title")
 	}
+	if kind == "release" {
+		title = projectedReleaseTitle(title, fields)
+	}
 	score, _, err := parseScore(fields["score"])
 	if err != nil {
 		return LookupResult{}, err

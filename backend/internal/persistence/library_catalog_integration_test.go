@@ -194,6 +194,10 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 		raw := map[string]any{"id": key, "title": key, "release-group": map[string]string{"id": group, "title": "Shared Group"}}
 		fields := map[string]any{"title": key, "release-group": raw["release-group"]}
 		evidence := map[string]catalogdb.FieldEvidence{"title": {Authority: 1}, "release-group": {Authority: 1}}
+		if i == 2 {
+			raw["disambiguation"], fields["disambiguation"] = " baby punk version ", " baby punk version "
+			evidence["disambiguation"] = catalogdb.FieldEvidence{Authority: 1}
+		}
 		if i >= 2 {
 			raw["artist-credit"] = json.RawMessage(artistFields)
 			fields["artist-credit"] = json.RawMessage(artistFields)
@@ -336,6 +340,10 @@ func TestReadLibraryReleasesAndPositionsPostgreSQL(t *testing.T) {
 	}
 	if missingGroups != 1 {
 		t.Fatalf("missing group rows = %d, want one for the unbound group only: %#v", missingGroups, groupPage.Items)
+	}
+	byEdition, err := repository.ReadLibraryReleases(ctx, LibraryCatalogRequest{Limit: 1, Publication: "all", Query: keys[2] + " (baby punk version)"})
+	if err != nil || byEdition.Total != 1 || byEdition.Items[0].MissingReleaseGroup == nil {
+		t.Fatalf("missing edition search: %+v, %v", byEdition, err)
 	}
 	beforeEditions := db.DBStats().Queries
 	editions, err := repository.ReadLibraryReleaseGroupEditions(ctx, groupMissingID, 10, 0)

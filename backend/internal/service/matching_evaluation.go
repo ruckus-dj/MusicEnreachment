@@ -1108,7 +1108,7 @@ func makeMatchingReviewProposal(snapshot MatchingEvaluationSnapshot, group Incom
 			return positions[i]["track_id"].(uuid.UUID).String() < positions[j]["track_id"].(uuid.UUID).String()
 		})
 		layout := map[string]any{"provider_release_id": release.ID, "release_id": release.ProviderKey,
-			"title": release.Name, "tracklist_complete": release.Complete, "positions": positions}
+			"title": release.FullTitle(), "tracklist_complete": release.Complete, "positions": positions}
 		releases = append(releases, layout)
 		if release.ProviderKey == selectedKey {
 			selected = layout

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -177,6 +178,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 	if !validMBIDString(id) || title == "" {
 		return fmt.Errorf("MusicBrainz release is missing a valid id or title")
 	}
+	title = domain.ReleaseTitle(title, stringField(raw, "disambiguation"))
 	// Credits are one ordered observation. At equal authority keep the first
 	// present list; a sparse summary must not replace its raw source or edges.
 	credit, present := raw["artist-credit"]

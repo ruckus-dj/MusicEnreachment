@@ -94,15 +94,19 @@ func localShortlistHeader(header catalogdb.MatchingLocalSelectionHeader) domain.
 		caption.WriteString(credit.Name)
 		caption.WriteString(credit.NameJoinPhrase)
 	}
+	var alternative string
+	if strings.TrimSpace(header.Disambiguation) != "" {
+		alternative = header.Title + " " + header.Disambiguation
+	}
 	return domain.MatchingReleaseHeader{
 		MatchingRetrievalCandidate: domain.MatchingRetrievalCandidate{
-			ID:             header.ProviderKey,
-			Title:          header.Title,
-			Disambiguation: header.Disambiguation,
-			Date:           header.ReleaseDate,
-			ArtistCredit:   caption.String(),
-			ArtistCredits:  credits,
-			CatalogNumbers: append([]string(nil), header.CatalogNumbers...),
+			ID:               header.ProviderKey,
+			Title:            header.Title,
+			LocalAlternative: alternative,
+			Date:             header.ReleaseDate,
+			ArtistCredit:     caption.String(),
+			ArtistCredits:    credits,
+			CatalogNumbers:   append([]string(nil), header.CatalogNumbers...),
 		},
 		PositionCount: &positionCount,
 	}

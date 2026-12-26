@@ -10,6 +10,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
@@ -99,6 +100,17 @@ type acceptedProviderReleaseFields struct {
 	key      string
 	fields   map[string]json.RawMessage
 	evidence map[string]json.RawMessage
+}
+
+func (accepted *acceptedProviderReleaseFields) title() string {
+	if _, ok := accepted.evidence["title"]; !ok {
+		return ""
+	}
+	title := jsonString(accepted.fields["title"])
+	if _, ok := accepted.evidence["disambiguation"]; ok {
+		return domain.ReleaseTitle(title, jsonString(accepted.fields["disambiguation"]))
+	}
+	return title
 }
 
 func readAcceptedProviderReleaseFields(ctx context.Context, tx bun.Tx, ownerID uuid.UUID) (*acceptedProviderReleaseFields, error) {

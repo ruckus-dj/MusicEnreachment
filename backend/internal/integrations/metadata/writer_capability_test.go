@@ -26,7 +26,7 @@ func TestMetadataWriterRoundTripsKnownStandardFields(t *testing.T) {
 			path := writeMetadataFixture(t, ext, contents)
 			want := map[string][]string{
 				taglib.Title:                     {"D09 title"},
-				taglib.Album:                     {"D09 album"},
+				taglib.Album:                     {"юность в стиле панк (baby punk version)"},
 				taglib.EncodedBy:                 {"Source encoder"},
 				taglib.Encoding:                  {"Source encoder version"},
 				"ENCODERSETTINGS":                {"Source parameters"},

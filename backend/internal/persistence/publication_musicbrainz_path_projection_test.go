@@ -48,7 +48,7 @@ func TestBuildMusicBrainzPublicationPathTokens(t *testing.T) {
 	}
 	got := BuildMusicBrainzPublicationPathTokens(&context, base, nil)
 	for key, want := range map[string]string{
-		"ALBUM_NAME": "New album", "TRACK_NAME": "New track", "ALBUM_YEAR": "2001",
+		"ALBUM_NAME": "New album (edition)", "TRACK_NAME": "New track", "ALBUM_YEAR": "2001",
 		"ALBUM_PRIMARY_TYPE": "Album", "ALBUM_SECONDARY_TYPES": "Live", "ALBUM_TYPE": "Album - Live",
 		"ALBUM_PRIMARY_ARTIST": "New artist", "ALBUM_ID": "local album", "DISC_NUMBER": "2", "TRACK_NUMBER": "03", "EXT": "flac",
 	} {

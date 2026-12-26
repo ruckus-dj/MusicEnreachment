@@ -49,7 +49,7 @@ func TestArtistSearchDistinguishesOutageFromInvalidResponse(t *testing.T) {
 func TestSearchReleasesPreservesRawUnknownFieldsAndScorePresence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"count":2,"offset":0,"created":"2020-01-01T00:00:00Z","releases":[{"id":"11111111-1111-4111-8111-111111111111","title":"Zero","score":0,"media":[{"tracks":[{"title":"track"}]}],"future-field":{"keep":true}},{"id":"22222222-2222-4222-8222-222222222222","title":"Missing"}]}`))
+		_, _ = w.Write([]byte(`{"count":2,"offset":0,"created":"2020-01-01T00:00:00Z","releases":[{"id":"11111111-1111-4111-8111-111111111111","title":"юность в стиле панк","disambiguation":" baby punk version ","score":0,"media":[{"tracks":[{"title":"track"}]}],"future-field":{"keep":true}},{"id":"22222222-2222-4222-8222-222222222222","title":"Missing","disambiguation":"  "}]}`))
 	}))
 	defer server.Close()
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})
@@ -66,6 +66,10 @@ func TestSearchReleasesPreservesRawUnknownFieldsAndScorePresence(t *testing.T) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(result.Items[0].Raw, &raw); err != nil {
 		t.Fatal(err)
+	}
+	if result.Items[0].Title != "юность в стиле панк (baby punk version)" || result.Items[1].Title != "Missing" ||
+		string(raw["title"]) != `"юность в стиле панк"` || string(raw["disambiguation"]) != `" baby punk version "` {
+		t.Fatalf("release title projection = %+v", result.Items)
 	}
 	if raw["future-field"] == nil || raw["media"] == nil {
 		t.Fatalf("raw fields were lost: %s", result.Items[0].Raw)
@@ -126,7 +130,7 @@ func TestBrowseReleasesByArtistValidatesBrowseEnvelopeAndDoesNotRequestTracks(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Count != 76 || result.Offset != 50 || len(result.Items) != 1 || result.Items[0].Title != "Album" {
+	if result.Count != 76 || result.Offset != 50 || len(result.Items) != 1 || result.Items[0].Title != "Album (remaster)" {
 		t.Fatalf("browse projection = %+v", result)
 	}
 	for _, malformed := range []string{
@@ -326,7 +330,7 @@ func TestStandardLookupContracts(t *testing.T) {
 		},
 		{
 			name:     "release",
-			body:     `{"id":"` + id + `","title":"Album","artist-credit":[{"name":"Artist","artist":{"id":"` + id + `"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + id + `","number":"1","position":1,"title":"Track","recording":{"id":"` + id + `","title":"Track"}}]}],"label-info":[],"release-group":{"id":"` + id + `"},"genres":[],"relations":[]}`,
+			body:     `{"id":"` + id + `","title":"юность в стиле панк","disambiguation":"baby punk version","artist-credit":[{"name":"Artist","artist":{"id":"` + id + `"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"` + id + `","number":"1","position":1,"title":"Track","recording":{"id":"` + id + `","title":"Track"}}]}],"label-info":[],"release-group":{"id":"` + id + `"},"genres":[],"relations":[]}`,
 			includes: []string{"artists", "artist-credits", "recordings", "labels", "release-groups", "genres", "isrcs", "recording-level-rels", "work-level-rels", "work-rels", "artist-rels", "url-rels"},
 			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
 				return p.LookupRelease(t.Context(), id)
@@ -365,6 +369,16 @@ func TestStandardLookupContracts(t *testing.T) {
 			result, err := tt.lookup(provider)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if tt.name == "release" {
+				cached, err := musicbrainz.ProjectAcceptedLookup("release", id, result.Raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if result.Entity.Title != "юность в стиле панк (baby punk version)" || cached.Entity.Title != result.Entity.Title ||
+					result.Entity.ID != id || cached.Entity.ID != id || string(cached.Entity.Raw) != tt.body {
+					t.Fatalf("live = %+v, cached = %+v", result.Entity, cached.Entity)
+				}
 			}
 			if string(result.Raw) != tt.body || string(result.Entity.Raw) != tt.body {
 				t.Errorf("lookup did not preserve response fields: %s", result.Raw)

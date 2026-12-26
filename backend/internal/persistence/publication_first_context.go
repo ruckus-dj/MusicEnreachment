@@ -265,7 +265,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.IDB, relea
 		result.TemplateTokens["DISC_NUMBER"] = strconv.Itoa(*facts.DiscNumber)
 	}
 	result.Tags = publication.TagProjectionInput{
-		Release:  publication.ReleaseTags{Title: release.Title, Desired: releaseEnv, Disambiguation: result.Tags.Release.Disambiguation},
+		Release:  publication.ReleaseTags{Title: release.Title, Desired: releaseEnv},
 		Position: publication.PositionTags{Title: track.Title, Desired: positionTagsEnvelope, DiscNumber: facts.DiscNumber},
 	}
 	if result.MetadataEdition == "" {
@@ -418,7 +418,7 @@ func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, release
 					return fmt.Errorf("decode accepted provider release disambiguation: %w", err)
 				}
 				if value != nil && strings.TrimSpace(*value) != "" {
-					result.Tags.Release.Disambiguation = *value
+					result.providerFacts.ReleaseTitle = domain.ReleaseTitle(result.providerFacts.ReleaseTitle, *value)
 				}
 			}
 		}

@@ -175,22 +175,22 @@ func TestReadFirstPublicationProviderGenresUsesCurrentSourceAndBindingsPostgreSQ
 		t.Fatalf("bound first-publication provider context = %+v", snapshot)
 	}
 
-	// A stored accepted release disambiguation contributes to ALBUM only; it is
+	// A stored accepted release disambiguation contributes to ALBUM; it is
 	// never projected as an ALBUMVERSION override.
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{disambiguation}','"Deluxe Edition"'::jsonb,true), field_evidence=field_evidence || '{"disambiguation":{"authority":4,"fetch_order":2}}'::jsonb WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Release (Deluxe Edition)"})
+	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Refreshed provider release (Deluxe Edition)"})
 	// An empty stored value leaves ALBUM unchanged.
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{disambiguation}','""'::jsonb,true) WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Release"})
+	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Refreshed provider release"})
 	// Without stored evidence the value is not accepted even when it remains.
 	if _, err := fixture.f.db.NewRaw(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{disambiguation}','"Deluxe Edition"'::jsonb,true), field_evidence=field_evidence-'disambiguation' WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, fixture.source.ID, fixture.releaseKey).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Release"})
+	assertFirstPublicationProviderAlbum(t, ctx, fixture, fixture.release, []string{"Refreshed provider release"})
 	// A release without an accepted provider binding keeps the base title too.
 	assertFirstPublicationProviderAlbum(t, ctx, fixture, uuid.New(), []string{"Release"})
 
@@ -227,6 +227,9 @@ func assertFirstPublicationProviderAlbum(t *testing.T, ctx context.Context, fixt
 		return readFirstPublicationProviderRelease(ctx, tx, releaseID, uuid.Nil, 0, 0, nil, result)
 	}); err != nil {
 		t.Fatalf("read first publication provider release: %v", err)
+	}
+	if result.providerFacts.ReleaseTitle != "" {
+		result.Tags.Release.Title = result.providerFacts.ReleaseTitle
 	}
 	projection, err := publication.ProjectTags(result.Tags)
 	if err != nil {

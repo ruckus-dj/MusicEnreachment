@@ -103,7 +103,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
                     ? [
                         {
                           id: "11111111-1111-4111-8111-111111111111",
-                          title: "Выходи за меня",
+                          title: "Выходи за меня (deluxe edition)",
                           disambiguation: "deluxe edition",
                           "artist-credit": [{ name: "Anacondaz" }],
                           date: "2019-05-17",
@@ -179,8 +179,11 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   await screen.findByText("Results 1–2 of 6");
 
-  expect(screen.getAllByText("Выходи за меня")).toHaveLength(2);
-  expect(screen.getByText("(deluxe edition)")).toBeInTheDocument();
+  expect(screen.getByText("Выходи за меня")).toBeInTheDocument();
+  expect(
+    screen.getByText("Выходи за меня (deluxe edition)"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("(deluxe edition)")).toBeNull();
   const cdDetails = screen.getByText(/Released: 2019-05-17/);
   expect(cdDetails).toHaveTextContent("Country: RU");
   expect(cdDetails).toHaveTextContent("Tracks: 12");
@@ -194,7 +197,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   );
   expect(
     screen.getByRole("button", {
-      name: /Choose “Выходи за меня” \(deluxe edition, Artist: Anacondaz,.*Format: CD/,
+      name: /Choose “Выходи за меня \(deluxe edition\)” \(Artist: Anacondaz,.*Format: CD/,
     }),
   ).toBeInTheDocument();
   fireEvent.click(

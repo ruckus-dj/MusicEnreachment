@@ -189,6 +189,9 @@ func Run(ctx context.Context, config Config) error {
 		return err
 	}
 	logger.InfoContext(ctx, "application migrations complete")
+	if err := persistence.RestoreMatchedReleaseTitles(ctx, db); err != nil {
+		return fmt.Errorf("restore matched release titles: %w", err)
+	}
 	setupManagerRepository := persistence.NewSetupManagerRepository(db)
 	settingsRepository := persistence.NewSettingsRepository(db)
 	registry := settings.New(settingsRepository, level)

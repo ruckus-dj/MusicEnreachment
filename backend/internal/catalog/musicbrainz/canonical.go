@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -147,7 +148,7 @@ func (release ReleaseHeader) ShortlistHeader() (MatchingReleaseHeader, error) {
 	}
 	return MatchingReleaseHeader{
 		MatchingRetrievalCandidate: MatchingRetrievalCandidate{
-			ID: id, Title: release.Title, Disambiguation: release.Disambiguation, Date: release.Date,
+			ID: id, Title: domain.ReleaseTitle(release.Title, release.Disambiguation), Disambiguation: release.Disambiguation, Date: release.Date,
 			ArtistCredit: caption.String(), ArtistCredits: credits, CatalogNumbers: catalogNumbers,
 		},
 		PositionCount: count,

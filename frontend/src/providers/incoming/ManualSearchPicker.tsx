@@ -193,7 +193,6 @@ function parseItems(payload: unknown, offset: number, limit: number) {
       throw new ManualPickerMessageError("invalidResults");
     seen.add(id);
     const artistCredit = parseArtistCredit(value["artist-credit"]);
-    const disambiguation = nonEmptyString(value.disambiguation);
     const releaseGroup = value["release-group"];
     const releaseGroupTitle =
       releaseGroup &&
@@ -214,7 +213,6 @@ function parseItems(payload: unknown, offset: number, limit: number) {
       ...(releaseGroupTitle && releaseGroupTitle !== title
         ? { releaseGroupTitle }
         : {}),
-      ...(disambiguation ? { disambiguation } : {}),
       ...(date ? { date } : {}),
       ...(country ? { country } : {}),
       ...(trackCount !== undefined ? { trackCount } : {}),

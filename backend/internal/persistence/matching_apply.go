@@ -275,6 +275,7 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 			return nil, fmt.Errorf("apply matching evaluation: decode release field evidence: %w", err)
 		}
 	}
+	releaseTitle = (catalogdb.MatchingRelease{Name: releaseTitle, Fields: json.RawMessage(releaseFields), FieldEvidence: releaseFieldEvidence}).FullTitle()
 	localReleaseID, releaseCreated, err := ensureLocalRelease(ctx, tx, fence.ProviderID, releaseID, releaseTitle, authority)
 	if err != nil {
 		return nil, err

@@ -148,10 +148,9 @@ func libraryTagComparisonMusicBrainzTags(release catalogdb.MatchingRelease, trac
 	}
 	values.TrackNumber = acceptedPublicationTrackNumber(releaseFields, release.FieldEvidence, track)
 	values.DiscNumber = firstPublicationIntPointer(track.Medium + 1)
-	if hasProviderFieldEvidence(release.FieldEvidence, "title") {
-		if title := jsonString(releaseFields["title"]); strings.TrimSpace(title) != "" {
-			values.ReleaseTitle = &title
-		}
+	values.ReleaseTitle, err = acceptedAlbumTitle(releaseFields, release.FieldEvidence)
+	if err != nil {
+		return nil, err
 	}
 	if hasProviderFieldEvidence(release.FieldEvidence, "date") {
 		if date, present, decodeErr := acceptedProviderString(releaseFields, "date"); decodeErr != nil {

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	shared "github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -170,7 +171,7 @@ func DiscographyHeaders(catalog *persistence.ArtistDiscographySnapshot) ([]Match
 		}
 		headers = append(headers, MatchingReleaseHeader{
 			MatchingRetrievalCandidate: MatchingRetrievalCandidate{
-				ID: id, Title: hint.Title, Disambiguation: hint.Disambiguation, Date: hint.Date,
+				ID: id, Title: domain.ReleaseTitle(hint.Title, hint.Disambiguation), Disambiguation: hint.Disambiguation, Date: hint.Date,
 				ArtistCredit: hint.ArtistCredit, ArtistCredits: hint.ArtistCredits, CatalogNumbers: hint.CatalogNumbers,
 			},
 			PositionCount: hint.TrackCount,

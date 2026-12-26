@@ -5,6 +5,21 @@ for deployment on a NAS or another always-on local server. The application is
 operated through a desktop-first web UI; it is not a desktop executable, and a
 mobile-first interface is not a product goal.
 
+## MusicBrainz release titles
+
+MeloTrove uses the full edition title for matching, search, display, export,
+the `ALBUM` tag and the `ALBUM_NAME` path token. For example, a Release named
+`юность в стиле панк` with the comment `baby punk version` appears as
+`юность в стиле панк (baby punk version)`. The original MusicBrainz fields
+and IDs remain available in the provider cache.
+
+On startup the server fills in missing suffixes on unchanged titles created
+by matching when the exact binding, original source and accepted fields are
+still available. It leaves local names and explicit edits alone. No rescan is
+needed. Refresh the release if the cache lacks the comment. Re-run matching
+to recalculate an old decision and republish to update existing files or paths.
+Startup does neither automatically.
+
 ## Filesystem model
 
 MeloTrove treats configured source directories as external inputs, not as

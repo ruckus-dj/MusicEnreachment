@@ -351,7 +351,7 @@ func currentFallbackRankInputsSHA256(captures []IncomingGroupingCapture, release
 		if err := json.Unmarshal(release.Fields, &raw); err != nil {
 			return "", fmt.Errorf("decode current fallback rank header: %w", err)
 		}
-		value := header{ID: release.ProviderKey, Title: raw.Title, Disambiguation: raw.Disambiguation, Date: raw.Date, Positions: len(release.Tracks)}
+		value := header{ID: release.ProviderKey, Title: domain.ReleaseTitle(raw.Title, raw.Disambiguation), Disambiguation: raw.Disambiguation, Date: raw.Date, Positions: len(release.Tracks)}
 		if raw.Artists != nil {
 			if err := json.Unmarshal(raw.Artists, &value.Artists); err != nil {
 				return "", fmt.Errorf("decode current fallback rank artists: %w", err)

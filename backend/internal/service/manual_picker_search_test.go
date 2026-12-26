@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -36,6 +38,7 @@ func (provider *manualPickerProviderFixture) PrepareOperation(_ context.Context,
 
 type manualPickerRepositoryFixture struct {
 	input  persistence.ManualPickerSearchAdmission
+	page   *persistence.ManualPickerSearchResult
 	result *persistence.Operation
 	err    error
 }
@@ -45,8 +48,8 @@ func (repository *manualPickerRepositoryFixture) AdmitManualPickerSearch(_ conte
 	return repository.result, repository.err
 }
 
-func (*manualPickerRepositoryFixture) GetManualPickerSearchResult(context.Context, uuid.UUID, uuid.UUID) (*persistence.ManualPickerSearchResult, error) {
-	return nil, nil
+func (repository *manualPickerRepositoryFixture) GetManualPickerSearchResult(context.Context, uuid.UUID, uuid.UUID) (*persistence.ManualPickerSearchResult, error) {
+	return repository.page, nil
 }
 
 type manualPickerRiverFixture struct{}
@@ -107,5 +110,47 @@ func TestManualPickerSearchStartValidatesPageBeforeProvider(t *testing.T) {
 	_, err := service.Start(context.Background(), uuid.New(), uuid.New(), "revision", "release_search", "query", -1, 2)
 	if !errors.Is(err, ErrManualPickerSearchInvalid) || provider.kind != "" {
 		t.Fatalf("invalid page error = %v, provider kind = %q", err, provider.kind)
+	}
+}
+
+func TestManualPickerReleasePayload(t *testing.T) {
+	const raw = `{"releases":[{"id":"11111111-1111-4111-8111-111111111111","title":"Album","disambiguation":" CD ","release-group":{"title":"Album","disambiguation":"Group"}}]}`
+	for _, kind := range []string{"release_search", "artist_release_browse"} {
+		page := &persistence.ManualPickerSearchResult{Kind: kind, Payload: []byte(raw), PayloadSHA256: "frozen"}
+		service := NewManualPickerSearchService(&manualPickerRepositoryFixture{page: page}, nil, nil)
+		got, err := service.Result(context.Background(), uuid.New(), uuid.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Releases []struct {
+				ID, Title string
+				Group     struct{ Title string } `json:"release-group"`
+			}
+		}
+		if err := json.Unmarshal(got.Payload, &result); err != nil || len(result.Releases) != 1 {
+			t.Fatalf("%s: invalid page %s", kind, got.Payload)
+		}
+		item := result.Releases[0]
+		if item.ID != "11111111-1111-4111-8111-111111111111" || item.Title != "Album (CD)" || item.Group.Title != "Album" {
+			t.Fatalf("%s: unexpected release %+v", kind, item)
+		}
+		if string(page.Payload) != raw || page.PayloadSHA256 != "frozen" || got.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256(got.Payload)) {
+			t.Fatalf("%s: frozen page changed or response digest mismatch", kind)
+		}
+	}
+}
+
+func TestReleasePayloadLookup(t *testing.T) {
+	raw := json.RawMessage(`{"title":"Album","disambiguation":"CD"}`)
+	got, _ := releasePayload("release_lookup", raw)
+	if string(got) != `{"disambiguation":"CD","title":"Album (CD)"}` {
+		t.Fatalf("release lookup: %s", got)
+	}
+	if _, changed := releasePayload("release_lookup", got); changed {
+		t.Fatal("repeated projection changed the title")
+	}
+	if _, changed := releasePayload("recording_lookup", raw); changed {
+		t.Fatal("recording title changed")
 	}
 }

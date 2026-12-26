@@ -31,7 +31,6 @@ function editionLabel(
     edition.edition.country,
     ...edition.edition.labels,
     ...edition.edition.catalog_numbers,
-    edition.edition.disambiguation,
     edition.provider_key,
   ]
     .filter(Boolean)

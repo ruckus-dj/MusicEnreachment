@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -63,6 +64,15 @@ type LibraryCatalogReleaseItem struct {
 	MissingReleaseGroup *LibraryCatalogMissingReleaseGroup
 }
 
+// SQL needs the same projection as domain.ReleaseTitle before filtering and paging.
+const editionTitleSQL = `CASE WHEN jsonb_exists(e.field_evidence,'title') THEN
+	(SELECT CASE WHEN comment='' OR right(title,length(comment)+3)=' ('||comment||')'
+		THEN title ELSE title||' ('||comment||')' END
+	 FROM (SELECT e.fields->>'title' AS title,
+		CASE WHEN jsonb_exists(e.field_evidence,'disambiguation') AND jsonb_typeof(e.fields->'disambiguation')='string'
+		THEN regexp_replace(e.fields->>'disambiguation','^[[:space:]]+|[[:space:]]+$','','g') ELSE '' END AS comment) edition)
+	ELSE '' END`
+
 func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context.Context, groupID uuid.UUID, limit, offset int) (LibraryReleaseGroupEditions, error) {
 	result := LibraryReleaseGroupEditions{
 		ProviderCode: "musicbrainz",
@@ -104,7 +114,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 			FROM provider_source_entity e JOIN provider_release r
 			 ON r.provider_id=e.provider_id AND r.provider_key=e.provider_key
 			WHERE ` + groupPredicate + `
-			ORDER BY lower(CASE WHEN jsonb_exists(e.field_evidence,'title') THEN e.fields->>'title' ELSE '' END),e.provider_key LIMIT ? OFFSET ?`
+			ORDER BY lower(` + editionTitleSQL + `),e.provider_key LIMIT ? OFFSET ?`
 		if err := tx.NewRaw(query, append(baseArgs, limit, offset)...).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("read release group editions: %w", err)
 		}
@@ -132,6 +142,9 @@ func (repository *LibraryRepository) ReadLibraryReleaseGroupEditions(ctx context
 			var item LibraryReleaseGroupEdition
 			item.ProviderKey = row.ProviderKey
 			item.Title = title
+			if edition.Disambiguation != nil {
+				item.Title = domain.ReleaseTitle(title, *edition.Disambiguation)
+			}
 			item.Edition = edition
 			item.Artists = []LibraryCatalogCredit{}
 			if jsonbHasEvidence(acceptedEvidence, "artist-credit") {
@@ -451,6 +464,7 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 	// before the anti-join so it does not rescan the edition registry per group.
 	cte := `WITH accepted AS (
 		SELECT e.provider_key,e.fields,e.field_evidence,e.complete,r.id AS provider_release_id,
+		` + editionTitleSQL + ` AS edition_title,
 		lower(e.fields#>>'{release-group,id}') AS group_key
 		FROM provider_source_entity e JOIN provider_release r ON r.provider_id=e.provider_id AND r.provider_key=e.provider_key
 		WHERE ?::uuid IS NOT NULL AND e.provider_source_id=? AND e.provider_id=? AND e.entity_kind='release'
@@ -488,6 +502,7 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 			SELECT 1 FROM accepted candidate
 			WHERE candidate.group_key=g.group_key AND (
 				(jsonb_exists(candidate.field_evidence,'release-group') AND strpos(lower(btrim(regexp_replace(normalize(COALESCE(candidate.fields#>>'{release-group,title}',''),NFKC),'[[:space:]]+',' ','g'))),lower(btrim(regexp_replace(normalize(?::text,NFKC),'[[:space:]]+',' ','g'))))>0)
+				OR (jsonb_exists(candidate.field_evidence,'title') AND strpos(lower(btrim(regexp_replace(normalize(candidate.edition_title,NFKC),'[[:space:]]+',' ','g'))),lower(btrim(regexp_replace(normalize(?::text,NFKC),'[[:space:]]+',' ','g'))))>0)
 				OR (jsonb_exists(candidate.field_evidence,'artist-credit') AND EXISTS (
 					SELECT 1 FROM jsonb_array_elements(COALESCE(candidate.fields->'artist-credit','[]'::jsonb)) c
 					WHERE strpos(lower(btrim(regexp_replace(normalize(COALESCE(c->>'name',c#>>'{artist,name}'),NFKC),'[[:space:]]+',' ','g'))),lower(btrim(regexp_replace(normalize(?::text,NFKC),'[[:space:]]+',' ','g'))))>0
@@ -510,7 +525,7 @@ func readMixedLibraryReleasePage(ctx context.Context, tx bun.Tx, request Library
 		request.Query, request.Query, request.Query, request.Query, request.Query,
 		sourceID, providerID, providerID, request.Query,
 		request.ArtistID, providerID, request.ArtistID, request.ArtistID,
-		request.Query, request.Query, request.Query,
+		request.Query, request.Query, request.Query, request.Query,
 		request.Publication, request.Publication, request.Publication,
 		request.Availability, request.Availability, request.Availability,
 		request.Availability, request.Publication,

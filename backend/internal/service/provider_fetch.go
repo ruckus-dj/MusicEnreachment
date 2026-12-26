@@ -1455,7 +1455,18 @@ func (service *ProviderFetchService) CachedResponse(ctx context.Context, cacheKe
 	if err != nil {
 		return nil, err
 	}
-	return service.cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)
+	cached, err := service.cache.GetCurrentCachedResponse(ctx, source.ID, cacheKey, config.Identity)
+	if err != nil || cached == nil {
+		return cached, err
+	}
+	prefix, _, _ := strings.Cut(cacheKey, ":")
+	payload, changed := releasePayload(strings.ReplaceAll(prefix, "-", "_"), cached.Payload)
+	if !changed {
+		return cached, nil
+	}
+	view := *cached
+	view.Payload = payload
+	return &view, nil
 }
 
 func fetchProviderResponse[T any](service *ProviderFetchService, ctx context.Context, cacheKey string,

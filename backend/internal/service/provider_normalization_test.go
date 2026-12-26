@@ -442,7 +442,7 @@ func normalizedReleaseTracks(t *testing.T, graph persistence.ProviderGraph, rele
 
 func TestNormalizeMusicBrainzSearchAndRecordingLookupRemainPartial(t *testing.T) {
 	search := musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: json.RawMessage(`{
-		"id":"` + releaseMBID + `","title":"Search hit","score":0,"release_extra":"unknown"
+		"id":"` + releaseMBID + `","title":"юность в стиле панк (baby punk version)","disambiguation":" baby punk version ","score":0,"release_extra":"unknown"
 	}`)}}}
 	graph, err := NormalizeMusicBrainzReleaseSearch(search)
 	if err != nil {
@@ -454,6 +454,11 @@ func TestNormalizeMusicBrainzSearchAndRecordingLookupRemainPartial(t *testing.T)
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(graph.Entities[0].Fields, &fields); err != nil {
 		t.Fatal(err)
+	}
+	const fullTitle = "юность в стиле панк (baby punk version)"
+	if len(graph.Releases) != 1 || graph.Releases[0].ProviderKey != releaseMBID || graph.Releases[0].Title != fullTitle ||
+		graph.Entities[0].Name != fullTitle || string(fields["disambiguation"]) != `" baby punk version "` {
+		t.Fatalf("release title or source changed: %+v", graph)
 	}
 	if string(fields["score"]) != "0" || fields["release_extra"] == nil {
 		t.Fatalf("zero score or unknown field was not retained: %s", graph.Entities[0].Fields)
@@ -500,6 +505,9 @@ func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(releases.Entities[0].Fields, &fields); err != nil {
 		t.Fatal(err)
+	}
+	if releases.Releases[0].Title != "Album (remaster)" || releases.Entities[0].Name != "Album (remaster)" || string(fields["title"]) != `"Album"` {
+		t.Fatalf("browse title projection = %+v", releases)
 	}
 	if fields["date"] == nil || fields["disambiguation"] == nil || fields["label-info"] == nil || fields["media"] != nil {
 		t.Fatalf("browse fields did not remain sparse/preserved: %s", releases.Entities[0].Fields)

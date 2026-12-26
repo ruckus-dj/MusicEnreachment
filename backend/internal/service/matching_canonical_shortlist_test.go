@@ -34,7 +34,7 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	header := headers[0]
-	if header.ID != id || header.Title != "Direct title" || header.Date != "2001" ||
+	if header.ID != id || header.Title != "Direct title (edition)" || header.Date != "2001" ||
 		header.Disambiguation != "edition" || header.ArtistCredit != "First & Second" ||
 		len(header.ArtistCredits) != 2 || header.ArtistCredits[1] != "Second" ||
 		len(header.CatalogNumbers) != 1 || header.CatalogNumbers[0] != "CAT-1" ||
@@ -83,6 +83,25 @@ func TestMatchingCanonicalReleaseHeaders(t *testing.T) {
 		mutate(&invalid)
 		if _, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{invalid}); err == nil {
 			t.Fatalf("expected invalid reference error for %+v", invalid.Ref)
+		}
+	}
+}
+
+func TestShortlistDistinguishesReleaseEditions(t *testing.T) {
+	const special = "00000000-0000-0000-0000-000000000001"
+	const plain = "00000000-0000-0000-0000-000000000002"
+	headers, err := mbcatalog.CanonicalHeaders([]persistence.MatchingCanonicalEntity{
+		canonicalShortlistEntity("release", special, `{"title":"юность в стиле панк","disambiguation":" baby punk version "}`),
+		canonicalShortlistEntity("release", plain, `{"title":"юность в стиле панк","disambiguation":" ","release-group":{"disambiguation":"other"}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for album, want := range map[string]string{"юность в стиле панк": plain, "юность в стиле панк (baby punk version)": special} {
+		captured := []domain.CatalogMember{{MemberID: domain.MediaVariantID{1}, Tags: json.RawMessage(fmt.Sprintf(`{"ALBUM":[%q]}`, album))}}
+		got, err := catalog.RankMatchingReleaseShortlist(captured, headers)
+		if err != nil || len(got) != 2 || got[0] != want {
+			t.Fatalf("%s: %v, %v", album, got, err)
 		}
 	}
 }

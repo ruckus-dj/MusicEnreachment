@@ -112,7 +112,7 @@ func (reader SnapshotReader) LoadReleases(providerID uuid.UUID, rows []MatchingR
 		if catalogID == uuid.Nil {
 			catalogID = providerID
 		}
-		r := &Release{id: row.ID, key: domain.CatalogKey{ProviderID: catalogID, Key: row.ProviderKey}, title: row.Name, profile: profile}
+		r := &Release{id: row.ID, key: domain.CatalogKey{ProviderID: catalogID, Key: row.ProviderKey}, title: row.FullTitle(), profile: profile}
 		if profile.Credits == domain.SelectIn {
 			r.credits = make([]domain.ArtistCredit, len(row.Credits))
 			for i, c := range row.Credits {

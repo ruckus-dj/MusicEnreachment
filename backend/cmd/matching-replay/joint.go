@@ -217,7 +217,7 @@ func (r *combinedReport) recordJoint(
 // Count only positive evidence: the embedded release list need not be exhaustive.
 func (a editionAudit) recordingReleases(input persistence.RecoveryDiagnosticInput, snapshot persistence.ProviderMatchingSnapshot, edges []service.MatchingInput) {
 	type edition struct {
-		ID, Title, Date string
+		ID, Title, Disambiguation, Date string
 	}
 	byRecording := make(map[string][]edition)
 	codes := make(map[string][]string)
@@ -272,7 +272,7 @@ func (a editionAudit) recordingReleases(input persistence.RecoveryDiagnosticInpu
 			if other.ID == releaseID {
 				a.counts["selected_release_listed"]++
 			} else {
-				if album != "" && compilation.Normalize(other.Title) == album {
+				if album != "" && compilation.Normalize(domain.ReleaseTitle(other.Title, other.Disambiguation)) == album {
 					common[other.ID]++
 				}
 				switch dateDifference(dates, other.Date) {

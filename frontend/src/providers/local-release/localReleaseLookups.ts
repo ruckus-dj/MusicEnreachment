@@ -151,7 +151,7 @@ function externalEditions(payload: unknown): ReleaseCheckHit[] {
       title,
       artist,
       provider: "MusicBrainz",
-      details: [entry?.date, entry?.country, entry?.disambiguation]
+      details: [entry?.date, entry?.country]
         .map(text)
         .filter(Boolean)
         .join(" · "),

@@ -7,11 +7,30 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
+
+func acceptedAlbumTitle(fields map[string]json.RawMessage, evidence map[string]catalogdb.FieldEvidence) (*string, error) {
+	if !hasProviderFieldEvidence(evidence, "title") {
+		return nil, nil
+	}
+	title := jsonString(fields["title"])
+	if strings.TrimSpace(title) == "" {
+		return nil, nil
+	}
+	if hasProviderFieldEvidence(evidence, "disambiguation") {
+		comment, _, err := acceptedProviderString(fields, "disambiguation")
+		if err != nil {
+			return nil, fmt.Errorf("decode accepted provider release disambiguation: %w", err)
+		}
+		title = domain.ReleaseTitle(title, comment)
+	}
+	return &title, nil
+}
 
 func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagContext, notices *[]string) (map[string][]string, error) {
 	values := publication.ProviderCanonicalTagValues{OutputContainer: context.OutputContainer}
@@ -19,17 +38,9 @@ func buildPublicationProviderCanonicalTagPatch(context PublicationProviderTagCon
 	if err != nil {
 		return nil, err
 	}
-	if hasProviderFieldEvidence(context.Release.FieldEvidence, "title") {
-		if title := jsonString(releaseFields["title"]); strings.TrimSpace(title) != "" {
-			if hasProviderFieldEvidence(context.Release.FieldEvidence, "disambiguation") {
-				disambiguation, _, err := acceptedProviderString(releaseFields, "disambiguation")
-				if err != nil {
-					return nil, fmt.Errorf("decode accepted provider release disambiguation: %w", err)
-				}
-				title = publication.AlbumTagTitle(title, disambiguation)
-			}
-			values.ReleaseTitle = &title
-		}
+	values.ReleaseTitle, err = acceptedAlbumTitle(releaseFields, context.Release.FieldEvidence)
+	if err != nil {
+		return nil, err
 	}
 	if hasProviderFieldEvidence(context.Release.FieldEvidence, "date") {
 		date, present, decodeErr := acceptedProviderString(releaseFields, "date")

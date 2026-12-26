@@ -13,7 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputReader, review MatchingReview, evidence json.RawMessage) ([]MatchingReviewCandidate, error) {
+func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputReader, review *MatchingReview, proposal *reviewProposal, evidence json.RawMessage) ([]MatchingReviewCandidate, error) {
 	result := make([]MatchingReviewCandidate, 0)
 	if !review.ProposalAvailable || len(review.Releases) == 0 {
 		return result, nil
@@ -50,7 +50,45 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	if err != nil {
 		return nil, err
 	}
-	return scoreMatchingReview(review, captures, provider, searchKeys)
+	if err := review.refreshReleaseTitles(proposal, provider); err != nil {
+		return nil, err
+	}
+	return scoreMatchingReview(*review, captures, provider, searchKeys)
+}
+
+// Only refresh the validated response. The original decision remains the
+// authority for confirmation, even when the edition comment has changed.
+func (review *MatchingReview) refreshReleaseTitles(proposal *reviewProposal, graph persistence.ProviderMatchingSnapshot) error {
+	if !review.ProposalAvailable {
+		return nil
+	}
+	changed := false
+	refresh := func(saved *reviewProposalRelease) {
+		for _, live := range graph.Releases {
+			if live.ID == saved.ProviderReleaseID && live.ProviderKey == saved.ReleaseID {
+				if title := live.FullTitle(); title != "" && title != saved.Title {
+					saved.Title = title
+					changed = true
+				}
+				return
+			}
+		}
+	}
+	if proposal.SelectedRelease != nil {
+		refresh(proposal.SelectedRelease)
+	}
+	for i := range proposal.Releases {
+		refresh(&proposal.Releases[i])
+		review.Releases[i].Title = proposal.Releases[i].Title
+	}
+	if changed {
+		raw, err := json.Marshal(proposal)
+		if err != nil {
+			return err
+		}
+		review.Proposal = raw
+	}
+	return nil
 }
 
 func scoreMatchingReview(review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[domain.MediaVariantID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {

@@ -1279,6 +1279,10 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			return acceptedProviderSourceChanges{}, err
 		}
 		providerEffectiveName(entity, incomingFields)
+		var previousTitle *string
+		if entity.Kind == "release" {
+			previousTitle, _ = acceptedAlbumTitle(storedFields, storedEvidence)
+		}
 		changed := false
 		acceptedFieldChanged := false
 		collectionFields := map[string]string{
@@ -1416,6 +1420,12 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			}
 			if visibleChanged {
 				wakes.entity(entity.Kind, entity.ProviderKey, currentFields, string(encodedFields))
+				if previousTitle != nil {
+					after, _ := acceptedAlbumTitle(storedFields, storedEvidence)
+					if err := refreshMatchedReleaseTitle(ctx, tx, ticket, entity.ProviderKey, previousTitle, after); err != nil {
+						return acceptedProviderSourceChanges{}, err
+					}
+				}
 			}
 		}
 		if acceptedFieldChanged {

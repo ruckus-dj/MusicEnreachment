@@ -264,11 +264,13 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 	capture := persistence.IncomingGroupingCapture{
 		VariantID: &fileID, WorkID: uuid.New(), LocationID: uuid.New(), RootID: uuid.New(),
 		CaptureAnalysisID: &analysisID, Ready: true, RelativePath: "song.flac", ConfiguredPath: "/music", InventoryPath: "/music",
-		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["Album"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
+		Mtime: time.Unix(1, 0), Tags: json.RawMessage(`{"ALBUM":["юность в стиле панк (baby punk version)"],"TITLE":["Song"],"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["11111111-1111-4111-8111-111111111111","22222222-2222-4222-8222-222222222222"]}`), Fingerprint: new("fp"), ProbeResult: json.RawMessage(matchingAudioProbe),
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{
 		Releases: []catalogdb.MatchingRelease{
-			{ProviderKey: "release-exact", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-wrong", RecordingTitle: "Wrong"}}},
+			{ProviderKey: "release-exact", Name: "юность в стиле панк",
+				Fields:        json.RawMessage(`{"title":"юность в стиле панк","disambiguation":" baby punk version "}`),
+				FieldEvidence: map[string]catalogdb.FieldEvidence{"title": {}, "disambiguation": {}}, Credits: []catalogdb.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-wrong", RecordingTitle: "Wrong"}}},
 			{ProviderKey: "release-assignment", Name: "Elsewhere", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Artist"}}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, RecordingProviderKey: "recording-exact", RecordingTitle: "Song"}}},
 		},
 		SearchScores: map[string]map[string]persistence.MatchingSearchScore{
@@ -287,6 +289,11 @@ func TestBuildMatchingInputsSeparatesReleaseWinnerFromAssignmentWinner(t *testin
 		t.Fatalf("got %d candidate edges, want two", len(inputs))
 	}
 	byRelease := map[string]MatchingInput{inputs[0].ReleaseID: inputs[0], inputs[1].ReleaseID: inputs[1]}
+	for _, score := range []matching.MatchingScore{byRelease["release-exact"].ReleaseScore, byRelease["release-exact"].AssignmentScore} {
+		if got := matchingFactor(score.Factors, matching.MatchingReleaseTitle); got.Value != 1 {
+			t.Fatalf("full edition title factor = %+v", got)
+		}
+	}
 	if byRelease["release-exact"].ReleaseScore.Confidence <= byRelease["release-assignment"].ReleaseScore.Confidence {
 		t.Fatalf("release profile did not prefer exact release: exact=%v other=%v", byRelease["release-exact"].ReleaseScore.Confidence, byRelease["release-assignment"].ReleaseScore.Confidence)
 	}

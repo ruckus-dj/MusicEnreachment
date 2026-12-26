@@ -65,6 +65,7 @@ func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate Mat
 	if len(artistValues) == 0 && strings.TrimSpace(candidate.ArtistCredit) != "" {
 		artistValues = []string{candidate.ArtistCredit}
 	}
+	title := domain.ReleaseTitle(candidate.Title, candidate.Disambiguation)
 	for _, file := range files {
 		var textTotal big.Rat
 		textCount := 0
@@ -76,13 +77,13 @@ func matchingRetrievalRankFor(files []matchingRetrievalSourceFile, candidate Mat
 			textTotal.Add(&textTotal, new(big.Rat).SetFloat64(artistFactor.Value))
 			textCount++
 		}
-		albumFactor, err := matching.TextFactor(matching.MatchingReleaseTitle, matching.MatchingTextPair{Source: file.fields["album"], Candidate: []string{candidate.Title}})
+		albumFactor, err := matching.TextFactor(matching.MatchingReleaseTitle, matching.MatchingTextPair{Source: file.fields["album"], Candidate: []string{title}})
 		if err != nil {
 			return matchingRetrievalRank{}, err
 		}
-		if strings.TrimSpace(candidate.Disambiguation) != "" {
+		if candidate.LocalAlternative != "" {
 			qualifiedFactor, factorErr := matching.TextFactor(matching.MatchingReleaseTitle, matching.MatchingTextPair{
-				Source: file.fields["album"], Candidate: []string{candidate.Title + " " + candidate.Disambiguation},
+				Source: file.fields["album"], Candidate: []string{candidate.LocalAlternative},
 			})
 			if factorErr != nil {
 				return matchingRetrievalRank{}, factorErr

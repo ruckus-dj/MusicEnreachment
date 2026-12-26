@@ -419,7 +419,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	if err := readMatchingReleases(ctx, tx, state.fence.ProviderSourceID, state.fence.ProviderID, []string{selectedProposal.ReleaseID}, &releases); err != nil {
 		return result, state, fmt.Errorf("manual matching: read selected release: %w", err)
 	}
-	if len(releases) != 1 || releases[0].ID != releaseID || !releases[0].Complete {
+	if len(releases) != 1 || releases[0].ID != releaseID || releases[0].ProviderKey != selectedKey || !releases[0].Complete {
 		return result, state, ErrIncomingMatchConflict
 	}
 	release = releases[0]
@@ -456,7 +456,7 @@ func (repository *IncomingMatchCandidateRepository) previewMatchingManualTx(ctx 
 	result.SelectedRelease = MatchingManualReleaseLayout{
 		ProviderReleaseID: selectedProposal.ProviderReleaseID,
 		ReleaseID:         selectedProposal.ReleaseID,
-		Title:             selectedProposal.Title,
+		Title:             release.Name,
 		TracklistComplete: selectedProposal.TracklistComplete,
 		Positions:         make([]MatchingManualReleaseLayoutPosition, 0, len(selectedProposal.Positions)),
 	}

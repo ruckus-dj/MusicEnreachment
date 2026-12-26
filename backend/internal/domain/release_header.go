@@ -1,15 +1,31 @@
 package domain
 
+import "strings"
+
+// ReleaseTitle appends the release's own edition comment at most once.
+func ReleaseTitle(title, disambiguation string) string {
+	comment := strings.TrimSpace(disambiguation)
+	if strings.TrimSpace(title) == "" || comment == "" {
+		return title
+	}
+	suffix := " (" + comment + ")"
+	if strings.HasSuffix(title, suffix) {
+		return title
+	}
+	return title + suffix
+}
+
 // MatchingRetrievalCandidate is the neutral catalog material used before full
 // release hydration. It deliberately carries no recording or duration evidence.
 type MatchingRetrievalCandidate struct {
-	ID             string
-	Title          string
-	Disambiguation string
-	Date           string
-	ArtistCredit   string
-	ArtistCredits  []string
-	CatalogNumbers []string
+	ID               string
+	Title            string
+	Disambiguation   string
+	LocalAlternative string
+	Date             string
+	ArtistCredit     string
+	ArtistCredits    []string
+	CatalogNumbers   []string
 }
 
 // MatchingReleaseHeader is the complete public release-header evidence shared
