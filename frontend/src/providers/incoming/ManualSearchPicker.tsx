@@ -7,7 +7,9 @@ import {
   startIncomingGroupManualPickerSearch,
 } from "../../api/generated/client";
 import type {
+  ManualPickerPage,
   ManualPickerSearchBody,
+  ManualReleaseCard,
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
@@ -88,66 +90,54 @@ function nonNegativeInteger(value: unknown) {
     : undefined;
 }
 
-function parseArtistCredit(value: unknown) {
+function parseArtistCredit(value: ManualReleaseCard["artist-credit"]) {
   if (!Array.isArray(value)) return undefined;
   let credit = "";
   for (const entry of value) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry))
       return undefined;
-    const record = entry as Record<string, unknown>;
-    const artist = record.artist;
     const name =
-      nonEmptyString(record.name) ??
-      (artist && typeof artist === "object" && !Array.isArray(artist)
-        ? nonEmptyString((artist as Record<string, unknown>).name)
-        : undefined);
+      nonEmptyString(entry.name) ?? nonEmptyString(entry.artist?.name);
     if (!name) return undefined;
     credit += name;
-    if (typeof record.joinphrase === "string") credit += record.joinphrase;
+    if (typeof entry.joinphrase === "string") credit += entry.joinphrase;
   }
   return credit.trim() || undefined;
 }
 
-function parseMedia(value: unknown) {
+function parseMedia(value: ManualReleaseCard["media"]) {
   if (!Array.isArray(value)) return { formats: [], mediaCount: 0 };
   const formats: string[] = [];
   let mediaCount = 0;
   for (const entry of value) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     mediaCount += 1;
-    const format = nonEmptyString((entry as Record<string, unknown>).format);
+    const format = nonEmptyString(entry.format);
     if (format && !formats.includes(format)) formats.push(format);
   }
   return { formats, mediaCount };
 }
 
-function sumMediaTracks(value: unknown) {
+function sumMediaTracks(value: ManualReleaseCard["media"]) {
   if (!Array.isArray(value) || !value.length) return undefined;
   let total = 0;
   for (const entry of value) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry))
       return undefined;
-    const count = nonNegativeInteger(
-      (entry as Record<string, unknown>)["track-count"],
-    );
+    const count = nonNegativeInteger(entry["track-count"]);
     if (count === undefined) return undefined;
     total += count;
   }
   return Number.isSafeInteger(total) ? total : undefined;
 }
 
-function parseLabels(value: unknown) {
+function parseLabels(value: ManualReleaseCard["label-info"]) {
   if (!Array.isArray(value)) return [];
   const labels: { name?: string; catalogNumber?: string }[] = [];
   for (const entry of value) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const record = entry as Record<string, unknown>;
-    const label = record.label;
-    const name =
-      label && typeof label === "object" && !Array.isArray(label)
-        ? nonEmptyString((label as Record<string, unknown>).name)
-        : undefined;
-    const catalogNumber = nonEmptyString(record["catalog-number"]);
+    const name = nonEmptyString(entry.label?.name);
+    const catalogNumber = nonEmptyString(entry["catalog-number"]);
     if (name || catalogNumber)
       labels.push({
         ...(name ? { name } : {}),
@@ -157,28 +147,24 @@ function parseLabels(value: unknown) {
   return labels;
 }
 
-function parseItems(payload: unknown, offset: number, limit: number) {
+function parseItems(payload: ManualPickerPage, offset: number, limit: number) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload))
     throw new ManualPickerMessageError("invalidResults");
-  const record = payload as Record<string, unknown>;
-  const count = record.count;
-  const resultOffset = record.offset;
-  const rawItems = record.releases;
+  const { count, offset: resultOffset, releases: rawItems } = payload;
   if (
     !Array.isArray(rawItems) ||
     !Number.isInteger(count) ||
-    (count as number) < 0 ||
+    count < 0 ||
     !Number.isInteger(resultOffset) ||
     resultOffset !== offset ||
     rawItems.length > limit ||
-    (count as number) < offset + rawItems.length
+    count < offset + rawItems.length
   )
     throw new ManualPickerMessageError("invalidResults");
   const seen = new Set<string>();
-  const items = rawItems.map((item): PickerItem => {
-    if (!item || typeof item !== "object" || Array.isArray(item))
+  const items = rawItems.map((value): PickerItem => {
+    if (!value || typeof value !== "object" || Array.isArray(value))
       throw new ManualPickerMessageError("invalidResults");
-    const value = item as Record<string, unknown>;
     const id = value.id;
     const title = value.title;
     if (
@@ -193,13 +179,7 @@ function parseItems(payload: unknown, offset: number, limit: number) {
       throw new ManualPickerMessageError("invalidResults");
     seen.add(id);
     const artistCredit = parseArtistCredit(value["artist-credit"]);
-    const releaseGroup = value["release-group"];
-    const releaseGroupTitle =
-      releaseGroup &&
-      typeof releaseGroup === "object" &&
-      !Array.isArray(releaseGroup)
-        ? nonEmptyString((releaseGroup as Record<string, unknown>).title)
-        : undefined;
+    const releaseGroupTitle = nonEmptyString(value["release-group"]?.title);
     const date = nonEmptyString(value.date);
     const country = nonEmptyString(value.country);
     const trackCount =
@@ -222,7 +202,7 @@ function parseItems(payload: unknown, offset: number, limit: number) {
       ...(typeof value.score === "number" ? { score: value.score } : {}),
     };
   });
-  return { count: count as number, items };
+  return { count, items };
 }
 
 function parseLocalPage(

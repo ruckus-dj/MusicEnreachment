@@ -3,7 +3,6 @@ package service
 import (
 	"fmt"
 	"sort"
-	"strings"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -58,15 +57,4 @@ func flattenReconcileCaptures(group persistence.IncomingMatchingReconcileGroup) 
 		}
 	}
 	return captures
-}
-
-func escapeLucenePhrase(value string) string {
-	var escaped strings.Builder
-	for _, character := range value {
-		if strings.ContainsRune(`+-&|!(){}[]^"~*?:\\/`, character) {
-			escaped.WriteByte('\\')
-		}
-		escaped.WriteRune(character)
-	}
-	return escaped.String()
 }

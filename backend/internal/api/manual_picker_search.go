@@ -2,11 +2,8 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
-	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -41,14 +38,7 @@ type manualPickerSearchResultInput struct {
 }
 
 type manualPickerSearchResultOutput struct {
-	Body struct {
-		GroupID       uuid.UUID       `json:"group_id"`
-		OperationID   uuid.UUID       `json:"operation_id"`
-		Kind          string          `json:"kind"`
-		Payload       json.RawMessage `json:"payload"`
-		PayloadSHA256 string          `json:"payload_sha256"`
-		CacheRevision *string         `json:"cache_revision,omitempty"`
-	}
+	Body service.ManualPickerPageResult
 }
 
 func registerManualPickerSearch(api huma.API, searches *service.ManualPickerSearchService) {
@@ -69,11 +59,7 @@ func registerManualPickerSearch(api huma.API, searches *service.ManualPickerSear
 			return nil, huma.Error422UnprocessableEntity("artist_id is only valid when browsing an artist's releases")
 		}
 		if input.Body.ArtistID != "" {
-			artistID, err := parseSelectedArtist(input.Body.ArtistID)
-			if err != nil {
-				return nil, huma.Error422UnprocessableEntity("artist_id must be a MusicBrainz artist MBID or official artist URL")
-			}
-			kind, query = "artist_release_browse", artistID.String()
+			kind, query = "artist_release_browse", input.Body.ArtistID
 		}
 		operation, err := searches.Start(ctx, input.GroupID, input.Body.RequestID, input.Body.ExpectedGroupRevision, kind, query, *input.Body.Offset, *input.Body.Limit)
 		if errors.Is(err, service.ErrManualPickerSearchInvalid) {
@@ -104,31 +90,6 @@ func registerManualPickerSearch(api huma.API, searches *service.ManualPickerSear
 		if result == nil {
 			return nil, huma.Error404NotFound("manual picker search result not found")
 		}
-		output := &manualPickerSearchResultOutput{}
-		output.Body.GroupID, output.Body.OperationID, output.Body.Kind = result.GroupID, result.OperationID, result.Kind
-		output.Body.Payload, output.Body.PayloadSHA256, output.Body.CacheRevision = result.Payload, result.PayloadSHA256, result.CacheRevision
-		return output, nil
+		return &manualPickerSearchResultOutput{Body: *result}, nil
 	})
-}
-
-func parseSelectedArtist(value string) (uuid.UUID, error) {
-	if strings.TrimSpace(value) != value || value == "" {
-		return uuid.Nil, errors.New("invalid selected artist")
-	}
-	if id, err := uuid.Parse(value); err == nil && strings.EqualFold(value, id.String()) {
-		return id, nil
-	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "musicbrainz.org" || parsed.Host != "musicbrainz.org" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(value, "#") || strings.Contains(value, "?") || parsed.Fragment != "" || parsed.RawPath != "" {
-		return uuid.Nil, errors.New("invalid MusicBrainz artist URL")
-	}
-	parts := strings.Split(parsed.EscapedPath(), "/")
-	if len(parts) != 3 || parts[1] != "artist" || parts[2] == "" {
-		return uuid.Nil, errors.New("URL is not a MusicBrainz artist")
-	}
-	id, err := uuid.Parse(parts[2])
-	if err != nil || !strings.EqualFold(parts[2], id.String()) {
-		return uuid.Nil, errors.New("invalid MusicBrainz artist MBID")
-	}
-	return id, nil
 }

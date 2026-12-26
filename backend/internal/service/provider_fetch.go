@@ -166,6 +166,15 @@ func prepareMusicBrainzOperation(source persistence.AutomaticFallbackProviderSou
 			return nil, fmt.Errorf("invalid MusicBrainz recording id")
 		}
 		key = mbcatalog.LookupKey("recording", intent.MBID)
+	case "release_summary":
+		if !validProviderMBID(queryOrMBID) || offset != 0 || limit < 1 || limit > 100 {
+			return nil, fmt.Errorf("invalid MusicBrainz release summary parameters")
+		}
+		// A one-item discovery page has the same delivery and replay fences as
+		// text search, but can never share a key with a query or a full lookup.
+		kind = "release_search"
+		intent.MBID, intent.Limit = queryOrMBID, limit
+		key = "release-search:edition:" + intent.MBID
 	case "release_search":
 		if strings.TrimSpace(queryOrMBID) == "" || offset < 0 || limit < 1 || limit > 100 {
 			return nil, fmt.Errorf("invalid MusicBrainz search parameters")
@@ -704,11 +713,22 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			}
 		}
 	case "provider_release_search":
-		result, fetchErr := provider.SearchReleases(ctx, intent.Query, intent.Offset, intent.Limit)
-		err = fetchErr
+		var result musicbrainz.SearchResult
+		if intent.MBID != "" {
+			result, err = provider.ReleaseSummary(ctx, intent.MBID)
+		} else {
+			result, err = provider.SearchReleases(ctx, intent.Query, intent.Offset, intent.Limit)
+			revision = result.Created.UTC().Format(time.RFC3339Nano)
+		}
 		if err == nil {
 			provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)
-			payload, revision = result.Raw, result.Created.UTC().Format(time.RFC3339Nano)
+			payload = result.Raw
+			if intent.MBID != "" {
+				// Reject an unreadable card before recording a successful delivery.
+				if _, err = mbcatalog.ManualPage("release_search", payload); err != nil {
+					break
+				}
+			}
 			graph, err = NormalizeMusicBrainzReleaseSearch(result)
 		}
 	case "provider_recording_search":

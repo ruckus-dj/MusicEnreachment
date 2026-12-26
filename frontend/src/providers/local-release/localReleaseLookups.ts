@@ -11,6 +11,7 @@ import {
 } from "../../api/generated/client";
 import type {
   LocalProviderItem,
+  ManualPickerPage,
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import type { ReleaseCheckHit } from "../../ui/features/local-release/LocalReleaseEditor";
@@ -116,20 +117,13 @@ function awaitSearch(id: string, signal?: AbortSignal) {
   });
 }
 
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
 const text = (value: unknown) => (typeof value === "string" ? value : "");
 
-function externalEditions(payload: unknown): ReleaseCheckHit[] {
-  const releases = object(payload)?.releases;
+function externalEditions(payload: ManualPickerPage): ReleaseCheckHit[] {
+  const releases = payload?.releases;
   if (!Array.isArray(releases))
     throw new Error("invalid edition search results");
-  return releases.map((item) => {
-    const entry = object(item);
+  return releases.map((entry) => {
     const id = text(entry?.id);
     const title = text(entry?.title);
     if (!uuid.test(id) || !title.trim())
@@ -137,13 +131,11 @@ function externalEditions(payload: unknown): ReleaseCheckHit[] {
     const credits = entry?.["artist-credit"];
     const artist = Array.isArray(credits)
       ? credits
-          .map((value) => {
-            const credit = object(value);
-            return (
-              (text(credit?.name) || text(object(credit?.artist)?.name)) +
-              text(credit?.joinphrase)
-            );
-          })
+          .map(
+            (credit) =>
+              (text(credit?.name) || text(credit?.artist?.name)) +
+              text(credit?.joinphrase),
+          )
           .join("")
       : "";
     return {

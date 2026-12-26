@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -238,25 +239,18 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if err != nil || frozen == nil {
 		t.Fatalf("read frozen manual artist search result: result=%+v err=%v", frozen, err)
 	}
-	var payloadA struct {
-		Count   int `json:"count"`
-		Offset  int `json:"offset"`
-		Artists []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"artists"`
+	view, err := searches.Result(ctx, group.ID, operation.ID)
+	if err != nil || view == nil || view.Kind != "artist_search" || view.Payload.Count != 2 || view.Payload.Offset != 0 || view.Payload.Artists == nil {
+		t.Fatalf("read manual artist page: result=%+v err=%v", view, err)
 	}
-	if err := json.Unmarshal(frozen.Payload, &payloadA); err != nil {
-		t.Fatalf("decode frozen artist search payload: %v", err)
-	}
-	if frozen.Kind != "artist_search" || payloadA.Count != 2 || payloadA.Offset != 0 || len(payloadA.Artists) != 2 ||
-		payloadA.Artists[0].ID != artistA.String() || payloadA.Artists[0].Name != "Artist A" ||
-		payloadA.Artists[1].ID != artistB.String() || payloadA.Artists[1].Name != "Artist B" {
-		t.Fatalf("frozen artist search result kind=%q payload=%+v; want both provider candidates", frozen.Kind, payloadA)
+	artists := *view.Payload.Artists
+	if len(artists) != 2 || artists[0].ID != artistA.String() || artists[0].Name != "Artist A" ||
+		artists[1].ID != artistB.String() || artists[1].Name != "Artist B" {
+		t.Fatalf("manual artist page = %+v; want both provider candidates", artists)
 	}
 	serialized, err := json.Marshal(frozen.Payload)
 	if err != nil {
-		t.Fatalf("serialize frozen API payload: %v", err)
+		t.Fatalf("serialize frozen provider payload: %v", err)
 	}
 	digest := sha256.Sum256(serialized)
 	if fmt.Sprintf("%x", digest) != frozen.PayloadSHA256 {
@@ -293,9 +287,13 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if _, err := searches.Start(ctx, group.ID, requestID, group.Revision, "artist_search", "artist", 1, 2); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 		t.Fatalf("changed page reused request: %v", err)
 	}
-	stillFrozen, err := searches.Result(ctx, group.ID, operation.ID)
+	stillFrozen, err := repository.GetManualPickerSearchResult(ctx, group.ID, operation.ID)
 	if err != nil || stillFrozen == nil || stillFrozen.PayloadSHA256 != frozen.PayloadSHA256 || string(stillFrozen.Payload) != string(frozen.Payload) {
 		t.Fatalf("manual result changed after later search: result=%+v err=%v", stillFrozen, err)
+	}
+	replayedView, err := searches.Result(ctx, group.ID, operation.ID)
+	if err != nil || !reflect.DeepEqual(replayedView, view) {
+		t.Fatalf("manual picker page changed after replay: result=%+v err=%v", replayedView, err)
 	}
 	wrongGroup, err := repository.GetManualPickerSearchResult(ctx, uuid.New(), operation.ID)
 	if err != nil || wrongGroup != nil {

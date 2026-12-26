@@ -2595,6 +2595,75 @@ export interface LocalProviderWrite {
   tracks?: LocalProviderTrackInput[] | null;
 }
 
+export interface ManualArtistCard {
+  country?: string;
+  disambiguation?: string;
+  id: string;
+  name: string;
+  score?: number;
+}
+
+export interface ManualArtistCredit {
+  artist?: ManualArtistCard;
+  joinphrase?: string;
+  name?: string;
+}
+
+export interface ManualLabel {
+  name: string;
+}
+
+export interface ManualLabelInfo {
+  'catalog-number'?: string;
+  label?: ManualLabel;
+}
+
+export interface ManualMedium {
+  format?: string;
+  'track-count'?: number;
+}
+
+export interface ManualReleaseGroup {
+  title: string;
+}
+
+export interface ManualReleaseCard {
+  /** @nullable */
+  'artist-credit'?: ManualArtistCredit[] | null;
+  country?: string;
+  date?: string;
+  disambiguation?: string;
+  id: string;
+  /** @nullable */
+  'label-info'?: ManualLabelInfo[] | null;
+  /** @nullable */
+  media?: ManualMedium[] | null;
+  'release-group'?: ManualReleaseGroup;
+  score?: number;
+  title: string;
+  'track-count'?: number;
+  url: string;
+}
+
+export interface ManualPickerPage {
+  artists?: ManualArtistCard[];
+  count: number;
+  offset: number;
+  provider: string;
+  releases?: ManualReleaseCard[];
+}
+
+export interface ManualPickerPageResult {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  cache_revision?: string;
+  group_id: string;
+  kind: string;
+  operation_id: string;
+  payload: ManualPickerPage;
+  payload_sha256: string;
+}
+
 export type ManualPickerSearchBodyEntity = typeof ManualPickerSearchBodyEntity[keyof typeof ManualPickerSearchBodyEntity];
 
 
@@ -2622,17 +2691,6 @@ export interface ManualPickerSearchOutputBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
   operation_id: string;
-}
-
-export interface ManualPickerSearchResultOutputBody {
-  /** A URL to the JSON Schema for this object. */
-  readonly $schema?: string;
-  cache_revision?: string;
-  group_id: string;
-  kind: string;
-  operation_id: string;
-  payload: unknown;
-  payload_sha256: string;
 }
 
 export interface ManualReleaseSelectionBody {

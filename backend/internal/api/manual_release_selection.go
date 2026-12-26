@@ -4,11 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
-	"strings"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -41,7 +40,7 @@ func registerManualReleaseSelection(api huma.API, selection *service.ManualRelea
 		if selection == nil {
 			return nil, huma.Error503ServiceUnavailable("manual release selection is unavailable")
 		}
-		releaseID, err := parseSelectedRelease(input.Body.SelectedRelease)
+		releaseID, err := mbcatalog.ParseSelectedRelease(input.Body.SelectedRelease)
 		if err != nil {
 			return nil, huma.Error422UnprocessableEntity("selected release must be a MusicBrainz release MBID or official release URL")
 		}
@@ -59,26 +58,4 @@ func registerManualReleaseSelection(api huma.API, selection *service.ManualRelea
 		output.Body.OperationID = operation.ID
 		return output, nil
 	})
-}
-
-func parseSelectedRelease(value string) (uuid.UUID, error) {
-	if strings.TrimSpace(value) != value || value == "" {
-		return uuid.Nil, errors.New("invalid selected release")
-	}
-	if id, err := uuid.Parse(value); err == nil && strings.EqualFold(value, id.String()) {
-		return id, nil
-	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "musicbrainz.org" || parsed.Host != "musicbrainz.org" || parsed.User != nil || parsed.RawQuery != "" || parsed.ForceQuery || strings.Contains(value, "#") || strings.Contains(value, "?") || parsed.Fragment != "" || parsed.RawPath != "" {
-		return uuid.Nil, errors.New("invalid MusicBrainz release URL")
-	}
-	parts := strings.Split(parsed.EscapedPath(), "/")
-	if len(parts) != 3 || parts[1] != "release" || parts[2] == "" {
-		return uuid.Nil, errors.New("URL is not a MusicBrainz release")
-	}
-	id, err := uuid.Parse(parts[2])
-	if err != nil || !strings.EqualFold(parts[2], id.String()) {
-		return uuid.Nil, errors.New("invalid MusicBrainz release MBID")
-	}
-	return id, nil
 }

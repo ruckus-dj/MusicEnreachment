@@ -118,9 +118,9 @@ import type {
   LocalProviderItem,
   LocalProviderPage,
   LocalProviderWrite,
+  ManualPickerPageResult,
   ManualPickerSearchBody,
   ManualPickerSearchOutputBody,
-  ManualPickerSearchResultOutputBody,
   ManualReleaseSelectionBody,
   ManualReleaseSelectionOutputBody,
   MatchingLocalConfirmBody,
@@ -1184,7 +1184,7 @@ export const useStartIncomingGroupManualPickerSearch = <TError = ErrorModel,
     }
 
 export type getIncomingGroupManualPickerSearchResponse200 = {
-  data: ManualPickerSearchResultOutputBody
+  data: ManualPickerPageResult
   status: 200
 }
 
