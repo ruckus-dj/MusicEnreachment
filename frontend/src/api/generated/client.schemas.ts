@@ -169,6 +169,40 @@ export interface CatalogPolicyUpdate {
   priority: number;
 }
 
+export type CatalogPriorityAlbumReason = typeof CatalogPriorityAlbumReason[keyof typeof CatalogPriorityAlbumReason];
+
+
+export const CatalogPriorityAlbumReason = {
+  fixed: 'fixed',
+  review: 'review',
+  unavailable: 'unavailable',
+  same: 'same',
+  partial: 'partial',
+  change: 'change',
+} as const;
+
+export interface CatalogPriorityCoverage {
+  covered: number;
+  total: number;
+}
+
+export interface CatalogPriorityAlbum {
+  coverage?: CatalogPriorityCoverage;
+  current?: BoundMetadataEdition;
+  pinned_positions: number;
+  proposed?: BoundMetadataEdition;
+  reason: CatalogPriorityAlbumReason;
+  release_id: string;
+}
+
+export interface CatalogPriorityPreview {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /** @nullable */
+  albums: CatalogPriorityAlbum[] | null;
+  token: string;
+}
+
 export interface CheckMusicBrainzBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;

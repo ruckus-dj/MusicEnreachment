@@ -13,6 +13,7 @@ import (
 
 type CatalogSettingsRepository interface {
 	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
+	PreviewCatalogPriorities(context.Context) (persistence.CatalogPriorityPreview, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
 	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
@@ -20,6 +21,11 @@ type CatalogSettingsRepository interface {
 }
 
 type catalogPoliciesOutput struct{ Body []persistence.CatalogPolicy }
+
+type catalogPreviewOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         persistence.CatalogPriorityPreview
+}
 
 type catalogPolicyInput struct {
 	Code string `path:"code" enum:"musicbrainz,local"`
@@ -95,6 +101,20 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 			return nil, huma.Error500InternalServerError("failed to read catalog policies")
 		}
 		return &catalogPoliciesOutput{Body: values}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "preview-catalog-priorities", Method: http.MethodGet, Path: policies + "/preview",
+		Summary: "Preview saved catalog priorities for published albums", Tags: []string{"Settings"},
+		Errors: []int{http.StatusServiceUnavailable},
+	}, func(ctx context.Context, _ *struct{}) (*catalogPreviewOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		preview, err := store.PreviewCatalogPriorities(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to preview catalog priorities")
+		}
+		return &catalogPreviewOutput{CacheControl: "no-store", Body: preview}, nil
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "update-catalog-policy", Method: http.MethodPut, Path: policies + "/{code}",

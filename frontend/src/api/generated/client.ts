@@ -34,6 +34,7 @@ import type {
   CatalogBody,
   CatalogPolicy,
   CatalogPolicyUpdate,
+  CatalogPriorityPreview,
   CheckMusicBrainzBody,
   CheckPathsBody,
   CheckPathsInputBody,
@@ -14024,6 +14025,138 @@ export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatal
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
   const queryOptions = getGetCatalogPoliciesQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type previewCatalogPrioritiesResponse200 = {
+  data: CatalogPriorityPreview
+  status: 200
+}
+
+export type previewCatalogPrioritiesResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type previewCatalogPrioritiesResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type previewCatalogPrioritiesResponseSuccess = (previewCatalogPrioritiesResponse200) & {
+  headers: Headers;
+};
+export type previewCatalogPrioritiesResponseError = (previewCatalogPrioritiesResponse500 | previewCatalogPrioritiesResponse503) & {
+  headers: Headers;
+};
+
+export type previewCatalogPrioritiesResponse = (previewCatalogPrioritiesResponseSuccess | previewCatalogPrioritiesResponseError)
+
+export const getPreviewCatalogPrioritiesUrl = () => {
+
+
+
+
+  return `/api/settings/catalogs/preview`
+}
+
+/**
+ * @summary Preview saved catalog priorities for published albums
+ */
+export const previewCatalogPriorities = async ( options?: RequestInit): Promise<previewCatalogPrioritiesResponse> => {
+
+  const res = await fetch(getPreviewCatalogPrioritiesUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: previewCatalogPrioritiesResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as previewCatalogPrioritiesResponse
+}
+
+
+
+
+
+export const getPreviewCatalogPrioritiesQueryKey = () => {
+    return [
+    `/api/settings/catalogs/preview`
+    ] as const;
+    }
+
+
+export const getPreviewCatalogPrioritiesQueryOptions = <TData = Awaited<ReturnType<typeof previewCatalogPriorities>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getPreviewCatalogPrioritiesQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof previewCatalogPriorities>>> = ({ signal }) => previewCatalogPriorities({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type PreviewCatalogPrioritiesQueryResult = NonNullable<Awaited<ReturnType<typeof previewCatalogPriorities>>>
+export type PreviewCatalogPrioritiesQueryError = ErrorModel
+
+
+export function usePreviewCatalogPriorities<TData = Awaited<ReturnType<typeof previewCatalogPriorities>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof previewCatalogPriorities>>,
+          TError,
+          Awaited<ReturnType<typeof previewCatalogPriorities>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function usePreviewCatalogPriorities<TData = Awaited<ReturnType<typeof previewCatalogPriorities>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof previewCatalogPriorities>>,
+          TError,
+          Awaited<ReturnType<typeof previewCatalogPriorities>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function usePreviewCatalogPriorities<TData = Awaited<ReturnType<typeof previewCatalogPriorities>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Preview saved catalog priorities for published albums
+ */
+
+export function usePreviewCatalogPriorities<TData = Awaited<ReturnType<typeof previewCatalogPriorities>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewCatalogPriorities>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getPreviewCatalogPrioritiesQueryOptions(options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 

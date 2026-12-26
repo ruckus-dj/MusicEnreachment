@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -48,12 +49,8 @@ func recordAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, reas
 	return err
 }
 
-func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*AlbumReview, error) {
-	var review AlbumReview
-	err := tx.NewRaw(`SELECT a.matching_review->>'reason' AS reason,
-		jsonb_agg(p.position_id ORDER BY p.position_id) FILTER (
-			WHERE a.matching_review->'sources'->>p.position_id::text=encode(p.source_sha256,'hex')) AS position_ids,
-		encode(sha256(convert_to(jsonb_build_array(a.matching_review,a.metadata_revision,
+// The review screen and catalog preview share the same CURRENT snapshot.
+const albumSnapshotTokenSQL = `encode(sha256(convert_to(jsonb_build_array(a.matching_review,a.metadata_revision,
 			jsonb_agg(jsonb_build_array(p.position_id,p.generation,p.source_sha256,r.track_id,r.medium,r.position,auth.revision,
 				r.metadata_revision,track.metadata_revision,r.recording_id,recording.metadata_revision)
 				ORDER BY p.position_id),
@@ -74,13 +71,40 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 				LEFT JOIN provider_source_release_track st ON st.provider_source_id=s.id AND st.track_id=pt.id
 				LEFT JOIN provider_source_entity entity ON entity.provider_source_id=s.id
 					AND entity.entity_kind='release' AND entity.provider_key=pr.provider_key)
-		)::text,'UTF8')),'hex') AS token
+		)::text,'UTF8')),'hex') AS token`
+
+const albumSnapshotFromSQL = `
 		FROM local_release a JOIN release_track r ON r.release_id=a.id
 		JOIN track_publication p ON p.position_id=r.id
 		JOIN local_track track ON track.id=r.track_id
 		LEFT JOIN local_recording recording ON recording.id=r.recording_id
 		LEFT JOIN position_source_authority auth ON auth.position_id=r.id
-		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch`
+
+// A position pin outranks the album. Count distinct live targets so two
+// CURRENT positions cannot collapse onto one provider track.
+const albumCoverageSQL = `SELECT count(*) AS total,count(DISTINCT t.provider_track_id) AS covered,count(e.position_id) AS pinned_positions
+	FROM release_track r JOIN track_publication p ON p.position_id=r.id
+	JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+	LEFT JOIN metadata_edition e ON e.release_id=r.release_id AND e.position_id=r.id AND e.pinned
+	LEFT JOIN provider_local_track t ON t.local_track_id=r.track_id
+		AND t.binding_release_id=COALESCE(e.provider_release_id,?::uuid)
+		AND EXISTS (SELECT 1 FROM provider c WHERE c.id=t.provider_id AND (
+			(c.code='local' AND EXISTS (SELECT 1 FROM provider_release_track pt WHERE pt.id=t.provider_track_id
+				AND pt.release_id=t.binding_release_id AND pt.present))
+			OR (c.code='musicbrainz' AND EXISTS (SELECT 1 FROM provider_source_release_track pt
+				JOIN provider_source s ON s.id=pt.provider_source_id
+				JOIN app_setting cfg ON cfg.setting_name='musicbrainz_config_identity' AND cfg.setting_value=s.configuration_identity
+				WHERE pt.track_id=t.provider_track_id AND pt.release_id=t.binding_release_id AND pt.present))
+		))
+	WHERE r.release_id=?`
+
+func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*AlbumReview, error) {
+	var review AlbumReview
+	err := tx.NewRaw(`SELECT a.matching_review->>'reason' AS reason,
+		jsonb_agg(p.position_id ORDER BY p.position_id) FILTER (
+			WHERE a.matching_review->'sources'->>p.position_id::text=encode(p.source_sha256,'hex')) AS position_ids,
+		`+albumSnapshotTokenSQL+albumSnapshotFromSQL+`
 		WHERE a.id=? AND a.matching_review IS NOT NULL AND a.matching_review->>'epoch'=p.epoch::text
 		GROUP BY a.id
 		HAVING bool_or(a.matching_review->'sources'->>p.position_id::text=encode(p.source_sha256,'hex'))`, localProviderID, releaseID).Scan(ctx, &review)
@@ -96,15 +120,22 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 	if err != nil || !available {
 		return &review, err
 	}
-	var keys []string
-	if err := tx.NewRaw(`SELECT pr.provider_key FROM provider_release pr JOIN local_release album ON album.id=?
- WHERE pr.provider_id=? AND (pr.id=(album.matching_review->'proposal'->>'provider_release_id')::uuid
- OR EXISTS (SELECT 1 FROM provider_local_release b WHERE b.local_release_id=album.id AND b.provider_release_id=pr.id))
- ORDER BY pr.provider_key`, releaseID, source.ProviderID).Scan(ctx, &keys); err != nil {
-		return nil, err
+	revisions, err := albumProjectionRevisions(ctx, tx, source, []uuid.UUID{releaseID})
+	if err != nil || revisions == nil {
+		return &review, err
 	}
-	if len(keys) == 0 {
-		return &review, nil
+	digest := sha256.Sum256([]byte(review.Token + *revisions))
+	review.Token = hex.EncodeToString(digest[:])
+	return &review, nil
+}
+
+func albumProjectionRevisions(ctx context.Context, tx bun.Tx, source catalogdb.Source, albums []uuid.UUID) (*string, error) {
+	var keys []string
+	if err := tx.NewRaw(`SELECT pr.provider_key FROM provider_release pr WHERE pr.provider_id=? AND pr.id IN (
+		SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?)
+		UNION SELECT (matching_review->'proposal'->>'provider_release_id')::uuid FROM local_release WHERE id IN (?)
+	) ORDER BY pr.provider_key`, source.ProviderID, bun.List(albums), bun.List(albums)).Scan(ctx, &keys); err != nil || len(keys) == 0 {
+		return nil, err
 	}
 	snapshot, err := readMatchingProjectionRows(ctx, tx, source.Endpoint, source.ConfigurationIdentity, keys, nil, false, nil)
 	if err != nil {
@@ -118,6 +149,12 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 		}
 	}
 	for _, release := range snapshot.Releases {
+		// Album credits remain relevant after the last live track disappears.
+		if len(release.Tracks) == 0 {
+			for _, key := range publicationProjectionArtistKeys(release, catalogdb.MatchingReleaseTrack{}, nil) {
+				artists[key] = true
+			}
+		}
 		for _, track := range release.Tracks {
 			recordings[track.RecordingProviderKey] = true
 			for _, key := range publicationProjectionArtistKeys(release, track, byRecording[track.RecordingProviderKey]) {
@@ -130,9 +167,7 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
  ORDER BY entity_kind,provider_key)::text,'') FROM provider_source_entity WHERE provider_source_id=?
  AND ((entity_kind='artist' AND provider_key IN (?)) OR (entity_kind='recording' AND provider_key IN (?)))`,
 		source.ID, bun.List(mapKeys(artists)), bun.List(mapKeys(recordings))).Scan(ctx, &revisions)
-	digest := sha256.Sum256([]byte(review.Token + revisions))
-	review.Token = hex.EncodeToString(digest[:])
-	return &review, err
+	return &revisions, err
 }
 
 // ConfirmAlbumReview retains the current assignment unless an explicit bound
@@ -165,26 +200,10 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 			return ErrPublicationAdmissionConflict
 		}
 		if edition != uuid.Nil {
-			// A position pin outranks the album. Count distinct live targets
-			// so two CURRENT positions cannot collapse onto one provider track.
 			var covered bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_release pr JOIN provider c ON c.id=pr.provider_id
 					WHERE pr.id=? AND c.code IN ('local','musicbrainz'))
-				AND count(*)=count(DISTINCT t.provider_track_id)
-				FROM release_track r JOIN track_publication p ON p.position_id=r.id
-				JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
-				LEFT JOIN metadata_edition e ON e.release_id=r.release_id AND e.position_id=r.id AND e.pinned
-				LEFT JOIN provider_local_track t ON t.local_track_id=r.track_id
-					AND t.binding_release_id=COALESCE(e.provider_release_id,?::uuid)
-					AND EXISTS (SELECT 1 FROM provider c WHERE c.id=t.provider_id AND (
-						(c.code='local' AND EXISTS (SELECT 1 FROM provider_release_track pt WHERE pt.id=t.provider_track_id
-							AND pt.release_id=t.binding_release_id AND pt.present))
-						OR (c.code='musicbrainz' AND EXISTS (SELECT 1 FROM provider_source_release_track pt
-							JOIN provider_source s ON s.id=pt.provider_source_id
-							JOIN app_setting cfg ON cfg.setting_name='musicbrainz_config_identity' AND cfg.setting_value=s.configuration_identity
-							WHERE pt.track_id=t.provider_track_id AND pt.release_id=t.binding_release_id AND pt.present))
-					))
-				WHERE r.release_id=?`, edition, edition, releaseID).Scan(ctx, &covered); err != nil {
+				AND total=covered FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID).Scan(ctx, &covered); err != nil {
 				return err
 			}
 			if !covered {

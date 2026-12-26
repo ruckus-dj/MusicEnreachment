@@ -83,6 +83,17 @@ type matchingAlbumCurrent struct {
 	Manual     bool                  `bun:"manual"`
 }
 
+const matchingManualMetadataSQL = `EXISTS (SELECT 1 FROM (VALUES (a.metadata),(r.metadata),(track.metadata),(recording.metadata)) AS owner(data)
+			WHERE owner.data->'manual_matching_override'->'title_override' IS NOT NULL
+				OR owner.data->'manual_matching_override'->'artist_overrides' IS NOT NULL
+				OR EXISTS (SELECT 1 FROM jsonb_each(owner.data->'local_metadata'->'desired') AS field
+					WHERE field.value->>'authority'='manual'))`
+
+const matchingManualSourcesSQL = `SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
+			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected
+		UNION ALL SELECT 1 FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) AND a.mode='manual'`
+
 func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot,
 	observation MatchingRecheckObservation, decision MatchingLayoutDecision, snapshot ProviderMatchingSnapshot,
 ) error {
@@ -103,14 +114,10 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 	}
 	var current []matchingAlbumCurrent
 	if err := tx.NewRaw(`SELECT p.position_id,p.source_sha256,
-		EXISTS (SELECT 1 FROM (VALUES (album.metadata),(r.metadata),(t.metadata),(c.metadata)) AS owner(data)
-			WHERE owner.data->'manual_matching_override'->'title_override' IS NOT NULL
-				OR owner.data->'manual_matching_override'->'artist_overrides' IS NOT NULL
-				OR EXISTS (SELECT 1 FROM jsonb_each(owner.data->'local_metadata'->'desired') AS field
-					WHERE field.value->>'authority'='manual')) AS manual
+		`+matchingManualMetadataSQL+` AS manual
 		FROM track_publication p JOIN release_track r ON r.id=p.position_id
-		JOIN local_release album ON album.id=r.release_id JOIN local_track t ON t.id=r.track_id
-		LEFT JOIN local_recording c ON c.id=r.recording_id
+		JOIN local_release a ON a.id=r.release_id JOIN local_track track ON track.id=r.track_id
+		LEFT JOIN local_recording recording ON recording.id=r.recording_id
 		WHERE r.release_id=? AND p.epoch=?`,
 		incumbent.LocalReleaseID, observation.Epoch).Scan(ctx, &current); err != nil {
 		return err
@@ -154,10 +161,7 @@ func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.U
 	var manual bool
 	if err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM metadata_edition WHERE release_id IN (?) AND pinned
-		UNION ALL SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
-			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected
-		UNION ALL SELECT 1 FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
-			WHERE r.release_id IN (?) AND a.mode='manual'
+		UNION ALL `+matchingManualSourcesSQL+`
 	)`, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &manual); err != nil {
 		return err
 	}

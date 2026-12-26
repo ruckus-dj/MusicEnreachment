@@ -65,6 +65,29 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmAlbumReview(ctx, f.release, beforeRefresh.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("confirmation after artist revision = %v", err)
 	}
+	setTracksPresent := func(present bool) {
+		t.Helper()
+		if _, err := base.db.ExecContext(ctx, `UPDATE provider_source_release_track SET present=?
+			WHERE provider_source_id=?`, present, f.source.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setTracksPresent(false)
+	missing := readReview()
+	if missing.Token != readReview().Token {
+		t.Fatal("unstable review without active tracks")
+	}
+	if _, err := base.db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=content_revision+1
+		WHERE provider_source_id=? AND entity_kind='artist'`, f.source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if missing.Token == readReview().Token {
+		t.Fatal("album artist revision lost without active tracks")
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, missing.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("stale album artist without active tracks = %v", err)
+	}
+	setTracksPresent(true)
 	recording := pendingGraphAuthorityGraph(t).Tracks[0].RecordingProviderKey
 	unrelated := uuid.NewString()
 	for _, key := range []string{recording, unrelated} {
