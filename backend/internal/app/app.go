@@ -288,6 +288,9 @@ func Run(ctx context.Context, config Config) error {
 		mbprovider.NewRecordingRepository(db, persistence.CatalogMusicBrainzSource),
 	)
 	localProviderCatalog := service.NewLocalProviderCatalog(catalogStore, persistence.NewGenreCatalogRepository(db)).WithRecordingHydrator(providerFetch)
+	matchingLocalCreate := service.MatchingLocalCreateService{
+		Repository: persistence.MatchingLocalCreator{Matching: matchingWrites, Catalog: catalogStore},
+	}
 	libraryCatalog := service.NewLibraryCatalog(libraryRepository)
 	mediaCache := mediacache.New(providerCache, registry.GetMediaPolicy)
 	appleMusic := applemusic.NewClient(nil)
@@ -874,6 +877,7 @@ func Run(ctx context.Context, config Config) error {
 		SourceArtifactCleanup: artifactCleanup, SourceCleanupRetries: sourceCleanupRetries,
 		IncomingGroups: incomingGroups, IncomingTagEncoding: incomingTagEncoding, MatchingReview: matchingReview, MatchingManual: matchingManual, MatchingAuthority: matchingAuthority,
 		MatchingLocal:                 matchingLocal,
+		MatchingLocalCreate:           matchingLocalCreate,
 		ManualReleaseSelection:        manualReleaseSelection,
 		ManualPickerSearch:            manualPickerSearch,
 		LibraryReleaseDetails:         libraryReleaseDetails,

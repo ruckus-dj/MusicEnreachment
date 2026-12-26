@@ -32,6 +32,7 @@ func RegisterAll(api huma.API, dependencies Dependencies) {
 	registerMatchingReview(api, dependencies.MatchingReview)
 	registerMatchingManual(api, dependencies.MatchingManual)
 	registerMatchingLocal(api, dependencies.MatchingLocal)
+	huma.Register(api, matchingLocalCreateOperation(), matchingLocalCreateHandler(dependencies.MatchingLocalCreate))
 	registerMatchingAuthority(api, dependencies.MatchingAuthority)
 	registerManualReleaseSelection(api, dependencies.ManualReleaseSelection)
 	registerManualPickerSearch(api, dependencies.ManualPickerSearch)

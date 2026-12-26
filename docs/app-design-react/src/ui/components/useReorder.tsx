@@ -131,7 +131,7 @@ export function useReorder(
   }
   function handle(index: number, name: string) {
     if (keys.length < 2) return null;
-    const label = (ru ? "Позиция" : "Position") + " · " + name;
+    const label = `${ru ? "Позиция" : "Position"} · ${name}`;
     const hint = ru
       ? "Перетащите за рукоятку или выберите номер"
       : "Drag the grip or choose a position";
@@ -141,7 +141,7 @@ export function useReorder(
           type="button"
           className="grid size-11 touch-none cursor-grab place-items-center rounded-lg text-[var(--muted)] select-none hover:bg-[var(--raised)] active:cursor-grabbing disabled:opacity-40"
           disabled={disabled}
-          aria-label={hint + " · " + name}
+          aria-label={`${hint} · ${name}`}
           onClick={(e) => {
             if (e.detail && suppressClick.current) return;
             const select =

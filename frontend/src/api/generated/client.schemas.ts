@@ -2801,6 +2801,37 @@ export interface MatchingLocalConfirmBody {
   request_id: string;
 }
 
+export interface MatchingLocalCreateTrack {
+  artists: string[];
+  /** @minimum 0 */
+  duration_ms?: number;
+  /** @pattern ^[0-9a-f]{64}$ */
+  file_member_id: string;
+  title: string;
+}
+
+export interface MatchingLocalCreateBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  artist: string;
+  edition?: LocalProviderEditionInput;
+  /** @minimum 0 */
+  expected_authority_revision: number;
+  expected_group_revision: string;
+  /** @nullable */
+  genres?: GenreCatalogItem[] | null;
+  language?: string;
+  release_group_primary_type?: string;
+  /** @nullable */
+  release_group_secondary_types?: string[] | null;
+  release_group_title: string;
+  request_id: string;
+  script?: string;
+  title: string;
+  /** @minItems 1 */
+  tracks: MatchingLocalCreateTrack[];
+}
+
 export interface MatchingLocalTrack {
   /** @nullable */
   artists: MatchingLocalArtist[] | null;

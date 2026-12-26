@@ -42,6 +42,7 @@ type Dependencies struct {
 	MatchingReview         *service.MatchingReviewService
 	MatchingManual         *service.MatchingManualService
 	MatchingLocal          *service.MatchingLocalService
+	MatchingLocalCreate    service.MatchingLocalCreateService
 	MatchingAuthority      *service.MatchingAuthorityService
 	ManualReleaseSelection *service.ManualReleaseSelectionService
 	ManualPickerSearch     *service.ManualPickerSearchService

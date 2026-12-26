@@ -4,6 +4,10 @@ import {
 } from "../../../ui/features/local-release/localReleaseFormModel";
 import type { LocalReleaseFormInitialValues } from "../../../ui/features/local-release/useLocalReleaseForm";
 import {
+  compareSourceFiles,
+  readSourceTrackOrder,
+} from "../../../ui/features/matching/sourceFileOrder";
+import {
   appendDemoLocalRecord,
   commonTag,
   localReleaseSuggestions,
@@ -38,9 +42,21 @@ export function prepareGroupRelease(
   group: IncomingGroup,
   files: IncomingFiles,
   artists: readonly CatalogArtist[],
+  locale?: string,
 ) {
   const suggested = localReleaseSuggestions(group, files, artists);
   const sources = new Map<string, string>();
+  const collator = new Intl.Collator(locale, {
+    numeric: true,
+    sensitivity: "base",
+  });
+  const ordered = group.fileIds
+    .map((fileId) => ({
+      fileId,
+      name: files[fileId].name,
+      ...readSourceTrackOrder(files[fileId].tags),
+    }))
+    .sort((a, b) => compareSourceFiles(a, b, "track", collator));
   const initial: LocalReleaseFormInitialValues = {
     ...suggested,
     editionDetails: {
@@ -50,7 +66,7 @@ export function prepareGroupRelease(
       catalog_number: commonTag(group, files, "CATALOGNUMBER"),
       format: commonTag(group, files, "MEDIA"),
     },
-    tracks: group.fileIds.map((fileId) => {
+    tracks: ordered.map(({ fileId }) => {
       const file = files[fileId];
       const id = crypto.randomUUID();
       sources.set(id, fileId);
@@ -58,7 +74,9 @@ export function prepareGroupRelease(
         id,
         recordingId: id,
         sourceName: file.name,
-        sourceArtist: file.tags.ARTIST?.join(", ") || suggested.artist,
+        sourceArtists: file.tags.ARTIST?.length
+          ? [...file.tags.ARTIST]
+          : [suggested.artist],
         titleOverride:
           file.tags.TITLE?.[0]?.trim() || file.name.replace(/\.[^.]+$/, ""),
         durationOverrideMs: Math.round(file.duration * 1000),
@@ -123,7 +141,7 @@ function createGroupRelease({
         file.tags.TITLE?.[0]?.trim() ||
         file.name.replace(/\.[^.]+$/, ""),
       duration_ms: track.durationOverrideMs ?? Math.round(file.duration * 1000),
-      artistIds: artistIds(track.sourceArtist ?? ""),
+      artistIds: (track.sourceArtists ?? []).flatMap(artistIds),
     });
     catalog = appendDemoLocalRecord(catalog, "recordings", recording);
     return { ...track, recordingId: recording.id };

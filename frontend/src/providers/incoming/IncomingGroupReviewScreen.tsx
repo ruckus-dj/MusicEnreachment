@@ -55,6 +55,8 @@ import {
   incomingMessages,
 } from "../../ui/features/incoming/incomingReviewMessages";
 import { localMatchingMessages } from "../../ui/features/incoming/localMatchingMessages";
+import { GroupRevisionConflict } from "../../ui/features/local-release/localReleaseFormModel";
+import { localReleaseMessages } from "../../ui/features/local-release/localReleaseMessages";
 import { queryFromTags } from "../../ui/features/matching/MatchingReviewSearchView";
 import type {
   MatchingScreenViewAction,
@@ -75,6 +77,11 @@ import {
 } from "../../ui/features/matching/TrackTagOverrides";
 import type { MatchingWorkspacePosition } from "../../ui/features/matching/types";
 import {
+  createGroupReleaseOwner,
+  prepareGroupRelease,
+} from "../local-release/createGroupRelease";
+import { useIncomingCreationEditorData } from "../local-release/IncomingLocalReleaseCreation";
+import {
   apiMatchingSources,
   isMatchingCompilation,
   matchingSourceDetails,
@@ -88,7 +95,6 @@ import {
   useIncomingConfirmReceipts,
 } from "./confirmReceipts";
 import { incomingSavedReceiptModel } from "./IncomingSavedMatchingResult";
-import { useIncomingCreationEditorData } from "./incomingCreationData";
 import {
   incomingGroupNames,
   incomingGroupNameText,
@@ -324,10 +330,9 @@ function useIncomingGroupsSnapshot() {
 
 export function useProductionIncomingModel(): IncomingWorkspaceData {
   const { locale } = useI18n();
-  const copy = incomingMessages[locale];
   const groupsQuery = useIncomingGroupsSnapshot();
   const groups = groupsQuery.data?.groups ?? [];
-  const files = groupsQuery.data?.files ?? [];
+  const [owner] = useState(createGroupReleaseOwner);
   const groupNames = useMemo(
     () =>
       incomingGroupNames(
@@ -365,40 +370,84 @@ export function useProductionIncomingModel(): IncomingWorkspaceData {
     }),
     creationData: {
       locale,
-      useCreationData({ groupId }): IncomingCreationResult {
-        const group = groups.find(({ id }) => id === groupId);
-        if (group && groupsQuery.data) {
-          const members = new Set([
-            ...(group.members ?? []),
-            ...(group.unready_members ?? []),
-          ]);
-          return {
-            kind: "mountedEditor",
-            useEditorData: bindIncomingHook(useIncomingCreationEditorData, {
-              group,
-              files: files.filter(({ variant_id }) => members.has(variant_id)),
-              label: incomingGroupNameText(groupNames.get(groupId), locale),
-            }),
-          };
-        }
-        return groupsQuery.isLoading
-          ? {
-              kind: "loading",
-              message: copy.loadingGroups,
-              backLabel: copy.tabMatching,
-            }
-          : {
-              kind: "error",
-              backLabel: copy.tabMatching,
-              message: groupsQuery.isError
-                ? incomingFeedbackText(
-                    locale,
-                    errorText(groupsQuery.error, "groupsLoadError"),
-                  )
-                : copy.groupNotFound,
-            };
-      },
+      useCreationData: useLiveCreationData.bind(null, {
+        groupsQuery,
+        groupNames,
+        locale,
+        owner,
+      }),
     },
+  };
+}
+
+function useLiveCreationData(
+  {
+    groupsQuery,
+    groupNames,
+    locale,
+    owner,
+  }: Omit<ReviewInputs, "groupsPanel"> & {
+    owner: ReturnType<typeof createGroupReleaseOwner>;
+  },
+  { groupId }: { groupId: string },
+): IncomingCreationResult {
+  const copy = incomingMessages[locale];
+  const queryClient = useQueryClient();
+  const group = groupsQuery.data?.groups?.find(({ id }) => id === groupId);
+  const recovery = owner.recover(groupId);
+  const review = useReviewQuery(groupId, Boolean(group && !recovery));
+  const current = useMemo(() => {
+    if (!group || review.data?.group_id !== groupId) return;
+    try {
+      return prepareGroupRelease(
+        group,
+        groupsQuery.data?.files ?? [],
+        review.data.authority_revision,
+        (rootId, locationId) =>
+          queryClient.getQueryData<SourceLocationDetailResponse | null>(
+            getGetSourceLocationQueryKey(rootId, locationId),
+          ),
+        locale,
+      );
+    } catch (error) {
+      if (!(error instanceof GroupRevisionConflict)) throw error;
+      return undefined;
+    }
+  }, [group, groupId, groupsQuery.data, review.data, queryClient, locale]);
+
+  if (current || recovery) {
+    return {
+      kind: "mountedEditor",
+      useEditorData: bindIncomingHook(useIncomingCreationEditorData, {
+        owner,
+        current,
+        stale: groupsQuery.isError || review.isError,
+        recovery,
+        label: incomingGroupNameText(groupNames.get(groupId), locale),
+      }),
+    };
+  }
+  if (groupsQuery.isLoading || review.isLoading)
+    return {
+      kind: "loading",
+      message: groupsQuery.isLoading
+        ? copy.loadingGroups
+        : copy.loadingEvaluation,
+      backLabel: copy.tabMatching,
+    };
+  return {
+    kind: "error",
+    backLabel: copy.tabMatching,
+    message: groupsQuery.isError
+      ? incomingFeedbackText(
+          locale,
+          errorText(groupsQuery.error, "groupsLoadError"),
+        )
+      : !group
+        ? copy.groupNotFound
+        : review.isError
+          ? copy.loadReviewError
+          : localReleaseMessages[locale].groupNotReady,
   };
 }
 

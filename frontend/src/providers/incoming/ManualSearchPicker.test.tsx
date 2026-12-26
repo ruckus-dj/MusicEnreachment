@@ -551,7 +551,9 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
     screen.getByText("Results per page").closest("details"),
   ).not.toHaveAttribute("open");
   expect(
-    screen.getByRole("link", { name: "Create your own release" }),
+    screen.getByRole("link", {
+      name: "Create a local release from this group",
+    }),
   ).toHaveAttribute("href", "/local/create");
   const exact = screen.getByText("MusicBrainz MBID or link");
   expect(exact.closest("details")).not.toHaveAttribute("open");

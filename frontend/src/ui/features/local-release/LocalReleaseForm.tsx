@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Checkbox } from "react-aria-components";
+import { useReorder } from "../../components/useReorder";
 import { LocalRecordingArtistField } from "./LocalRecordingArtistField";
 import { LocalReleaseGenreCatalogOutlet } from "./LocalReleaseGenreCatalogOutlet";
 import { LocalReleaseRecordingPicker } from "./LocalReleaseRecordingPicker";
@@ -32,6 +33,7 @@ type LocalReleaseFormProps = {
 	form: LocalReleaseFormController;
 	heading: string;
 	titleReadOnly?: boolean;
+	fromGroup?: boolean;
 	onRecheck?: () => void;
 	suggestedArtist?: string;
 	artists: readonly LocalReleaseArtist[];
@@ -53,6 +55,7 @@ export function LocalReleaseForm({
 	form,
 	heading,
 	titleReadOnly = false,
+	fromGroup = false,
 	onRecheck,
 	suggestedArtist = "",
 	artists,
@@ -63,6 +66,12 @@ export function LocalReleaseForm({
 	saveArtist,
 	saveLabel,
 }: LocalReleaseFormProps) {
+	const order = useReorder(
+		locale,
+		form.positions.map((p) => p.id),
+		form.move,
+		!fromGroup || form.savingRelease,
+	);
 	const copy = localReleaseMessages[locale];
 	const headingRef = useRef<HTMLHeadingElement>(null);
 	const addButton = useRef<HTMLButtonElement>(null);
@@ -99,6 +108,7 @@ export function LocalReleaseForm({
 	return (
 		<>
 			<section
+				inert={form.saveReleaseError === "uncertain"}
 				aria-labelledby="local-release-edit"
 				className={`${panel} grid gap-3`}
 			>
@@ -131,7 +141,15 @@ export function LocalReleaseForm({
 						</Button>
 					)}
 				</div>
-				{!titleReadOnly ? (
+				{fromGroup ? (
+					<Field
+						label={copy.artist}
+						value={form.artist}
+						onChange={form.setArtist}
+						required
+						disabled={form.savingRelease}
+					/>
+				) : !titleReadOnly ? (
 					<LocalRecordingArtistField
 						copy={copy}
 						scope="release"
@@ -271,7 +289,11 @@ export function LocalReleaseForm({
 							onChange={form.setDisambiguation}
 							disabled={form.savingRelease}
 						/>
-						<p className={`${muted} sm:col-span-2`}>{copy.editionHelp}</p>
+						<p className={`${muted} sm:col-span-2`}>
+							{fromGroup
+								? `${copy.groupEditionHelp} ${copy.editionTitleHelp}`
+								: copy.editionHelp}
+						</p>
 					</div>
 				</details>
 				<div className="grid gap-2 border-t border-[var(--line)] pt-2">
@@ -285,6 +307,7 @@ export function LocalReleaseForm({
 				</div>
 			</section>
 			<section
+				inert={form.saveReleaseError === "uncertain"}
 				className={`${panel} grid gap-2`}
 				aria-labelledby="local-release-tracks"
 			>
@@ -292,14 +315,16 @@ export function LocalReleaseForm({
 					<h2 id="local-release-tracks" className="m-0 text-base font-semibold">
 						{copy.tracklist}
 					</h2>
-					<Button
-						ref={addButton}
-						className={secondary}
-						isDisabled={pickerOpen || form.savingRelease}
-						onPress={() => form.setPicker(true)}
-					>
-						{copy.addTrack}
-					</Button>
+					{!fromGroup && (
+						<Button
+							ref={addButton}
+							className={secondary}
+							isDisabled={pickerOpen || form.savingRelease}
+							onPress={() => form.setPicker(true)}
+						>
+							{copy.addTrack}
+						</Button>
+					)}
 				</div>
 				{form.positions.length === 0 && (
 					<p className={muted}>{copy.noTracks}</p>
@@ -325,17 +350,32 @@ export function LocalReleaseForm({
 									formatLocalCredits(recording.credits))
 								: "";
 							const editing = form.editId === position.id;
+							const { sourceArtists } = position;
 							return (
-								<li key={position.id} className="py-2">
+								<li
+									{...(fromGroup ? order.item(index) : {})}
+									key={position.id}
+									className="py-2"
+								>
 									<div className={`${row} py-0`}>
-										<div className="flex min-w-0 flex-1 items-baseline gap-2 wrap-anywhere">
-											<span className="w-6 shrink-0 text-right text-xs text-[var(--muted)] tabular-nums">
-												{index + 1}.
-											</span>
+										<div
+											className={`flex min-w-0 flex-1 gap-2 wrap-anywhere ${fromGroup ? "items-center max-sm:basis-full" : "items-baseline"}`}
+										>
+											{fromGroup ? (
+												order.handle(index, name)
+											) : (
+												<span className="w-6 shrink-0 text-right text-xs text-[var(--muted)] tabular-nums">
+													{index + 1}.
+												</span>
+											)}
 											<div className="min-w-0">
 												<strong>{name}</strong>
 												<p className={muted}>
 													{[
+														position.sourceName,
+														sourceArtists
+															.map((artist) => artist.name)
+															.join(", "),
 														recording?.provider,
 														Number.isFinite(duration)
 															? formatLocalDuration(duration)
@@ -352,7 +392,9 @@ export function LocalReleaseForm({
 											</div>
 										</div>
 										<Button
-											className={secondary}
+											className={
+												fromGroup ? `${secondary} max-sm:ml-auto` : secondary
+											}
 											aria-expanded={editing}
 											isDisabled={form.savingRelease}
 											aria-label={`${editing ? copy.closeRow : copy.editRow} ${index + 1}`}
@@ -383,14 +425,32 @@ export function LocalReleaseForm({
 													}
 												/>
 											</div>
-											<p className={muted}>{copy.positionHelp}</p>
+											{fromGroup &&
+												sourceArtists.map(({ key, name }, artistIndex) => (
+													<Field
+														key={key}
+														label={
+															sourceArtists.length === 1
+																? copy.artist
+																: `${copy.artist} ${artistIndex + 1}`
+														}
+														value={name}
+														disabled={form.savingRelease}
+														onChange={(value) =>
+															form.changeSourceArtist(position, key, value)
+														}
+													/>
+												))}
+											<p className={muted}>
+												{fromGroup ? copy.tagFallback : copy.positionHelp}
+											</p>
 											{form.badPosition === position.id && (
 												<p className={errorClass} role="alert">
 													{copy.badDuration}
 												</p>
 											)}
 											<div className={actions}>
-												{!titleReadOnly && (
+												{!titleReadOnly && !fromGroup && (
 													<Button
 														className={secondary}
 														isDisabled={form.savingRelease || pickerOpen}
@@ -403,34 +463,40 @@ export function LocalReleaseForm({
 														{copy.replaceRecording}
 													</Button>
 												)}
-												<Button
-													className={secondary}
-													isDisabled={form.savingRelease || index === 0}
-													onPress={() => form.move(index, -1)}
-												>
-													{copy.up}
-												</Button>
-												<Button
-													className={secondary}
-													isDisabled={
-														form.savingRelease ||
-														index === form.positions.length - 1
-													}
-													onPress={() => form.move(index, 1)}
-												>
-													{copy.down}
-												</Button>
-												<Button
-													className={secondary}
-													isDisabled={form.savingRelease}
-													onPress={() =>
-														form.setPositions((current) =>
-															current.filter((item) => item.id !== position.id),
-														)
-													}
-												>
-													{copy.remove}
-												</Button>
+												{!fromGroup && (
+													<>
+														<Button
+															className={secondary}
+															isDisabled={form.savingRelease || index === 0}
+															onPress={() => form.move(index, index - 1)}
+														>
+															{copy.up}
+														</Button>
+														<Button
+															className={secondary}
+															isDisabled={
+																form.savingRelease ||
+																index === form.positions.length - 1
+															}
+															onPress={() => form.move(index, index + 1)}
+														>
+															{copy.down}
+														</Button>
+														<Button
+															className={secondary}
+															isDisabled={form.savingRelease}
+															onPress={() =>
+																form.setPositions((current) =>
+																	current.filter(
+																		(item) => item.id !== position.id,
+																	),
+																)
+															}
+														>
+															{copy.remove}
+														</Button>
+													</>
+												)}
 											</div>
 										</div>
 									)}
@@ -494,7 +560,7 @@ export function LocalReleaseForm({
 				)}
 			</section>
 			<footer className={`${panel} grid gap-2`}>
-				<p className={muted}>{copy.saveHelp}</p>
+				<p className={muted}>{fromGroup ? copy.groupHelp : copy.saveHelp}</p>
 				{form.savingRelease && (
 					<p className={muted} role="status">
 						{copy.savingRelease}
@@ -502,7 +568,11 @@ export function LocalReleaseForm({
 				)}
 				{form.saveReleaseError && (
 					<p className={errorClass} role="alert">
-						{copy.saveReleaseError}
+						{form.saveReleaseError === "conflict"
+							? copy.conflict
+							: form.saveReleaseError === "uncertain"
+								? copy.groupUncertain
+								: copy.saveReleaseError}
 					</p>
 				)}
 				{form.releaseUncertain && (
@@ -515,6 +585,7 @@ export function LocalReleaseForm({
 						className={primary}
 						isDisabled={
 							!form.title.trim() ||
+							(fromGroup && (!form.artist.trim() || !form.positions.length)) ||
 							form.savingRelease ||
 							form.writingCatalogRecord ||
 							form.releaseUncertain ||
@@ -522,7 +593,11 @@ export function LocalReleaseForm({
 						}
 						onPress={() => void form.save()}
 					>
-						{saveLabel ?? copy.save}
+						{fromGroup
+							? form.saveReleaseError
+								? copy.retry
+								: copy.createAndMatch
+							: (saveLabel ?? copy.save)}
 					</Button>
 					<Button
 						className={secondary}

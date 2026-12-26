@@ -108,6 +108,7 @@ export function LocalReleaseForm({
 	return (
 		<>
 			<section
+				inert={form.saveReleaseError === "uncertain"}
 				aria-labelledby="local-release-edit"
 				className={`${panel} grid gap-3`}
 			>
@@ -145,6 +146,7 @@ export function LocalReleaseForm({
 						label={copy.artist}
 						value={form.artist}
 						onChange={form.setArtist}
+						required
 						disabled={form.savingRelease}
 					/>
 				) : !titleReadOnly ? (
@@ -288,8 +290,9 @@ export function LocalReleaseForm({
 							disabled={form.savingRelease}
 						/>
 						<p className={`${muted} sm:col-span-2`}>
-							{fromGroup && `${copy.groupEditionHelp} `}
-							{copy.editionHelp}
+							{fromGroup
+								? `${copy.groupEditionHelp} ${copy.editionTitleHelp}`
+								: copy.editionHelp}
 						</p>
 					</div>
 				</details>
@@ -304,6 +307,7 @@ export function LocalReleaseForm({
 				</div>
 			</section>
 			<section
+				inert={form.saveReleaseError === "uncertain"}
 				className={`${panel} grid gap-2`}
 				aria-labelledby="local-release-tracks"
 			>
@@ -346,6 +350,7 @@ export function LocalReleaseForm({
 									formatLocalCredits(recording.credits))
 								: "";
 							const editing = form.editId === position.id;
+							const { sourceArtists } = position;
 							return (
 								<li {...order.item(index)} key={position.id} className="py-2">
 									<div className={`${row} py-0`}>
@@ -356,7 +361,9 @@ export function LocalReleaseForm({
 												<p className={muted}>
 													{[
 														position.sourceName,
-														position.sourceArtist,
+														sourceArtists
+															.map((artist) => artist.name)
+															.join(", "),
 														recording?.provider,
 														Number.isFinite(duration)
 															? formatLocalDuration(duration)
@@ -404,16 +411,22 @@ export function LocalReleaseForm({
 													}
 												/>
 											</div>
-											{fromGroup && (
-												<Field
-													label={copy.artist}
-													value={position.sourceArtist ?? ""}
-													disabled={form.savingRelease}
-													onChange={(sourceArtist) =>
-														form.change(position.id, { sourceArtist })
-													}
-												/>
-											)}
+											{fromGroup &&
+												sourceArtists.map(({ key, name }, artistIndex) => (
+													<Field
+														key={key}
+														label={
+															sourceArtists.length === 1
+																? copy.artist
+																: `${copy.artist} ${artistIndex + 1}`
+														}
+														value={name}
+														disabled={form.savingRelease}
+														onChange={(value) =>
+															form.changeSourceArtist(position, key, value)
+														}
+													/>
+												))}
 											<p className={muted}>
 												{fromGroup ? copy.tagFallback : copy.positionHelp}
 											</p>
@@ -524,7 +537,9 @@ export function LocalReleaseForm({
 					<p className={errorClass} role="alert">
 						{form.saveReleaseError === "conflict"
 							? copy.conflict
-							: copy.saveReleaseError}
+							: form.saveReleaseError === "uncertain"
+								? copy.groupUncertain
+								: copy.saveReleaseError}
 					</p>
 				)}
 				{form.releaseUncertain && (
@@ -537,6 +552,7 @@ export function LocalReleaseForm({
 						className={primary}
 						isDisabled={
 							!form.title.trim() ||
+							(fromGroup && (!form.artist.trim() || !form.positions.length)) ||
 							form.savingRelease ||
 							form.writingCatalogRecord ||
 							form.releaseUncertain ||

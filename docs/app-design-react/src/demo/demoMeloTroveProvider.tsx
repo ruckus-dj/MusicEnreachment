@@ -1221,7 +1221,7 @@ function useDemoMeloTroveState(
           group.fileIds.every((id) => usableFile(files[id]));
         const [prepared] = useState(() =>
           available
-            ? prepareGroupRelease(group, files, providerArtists)
+            ? prepareGroupRelease(group, files, providerArtists, locale)
             : undefined,
         );
         const [apply] = useState(() =>

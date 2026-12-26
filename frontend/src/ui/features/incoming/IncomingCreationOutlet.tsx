@@ -10,6 +10,7 @@ import type { MountedIncomingModel } from "./IncomingModelSource";
 import {
   type IncomingMatchingRoute,
   incomingGroupMatchingHref,
+  incomingGroupsListHref,
 } from "./incomingGroupsRoute";
 
 function IncomingCreationFallbackView({
@@ -34,7 +35,7 @@ function IncomingCreationFallbackView({
 }
 
 /** Canonical Local release editor data, as the creation slot expects it. */
-export type IncomingCreationEditorModel = LocalReleaseEditorProps;
+type IncomingCreationEditorModel = LocalReleaseEditorProps;
 
 /**
  * A typed creation fallback: the selected group or its files are not ready, so
@@ -230,9 +231,11 @@ function CreationRouteEditor({
         navigateWhenCurrent(
           () => saveRelease(draft),
           (id) =>
-            incomingGroupMatchingHref(groupId, undefined, {
-              localReleaseId: id,
-            }),
+            editor.groupDraft
+              ? incomingGroupsListHref()
+              : incomingGroupMatchingHref(groupId, undefined, {
+                  localReleaseId: id,
+                }),
         )
       }
       onCancel={() => navigateHash(returnHref(route), true)}

@@ -40,7 +40,7 @@ export class GroupRevisionConflict extends Error {}
 
 export type LocalReleaseTrack = {
 	sourceName?: string;
-	sourceArtist?: string;
+	sourceArtists?: string[];
 	id: string;
 	recordingId: string;
 	titleOverride: string;

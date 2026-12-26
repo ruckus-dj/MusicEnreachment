@@ -80,6 +80,7 @@ it("preserves unrelated publication plans and confirms reordered group sources o
 
   const prepared = prepareGroupRelease(hours, files, incomingFixtures.artists);
   const tracks = [...(prepared.initial.tracks ?? [])].reverse();
+  const firstSource = prepared.sources.get(tracks[0].id);
   tracks[0].titleOverride = "Edited";
   const command = groupReleaseCommand(state.inventoryVersion);
   const commit = vi.fn<Parameters<typeof command>[1]>();
@@ -107,7 +108,7 @@ it("preserves unrelated publication plans and confirms reordered group sources o
   expect(result.state.plan).toEqual(plan);
   expect(result.state.receipts[0].positions[0]).toMatchObject({
     title: "Edited",
-    sourceIds: [hours.fileIds.at(-1)],
+    sourceIds: [firstSource],
   });
   expect(result.state.receipts[0].localCreation?.checkGroupIds).not.toContain(
     hours.id,

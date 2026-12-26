@@ -1,13 +1,11 @@
 import { subscribeToOperation } from "../../api/client/operations";
 import {
   getIncomingGroupManualPickerSearch,
-  getLibraryRecordingSearch,
   getOperation,
   listLocalProviderArtists,
   listLocalProviderRecordings,
   listLocalProviderReleases,
   startIncomingGroupManualPickerSearch,
-  startLibraryRecordingSearch,
 } from "../../api/generated/client";
 import type {
   LocalProviderItem,
@@ -221,51 +219,4 @@ export async function findSavedLocalReleaseRecordings(
   );
   if (result.status !== 200) throw new Error("saved recordings unavailable");
   return (result.data.items ?? []).map(formProviderRecord);
-}
-
-export async function findLocalReleaseRecordings(
-  query: string,
-  signal?: AbortSignal,
-): Promise<LocalReleaseRecording[]> {
-  const opts = requestOptions(signal);
-  const localRecordings = async () => {
-    const local = await listLocalProviderRecordings(
-      { provider: "local", q: query, limit },
-      opts,
-    );
-    if (local.status !== 200) throw new Error("Local recordings unavailable");
-    return (local.data.items ?? []).map(formProviderRecord);
-  };
-  const musicBrainz = async () => {
-    const start = await startLibraryRecordingSearch(
-      { query, limit, offset: 0 },
-      opts,
-    );
-    if (start.status !== 202) throw new Error("recording search not admitted");
-    const id = start.data.id;
-    await awaitSearch(id, signal);
-    const result = await getLibraryRecordingSearch(id, opts);
-    if (result.status !== 200 || result.data.operation_id !== id)
-      throw new Error("recording search results unavailable");
-    return result.data.items.map((item) => {
-      if (!item.provider_recording_id || !item.title.trim())
-        throw new Error("recording search result cannot be linked");
-      return {
-        id: item.provider_recording_id,
-        provider: "MusicBrainz",
-        title: item.title,
-        duration_ms: item.duration_ms,
-        credits: item.artists?.map((artist) => ({
-          artistId: artist.provider_artist_id ?? undefined,
-          creditName: artist.name,
-          joinPhrase: artist.join_phrase,
-        })),
-      };
-    });
-  };
-  const [external, local] = await Promise.all([
-    musicBrainz(),
-    localRecordings(),
-  ]);
-  return [...local, ...external];
 }

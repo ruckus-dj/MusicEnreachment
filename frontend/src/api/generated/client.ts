@@ -126,6 +126,7 @@ import type {
   ManualReleaseSelectionBody,
   ManualReleaseSelectionOutputBody,
   MatchingLocalConfirmBody,
+  MatchingLocalCreateBody,
   MatchingLocalPreview,
   MatchingLocalPreviewBody,
   MatchingManualBody,
@@ -1676,6 +1677,136 @@ export const useConfirmIncomingGroupLocalMatching = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getConfirmIncomingGroupLocalMatchingMutationOptions(options), queryClient);
+    }
+
+export type createIncomingGroupLocalReleaseResponse200 = {
+  data: MatchingLocalPreview
+  status: 200
+}
+
+export type createIncomingGroupLocalReleaseResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type createIncomingGroupLocalReleaseResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type createIncomingGroupLocalReleaseResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type createIncomingGroupLocalReleaseResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type createIncomingGroupLocalReleaseResponseSuccess = (createIncomingGroupLocalReleaseResponse200) & {
+  headers: Headers;
+};
+export type createIncomingGroupLocalReleaseResponseError = (createIncomingGroupLocalReleaseResponse409 | createIncomingGroupLocalReleaseResponse422 | createIncomingGroupLocalReleaseResponse500 | createIncomingGroupLocalReleaseResponse503) & {
+  headers: Headers;
+};
+
+export type createIncomingGroupLocalReleaseResponse = (createIncomingGroupLocalReleaseResponseSuccess | createIncomingGroupLocalReleaseResponseError)
+
+export const getCreateIncomingGroupLocalReleaseUrl = (groupId: string,) => {
+
+
+
+
+  return `/api/incoming-groups/${groupId}/matching/local/create`
+}
+
+/**
+ * @summary Create a Local release and confirm all file assignments
+ */
+export const createIncomingGroupLocalRelease = async (groupId: string,
+    matchingLocalCreateBody: NonReadonly<MatchingLocalCreateBody>, options?: RequestInit): Promise<createIncomingGroupLocalReleaseResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getCreateIncomingGroupLocalReleaseUrl(groupId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(matchingLocalCreateBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: createIncomingGroupLocalReleaseResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as createIncomingGroupLocalReleaseResponse
+}
+
+
+
+
+
+export const getCreateIncomingGroupLocalReleaseMutationKey = () => ['createIncomingGroupLocalRelease'] as const;
+
+export const getCreateIncomingGroupLocalReleaseMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>, TError,CreateIncomingGroupLocalReleaseMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>, TError,CreateIncomingGroupLocalReleaseMutationVariables, TContext> => {
+
+const mutationKey = getCreateIncomingGroupLocalReleaseMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>, CreateIncomingGroupLocalReleaseMutationVariables> = (props) => {
+          const {groupId,data} = props ?? {};
+
+          return  createIncomingGroupLocalRelease(groupId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type CreateIncomingGroupLocalReleaseMutationResult = NonNullable<Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>>
+    export type CreateIncomingGroupLocalReleaseMutationBody = NonReadonly<MatchingLocalCreateBody>
+    export type CreateIncomingGroupLocalReleaseMutationError = ErrorModel
+    export type CreateIncomingGroupLocalReleaseMutationVariables = {groupId: string;data: NonReadonly<MatchingLocalCreateBody>}
+
+    /**
+ * @summary Create a Local release and confirm all file assignments
+ */
+export const useCreateIncomingGroupLocalRelease = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>, TError,CreateIncomingGroupLocalReleaseMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof createIncomingGroupLocalRelease>>,
+        TError,
+        CreateIncomingGroupLocalReleaseMutationVariables,
+        TContext
+      > => {
+      return useMutation(getCreateIncomingGroupLocalReleaseMutationOptions(options), queryClient);
     }
 
 export type previewIncomingGroupLocalMatchingResponse200 = {

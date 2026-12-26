@@ -13,7 +13,10 @@ import {
 	validLocalReleaseDate,
 } from "./localReleaseFormModel";
 
-type LocalReleaseTrackInput = LocalReleaseTrack & {
+type SourceArtistRow = { readonly key: string; name: string };
+
+type LocalReleaseTrackInput = Omit<LocalReleaseTrack, "sourceArtists"> & {
+	sourceArtists: SourceArtistRow[];
 	durationInput: string;
 };
 
@@ -40,24 +43,40 @@ export type LocalReleaseFormInitialValues = {
 
 type Options = {
 	fromGroup?: boolean;
+	retryGroup?: boolean;
 	initialValues?: LocalReleaseFormInitialValues;
 	onSave: (draft: LocalReleaseDraft) => void | Promise<void>;
 };
 
 function initialTracks(
 	tracks: readonly LocalReleaseTrackInitial[] | undefined,
-): LocalReleaseTrackInput[] {
+	fromGroup: boolean,
+) {
 	return (tracks ?? []).map((track) => ({
 		...track,
+		sourceArtists:
+			fromGroup && !track.sourceArtists?.length
+				? [""]
+				: (track.sourceArtists ?? []),
 		durationInput:
 			track.durationInput ?? formatLocalDuration(track.durationOverrideMs),
 	}));
 }
 
+function trackValues({ sourceArtists, ...track }: LocalReleaseTrackInput) {
+	return {
+		...track,
+		...(sourceArtists.length
+			? { sourceArtists: sourceArtists.map((row) => row.name) }
+			: {}),
+	};
+}
+
 export function useLocalReleaseForm({
 	initialValues,
 	onSave,
-	fromGroup,
+	fromGroup = false,
+	retryGroup,
 }: Options) {
 	const [artist, setArtist] = useState(initialValues?.artist ?? "");
 	const [title, setTitle] = useState(initialValues?.title ?? "");
@@ -98,7 +117,13 @@ export function useLocalReleaseForm({
 		initialValues?.genres ?? [],
 	);
 	const [positions, setPositions] = useState<LocalReleaseTrackInput[]>(() =>
-		initialTracks(initialValues?.tracks),
+		initialTracks(initialValues?.tracks, fromGroup).map((track) => ({
+			...track,
+			sourceArtists: track.sourceArtists.map((name) => ({
+				key: crypto.randomUUID(),
+				name,
+			})),
+		})),
 	);
 	const [editId, setEditId] = useState<string>();
 	const [badPosition, setBadPosition] = useState<string>();
@@ -114,8 +139,8 @@ export function useLocalReleaseForm({
 	const [savingRelease, setSavingRelease] = useState(false);
 	const [writingCatalogRecord, setWritingCatalogRecordState] = useState(false);
 	const [saveReleaseError, setSaveReleaseError] = useState<
-		false | "conflict" | "failed"
-	>(false);
+		false | "conflict" | "failed" | "uncertain"
+	>(retryGroup ? "uncertain" : false);
 	const [releaseUncertain, setReleaseUncertain] = useState(false);
 	const savingReleaseRef = useRef(false);
 	const writingCatalogRecordRef = useRef(false);
@@ -153,6 +178,7 @@ export function useLocalReleaseForm({
 			{
 				id: crypto.randomUUID(),
 				recordingId: recording.id,
+				sourceArtists: [],
 				titleOverride: "",
 				durationOverrideMs: null,
 				durationInput: "",
@@ -170,6 +196,18 @@ export function useLocalReleaseForm({
 		if (badPosition === id) setBadPosition(undefined);
 	}
 
+	function changeSourceArtist(
+		position: LocalReleaseTrackInput,
+		key: string,
+		name: string,
+	) {
+		change(position.id, {
+			sourceArtists: position.sourceArtists.map((row) =>
+				row.key === key ? { ...row, name } : row,
+			),
+		});
+	}
+
 	function move(index: number, target: number) {
 		if (target < 0 || target >= positions.length) return;
 		setPositions((current) => {
@@ -185,15 +223,14 @@ export function useLocalReleaseForm({
 			? initial.secondaryTypes.join(", ")
 			: (initial.secondaryTypes ?? "");
 		const initialEdition = initial.editionDetails ?? {};
-		const positionSignature = (position: LocalReleaseTrackInput) =>
-			[
-				position.id,
-				position.recordingId,
-				position.titleOverride,
-				position.sourceArtist,
-				position.durationInput,
-				position.durationOverrideMs ?? "",
-			].join("|");
+		const positionSignature = (position: LocalReleaseTrack) => [
+			position.id,
+			position.recordingId,
+			position.titleOverride,
+			position.sourceArtists ?? [],
+			position.durationInput,
+			position.durationOverrideMs ?? "",
+		];
 		const genreSignature = (items: readonly LocalReleaseGenre[]) =>
 			items
 				.map((item) => `${item.id}\u0000${item.name}\u0000${item.source_name}`)
@@ -217,8 +254,12 @@ export function useLocalReleaseForm({
 				disambiguation !== (initialEdition.disambiguation ?? "") ||
 				JSON.stringify(artistIds) !== JSON.stringify(initial.artistIds ?? []) ||
 				genreSignature(genres) !== genreSignature(initial.genres ?? []) ||
-				JSON.stringify(positions.map(positionSignature)) !==
-					JSON.stringify(initialTracks(initial.tracks).map(positionSignature)),
+				JSON.stringify(
+					positions.map((position) => positionSignature(trackValues(position))),
+				) !==
+					JSON.stringify(
+						initialTracks(initial.tracks, fromGroup).map(positionSignature),
+					),
 		);
 	}
 
@@ -229,7 +270,8 @@ export function useLocalReleaseForm({
 			releaseUncertain
 		)
 			return;
-		if (!title.trim()) return;
+		if (!title.trim() || (fromGroup && (!artist.trim() || !positions.length)))
+			return;
 		const date = releaseDate.trim();
 		if (date && !validLocalReleaseDate(date)) {
 			setEditionDateIssue(true);
@@ -268,7 +310,8 @@ export function useLocalReleaseForm({
 					? editionDetails
 					: undefined,
 				genres,
-				tracks: positions.map(({ durationInput, ...position }) => {
+				tracks: positions.map((input) => {
+					const { durationInput, ...position } = trackValues(input);
 					const originalDuration = position.durationOverrideMs;
 					return {
 						...position,
@@ -281,11 +324,14 @@ export function useLocalReleaseForm({
 				}),
 			});
 		} catch (error) {
-			if (isOutcomeUncertain(error)) setReleaseUncertain(true);
-			else
-				setSaveReleaseError(
-					error instanceof GroupRevisionConflict ? "conflict" : "failed",
-				);
+			if (isOutcomeUncertain(error)) {
+				if (fromGroup) setSaveReleaseError("uncertain");
+				else setReleaseUncertain(true);
+			} else if (fromGroup && error instanceof GroupRevisionConflict) {
+				setSaveReleaseError("conflict");
+			} else {
+				setSaveReleaseError("failed");
+			}
 		} finally {
 			savingReleaseRef.current = false;
 			setSavingRelease(false);
@@ -346,6 +392,7 @@ export function useLocalReleaseForm({
 		remember,
 		add,
 		change,
+		changeSourceArtist,
 		move,
 		hasDraft,
 		save,

@@ -88,6 +88,7 @@ export type LocalReleaseEditorProps = {
 	suggestedTitle: string;
 	incomingLabel: string;
 	groupDraft?: LocalReleaseFormInitialValues;
+	retryGroup?: boolean;
 	artists: readonly LocalReleaseArtist[];
 	recordings: readonly LocalReleaseRecording[];
 	checkRelease: (
@@ -115,16 +116,19 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const { locale, incomingLabel, onCancel } = props;
 	const copy = localReleaseMessages[locale];
 	const lookup = useLookup<ReleaseCheckHit>();
-	const [step, setStep] = useState<"check" | "edit">("check");
+	const [step, setStep] = useState<"check" | "edit">(
+		props.retryGroup ? "edit" : "check",
+	);
 	const [query, setQuery] = useState<{ artist: string; title: string }>();
 	const [editionToUse, setEditionToUse] = useState<string>();
 	const heading = useRef<HTMLHeadingElement>(null);
 	const form = useLocalReleaseForm({
 		fromGroup: Boolean(props.groupDraft),
+		retryGroup: props.retryGroup,
 		initialValues: {
-			...props.groupDraft,
 			artist: props.suggestedArtist,
 			title: props.suggestedTitle,
+			...props.groupDraft,
 		},
 		onSave: props.onSave,
 	});
@@ -144,7 +148,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						tabIndex={-1}
 						className="my-1 text-[26px]/[1.2] font-semibold tracking-[-.02em]"
 					>
-						{copy.title}
+						{props.groupDraft ? copy.title : copy.standaloneTitle}
 					</h1>
 				</header>
 				{step === "check" ? (

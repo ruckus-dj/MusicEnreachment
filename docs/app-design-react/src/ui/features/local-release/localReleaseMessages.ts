@@ -1,14 +1,18 @@
 export const localReleaseMessages = {
 	en: {
+		groupNotReady: "The group or its files are not ready for creation yet.",
 		locale: "en",
 		tagFallback: "Clear the title or duration to use the source file’s values.",
 		createAndMatch: "Create release and pin Local",
 		groupHelp:
-			"Each file follows its position when reordered. Saving confirms the match manually and pins Local for the album. Audio is not published.",
+			"Each file follows its position when reordered. Saving confirms the match manually and pins Local for the album.",
 		conflict:
-			"The group revision changed. Files are unchanged. Review the draft and retry against the updated revision.",
+			"The group changed. Review the current files and revision before retrying.",
+		groupUncertain:
+			"The result is unknown. Retry with the original values to recover the result without creating a duplicate.",
 		retry: "Retry creation",
 		title: "Create a local release from this group",
+		standaloneTitle: "Create your own release",
 		from: "Incoming group",
 		checkStep: "1. Check existing editions",
 		editStep: "2. Assemble the release",
@@ -80,9 +84,11 @@ export const localReleaseMessages = {
 		savedHelp: "These recordings persist even if you cancel the release.",
 		details: "More details",
 		edition: "Edition title",
-		editionHelp: "Leave the edition title empty to use the release title.",
+		editionTitleHelp: "Leave the edition title empty to use the release title.",
 		groupEditionHelp:
 			"Review the edition details filled in from the files’ tags. You can edit or clear them.",
+		editionHelp:
+			"Optional edition values are never filled in automatically. Leave the edition title empty to use the release title.",
 		type: "Primary type",
 		secondaryTypesCommaSeparated: "Secondary types · comma-separated",
 		language: "Language",
@@ -117,16 +123,20 @@ export const localReleaseMessages = {
 		discard: "Discard release",
 	},
 	ru: {
+		groupNotReady: "Группа или её файлы ещё не готовы к созданию релиза.",
 		locale: "ru",
 		tagFallback:
 			"Если очистить название или длительность, используем данные исходного файла.",
 		createAndMatch: "Создать релиз и закрепить Local",
 		groupHelp:
-			"При перестановке файл перемещается вместе с позицией. Сохранение подтвердит сопоставление вручную и закрепит Local для альбома. Аудио не публикуется.",
+			"При перестановке файл перемещается вместе с позицией. Сохранение подтвердит сопоставление вручную и закрепит Local для альбома.",
 		conflict:
-			"Ревизия группы изменилась. Файлы остались прежними. Проверьте черновик и повторите создание для новой ревизии.",
+			"Группа изменилась. Перед повтором проверьте актуальные файлы и ревизию группы.",
+		groupUncertain:
+			"Результат неизвестен. Повторите создание с прежними значениями, чтобы получить результат без дубликата.",
 		retry: "Повторить создание",
 		title: "Создать локальный релиз из группы",
+		standaloneTitle: "Создать свой релиз",
 		from: "Входящая группа",
 		checkStep: "1. Проверить существующие издания",
 		editStep: "2. Собрать релиз",
@@ -199,10 +209,12 @@ export const localReleaseMessages = {
 		savedHelp: "Эти композиции останутся в каталоге, даже если отменить релиз.",
 		details: "Подробнее",
 		edition: "Название издания",
-		editionHelp:
+		editionTitleHelp:
 			"Оставьте название издания пустым, чтобы использовать название релиза.",
 		groupEditionHelp:
 			"Проверьте данные издания из тегов файлов. Их можно исправить или удалить.",
+		editionHelp:
+			"Необязательные поля издания не заполняются автоматически. Оставьте название издания пустым, чтобы использовать название релиза.",
 		type: "Основной тип",
 		secondaryTypesCommaSeparated: "Дополнительные типы · через запятую",
 		language: "Язык",

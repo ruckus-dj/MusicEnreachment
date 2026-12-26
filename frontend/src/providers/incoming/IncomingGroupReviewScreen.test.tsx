@@ -10,7 +10,10 @@ import {
 } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getGetIncomingGroupMatchingQueryKey } from "../../api/generated/client";
+import {
+  getGetIncomingGroupMatchingQueryKey,
+  getGetIncomingGroupsQueryKey,
+} from "../../api/generated/client";
 import type {
   IncomingGroupsBody,
   LibraryFirstPublicationPreviewResponse,
@@ -32,6 +35,7 @@ import {
   incomingGroupsListHref,
   parseIncomingGroupsRoute,
 } from "../../ui/features/incoming/incomingGroupsRoute";
+import * as localReleaseLookups from "../local-release/localReleaseLookups";
 import {
   nextIncomingConfirmOrder,
   saveIncomingConfirmReceipt,
@@ -287,6 +291,7 @@ function setup(
           {
             localReleaseId: initialRoute.localReleaseId,
             prepareReleaseId: initialRoute.prepareReleaseId,
+            creatingLocalRelease: initialRoute.creatingLocalRelease,
           },
         );
   server.use(
@@ -715,6 +720,13 @@ it("mounts the Local creation editor only on its route and preserves the matchin
   const [file] = fixture.files ?? [];
   const [group] = fixture.groups ?? [];
   if (!file || !group) throw new Error("Missing group fixture");
+  const create = vi.fn();
+  server.use(
+    http.post(`/api/incoming-groups/${ids.group}/matching/local/create`, () => {
+      create();
+      return HttpResponse.error();
+    }),
+  );
   setup(
     review(),
     "ru",
@@ -738,15 +750,21 @@ it("mounts the Local creation editor only on its route and preserves the matchin
   );
   await findPositions();
   expect(
-    screen.queryByRole("heading", { name: "Создать свой релиз" }),
+    screen.queryByRole("heading", {
+      name: "Создать локальный релиз из группы",
+    }),
   ).not.toBeInTheDocument();
   assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
 
   fireEvent.click(
-    editionSearch().getByRole("link", { name: "Создать свой релиз" }),
+    editionSearch().getByRole("link", {
+      name: "Создать локальный релиз из группы",
+    }),
   );
   expect(
-    await screen.findByRole("heading", { name: "Создать свой релиз" }),
+    await screen.findByRole("heading", {
+      name: "Создать локальный релиз из группы",
+    }),
   ).toHaveFocus();
   expect(screen.getByLabelText("Исполнитель")).toHaveValue("Readable artist");
   expect(screen.getByLabelText("Название релиза")).toHaveValue(
@@ -756,11 +774,110 @@ it("mounts the Local creation editor only on its route and preserves the matchin
     screen.queryByRole("region", { name: /Сопоставление/ }),
   ).not.toBeInTheDocument();
 
+  fireEvent.change(screen.getByLabelText("Название релиза"), {
+    target: { value: "Discarded" },
+  });
   fireEvent.click(screen.getByRole("button", { name: "Отмена" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Отменить релиз" }),
+  );
   await openMatching();
+  expect(create).not.toHaveBeenCalled();
   const backToTracks = screen.queryByRole("button", { name: "К трекам" });
   if (backToTracks) fireEvent.click(backToTracks);
   expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Открытие");
+});
+
+it("retries a direct Local creation after the group disappears and returns to the list", async () => {
+  vi.spyOn(localReleaseLookups, "checkLocalReleaseEditions").mockResolvedValue(
+    [],
+  );
+  const posts: { path: string; body: unknown }[] = [];
+  server.use(
+    http.post("/api/*", async ({ request }) => {
+      posts.push({
+        path: new URL(request.url).pathname,
+        body: await request.json(),
+      });
+      return posts.length === 1
+        ? HttpResponse.error()
+        : HttpResponse.json({ provider_release_id: ids.releaseOne });
+    }),
+  );
+  const client = setup(
+    review({ authority_revision: 7 }),
+    "ru",
+    undefined,
+    false,
+    { view: "matching", groupId: ids.group, creatingLocalRelease: true },
+  );
+  const creationHref = window.location.hash;
+  fireEvent.change(await screen.findByLabelText("Исполнитель"), {
+    target: { value: "Duo" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Проверить издания" }));
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Нет подходящего — продолжить" }),
+  );
+  const create = { name: "Создать релиз и закрепить Local" };
+  await screen.findByRole("button", create);
+  const queryKey = getGetIncomingGroupMatchingQueryKey(ids.group);
+  server.use(
+    http.get(
+      "/api/incoming-groups/:groupId/matching",
+      () => HttpResponse.error(),
+      { once: true },
+    ),
+  );
+  async function refreshReview() {
+    await act(async () => {
+      await client.refetchQueries({ queryKey });
+      // Flush the batched query observer notification before submitting.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+  }
+  await refreshReview();
+  fireEvent.click(screen.getByRole("button", create));
+  await screen.findByText(/Группа изменилась/);
+  expect(posts).toHaveLength(0);
+  await refreshReview();
+  const retry = { name: "Повторить создание" };
+  fireEvent.click(screen.getByRole("button", retry));
+  await screen.findByText(
+    "Результат неизвестен. Повторите создание с прежними значениями, чтобы получить результат без дубликата.",
+  );
+  expect(posts).toMatchObject([
+    {
+      path: `/api/incoming-groups/${ids.group}/matching/local/create`,
+      body: {
+        expected_authority_revision: 7,
+        expected_group_revision: "group-revision",
+        request_id: expect.any(String),
+        artist: "Duo",
+        tracks: [
+          { file_member_id: ids.memberOne },
+          { file_member_id: ids.memberTwo },
+        ],
+      },
+    },
+  ]);
+
+  window.location.hash = incomingGroupsListHref();
+  await screen.findByRole("region", { name: "Разбор входящих групп" });
+  server.use(
+    http.get("/api/incoming-groups", () =>
+      HttpResponse.json({ epoch: 2, revision: "next", groups: [], files: [] }),
+    ),
+  );
+  await act(async () => {
+    await client.refetchQueries({ queryKey: getGetIncomingGroupsQueryKey() });
+  });
+  await screen.findByText("Входящих групп пока нет.");
+  window.location.hash = creationHref;
+  fireEvent.click(await screen.findByRole("button", retry));
+  await screen.findByText("Входящих групп пока нет.");
+  expect(window.location.hash).toBe(incomingGroupsListHref());
+  expect(posts).toStrictEqual([posts[0], posts[0]]);
 });
 
 it("does not refetch a closed group's review after returning to the list", async () => {

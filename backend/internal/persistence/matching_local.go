@@ -128,7 +128,28 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 	if groupID == uuid.Nil || err != nil {
 		return result, errors.New("local matching intent is invalid")
 	}
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	intentHash, err := matchingLocalReceiptIntentHash(groupID, intent, previewDigest)
+	if err != nil {
+		return result, err
+	}
+	return repository.confirmMatchingLocal(ctx, groupID, requestID, intentHash, func(ctx context.Context, tx bun.Tx) (MatchingLocalPreview, error) {
+		preview, err := previewMatchingLocalTx(ctx, tx, groupID, intent, true)
+		if err == nil && preview.PreviewDigest != previewDigest {
+			return preview, ErrIncomingMatchConflict
+		}
+		return preview, err
+	}, nil)
+}
+
+// Both Local commands share the request namespace. Only a fresh request may
+// build the locked preview, which can itself create new catalog identities.
+func (repository *IncomingMatchCandidateRepository) confirmMatchingLocal(
+	ctx context.Context, groupID, requestID uuid.UUID, intentHash string,
+	prepare func(context.Context, bun.Tx) (MatchingLocalPreview, error),
+	afterManual func(context.Context, bun.Tx, uuid.UUID, uuid.UUID) error,
+) (MatchingLocalPreview, error) {
+	var result MatchingLocalPreview
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("confirm local matching: lock output admission gate: %w", err)
 		}
@@ -138,15 +159,11 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, "local-matching-request:"+requestID.String()); err != nil {
 			return err
 		}
-		intentHash, err := matchingLocalReceiptIntentHash(groupID, intent, previewDigest)
-		if err != nil {
-			return err
-		}
 		var receipt struct {
 			IntentHash string `bun:"intent_hash"`
 			Response   []byte `bun:"response"`
 		}
-		err = tx.NewRaw(`SELECT intent_hash,response FROM local_matching_receipt WHERE request_id=?`, requestID).Scan(ctx, &receipt)
+		err := tx.NewRaw(`SELECT intent_hash,response FROM local_matching_receipt WHERE request_id=?`, requestID).Scan(ctx, &receipt)
 		if err == nil {
 			if receipt.IntentHash != intentHash {
 				return ErrIncomingMatchConflict
@@ -156,13 +173,11 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("confirm local matching: read receipt: %w", err)
 		}
-		result, err = previewMatchingLocalTx(ctx, tx, groupID, intent, true)
+		result, err = prepare(ctx, tx)
 		if err != nil {
 			return err
 		}
-		if result.PreviewDigest != previewDigest {
-			return ErrIncomingMatchConflict
-		}
+		intent := MatchingLocalIntent{ProviderReleaseID: result.ProviderReleaseID, Assignments: result.Assignments}
 		bindings := make(matchingBindingChanges)
 		localReleaseID, err := materializeMatchingLocalRelease(ctx, tx, result, intent, materializationAuthority{method: "manual", bindings: bindings}, nil)
 		if err != nil {
@@ -182,6 +197,11 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 			return err
 		}
 		result.AuthorityRevision = authorityRevision
+		if afterManual != nil {
+			if err := afterManual(ctx, tx, localReleaseID, result.ProviderReleaseID); err != nil {
+				return err
+			}
+		}
 		positions, err := matchingLocalPublicationPositions(ctx, tx, localReleaseID, intent)
 		if err != nil {
 			return err
@@ -200,7 +220,7 @@ func (repository *IncomingMatchCandidateRepository) ConfirmMatchingLocal(ctx con
 		if err != nil {
 			return err
 		}
-		if _, err := tx.NewRaw(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?, ?,?::jsonb)`, requestID, groupID, intentHash, previewDigest, string(encoded)).Exec(ctx); err != nil {
+		if _, err := tx.NewRaw(`INSERT INTO local_matching_receipt(request_id,group_id,intent_hash,preview_digest,response) VALUES (?,?,?, ?,?::jsonb)`, requestID, groupID, intentHash, result.PreviewDigest, string(encoded)).Exec(ctx); err != nil {
 			return fmt.Errorf("confirm local matching: write receipt: %w", err)
 		}
 		return repository.requestManualAutoAlbumPublication(ctx, tx, publicationManualConfirmation{

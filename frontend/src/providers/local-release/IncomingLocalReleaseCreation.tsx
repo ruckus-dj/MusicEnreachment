@@ -1,58 +1,19 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import {
-  createLocalProviderArtist,
-  createLocalProviderRecording,
-  createLocalProviderRelease,
-  listLocalProviderArtists,
+  createIncomingGroupLocalRelease,
+  getGetIncomingGroupMatchingQueryKey,
+  getGetIncomingGroupsQueryKey,
 } from "../../api/generated/client";
-import type {
-  IncomingFileResponse,
-  IncomingGroupResponse,
-  LocalProviderWrite,
-} from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
-import type { IncomingCreationEditorModel } from "../../ui/features/incoming/IncomingCreationOutlet";
+import type { IncomingCreationEditorData } from "../../ui/features/incoming/IncomingCreationOutlet";
 import type { LocalReleaseGenreCatalogModel } from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
-import {
-  checkLocalReleaseEditions,
-  findLocalReleaseArtists,
-  findLocalReleaseRecordings,
-  formProviderRecord,
-} from "./localReleaseLookups";
-import {
-  catalogCreateIdentity,
-  writeCatalogRecord,
-} from "./localReleaseWrites";
+import type {
+  createGroupReleaseOwner,
+  prepareGroupRelease,
+} from "./createGroupRelease";
+import { checkLocalReleaseEditions } from "./localReleaseLookups";
 import { useProviderGenreCatalog } from "./ProviderCatalogGenreField";
-
-function tagValues(
-  tags: IncomingFileResponse["tags"] | undefined,
-  key: string,
-) {
-  const entries = Object.entries(tags ?? {}).filter(
-    ([tag]) => tag.trim().toUpperCase().replace(/[ _]/g, "") === key,
-  );
-  if (entries.length) return entries.flatMap(([, values]) => values ?? []);
-}
-
-function uniqueTag(files: readonly IncomingFileResponse[], key: string) {
-  const distinct = new Map<string, string>();
-  for (const file of files) {
-    const values =
-      tagValues(file.display_tags, key) ?? tagValues(file.tags, key);
-    for (const raw of values ?? []) {
-      const value = raw.trim();
-      if (value) distinct.set(value.normalize("NFC").toLowerCase(), value);
-    }
-  }
-  if (!distinct.size) return undefined;
-  return distinct.size === 1 ? distinct.values().next().value : "";
-}
-
-const options = (signal?: AbortSignal): RequestInit => ({
-  cache: "no-store",
-  signal,
-});
 
 function useLiveLocalReleaseGenreCatalog(): LocalReleaseGenreCatalogModel {
   const { locale } = useI18n();
@@ -60,139 +21,103 @@ function useLiveLocalReleaseGenreCatalog(): LocalReleaseGenreCatalogModel {
   return { catalog };
 }
 
-export function useIncomingLocalReleaseCreation({
-  group,
-  files,
+type Owner = ReturnType<typeof createGroupReleaseOwner>;
+type Prepared = ReturnType<typeof prepareGroupRelease>;
+
+function catalogUnavailable(): never {
+  throw new Error("Group tracks come from incoming files");
+}
+
+export function useIncomingCreationEditorData({
+  owner,
+  current,
+  stale,
+  recovery,
   label,
-  onCancel,
-  onSelect,
 }: {
-  group: IncomingGroupResponse;
-  files: readonly IncomingFileResponse[];
+  owner: Owner;
+  current?: Prepared;
+  stale: boolean;
+  recovery: ReturnType<Owner["recover"]>;
   label: string;
-  onCancel: () => void;
-  onSelect: (id: string, kind: "local" | "musicbrainz") => void;
-}): IncomingCreationEditorModel {
-  const { locale } = useI18n();
-  const [artists, setArtists] = useState<
-    ReturnType<typeof formProviderRecord>[]
-  >([]);
-  const [localEditions, setLocalEditions] = useState<ReadonlySet<string>>(
-    new Set(),
-  );
-  // A track artist can seed a single-file search, not an entire compilation.
-  const suggestedArtist =
-    uniqueTag(files, "ALBUMARTIST") ??
-    (files.length === 1 ? uniqueTag(files, "ARTIST") : undefined) ??
-    "";
+}): IncomingCreationEditorData {
+  const queryClient = useQueryClient();
+  const [session] = useState(() => {
+    const prepared = recovery?.prepared ?? current;
+    if (!prepared) throw new Error("Missing incoming group");
+    const draft = recovery?.draft;
+    return {
+      prepared,
+      save: owner.command(prepared),
+      retry: Boolean(draft),
+      initial: draft
+        ? {
+            ...draft,
+            artist: draft.groupArtist,
+            title: draft.release_group_title,
+            edition:
+              draft.title === draft.release_group_title ? "" : draft.title,
+            editionDetails: draft.edition,
+          }
+        : prepared.initial,
+    };
+  });
+  const { groupId, groupRevision, suggested } = session.prepared;
+  const [localEditions, setLocalEditions] = useState(new Set<string>());
 
   return {
-    locale,
-    incomingLabel: label,
-    suggestedArtist,
-    suggestedTitle: uniqueTag(files, "ALBUM") ?? "",
-    artists,
-    recordings: [],
-    checkRelease: async (artist, title, signal) => {
-      const [editions, artistPage] = await Promise.all([
-        checkLocalReleaseEditions(
-          group.id,
-          group.revision,
+    editor: {
+      incomingLabel: label,
+      suggestedArtist: suggested.artist,
+      suggestedTitle: suggested.title,
+      groupDraft: session.initial,
+      retryGroup: session.retry,
+      artists: [],
+      recordings: [],
+      checkRelease: async (artist, title, signal) => {
+        const editions = await checkLocalReleaseEditions(
+          groupId,
+          current?.groupRevision ?? groupRevision,
           artist,
           title,
           signal,
-        ),
-        listLocalProviderArtists(
-          { provider: artist ? "all" : "local", q: artist, limit: 50 },
-          options(signal),
-        ),
-      ]);
-      signal?.throwIfAborted();
-      if (artistPage.status !== 200) throw new Error("artist lookup failed");
-      setArtists((current) => [
-        ...new Map(
-          [
-            ...current,
-            ...(artistPage.data.items ?? []).map(formProviderRecord),
-          ].map((item) => [item.id, item] as const),
-        ).values(),
-      ]);
-      setLocalEditions(
-        new Set(
-          editions
-            .filter((hit) => hit.provider === "Local")
-            .map((hit) => hit.id),
-        ),
-      );
-      return editions;
+        );
+        signal?.throwIfAborted();
+        setLocalEditions(
+          new Set(
+            editions
+              .filter((hit) => hit.provider === "Local")
+              .map((hit) => hit.id),
+          ),
+        );
+        return editions;
+      },
+      findRecordings: catalogUnavailable,
+      findArtists: catalogUnavailable,
+      saveArtist: catalogUnavailable,
+      saveRecording: catalogUnavailable,
+      useGenreCatalog: useLiveLocalReleaseGenreCatalog,
     },
-    findRecordings: findLocalReleaseRecordings,
-    findArtists: findLocalReleaseArtists,
-    useGenreCatalog: useLiveLocalReleaseGenreCatalog,
-    saveArtist: async (data) => {
-      const artist = formProviderRecord(
-        await writeCatalogRecord(
-          catalogCreateIdentity("artist", data.name),
-          () => createLocalProviderArtist(data),
-        ),
-      );
-      setArtists((current) => [...current, artist]);
-      return artist;
-    },
-    saveRecording: async (data) => {
-      return formProviderRecord(
-        await writeCatalogRecord(
-          catalogCreateIdentity("recording", data.title),
-          () =>
-            createLocalProviderRecording({
-              title: data.title,
-              duration_ms: data.duration_ms,
-              credits: data.credits?.map((credit) => ({
-                artist_id: credit.artistId,
-                credit_name: credit.creditName,
-                join_phrase: credit.joinPhrase,
-              })),
-            }),
-        ),
-      );
-    },
-    onUseRelease: (id) =>
-      onSelect(id, localEditions.has(id) ? "local" : "musicbrainz"),
-    onSave: async (record) => {
-      const body: LocalProviderWrite = {
-        title: record.title,
-        release_group_title: record.release_group_title,
-        credits: record.artistIds.map((id, index) => {
-          const artist = artists.find((item) => item.id === id);
-          if (!artist?.name) throw new Error("selected artist not found");
-          return {
-            artist_id: id,
-            credit_name: artist.name,
-            join_phrase: index + 1 < record.artistIds.length ? ", " : "",
-          };
-        }),
-        tracks: record.tracks.map((position) => ({
-          id: position.id,
-          recording_id: position.recordingId,
-          title_override: position.titleOverride || undefined,
-          duration_override_ms:
-            typeof position.durationOverrideMs === "number"
-              ? position.durationOverrideMs
-              : undefined,
-        })),
-        release_group_primary_type: record.primaryType,
-        release_group_secondary_types: record.secondaryTypes,
-        language: record.language,
-        script: record.script,
-        genres: record.genres,
-        edition: record.edition,
-      };
-      const result = await writeCatalogRecord(
-        catalogCreateIdentity("release", record.release_group_title),
-        () => createLocalProviderRelease(body),
-      );
-      onSelect(result.id, "local");
-    },
-    onCancel,
+    useRelease: (id) => ({
+      kind: localEditions.has(id) ? "local" : "prepare",
+      id,
+    }),
+    saveRelease: (draft) =>
+      session.save(draft, stale ? undefined : current, async (body) => {
+        const result = await createIncomingGroupLocalRelease(groupId, body);
+        if (result.status === 422) return { kind: "rejected" };
+        if (result.status !== 200 && result.status !== 409)
+          throw new Error("Unknown Local release outcome");
+
+        // The group count shares the list key prefix.
+        void queryClient.invalidateQueries({
+          queryKey: getGetIncomingGroupsQueryKey(),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: getGetIncomingGroupMatchingQueryKey(groupId),
+        });
+        if (result.status === 409) return { kind: "conflict" };
+        return { kind: "accepted", releaseId: result.data.provider_release_id };
+      }),
   };
 }

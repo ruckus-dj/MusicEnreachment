@@ -26,7 +26,10 @@ import {
 	secondary,
 	useLookup,
 } from "./localReleaseUi";
-import { useLocalReleaseForm } from "./useLocalReleaseForm";
+import {
+	type LocalReleaseFormInitialValues,
+	useLocalReleaseForm,
+} from "./useLocalReleaseForm";
 
 export type ReleaseCheckHit = {
 	id: string;
@@ -41,6 +44,8 @@ export type LocalReleaseEditorProps = {
 	suggestedArtist: string;
 	suggestedTitle: string;
 	incomingLabel: string;
+	groupDraft?: LocalReleaseFormInitialValues;
+	retryGroup?: boolean;
 	artists: readonly LocalReleaseArtist[];
 	recordings: readonly LocalReleaseRecording[];
 	checkRelease: (
@@ -68,14 +73,19 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const { locale, incomingLabel, onCancel } = props;
 	const copy = localReleaseMessages[locale];
 	const lookup = useLookup<ReleaseCheckHit>();
-	const [step, setStep] = useState<"check" | "edit">("check");
+	const [step, setStep] = useState<"check" | "edit">(
+		props.retryGroup ? "edit" : "check",
+	);
 	const [returningToCheck, setReturningToCheck] = useState(false);
 	const [editionToUse, setEditionToUse] = useState<string>();
 	const heading = useRef<HTMLHeadingElement>(null);
 	const form = useLocalReleaseForm({
+		fromGroup: Boolean(props.groupDraft),
+		retryGroup: props.retryGroup,
 		initialValues: {
 			artist: props.suggestedArtist,
 			title: props.suggestedTitle,
+			...props.groupDraft,
 		},
 		onSave: props.onSave,
 	});
@@ -93,7 +103,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						tabIndex={-1}
 						className="my-1 text-[26px]/[1.2] font-semibold tracking-[-.02em]"
 					>
-						{copy.title}
+						{props.groupDraft ? copy.title : copy.standaloneTitle}
 					</h1>
 				</header>
 				{step === "check" ? (
@@ -212,7 +222,8 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 							locale={locale}
 							form={form}
 							heading={copy.editStep}
-							titleReadOnly
+							titleReadOnly={!props.groupDraft}
+							fromGroup={Boolean(props.groupDraft)}
 							onRecheck={() => {
 								setReturningToCheck(true);
 								setStep("check");

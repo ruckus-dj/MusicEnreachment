@@ -35,7 +35,7 @@ function IncomingCreationFallbackView({
 }
 
 /** Canonical Local release editor data, as the creation slot expects it. */
-export type IncomingCreationEditorModel = LocalReleaseEditorProps;
+type IncomingCreationEditorModel = LocalReleaseEditorProps;
 
 /**
  * A typed creation fallback: the selected group or its files are not ready, so
@@ -230,7 +230,12 @@ function CreationRouteEditor({
       onSave={(draft) =>
         navigateWhenCurrent(
           () => saveRelease(draft),
-          () => incomingGroupsListHref(),
+          (id) =>
+            editor.groupDraft
+              ? incomingGroupsListHref()
+              : incomingGroupMatchingHref(groupId, undefined, {
+                  localReleaseId: id,
+                }),
         )
       }
       onCancel={() => navigateHash(returnHref(route), true)}
