@@ -85,10 +85,57 @@ func TestCatalogEntityWorkerReplacesLegacyCachePostgreSQL(t *testing.T) {
 			if err != nil || !ready || calls.Load() != 1 {
 				t.Fatalf("ready=%v calls=%d err=%v", ready, calls.Load(), err)
 			}
+			if kind == "release" {
+				// Corrupt only the synthetic row. Even a matching wire response
+				// must not certify missing evidence or start a retry loop.
+				var fields, evidence string
+				if err := db.NewRaw(`SELECT fields::text,field_evidence::text FROM provider_source_entity
+					WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, id).Scan(ctx, &fields, &evidence); err != nil {
+					t.Fatal(err)
+				}
+				set := func(change string, params ...any) {
+					t.Helper()
+					if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET `+change+`
+						FROM (SELECT ?::jsonb AS f,?::jsonb AS e) original
+						WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+						append(params, fields, evidence, source.ID, id)...); err != nil {
+						t.Fatal(err)
+					}
+				}
+				assertMissing := func(change string) {
+					t.Helper()
+					if ready, err := cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, id); err != nil || ready {
+						t.Fatalf("%s: ready=%v err=%v", change, ready, err)
+					}
+				}
+				for _, marker := range []string{`null`, `[]`, `{"authority":"3","fetch_order":1}`, `{"authority":2,"fetch_order":1}`,
+					`{"authority":3,"fetch_order":"1"}`, `{"authority":3,"fetch_order":0}`, `{"authority":3,"fetch_order":9223372036854775808}`} {
+					set("field_evidence=jsonb_build_object('__tracks', ?::jsonb, 'media', ?::jsonb, 'normalized_tracks', ?::jsonb)", marker, marker, marker)
+					assertMissing(marker)
+				}
+				for _, change := range []string{
+					"fields=f-'media',field_evidence=e",
+					"fields=f-'normalized_tracks'",
+					`fields=f || '{"normalized_tracks":null}'`,
+					`fields=f || '{"normalized_tracks":{}}'`,
+					`fields=f,field_evidence=e || '{"media":null}'`,
+					`field_evidence=e || '{"normalized_tracks":{"authority":3,"fetch_order":0}}'`,
+					"field_evidence=e-'__tracks'",
+				} {
+					set(change)
+					assertMissing(change)
+				}
+				if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != 2 {
+					t.Fatalf("equal lookup calls=%d err=%v", calls.Load(), err)
+				}
+				assertMissing("equal lookup")
+				set("field_evidence=e")
+			}
+			before := calls.Load()
 			if _, err := db.ExecContext(ctx, `DELETE FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`, source.ID, key); err != nil {
 				t.Fatal(err)
 			}
-			if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != 1 {
+			if err := worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args}); err != nil || calls.Load() != before {
 				t.Fatalf("repeat calls=%d err=%v", calls.Load(), err)
 			}
 			if kind != "recording" {

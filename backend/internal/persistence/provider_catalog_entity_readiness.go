@@ -19,13 +19,27 @@ const directRecordingMarkerSQL = `(
 	AND field_evidence->'__direct_recording_lookup'->'fetch_order' <= '9223372036854775807'::jsonb
 )`
 
+// Only the tracklist and media accepted together by one direct lookup can
+// satisfy release enrichment. Matching separately verifies every position.
+const directReleaseTracksSQL = `complete
+	AND jsonb_typeof(fields->'media')='array'
+	AND jsonb_typeof(fields->'normalized_tracks')='array'
+	AND jsonb_typeof(field_evidence->'__tracks')='object'
+	AND jsonb_typeof(field_evidence#>'{__tracks,authority}')='number'
+	AND field_evidence#>>'{__tracks,authority}'='3'
+	AND jsonb_typeof(field_evidence#>'{__tracks,fetch_order}')='number'
+	AND field_evidence#>>'{__tracks,fetch_order}' ~ '^[1-9][0-9]{0,18}$'
+	AND field_evidence#>'{__tracks,fetch_order}' <= '9223372036854775807'::jsonb
+	AND field_evidence->'media'=field_evidence->'__tracks'
+	AND field_evidence->'normalized_tracks'=field_evidence->'__tracks'`
+
 // catalogEntityReady reads only the directly accepted, versioned projection.
 func catalogEntityReady(ctx context.Context, db bun.IDB, sourceID uuid.UUID, kind, mbid string) (bool, error) {
 	var ready bool
 	err := db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM provider_source_entity
 		WHERE provider_source_id=? AND entity_kind=? AND provider_key=? AND content_revision>0
-		AND ((entity_kind='release' AND complete AND jsonb_exists(field_evidence, '__tracks'))
+		AND ((entity_kind='release' AND `+directReleaseTracksSQL+`)
 		  OR (entity_kind='recording' AND `+directRecordingMarkerSQL+`))
 	)`, sourceID, kind, mbid).Scan(ctx, &ready)
 	return ready, err

@@ -1935,7 +1935,7 @@ CREATE TABLE public.provider_musicbrainz_enrichment (
     outstanding_deliveries jsonb DEFAULT '{}'::jsonb NOT NULL,
     CONSTRAINT provider_musicbrainz_enrichment_content_revision_check CHECK ((content_revision > 0)),
     CONSTRAINT provider_musicbrainz_enrichment_next_offset_check CHECK ((next_offset >= 0)),
-    CONSTRAINT provider_musicbrainz_enrichment_predecessor_kind_check CHECK ((predecessor_kind = ANY (ARRAY['discography'::text, 'release'::text])))
+    CONSTRAINT provider_musicbrainz_enrichment_predecessor_kind_check CHECK ((predecessor_kind = ANY (ARRAY['discography'::text, 'release_group'::text, 'release'::text])))
 );
 
 

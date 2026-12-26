@@ -19,12 +19,12 @@ const catalogEnrichmentPageSize = 64
 var catalogEnrichmentMBID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 type catalogEnrichmentIntent struct {
-	Kind       string           `bun:"predecessor_kind"`
-	MBID       uuid.UUID        `bun:"predecessor_mbid"`
-	Revision   int64            `bun:"content_revision"`
-	Offset     int              `bun:"next_offset"`
-	Deliveries map[string]int64 `bun:"outstanding_deliveries,type:jsonb"`
-	Settled    bool             `bun:"settled"`
+	Kind       musicBrainzEnrichmentPredecessor `bun:"predecessor_kind"`
+	MBID       uuid.UUID                        `bun:"predecessor_mbid"`
+	Revision   int64                            `bun:"content_revision"`
+	Offset     int                              `bun:"next_offset"`
+	Deliveries map[string]int64                 `bun:"outstanding_deliveries,type:jsonb"`
+	Settled    bool                             `bun:"settled"`
 }
 
 type catalogEnrichmentItem struct {
@@ -43,7 +43,7 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 		limit = catalogEnrichmentPageSize
 	}
 	inserted := 0
-	for _, kind := range []string{"discography", "release"} {
+	for _, kind := range []string{"release", "recording"} {
 		n, err := repository.dispatchMusicBrainzEnrichmentKind(ctx, client, source, kind, limit)
 		if err != nil {
 			return inserted, fmt.Errorf("dispatch MusicBrainz enrichment %s: %w", kind, err)
@@ -54,6 +54,10 @@ func (repository *ProviderCacheRepository) DispatchMusicBrainzEnrichmentPage(ctx
 }
 
 func (repository *ProviderCacheRepository) dispatchMusicBrainzEnrichmentKind(ctx context.Context, client RiverInserter, source ProviderSource, kind string, limit int) (int, error) {
+	predecessors := []musicBrainzEnrichmentPredecessor{musicBrainzEnrichmentRelease}
+	if kind == "release" {
+		predecessors = []musicBrainzEnrichmentPredecessor{musicBrainzEnrichmentDiscography, musicBrainzEnrichmentReleaseGroup}
+	}
 	var inserted int
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
@@ -81,7 +85,7 @@ func (repository *ProviderCacheRepository) dispatchMusicBrainzEnrichmentKind(ctx
 			"musicbrainz-enrichment-budget:"+kind, source.ID.String()); err != nil {
 			return err
 		}
-		n, progressed, capacity, err := dispatchMusicBrainzEnrichmentKind(ctx, tx, client, source, kind, limit)
+		n, progressed, capacity, err := dispatchMusicBrainzEnrichmentKind(ctx, tx, client, source, kind, predecessors, limit)
 		if err != nil {
 			return err
 		}
@@ -89,9 +93,9 @@ func (repository *ProviderCacheRepository) dispatchMusicBrainzEnrichmentKind(ctx
 		if progressed && capacity {
 			var pending bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_musicbrainz_enrichment
-				WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=?
+				WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind IN (?)
 				AND (settled_at IS NULL OR `+catalogEnrichmentRepairNeeded+`))`,
-				source.ID, source.ConfigurationIdentity, kind).Scan(ctx, &pending); err != nil {
+				source.ID, source.ConfigurationIdentity, bun.List(predecessors)).Scan(ctx, &pending); err != nil {
 				return err
 			}
 			if pending {
@@ -116,11 +120,7 @@ const catalogEnrichmentRepairNeeded = `(outstanding_deliveries <> '{}'::jsonb AN
 	WHERE job.id IS NULL OR job.state IN ('completed','cancelled','discarded')
 ))`
 
-func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, predecessorKind string, limit int) (int, bool, bool, error) {
-	entityKind := "release"
-	if predecessorKind == "release" {
-		entityKind = "recording"
-	}
+func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client RiverInserter, source ProviderSource, entityKind string, predecessors []musicBrainzEnrichmentPredecessor, limit int) (int, bool, bool, error) {
 	var active int
 	if err := tx.NewRaw(`SELECT count(*) FROM (SELECT 1 FROM river_job WHERE kind=? AND queue=? AND priority=4
   AND state IN ('available','pending','running','retryable','scheduled') AND args->>'entity_kind'=?
@@ -130,9 +130,9 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	}
 	var intent catalogEnrichmentIntent
 	err := tx.NewRaw(`SELECT predecessor_kind,predecessor_mbid,content_revision,next_offset FROM provider_musicbrainz_enrichment
-  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=?
+  WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind IN (?)
   AND (settled_at IS NULL OR `+catalogEnrichmentRepairNeeded+`)
-  ORDER BY predecessor_mbid LIMIT 1`, source.ID, source.ConfigurationIdentity, predecessorKind).Scan(ctx, &intent)
+  ORDER BY predecessor_mbid,predecessor_kind LIMIT 1`, source.ID, source.ConfigurationIdentity, bun.List(predecessors)).Scan(ctx, &intent)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, active < limit, nil
 	}
@@ -144,12 +144,21 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 	// JSON extraction is index-addressed and at most one page is returned.
 	var length int
 	var valid bool
-	if predecessorKind == "discography" {
+	switch intent.Kind {
+	case musicBrainzEnrichmentDiscography:
 		err = tx.NewRaw(`SELECT CASE WHEN content_revision=? AND last_verified_at IS NOT NULL AND release_hints IS NOT NULL AND jsonb_typeof(release_mbids)='array' THEN jsonb_array_length(release_mbids) ELSE 0 END,
 			COALESCE(content_revision=? AND last_verified_at IS NOT NULL AND release_hints IS NOT NULL AND jsonb_typeof(release_mbids)='array',false)
    FROM provider_artist_discography WHERE provider_source_id=? AND provider_id=? AND configuration_identity=? AND artist_mbid=? FOR SHARE`,
 			intent.Revision, intent.Revision, source.ID, source.ProviderID, source.ConfigurationIdentity, intent.MBID).Scan(ctx, &length, &valid)
-	} else {
+	case musicBrainzEnrichmentReleaseGroup:
+		err = tx.NewRaw(compilationGroupsSQL+`
+			SELECT jsonb_array_length(l.pending_release_mbids),l.pending_release_mbids <> '[]'::jsonb
+			FROM provider_release_group_list l
+			JOIN compilation_groups g ON g.source_id=l.provider_source_id AND g.configuration_identity=l.configuration_identity
+				AND g.group_mbid=l.group_mbid::text
+			WHERE l.group_mbid=? AND l.content_revision=? AND l.last_verified_at IS NOT NULL FOR SHARE OF l`,
+			source.ID, source.ConfigurationIdentity, intent.MBID, intent.Revision).Scan(ctx, &length, &valid)
+	case musicBrainzEnrichmentRelease:
 		err = tx.NewRaw(`SELECT CASE WHEN complete AND content_revision=? AND field_evidence->'__tracks'->>'authority'='3'
    AND field_evidence->'normalized_tracks'=field_evidence->'__tracks' AND jsonb_typeof(fields->'normalized_tracks')='array'
    THEN jsonb_array_length(fields->'normalized_tracks') ELSE 0 END,
@@ -187,13 +196,18 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 		return 0, false, false, err
 	}
 	var items []catalogEnrichmentItem
-	if current.Settled {
+	switch {
+	case current.Settled:
 		// Only the delivery ledger is outstanding, not the discovery cursor.
-	} else if predecessorKind == "discography" {
+	case intent.Kind == musicBrainzEnrichmentDiscography:
 		err = tx.NewRaw(`SELECT n AS item_offset, COALESCE(d.release_mbids->>n,'') AS item_key FROM provider_artist_discography d
    CROSS JOIN LATERAL generate_series(?,LEAST(? - 1, ? + ? - 1)) n
    WHERE d.provider_source_id=? AND d.configuration_identity=? AND d.artist_mbid=? ORDER BY n`, intent.Offset, length, intent.Offset, catalogEnrichmentPageSize, source.ID, source.ConfigurationIdentity, intent.MBID).Scan(ctx, &items)
-	} else {
+	case intent.Kind == musicBrainzEnrichmentReleaseGroup:
+		err = tx.NewRaw(`SELECT n AS item_offset, COALESCE(l.pending_release_mbids->>n,'') AS item_key FROM provider_release_group_list l
+   CROSS JOIN LATERAL generate_series(?,LEAST(? - 1, ? + ? - 1)) n
+   WHERE l.provider_source_id=? AND l.configuration_identity=? AND l.group_mbid=? ORDER BY n`, intent.Offset, length, intent.Offset, catalogEnrichmentPageSize, source.ID, source.ConfigurationIdentity, intent.MBID).Scan(ctx, &items)
+	case intent.Kind == musicBrainzEnrichmentRelease:
 		err = tx.NewRaw(`SELECT n AS item_offset, COALESCE(e.fields->'normalized_tracks'->n->>'recording_provider_key','') AS item_key FROM provider_source_entity e
    CROSS JOIN LATERAL generate_series(?,LEAST(? - 1, ? + ? - 1)) n
    WHERE e.provider_source_id=? AND e.entity_kind='release' AND e.provider_key=? ORDER BY n`, intent.Offset, length, intent.Offset, catalogEnrichmentPageSize, source.ID, intent.MBID.String()).Scan(ctx, &items)

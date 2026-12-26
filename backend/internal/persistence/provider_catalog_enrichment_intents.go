@@ -13,8 +13,9 @@ const MusicBrainzEnrichmentWakeChannel = "melotrove_musicbrainz_enrichment"
 type musicBrainzEnrichmentPredecessor string
 
 const (
-	musicBrainzEnrichmentDiscography musicBrainzEnrichmentPredecessor = "discography"
-	musicBrainzEnrichmentRelease     musicBrainzEnrichmentPredecessor = "release"
+	musicBrainzEnrichmentDiscography  musicBrainzEnrichmentPredecessor = "discography"
+	musicBrainzEnrichmentReleaseGroup musicBrainzEnrichmentPredecessor = "release_group"
+	musicBrainzEnrichmentRelease      musicBrainzEnrichmentPredecessor = "release"
 )
 
 // recordMusicBrainzEnrichmentIntentTx records accepted predecessor work. A

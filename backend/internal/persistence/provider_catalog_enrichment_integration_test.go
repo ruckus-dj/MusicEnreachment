@@ -221,10 +221,10 @@ func TestProviderCatalogEnrichmentReconcilesBoundedAcceptedData(t *testing.T) {
 		source.ID, provider.ID, fmt.Sprintf(`["%s"]`, release)); err != nil {
 		t.Fatal(err)
 	}
-	fields := fmt.Sprintf(`{"normalized_tracks":[{"recording_provider_key":"%s"}]}`, recording)
+	fields := fmt.Sprintf(`{"media":[{"tracks":[{"recording":{"id":"%[1]s"}}]}],"normalized_tracks":[{"recording_provider_key":"%[1]s"}]}`, recording)
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
 		(provider_source_id,provider_id,entity_kind,provider_key,fields,field_evidence,authority,complete,fetch_order,content_revision,last_successful_check_at)
-		VALUES (?,?,'release',?,?::jsonb,'{"__tracks":{"authority":3,"fetch_order":1},"normalized_tracks":{"authority":3,"fetch_order":1}}',3,true,1,1,now())`,
+		VALUES (?,?,'release',?,?::jsonb,'{"__tracks":{"authority":3,"fetch_order":1},"media":{"authority":3,"fetch_order":1},"normalized_tracks":{"authority":3,"fetch_order":1}}',3,true,1,1,now())`,
 		source.ID, provider.ID, release, fields); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,8 @@ func TestProviderCatalogEnrichmentReconcilesBoundedAcceptedData(t *testing.T) {
 	// A saturated budget may skip the existing duplicate, but must not advance
 	// past the next missing recording.
 	second := "20000000-0000-4000-8000-000000000002"
-	updated := fmt.Sprintf(`{"normalized_tracks":[{"recording_provider_key":"%s"},{"recording_provider_key":"%s"}]}`, recording, second)
+	updated := fmt.Sprintf(`{"media":[{"tracks":[{"recording":{"id":"%[1]s"}},{"recording":{"id":"%[2]s"}}]}],
+		"normalized_tracks":[{"recording_provider_key":"%[1]s"},{"recording_provider_key":"%[2]s"}]}`, recording, second)
 	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET fields=?::jsonb,content_revision=2 WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, updated, source.ID, release); err != nil {
 		t.Fatal(err)
 	}
