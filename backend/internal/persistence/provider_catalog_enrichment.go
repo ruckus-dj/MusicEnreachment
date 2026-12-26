@@ -314,10 +314,13 @@ func dispatchMusicBrainzEnrichmentKind(ctx context.Context, tx bun.Tx, client Ri
 		current.Deliveries[key] = jobID
 		offset++
 	}
+	// A long-running final Recording attempt can outlive the discovery
+	// cursor. Start the retry pause when its delivery ledger drains.
+	drained := intent.Kind == musicBrainzEnrichmentRelease && repaired && len(current.Deliveries) == 0
 	_, err = tx.ExecContext(ctx, `UPDATE provider_musicbrainz_enrichment
-    SET next_offset=?,settled_at=CASE WHEN ?>=? THEN COALESCE(settled_at,now()) ELSE NULL END,outstanding_deliveries=?::jsonb
+    SET next_offset=?,settled_at=CASE WHEN ?<? THEN NULL WHEN ? THEN now() ELSE COALESCE(settled_at,now()) END,outstanding_deliveries=?::jsonb
     WHERE provider_source_id=? AND configuration_identity=? AND predecessor_kind=? AND predecessor_mbid=?`,
-		offset, offset, length, current.Deliveries, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
+		offset, offset, length, drained, current.Deliveries, source.ID, source.ConfigurationIdentity, intent.Kind, intent.MBID)
 	return inserted, repaired || offset != intent.Offset, !awaitingTerminal && active+inserted < limit, err
 }
 

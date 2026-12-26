@@ -12,6 +12,18 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+func TestReviewedDiscNumber(t *testing.T) {
+	live := map[string]string{"DISC_NUMBER": "1", "TRACK_NUMBER": "1", "TRACK_NAME": "Song"}
+	tags := map[string][]string{"DISCNUMBER": {"2"}}
+	old := reviewedPathTokens(live, tags, nil)
+	if !maps.Equal(old, map[string]string{"DISC_NUMBER": "2", "TRACK_NUMBER": "1", "TRACK_NAME": "Song"}) || live["DISC_NUMBER"] != "1" {
+		t.Fatalf("previous tokens = %v, live = %v", old, live)
+	}
+	if protected := reviewedPathTokens(live, tags, []string{"DISCNUMBER"}); !maps.Equal(protected, live) {
+		t.Fatalf("protected disc changed: %v", protected)
+	}
+}
+
 func TestReviewedLocalOutput(t *testing.T) {
 	artist := []librarymetadata.ArtistCredit{{ArtistName: "Artist"}}
 	first := &LibraryFirstPublicationContext{
@@ -138,6 +150,18 @@ func TestMatchingAlbumCoverage(t *testing.T) {
 		{FileMemberID: a, ProviderTrackID: left},
 		{FileMemberID: b, ProviderTrackID: right},
 	}
+	published := map[uuid.UUID]domain.MediaVariantID{first: a, second: b}
+	if _, lost := publishedTargets(published, assignments[:1]); !slices.Equal(lost, []uuid.UUID{second}) {
+		t.Fatalf("missing position: %v", lost)
+	}
+	collapsed := slices.Clone(assignments)
+	collapsed[1].ProviderTrackID = left
+	if _, lost := publishedTargets(published, collapsed); len(lost) != 2 {
+		t.Fatalf("collapsed positions: %v", lost)
+	}
+	if targets, lost := publishedTargets(published, assignments); len(lost) != 0 || targets[first] != left || targets[second] != right {
+		t.Fatalf("covered positions: %v, lost %v", targets, lost)
+	}
 	slots := map[uuid.UUID]MatchingRecheckSlot{left: {}, right: {Medium: 1}}
 	existing := map[MatchingRecheckSlot]uuid.UUID{}
 	check := func(want error) {
@@ -159,4 +183,19 @@ func TestMatchingAlbumCoverage(t *testing.T) {
 	slots[right] = MatchingRecheckSlot{Position: 1}
 	current = append(current, matchingAlbumCurrent{PositionID: uuid.New(), Source: b})
 	check(ErrMatchingAlbumReview)
+}
+
+func TestPublishedAlbumDeferral(t *testing.T) {
+	t.Parallel()
+	failed := uuid.New()
+	failure := errors.New("write failed")
+	err := processPublishedAlbums(t.Context(), []uuid.UUID{uuid.New(), failed, uuid.New()}, func(id uuid.UUID) error {
+		if id == failed {
+			return errors.Join(ErrIncomingMatchConflict, failure)
+		}
+		return ErrMatchingRecordingCardsUnavailable
+	})
+	if PublishedEditionPending(err) || !errors.Is(err, failure) {
+		t.Fatalf("waiting for Recording hid a failed album: %v", err)
+	}
 }

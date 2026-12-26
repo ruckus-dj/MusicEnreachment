@@ -4,10 +4,14 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
@@ -32,6 +36,7 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite); err != nil {
 		t.Fatal(err)
 	}
+	checkPublishedEditionMove(t, f)
 	readReview := func() *AlbumReview {
 		t.Helper()
 		var review *AlbumReview
@@ -154,6 +159,123 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := f.f.db.NewRaw(`SELECT matching_review IS NULL FROM local_release WHERE id=?`, f.release).Scan(ctx, &cleared); err != nil || !cleared {
 		t.Fatalf("review cleared = %v, %v", cleared, err)
 	}
+	// An artist list and a compilation list can propose the same incomplete
+	// edition. Confirmation of CURRENT must survive the second delivery.
+	var sha domain.MediaVariantID
+	if err := base.db.NewRaw(`SELECT source_sha256 FROM track_publication WHERE position_id=? AND epoch=?`,
+		f.position, base.guard.Epoch).Scan(ctx, &sha); err != nil {
+		t.Fatal(err)
+	}
+	challenger := uuid.New()
+	incumbentKey, challengerKey := uuid.NewString(), uuid.NewString()
+	input := PublishedAlbum{
+		Captures:   []IncomingGroupingCapture{{VariantID: &sha, CaptureAnalysisID: new(uuid.New())}},
+		CurrentKey: incumbentKey, Positions: map[uuid.UUID]domain.MediaVariantID{f.position: sha},
+		Snapshot: ProviderMatchingSnapshot{
+			Source:   f.source,
+			Releases: []catalogdb.MatchingRelease{{ProviderKey: incumbentKey, ID: uuid.New()}, {ProviderKey: challengerKey, ID: challenger}},
+			CanonicalDependencies: &MatchingCanonicalDependencies{Entities: []MatchingCanonicalEntityRef{
+				{Kind: "release", MBID: incumbentKey, ContentRevision: 1}, {Kind: "release", MBID: challengerKey, ContentRevision: 1},
+			}},
+		},
+	}
+	deliver := func() *AlbumReview {
+		t.Helper()
+		var result *AlbumReview
+		if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := lockMatchingAlbumCurrent(ctx, tx, f.release); err != nil {
+				return err
+			}
+			if err := replacePublishedEdition(ctx, tx, f.release, input, challenger, nil); err != nil {
+				return err
+			}
+			var err error
+			result, err = readAlbumReview(ctx, tx, f.release)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	blocked := deliver()
+	if blocked == nil || blocked.Reason != "replacement_blocked" || len(blocked.PositionIDs) != 1 || blocked.PositionIDs[0] != f.position {
+		t.Fatalf("incomplete proposal: %+v", blocked)
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, blocked.Token, challenger); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("unbound winner accepted: %v", err)
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, blocked.Token, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	// A second list may have a different winner. Its confirmation must not
+	// discard the previous one under the same CURRENT and analysis.
+	firstID := challenger
+	challenger = uuid.New()
+	input.Snapshot.Releases[1].ID = challenger
+	secondReview := deliver()
+	if secondReview == nil {
+		t.Fatal("second proposal was suppressed")
+	}
+	for range 2 {
+		if err := repo.ConfirmAlbumReview(ctx, f.release, secondReview.Token, uuid.Nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, blocked.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("old command replayed as last confirmation: %v", err)
+	}
+	challenger = firstID
+	input.Snapshot.Releases[1].ID = challenger
+	// A separate review must preserve both confirmed proposals.
+	independent := record()
+	if err := repo.ConfirmAlbumReview(ctx, f.release, independent.Token, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	// An unrelated open review on the middle album cannot starve the last.
+	// Each delivery re-reads prior successes. Only a changed analysis may
+	// reopen an identical proposal after the user confirmed CURRENT.
+	middle, last := uuid.New(), uuid.New()
+	attempt := 0
+	run := func() error {
+		attempt++
+		var visited []uuid.UUID
+		err := processPublishedAlbums(ctx, []uuid.UUID{f.release, middle, last}, func(id uuid.UUID) error {
+			visited = append(visited, id)
+			switch id {
+			case middle:
+				if attempt == 1 {
+					return ErrIncomingMatchConflict
+				}
+			case f.release:
+				review := deliver()
+				if attempt == 1 && review != nil || attempt == 2 && (review == nil || review.Token == blocked.Token) {
+					t.Fatalf("wrong decision for analysis on delivery %d: %+v", attempt, review)
+				}
+			}
+			return nil
+		})
+		if !slices.Equal(visited, []uuid.UUID{f.release, middle, last}) {
+			t.Fatalf("delivery %d skipped albums: %v", attempt, visited)
+		}
+		return err
+	}
+	if err := run(); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("acknowledged partial delivery: %v", err)
+	}
+	input.Captures[0].CaptureAnalysisID = new(uuid.New())
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	// A later analysis now ties CURRENT. Withdraw our proposal, while a
+	// separate structural review must remain untouched on the same retry.
+	challenger = uuid.Nil
+	if stale := deliver(); stale != nil {
+		t.Fatalf("losing proposal still blocks publication: %+v", stale)
+	}
+	structural := record()
+	if preserved := deliver(); preserved == nil || preserved.Token != structural.Token {
+		t.Fatalf("independent review was changed: %+v", preserved)
+	}
 	choice := record()
 	var edition uuid.UUID
 	if err := f.f.db.NewRaw(`SELECT provider_release_id FROM provider_local_release
@@ -169,8 +291,33 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 		WHERE r.id=? AND e.provider_release_id=?`, f.release, edition).Scan(ctx, &pinned); err != nil || !pinned {
 		t.Fatalf("confirmed pin = %v, %v", pinned, err)
 	}
+	// Sending the existing album pin explicitly keeps CURRENT. The last
+	// command still includes the edition ID, even after redelivery.
+	challenger = firstID
+	samePin := deliver()
+	if samePin == nil || samePin.Reason != "replacement_blocked" {
+		t.Fatalf("missing proposal under the new album pin: %+v", samePin)
+	}
+	for range 2 {
+		if err := repo.ConfirmAlbumReview(ctx, f.release, samePin.Token, edition); err != nil {
+			t.Fatal(err)
+		}
+		if reopened := deliver(); reopened != nil {
+			t.Fatalf("unchanged album pin reopened review: %+v", reopened)
+		}
+	}
+	if err := repo.ConfirmAlbumReview(ctx, f.release, samePin.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("explicit confirmation replayed without edition: %v", err)
+	}
 	if err := f.repo.SetMetadataEdition(ctx, f.release, f.position, edition); err != nil {
 		t.Fatal(err)
+	}
+	if changed := deliver(); changed == nil || changed.Reason != "replacement_blocked" || changed.Token == samePin.Token {
+		t.Fatalf("new position pin did not invalidate confirmation: %+v", changed)
+	}
+	challenger = uuid.Nil
+	if stale := deliver(); stale != nil {
+		t.Fatalf("withdrawn proposal after position pin: %+v", stale)
 	}
 	stale := record()
 	if _, err := f.f.db.ExecContext(ctx, `UPDATE provider_source_release_track SET present=false
@@ -189,16 +336,39 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	}
 	localEdition := bindAlbumReviewLocalEdition(t, f)
 	localChoice := readReview()
-	if err := repo.ConfirmAlbumReview(ctx, f.release, localChoice.Token, localEdition); err != nil {
-		t.Fatal(err)
+	// Simulate an automatic move holding the bindings. Both the explicit pin
+	// and its replay must wait without holding the album row.
+	confirmLocal := func() {
+		t.Helper()
+		move, err := base.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = move.Rollback() }()
+		var pid int
+		if err := move.NewRaw(`SELECT pg_backend_pid() FROM provider_local_release
+			WHERE local_release_id=? AND provider_release_id=? FOR UPDATE`, f.release, localEdition).Scan(ctx, &pid); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- repo.ConfirmAlbumReview(ctx, f.release, localChoice.Token, localEdition) }()
+		waitForPublicationNamespaceBlocker(t, ctx, base.db, pid, done)
+		if _, err := move.ExecContext(ctx, `SELECT id FROM local_release WHERE id=? FOR UPDATE NOWAIT`, f.release); err != nil {
+			t.Fatalf("confirmation locked the album before the binding: %v", err)
+		}
+		if err := move.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
 	}
+	confirmLocal()
 	localPending, err := repo.ReadPendingPublicationUpdate(ctx, base.guard.Epoch, f.position)
 	if err != nil || localPending == nil || localPending.ObservedGeneration <= pending.ObservedGeneration {
 		t.Fatalf("pending update after switching to Local = %+v, %v", localPending, err)
 	}
-	if err := repo.ConfirmAlbumReview(ctx, f.release, localChoice.Token, localEdition); err != nil {
-		t.Fatal(err)
-	}
+	confirmLocal()
 	// The snapshot masks MusicBrainz deltas during Local review. Check storage too.
 	var localOnly bool
 	if err := base.db.NewRaw(`SELECT r.requested_generation,
@@ -249,6 +419,43 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmAlbumReview(ctx, f.release, prior.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("confirmation after a second affected position = %v", err)
 	}
+	testpostgres.SeedCatalogRevisions(t, base.db)
+	// An immediate PK on (release_id,medium,position) makes a direct swap
+	// fail. Both generations must stay on the original position UUIDs.
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var positions []publishedPositionMove
+		if err := tx.NewRaw(`SELECT id AS position_id,medium,position FROM release_track
+			WHERE release_id=? ORDER BY medium,position FOR UPDATE`, f.release).Scan(ctx, &positions); err != nil {
+			return err
+		}
+		if len(positions) != 2 {
+			t.Fatalf("expected two positions, got %v", positions)
+		}
+		left, right := positions[0], positions[1]
+		tracks := map[uuid.UUID]uuid.UUID{left.PositionID: uuid.New(), right.PositionID: uuid.New()}
+		dest := map[uuid.UUID]catalogdb.MatchingReleaseTrack{
+			tracks[left.PositionID]:  {Medium: right.Medium, Position: right.Position, DisplayedNumber: "A2"},
+			tracks[right.PositionID]: {Medium: left.Medium, Position: left.Position, DisplayedNumber: "A1"},
+		}
+		if err := renumberPublishedPositions(ctx, tx, f.release, positions, tracks, dest); err != nil {
+			return err
+		}
+		var preserved bool
+		if err := tx.NewRaw(`SELECT count(*)=2 AND bool_and(
+			(r.id=? AND r.medium=? AND r.position=? AND r.displayed_number='A2' AND p.generation=?) OR
+			(r.id=? AND r.medium=? AND r.position=? AND r.displayed_number='A1' AND p.generation=?))
+			FROM release_track r JOIN track_publication p ON p.position_id=r.id
+			WHERE r.release_id=? AND p.epoch=?`, left.PositionID, right.Medium, right.Position, base.guard.CandidateGeneration,
+			right.PositionID, left.Medium, left.Position, sibling.Generation, f.release, base.guard.Epoch).Scan(ctx, &preserved); err != nil {
+			return err
+		}
+		if !preserved {
+			t.Fatal("renumbering changed CURRENT ownership")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func bindAlbumReviewLocalEdition(t *testing.T, f pendingGraphFixture) uuid.UUID {
@@ -281,4 +488,148 @@ func bindAlbumReviewLocalEdition(t *testing.T, f pendingGraphFixture) uuid.UUID 
 	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, release, f.release)
 	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`), localProviderID, position, f.position)
 	return release
+}
+
+// PostgreSQL must undo earlier writes at the inner savepoint and cascade the
+// successful release binding update into the admitted metadata edition.
+func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
+	t.Helper()
+	ctx, provider, epoch := t.Context(), f.source.ProviderID, f.f.guard.Epoch
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	tx, err := f.f.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable})
+	must(err)
+	defer func() { must(tx.Rollback()) }()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := tx.ExecContext(ctx, query, args...)
+		must(err)
+	}
+	old := pendingGraphAuthorityGraph(t)
+	local, key := uuid.New(), uuid.NewString()
+	exec(`UPDATE position_source_authority SET mode='automatic' WHERE position_id=?`, f.position)
+	exec(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_id=? AND local_release_id=?`, provider, f.release)
+	exec(`UPDATE provider_local_track SET method='automatic',decision_origin='matching' WHERE provider_id=? AND provider_track_id=?`, provider, old.Tracks[0].ID)
+	exec(`INSERT INTO local_recording(id,title) VALUES (?,'Original')`, local)
+	exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','matching')`), provider, old.Recordings[0].ID, local)
+	exec(`UPDATE release_track SET recording_id=?,position=1 WHERE id=?`, local, f.position)
+	setCurrentDisc := func(number string) {
+		path := "album/0" + number + ".flac"
+		exec(`UPDATE publication_namespace_claim SET relative_path=?,canonical_key=?,key_digest=?
+			WHERE owner_position_id=? AND epoch=? AND node_kind='file'`, path, path, publicationNamespaceKeyDigest(path), f.position, epoch)
+		exec(`UPDATE track_publication SET relative_path=?,actual_metadata=jsonb_set(actual_metadata,'{tags,DISCNUMBER}',jsonb_build_array(?::text))
+			WHERE position_id=? AND epoch=?`, path, number, f.position, epoch)
+	}
+	setCurrentDisc("2")
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_path_template','album/{DISC_NUMBER:02}.{EXT}')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
+	must(selectMatchingAlbumEdition(ctx, tx, f.release, old.Releases[0].ID))
+	must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
+
+	g := publicationProviderGraphForKeys(key, old.Artists[0].ProviderKey, uuid.NewString(), uuid.NewString())
+	g.Artists = []ProviderArtist{{ID: old.Artists[0].ID, ProviderKey: old.Artists[0].ProviderKey}}
+	g.Entities = g.Entities[:1]
+	e := &g.Entities[0]
+	fields, _ := matchingRawObject(e.Fields)
+	raw, _ := matchingRawObject(e.RawSource)
+	fields["id"], fields["media"] = raw["id"], raw["media"]
+	e.Fields, err = json.Marshal(fields)
+	must(err)
+	e.FieldEvidence["media"], e.FieldEvidence["normalized_artist_credits"] = e.FieldEvidence["normalized_tracks"], e.FieldEvidence["artist-credit"]
+	ticket := ProviderRefreshTicket{ProviderSourceID: f.source.ID, ProviderID: provider, CacheKey: "release-lookup:" + key, FetchOrder: 3}
+	accepted, err := applyProviderSourceGraph(ctx, tx, ticket, g, &musicBrainzGraphCapture{})
+	must(err)
+	must(applyProviderGraph(ctx, tx, ticket, g, accepted))
+	exec(`UPDATE provider_source_entity SET content_revision=1,last_successful_check_at=now()
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, f.source.ID, key)
+	snapshot, err := readCanonicalMatchingProjection(ctx, tx, f.source.Endpoint, f.source.ConfigurationIdentity, []string{f.releaseKey, key}, nil, true, false)
+	must(err)
+	published, err := lockMatchingAlbumCurrent(ctx, tx, f.release)
+	must(err)
+	if !published {
+		t.Fatal("missing CURRENT")
+	}
+	var sha domain.MediaVariantID
+	var current string
+	var generation int64
+	must(tx.NewRaw(`SELECT p.source_sha256,to_jsonb(p)::text,COALESCE(q.requested_generation,0)
+		FROM track_publication p LEFT JOIN publication_reconciliation_request q ON q.position_id=p.position_id AND q.output_epoch=p.epoch
+		WHERE p.position_id=? AND p.epoch=?`, f.position, epoch).Scan(ctx, &sha, &current, &generation))
+	album := PublishedAlbum{CurrentKey: f.releaseKey, Snapshot: snapshot, Positions: map[uuid.UUID]domain.MediaVariantID{f.position: sha}}
+	pairs := []MatchingLayoutDecisionAssignment{{FileMemberID: sha, ProviderTrackID: g.Tracks[0].ID}}
+	// Drop evidence after scoring. An automatic move must roll back rather
+	// than settle with only a deferred album_review request.
+	exec(`SAVEPOINT missing_projection`)
+	exec(`UPDATE provider_source_entity SET field_evidence=field_evidence-'__tracks'
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, f.source.ID, key)
+	if err := replacePublishedEdition(ctx, tx, f.release, album, g.Releases[0].ID, pairs); !errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
+		t.Fatalf("unproven projection accepted: %v", err)
+	}
+	var retained bool
+	must(tx.NewRaw(`SELECT e.provider_release_id=? AND r.recording_id=? AND r.position=1
+		AND b.provider_track_id=? AND to_jsonb(p)::text=? AND COALESCE(q.requested_generation,0)=?
+		FROM metadata_edition e JOIN release_track r ON r.release_id=e.release_id
+		JOIN provider_local_track b ON b.local_track_id=r.track_id AND b.provider_id=e.provider_id
+		JOIN track_publication p ON p.position_id=r.id AND p.epoch=?
+		LEFT JOIN publication_reconciliation_request q ON q.position_id=p.position_id AND q.output_epoch=p.epoch
+		WHERE r.id=? AND e.position_id IS NULL`, old.Releases[0].ID, local, old.Tracks[0].ID, current, generation, epoch, f.position).Scan(ctx, &retained))
+	if !retained {
+		t.Fatal("unproven projection changed the album")
+	}
+	exec(`ROLLBACK TO SAVEPOINT missing_projection`)
+	for _, blocked := range []bool{true, false} {
+		want, pos := g, 0
+		if blocked {
+			// Renumbering discovers this occupant after changing recording and track.
+			exec(`SAVEPOINT occupied`)
+			exec(`WITH extra AS (INSERT INTO local_track(id,title) VALUES (?,'Occupied') RETURNING id)
+				INSERT INTO release_track(release_id,track_id,position) SELECT ?,id,0 FROM extra`, uuid.New(), f.release)
+			must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
+			want, pos = old, 1
+		}
+		must(replacePublishedEdition(ctx, tx, f.release, album, g.Releases[0].ID, pairs))
+		var bindings, unchanged, work, review bool
+		must(tx.NewRaw(`SELECT (r.recording_id=?::uuid)=? AND c.provider_recording_id=? AND r.position=?
+				AND b.provider_track_id=? AND b.binding_release_id=a.provider_release_id AND a.provider_release_id=?
+				AND e.provider_release_id=a.provider_release_id AND e.admitted AND NOT e.pinned
+				AND EXISTS (SELECT FROM provider_local_recording WHERE provider_id=a.provider_id AND provider_recording_id=?)=?,
+			to_jsonb(p)::text=?,
+			CASE WHEN ? THEN COALESCE(q.requested_generation,0)=? ELSE q.requested_generation>?
+				AND d.generation<=q.requested_generation AND d.provider_delta->>'release_key'=?
+				AND d.provider_delta->>'track_key'=?
+				AND d.provider_delta#>>'{before_path_tokens,DISC_NUMBER}'='2'
+				AND d.provider_delta#>>'{after_path_tokens,DISC_NUMBER}'='1' END,
+			CASE WHEN ? THEN l.matching_review->>'reason'='replacement_blocked' ELSE l.matching_review IS NULL END
+			FROM release_track r JOIN local_release l ON l.id=r.release_id
+			JOIN provider_local_release a ON a.local_release_id=l.id AND a.provider_id=?
+			JOIN provider_local_track b ON b.local_track_id=r.track_id AND b.provider_id=a.provider_id
+			JOIN provider_local_recording c ON c.local_recording_id=r.recording_id AND c.provider_id=a.provider_id
+			JOIN metadata_edition e ON e.release_id=l.id AND e.position_id IS NULL AND e.provider_id=a.provider_id
+			JOIN track_publication p ON p.position_id=r.id AND p.epoch=?
+			LEFT JOIN publication_reconciliation_request q ON q.position_id=r.id AND q.output_epoch=p.epoch
+			LEFT JOIN publication_reconciliation_dirty_scope d ON d.position_id=r.id AND d.output_epoch=p.epoch AND d.scope=?
+			WHERE r.id=? AND l.id=?`, local, blocked, want.Recordings[0].ID, pos, want.Tracks[0].ID, want.Releases[0].ID,
+			g.Recordings[0].ID, !blocked, current, blocked, generation, generation, key, g.Tracks[0].ID.String(), blocked,
+			provider, epoch, musicbrainzMetadataReconciliationScope, f.position, f.release).Scan(ctx, &bindings, &unchanged, &work, &review))
+		if !bindings || !unchanged || !work || !review {
+			t.Fatalf("blocked=%v: bindings=%v CURRENT=%v reconciliation=%v review=%v", blocked, bindings, unchanged, work, review)
+		}
+		if blocked {
+			exec(`ROLLBACK TO SAVEPOINT occupied`)
+		}
+	}
+	// With the disc already correct the remaining tag changes must not move the file.
+	setCurrentDisc("1")
+	must(reconcileConfirmedAlbum(ctx, tx, f.release))
+	var samePath bool
+	must(tx.NewRaw(`SELECT provider_delta->'after_path_tokens'='{}'::jsonb
+		FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
+		epoch, f.position, musicbrainzMetadataReconciliationScope).Scan(ctx, &samePath))
+	if !samePath {
+		t.Fatal("unchanged disc scheduled another path change")
+	}
 }

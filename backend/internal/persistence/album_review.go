@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"maps"
 	"path"
@@ -51,6 +52,10 @@ func recordAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, reas
 
 // The review screen and catalog preview share the same CURRENT snapshot.
 const albumSnapshotTokenSQL = `encode(sha256(convert_to(jsonb_build_array(a.matching_review,a.metadata_revision,
+			CASE WHEN a.matching_review#>>'{proposal,decision_key}' IS NOT NULL THEN
+				jsonb_build_array((SELECT jsonb_agg(to_jsonb(policy) ORDER BY policy.code) FROM (` + catalogPoliciesSQL + `) policy),
+					(SELECT setting_value FROM app_setting WHERE setting_name='` + appsettings.MatchingPairThresholdKey + `'),
+					jsonb_agg(p.source_probe_result_id ORDER BY p.position_id)) END,
 			jsonb_agg(jsonb_build_array(p.position_id,p.generation,p.source_sha256,r.track_id,r.medium,r.position,auth.revision,
 				r.metadata_revision,track.metadata_revision,r.recording_id,recording.metadata_revision)
 				ORDER BY p.position_id),
@@ -114,6 +119,32 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 	if err != nil {
 		return nil, err
 	}
+	// A cache refresh can change AcoustID scores without changing the fingerprint.
+	if review.Reason == "replacement_blocked" {
+		var positions []struct{ PositionID, Generation uuid.UUID }
+		if err := tx.NewRaw(`SELECT p.position_id,p.generation `+albumSnapshotFromSQL+`
+			WHERE a.id=? AND a.matching_review#>>'{proposal,decision_key}' IS NOT NULL ORDER BY p.position_id`, releaseID).Scan(ctx, &positions); err != nil {
+			return nil, err
+		}
+		var captures []IncomingGroupingCapture
+		for _, pos := range positions {
+			capture, err := publicationMatchingCapture(ctx, tx, pos.PositionID, PublicationInputs{Rewrite: &PublicationRewriteInput{CurrentGeneration: pos.Generation}})
+			if err != nil {
+				return nil, err
+			}
+			if capture != nil {
+				captures = append(captures, *capture)
+			}
+		}
+		if len(positions) > 0 {
+			raw, err := json.Marshal(publishedAnalyses(captures))
+			if err != nil {
+				return nil, err
+			}
+			digest := sha256.Sum256(append([]byte(review.Token), raw...))
+			review.Token = hex.EncodeToString(digest[:])
+		}
+	}
 	// A recording or credit can change independently of the release card.
 	// Reuse publication's credit selection, including embedded track credits.
 	source, available, err := CatalogMusicBrainzSource(ctx, tx)
@@ -170,6 +201,14 @@ func albumProjectionRevisions(ctx context.Context, tx bun.Tx, source catalogdb.S
 	return &revisions, err
 }
 
+// Acquire the pin's foreign key locks before local_release, in the same
+// order as an automatic move of the album bindings.
+func lockAlbumEditionBindings(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id=? ORDER BY provider_release_id,provider_id FOR KEY SHARE`, releaseID)
+	return err
+}
+
 // ConfirmAlbumReview retains the current assignment unless an explicit bound
 // edition was selected. A retry after successful confirmation is a no-op.
 func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context, releaseID uuid.UUID, token string, edition uuid.UUID) error {
@@ -177,9 +216,14 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
+		if edition != uuid.Nil {
+			if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
+				return err
+			}
+		}
 		receipt := token + ":" + edition.String()
 		var active, replay bool
-		if err := tx.NewRaw(`SELECT matching_review IS NOT NULL,matching_review_receipt IS NOT DISTINCT FROM ?
+		if err := tx.NewRaw(`SELECT matching_review IS NOT NULL,(`+albumReceiptSQL+`)->>'last' IS NOT DISTINCT FROM ?
 			FROM local_release WHERE id=? FOR UPDATE`, receipt, releaseID).Scan(ctx, &active, &replay); err != nil {
 			return err
 		}
@@ -199,21 +243,36 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 		if review == nil || review.Token != token {
 			return ErrPublicationAdmissionConflict
 		}
-		if edition != uuid.Nil {
+		keepCurrent := edition == uuid.Nil
+		if !keepCurrent {
 			var covered bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_release pr JOIN provider c ON c.id=pr.provider_id
 					WHERE pr.id=? AND c.code IN ('local','musicbrainz'))
-				AND total=covered FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID).Scan(ctx, &covered); err != nil {
+				AND total>0 AND total=covered,
+				COALESCE((SELECT pinned AND provider_release_id=? FROM metadata_edition
+					WHERE release_id=? AND position_id IS NULL FOR UPDATE),false)
+				FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID, edition, releaseID).Scan(ctx, &covered, &keepCurrent); err != nil {
 				return err
 			}
 			if !covered {
 				return ErrPublicationAdmissionConflict
 			}
-			if err := pinMetadataEdition(ctx, tx, releaseID, uuid.Nil, edition); err != nil {
-				return err
+			// Only the same existing album pin preserves the proposal scope.
+			if !keepCurrent {
+				if err := pinMetadataEdition(ctx, tx, releaseID, uuid.Nil, edition); err != nil {
+					return err
+				}
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE local_release SET matching_review=NULL,matching_review_receipt=? WHERE id=?`, receipt, releaseID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE local_release SET matching_review=NULL,
+			matching_review_receipt=CASE WHEN ? AND matching_review#>>'{proposal,decision_key}' IS NULL THEN
+				((`+albumReceiptSQL+`) || jsonb_build_object('last',?::text))::text
+			ELSE jsonb_build_object('last',?::text,'scope',matching_review#>>'{proposal,scope}',
+				'confirmed',CASE WHEN ? AND matching_review#>>'{proposal,decision_key}' IS NOT NULL THEN
+					(CASE WHEN (`+albumReceiptSQL+`)->>'scope'=matching_review#>>'{proposal,scope}'
+						THEN (`+albumReceiptSQL+`)->'confirmed' ELSE '{}'::jsonb END)
+					|| jsonb_build_object(matching_review#>>'{proposal,provider_release_id}',matching_review#>>'{proposal,decision_key}')
+				ELSE '{}'::jsonb END)::text END WHERE id=?`, keepCurrent, receipt, receipt, keepCurrent, releaseID); err != nil {
 			return err
 		}
 		return reconcileConfirmedAlbum(ctx, tx, releaseID)
@@ -317,7 +376,7 @@ func reviewedPathTokens(base map[string]string, tags map[string][]string, protec
 	tokens := maps.Clone(base)
 	for tag, key := range map[string]string{
 		"ALBUM": "ALBUM_NAME", "TITLE": "TRACK_NAME", "ALBUMARTIST": "ALBUM_ARTIST", "ARTIST": "TRACK_ARTIST",
-		"TRACKNUMBER": "TRACK_NUMBER", "RELEASEDATE": "ALBUM_YEAR", "RELEASETYPE": "ALBUM_PRIMARY_TYPE",
+		"DISCNUMBER": "DISC_NUMBER", "TRACKNUMBER": "TRACK_NUMBER", "RELEASEDATE": "ALBUM_YEAR", "RELEASETYPE": "ALBUM_PRIMARY_TYPE",
 	} {
 		if len(tags[tag]) != 1 || slices.Contains(protected, tag) {
 			continue
