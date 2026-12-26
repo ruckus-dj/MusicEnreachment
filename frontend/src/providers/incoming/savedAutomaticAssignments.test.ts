@@ -1,6 +1,9 @@
 import { expect, it } from "vitest";
 import type { MatchingReview } from "../../api/generated/client.schemas";
-import { savedAutomaticAssignments } from "./savedAutomaticAssignments";
+import {
+  applyAssignmentDraft,
+  savedAutomaticAssignments,
+} from "./savedAutomaticAssignments";
 
 it("prefills only the current preview of the requested edition", () => {
   const review = {
@@ -64,4 +67,19 @@ it("prefills only the current preview of the requested edition", () => {
       "release",
     ),
   ).toEqual({});
+});
+
+it("keeps a removed target free until the explicit track returns", () => {
+  const suggested = { file: "replacement" };
+  const draft = { file: "original" };
+  expect(
+    applyAssignmentDraft(suggested, draft, new Set(["replacement"])),
+  ).toEqual({});
+  expect(
+    applyAssignmentDraft(
+      suggested,
+      draft,
+      new Set(["original", "replacement"]),
+    ),
+  ).toEqual(draft);
 });

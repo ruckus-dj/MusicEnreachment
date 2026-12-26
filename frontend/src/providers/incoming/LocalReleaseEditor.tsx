@@ -30,6 +30,7 @@ import {
   readIncomingSourceTrackOrder,
 } from "./apiMatchingSources";
 import { nextIncomingConfirmOrder } from "./confirmReceipts";
+import { applyAssignmentDraft } from "./savedAutomaticAssignments";
 
 type Assignment = { file_member_id: string; provider_track_id: string };
 type PreviewBody = {
@@ -51,7 +52,7 @@ type PendingConfirmation = { scope: string; body: ConfirmBody; order: number };
 type EditorState = {
   selectedReleaseID: string;
   release?: LocalProviderItem;
-  assignments: Record<string, string>;
+  suggestions: Record<string, string>;
   assignmentDrafts: Record<string, Record<string, string>>;
   preview?: PreviewState;
   pending?: PendingConfirmation;
@@ -66,7 +67,7 @@ type EditorState = {
 
 const emptyEditorState = (): EditorState => ({
   selectedReleaseID: "",
-  assignments: {},
+  suggestions: {},
   assignmentDrafts: {},
 });
 
@@ -98,8 +99,8 @@ interface LocalMatchingController {
   tracks: readonly LocalProviderTrack[];
   /** Read-only draft, keyed by incoming file member/variant id. */
   assignments: Readonly<Record<string, string>>;
-  /** Replaces the draft and invalidates any preview for the old draft. */
-  setAssignments: (next: Readonly<Record<string, string>>) => void;
+  assign: (memberId: string, trackId: string) => void;
+  dismissPreview: () => void;
   /** Re-reads the intended release. Keeps drafts and a pending retry. */
   read: () => Promise<void>;
   preview: () => Promise<void>;
@@ -218,6 +219,11 @@ export function useLocalMatching({
       ? state.release
       : undefined;
   const tracks = release?.tracks ?? [];
+  const assignments = applyAssignmentDraft(
+    release ? state.suggestions : {},
+    state.assignmentDrafts[targetReleaseID],
+    new Set(tracks.map((track) => track.id)),
+  );
   const previewCurrent =
     state.preview?.scope === currentScope &&
     state.selectedReleaseID === targetReleaseID &&
@@ -279,15 +285,13 @@ export function useLocalMatching({
         ...current,
         selectedReleaseID: releaseID,
         release: undefined,
-        assignments: fresh
-          ? (current.assignmentDrafts[releaseID] ?? {})
-          : current.assignments,
+        suggestions: fresh ? {} : current.suggestions,
         preview: undefined,
         receipt: fresh ? undefined : current.receipt,
         error: undefined,
         readError: undefined,
         notice: fresh ? undefined : current.notice,
-        stale: false,
+        stale: fresh ? false : current.stale,
       };
     });
     try {
@@ -329,10 +333,7 @@ export function useLocalMatching({
       updateState(targetGroupID, (current) => ({
         ...current,
         release: response.data,
-        // An explicitly emptied draft also takes precedence on every reread.
-        assignments: current.pending
-          ? current.assignments
-          : (current.assignmentDrafts[releaseID] ?? proposed),
+        suggestions: current.pending ? current.suggestions : proposed,
         readError: undefined,
       }));
     } catch (reason) {
@@ -378,12 +379,12 @@ export function useLocalMatching({
       delete appliedPreferredReleases.current[groupID];
       return;
     }
-    const key = JSON.stringify([preferredReleaseId, group?.revision]);
+    const key = JSON.stringify([preferredReleaseId, currentScope]);
     if (appliedPreferredReleases.current[groupID] === key) return;
     if (state.pending || state.busy === "confirm") return;
     appliedPreferredReleases.current[groupID] = key;
     void readRef.current();
-  }, [preferredReleaseId, groupID, group?.revision, state.pending, state.busy]);
+  }, [preferredReleaseId, groupID, currentScope, state.pending, state.busy]);
 
   function makePreviewBody(): PreviewBody | undefined {
     if (!group) return undefined;
@@ -410,7 +411,7 @@ export function useLocalMatching({
     const allowedTracks = new Set(
       (current.release.tracks ?? []).map((track) => track.id),
     );
-    const assignments = Object.entries(current.assignments)
+    const selected = Object.entries(assignments)
       .filter(
         ([fileID, trackID]) =>
           allowedMembers.has(fileID) && allowedTracks.has(trackID),
@@ -419,7 +420,7 @@ export function useLocalMatching({
         file_member_id,
         provider_track_id,
       }));
-    if (assignments.length === 0) {
+    if (selected.length === 0) {
       updateState(group.id, (latest) => ({
         ...latest,
         error: copy.assignAtLeastOne,
@@ -430,31 +431,36 @@ export function useLocalMatching({
       provider_release_id: current.selectedReleaseID,
       expected_group_revision: group.revision,
       expected_authority_revision: authorityRevision,
-      assignments,
+      assignments: selected,
     };
   }
 
-  function setAssignments(next: Readonly<Record<string, string>>) {
-    if (!group) return;
+  function updateDraft(edit?: { memberId: string; trackId: string }) {
+    if (!group || !release) return;
     const current = editorState(group.id);
-    if (current.pending || current.busy === "confirm") return;
+    if (
+      current.pending ||
+      current.busy === "confirm" ||
+      current.selectedReleaseID !== targetReleaseID
+    )
+      return;
     sequence.current += 1;
-    updateState(group.id, (latest) => {
-      if (latest.pending || latest.busy === "confirm") return latest;
-      return {
-        ...latest,
-        assignments: { ...next },
-        assignmentDrafts: {
-          ...latest.assignmentDrafts,
-          [latest.selectedReleaseID]: { ...next },
-        },
-        preview: undefined,
-        receipt: undefined,
-        error: undefined,
-        notice: undefined,
-        stale: false,
-      };
-    });
+    updateState(group.id, (latest) => ({
+      ...latest,
+      assignmentDrafts: edit
+        ? {
+            ...latest.assignmentDrafts,
+            [targetReleaseID]: {
+              ...latest.assignmentDrafts[targetReleaseID],
+              [edit.memberId]: edit.trackId,
+            },
+          }
+        : latest.assignmentDrafts,
+      preview: undefined,
+      receipt: undefined,
+      error: undefined,
+      notice: undefined,
+    }));
   }
 
   async function preview() {
@@ -473,7 +479,6 @@ export function useLocalMatching({
       busyRequest: request,
       error: undefined,
       notice: undefined,
-      stale: false,
     }));
     try {
       const response = await previewIncomingGroupLocalMatching(
@@ -493,7 +498,7 @@ export function useLocalMatching({
           busyRequest: undefined,
           preview: undefined,
           pending: response.status === 409 ? undefined : latest.pending,
-          stale: response.status === 409,
+          stale: response.status === 409 || latest.stale,
           error:
             response.status === 409
               ? copy.previewConflict
@@ -505,6 +510,7 @@ export function useLocalMatching({
         ...latest,
         busy: undefined,
         busyRequest: undefined,
+        stale: false,
         preview: { scope: requestedScope, body, response: response.data },
         pending: undefined,
         receipt: undefined,
@@ -578,7 +584,7 @@ export function useLocalMatching({
         updateState(targetGroupID, (latest) => ({
           ...latest,
           busy: undefined,
-          stale: response.status === 409,
+          stale: response.status === 409 || latest.stale,
           preview: response.status === 409 ? undefined : latest.preview,
           pending: response.status === 409 ? undefined : latest.pending,
           error:
@@ -599,6 +605,7 @@ export function useLocalMatching({
         ...latest,
         busy: undefined,
         receipt: response.data,
+        stale: false,
         pending: undefined,
         preview: undefined,
         notice: { key: "confirmed" },
@@ -633,8 +640,9 @@ export function useLocalMatching({
     workspaceRelease: localMatchingWorkspaceRelease(release),
     files: scopedFiles,
     tracks,
-    assignments: state.assignments,
-    setAssignments,
+    assignments,
+    assign: (memberId, trackId) => updateDraft({ memberId, trackId }),
+    dismissPreview: () => updateDraft(),
     read,
     preview,
     confirm,

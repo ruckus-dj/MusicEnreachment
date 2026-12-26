@@ -1534,6 +1534,44 @@ it("uses the live edition preview as a baseline and keeps explicit removals", as
     screen.getByRole("button", { name: "Выбрать folder/01.flac" }),
   ).toBeInTheDocument();
 
+  // The same IDs in another catalog must not inherit the MusicBrainz removal.
+  server.use(
+    http.get(`/api/provider-catalog/releases/${ids.releaseOne}`, () =>
+      HttpResponse.json({
+        id: ids.releaseOne,
+        title: "Local edition",
+        kind: "release",
+        provider_code: "local",
+        tracks: [
+          {
+            id: ids.trackOne,
+            recording_id: "local-recording",
+            recording_title: "Local track",
+            position: 0,
+            displayed_number: "1",
+          },
+        ],
+      }),
+    ),
+    http.get(
+      `/api/incoming-groups/:group/matching/local/${ids.releaseOne}/suggestions`,
+      () =>
+        HttpResponse.json([
+          { file_member_id: ids.memberOne, provider_track_id: ids.trackOne },
+        ]),
+    ),
+  );
+  window.location.hash = incomingGroupMatchingHref(ids.group, undefined, {
+    localReleaseId: ids.releaseOne,
+  });
+  await findPositions("Local edition");
+  expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Local track");
+  window.location.hash = incomingGroupMatchingHref(ids.group, ids.releaseOne);
+  await findPositions("Первое издание");
+  expect(
+    screen.queryByRole("button", { name: /Снять .* с позиции/ }),
+  ).toBeNull();
+
   assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
   expectAssigned("folder/01.flac", "Диск 1 · трек 1 · Открытие");
 });

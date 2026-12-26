@@ -151,13 +151,6 @@ function LocalMatchingHarness({
     onConfirmed,
   });
 
-  function assign(fileMemberID: string, trackID: string) {
-    const next: Record<string, string> = { ...matching.assignments };
-    if (trackID) next[fileMemberID] = trackID;
-    else delete next[fileMemberID];
-    matching.setAssignments(next);
-  }
-
   return (
     <section>
       <h2>{copy.heading}</h2>
@@ -181,7 +174,7 @@ function LocalMatchingHarness({
                 value={matching.assignments[member.variant_id] ?? ""}
                 disabled={matching.pending || matching.confirmationPending}
                 onChange={(event) =>
-                  assign(member.variant_id, event.target.value)
+                  matching.assign(member.variant_id, event.target.value)
                 }
               >
                 <option value="">{copy.unassigned}</option>
@@ -219,6 +212,9 @@ function LocalMatchingHarness({
       {matching.previewResult && (
         <section aria-label={copy.previewTitle}>
           <h3>{copy.previewTitle}</h3>
+          <button type="button" onClick={matching.dismissPreview}>
+            Back to draft
+          </button>
           <p>
             {copy.previewSummary(
               matching.previewResult.release_title,
@@ -294,6 +290,83 @@ it("prefills Local suggestions without writes and preserves an explicit removal 
   ).toHaveValue("");
   expect(readRelease).toHaveBeenCalledTimes(2);
   expect(matching).not.toHaveBeenCalled();
+});
+
+it("refreshes untouched pairs after preview and keeps only explicit edits per edition", async () => {
+  const other = incomingFile("other", "album/02.flac");
+  const pair = (member: string, track: string) => ({
+    file_member_id: member,
+    provider_track_id: track,
+  });
+  const alternate = "alternate";
+  const detail = {
+    ...release,
+    tracks: [
+      ...(release.tracks ?? []),
+      { ...release.tracks?.[0], id: alternate, position: 1 },
+    ],
+  };
+  let suggestions = [pair(fileID, trackID)];
+  const previews: unknown[] = [];
+  server.use(
+    http.get("/api/provider-catalog/releases/:id", ({ params }) =>
+      HttpResponse.json({ ...detail, id: params.id }),
+    ),
+    http.get("/api/incoming-groups/:group/matching/local/:id/suggestions", () =>
+      HttpResponse.json(suggestions),
+    ),
+    http.post(
+      `/api/incoming-groups/${group.id}/matching/local/preview`,
+      async ({ request }) => {
+        previews.push(await request.json());
+        return HttpResponse.json(matchingPreview);
+      },
+    ),
+  );
+  const editor = (id: string, revision: number) => (
+    <I18nProvider>
+      <LocalMatchingHarness
+        group={{ ...group, members: [fileID, other.variant_id] }}
+        files={[file, other]}
+        authorityRevision={revision}
+        preferredReleaseId={id}
+      />
+    </I18nProvider>
+  );
+  const view = render(editor(releaseID, 2));
+  const first = "Дорожка для файла album/01.flac";
+  const second = "Дорожка для файла album/02.flac";
+  expect(await screen.findByLabelText(first)).toHaveValue(trackID);
+  expect(screen.getByLabelText(second)).toHaveValue("");
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначения" }),
+  );
+  fireEvent.click(await screen.findByText("Back to draft"));
+  suggestions = [pair(fileID, alternate)];
+  view.rerender(editor(releaseID, 3));
+  expect(await screen.findByLabelText(first)).toHaveValue(alternate);
+
+  // The second file has no eligible pair. Explicit assignment is still allowed.
+  fireEvent.change(screen.getByLabelText(second), {
+    target: { value: trackID },
+  });
+  suggestions = [pair(fileID, trackID), pair(other.variant_id, alternate)];
+  fireEvent.click(screen.getByText("Reread release"));
+  expect(await screen.findByLabelText(first)).toHaveValue(trackID);
+  expect(screen.getByLabelText(second)).toHaveValue(trackID);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначения" }),
+  );
+  await screen.findByText("Back to draft");
+  expect(previews.at(-1)).toMatchObject({
+    assignments: [pair(fileID, trackID), pair(other.variant_id, trackID)],
+    expected_authority_revision: 3,
+  });
+  view.rerender(editor("different", 3));
+  expect(await screen.findByLabelText(second)).toHaveValue(alternate);
+  expect(screen.queryByText("Back to draft")).toBeNull();
+  view.rerender(editor(releaseID, 3));
+  expect(await screen.findByLabelText(second)).toHaveValue(trackID);
 });
 
 it("assigns an incoming file and confirms the frozen preview with an exact retry", async () => {
@@ -609,20 +682,39 @@ it("keeps the draft while invalidating a stale preview and replays an uncertain 
       />
     </I18nProvider>,
   );
-  await screen.findByText(
-    /Снимок изменился\. После обновления данных создайте новый предпросмотр/,
-  );
+  const staleNotice =
+    /Снимок изменился\. После обновления данных создайте новый предпросмотр/;
+  await screen.findByText(staleNotice);
   expect(
     screen.queryByRole("heading", { name: "Предпросмотр — только чтение" }),
   ).not.toBeInTheDocument();
-  expect(screen.getByLabelText("Дорожка для файла album/01.flac")).toHaveValue(
-    trackID,
+  expect(
+    await screen.findByLabelText("Дорожка для файла album/01.flac"),
+  ).toHaveValue(trackID);
+
+  expect(screen.getByText(staleNotice)).toBeVisible();
+  fireEvent.click(screen.getByText("Reread release"));
+  await screen.findByLabelText("Дорожка для файла album/01.flac");
+  expect(screen.getByText(staleNotice)).toBeVisible();
+
+  server.use(
+    http.post(
+      `/api/incoming-groups/${group.id}/matching/local/preview`,
+      () => HttpResponse.error(),
+      { once: true },
+    ),
   );
+  fireEvent.click(
+    screen.getByRole("button", { name: "Предпросмотр назначения" }),
+  );
+  await screen.findByRole("alert");
+  expect(screen.getByText(staleNotice)).toBeVisible();
 
   fireEvent.click(
     screen.getByRole("button", { name: "Предпросмотр назначения" }),
   );
   await screen.findByRole("heading", { name: "Предпросмотр — только чтение" });
+  expect(screen.queryByText(staleNotice)).toBeNull();
   expect(previewBodies.at(-1)).toMatchObject({
     assignments: [{ file_member_id: fileID, provider_track_id: trackID }],
     expected_authority_revision: 3,
@@ -647,9 +739,7 @@ it("keeps the draft while invalidating a stale preview and replays an uncertain 
       />
     </I18nProvider>,
   );
-  await screen.findByText(
-    /Снимок изменился\. После обновления данных создайте новый предпросмотр/,
-  );
+  await screen.findByText(staleNotice);
   fireEvent.click(
     screen.getByRole("button", {
       name: "Повторить тот же запрос подтверждения",
@@ -659,6 +749,7 @@ it("keeps the draft while invalidating a stale preview and replays an uncertain 
     /Сопоставление подтверждено для релиза Мой локальный альбом/,
   );
 
+  expect(screen.queryByText(staleNotice)).toBeNull();
   expect(confirmBodies).toHaveLength(2);
   expect(confirmBodies[1]).toEqual(confirmBodies[0]);
   expect(confirmBodies[0]).toMatchObject({

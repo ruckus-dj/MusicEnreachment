@@ -99,7 +99,10 @@ import { useManualReleasePicker } from "./ManualReleasePicker";
 import { useManualSearchPicker } from "./ManualSearchPicker";
 import { matchingBoardScoresFromCandidates } from "./MatchingBoard";
 import { useIncomingPublicationQueue } from "./publicationQueue";
-import { savedAutomaticAssignments } from "./savedAutomaticAssignments";
+import {
+  applyAssignmentDraft,
+  savedAutomaticAssignments,
+} from "./savedAutomaticAssignments";
 import { useIncomingGroupsPanel } from "./useIncomingGroupsPanel";
 
 type ProposalFile = {
@@ -690,17 +693,15 @@ function useLiveMatchingReview(
     () => savedAutomaticAssignments(review, selectedReleaseId),
     [review, selectedReleaseId],
   );
-  const assignmentsByMember = useMemo(() => {
-    const merged: Record<string, string> = { ...savedAssignments };
-    for (const [memberId, trackId] of Object.entries(drafts[draftKey] ?? {})) {
-      // Keep a missing target in the draft without replacing it with a new
-      // suggestion. The file is unassigned in the current layout.
-      if (release?.positions?.some((item) => item.track_id === trackId))
-        merged[memberId] = trackId;
-      else delete merged[memberId];
-    }
-    return merged;
-  }, [drafts, draftKey, release, savedAssignments]);
+  const assignmentsByMember = useMemo(
+    () =>
+      applyAssignmentDraft(
+        savedAssignments,
+        drafts[draftKey],
+        new Set(release?.positions?.map((item) => item.track_id)),
+      ),
+    [drafts, draftKey, release, savedAssignments],
+  );
   const tagOverridesByTrack = tagOverrideDrafts[draftKey] ?? {};
   const files = groupsQuery.data?.files ?? [];
   function invalidateMatching(originGroupId: string) {
@@ -882,10 +883,7 @@ function useLiveMatchingReview(
     )
       return false;
     if (trackId && workspaceAssignments[memberId] === trackId) return false;
-    const next = { ...workspaceAssignments };
-    if (trackId) next[memberId] = trackId;
-    else delete next[memberId];
-    local.setAssignments(next);
+    local.assign(memberId, trackId);
     return true;
   }
   const savedScores = release
@@ -1638,7 +1636,7 @@ function useLiveMatchingReview(
           },
           secondary: {
             label: matchingMessage(locale, "returnToObject"),
-            onPress: () => local.setAssignments(workspaceAssignments),
+            onPress: local.dismissPreview,
             disabled: workspaceBusy || local.pending,
           },
         }

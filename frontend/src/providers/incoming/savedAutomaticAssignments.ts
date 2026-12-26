@@ -28,3 +28,18 @@ export function savedAutomaticAssignments(
   }
   return Object.fromEntries(assigned);
 }
+
+// An empty or missing target is still an explicit decision. Keep it in the
+// draft so a later suggestion cannot silently replace it.
+export function applyAssignmentDraft(
+  suggested: Readonly<Record<string, string>>,
+  draft: Readonly<Record<string, string>> | undefined,
+  tracks: ReadonlySet<string>,
+) {
+  const merged = { ...suggested };
+  for (const [member, track] of Object.entries(draft ?? {})) {
+    if (track && tracks.has(track)) merged[member] = track;
+    else delete merged[member];
+  }
+  return merged;
+}
