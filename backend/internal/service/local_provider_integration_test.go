@@ -222,22 +222,28 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 		t.Fatalf("updated release edition = %#v", edition)
 	}
 	for _, kind := range []string{"release", "releases"} {
-		page, err := catalog.List(ctx, kind, "renamed live external", "local", 10, 0)
+		page, err := catalog.List(ctx, kind, "renamed live artist recording 2001 group", "local", 10, 0)
 		if err != nil {
-			t.Fatalf("list local releases by title and ordered credit terms: %v", err)
+			t.Fatalf("list local releases by mixed terms: %v", err)
 		}
-		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != created.ID {
-			t.Fatalf("multi-term local release search across title, credit name and artist name = %#v", page)
+		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != created.ID || len(page.Items[0].Tracks) != 0 || len(page.Items[0].Credits) != 0 {
+			t.Fatalf("multi-term local release search summary = %#v", page)
 		}
 		if edition := page.Items[0].Edition; edition == nil || edition.ArtistCredit != "Live credit & Alpha credit" || edition.TrackCount != 1 || edition.ReleaseDate != "2001-03-04" || edition.Country != "US" || edition.Format != "Vinyl" || edition.Label != "Second label" || edition.CatalogNumber != "CAT-2" || edition.Disambiguation != "" {
 			t.Fatalf("local release %q edition summary = %#v", kind, edition)
 		}
-		page, err = catalog.List(ctx, kind, "renamed live absent", "local", 10, 0)
+		page, err = catalog.List(ctx, kind, "renamed live 1999", "local", 10, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if page.Total != 0 || len(page.Items) != 0 {
 			t.Fatalf("local release search did not require every term: %#v", page)
+		}
+	}
+	for _, query := range []string{other.ID.String(), other.ProviderKey + " reordered"} {
+		page, err := catalog.List(ctx, "release", query, "local", 10, 0)
+		if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].ID != other.ID {
+			t.Fatalf("local release by %q = %#v, %v", query, page, err)
 		}
 	}
 	impossible := updated
@@ -302,7 +308,11 @@ func TestLocalProviderCRUDPreservesIdentityAndCrossProviderReferencesPostgreSQL(
 	if title != "External recording" || artist != "External artist" {
 		t.Fatalf("retiring position changed shared recording or artist: %q, %q", title, artist)
 	}
-	page, err := catalog.List(ctx, "releases", "renamed", "local", 10, 0)
+	page, err := catalog.List(ctx, "releases", "renamed recording", "local", 10, 0)
+	if err != nil || page.Total != 0 || len(page.Items) != 0 {
+		t.Fatalf("retired track matched local release = %#v, %v", page, err)
+	}
+	page, err = catalog.List(ctx, "releases", "renamed", "local", 10, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

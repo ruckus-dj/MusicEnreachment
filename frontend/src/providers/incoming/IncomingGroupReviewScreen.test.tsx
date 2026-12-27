@@ -414,6 +414,14 @@ function expectAssigned(file: string, position: string, locale = "ru") {
 beforeEach(() => {
   window.location.hash = "";
   vi.restoreAllMocks();
+  server.use(
+    http.get("/api/settings/catalogs", () =>
+      HttpResponse.json([
+        { code: "musicbrainz", enabled: true, priority: 10 },
+        { code: "local", enabled: true, priority: 20 },
+      ]),
+    ),
+  );
 });
 
 afterEach(() => {
@@ -489,6 +497,68 @@ it.each([
       : "Disc 1 · track 1 · Local track";
   assignFromRail("folder/01.flac", position, locale);
   expectAssigned("folder/01.flac", position, locale);
+});
+
+it("retries catalog settings and excludes disabled MusicBrainz from group search", async () => {
+  const musicBrainz = vi.fn();
+  const unexpected = () => {
+    musicBrainz();
+    return HttpResponse.json({}, { status: 503 });
+  };
+  const local = vi.fn();
+  server.use(
+    http.get(
+      "/api/settings/catalogs",
+      () => HttpResponse.json({}, { status: 503 }),
+      { once: true },
+    ),
+    http.get("/api/settings/catalogs", () =>
+      HttpResponse.json([
+        { code: "musicbrainz", enabled: false, priority: 10 },
+        { code: "local", enabled: true, priority: 20 },
+      ]),
+    ),
+    http.post("/api/incoming-groups/:group/manual-search", unexpected),
+    http.post(
+      "/api/incoming-groups/:group/matching/manual-release",
+      unexpected,
+    ),
+    http.get("/api/provider-catalog/releases", ({ request }) => {
+      local(new URL(request.url).searchParams.get("q"));
+      return HttpResponse.json({ items: [], total: 0, limit: 10, offset: 0 });
+    }),
+  );
+  setup(review(), "en", undefined, false, {
+    view: "matching",
+    groupId: ids.group,
+  });
+  await openMatching("en");
+  await screen.findByRole("combobox", { name: "Release (manual selection)" });
+  const pane = editionSearch("en");
+  const retry = await pane.findByRole("button", {
+    name: "Retry reading results",
+  });
+  await waitFor(() => expect(retry).toBeEnabled());
+  fireEvent.click(retry);
+  await pane.findByRole("option", { name: "Local" });
+  fireEvent.click(pane.getByText("MusicBrainz MBID or link"));
+  expect(
+    pane.getByRole("textbox", { name: "Release MBID or official URL" }),
+  ).toBeDisabled();
+  const catalog = pane.getByRole("combobox", { name: "Catalog" });
+  expect(catalog).toHaveValue("");
+  expect(
+    within(catalog).queryByRole("option", { name: "MusicBrainz" }),
+  ).toBeNull();
+  fireEvent.change(
+    pane.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
+    { target: { value: "Anthology" } },
+  );
+  fireEvent.click(pane.getByRole("button", { name: "Search" }));
+  await pane.findByText("No matches found.");
+  expect(local).toHaveBeenCalledExactlyOnceWith("Anthology");
+  expect(musicBrainz).not.toHaveBeenCalled();
+  expect(window.location.hash).toBe(incomingGroupMatchingHref(ids.group));
 });
 
 it("opens one group matching route from the list and keeps the draft when returning", async () => {

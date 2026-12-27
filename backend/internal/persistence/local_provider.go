@@ -124,17 +124,27 @@ func (r *LocalProviderRepository) List(ctx context.Context, kind, query, provide
 	pattern := "%" + strings.TrimSpace(query) + "%"
 	where := "(?='all' OR p.code=?) AND (" + titleExpr + " ILIKE ? OR e.provider_key ILIKE ?)"
 	args := []any{provider, provider, pattern, pattern}
-	// Local release search matches every whitespace-separated term across the
-	// title and the release's ordered artist credits, while provider keys keep
-	// matching the whole query.
+	// Match all terms on the same release. Keep whole-query provider key
+	// substring matching and allow exact IDs alongside other terms.
 	if kind == "releases" && provider == "local" && strings.TrimSpace(query) != "" {
 		terms := strings.Fields(query)
 		matches := make([]string, 0, len(terms))
 		args = []any{provider, provider, pattern}
 		for _, term := range terms {
 			termPattern := "%" + term + "%"
-			matches = append(matches, `(e.title ILIKE ? OR EXISTS (SELECT 1 FROM provider_release_artist_credit credit JOIN provider_artist artist ON artist.id=credit.artist_id WHERE credit.provider_id=e.provider_id AND credit.release_id=e.id AND credit.present AND (credit.credit_name ILIKE ? OR artist.name ILIKE ?)))`)
-			args = append(args, termPattern, termPattern, termPattern)
+			matches = append(matches, `(e.title ILIKE ? OR e.metadata->>'release_group_title' ILIKE ?
+				OR left(e.metadata->'edition'->>'release_date', 4) = ?
+				OR e.id::text = lower(?) OR e.provider_key = lower(?)
+				OR EXISTS (
+					SELECT 1 FROM provider_release_artist_credit credit JOIN provider_artist artist ON artist.id=credit.artist_id
+					WHERE credit.provider_id=e.provider_id AND credit.release_id=e.id AND credit.present
+						AND (credit.credit_name ILIKE ? OR artist.name ILIKE ?))
+				OR EXISTS (
+					SELECT 1 FROM provider_release_track track JOIN provider_recording recording ON recording.id=track.recording_id
+					WHERE track.provider_id=e.provider_id AND track.release_id=e.id AND track.present
+						AND CASE WHEN jsonb_typeof(track.metadata->'title_override')='string'
+							THEN track.metadata->>'title_override' ELSE recording.title END ILIKE ?))`)
+			args = append(args, termPattern, termPattern, term, term, term, termPattern, termPattern, termPattern)
 		}
 		where = "(?='all' OR p.code=?) AND (e.provider_key ILIKE ? OR (" + strings.Join(matches, " AND ") + "))"
 	}

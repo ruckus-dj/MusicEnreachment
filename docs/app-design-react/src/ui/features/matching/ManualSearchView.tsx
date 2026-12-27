@@ -142,7 +142,13 @@ export function ManualSearchView({
 		values?: Record<string, string | number>,
 	) => manualSearchMessage(locale, key, values);
 	const pageLimit = pageLimitValue(limit);
-	const canSearch = Boolean(query.trim() && pageLimit && !pending && !disabled);
+	const canSearch = Boolean(
+		query.trim() &&
+			pageLimit &&
+			!pending &&
+			!disabled &&
+			catalogs?.length !== 0,
+	);
 	const showProviders = variant === "editions";
 	const selection = normalizedSelection(selectedItem);
 	const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;

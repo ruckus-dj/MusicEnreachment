@@ -27,6 +27,7 @@ type manualReleaseSelectionInput struct {
 type manualReleaseSelectionOutput struct {
 	Body struct {
 		OperationID uuid.UUID `json:"operation_id"`
+		ReleaseID   uuid.UUID `json:"release_id"`
 	}
 }
 
@@ -56,6 +57,7 @@ func registerManualReleaseSelection(api huma.API, selection *service.ManualRelea
 		}
 		output := &manualReleaseSelectionOutput{}
 		output.Body.OperationID = operation.ID
+		output.Body.ReleaseID = releaseID
 		return output, nil
 	})
 }

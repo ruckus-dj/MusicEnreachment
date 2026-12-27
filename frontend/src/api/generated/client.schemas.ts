@@ -2776,6 +2776,7 @@ export interface ManualReleaseSelectionOutputBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
   operation_id: string;
+  release_id: string;
 }
 
 export interface MatchingConfirmedSource {

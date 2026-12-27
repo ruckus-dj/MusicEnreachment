@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -9,7 +10,7 @@ import {
 import { HttpResponse, http } from "msw";
 import { afterEach, expect, it, vi } from "vitest";
 import { subscribeToOperation } from "../../api/client/operations";
-import { getGetIncomingGroupManualPickerSearchQueryKey } from "../../api/generated/client";
+import * as client from "../../api/generated/client";
 import type { ManualPickerSearchBody } from "../../api/generated/client.schemas";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
 import { createMemoryStorage } from "../../test/memoryStorage";
@@ -28,6 +29,13 @@ vi.mock("../../api/client/operations", () => ({
 }));
 
 const freeformQuery = "anacondaz выходи за меня";
+const sharedId = "11111111-1111-4111-8111-111111111111";
+const officialURL = `https://musicbrainz.org/release/${sharedId}`;
+const editionURL = `https://musicbrainz.example/release/${sharedId}`;
+const policies = [
+  { code: "musicbrainz", enabled: true, priority: 10 },
+  { code: "local", enabled: true, priority: 20 },
+];
 
 function LocaleToggle() {
   const { locale, setPreference } = useI18n();
@@ -48,6 +56,7 @@ function PickerMount(props: Parameters<typeof useManualSearchPicker>[0]) {
 }
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
@@ -62,7 +71,12 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   const startBodies: ManualPickerSearchBody[] = [];
   const resultOperations: string[] = [];
   const onSelectRelease = vi.fn();
+  const readCatalogs = vi.fn();
   server.use(
+    http.get("/api/settings/catalogs", () => {
+      readCatalogs();
+      return HttpResponse.json(policies);
+    }),
     http.post(
       "/api/incoming-groups/group-1/manual-search",
       async ({ request }) => {
@@ -213,7 +227,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   await screen.findByText("Results 3–4 of 6");
   await waitFor(() => {
     const secondPageQuery = queryClient.getQueryState([
-      ...getGetIncomingGroupManualPickerSearchQueryKey(
+      ...client.getGetIncomingGroupManualPickerSearchQueryKey(
         "group-1",
         "operation-2",
       ),
@@ -272,7 +286,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
       startBodies.length > 2 ? startBodies[2].request_id : undefined;
     const thirdPageQuery = requestId
       ? queryClient.getQueryState([
-          ...getGetIncomingGroupManualPickerSearchQueryKey(
+          ...client.getGetIncomingGroupManualPickerSearchQueryKey(
             "group-1",
             "operation-3",
           ),
@@ -363,6 +377,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   );
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   expect(starts).toBe(3);
+  expect(readCatalogs).not.toHaveBeenCalled();
 
   queryClient.clear();
 });
@@ -423,25 +438,26 @@ it("shows a localized fallback for a detail-less rejection without extra request
   queryClient.clear();
 });
 
-it("shows Local and MusicBrainz editions with shared metadata and no relevance score or implicit selection", async () => {
+function editionSearchFixture(mbCount = 1) {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "en");
   vi.stubGlobal("localStorage", storage);
 
-  const localReleaseId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  const musicBrainzReleaseId = "11111111-1111-4111-8111-111111111111";
   const onSelectRelease = vi.fn();
   const onSelectLocalRelease = vi.fn();
   const onPrepare = vi.fn();
   const localSearch = vi.fn();
-  const musicBrainzSearch = vi.fn();
+  const musicBrainzSearch = vi.fn<(body: ManualPickerSearchBody) => void>();
   server.use(
+    http.get("/api/settings/catalogs", () => HttpResponse.json(policies)),
     http.get("/api/provider-catalog/releases", ({ request }) => {
-      localSearch(new URL(request.url).searchParams.get("q"));
+      const params = new URL(request.url).searchParams;
+      const offset = Number(params.get("offset"));
+      localSearch(Object.fromEntries(params));
       return HttpResponse.json({
         items: [
           {
-            id: localReleaseId,
+            id: sharedId,
             title: "Local anthology",
             provider_code: "local",
             edition: {
@@ -455,18 +471,18 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
               disambiguation: "Reissue",
             },
           },
-        ],
+        ].slice(offset),
         total: 1,
-        limit: 10,
-        offset: 0,
+        limit: Number(params.get("limit")),
+        offset,
       });
     }),
     http.post(
       "/api/incoming-groups/group-1/manual-search",
       async ({ request }) => {
-        musicBrainzSearch(await request.json());
+        musicBrainzSearch((await request.json()) as ManualPickerSearchBody);
         return HttpResponse.json(
-          { operation_id: "operation-1" },
+          { operation_id: String(musicBrainzSearch.mock.calls.length) },
           { status: 202 },
         );
       },
@@ -482,22 +498,31 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
         updated_at: "2026-11-14T00:00:01Z",
       }),
     ),
-    http.get("/api/incoming-groups/group-1/manual-search/:operationId", () =>
-      HttpResponse.json({
-        payload: {
-          count: 1,
-          offset: 0,
-          releases: [
-            {
-              id: musicBrainzReleaseId,
-              title: "MusicBrainz anthology",
-              "artist-credit": [{ name: "MusicBrainz anthology" }],
-              "track-count": 12,
-              score: 100,
-            },
-          ],
-        },
-      }),
+    http.get(
+      "/api/incoming-groups/group-1/manual-search/:operationId",
+      ({ params }) => {
+        const [body] =
+          musicBrainzSearch.mock.calls[Number(params.operationId) - 1];
+        const offset = body.offset ?? 0;
+        const releases = Array.from({ length: mbCount }, (_, index) => {
+          const id = sharedId.slice(0, -1) + (index + 1);
+          return {
+            id,
+            url: editionURL.replace(sharedId, id),
+            title: index ? `Edition ${index + 1}` : "MusicBrainz anthology",
+            "artist-credit": [{ name: "MusicBrainz anthology" }],
+            "track-count": 12,
+            score: 100,
+          };
+        });
+        return HttpResponse.json({
+          payload: {
+            count: mbCount,
+            offset,
+            releases: releases.slice(offset, offset + (body.limit ?? 0)),
+          },
+        });
+      },
     ),
   );
 
@@ -506,14 +531,17 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   });
   function ReviewMount({
     sourceTags,
+    selectedLocalReleaseId,
   }: {
     sourceTags?: Record<string, readonly string[] | null>;
+    selectedLocalReleaseId?: string;
   }) {
     const { locale } = useI18n();
     const search = useManualSearchPicker({
       suggestedQuery: queryFromTags(sourceTags, false),
       groupId: "group-1",
       groupRevision: "revision-1",
+      selectedLocalReleaseId,
       onSelectRelease,
       onSelectLocalRelease,
     });
@@ -522,7 +550,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
         locale={locale}
         search={search}
         preparation={{
-          value: `https://musicbrainz.org/release/${musicBrainzReleaseId}`,
+          value: officialURL,
           onValueChange: vi.fn(),
           onPrepare,
         }}
@@ -531,18 +559,51 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
       />
     );
   }
-  const view = (sourceTags?: Record<string, readonly string[] | null>) => (
+  const view = (
+    sourceTags?: Record<string, readonly string[] | null>,
+    selectedLocalReleaseId?: string,
+  ) => (
     <I18nProvider>
       <QueryClientProvider client={queryClient}>
         <LocaleToggle />
-        <ReviewMount sourceTags={sourceTags} />
+        <ReviewMount
+          sourceTags={sourceTags}
+          selectedLocalReleaseId={selectedLocalReleaseId}
+        />
       </QueryClientProvider>
     </I18nProvider>
   );
 
+  return {
+    view,
+    queryClient,
+    localSearch,
+    musicBrainzSearch,
+    onPrepare,
+    onSelectRelease,
+    onSelectLocalRelease,
+  };
+}
+
+it("shows Local and MusicBrainz editions with shared metadata and no relevance score or implicit selection", async () => {
+  const {
+    view,
+    queryClient,
+    localSearch,
+    musicBrainzSearch,
+    onPrepare,
+    onSelectRelease,
+    onSelectLocalRelease,
+  } = editionSearchFixture();
   const { rerender } = render(
     view({ TITLE: ["Not an edition title"], ALBUM: null }),
   );
+  await screen.findByRole("option", { name: "MusicBrainz" });
+  const catalog = screen.getByRole("combobox", { name: "Catalog" });
+  expect(catalog).toHaveValue("");
+  expect(
+    within(catalog).getByRole("option", { name: "All enabled catalogs" }),
+  ).toHaveValue("");
   const query = screen.getByRole("textbox", {
     name: "Search Local and MusicBrainz",
   });
@@ -561,7 +622,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(exact.closest("details")).toHaveAttribute("open");
   expect(
     screen.getByRole("textbox", { name: "Release MBID or official URL" }),
-  ).toHaveValue(`https://musicbrainz.org/release/${musicBrainzReleaseId}`);
+  ).toHaveValue(officialURL);
   fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
   expect(onPrepare).toHaveBeenCalledOnce();
   fireEvent.click(exact);
@@ -581,7 +642,9 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(musicBrainzSearch).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   await screen.findByText("Results 1–2 of 2");
-  expect(localSearch).toHaveBeenCalledExactlyOnceWith(suggested);
+  expect(localSearch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ q: suggested, provider: "local", limit: "10" }),
+  );
   expect(musicBrainzSearch).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
       query: suggested,
@@ -609,8 +672,38 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(
     within(musicBrainzRow).queryByText(/MusicBrainz score/),
   ).not.toBeInTheDocument();
+  expect(localRow.nextElementSibling).toBe(musicBrainzRow);
+  expect(within(localRow).queryByRole("link")).toBeNull();
+  const link = within(musicBrainzRow).getByRole("link", {
+    name: "Open edition in MusicBrainz",
+  });
+  expect(link).toHaveAttribute("href", editionURL);
+  expect(link).toHaveAttribute("target", "_blank");
+  link.focus();
+  expect(link).toHaveFocus();
+  fireEvent.keyDown(link, { key: "Enter" });
+  // jsdom does not dispatch the native keyboard click for an anchor.
+  fireEvent.click(link, { detail: 0 });
+  fireEvent.keyUp(link, { key: "Enter" });
+  fireEvent.click(link, { detail: 1 });
+  expect(onPrepare).toHaveBeenCalledOnce();
   expect(onSelectRelease).not.toHaveBeenCalled();
   expect(onSelectLocalRelease).not.toHaveBeenCalled();
+  fireEvent.click(within(localRow).getByRole("button"));
+  expect(onSelectLocalRelease).toHaveBeenCalledExactlyOnceWith(sharedId);
+  expect(onSelectRelease).not.toHaveBeenCalled();
+  rerender(view({ ALBUM: [suggested] }, sharedId));
+  expect(within(localRow).getByRole("button")).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(within(musicBrainzRow).getByRole("button")).toHaveAttribute(
+    "aria-pressed",
+    "false",
+  );
+  fireEvent.click(within(musicBrainzRow).getByRole("button"));
+  expect(onSelectRelease).toHaveBeenCalledExactlyOnceWith(sharedId);
+  expect(onSelectLocalRelease).toHaveBeenCalledOnce();
 
   rerender(view({ ARTIST: ["Другой артист"], ALBUM: ["Другой альбом"] }));
   fireEvent.click(screen.getByRole("button", { name: "Switch locale" }));
@@ -623,5 +716,197 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(localSearch).toHaveBeenCalledOnce();
   expect(musicBrainzSearch).toHaveBeenCalledOnce();
 
+  queryClient.clear();
+});
+
+async function openEditionSearch(mbCount = 1) {
+  const fixture = editionSearchFixture(mbCount);
+  const { unmount } = render(fixture.view({ ALBUM: ["Anthology"] }));
+  await screen.findByRole("option", { name: "Local" });
+  const catalog = screen.getByRole("combobox", { name: "Catalog" });
+  return {
+    ...fixture,
+    unmount,
+    select: (value: string) => fireEvent.change(catalog, { target: { value } }),
+    search: () =>
+      fireEvent.click(screen.getByRole("button", { name: "Search" })),
+  };
+}
+
+it.each([
+  "catalog disabled",
+  "group closed",
+])("does not start MusicBrainz after %s while Local is pending", async (reason) => {
+  const { search, queryClient, unmount } = await openEditionSearch();
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const response = pending.then(() => ({
+    status: 200 as const,
+    headers: new Headers(),
+    data: { items: [], total: 0, offset: 0, limit: 10 },
+  }));
+  const local = vi
+    .spyOn(client, "listLocalProviderReleases")
+    .mockReturnValueOnce(response);
+  const start = vi.spyOn(client, "startIncomingGroupManualPickerSearch");
+  search();
+  expect(local).toHaveBeenCalledOnce();
+  if (reason === "group closed") {
+    unmount();
+    expect(local.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  } else {
+    queryClient.setQueryData(client.getGetCatalogPoliciesQueryKey(), {
+      status: 200,
+      data: policies.map((item) => ({
+        ...item,
+        enabled: item.code === "local",
+      })),
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: "MusicBrainz" })).toBeNull(),
+    );
+  }
+  await act(async () => {
+    release();
+    await response;
+  });
+  expect(start).not.toHaveBeenCalled();
+  expect(screen.queryByText("No matches found.")).toBeNull();
+  queryClient.clear();
+});
+
+async function openFirstMixedPage() {
+  const fixture = await openEditionSearch(3);
+  fireEvent.click(screen.getByText("Results per page"));
+  fireEvent.change(
+    screen.getByRole("spinbutton", { name: "Number of results" }),
+    { target: { value: "2" } },
+  );
+  fixture.search();
+  await screen.findByText("Results 1–2 of 4");
+  return fixture;
+}
+
+it("pages from Local into MusicBrainz and resets the page when changing catalog", async () => {
+  const { localSearch, musicBrainzSearch, select, search, queryClient } =
+    await openFirstMixedPage();
+  expect(screen.getByText("Local anthology")).toBeVisible();
+  expect(screen.getByText("MusicBrainz anthology")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByText("Results 3–4 of 4");
+  expect(screen.getByText("Edition 2")).toBeVisible();
+  expect(screen.getByText("Edition 3")).toBeVisible();
+  expect(screen.queryByText("Local anthology")).toBeNull();
+  expect(
+    musicBrainzSearch.mock.calls.map(([{ offset, limit }]) => [offset, limit]),
+  ).toEqual([
+    [0, 1],
+    [1, 2],
+  ]);
+
+  const localPages = localSearch.mock.calls.length;
+  select("MusicBrainz");
+  expect(screen.queryByText("Edition 3")).toBeNull();
+  search();
+  await screen.findByText("Results 1–2 of 3");
+  expect(localSearch).toHaveBeenCalledTimes(localPages);
+  expect(musicBrainzSearch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ offset: 0, limit: 2 }),
+  );
+  select("Local");
+  search();
+  await screen.findByText("Results 1–1 of 1");
+  expect(screen.getByText("Local anthology")).toBeVisible();
+  expect(screen.queryByText("MusicBrainz anthology")).toBeNull();
+  expect(musicBrainzSearch).toHaveBeenCalledTimes(3);
+  queryClient.clear();
+});
+
+it("replaces a failed MusicBrainz page when retrying Local shifts its offset", async () => {
+  const { musicBrainzSearch, queryClient } = await openFirstMixedPage();
+  server.use(
+    http.get(
+      "/api/provider-catalog/releases",
+      () => HttpResponse.json({ detail: "Local offline" }, { status: 503 }),
+      { once: true },
+    ),
+    http.get("/api/incoming-groups/group-1/manual-search/2", () =>
+      HttpResponse.json({ detail: "Page unavailable" }, { status: 503 }),
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByText(/Page unavailable/);
+  const local = screen
+    .getAllByRole("alert")
+    .find((alert) => alert.textContent?.includes("Local offline"));
+  if (!local) throw new Error("Missing Local retry");
+  fireEvent.click(within(local).getByRole("button"));
+  await screen.findByText("Results 3–4 of 4");
+  expect(screen.getByText("Edition 2")).toBeVisible();
+  expect(screen.getByText("Edition 3")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(musicBrainzSearch).toHaveBeenCalledTimes(3);
+  const [, [failed], [replacement]] = musicBrainzSearch.mock.calls;
+  expect(failed).toMatchObject({ offset: 2, limit: 2 });
+  expect(replacement).toMatchObject({ offset: 1, limit: 2 });
+  expect(replacement.request_id).not.toBe(failed.request_id);
+  queryClient.clear();
+});
+
+it("routes an official release URL only to MusicBrainz and rejects it in Local", async () => {
+  const { localSearch, musicBrainzSearch, select, search, queryClient } =
+    await openEditionSearch();
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
+    { target: { value: officialURL } },
+  );
+  search();
+  await screen.findByText("MusicBrainz anthology");
+  expect(musicBrainzSearch).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ query: officialURL, limit: 10, offset: 0 }),
+  );
+  select("Local");
+  search();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "No selected catalog recognizes this release link.",
+  );
+  expect(screen.queryByText("MusicBrainz anthology")).toBeNull();
+  expect(localSearch).not.toHaveBeenCalled();
+  expect(musicBrainzSearch).toHaveBeenCalledOnce();
+  queryClient.clear();
+});
+
+it.each([
+  "Local",
+  "MusicBrainz",
+])("retries only %s while keeping the other edition available", async (failed) => {
+  const { localSearch, musicBrainzSearch, search, queryClient } =
+    await openEditionSearch();
+  const unavailable = () =>
+    HttpResponse.json({ detail: `${failed} unavailable` }, { status: 503 });
+  const localFailed = failed === "Local";
+  server.use(
+    localFailed
+      ? http.get("/api/provider-catalog/releases", unavailable, { once: true })
+      : http.post("/api/incoming-groups/group-1/manual-search", unavailable, {
+          once: true,
+        }),
+  );
+  search();
+  const other = localFailed ? "MusicBrainz anthology" : "Local anthology";
+  await screen.findByText(other);
+  expect(await screen.findByRole("alert")).toHaveTextContent(failed);
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Retry reading results" }),
+  );
+  expect(screen.getByText(other)).toBeVisible();
+  await screen.findByText("Results 1–2 of 2");
+  expect(screen.getByText("Local anthology")).toBeVisible();
+  expect(screen.getByText("MusicBrainz anthology")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(localSearch).toHaveBeenCalledOnce();
+  expect(musicBrainzSearch).toHaveBeenCalledOnce();
   queryClient.clear();
 });

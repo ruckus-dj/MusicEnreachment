@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { subscribeToOperation } from "../../api/client/operations";
 import type { ManualReleaseSelectionBody } from "../../api/generated/client.schemas";
 import { I18nProvider, useI18n } from "../../app/i18n/host";
@@ -62,6 +62,27 @@ function renderPicker(onPrepared = vi.fn()) {
   return { onPrepared, queryClient };
 }
 
+async function prepareRelease(value?: string) {
+  if (value) {
+    const input = screen.getByRole("textbox", {
+      name: "Release MBID or official URL",
+    });
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value } });
+  }
+  const button = screen.getByRole("button", { name: "Prepare release" });
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+}
+
+beforeEach(() => {
+  server.use(
+    http.get("/api/settings/catalogs", () =>
+      HttpResponse.json([{ code: "musicbrainz", enabled: true, priority: 10 }]),
+    ),
+  );
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.mocked(subscribeToOperation).mockClear();
@@ -77,7 +98,7 @@ it("prepares an explicitly entered release and reports only its canonical MBID",
       async ({ request }) => {
         bodies.push((await request.json()) as ManualReleaseSelectionBody);
         return HttpResponse.json(
-          { operation_id: "operation-1" },
+          { operation_id: "operation-1", release_id: releaseMBID },
           { status: 202 },
         );
       },
@@ -97,11 +118,7 @@ it("prepares an explicitly entered release and reports only its canonical MBID",
   );
   const { onPrepared, queryClient } = renderPicker();
 
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Release MBID or official URL" }),
-    { target: { value: officialURL } },
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease(officialURL);
   await screen.findByText("Release prepared.");
 
   expect(onPrepared).toHaveBeenCalledWith(releaseMBID);
@@ -152,7 +169,7 @@ it("retains the admitted request for retry and falls back to safe operation erro
             { status: 503 },
           );
         return HttpResponse.json(
-          { operation_id: "operation-2" },
+          { operation_id: "operation-2", release_id: releaseMBID },
           { status: 202 },
         );
       },
@@ -172,16 +189,12 @@ it("retains the admitted request for retry and falls back to safe operation erro
   );
   const { onPrepared, queryClient } = renderPicker();
 
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Release MBID or official URL" }),
-    { target: { value: releaseMBID } },
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease(releaseMBID);
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Could not prepare the release (HTTP 503).",
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease();
   expect(
     await screen.findByText("MusicBrainz release was not found."),
   ).toBeInTheDocument();
@@ -194,7 +207,7 @@ it("retains the admitted request for retry and falls back to safe operation erro
   queryClient.clear();
 });
 
-it("does not reuse an uncertain submission for a different release", async () => {
+it("does not identify an uncertain URL by its final segment", async () => {
   const otherMBID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   const bodies: ManualReleaseSelectionBody[] = [];
   let starts = 0;
@@ -210,7 +223,7 @@ it("does not reuse an uncertain submission for a different release", async () =>
             { status: 503 },
           );
         return HttpResponse.json(
-          { operation_id: "operation-2" },
+          { operation_id: "operation-2", release_id: otherMBID },
           { status: 202 },
         );
       },
@@ -241,14 +254,14 @@ it("does not reuse an uncertain submission for a different release", async () =>
           groupId="group-1"
           groupRevision="revision-1"
           evaluationRevision="evaluation-1"
-          searchRelease={officialURL}
+          searchRelease={`https://foreign.invalid/release/${otherMBID}`}
           onPrepared={onPrepared}
         />
       </QueryClientProvider>
     </I18nProvider>,
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Could not prepare the release (HTTP 503).",
   );
@@ -272,7 +285,7 @@ it("does not reuse an uncertain submission for a different release", async () =>
     ).toHaveValue(otherMBID),
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease();
   await screen.findByText("Release prepared.");
 
   expect(onPrepared).toHaveBeenCalledWith(otherMBID);
@@ -298,7 +311,10 @@ it("keeps an in-flight result from the previous selection off the new input", as
         starts += 1;
         bodies.push((await request.json()) as ManualReleaseSelectionBody);
         return HttpResponse.json(
-          { operation_id: starts === 1 ? "operation-3" : "operation-4" },
+          {
+            operation_id: starts === 1 ? "operation-3" : "operation-4",
+            release_id: starts === 1 ? releaseMBID : otherMBID,
+          },
           { status: 202 },
         );
       },
@@ -348,7 +364,7 @@ it("keeps an in-flight result from the previous selection off the new input", as
     </I18nProvider>,
   );
 
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease();
   expect(await screen.findByText("Preparing release…")).toBeInTheDocument();
 
   rerender(
@@ -372,7 +388,7 @@ it("keeps an in-flight result from the previous selection off the new input", as
   expect(onPrepared).not.toHaveBeenCalled();
 
   await waitFor(() => expect(unsubscribe).toHaveBeenCalledWith("operation-3"));
-  fireEvent.click(screen.getByRole("button", { name: "Prepare release" }));
+  await prepareRelease();
   await screen.findByText("Release prepared.");
 
   expect(onPrepared).toHaveBeenCalledWith(otherMBID);
@@ -391,7 +407,7 @@ it("prefills the explicit selection from the release search without preparing it
   server.use(
     http.post("/api/incoming-groups/prefill/matching/manual-release", () => {
       return HttpResponse.json(
-        { operation_id: "prefill-operation" },
+        { operation_id: "prefill-operation", release_id: releaseMBID },
         { status: 202 },
       );
     }),

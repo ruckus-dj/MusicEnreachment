@@ -19,6 +19,7 @@ import {
   type IncomingOperationError,
   useIncomingOperationFollower,
 } from "./IncomingOperationFollower";
+import { useManualCatalogs } from "./manualCatalogs";
 
 type ManualReleasePickerProps = {
   groupId: string;
@@ -55,26 +56,12 @@ type GroupState = {
   body?: RequestBody;
   admitting?: boolean;
   operationId?: string;
+  releaseId?: string;
   error?: string;
   errorKey?: ManualReleasePreparationMessageKey;
   errorStatus?: number;
   finished?: boolean;
 };
-
-const releaseIDPattern =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-
-function canonicalReleaseID(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  if (!trimmed) return undefined;
-  const releaseID = trimmed.slice(trimmed.lastIndexOf("/") + 1);
-  return releaseIDPattern.test(releaseID) ? releaseID.toLowerCase() : undefined;
-}
-
-function normalizedSelection(value: string | undefined): string {
-  const trimmed = value?.trim() ?? "";
-  return canonicalReleaseID(trimmed) ?? trimmed;
-}
 
 // A retained request body is only reusable while it still describes the
 // current selection and revision intent; otherwise the input is a new intent.
@@ -85,8 +72,7 @@ function matchesRequestBody(
 ): body is RequestBody {
   return (
     body !== undefined &&
-    normalizedSelection(body.selected_release) ===
-      normalizedSelection(selection) &&
+    body.selected_release.trim() === selection.trim() &&
     body.expected_group_revision === revisions.groupRevision &&
     body.expected_evaluation_revision === revisions.evaluationRevision
   );
@@ -116,6 +102,7 @@ export function useManualReleasePicker({
   onPrepared,
 }: ManualReleasePickerProps): ManualReleasePreparationModel {
   const { locale } = useI18n();
+  const enabled = useManualCatalogs().catalogs.includes("MusicBrainz");
   const message = (
     key: ManualReleasePreparationMessageKey,
     values?: Record<string, string | number>,
@@ -223,7 +210,7 @@ export function useManualReleasePicker({
         void queryClient.invalidateQueries({
           queryKey: getGetIncomingGroupMatchingQueryKey(submittedGroupId),
         });
-        const releaseID = canonicalReleaseID(submitted.body?.selected_release);
+        const releaseID = submitted.releaseId;
         const sameIntent = matchesRequestBody(
           submitted.body,
           submitted.value,
@@ -296,7 +283,7 @@ export function useManualReleasePicker({
       ...currentRevisionsRef.current,
     };
     const latest = statesRef.current[requestedGroupId] ?? { value: "" };
-    if (!selection.trim()) return;
+    if (!enabled || !selection.trim()) return;
     if (!options.allowDisabled && disabled) return;
     if (operationIsPending(latest, snapshotsRef.current)) return;
     // An action observed for a previous group or revision must not admit a
@@ -360,6 +347,7 @@ export function useManualReleasePicker({
           ...current[requestedGroupId],
           admitting: false,
           operationId: response.data.operation_id,
+          releaseId: response.data.release_id,
         },
       }));
     } catch (reason) {
@@ -470,7 +458,7 @@ export function useManualReleasePicker({
       }),
     })),
     value: state.value,
-    disabled,
+    disabled: disabled || !enabled,
     pending: operationPending,
     prepared: Boolean(state.finished),
     prepareDisabled: operation?.state === "failed",

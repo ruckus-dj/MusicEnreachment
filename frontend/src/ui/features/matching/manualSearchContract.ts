@@ -12,6 +12,7 @@ export type ManualSearchViewItem = {
 	id: string;
 	title: string;
 	provider: ManualSearchProvider;
+	href?: string;
 	artistCredit?: string;
 	disambiguation?: string;
 	releaseGroupTitle?: string;
@@ -46,6 +47,9 @@ export type ManualSearchViewProps = {
 	variant?: ManualSearchVariant;
 	compact?: boolean;
 	actions?: ReactNode;
+	catalogs?: readonly string[];
+	catalog?: string;
+	onCatalogChange?: (catalog: string) => void;
 	query: string;
 	limit: string;
 	offset: number;
@@ -64,6 +68,12 @@ export type ManualSearchViewProps = {
 
 export const manualSearchViewMessages = {
 	en: {
+		catalog: "Catalog",
+		all: "All enabled catalogs",
+		none: "No catalogs enabled",
+
+		offline: "{provider} is unavailable. Results may be incomplete.",
+		invalidLink: "No selected catalog recognizes this release link.",
 		invalidResults: "MusicBrainz returned invalid search results.",
 		invalidLocalResults: "Local returned invalid search results.",
 		readResultsFailed: "Could not read search results.",
@@ -111,6 +121,12 @@ export const manualSearchViewMessages = {
 		retryReading: "Retry reading results",
 	},
 	ru: {
+		catalog: "Каталог",
+		all: "Все включённые каталоги",
+		none: "Нет включённых каталогов",
+
+		offline: "Каталог {provider} недоступен. Выдача может быть неполной.",
+		invalidLink: "Выбранные каталоги не распознали ссылку на издание.",
 		invalidResults: "MusicBrainz вернул некорректные результаты поиска.",
 		invalidLocalResults: "Local вернул некорректные результаты поиска.",
 		readResultsFailed: "Не удалось прочитать результаты поиска.",

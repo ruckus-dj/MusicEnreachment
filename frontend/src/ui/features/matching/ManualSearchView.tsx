@@ -118,6 +118,9 @@ export function ManualSearchView({
 	variant = "editions",
 	compact = false,
 	actions,
+	catalogs,
+	catalog,
+	onCatalogChange,
 	query,
 	limit,
 	offset,
@@ -139,7 +142,13 @@ export function ManualSearchView({
 		values?: Record<string, string | number>,
 	) => manualSearchMessage(locale, key, values);
 	const pageLimit = pageLimitValue(limit);
-	const canSearch = Boolean(query.trim() && pageLimit && !pending && !disabled);
+	const canSearch = Boolean(
+		query.trim() &&
+			pageLimit &&
+			!pending &&
+			!disabled &&
+			catalogs?.length !== 0,
+	);
 	const showProviders = variant === "editions";
 	const selection = normalizedSelection(selectedItem);
 	const safeOffset = Number.isSafeInteger(offset) && offset >= 0 ? offset : 0;
@@ -201,6 +210,22 @@ export function ManualSearchView({
 					if (canSearch) onSearch();
 				}}
 			>
+				{catalogs && onCatalogChange && (
+					<select
+						aria-label={message("catalog")}
+						className="h-9 w-full min-w-0 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 text-sm focus-visible:outline-2 focus-visible:outline-[var(--accent)] pointer-coarse:h-11"
+						disabled={pending || disabled}
+						value={catalog}
+						onChange={(event) => onCatalogChange(event.target.value)}
+					>
+						<option value="">
+							{message(catalogs.length ? "all" : "none")}
+						</option>
+						{catalogs.map((name) => (
+							<option key={name}>{name}</option>
+						))}
+					</select>
+				)}
 				<label
 					className={compact ? "text-sm font-medium" : "sr-only"}
 					htmlFor={`${id}-query`}
@@ -332,6 +357,19 @@ export function ManualSearchView({
 													{details.join(" · ")}
 												</p>
 											) : null}
+											{item.href && (
+												<a
+													className="text-sm underline underline-offset-2"
+													href={item.href}
+													target="_blank"
+													rel="noopener noreferrer"
+												>
+													{locale === "ru"
+														? "Открыть издание в "
+														: "Open edition in "}
+													{item.provider}
+												</a>
+											)}
 										</div>
 										<Button
 											aria-label={chooseLabel(
