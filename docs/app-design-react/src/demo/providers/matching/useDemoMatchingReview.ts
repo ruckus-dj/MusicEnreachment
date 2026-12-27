@@ -6,7 +6,6 @@ import {
   incomingGroupMatchingHref,
 } from "../../../ui/features/incoming/incomingGroupsRoute";
 import { incomingMessages } from "../../../ui/features/incoming/incomingReviewMessages";
-import type { ManualSearchSelection } from "../../../ui/features/matching/manualSearchContract";
 import { useMatchingWorkspace } from "../../../ui/features/matching/useMatchingWorkspace";
 import { fixtureMatchingHistory } from "../../fixtures/fixtureMatchingReview";
 import { useDemoMatchingData } from "./useDemoMatchingData";
@@ -53,9 +52,9 @@ export function useDemoMatchingReview({
     prepareReleaseId,
     hidden,
     createLocalReleaseHref,
-    onSelect: ({ provider, id }: ManualSearchSelection) =>
+    onSelect: ({ mode, id }) =>
       navigateHash(
-        provider === "Local"
+        mode === "local"
           ? incomingGroupMatchingHref(groupId, undefined, {
               localReleaseId: id,
             })

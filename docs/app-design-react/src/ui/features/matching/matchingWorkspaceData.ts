@@ -13,6 +13,7 @@ export type MatchingTarget = {
   /** Stable adapter projection key shared by search, routes and drafts, unique across external catalogs. */
   id: string;
   provider: string;
+  /** Route slot (local or release), independent of how the edition was loaded. */
   mode: "local" | "provider";
   hasTrackList: boolean;
   detail: readonly (string | undefined)[];
@@ -102,7 +103,13 @@ export type MatchingWorkspaceData = {
   initialSearchLimit: number;
   search: (request: MatchingSearchRequest) => Promise<MatchingSearchResult>;
   preparationEnabled: boolean;
-  prepare: (request: MatchingPreparationRequest) => Promise<string | undefined>;
+  prepare: (
+    request: MatchingPreparationRequest,
+  ) => Promise<ManualSearchSelection | undefined>;
+  describePositions: (
+    target: MatchingTarget | null | undefined,
+    localReleaseId?: string,
+  ) => { hint: string; orderLabel?: string };
   readBoard: (target: MatchingTarget) => MatchingBoardData | null;
   /** Omit the target for the latest receipt; pass null for no matching target. */
   readReceipt: (

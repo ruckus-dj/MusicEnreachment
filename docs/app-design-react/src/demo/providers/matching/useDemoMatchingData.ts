@@ -4,6 +4,7 @@ import type {
   MatchingTarget,
   MatchingWorkspaceData,
 } from "../../../ui/features/matching/matchingWorkspaceData";
+import { matchingMessage } from "../../../ui/features/matching/matchingWorkspaceMessages";
 import { sourceLocationHref } from "../../../ui/features/sources/sourcesRoute";
 import {
   fixtureMatchingBoard,
@@ -292,6 +293,14 @@ export function useDemoMatchingData({
         searchableEditions,
         musicBrainzBaseURL,
       ),
+    describePositions(target, localReleaseId) {
+      return localReleaseId || target?.mode === "local"
+        ? {
+            hint: matchingMessage(locale, "localTrackListHint"),
+            orderLabel: matchingMessage(locale, "localOrder"),
+          }
+        : { hint: matchingMessage(locale, "providerTrackListHint") };
+    },
     readBoard(target): MatchingBoardData | null {
       const release = resolveTarget(target);
       if (!group || !release) return null;

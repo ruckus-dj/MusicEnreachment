@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { incomingFixtures, providerReleases } from "../incoming/incomingModel";
 import { sameEdition } from "../library/catalogData";
 import { releaseMusicBrainzHref } from "../library/musicBrainzLinks";
+import { prepareDemoMatchingEdition } from "./matchingEditionPreparation";
 import {
   projectEditions,
   searchDemoMatchingEditions,
@@ -37,7 +38,7 @@ it("requires an explicit query and never matches internal identities", () => {
   ).toEqual([]);
 });
 
-it("matches every token across credits, title and available edition details", () => {
+it("matches every token across credits, title and available edition details", async () => {
   const ids = (query: string) =>
     searchMatchingReleases(
       query,
@@ -76,6 +77,13 @@ it("matches every token across credits, title and available edition details", ()
   const href = page.items[0].href;
   if (!href) throw new Error("Missing edition link");
   expect(search(href).items).toEqual(page.items);
+  expect(
+    await prepareDemoMatchingEdition(
+      { value: href },
+      editions,
+      "https://musicbrainz.org",
+    ),
+  ).toEqual({ provider: "MusicBrainz", id: page.items[0].id });
   expect(search(href, "Local").invalidLink).toBe(true);
   expect(search("https://example.org/Northern").invalidLink).toBe(true);
 

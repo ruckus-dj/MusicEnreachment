@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { ManualReleasePreparationModel } from "./ManualReleasePreparationOutlet";
 import { manualReleasePreparationMessage } from "./manualReleasePreparationContract";
+import type { ManualSearchSelection } from "./manualSearchContract";
 import type { MatchingWorkspaceData } from "./matchingWorkspaceData";
 
 export type MatchingPreparationController = Pick<
@@ -10,7 +11,7 @@ export type MatchingPreparationController = Pick<
   releaseId?: string;
   selectionKey: string;
   disabled: boolean;
-  onPrepared: (id: string) => void;
+  onPrepared: (selection: ManualSearchSelection) => void;
 };
 
 export function useMatchingPreparation({
@@ -49,9 +50,9 @@ export function useMatchingPreparation({
     setPending(true);
     setPrepared(false);
     setFailed(false);
-    let preparedId: string | undefined;
+    let selection: ManualSearchSelection | undefined;
     try {
-      preparedId = await prepare({
+      selection = await prepare({
         value: requested,
         selectedId: requested === releaseId ? releaseId : undefined,
       });
@@ -62,12 +63,12 @@ export function useMatchingPreparation({
     setPending(false);
     if (target.current !== origin || window.location.hash !== originHash)
       return;
-    if (!preparedId) {
+    if (!selection) {
       setFailed(true);
       return;
     }
     setPrepared(true);
-    onPrepared(preparedId);
+    onPrepared(selection);
   }
 
   return {

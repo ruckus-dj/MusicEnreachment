@@ -12,6 +12,7 @@ import type {
 export type MatchingTarget = {
   id: string;
   provider: string;
+  /** Route slot (local or release), independent of how the edition was loaded. */
   mode: "local" | "provider";
   hasTrackList: boolean;
   detail: readonly (string | undefined)[];
@@ -89,7 +90,13 @@ export type MatchingWorkspaceData = {
   revision: MatchingSaveRequest["revision"];
   initialSearchLimit: number;
   search: (request: MatchingSearchRequest) => MatchingSearchResult;
-  prepare: (request: MatchingPreparationRequest) => Promise<string | undefined>;
+  prepare: (
+    request: MatchingPreparationRequest,
+  ) => Promise<ManualSearchSelection | undefined>;
+  describePositions: (
+    target: MatchingTarget | null | undefined,
+    localReleaseId?: string,
+  ) => { hint: string; orderLabel?: string };
   readBoard: (target: MatchingTarget) => MatchingBoardData | null;
   /** Omit the target for the latest receipt; pass null for no matching target. */
   readReceipt: (

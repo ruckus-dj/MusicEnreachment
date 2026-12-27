@@ -11,6 +11,9 @@ import {
   incomingGroupMatchingHref,
   parseIncomingGroupsRoute,
 } from "../../../ui/features/incoming/incomingGroupsRoute";
+import { ManualReleasePreparationOutlet } from "../../../ui/features/matching/ManualReleasePreparationOutlet";
+import type { MatchingWorkspaceData } from "../../../ui/features/matching/matchingWorkspaceData";
+import { useMatchingWorkspace } from "../../../ui/features/matching/useMatchingWorkspace";
 import { sourceLocationHref } from "../../../ui/features/sources/sourcesRoute";
 import { I18nProvider, useI18n } from "../demoPreferences";
 import { useDemoIncomingWorkspaceData } from "../incoming/IncomingWorkspaceAnchor";
@@ -25,6 +28,7 @@ import {
   createLocalProviderState,
   localProviderReleases,
 } from "../local-catalog/localProviderModel";
+import { useDemoMatchingData } from "./useDemoMatchingData";
 
 const originalScrollIntoView = Object.getOwnPropertyDescriptor(
   HTMLElement.prototype,
@@ -310,6 +314,64 @@ it("switches between Local and MusicBrainz search results without losing the dra
   );
   fireEvent.click(screen.getByRole("button", { name: "К трекам" }));
   expect(screen.getByText("Назначено 1/9")).toBeVisible();
+});
+
+it("uses the prepared identity even when another route has the same ID", async () => {
+  const onSelect = vi.fn();
+  // An adapter may open a saved edition after preparation, irrespective of catalog.
+  const selection = { provider: "Orbit", id: "p-japan" };
+  let finish!: (value: typeof selection) => void;
+  const delayed = new Promise<typeof selection>((resolve) => {
+    finish = resolve;
+  });
+  const prepare = vi
+    .fn<MatchingWorkspaceData["prepare"]>()
+    .mockResolvedValueOnce(undefined)
+    .mockReturnValueOnce(delayed)
+    .mockResolvedValue(selection);
+  function Preparation({ hidden = false }) {
+    const data = useDemoMatchingData({});
+    const target = data.targets.find((item) => item.id === selection.id);
+    if (!target) throw new Error("Missing matching fixture");
+    const model = useMatchingWorkspace({
+      data: {
+        ...data,
+        targets: [...data.targets, { ...target, ...selection, mode: "local" }],
+        prepare,
+      },
+      prepareReleaseId: selection.id,
+      hidden,
+      onSelect,
+    });
+    if (model.kind !== "workspace") throw new Error("Missing workspace");
+    return (
+      <ManualReleasePreparationOutlet
+        locale={model.locale}
+        source={model.preparation}
+      />
+    );
+  }
+  const view = render(<Preparation />);
+  const submit = screen.getByRole("button", { name: "Подготовить издание" });
+  fireEvent.click(submit);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(onSelect).not.toHaveBeenCalled();
+  fireEvent.click(submit);
+  view.rerender(<Preparation hidden />);
+  await act(async () => {
+    finish(selection);
+    await delayed;
+  });
+  expect(onSelect).not.toHaveBeenCalled();
+  view.rerender(<Preparation />);
+  await act(async () => {
+    fireEvent.click(submit);
+  });
+  expect(prepare).toHaveBeenCalledTimes(3);
+  expect(onSelect).toHaveBeenCalledExactlyOnceWith({
+    ...selection,
+    mode: "local",
+  });
 });
 
 it("routes a provider edition and writes assignments into that edition's draft", () => {

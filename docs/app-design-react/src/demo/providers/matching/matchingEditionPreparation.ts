@@ -11,12 +11,13 @@ export async function prepareDemoMatchingEdition(
 ) {
   const identity = selectedId ?? musicBrainzKey(value, baseURL);
   if (!identity) return undefined;
-  return releases.find(
+  const selected = releases.find(
     (release) =>
       (release.provider ?? "MusicBrainz") === "MusicBrainz" &&
       release.tracks.length > 0 &&
       (release.id === identity ||
         demoMusicBrainzEntityId("release", release.providerId ?? release.id) ===
           identity),
-  )?.id;
+  );
+  return selected ? { provider: "MusicBrainz", id: selected.id } : undefined;
 }

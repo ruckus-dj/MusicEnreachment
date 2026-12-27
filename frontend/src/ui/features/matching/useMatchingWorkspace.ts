@@ -88,6 +88,7 @@ export function useMatchingWorkspace({
   const [focusReceiptId, focusReceipt] = useState("");
   const rememberedTargets = useRef(new Map<string, string>());
   const lastActiveTarget = useRef<string>(undefined);
+  // Only the release slot persists across visits without an explicit route.
   const localMode = Boolean(localReleaseId);
   const providerTarget = (id?: string) =>
     targets.find(
@@ -216,6 +217,7 @@ export function useMatchingWorkspace({
     deselectSource(false);
     inspectSource(id);
   };
+  const positionsCopy = data.describePositions(target, localReleaseId);
   const common = {
     kind: "workspace" as const,
     locale,
@@ -229,12 +231,7 @@ export function useMatchingWorkspace({
       sourcePath: group.sourcePath,
       shortTitle: group.title,
       title: matchingTitle(group.title),
-      hint: matchingMessage(
-        locale,
-        localMode || target?.mode === "local"
-          ? "localTrackListHint"
-          : "providerTrackListHint",
-      ),
+      hint: positionsCopy.hint,
     },
     feedback: {
       text: feedback
@@ -263,12 +260,7 @@ export function useMatchingWorkspace({
       selectionKey: targetKey,
       disabled: hidden,
       prepare: data.prepare,
-      onPrepared: (id: string) => {
-        const prepared = targets.find(
-          (item) => item.mode === "provider" && item.id === id,
-        );
-        if (prepared) choose(prepared, true);
-      },
+      onPrepared: (selection: ManualSearchSelection) => choose(selection, true),
     },
     sourceReview: {
       heading: incomingCopy.sourceFilesHeading,
@@ -325,10 +317,7 @@ export function useMatchingWorkspace({
     positions.map((position) => [position.track_id, position]),
   );
   const inspected = inspectedId ? positionById.get(inspectedId) : undefined;
-  const detail =
-    target.mode === "local"
-      ? matchingMessage(locale, "localOrder")
-      : target.detail.filter(Boolean).join(" · ");
+  const detail = target.detail.filter(Boolean).join(" · ");
 
   function inspectPair(sourceId: string, trackId: string) {
     if (!allSources.has(sourceId) || !positionById.has(trackId)) return;
@@ -380,7 +369,7 @@ export function useMatchingWorkspace({
     ...common,
     selectedEdition: {
       title: board.release.title,
-      detail: target.detail.filter(Boolean).join(" · "),
+      detail,
     },
     summary: {
       assigned: matchingMessage(locale, "assignedCount", {
@@ -388,7 +377,7 @@ export function useMatchingWorkspace({
         total: positions.length,
       }),
       free: matchingMessage(locale, "freeCount", { count: free }),
-      detail,
+      detail: positionsCopy.orderLabel ?? detail,
     },
     board: {
       locale,
