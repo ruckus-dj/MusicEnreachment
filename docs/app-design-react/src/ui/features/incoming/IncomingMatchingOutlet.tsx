@@ -233,9 +233,9 @@ export function IncomingMatchingRouteOutlet({
       prepareReleaseId,
       creatingLocalRelease: true,
     }),
-    onSelect: ({ id, provider }) => {
+    onSelect: ({ id, mode }) => {
       navigateHash(
-        provider === "Local"
+        mode === "local"
           ? incomingGroupMatchingHref(groupId, undefined, {
               localReleaseId: id,
             })

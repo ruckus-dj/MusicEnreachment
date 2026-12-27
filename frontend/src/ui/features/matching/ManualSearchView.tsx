@@ -62,14 +62,14 @@ function editionDetails(
 function chooseLabel(
 	item: ManualSearchViewItem,
 	selected: boolean,
-	showProviders: boolean,
+	providerName: string | undefined,
 	message: (
 		key: ManualSearchMessageKey,
 		values?: Record<string, string | number>,
 	) => string,
 ) {
 	const details = [
-		showProviders ? item.provider : undefined,
+		providerName,
 		item.disambiguation,
 		item.artistCredit
 			? message("releaseArtist", { artist: item.artistCredit })
@@ -92,8 +92,7 @@ function normalizedSelection(value: ManualSearchSelection | null | undefined) {
 	if (!value) return undefined;
 	const { provider } = value;
 	const id = typeof value.id === "string" ? value.id.trim() : "";
-	if (!id || (provider !== "Local" && provider !== "MusicBrainz"))
-		return undefined;
+	if (!id || !provider) return undefined;
 	return { provider, id };
 }
 
@@ -119,6 +118,7 @@ export function ManualSearchView({
 	compact = false,
 	actions,
 	catalogs,
+	catalogName = (code) => code,
 	catalog,
 	onCatalogChange,
 	query,
@@ -221,8 +221,10 @@ export function ManualSearchView({
 						<option value="">
 							{message(catalogs.length ? "all" : "none")}
 						</option>
-						{catalogs.map((name) => (
-							<option key={name}>{name}</option>
+						{catalogs.map((code) => (
+							<option key={code} value={code}>
+								{catalogName(code)}
+							</option>
 						))}
 					</select>
 				)}
@@ -316,11 +318,12 @@ export function ManualSearchView({
 							className={`m-0 list-none divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] p-0 ${compact ? "" : "max-h-64 overflow-y-auto"}`}
 						>
 							{results.items.map((item) => {
+								const providerName = catalogName(item.provider);
 								const details = editionDetails(item, message);
 								const selected = isItemSelected(item, selection);
 								return (
 									<li
-										key={`${item.provider}:${item.id}`}
+										key={JSON.stringify([item.provider, item.id])}
 										className="flex items-start justify-between gap-2 px-3 py-2"
 									>
 										<div className="min-w-0 flex-1">
@@ -335,7 +338,7 @@ export function ManualSearchView({
 											{showProviders ? (
 												<p className="mt-1 mb-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere">
 													<span className="rounded border border-[var(--line)] bg-[var(--raised)] px-1.5 py-0.5 text-xs text-[var(--muted)]">
-														{item.provider}
+														{providerName}
 													</span>
 													{item.artistCredit ? (
 														<span>
@@ -367,7 +370,7 @@ export function ManualSearchView({
 													{locale === "ru"
 														? "Открыть издание в "
 														: "Open edition in "}
-													{item.provider}
+													{providerName}
 												</a>
 											)}
 										</div>
@@ -375,7 +378,7 @@ export function ManualSearchView({
 											aria-label={chooseLabel(
 												item,
 												selected,
-												showProviders,
+												showProviders ? providerName : undefined,
 												message,
 											)}
 											aria-pressed={selection ? selected : undefined}

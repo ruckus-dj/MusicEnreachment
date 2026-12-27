@@ -11,6 +11,7 @@ import type {
 
 export type MatchingTarget = {
   id: string;
+  provider: string;
   mode: "local" | "provider";
   hasTrackList: boolean;
   detail: readonly (string | undefined)[];
@@ -104,4 +105,6 @@ export type ReadMatchingWorkspace = (
   request: MatchingWorkspaceRequest,
 ) => MatchingWorkspaceData;
 
-export type MatchingSelection = (selection: ManualSearchSelection) => void;
+export type MatchingSelection = (
+  selection: ManualSearchSelection & Pick<MatchingTarget, "mode">,
+) => void;

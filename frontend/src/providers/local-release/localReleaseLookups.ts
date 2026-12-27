@@ -1,25 +1,30 @@
 import { subscribeToOperation } from "../../api/client/operations";
 import {
-  getIncomingGroupManualPickerSearch,
   getOperation,
   listLocalProviderArtists,
   listLocalProviderRecordings,
-  listLocalProviderReleases,
-  startIncomingGroupManualPickerSearch,
 } from "../../api/generated/client";
 import type {
   LocalProviderItem,
-  ManualPickerPage,
   OperationResponse,
 } from "../../api/generated/client.schemas";
+import type { IncomingCreationSelection } from "../../ui/features/incoming/IncomingCreationOutlet";
 import type { ReleaseCheckHit } from "../../ui/features/local-release/LocalReleaseEditor";
 import type {
   LocalReleaseArtist,
   LocalReleaseRecording,
 } from "../../ui/features/local-release/localReleaseFormModel";
+import type { ManualSearchViewItem } from "../../ui/features/matching/manualSearchContract";
+import {
+  applicableCatalogs,
+  catalogName,
+  isEditionLink,
+  localSearch,
+  musicBrainzSearch,
+} from "../editionSearch";
 
 const limit = 25;
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 const requestOptions = (signal?: AbortSignal) =>
   ({ cache: "no-store", signal }) satisfies RequestInit;
 
@@ -115,98 +120,88 @@ function awaitSearch(id: string, signal?: AbortSignal) {
   });
 }
 
-const text = (value: unknown) => (typeof value === "string" ? value : "");
+type CheckedEdition = ReleaseCheckHit & {
+  selection: IncomingCreationSelection;
+};
 
-function externalEditions(payload: ManualPickerPage): ReleaseCheckHit[] {
-  const releases = payload?.releases;
-  if (!Array.isArray(releases))
-    throw new Error("invalid edition search results");
-  return releases.map((entry) => {
-    const id = text(entry?.id);
-    const title = text(entry?.title);
-    if (!uuid.test(id) || !title.trim())
-      throw new Error("invalid edition search result");
-    const credits = entry?.["artist-credit"];
-    const artist = Array.isArray(credits)
-      ? credits
-          .map(
-            (credit) =>
-              (text(credit?.name) || text(credit?.artist?.name)) +
-              text(credit?.joinphrase),
-          )
-          .join("")
-      : "";
-    return {
-      id,
-      title,
-      artist,
-      provider: "MusicBrainz",
-      details: [entry?.date, entry?.country]
-        .map(text)
+function checkedEdition(
+  item: ManualSearchViewItem,
+  kind: IncomingCreationSelection["kind"],
+): CheckedEdition {
+  return {
+    id: JSON.stringify([item.provider, item.id]),
+    selection: { kind, id: item.id },
+    title: item.title,
+    artist: item.artistCredit ?? "",
+    provider: catalogName(item.provider),
+    details:
+      [item.date, item.country, item.disambiguation]
         .filter(Boolean)
-        .join(" · "),
-    };
-  });
+        .join(" · ") || undefined,
+  };
 }
 
+export type EditionCheck = {
+  key: string;
+  hits: CheckedEdition[];
+  failedCatalogs: string[];
+  pages: Map<string, CheckedEdition[]>;
+};
+
+// Only a failed check of the same draft can reuse successful pages.
 export async function checkLocalReleaseEditions(
   groupId: string,
   groupRevision: string,
   artist: string,
   title: string,
+  policy: { catalogs: readonly string[]; key: string },
   signal?: AbortSignal,
-): Promise<ReleaseCheckHit[]> {
-  const opts = requestOptions(signal);
-  const localPage = listLocalProviderReleases(
-    { provider: "local", q: title, limit },
-    opts,
+  previous?: EditionCheck,
+): Promise<EditionCheck> {
+  const catalogs = applicableCatalogs(policy.catalogs, title);
+  if (!catalogs.length) throw new Error("No applicable catalog");
+  const key = JSON.stringify([
+    groupId,
+    groupRevision,
+    artist,
+    title,
+    policy.key,
+  ]);
+  const request = { groupId, revision: groupRevision, offset: 0, limit };
+  const reusable =
+    previous?.key === key && previous.failedCatalogs.length
+      ? previous.pages
+      : undefined;
+  const results = await Promise.allSettled(
+    catalogs.map(async (catalog) => {
+      const saved = reusable?.get(catalog.code);
+      if (saved) return saved;
+      if (catalog === localSearch) {
+        const page = await localSearch.search(
+          { ...request, query: title },
+          signal,
+        );
+        return page.items.map((item) => checkedEdition(item, "local"));
+      }
+      const query = {
+        ...request,
+        query: isEditionLink(title) ? title : `${artist} ${title}`.trim(),
+      };
+      const id = await musicBrainzSearch.search(query, signal);
+      await awaitSearch(id, signal);
+      const page = await musicBrainzSearch.read(query, id, signal);
+      return page.items.map((item) => checkedEdition(item, "prepare"));
+    }),
   );
-  const musicBrainz = async () => {
-    const start = await startIncomingGroupManualPickerSearch(
-      groupId,
-      {
-        entity: "release",
-        query: `${artist} ${title}`.trim(),
-        expected_group_revision: groupRevision,
-        request_id: crypto.randomUUID(),
-        limit,
-        offset: 0,
-      },
-      opts,
-    );
-    if (start.status !== 202) throw new Error("edition search not admitted");
-    await awaitSearch(start.data.operation_id, signal);
-    const result = await getIncomingGroupManualPickerSearch(
-      groupId,
-      start.data.operation_id,
-      opts,
-    );
-    if (
-      result.status !== 200 ||
-      result.data.operation_id !== start.data.operation_id
-    )
-      throw new Error("edition search results unavailable");
-    return externalEditions(result.data.payload);
-  };
-  const [external, local] = await Promise.all([musicBrainz(), localPage]);
-  if (local.status !== 200) throw new Error("Local editions unavailable");
-  return [
-    ...(local.data.items ?? []).map((item) => ({
-      id: item.id,
-      title: item.title ?? item.release_group_title ?? "",
-      artist: item.edition?.artist_credit ?? "",
-      provider: "Local",
-      details:
-        [
-          item.edition?.release_date,
-          item.edition?.country,
-          item.edition?.disambiguation,
-        ]
-          .filter(Boolean)
-          .join(" · ") || undefined,
-    })),
-    ...external,
-  ];
+  signal?.throwIfAborted();
+  const pages = new Map<string, CheckedEdition[]>();
+  const failedCatalogs: string[] = [];
+  results.forEach((result, index) => {
+    const catalog = catalogs[index];
+    if (result.status === "fulfilled") pages.set(catalog.code, result.value);
+    else failedCatalogs.push(catalog.name);
+  });
+  return { key, pages, failedCatalogs, hits: [...pages.values()].flat() };
 }
 
 export async function findSavedLocalReleaseRecordings(

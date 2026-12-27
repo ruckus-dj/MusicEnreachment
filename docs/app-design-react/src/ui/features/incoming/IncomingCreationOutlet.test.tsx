@@ -192,6 +192,46 @@ it("returns to incoming after confirmation and preserves the exact matching sele
   );
 });
 
+it.each([
+  { failedCatalogs: ["Local"], hasMatch: true },
+  { failedCatalogs: ["Local"], hasMatch: false },
+  { failedCatalogs: [], hasMatch: false },
+])("gates group creation after checking editions (failed=$failedCatalogs, match=$hasMatch)", async ({
+  failedCatalogs,
+  hasMatch,
+}) => {
+  renderCreation(() => ({
+    kind: "editor",
+    editor: {
+      ...editor,
+      groupDraft: {},
+      failedCatalogs,
+      checkRelease: hasMatch ? editor.checkRelease : async () => [],
+    },
+    useRelease: () => undefined,
+    saveRelease: () => undefined,
+  }));
+  const next = { name: "No suitable edition — continue" };
+  const empty = "No editions found for this search.";
+  fireEvent.click(screen.getByRole("button", { name: "Check editions" }));
+  if (!failedCatalogs.length) {
+    expect(await screen.findByText(empty)).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", next)).toBeEnabled();
+    return;
+  }
+
+  expect(await screen.findByRole("alert")).toHaveTextContent("Local");
+  expect(screen.queryByText(empty)).toBeNull();
+  expect(screen.queryByRole("button", next)).toBeNull();
+  if (hasMatch) {
+    expect(screen.getByText("Existing Edition")).toBeVisible();
+    expect(
+      screen.getByRole("button", { name: "Return with this edition" }),
+    ).toBeEnabled();
+  }
+});
+
 it("does not navigate on a delayed acceptance after leaving creation", async () => {
   let accept: (selection: IncomingCreationSelection) => void = () => undefined;
   const pending = new Promise<IncomingCreationSelection>((resolve) => {

@@ -3,10 +3,10 @@ import type { ReactNode } from "react";
 /** Search presentation contract. Provider loading and preparation stay in the controller. */
 export type ManualSearchViewLocale = "en" | "ru";
 
-export type ManualSearchProvider = "Local" | "MusicBrainz";
+export type ManualSearchProvider = string;
 
-/** Unified edition search across providers, or the MusicBrainz-only consumer. */
-export type ManualSearchVariant = "editions" | "musicbrainz";
+/** Show catalog labels only in the unified edition picker. */
+export type ManualSearchVariant = "editions" | "single";
 
 export type ManualSearchViewItem = {
 	id: string;
@@ -36,7 +36,7 @@ export type ManualSearchViewError = {
 	onRetry?: () => void;
 };
 
-/** Selection is keyed by provider: Local and MusicBrainz identities may collide. */
+/** Selection uses the stable catalog key, never the displayed name. */
 export type ManualSearchSelection = {
 	provider: ManualSearchProvider;
 	id: string;
@@ -48,6 +48,7 @@ export type ManualSearchViewProps = {
 	compact?: boolean;
 	actions?: ReactNode;
 	catalogs?: readonly string[];
+	catalogName?: (code: string) => string;
 	catalog?: string;
 	onCatalogChange?: (catalog: string) => void;
 	query: string;

@@ -859,9 +859,14 @@ it("mounts the Local creation editor only on its route and preserves the matchin
 });
 
 it("retries a direct Local creation after the group disappears and returns to the list", async () => {
-  vi.spyOn(localReleaseLookups, "checkLocalReleaseEditions").mockResolvedValue(
-    [],
-  );
+  const checkEditions = vi
+    .spyOn(localReleaseLookups, "checkLocalReleaseEditions")
+    .mockResolvedValue({
+      key: "",
+      hits: [],
+      failedCatalogs: [],
+      pages: new Map(),
+    });
   const posts: { path: string; body: unknown }[] = [];
   server.use(
     http.post("/api/*", async ({ request }) => {
@@ -883,7 +888,7 @@ it("retries a direct Local creation after the group disappears and returns to th
   );
   const creationHref = window.location.hash;
   fireEvent.change(await screen.findByLabelText("Исполнитель"), {
-    target: { value: "Duo" },
+    target: { value: "Solo" },
   });
   fireEvent.click(screen.getByRole("button", { name: "Проверить издания" }));
   fireEvent.click(
@@ -891,6 +896,41 @@ it("retries a direct Local creation after the group disappears and returns to th
   );
   const create = { name: "Создать релиз и закрепить Local" };
   await screen.findByRole("button", create);
+  fireEvent.change(screen.getAllByLabelText("Исполнитель")[0], {
+    target: { value: "Duo" },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Вернуться к проверке изданий" }),
+  );
+  expect(screen.getByLabelText("Исполнитель")).toHaveValue("Solo");
+  expect(
+    screen.getByText("По этому запросу изданий не найдено."),
+  ).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Вернуться к черновику" }),
+  );
+  fireEvent.click(screen.getByRole("button", create));
+  expect(await screen.findByLabelText("Исполнитель")).toHaveValue("Duo");
+  expect(posts).toHaveLength(0);
+  checkEditions.mockResolvedValueOnce({
+    key: "",
+    pages: new Map(),
+    failedCatalogs: ["Local"],
+    hits: [],
+  });
+  const recheck = { name: "Проверить издания" };
+  const resume = { name: "Вернуться к черновику" };
+  fireEvent.click(await screen.findByRole("button", recheck));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Local");
+  fireEvent.click(screen.getByRole("button", resume));
+  fireEvent.click(await screen.findByRole("button", create));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Local");
+  expect(posts).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", recheck));
+  await screen.findByText("По этому запросу изданий не найдено.");
+  fireEvent.click(screen.getByRole("button", resume));
+  await screen.findByRole("button", create);
+  expect(screen.getAllByLabelText("Исполнитель")[0]).toHaveValue("Duo");
   const queryKey = getGetIncomingGroupMatchingQueryKey(ids.group);
   server.use(
     http.get(
@@ -948,6 +988,7 @@ it("retries a direct Local creation after the group disappears and returns to th
   await screen.findByText("Входящих групп пока нет.");
   expect(window.location.hash).toBe(incomingGroupsListHref());
   expect(posts).toStrictEqual([posts[0], posts[0]]);
+  expect(checkEditions).toHaveBeenCalledTimes(3);
 });
 
 it("does not refetch a closed group's review after returning to the list", async () => {

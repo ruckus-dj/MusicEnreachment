@@ -13,6 +13,7 @@ import {
   type ManualReleasePreparationMessageKey,
   manualReleasePreparationMessage,
 } from "../../ui/features/matching/manualReleasePreparationContract";
+import { musicBrainzSearch } from "../editionSearch";
 import { bindIncomingHook } from "./bindIncomingHook";
 import {
   errorAfterSnapshotRead,
@@ -102,7 +103,7 @@ export function useManualReleasePicker({
   onPrepared,
 }: ManualReleasePickerProps): ManualReleasePreparationModel {
   const { locale } = useI18n();
-  const enabled = useManualCatalogs().catalogs.includes("MusicBrainz");
+  const enabled = useManualCatalogs().catalogs.includes(musicBrainzSearch.code);
   const message = (
     key: ManualReleasePreparationMessageKey,
     values?: Record<string, string | number>,

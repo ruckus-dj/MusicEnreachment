@@ -105,7 +105,12 @@ export function useMatchingWorkspace({
       )
     : (routeTarget ?? rememberedTarget ?? group?.defaultTarget);
   const groupId = group?.id;
-  const targetKey = JSON.stringify([groupId, target?.mode, target?.id]);
+  const targetKey = JSON.stringify([
+    groupId,
+    target?.mode,
+    target?.provider,
+    target?.id,
+  ]);
 
   useLayoutEffect(() => {
     if (!hidden && groupId && routeTarget)
@@ -170,19 +175,20 @@ export function useMatchingWorkspace({
   }
 
   function choose(selection: ManualSearchSelection, force = false) {
-    const mode = selection.provider === "Local" ? "local" : "provider";
     const candidate = targets.find(
       (item) =>
-        mode === item.mode &&
+        selection.provider === item.provider &&
         selection.id === item.id &&
         (item.hasTrackList || force),
     );
     if (!candidate) return false;
+    const { mode } = candidate;
     if (
       !force &&
       !prepareReleaseId &&
       candidate.id === target?.id &&
       candidate.mode === target.mode &&
+      candidate.provider === target.provider &&
       (mode === "local"
         ? !releaseId && (!localReleaseId || localReleaseId === candidate.id)
         : !localMode && (!releaseId || releaseId === candidate.id))
@@ -195,7 +201,7 @@ export function useMatchingWorkspace({
     setFeedback({ id: "candidateChanged" });
     if (groupId && mode === "provider")
       rememberedTargets.current.set(groupId, candidate.id);
-    onSelect(selection);
+    onSelect({ id: candidate.id, provider: candidate.provider, mode });
     return true;
   }
 
@@ -246,10 +252,7 @@ export function useMatchingWorkspace({
       selectedItem: target
         ? {
             id: target.id,
-            provider:
-              target.mode === "local"
-                ? ("Local" as const)
-                : ("MusicBrainz" as const),
+            provider: target.provider,
           }
         : null,
       onSelect: choose,
@@ -260,7 +263,12 @@ export function useMatchingWorkspace({
       selectionKey: targetKey,
       disabled: hidden,
       prepare: data.prepare,
-      onPrepared: (id: string) => choose({ id, provider: "MusicBrainz" }, true),
+      onPrepared: (id: string) => {
+        const prepared = targets.find(
+          (item) => item.mode === "provider" && item.id === id,
+        );
+        if (prepared) choose(prepared, true);
+      },
     },
     sourceReview: {
       heading: incomingCopy.sourceFilesHeading,
@@ -498,6 +506,7 @@ export function useMatchingWorkspace({
                   const key = JSON.stringify([
                     group.id,
                     candidate.mode,
+                    candidate.provider,
                     candidate.id,
                   ]);
                   const edits = next.get(key);

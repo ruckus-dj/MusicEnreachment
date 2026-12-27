@@ -118,4 +118,6 @@ export type ReadMatchingWorkspace = (
   request: MatchingWorkspaceRequest,
 ) => MatchingWorkspaceData;
 
-export type MatchingSelection = (selection: ManualSearchSelection) => void;
+export type MatchingSelection = (
+  selection: ManualSearchSelection & Pick<MatchingTarget, "mode">,
+) => void;

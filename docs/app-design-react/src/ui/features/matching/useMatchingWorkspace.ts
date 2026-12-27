@@ -204,7 +204,7 @@ export function useMatchingWorkspace({
     setFeedback({ id: "candidateChanged" });
     if (groupId && mode === "provider")
       rememberedTargets.current.set(groupId, candidate.id);
-    onSelect(selection);
+    onSelect({ id: candidate.id, provider: candidate.provider, mode });
     return true;
   }
 

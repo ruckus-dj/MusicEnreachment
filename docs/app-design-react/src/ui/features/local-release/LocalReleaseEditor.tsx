@@ -89,6 +89,10 @@ export type LocalReleaseEditorProps = {
 	incomingLabel: string;
 	groupDraft?: LocalReleaseFormInitialValues;
 	retryGroup?: boolean;
+	failedCatalogs?: readonly string[];
+	checkInvalid?: boolean;
+	onResetCheck?: () => void;
+	needsEditionCheck?: (draft: LocalReleaseDraft) => boolean;
 	artists: readonly LocalReleaseArtist[];
 	recordings: readonly LocalReleaseRecording[];
 	checkRelease: (
@@ -116,6 +120,11 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const { locale, incomingLabel, onCancel } = props;
 	const copy = localReleaseMessages[locale];
 	const lookup = useLookup<ReleaseCheckHit>();
+	const incomplete = Boolean(props.groupDraft && props.failedCatalogs?.length);
+	const ready = lookup.result.kind === "ready";
+	const hideResults =
+		lookup.result.kind === "ready" &&
+		(props.checkInvalid || (incomplete && !lookup.result.hits.length));
 	const [step, setStep] = useState<"check" | "edit">(
 		props.retryGroup ? "edit" : "check",
 	);
@@ -130,7 +139,21 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 			title: props.suggestedTitle,
 			...props.groupDraft,
 		},
-		onSave: props.onSave,
+		onSave: (draft) => {
+			if (!props.needsEditionCheck?.(draft)) return props.onSave(draft);
+			const artist = draft.groupArtist ?? "";
+			const title = draft.release_group_title;
+			if (
+				!query ||
+				query.artist.trim() !== artist ||
+				query.title.trim() !== title
+			) {
+				props.onResetCheck?.();
+				lookup.reset();
+			}
+			setQuery({ artist, title });
+			setStep("check");
+		},
 	});
 	// A second lookup may use different search terms without editing the draft.
 	const search = query ?? form;
@@ -185,6 +208,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								onChange={(value) => {
 									if (query) setQuery({ ...query, artist: value });
 									else form.setArtist(value);
+									props.onResetCheck?.();
 									lookup.reset();
 								}}
 							/>
@@ -195,6 +219,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								onChange={(value) => {
 									if (query) setQuery({ ...query, title: value });
 									else form.setTitle(value);
+									props.onResetCheck?.();
 									lookup.reset();
 								}}
 							/>
@@ -219,8 +244,16 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								{copy.resumeDraft}
 							</Button>
 						)}
+						{ready && incomplete && !props.checkInvalid && (
+							<p role="alert">
+								{locale === "ru"
+									? "Повторите проверку каталогов"
+									: "Retry the catalog check"}{" "}
+								— {props.failedCatalogs?.join(", ")}
+							</p>
+						)}
 						<LookupStatus
-							result={lookup.result}
+							result={hideResults ? { kind: "idle" } : lookup.result}
 							copy={copy}
 							empty={copy.noEditions}
 						>
@@ -249,7 +282,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 											))}
 										</ul>
 									)}
-									{!query && (
+									{!query && !incomplete && (
 										<Button
 											className={`${primary} w-fit`}
 											onPress={() => {

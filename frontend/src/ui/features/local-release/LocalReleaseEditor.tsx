@@ -46,6 +46,10 @@ export type LocalReleaseEditorProps = {
 	incomingLabel: string;
 	groupDraft?: LocalReleaseFormInitialValues;
 	retryGroup?: boolean;
+	failedCatalogs?: readonly string[];
+	checkInvalid?: boolean;
+	onResetCheck?: () => void;
+	needsEditionCheck?: (draft: LocalReleaseDraft) => boolean;
 	artists: readonly LocalReleaseArtist[];
 	recordings: readonly LocalReleaseRecording[];
 	checkRelease: (
@@ -73,9 +77,15 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 	const { locale, incomingLabel, onCancel } = props;
 	const copy = localReleaseMessages[locale];
 	const lookup = useLookup<ReleaseCheckHit>();
+	const incomplete = Boolean(props.groupDraft && props.failedCatalogs?.length);
+	const ready = lookup.result.kind === "ready";
+	const hideResults =
+		lookup.result.kind === "ready" &&
+		(props.checkInvalid || (incomplete && !lookup.result.hits.length));
 	const [step, setStep] = useState<"check" | "edit">(
 		props.retryGroup ? "edit" : "check",
 	);
+	const [query, setQuery] = useState<{ artist: string; title: string }>();
 	const [returningToCheck, setReturningToCheck] = useState(false);
 	const [editionToUse, setEditionToUse] = useState<string>();
 	const heading = useRef<HTMLHeadingElement>(null);
@@ -87,8 +97,23 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 			title: props.suggestedTitle,
 			...props.groupDraft,
 		},
-		onSave: props.onSave,
+		onSave: (draft) => {
+			if (!props.needsEditionCheck?.(draft)) return props.onSave(draft);
+			const artist = draft.groupArtist ?? "";
+			const title = draft.release_group_title;
+			if (
+				!query ||
+				query.artist.trim() !== artist ||
+				query.title.trim() !== title
+			) {
+				props.onResetCheck?.();
+				lookup.reset();
+			}
+			setQuery({ artist, title });
+			setStep("check");
+		},
 	});
+	const search = query ?? form;
 	useEffect(() => heading.current?.focus(), []);
 
 	return (
@@ -123,12 +148,12 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 							className="grid items-end gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]"
 							onSubmit={(event) => {
 								event.preventDefault();
-								if (!form.title.trim() || lookup.result.kind === "pending")
+								if (!search.title.trim() || lookup.result.kind === "pending")
 									return;
 								void lookup.search((signal) =>
 									props.checkRelease(
-										form.artist.trim(),
-										form.title.trim(),
+										search.artist.trim(),
+										search.title.trim(),
 										signal,
 									),
 								);
@@ -136,18 +161,22 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 						>
 							<Field
 								label={copy.artist}
-								value={form.artist}
+								value={search.artist}
 								onChange={(value) => {
-									form.setArtist(value);
+									if (query) setQuery({ ...query, artist: value });
+									else form.setArtist(value);
+									props.onResetCheck?.();
 									lookup.reset();
 								}}
 							/>
 							<Field
 								label={copy.release}
-								value={form.title}
+								value={search.title}
 								required
 								onChange={(value) => {
-									form.setTitle(value);
+									if (query) setQuery({ ...query, title: value });
+									else form.setTitle(value);
+									props.onResetCheck?.();
 									lookup.reset();
 								}}
 							/>
@@ -155,14 +184,33 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								className={primary}
 								type="submit"
 								isDisabled={
-									!form.title.trim() || lookup.result.kind === "pending"
+									!search.title.trim() || lookup.result.kind === "pending"
 								}
 							>
 								{copy.check}
 							</Button>
 						</form>
+						{query && (
+							<Button
+								className={`${secondary} w-fit`}
+								onPress={() => {
+									if (lookup.result.kind === "pending") lookup.reset();
+									setStep("edit");
+								}}
+							>
+								{locale === "ru" ? "Вернуться к черновику" : "Return to draft"}
+							</Button>
+						)}
+						{ready && incomplete && !props.checkInvalid && (
+							<p role="alert">
+								{locale === "ru"
+									? "Повторите проверку каталогов"
+									: "Retry the catalog check"}{" "}
+								— {props.failedCatalogs?.join(", ")}
+							</p>
+						)}
 						<LookupStatus
-							result={lookup.result}
+							result={hideResults ? { kind: "idle" } : lookup.result}
 							copy={copy}
 							empty={copy.noEditions}
 						>
@@ -183,7 +231,10 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 													<Button
 														className={secondary}
 														onPress={() => {
-															if (returningToCheck && form.hasDraft()) {
+															if (
+																(query || returningToCheck) &&
+																form.hasDraft()
+															) {
 																setEditionToUse(hit.id);
 																form.setCancel(true);
 															} else {
@@ -197,12 +248,18 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 											))}
 										</ul>
 									)}
-									<Button
-										className={`${primary} w-fit`}
-										onPress={() => setStep("edit")}
-									>
-										{copy.next}
-									</Button>
+									{!query && !incomplete && (
+										<Button
+											className={`${primary} w-fit`}
+											onPress={() => {
+												if (props.groupDraft)
+													setQuery({ artist: form.artist, title: form.title });
+												setStep("edit");
+											}}
+										>
+											{copy.next}
+										</Button>
+									)}
 								</>
 							)}
 						</LookupStatus>
@@ -225,7 +282,9 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 							titleReadOnly={!props.groupDraft}
 							fromGroup={Boolean(props.groupDraft)}
 							onRecheck={() => {
-								setReturningToCheck(true);
+								if (props.groupDraft)
+									setQuery(query ?? { artist: form.artist, title: form.title });
+								else setReturningToCheck(true);
 								setStep("check");
 							}}
 							suggestedArtist={props.suggestedArtist}

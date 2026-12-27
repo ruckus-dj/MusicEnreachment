@@ -63,14 +63,14 @@ function editionDetails(
 function chooseLabel(
 	item: ManualSearchViewItem,
 	selected: boolean,
-	showProviders: boolean,
+	providerName: string | undefined,
 	message: (
 		key: ManualSearchMessageKey,
 		values?: Record<string, string | number>,
 	) => string,
 ) {
 	const details = [
-		showProviders ? item.provider : undefined,
+		providerName,
 		item.disambiguation,
 		item.artistCredit
 			? message("releaseArtist", { artist: item.artistCredit })
@@ -119,6 +119,7 @@ export function ManualSearchView({
 	compact = false,
 	actions,
 	catalogs,
+	catalogName = (code) => code,
 	catalog,
 	onCatalogChange,
 	query,
@@ -221,8 +222,10 @@ export function ManualSearchView({
 						<option value="">
 							{message(catalogs.length ? "all" : "none")}
 						</option>
-						{catalogs.map((name) => (
-							<option key={name}>{name}</option>
+						{catalogs.map((code) => (
+							<option key={code} value={code}>
+								{catalogName(code)}
+							</option>
 						))}
 					</select>
 				)}
@@ -316,11 +319,12 @@ export function ManualSearchView({
 							className={`m-0 list-none divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] p-0 ${compact ? "" : "max-h-64 overflow-y-auto"}`}
 						>
 							{results.items.map((item) => {
+								const providerName = catalogName(item.provider);
 								const details = editionDetails(item, message);
 								const selected = isItemSelected(item, selection);
 								return (
 									<li
-										key={`${item.provider}:${item.id}`}
+										key={JSON.stringify([item.provider, item.id])}
 										className="flex items-start justify-between gap-2 px-3 py-2"
 									>
 										<EditionCard
@@ -328,7 +332,7 @@ export function ManualSearchView({
 											edition={{
 												title: item.title,
 												artist: item.artistCredit,
-												provider: item.provider,
+												provider: providerName,
 												href: item.href,
 												disambiguation: item.disambiguation,
 											}}
@@ -339,7 +343,7 @@ export function ManualSearchView({
 											aria-label={chooseLabel(
 												item,
 												selected,
-												showProviders,
+												showProviders ? providerName : undefined,
 												message,
 											)}
 											aria-pressed={selection ? selected : undefined}

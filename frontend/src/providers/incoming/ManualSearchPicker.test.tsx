@@ -20,6 +20,7 @@ import {
   MatchingReviewSearchView,
   queryFromTags,
 } from "../../ui/features/matching/MatchingReviewSearchView";
+import { checkLocalReleaseEditions } from "../local-release/localReleaseLookups";
 import { useManualSearchPicker } from "./ManualSearchPicker";
 
 const { unsubscribe } = vi.hoisted(() => ({ unsubscribe: vi.fn() }));
@@ -107,6 +108,8 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
         resultOperations.push(String(params.operationId));
         const firstPage = params.operationId === "operation-1";
         return HttpResponse.json({
+          group_id: "group-1",
+          operation_id: params.operationId,
           payload:
             params.operationId === "operation-3"
               ? {}
@@ -448,6 +451,7 @@ function editionSearchFixture(mbCount = 1) {
   const onPrepare = vi.fn();
   const localSearch = vi.fn();
   const musicBrainzSearch = vi.fn<(body: ManualPickerSearchBody) => void>();
+  const resultOperation = vi.fn((id: string) => id);
   server.use(
     http.get("/api/settings/catalogs", () => HttpResponse.json(policies)),
     http.get("/api/provider-catalog/releases", ({ request }) => {
@@ -516,6 +520,8 @@ function editionSearchFixture(mbCount = 1) {
           };
         });
         return HttpResponse.json({
+          group_id: "group-1",
+          operation_id: resultOperation(String(params.operationId)),
           payload: {
             count: mbCount,
             offset,
@@ -579,6 +585,7 @@ function editionSearchFixture(mbCount = 1) {
     queryClient,
     localSearch,
     musicBrainzSearch,
+    resultOperation,
     onPrepare,
     onSelectRelease,
     onSelectLocalRelease,
@@ -604,6 +611,12 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   expect(
     within(catalog).getByRole("option", { name: "All enabled catalogs" }),
   ).toHaveValue("");
+  expect(within(catalog).getByRole("option", { name: "Local" })).toHaveValue(
+    "local",
+  );
+  expect(
+    within(catalog).getByRole("option", { name: "MusicBrainz" }),
+  ).toHaveValue("musicbrainz");
   const query = screen.getByRole("textbox", {
     name: "Search Local and MusicBrainz",
   });
@@ -727,7 +740,8 @@ async function openEditionSearch(mbCount = 1) {
   return {
     ...fixture,
     unmount,
-    select: (value: string) => fireEvent.change(catalog, { target: { value } }),
+    select: (value: "local" | "musicbrainz") =>
+      fireEvent.change(catalog, { target: { value } }),
     search: () =>
       fireEvent.click(screen.getByRole("button", { name: "Search" })),
   };
@@ -807,7 +821,7 @@ it("pages from Local into MusicBrainz and resets the page when changing catalog"
   ]);
 
   const localPages = localSearch.mock.calls.length;
-  select("MusicBrainz");
+  select("musicbrainz");
   expect(screen.queryByText("Edition 3")).toBeNull();
   search();
   await screen.findByText("Results 1–2 of 3");
@@ -815,7 +829,7 @@ it("pages from Local into MusicBrainz and resets the page when changing catalog"
   expect(musicBrainzSearch).toHaveBeenLastCalledWith(
     expect.objectContaining({ offset: 0, limit: 2 }),
   );
-  select("Local");
+  select("local");
   search();
   await screen.findByText("Results 1–1 of 1");
   expect(screen.getByText("Local anthology")).toBeVisible();
@@ -867,7 +881,32 @@ it("routes an official release URL only to MusicBrainz and rejects it in Local",
   expect(musicBrainzSearch).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ query: officialURL, limit: 10, offset: 0 }),
   );
-  select("Local");
+  const rejected = vi.fn();
+  const foreign = `https://other.invalid/release/${sharedId}`;
+  server.use(
+    http.post(
+      "/api/incoming-groups/group-1/manual-search",
+      async ({ request }) => {
+        rejected(await request.json());
+        return HttpResponse.json({ detail: "invalid" }, { status: 422 });
+      },
+    ),
+  );
+  fireEvent.change(
+    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
+    {
+      target: { value: foreign },
+    },
+  );
+  search();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "No selected catalog recognizes this release link.",
+  );
+  expect(rejected).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ query: foreign }),
+  );
+  expect(screen.queryByText("MusicBrainz anthology")).toBeNull();
+  select("local");
   search();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "No selected catalog recognizes this release link.",
@@ -875,29 +914,56 @@ it("routes an official release URL only to MusicBrainz and rejects it in Local",
   expect(screen.queryByText("MusicBrainz anthology")).toBeNull();
   expect(localSearch).not.toHaveBeenCalled();
   expect(musicBrainzSearch).toHaveBeenCalledOnce();
+  expect(rejected).toHaveBeenCalledOnce();
   queryClient.clear();
 });
 
 it.each([
-  "Local",
-  "MusicBrainz",
-])("retries only %s while keeping the other edition available", async (failed) => {
-  const { localSearch, musicBrainzSearch, search, queryClient } =
-    await openEditionSearch();
+  ["Local", "unavailable"],
+  ["MusicBrainz", "unavailable"],
+  ["Local", "wrong offset"],
+  ["MusicBrainz", "wrong operation"],
+])("retries only %s after %s", async (failed, reason) => {
+  const {
+    localSearch,
+    musicBrainzSearch,
+    resultOperation,
+    search,
+    queryClient,
+  } = await openEditionSearch();
   const unavailable = () =>
     HttpResponse.json({ detail: `${failed} unavailable` }, { status: 503 });
   const localFailed = failed === "Local";
-  server.use(
-    localFailed
-      ? http.get("/api/provider-catalog/releases", unavailable, { once: true })
-      : http.post("/api/incoming-groups/group-1/manual-search", unavailable, {
-          once: true,
-        }),
-  );
+  if (reason === "wrong operation") {
+    resultOperation.mockReturnValueOnce("different-operation");
+  } else if (reason === "wrong offset") {
+    server.use(
+      http.get(
+        "/api/provider-catalog/releases",
+        () => HttpResponse.json({ items: [], total: 1, limit: 10, offset: 1 }),
+        { once: true },
+      ),
+    );
+  } else {
+    server.use(
+      localFailed
+        ? http.get("/api/provider-catalog/releases", unavailable, {
+            once: true,
+          })
+        : http.post("/api/incoming-groups/group-1/manual-search", unavailable, {
+            once: true,
+          }),
+    );
+  }
   search();
   const other = localFailed ? "MusicBrainz anthology" : "Local anthology";
   await screen.findByText(other);
-  expect(await screen.findByRole("alert")).toHaveTextContent(failed);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent(failed);
+  if (reason !== "unavailable") {
+    expect(alert).toHaveTextContent("invalid search results");
+  }
+  expect(screen.queryByText(`${failed} anthology`)).toBeNull();
   fireEvent.click(
     await screen.findByRole("button", { name: "Retry reading results" }),
   );
@@ -908,5 +974,83 @@ it.each([
   expect(screen.queryByRole("alert")).toBeNull();
   expect(localSearch).toHaveBeenCalledOnce();
   expect(musicBrainzSearch).toHaveBeenCalledOnce();
+  expect(resultOperation).toHaveBeenCalledTimes(
+    reason === "wrong operation" ? 2 : 1,
+  );
+  queryClient.clear();
+});
+
+it("keeps duplicate-check routes distinct for identical Local and external IDs", async () => {
+  const { localSearch, musicBrainzSearch, queryClient } =
+    editionSearchFixture();
+  const both = { catalogs: ["local", "musicbrainz"], key: "both" };
+  const args = ["group-1", "revision", "Artist", "Anthology"] as const;
+  server.use(
+    http.get(
+      "/api/provider-catalog/releases",
+      () => HttpResponse.json({}, { status: 503 }),
+      { once: true },
+    ),
+  );
+  const partial = await checkLocalReleaseEditions(...args, both);
+  expect(partial.failedCatalogs).toEqual(["Local"]);
+  expect(partial.hits.map((hit) => hit.selection)).toEqual([
+    { kind: "prepare", id: sharedId },
+  ]);
+  const { hits, failedCatalogs } = await checkLocalReleaseEditions(
+    ...args,
+    both,
+    undefined,
+    partial,
+  );
+  expect(failedCatalogs).toEqual([]);
+  expect(musicBrainzSearch).toHaveBeenCalledOnce();
+  expect(localSearch).toHaveBeenCalledWith(
+    expect.objectContaining({ q: "Anthology" }),
+  );
+  expect(musicBrainzSearch).toHaveBeenCalledWith(
+    expect.objectContaining({ query: "Artist Anthology" }),
+  );
+  expect(hits.map((hit) => hit.selection)).toEqual([
+    { kind: "local", id: sharedId },
+    { kind: "prepare", id: sharedId },
+  ]);
+  expect(hits[0].id).not.toBe(hits[1].id);
+  queryClient.clear();
+});
+
+it("checks only applicable enabled catalogs and invalidates partial pages on policy or query change", async () => {
+  const { localSearch, musicBrainzSearch, queryClient } =
+    editionSearchFixture();
+  const both = { catalogs: ["local", "musicbrainz"], key: "both" };
+  const args = ["group-1", "revision", "Artist"] as const;
+  server.use(
+    http.post(
+      "/api/incoming-groups/group-1/manual-search",
+      () => HttpResponse.json({}, { status: 503 }),
+      { once: true },
+    ),
+  );
+  const partial = await checkLocalReleaseEditions(...args, "Album", both);
+  expect(partial.failedCatalogs).toEqual(["MusicBrainz"]);
+  const local = await checkLocalReleaseEditions(
+    ...args,
+    "Album",
+    { catalogs: ["local"], key: "local" },
+    undefined,
+    partial,
+  );
+  expect(local.failedCatalogs).toEqual([]);
+  expect(localSearch).toHaveBeenCalledTimes(2);
+  expect(musicBrainzSearch).not.toHaveBeenCalled();
+  await checkLocalReleaseEditions(...args, "Another", both, undefined, partial);
+  expect(localSearch).toHaveBeenCalledTimes(3);
+  const direct = await checkLocalReleaseEditions(...args, editionURL, both);
+  expect(direct.failedCatalogs).toEqual([]);
+  expect(direct.hits).toHaveLength(1);
+  expect(musicBrainzSearch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ query: editionURL }),
+  );
+  expect(localSearch).toHaveBeenCalledTimes(3);
   queryClient.clear();
 });

@@ -8,11 +8,15 @@ import {
 import { useI18n } from "../../app/i18n/host";
 import type { IncomingCreationEditorData } from "../../ui/features/incoming/IncomingCreationOutlet";
 import type { LocalReleaseGenreCatalogModel } from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
+import { useManualCatalogs } from "../incoming/manualCatalogs";
 import type {
   createGroupReleaseOwner,
   prepareGroupRelease,
 } from "./createGroupRelease";
-import { checkLocalReleaseEditions } from "./localReleaseLookups";
+import {
+  checkLocalReleaseEditions,
+  type EditionCheck,
+} from "./localReleaseLookups";
 import { useProviderGenreCatalog } from "./ProviderCatalogGenreField";
 
 function useLiveLocalReleaseGenreCatalog(): LocalReleaseGenreCatalogModel {
@@ -63,7 +67,19 @@ export function useIncomingCreationEditorData({
     };
   });
   const { groupId, groupRevision, suggested } = session.prepared;
-  const [localEditions, setLocalEditions] = useState(new Set<string>());
+  const policies = useManualCatalogs();
+  const revision = current?.groupRevision ?? groupRevision;
+  const [checked, setChecked] = useState<{
+    policy: string;
+    revision: string;
+    artist: string;
+    title: string;
+    result: EditionCheck;
+  }>();
+  const valid =
+    checked && checked.policy === policies.key && checked.revision === revision;
+  if (checked && !valid) setChecked(undefined);
+  const check = valid ? checked.result : undefined;
 
   return {
     editor: {
@@ -74,23 +90,32 @@ export function useIncomingCreationEditorData({
       retryGroup: session.retry,
       artists: [],
       recordings: [],
+      failedCatalogs: check?.failedCatalogs,
+      checkInvalid: !valid,
+      onResetCheck: () => setChecked(undefined),
+      // A pending command only permits replay of its exact original draft.
+      needsEditionCheck: (draft) =>
+        !owner.recover(groupId) &&
+        (!checked ||
+          !valid ||
+          checked.result.failedCatalogs.length > 0 ||
+          checked.artist !== draft.groupArtist ||
+          checked.title !== draft.release_group_title),
       checkRelease: async (artist, title, signal) => {
-        const editions = await checkLocalReleaseEditions(
+        const policy = await policies.refresh();
+        signal?.throwIfAborted();
+        const result = await checkLocalReleaseEditions(
           groupId,
-          current?.groupRevision ?? groupRevision,
+          revision,
           artist,
           title,
+          policy,
           signal,
+          check,
         );
         signal?.throwIfAborted();
-        setLocalEditions(
-          new Set(
-            editions
-              .filter((hit) => hit.provider === "Local")
-              .map((hit) => hit.id),
-          ),
-        );
-        return editions;
+        setChecked({ policy: policy.key, revision, artist, title, result });
+        return result.hits;
       },
       findRecordings: catalogUnavailable,
       findArtists: catalogUnavailable,
@@ -98,10 +123,7 @@ export function useIncomingCreationEditorData({
       saveRecording: catalogUnavailable,
       useGenreCatalog: useLiveLocalReleaseGenreCatalog,
     },
-    useRelease: (id) => ({
-      kind: localEditions.has(id) ? "local" : "prepare",
-      id,
-    }),
+    useRelease: (id) => check?.hits.find((hit) => hit.id === id)?.selection,
     saveRelease: (draft) =>
       session.save(draft, stale ? undefined : current, async (body) => {
         const result = await createIncomingGroupLocalRelease(groupId, body);
