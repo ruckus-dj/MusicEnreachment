@@ -72,7 +72,7 @@ func acousticByRecording(captures []persistence.IncomingGroupingCapture, supplie
 	return scores
 }
 
-func matchingEdition(release domain.Release, row catalogdb.MatchingRelease, acoustic map[string]map[string]float64, artists map[string][]string) (matching.TrialRelease, error) {
+func matchingEdition(release domain.Release, row catalogdb.MatchingRelease, acoustic map[string]map[string]float64) (matching.TrialRelease, error) {
 	card := matching.TrialRelease{ID: release.Key().Key}
 	credits, err := release.ArtistCredits()
 	if err != nil {
@@ -115,13 +115,10 @@ func matchingEdition(release domain.Release, row catalogdb.MatchingRelease, acou
 		if err != nil {
 			return card, err
 		}
-		names := artists[id]
-		if override.ArtistNames != nil {
-			names = *override.ArtistNames
-		}
 		if saved.ScoringCredits != nil {
 			trackCredits = saved.ScoringCredits
-		} else if override.ArtistNames != nil || trackCredits == nil && names != nil {
+		} else if override.ArtistNames != nil {
+			names := *override.ArtistNames
 			trackCredits = make([]domain.ArtistCredit, len(names))
 			for i, name := range names {
 				trackCredits[i] = domain.ArtistCredit{Name: name, JoinPhrase: "; "}

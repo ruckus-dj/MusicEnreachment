@@ -50,7 +50,7 @@ func ScorePublicationMatchingCapture(capture persistence.IncomingGroupingCapture
 	if err != nil {
 		return nil, err
 	}
-	card, err := matchingEdition(releases[0], row, nil, nil)
+	card, err := matchingEdition(releases[0], row, nil)
 	if err != nil {
 		return nil, err
 	}

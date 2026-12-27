@@ -85,7 +85,7 @@ func TestArtistAcousticCompetitionAndPublication(t *testing.T) {
 		first, second int
 	}{{.5, 1, 1}, {.7, 0, 1}, {.95, 0, 0}} {
 		review.pairThreshold = &tc.threshold
-		_, err := scoreMatchingReview(t.Context(), review, input.ScoringCaptures, input.Projection, nil)
+		_, err := scoreMatchingReview(t.Context(), review, input.ScoringCaptures, input.Projection)
 		if err != nil || len(review.Releases[0].SuggestedAssignments) != tc.first || len(review.Releases[1].SuggestedAssignments) != tc.second {
 			t.Fatalf("preview at %g: %+v, %v", tc.threshold, review.Releases, err)
 		}

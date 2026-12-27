@@ -32,10 +32,8 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	for _, release := range review.Releases {
 		releaseKeys = append(releaseKeys, release.ReleaseID)
 	}
-	searchKeys := make(map[domain.MediaVariantID]MatchingSearchKeys)
 	cacheKeys := make([]string, 0, 2*len(input.Files))
 	for _, file := range input.Files {
-		searchKeys[file.FileMemberID] = MatchingSearchKeys{Release: file.ReleaseKey, Recording: file.RecordingKey}
 		for _, key := range []string{file.ReleaseKey, file.RecordingKey} {
 			if key != "" {
 				cacheKeys = append(cacheKeys, key)
@@ -53,7 +51,7 @@ func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputRea
 	if err := review.refreshReleaseTitles(proposal, provider); err != nil {
 		return nil, err
 	}
-	return scoreMatchingReview(ctx, *review, captures, provider, searchKeys)
+	return scoreMatchingReview(ctx, *review, captures, provider)
 }
 
 // Only refresh the validated response. The original decision remains the
@@ -91,7 +89,7 @@ func (review *MatchingReview) refreshReleaseTitles(proposal *reviewProposal, gra
 	return nil
 }
 
-func scoreMatchingReview(ctx context.Context, review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot, searchKeys map[domain.MediaVariantID]MatchingSearchKeys) ([]MatchingReviewCandidate, error) {
+func scoreMatchingReview(ctx context.Context, review MatchingReview, captures []persistence.IncomingGroupingCapture, provider persistence.ProviderMatchingSnapshot) ([]MatchingReviewCandidate, error) {
 	if !review.ProposalAvailable || len(review.Releases) == 0 {
 		return []MatchingReviewCandidate{}, nil
 	}
@@ -99,7 +97,7 @@ func scoreMatchingReview(ctx context.Context, review MatchingReview, captures []
 	if review.pairThreshold != nil {
 		threshold = *review.pairThreshold
 	}
-	edges, err := buildMatchingInputs(ctx, captures, provider, matchingScoringOptions{threshold: threshold, searchKeys: searchKeys})
+	edges, err := buildMatchingInputs(ctx, captures, provider, matchingScoringOptions{threshold: threshold})
 	if err != nil {
 		return nil, err
 	}

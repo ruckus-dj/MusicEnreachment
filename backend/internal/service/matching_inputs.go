@@ -46,11 +46,9 @@ type MatchingInput struct {
 }
 
 type matchingScoringOptions struct {
-	searchKeys       map[domain.MediaVariantID]MatchingSearchKeys
-	acoustIDScores   map[MatchingAcoustIDKey]float64
-	recordingArtists map[string][]string
-	threshold        float64
-	manual           bool
+	acoustIDScores map[MatchingAcoustIDKey]float64
+	threshold      float64
+	manual         bool
 }
 
 // BuildLayoutMatchingInputs scores layout pairs from frozen inputs.
@@ -58,11 +56,11 @@ type matchingScoringOptions struct {
 func BuildLayoutMatchingInputs(
 	captures []persistence.IncomingGroupingCapture,
 	snapshot persistence.ProviderMatchingSnapshot,
-	searchKeys map[domain.MediaVariantID]MatchingSearchKeys,
+	_ map[domain.MediaVariantID]MatchingSearchKeys,
 	acoustIDScores map[MatchingAcoustIDKey]float64,
 ) ([]MatchingInput, error) {
 	return buildMatchingInputs(context.Background(), captures, snapshot, matchingScoringOptions{
-		searchKeys: searchKeys, acoustIDScores: acoustIDScores, threshold: matching.TrialThreshold,
+		acoustIDScores: acoustIDScores, threshold: matching.TrialThreshold,
 	})
 }
 
@@ -71,7 +69,7 @@ func buildMatchingInputs(ctx context.Context,
 	snapshot persistence.ProviderMatchingSnapshot,
 	options matchingScoringOptions,
 ) ([]MatchingInput, error) {
-	candidates, err := (catalog.Candidates{Layouts: snapshot.Releases, SearchScores: snapshot.SearchScores, SearchKeys: options.searchKeys}).Restore(snapshot.Source.ProviderID, catalogdb.SnapshotReader{ProviderCode: "musicbrainz"})
+	candidates, err := (catalog.Candidates{Layouts: snapshot.Releases, SearchScores: snapshot.SearchScores}).Restore(snapshot.Source.ProviderID, catalogdb.SnapshotReader{ProviderCode: "musicbrainz"})
 	if err != nil {
 		return nil, err
 	}
@@ -122,7 +120,7 @@ func scoreMatchingGraph(ctx context.Context, files []IncomingFile, captures []pe
 			return nil, false, nil, err
 		}
 		row := candidates.Layouts[i]
-		card, err := matchingEdition(release, row, acoustic, options.recordingArtists)
+		card, err := matchingEdition(release, row, acoustic)
 		if err != nil {
 			return nil, false, nil, err
 		}

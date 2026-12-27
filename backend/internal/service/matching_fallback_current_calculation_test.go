@@ -94,7 +94,7 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 		edge.AssignmentInput.ReleaseMusicBrainzScore != nil || edge.AssignmentInput.RecordingMusicBrainzScore != nil {
 		t.Fatal("fallback pair scores contain provider search confidence")
 	}
-	candidates, err := scoreMatchingReview(t.Context(), review, input.Captures, input.Projection, nil)
+	candidates, err := scoreMatchingReview(t.Context(), review, input.Captures, input.Projection)
 	if err != nil || len(candidates) != 1 || len(candidates[0].Positions) != 1 {
 		t.Fatalf("reconstruct fallback review candidates: %+v, %v", candidates, err)
 	}

@@ -25,7 +25,7 @@ func rematchSuggestions(candidate persistence.LibraryReleaseRematchCandidate) []
 	if err != nil || len(releases) != 1 {
 		return empty
 	}
-	card, err := matchingEdition(releases[0], row, acousticByRecording(album.Captures, nil), nil)
+	card, err := matchingEdition(releases[0], row, acousticByRecording(album.Captures, nil))
 	if err != nil {
 		return empty
 	}

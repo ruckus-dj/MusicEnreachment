@@ -75,7 +75,7 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 		if len(row.Tracks) == 0 {
 			continue
 		}
-		card, err := matchingEdition(releases[i], row, acoustic, nil)
+		card, err := matchingEdition(releases[i], row, acoustic)
 		if err != nil {
 			return uuid.Nil, nil, err
 		}

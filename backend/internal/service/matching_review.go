@@ -176,7 +176,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 	result.AutomaticAssignment = automaticReviewAssignment(snapshot.Header.EvaluationEvidence, groupID, snapshot.Members, savedSelectedRelease)
 	if snapshot.Header.ResultKind == persistence.MatchingFallbackCurrentResultKind {
 		if snapshot.CurrentFallback != nil {
-			candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentFallback.Captures, snapshot.CurrentFallback.Projection, nil)
+			candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentFallback.Captures, snapshot.CurrentFallback.Projection)
 			if err != nil {
 				return MatchingReview{}, err
 			}
@@ -191,7 +191,7 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		if err := result.refreshReleaseTitles(&proposal, snapshot.CurrentArtist.Projection); err != nil {
 			return MatchingReview{}, err
 		}
-		candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection, nil)
+		candidates, err := scoreMatchingReview(ctx, result, snapshot.CurrentArtist.Captures, snapshot.CurrentArtist.Projection)
 		if err != nil {
 			return MatchingReview{}, err
 		}

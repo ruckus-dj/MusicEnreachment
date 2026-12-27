@@ -2,6 +2,7 @@ package service
 
 import (
 	"encoding/json"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -55,18 +56,24 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		Tags:        json.RawMessage(`{"ALBUM":["Album","Album"],"ARTIST":["Artist"],"TRACKNUMBER":["2/12"],"DISCNUMBER":["01/02"],"MUSICBRAINZ_ALBUMID":["bad","also-bad"],"RELEASECOUNTRY":["ZZ"]}`),
 		ProbeResult: json.RawMessage(`{"format":{"duration":"12.5"},"streams":[{"codec_type":"audio","duration":"12.5"}]}`),
 	}}
-	snapshot := persistence.ProviderMatchingSnapshot{
-		Releases: []catalogdb.MatchingRelease{{ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{
-			{Position: 0, Name: "Artist"}, {Position: 1, Name: "Artist"},
-		}, Tracks: []catalogdb.MatchingReleaseTrack{{Medium: 0, Position: 0, DisplayedNumber: "A1", RecordingProviderKey: "recording", RecordingTitle: "Song", ReleaseLengthMS: int64Pointer(13500)}}}},
-		SearchScores: map[string]map[string]persistence.MatchingSearchScore{
-			"file-release-query":   {"release": {Value: 80, Present: true}},
-			"file-recording-query": {"recording": {Value: 60, Present: true}},
-		},
+	trackID := uuid.New()
+	newSnapshot := func() persistence.ProviderMatchingSnapshot {
+		return persistence.ProviderMatchingSnapshot{
+			Releases: []catalogdb.MatchingRelease{{ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{
+				{Position: 0, Name: "Artist"}, {Position: 1, Name: "Artist"},
+			}, Tracks: []catalogdb.MatchingReleaseTrack{{
+				ID: trackID, Medium: 0, Position: 0, DisplayedNumber: "A1", ReleaseLengthMS: int64Pointer(13500),
+				RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist"},
+			}}}},
+			SearchScores: map[string]map[string]persistence.MatchingSearchScore{
+				"file-release-query":   {"release": {Value: 80, Present: true}},
+				"file-recording-query": {"recording": {Value: 60, Present: true}},
+			},
+		}
 	}
+	snapshot, original := newSnapshot(), newSnapshot()
 	// The same source can be scored after its work and location disappear.
 	release := snapshot.Releases[0]
-	release.Tracks[0].ID = uuid.New()
 	provider := persistence.PublicationProviderTagContext{Release: release, Position: release.Tracks[0]}
 	for _, probe := range []string{
 		`{}`, `{"format":{"duration":"12"},"streams":[{"codec_type":"audio"},{"codec_type":"audio"}]}`, `{"format":{"duration":"12"},"streams":[{"codec_type":"video"}]}`,
@@ -96,7 +103,10 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if err != nil || after == nil || *after != *before {
 		t.Fatalf("retained publication confidence = %v, %v, want %v", after, err, *before)
 	}
-	inputs, err := buildMatchingInputs(t.Context(), captures, snapshot, matchingScoringOptions{searchKeys: map[domain.MediaVariantID]MatchingSearchKeys{fileID: {Release: "file-release-query", Recording: "file-recording-query"}}, recordingArtists: map[string][]string{"recording": {"Recording Artist"}}})
+	keys := map[domain.MediaVariantID]MatchingSearchKeys{
+		fileID: {Release: "file-release-query", Recording: "file-recording-query"},
+	}
+	inputs, err := BuildLayoutMatchingInputs(captures, snapshot, keys, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +123,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if got := input.AssignmentInput.ReleaseArtist.Source; len(got) != 1 || got[0] != "Artist" {
 		t.Fatalf("album artist did not fall back to artist: %#v", got)
 	}
-	if got := input.AssignmentInput.ReleaseArtist.Candidate; len(got) != 2 {
+	if got := input.AssignmentInput.ReleaseArtist.Candidate; !slices.Equal(got, []string{"Artist", "Artist"}) {
 		t.Fatalf("provider credits were not preserved in order/repetition: %#v", got)
 	}
 	if got := input.AssignmentInput.RecordingArtist.Source; len(got) != 1 || got[0] != "Artist" {
@@ -155,11 +165,12 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if acoustIDFactor.Weight != 4 || input.AssignmentScore.TotalWeight != 10 {
 		t.Fatalf("missing AcoustID should not enter the score denominator: factor=%+v weight=%d", acoustIDFactor, input.AssignmentScore.TotalWeight)
 	}
-	if input.AssignmentInput.ReleaseMusicBrainzScore != nil {
-		*input.AssignmentInput.ReleaseMusicBrainzScore = 0
+	if input.AssignmentInput.ReleaseMusicBrainzScore != nil || input.AssignmentInput.RecordingMusicBrainzScore != nil ||
+		input.ReleaseScoreInput.ReleaseMusicBrainzScore != nil || input.ReleaseScoreInput.RecordingMusicBrainzScore != nil {
+		t.Fatal("MusicBrainz search scores must not enter scoring")
 	}
-	if got := snapshot.SearchScores["file-release-query"]["release"].Value; got != 80 {
-		t.Fatalf("mapping mutated provider snapshot: %v", got)
+	if !reflect.DeepEqual(snapshot, original) {
+		t.Fatal("mapping mutated provider snapshot")
 	}
 }
 
@@ -172,9 +183,9 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 	}
 	snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
 		ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Release Artist"}},
-		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist", "Recording Artist"}, RecordingLengthMS: int64Pointer(123000)}},
+		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist", "Recording Artist", "Guest"}, RecordingLengthMS: int64Pointer(123000)}},
 	}}}
-	inputs, err := buildMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{recordingArtists: map[string][]string{"recording": {"Stale caller artist"}}})
+	inputs, err := buildMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +193,7 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 		t.Fatalf("got %d inputs, want one", len(inputs))
 	}
 	input := inputs[0].AssignmentInput
-	if got := input.RecordingArtist.Candidate; len(got) != 2 || got[0] != "Recording Artist" || got[1] != "Recording Artist" {
+	if got := input.RecordingArtist.Candidate; !slices.Equal(got, []string{"Recording Artist", "Recording Artist", "Guest"}) {
 		t.Fatalf("recording artist projection = %#v", got)
 	}
 	if got := input.ReleaseArtist.Candidate; len(got) != 1 || got[0] != "Release Artist" {
