@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
@@ -121,10 +122,16 @@ func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbu
 // widen it through catalog search or compare it against another catalog's edition.
 func scorePublishedChanges(ctx context.Context, code string, album persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
 	var result persistence.PublishedSearchResult
-	if album.CurrentKey != "" || !matchingGroupAudioReady(album.Captures) {
+	if (album.CurrentKey != "" && code != "local") || !matchingGroupAudioReady(album.Captures) {
 		return result, persistence.ErrMatchingAlbumReview
 	}
 	rows := album.Snapshot.Releases
+	if album.CurrentKey != "" {
+		// Local saves may precede the first track. Keep the incumbent mandatory.
+		rows = slices.DeleteFunc(slices.Clone(rows), func(row catalogdb.MatchingRelease) bool {
+			return row.ProviderKey != album.CurrentKey && len(row.Tracks) == 0
+		})
+	}
 	reader := catalogdb.SnapshotReader{ProviderCode: code}
 	releases, err := reader.LoadReleases(album.Snapshot.Source.ProviderID, rows, domain.ReleaseMatching())
 	if err != nil {

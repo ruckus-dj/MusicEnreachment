@@ -134,7 +134,7 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 					AND NOT `+missingPublishedRecordingsSQL+`)))) pairs ON true
 			CROSS JOIN LATERAL (SELECT p.code='local' AND COALESCE(policy.enabled,true) AND
 				(s.pending_local_editions<>'{}'::jsonb OR EXISTS (
-					SELECT 1`+publishedLocalArtistsFrom+`
+					SELECT 1`+publishedLocalArtistsFrom+missingArtistEdition+`
 					AND d.release_id=s.release_id AND NOT (b.provider_artist_id::text=ANY(s.reviewed_artist_keys))
 				)) AS due) changes
 			WHERE s.release_id IS NOT NULL AND s.code=? AND (

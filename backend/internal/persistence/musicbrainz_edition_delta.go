@@ -11,9 +11,15 @@ import (
 	"github.com/uptrace/bun"
 )
 
+type secondaryWitness struct {
+	PublishedAlbum
+	change secondaryReplacement
+}
+
 // A delta is the entire unacknowledged set from one accepted list revision.
 type MusicBrainzEditionDelta struct {
 	incumbentInputs []publishedIncumbent
+	secondary       map[uuid.UUID]secondaryWitness
 	Kind            string   `bun:"kind"`
 	ListMBID        string   `bun:"list_mbid"`
 	Revision        int64    `bun:"content_revision"`
@@ -28,10 +34,16 @@ const currentEditionListsSQL = compilationGroupsSQL + `,
 		WHERE d.pending_release_mbids<>'[]'::jsonb
 		UNION ALL
 		SELECT 'release_group',l.group_mbid::text,l.content_revision,l.pending_release_mbids
-		FROM provider_release_group_list l JOIN compilation_groups g
-			ON g.source_id=l.provider_source_id AND g.configuration_identity=l.configuration_identity
-			AND g.group_mbid=l.group_mbid::text
-		WHERE l.pending_release_mbids<>'[]'::jsonb
+		FROM provider_release_group_list l JOIN current_source s
+			ON s.id=l.provider_source_id AND s.configuration_identity=l.configuration_identity
+		WHERE l.pending_release_mbids<>'[]'::jsonb AND (
+			EXISTS (SELECT FROM compilation_groups g WHERE g.source_id=s.id AND g.configuration_identity=s.configuration_identity
+				AND g.group_mbid=l.group_mbid::text)
+			-- A crash after replacing the last compilation binding must not
+			-- strand this list if the new card lacks compilation evidence.
+			OR EXISTS (SELECT FROM jsonb_array_elements_text(l.pending_release_mbids) pending(mbid)
+				JOIN provider_local_release b ON b.provider_id=s.provider_id AND b.binding_provider_key=pending.mbid)
+		)
 	) `
 
 // ReadyEditionDelta reads at most one complete list per sweep. Rotate the
@@ -116,6 +128,18 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 			ids := make([]uuid.UUID, len(delta.incumbentInputs))
 			for i, album := range delta.incumbentInputs {
 				ids[i] = album.ReleaseID
+				if witness, ok := delta.secondary[album.ReleaseID]; ok || album.Secondary {
+					deps := witness.Snapshot.CanonicalDependencies
+					if deps == nil {
+						return ErrIncomingMatchConflict
+					}
+					if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+						return err
+					}
+					if err := witness.change.lock(ctx, tx, album.ReleaseID, source.ProviderID); err != nil {
+						return err
+					}
+				}
 			}
 			if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
 				WHERE local_release_id IN (?) ORDER BY provider_release_id,provider_id FOR UPDATE`, bun.List(ids)); err != nil {
@@ -127,6 +151,22 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 			if _, err := tx.ExecContext(ctx, `SELECT release_id FROM metadata_edition
 				WHERE release_id IN (?) AND position_id IS NULL ORDER BY release_id FOR SHARE`, bun.List(ids)); err != nil {
 				return err
+			}
+			for _, album := range delta.incumbentInputs {
+				if witness, ok := delta.secondary[album.ReleaseID]; ok {
+					if err := validatePublishedInputs(ctx, tx, album.ReleaseID, witness.PublishedAlbum); err != nil {
+						return err
+					}
+					// A formerly occupied destination or protected edge may
+					// have become available since the comparison.
+					_, allowed, err := witness.change.allowed(ctx, tx, album.ReleaseID, source.ProviderID, witness.Snapshot)
+					if err != nil {
+						return err
+					}
+					if allowed {
+						return ErrIncomingMatchConflict
+					}
+				}
 			}
 		}
 		current, err := delta.incumbents(ctx, tx, source.ID, source.ConfigurationIdentity, uuid.Nil)

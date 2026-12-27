@@ -11,7 +11,7 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const artistReviewFrom = ` FROM (` + publishedArtistTargetsSQL + `) target
+const artistReviewFrom = ` FROM (` + publishedArtistTargetsSQL + missingArtistEdition + `) target
 	JOIN provider_artist_discography list ON list.provider_id=target.provider_id
 		AND list.artist_mbid::text=target.artist_mbid
 	LEFT JOIN catalog_search_schedule schedule ON schedule.code='musicbrainz'

@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 func TestPublishedSearchBindingTargets(t *testing.T) {
@@ -22,6 +24,37 @@ func TestPublishedSearchBindingTargets(t *testing.T) {
 		return PublishedSearchResult{Target: target, Pairs: []MatchingLayoutDecisionAssignment{
 			pair, {FileMemberID: source, ProviderTrackID: id},
 		}}
+	}
+	album.CurrentKey = "old"
+	old := uuid.New()
+	album.Snapshot.Releases = []catalogdb.MatchingRelease{{ID: old, ProviderKey: "old"}, {ID: target, ProviderKey: "new"}}
+	if change, err := result.replacement(album); err != nil || len(change.tracks) != 0 {
+		t.Fatalf("partial winner authorized replacement: %+v, %v", change, err)
+	}
+	full := withExtraPair(second, uuid.New())
+	change, err := full.replacement(album)
+	if err != nil || change.old != old || change.target != target || len(change.tracks) != 2 {
+		t.Fatalf("full replacement = %+v, %v", change, err)
+	}
+	recording := uuid.NewString()
+	winner := &album.Snapshot.Releases[1]
+	winner.ProviderKey, winner.Fields = uuid.NewString(), []byte("{}")
+	winner.Tracks = []catalogdb.MatchingReleaseTrack{{ID: track, RecordingProviderKey: recording}}
+	for _, id := range []string{recording, uuid.NewString(), ""} {
+		field := librarymetadata.ManualFieldValue(librarymetadata.StateValue, id, true)
+		if id == "" {
+			field = librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)
+		}
+		ok, err := change.preservesID(album.Snapshot, position, librarymetadata.ScopePosition, "recording_mbid", field)
+		if err != nil || ok != (id == recording || id == "") {
+			t.Fatalf("manual recording ID %q: preserved=%v, err=%v", id, ok, err)
+		}
+	}
+	for _, id := range []uuid.UUID{old, uuid.New()} {
+		full.Target = id
+		if _, err := full.replacement(album); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("accepted non-challenger %s: %v", id, err)
+		}
 	}
 	for name, invalid := range map[string]PublishedSearchResult{
 		"missing release": {Pairs: result.Pairs},

@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -338,7 +339,187 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	}
 	checkLocal()
 
+	// A new Local edition must reach comparison even with all pairs occupied.
+	secondTrack := uuid.New()
+	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+		SELECT ?,provider_id,?,recording_id,medium,position,displayed_number FROM provider_release_track WHERE id=?`,
+		secondTrack, second, track)
+	testpostgres.SeedCatalogRevisions(t, db)
+	exec(`UPDATE provider_release_artist_credit SET present=true WHERE release_id=?`, second)
+	request(second)
+	schedule(reviewAt, 4)
+	changes = latest("local")
+	// The missing track fails inside insertPublishedBindings, after both
+	// previous edges were removed. The same delivery must still be usable.
+	destination := uuid.New()
+	replace := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		rows := album.Snapshot.Releases
+		if len(rows) != 2 || !slices.ContainsFunc(rows, func(row catalogdb.MatchingRelease) bool {
+			return row.ID == local && row.ProviderKey == album.CurrentKey
+		}) || !slices.ContainsFunc(rows, func(row catalogdb.MatchingRelease) bool {
+			return row.ID == second && len(row.Tracks) > 0 && row.Tracks[0].ID == secondTrack
+		}) {
+			t.Fatalf("Local secondary comparison = %+v", rows)
+		}
+		return PublishedSearchResult{Target: second, Pairs: []MatchingLayoutDecisionAssignment{{
+			FileMemberID: album.Positions[f.position], ProviderTrackID: destination,
+		}}}, nil
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("missing replacement track = %v", err)
+	}
+	if err := db.NewRaw(`SELECT b.provider_release_id=? AND t.provider_track_id=? AND s.delivery_id=?
+		AND jsonb_exists(s.pending_local_editions,?::text)
+		FROM catalog_search_schedule s JOIN provider_local_release b ON b.local_release_id=s.release_id
+		JOIN provider_local_track t ON t.provider_id=b.provider_id AND t.binding_release_id=b.provider_release_id
+		WHERE s.release_id=? AND s.code='local' AND b.provider_id=?`,
+		local, track, changes.DeliveryID, second, f.release, localProviderID).Scan(ctx, &intact); err != nil || !intact {
+		t.Fatalf("failed replacement lost old bindings or delivery: %v", err)
+	}
+	destination = secondTrack
+	// A pin on the incumbent would cascade away on deletion. A manual
+	// track binding is independently protected after removing that pin.
+	exec(`INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
+		VALUES (?,?,?,?,true,false)`, f.release, f.position, localProviderID, local)
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT pinned AND provider_release_id=? FROM metadata_edition WHERE position_id=?`,
+		local, f.position).Scan(ctx, &intact); err != nil || !intact {
+		t.Fatalf("replacement lost position pin: %v", err)
+	}
+	exec(`DELETE FROM metadata_edition WHERE position_id=?`, f.position)
+	checkLocal()
+	request(second)
+	schedule(reviewAt, 5)
+	exec(`UPDATE provider_local_track SET method='manual',decision_origin=NULL WHERE provider_track_id=?`, track)
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), reviewAt, replace); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(`SELECT method='manual' FROM provider_local_track WHERE provider_track_id=?`, track).Scan(ctx, &intact); err != nil || !intact {
+		t.Fatalf("replacement lost manual track: %v", err)
+	}
+	exec(`UPDATE provider_local_track SET method='automatic',decision_origin='matching' WHERE provider_track_id=?`, track)
+	checkLocal()
+	request(second)
+	schedule(reviewAt, 6)
+	// A foreign pair on an unselected track owns part of the target
+	// even without a release binding. It must not be absorbed.
+	extra, foreign := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+		SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE id=?`, extra, secondTrack)
+	exec(`INSERT INTO local_track(id) VALUES (?)`, foreign)
+	exec(testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic','matching')`), localProviderID, extra, foreign)
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), reviewAt, replace); err != nil {
+		t.Fatal(err)
+	}
+	checkLocal()
+	exec(`DELETE FROM provider_local_track WHERE provider_track_id=? AND local_track_id=?`, extra, foreign)
+	exec(`DELETE FROM provider_release_track WHERE id=?`, extra)
+	request(second)
+	schedule(reviewAt, 7)
+	changes = latest("local")
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("replacement replay = %v", err)
+	}
+	preferred, preferredTrack := local, track
+	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, local)
+	local, track = second, secondTrack
+	result.Target, result.Pairs[0].ProviderTrackID = local, track
+	checkLocal()
+	schedule(reviewAt, 7)
+
 	checkPublishedEditionPairs(t, f, nil, reviewAt, result, latest, publication, func() { request(local) })
+
+	// The original Local edition returns to the artist's list with a better
+	// album title. Local has priority 1, but MB is still the admitted choice.
+	exec(`UPDATE metadata_edition SET pinned=false,admitted=true WHERE release_id=? AND position_id IS NULL`, f.release)
+	exec(`UPDATE position_source_authority SET mode='automatic' WHERE position_id=?`, f.position)
+	exec(`UPDATE provider_release_artist_credit SET present=true WHERE release_id=?`, preferred)
+	exec(`UPDATE media_metadata_result SET observed_tags='{"ALBUM":["Local album"],"TITLE":["Local track"]}'
+		WHERE source_sha256=(SELECT source_sha256 FROM track_publication WHERE position_id=?)`, f.position)
+	request(preferred)
+	if err := f.cache.SchedulePublishedSearch(ctx, client, "local", nil, reviewAt); err != nil {
+		t.Fatal(err)
+	}
+	promotion := latest("local")
+	var previous int64
+	if err := db.NewRaw(`SELECT COALESCE(q.requested_generation,0)
+		FROM metadata_edition e JOIN release_track r ON r.release_id=e.release_id
+		JOIN provider_local_release b ON b.local_release_id=e.release_id AND b.provider_id=?
+		JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.binding_release_id=b.provider_release_id
+		LEFT JOIN publication_reconciliation_request q ON q.position_id=r.id AND q.output_epoch=?
+		WHERE r.id=? AND e.position_id IS NULL AND e.admitted AND NOT e.pinned AND e.provider_release_id=?
+		AND b.provider_release_id=? AND t.provider_track_id=? AND b.method='automatic' AND t.method='automatic'`,
+		localProviderID, base.guard.Epoch, f.position, mb, second, secondTrack).Scan(ctx, &previous); err != nil {
+		t.Fatalf("expected admitted MB with occupied automatic Local bindings: %v", err)
+	}
+	comparisons := 0
+	promote := func(ctx context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
+		comparisons++
+		if len(input.Positions) != 1 || len(input.Captures) != 1 || len(input.Snapshot.Releases) != 2 {
+			t.Fatal("expected one CURRENT and two Local editions")
+		}
+		file := input.Positions[f.position]
+		src := matching.TrialSource{ID: file.String()}
+		if err := json.Unmarshal(input.Captures[0].Tags, &src.File.Tags); err != nil {
+			t.Fatal(err)
+		}
+		var incumbent, challenger matching.TrialResult
+		for _, row := range input.Snapshot.Releases {
+			if len(row.Tracks) != 1 {
+				t.Fatalf("expected one Local track on %s", row.ProviderKey)
+			}
+			trial, err := matching.PreviewTrial(ctx, []matching.TrialSource{src}, matching.TrialRelease{
+				ID: row.ProviderKey, Album: matching.ExperimentAlbum{Title: row.Name},
+				Positions: []matching.TrialPosition{{Track: matching.ExperimentTrack{Title: row.Tracks[0].RecordingTitle}}},
+			}, input.Threshold, 1_000_000, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case row.ID == second && row.ProviderKey == input.CurrentKey:
+				incumbent = trial
+			case row.ID == preferred && row.Tracks[0].ID == preferredTrack:
+				challenger = trial
+			}
+		}
+		if incumbent.ID == "" || challenger.Score.Value <= incumbent.Score.Value ||
+			challenger.Score.Value < input.Threshold || challenger.PairScores[src.ID] < input.Threshold || len(challenger.Selected) != 1 {
+			t.Fatalf("expected a strictly better complete Local edition: %+v vs %+v", challenger, incumbent)
+		}
+		return PublishedSearchResult{Target: preferred, Pairs: []MatchingLayoutDecisionAssignment{{
+			FileMemberID: file, ProviderTrackID: preferredTrack,
+		}}}, nil
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, promotion, reviewAt, promote); err != nil {
+		t.Fatal(err)
+	}
+	promoted, jobsBeforeReplay := publication(), jobCount()
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, promotion, reviewAt, promote); !errors.Is(err, ErrIncomingMatchConflict) ||
+		comparisons != 1 || publication() != promoted || jobCount() != jobsBeforeReplay {
+		t.Fatalf("promotion replay repeated scoring or publication: %v", err)
+	}
+	if err := db.NewRaw(`SELECT e.admitted AND NOT e.pinned AND e.provider_release_id=? AND b.method='automatic'
+		AND t.method='automatic' AND t.provider_track_id=? AND p.generation=?
+		AND d.generation=q.requested_generation AND d.generation>? AND q.requested_generation>q.reconciled_generation
+		AND s.delivery_id IS NULL AND s.pending_local_editions='{}'
+		AND NOT EXISTS (SELECT FROM provider_local_track WHERE binding_release_id=?)
+		FROM metadata_edition e JOIN provider_local_release b ON b.local_release_id=e.release_id AND b.provider_release_id=e.provider_release_id
+		JOIN release_track r ON r.release_id=e.release_id JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.binding_release_id=b.provider_release_id
+		JOIN track_publication p ON p.position_id=r.id JOIN publication_reconciliation_request q ON q.position_id=p.position_id AND q.output_epoch=p.epoch
+		JOIN publication_reconciliation_dirty_scope d ON d.position_id=q.position_id AND d.output_epoch=q.output_epoch AND d.scope=?
+		JOIN catalog_search_schedule s ON s.release_id=e.release_id AND s.code='local'
+		WHERE e.release_id=? AND e.position_id IS NULL AND r.id=? AND p.epoch=?`,
+		preferred, preferredTrack, base.guard.CandidateGeneration, previous, second, localReviewScope, f.release, f.position, base.guard.Epoch).
+		Scan(ctx, &linked); err != nil || !linked {
+		t.Fatalf("Local replacement did not promote and queue CURRENT: %v", err)
+	}
+	local = preferred
+	exec(`UPDATE position_source_authority SET mode='manual' WHERE position_id=?`, f.position)
 
 	// Reverse the catalogs, retaining the existing manual track correspondence.
 	if err := f.repo.SetMetadataEdition(ctx, f.release, uuid.Nil, local); err != nil {
@@ -759,9 +940,150 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		t.Fatalf("artist addition changed CURRENT or missed ACK: linked=%v calls=%d err=%v", linked, calls, err)
 	}
 
+	// A ready list alone is not proof of comparison for an occupied catalog.
+	addEdition(key, c.ProviderKey)
+	compareSecondary := func(list string) {
+		t.Helper()
+		delta, err := f.cache.ReadyEditionDelta(ctx, source, now)
+		if err != nil || delta == nil || delta.ListMBID != list {
+			t.Fatalf("secondary delta = %+v, %v", delta, err)
+		}
+		if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("unscored secondary edition acknowledged: %v", err)
+		}
+		compare := func() {
+			t.Helper()
+			compared := false
+			err := NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
+				func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+					if album.CurrentKey != f.releaseKey || len(album.Snapshot.Releases) != 2 {
+						t.Fatalf("secondary comparison = %+v", album)
+					}
+					compared = true
+					return c.ID, nil, nil
+				})
+			if err != nil || !compared {
+				t.Fatalf("secondary compared=%v, err=%v", compared, err)
+			}
+		}
+		compare()
+		if saved := delta.secondary[f.release]; len(saved.Snapshot.Releases) != 0 || saved.Snapshot.CanonicalDependencies == nil {
+			t.Fatal("secondary ACK must retain dependencies without release graphs")
+		}
+		// Neither change alters the CURRENT generation or list revision.
+		if delta.Kind == "artist" {
+			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.81')
+				ON CONFLICT (setting_name) DO UPDATE SET setting_value=excluded.setting_value`)
+		} else {
+			exec(`UPDATE media_metadata_result SET observed_tags='{"TITLE":["New analysis"]}'
+				WHERE source_sha256=(SELECT source_sha256 FROM track_publication WHERE position_id=?)`, f.position)
+		}
+		if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("%s ACK accepted stale scoring inputs: %v", delta.Kind, err)
+		}
+		compare()
+		if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || publication() != before {
+			t.Fatalf("secondary ACK changed CURRENT or failed: %v", err)
+		}
+	}
+	compareSecondary(key)
+	group := uuid.NewString()
+	exec(`UPDATE provider_source_entity SET fields=fields || jsonb_build_object('release-group',
+		jsonb_build_object('id',?::text,'secondary-types',jsonb_build_array('Compilation'))),
+		field_evidence=field_evidence || '{"release-group":{}}',content_revision=content_revision+1
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, group, source.ID, f.releaseKey)
+	exec(`INSERT INTO provider_release_group_list(provider_source_id,configuration_identity,group_mbid,last_job_id,
+		last_verified_at,content_revision,release_mbids,pending_release_mbids)
+		VALUES (?,?,?,1,?,1,jsonb_build_array(?::text,?::text),jsonb_build_array(?::text))`,
+		source.ID, source.ConfigurationIdentity, group, now, f.releaseKey, c.ProviderKey, c.ProviderKey)
+	compareSecondary(group)
+
+	// One CURRENT remains. The replacement now covers it and the new
+	// binding is itself the only pending ID. ACK must use the new witness.
+	exec(`DELETE FROM track_publication WHERE position_id IN
+		(SELECT id FROM release_track WHERE release_id=? AND id<>?)`, f.release, f.position)
+	exec(`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_release_id=?`, owner, c.ID)
+	applyWinner := func(delta *MusicBrainzEditionDelta, incumbent string, winner ProviderRelease) error {
+		t.Helper()
+		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
+			func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+				for _, row := range album.Snapshot.Releases {
+					if row.ID == winner.ID && album.CurrentKey == incumbent {
+						return winner.ID, []MatchingLayoutDecisionAssignment{{
+							FileMemberID: album.Positions[f.position], ProviderTrackID: row.Tracks[0].ID,
+						}}, nil
+					}
+				}
+				return uuid.Nil, nil, ErrIncomingMatchConflict
+			})
+	}
+	// The last bound compilation card is replaced by A, which carries
+	// no group information. Lose the entire delivery before ACK.
+	exec(`UPDATE provider_release_group_list SET content_revision=content_revision+1,
+		release_mbids=release_mbids || jsonb_build_array(?::text),pending_release_mbids=jsonb_build_array(?::text)
+		WHERE provider_source_id=? AND group_mbid=?`, a.ProviderKey, a.ProviderKey, source.ID, group)
+	before = publication()
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.ListMBID != group {
+		t.Fatalf("group replacement delta = %+v, %v", delta, err)
+	}
+	if err := applyWinner(delta, f.releaseKey, a); err != nil || delta.secondary[f.release].CurrentKey != a.ProviderKey {
+		t.Fatalf("group replacement failed: %v", err)
+	}
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.ListMBID != group || !slices.Equal(delta.Keys, []string{a.ProviderKey}) || len(delta.incumbentInputs) != 0 {
+		t.Fatalf("lost or repeated group replacement: %+v, %v", delta, err)
+	}
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || publication() != before {
+		t.Fatalf("group replay changed CURRENT or failed: %v", err)
+	}
+
+	addEdition(artist.ProviderKey, c.ProviderKey)
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.ListMBID != artist.ProviderKey {
+		t.Fatalf("replacement delta = %+v, %v", delta, err)
+	}
+	setReleaseID := func(key string) {
+		t.Helper()
+		exec(`UPDATE local_release SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb),
+			metadata_revision=metadata_revision+1 WHERE id=?`,
+			`{"version":1,"scope":"release","desired":{"release_mbid":{"state":"value","value":"`+key+`","authority":"manual","provenance":{"kind":"manual"}}}}`, f.release)
+	}
+	setReleaseID(a.ProviderKey)
+	if err := applyWinner(delta, a.ProviderKey, c); err != nil || delta.secondary[f.release].CurrentKey != a.ProviderKey {
+		t.Fatalf("ignored manual release MBID: %v", err)
+	}
+	setReleaseID(c.ProviderKey)
+	exec(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb),
+		metadata_revision=metadata_revision+1 WHERE id=?`,
+		`{"version":1,"scope":"position","desired":{"release_track_mbid":{"state":"value","value":"`+uuid.NewString()+`","authority":"manual","provenance":{"kind":"manual"}}}}`, f.position)
+	if err := applyWinner(delta, a.ProviderKey, c); err != nil || delta.secondary[f.release].CurrentKey != a.ProviderKey {
+		t.Fatalf("ignored manual position MBID: %v", err)
+	}
+	exec(`UPDATE release_track SET metadata=metadata-'local_metadata',metadata_revision=metadata_revision+1 WHERE id=?`, f.position)
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("ACK accepted removed manual conflict: %v", err)
+	}
+	before = publication()
+	err = applyWinner(delta, a.ProviderKey, c)
+	if err != nil || len(delta.incumbentInputs) != 1 || delta.secondary[f.release].CurrentKey != c.ProviderKey {
+		t.Fatalf("missing post-replacement evidence: %v", err)
+	}
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || publication() != before {
+		t.Fatalf("replacement ACK changed pinned Local or failed: %v", err)
+	}
+	if err := db.NewRaw(`SELECT pending_release_mbids='[]' AND EXISTS (
+		SELECT FROM provider_local_release b JOIN provider_local_track t ON t.binding_release_id=b.provider_release_id
+		WHERE b.local_release_id=? AND b.provider_release_id=?)
+		AND NOT EXISTS (SELECT FROM provider_local_track WHERE binding_release_id IN (?,?))
+		FROM provider_artist_discography WHERE provider_source_id=? AND artist_mbid=?`,
+		f.release, c.ID, proposal.Target, a.ID, source.ID, artist.ProviderKey).Scan(ctx, &linked); err != nil || !linked {
+		t.Fatalf("replacement bindings or pending IDs after ACK: %v", err)
+	}
+
 	// An incumbent can change without leaving the same artist list.
 	exec(`UPDATE metadata_edition SET provider_id=?,provider_release_id=?,pinned=false,admitted=true
-		WHERE release_id=? AND position_id IS NULL`, source.ProviderID, proposal.Target, f.release)
+		WHERE release_id=? AND position_id IS NULL`, source.ProviderID, c.ID, f.release)
 	addEdition(artist.ProviderKey, a.ProviderKey)
 	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
 	if err != nil || delta == nil || len(delta.incumbentInputs) != 1 {

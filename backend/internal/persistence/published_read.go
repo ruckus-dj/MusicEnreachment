@@ -22,12 +22,11 @@ type PublishedAlbum struct {
 	Snapshot    ProviderMatchingSnapshot
 }
 
-// Reuse the admitted album choice. A secondary MB binding alone does not
-// make a published Local album eligible for an intra-catalog replacement.
+// Compare within MusicBrainz even when Local supplies CURRENT.
 const publishedMBFrom = `
 	FROM metadata_edition d
 	JOIN provider_local_release b ON b.local_release_id=d.release_id
-		AND b.provider_id=d.provider_id AND b.provider_release_id=d.provider_release_id
+		AND (b.provider_id<>d.provider_id OR b.provider_release_id=d.provider_release_id)
 	JOIN provider p ON p.id=b.provider_id AND p.code='musicbrainz'
 	JOIN provider_source s ON s.provider_id=p.id AND s.id=? AND s.configuration_identity=?
 	JOIN app_setting a ON a.setting_name='musicbrainz_config_identity'
@@ -40,25 +39,22 @@ const publishedMBFrom = `
 
 // The caller owns list freshness, manual authority, coverage and transaction
 // retries. Missing original evidence invalidates the entire comparison.
-func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid.UUID, configurationIdentity string, delta MusicBrainzEditionDelta) (PublishedAlbum, error) {
-	var scope struct {
-		Endpoint   string
-		CurrentKey string
-	}
+func readPublishedAlbum(ctx context.Context, tx bun.Tx, current publishedIncumbent, sourceID uuid.UUID, configurationIdentity string, delta MusicBrainzEditionDelta) (PublishedAlbum, error) {
+	var endpoint string
 	table, key := delta.tableAndKey()
-	if err := tx.NewRaw(`SELECT s.endpoint,b.binding_provider_key AS current_key`+publishedMBFrom+publishedMembership+`
-		AND d.release_id=? LIMIT 1`,
-		sourceID, configurationIdentity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, releaseID).Scan(ctx, &scope); err != nil {
+	if err := tx.NewRaw(`SELECT s.endpoint`+publishedMBFrom+delta.membership()+`
+		AND d.release_id=? AND (d.provider_id<>b.provider_id)=? AND b.binding_provider_key=? LIMIT 1`,
+		sourceID, configurationIdentity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, current.ReleaseID, current.Secondary, current.CurrentKey).Scan(ctx, &endpoint); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublishedAlbum{}, ErrIncomingMatchConflict
 		}
 		return PublishedAlbum{}, fmt.Errorf("read published album membership: %w", err)
 	}
-	album, err := readPublishedCurrent(ctx, tx, releaseID)
+	album, err := readPublishedCurrent(ctx, tx, current.ReleaseID)
 	if err != nil {
 		return PublishedAlbum{}, err
 	}
-	album.CurrentKey = scope.CurrentKey
+	album.CurrentKey = current.CurrentKey
 	keys := append([]string{album.CurrentKey}, delta.Keys...)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
@@ -67,7 +63,7 @@ func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid
 	}
 	// M19 proves list readiness with release-only data. Scoring needs the
 	// actual position overrides, embedded credits and accepted recordings.
-	album.Snapshot, err = readCanonicalMatchingProjection(ctx, tx, scope.Endpoint, configurationIdentity, keys, nil, true, false)
+	album.Snapshot, err = readCanonicalMatchingProjection(ctx, tx, endpoint, configurationIdentity, keys, nil, true, false)
 	if err != nil {
 		return PublishedAlbum{}, err
 	}

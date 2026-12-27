@@ -37,27 +37,55 @@ func (delta MusicBrainzEditionDelta) lockPending(ctx context.Context, tx bun.Tx,
 	return err
 }
 
-const publishedMembership = `
+// A first artist comparison may itself have bound the only new ID.
+func (delta MusicBrainzEditionDelta) membership() string {
+	artist := ""
+	if delta.Kind == "artist" {
+		artist = ` OR (d.provider_id<>b.provider_id AND EXISTS (SELECT FROM release_artist credit JOIN provider_local_artist artist
+			ON artist.local_artist_id=credit.artist_id AND artist.provider_id=b.provider_id
+			WHERE credit.release_id=d.release_id AND artist.binding_provider_key=l.artist_mbid::text))`
+	}
+	return `
 		AND EXISTS (SELECT FROM ? l WHERE l.provider_source_id=s.id AND l.configuration_identity=s.configuration_identity
-			AND l.?=? AND (jsonb_exists(l.release_mbids,b.binding_provider_key) OR EXISTS (
+			AND l.?=?
+			AND (jsonb_exists(l.release_mbids,b.binding_provider_key) OR EXISTS (
 				SELECT FROM provider_source_entity e WHERE e.provider_source_id=s.id AND e.entity_kind='release'
 				AND e.provider_key=b.binding_provider_key AND (
 					(?='release_group' AND lower(e.fields#>>'{release-group,id}')=?)
 					OR (?='artist' AND e.fields->'artist-credit' @> jsonb_build_array(jsonb_build_object('artist',jsonb_build_object('id',?::text))))
-				))))`
+				))` + artist + `))`
+}
 
 type publishedIncumbent struct {
-	ReleaseID uuid.UUID
-	Inputs    string
+	ReleaseID  uuid.UUID
+	CurrentKey string
+	Inputs     string
+	Secondary  bool
 }
 
 func (delta MusicBrainzEditionDelta) incumbents(ctx context.Context, tx bun.Tx, source uuid.UUID, identity string, only uuid.UUID) ([]publishedIncumbent, error) {
 	table, key := delta.tableAndKey()
+	// Skip a single already-bound ID on replay or initial artist insertion.
+	// Keep the post-write witness through ACK for this delivery.
+	if len(delta.Keys) == 0 {
+		return nil, ErrIncomingMatchConflict
+	}
+	witnesses := []uuid.UUID{only}
+	for id := range delta.secondary {
+		witnesses = append(witnesses, id)
+	}
 	var albums []publishedIncumbent
-	err := tx.NewRaw(`SELECT d.release_id,jsonb_build_array(d.provider_release_id,d.pinned,
-		jsonb_agg(jsonb_build_array(t.position_id,t.generation,t.source_sha256) ORDER BY t.position_id))::text AS inputs`+
-		publishedMBFrom+publishedMembership+` AND (? OR d.release_id=?) GROUP BY d.release_id,d.provider_release_id,d.pinned ORDER BY d.release_id`,
-		source, identity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, only == uuid.Nil, only).Scan(ctx, &albums)
+	err := tx.NewRaw(`SELECT d.release_id,b.binding_provider_key AS current_key,d.provider_id<>b.provider_id AS secondary,
+		jsonb_build_array(d.provider_id,d.provider_release_id,d.pinned,b.provider_release_id,b.method,
+		jsonb_agg(jsonb_build_array(t.position_id,t.generation,t.source_sha256,r.track_id,
+			(SELECT jsonb_build_array(bt.provider_track_id,bt.method) FROM provider_local_track bt
+				WHERE bt.provider_id=b.provider_id AND bt.local_track_id=r.track_id),
+			(SELECT pin.provider_release_id FROM metadata_edition pin WHERE pin.position_id=r.id AND pin.release_id=d.release_id)) ORDER BY t.position_id))::text AS inputs`+
+		publishedMBFrom+delta.membership()+` AND (? OR d.release_id=?)
+		AND (d.provider_id=b.provider_id OR d.release_id IN (?) OR NOT (? AND b.binding_provider_key=?))
+		GROUP BY d.release_id,d.provider_id,b.provider_id,d.provider_release_id,d.pinned,b.provider_release_id,b.binding_provider_key,b.method ORDER BY d.release_id`,
+		source, identity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, only == uuid.Nil, only,
+		bun.List(witnesses), len(delta.Keys) == 1, delta.Keys[0]).Scan(ctx, &albums)
 	return albums, err
 }
 
@@ -69,6 +97,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 	if delivery == nil || (delivery.Kind != "artist" && delivery.Kind != "release_group") || delivery.Revision < 1 || len(delivery.Keys) == 0 {
 		return ErrIncomingMatchConflict
 	}
+	delivery.secondary = nil
 	delta := *delivery
 	if err := ctx.Err(); err != nil {
 		return err
@@ -90,6 +119,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 	}
 	// Do not expose provisional decisions from an aborted transaction.
 	expected := make([]publishedIncumbent, 0, len(albums))
+	secondary := make(map[uuid.UUID]secondaryWitness)
 	err = processPublishedAlbums(ctx, albums, func(current publishedIncumbent) error {
 		releaseID := current.ReleaseID
 		var committed publishedIncumbent
@@ -104,7 +134,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 			if err := delta.lockPending(ctx, tx, source, identity); err != nil {
 				return err
 			}
-			album, err := readPublishedAlbum(ctx, tx, releaseID, source, identity, delta)
+			album, err := readPublishedAlbum(ctx, tx, current, source, identity, delta)
 			if err == ErrMatchingRecordingCardsUnavailable {
 				// Commit enrichment intents, but keep the list pending.
 				waiting = true
@@ -119,6 +149,43 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 			}
 			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *album.Snapshot.CanonicalDependencies); err != nil {
 				return err
+			}
+			if current.Secondary {
+				result := PublishedSearchResult{Target: target, Pairs: pairs}
+				change, err := result.replacement(album)
+				if err != nil {
+					return err
+				}
+				provider := album.Snapshot.Source.ProviderID
+				if err := change.lock(ctx, tx, releaseID, provider); err != nil {
+					return err
+				}
+				before, err := delta.incumbents(ctx, tx, source, identity, releaseID)
+				if err != nil {
+					return err
+				}
+				if len(before) != 1 || before[0] != current {
+					return ErrIncomingMatchConflict
+				}
+				if err := validatePublishedInputs(ctx, tx, releaseID, album); err != nil {
+					return err
+				}
+				args := PublishedSearchArgs{ReleaseID: releaseID, Code: "musicbrainz", SourceID: source, ConfigurationIdentity: identity}
+				if err := change.apply(ctx, tx, args, provider, album.Snapshot); err != nil {
+					return err
+				}
+				after, err := delta.incumbents(ctx, tx, source, identity, releaseID)
+				if err != nil {
+					return err
+				}
+				if len(after) != 1 {
+					return ErrIncomingMatchConflict
+				}
+				committed = after[0]
+				album.CurrentKey = committed.CurrentKey
+				album.Snapshot = ProviderMatchingSnapshot{CanonicalDependencies: album.Snapshot.CanonicalDependencies}
+				secondary[releaseID] = secondaryWitness{PublishedAlbum: album, change: change}
+				return nil
 			}
 			// Match the destination-before-album lock order of M17.
 			if target != uuid.Nil {
@@ -170,6 +237,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 	})
 	if err == nil {
 		delivery.incumbentInputs = expected
+		delivery.secondary = secondary
 	}
 	return err
 }
