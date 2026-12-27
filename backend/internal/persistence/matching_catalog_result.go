@@ -32,35 +32,55 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 	if result.Changes != nil {
 		return repository.commitLocalEditionChanges(ctx, groupID, generation, result)
 	}
-	// This is evidence only. Do not lock authority before generation (the
-	// concurrent MusicBrainz admission takes those locks in the opposite order)
-	// or invalidate the artist search revision. Apply rechecks the full target.
 	outcome, err := decodeMatchingApplyOutcome(result.Evidence)
 	if err != nil || outcome.GroupID != groupID {
 		return ErrIncomingMatchConflict
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		// A concurrent MB apply can turn this delivery into a binding write.
+		// Take the output and source fences before serializing on generation.
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
+			return err
+		}
 		if err := writeLocalCatalogResult(ctx, tx, groupID, generation, result); err != nil {
 			return err
 		}
 		// The generation row serializes deliveries. A stale catalog snapshot
 		// must roll back even when another delivery has not acknowledged yet.
-		current, _, err := readMatchingLayoutTarget(ctx, tx, groupID, nil, false)
-		var encoded []byte
-		if errors.Is(err, ErrIncomingMatchingTargetInactive) {
-			var late MatchingLayoutTarget
-			late, err = lateCatalogTarget(ctx, tx, groupID, uuid.Nil, "musicbrainz", false)
-			encoded = late.Evidence
-		} else if err == nil {
-			encoded, err = json.Marshal(current)
-		}
+		receipt, err := readCatalogApplyReceipt(ctx, tx, groupID, generation)
 		if err != nil {
 			return err
+		}
+		var encoded []byte
+		if receipt.Code == "musicbrainz" {
+			if err := lockPublishedCatalog(ctx, tx, PublishedSearchArgs{Code: "local"}, nil); err != nil {
+				return err
+			}
+			late, err := lateCatalogTarget(ctx, tx, groupID, uuid.Nil, "musicbrainz", true)
+			if err != nil {
+				return err
+			}
+			encoded = late.Evidence
+		} else {
+			current, _, err := readMatchingLayoutTarget(ctx, tx, groupID, nil, false)
+			if err != nil {
+				return err
+			}
+			encoded, err = json.Marshal(current)
+			if err != nil {
+				return err
+			}
 		}
 		if !matchingJSONEqual(encoded, result.LayoutTarget) {
 			return ErrIncomingMatchConflict
 		}
-		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest)
+		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest); err != nil {
+			return err
+		}
+		return receipt.linkLocal(ctx, tx, groupID, result, repository.secondaryScorer)
 	})
 }
 
@@ -151,8 +171,11 @@ func writeLocalCatalogResult(ctx context.Context, tx bun.Tx, groupID uuid.UUID, 
 	write, err := tx.NewRaw(`UPDATE incoming_matching_generation g
 		SET local_catalog_result=?::jsonb
 		WHERE g.group_id=? AND requested_generation=? AND (reconciled_generation<requested_generation OR ?)
-		AND (pending_local_editions='{}'::jsonb OR catalog_apply_receipt->>'generation'=requested_generation::text)`,
-		string(payload), groupID, generation, result.Changes != nil && result.Changes.settled).Exec(ctx)
+		AND (pending_local_editions='{}'::jsonb OR catalog_apply_receipt->>'generation'=requested_generation::text)
+		AND (catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
+			OR local_catalog_result->>'generation' IS DISTINCT FROM requested_generation::text
+			OR local_catalog_result=?::jsonb)`,
+		string(payload), groupID, generation, result.Changes != nil && result.Changes.settled, string(payload)).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("save Local catalog result: %w", err)
 	}

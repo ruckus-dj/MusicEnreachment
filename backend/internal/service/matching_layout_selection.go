@@ -1,7 +1,5 @@
 package service
 
-import "math/big"
-
 // MatchingLayoutSelectionStatus describes the deterministic production result.
 type MatchingLayoutSelectionStatus string
 
@@ -19,8 +17,7 @@ type MatchingLayoutSelection struct {
 	ReleaseID string                        `json:"release_id,omitempty"`
 	Choices   map[string]string             `json:"choices,omitempty"`
 
-	Score      float64 `json:"score"`
-	Reason     string  `json:"reason,omitempty"`
-	tied       bool
-	exactScore *big.Rat
+	Score  float64 `json:"score"`
+	Reason string  `json:"reason,omitempty"`
+	tied   bool
 }

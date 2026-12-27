@@ -364,6 +364,7 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 		}
 		candidates := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter).
 			WithAutomaticAlbumPublicationScorer(repository.localAlbumScorer)
+		candidates.SetSecondaryScorer(repository.secondaryScorer)
 		err = repository.resolveCatalogSelectionTx(ctx, tx, candidates, groupID, generation, false)
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
 			// Local evidence changed after admission. Keep the MB result and

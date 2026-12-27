@@ -2222,7 +2222,9 @@ CASE
 END) STORED,
     album_delivery uuid NOT NULL,
     CONSTRAINT publication_automatic_album_confirmation_check CHECK ((num_nonnulls(local_layout, manual_receipt_request_id, local_receipt_request_id) <= 1)),
-    CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
+    CONSTRAINT publication_automatic_album_local_layout_check CHECK (((local_layout IS NULL) OR
+    ((local_layout @> '{"recovered_musicbrainz":true}' AND local_layout ?& ARRAY['group_id','group_revision','authority_revision','outage_run_id','generation','high_water','decision_digest']
+        AND jsonb_array_length(jsonb_path_query_array(scope, '$[*] ? (exists (@.provider_edition) && exists (@.sources))'))=jsonb_array_length(scope)) IS TRUE) OR (((jsonb_typeof(local_layout) = 'object'::text) AND (jsonb_typeof((local_layout -> 'layout_target'::text)) = 'object'::text) AND ((local_layout -> 'layout_target'::text) ?& ARRAY['schema_version'::text, 'target'::text, 'captures'::text, 'grouping_revision'::text, 'pair_threshold'::text]) AND (jsonb_typeof((local_layout -> 'catalog_digest'::text)) = 'string'::text) AND ((local_layout ->> 'catalog_digest'::text) ~ '^[0-9a-f]{64}$'::text) AND
 CASE
     WHEN (jsonb_typeof((local_layout -> 'sources'::text)) = 'array'::text) THEN ((jsonb_array_length((local_layout -> 'sources'::text)) > 0) AND (NOT jsonb_path_exists(local_layout, '$."sources"[*]?(@.type() != "object")'::jsonpath)))
     ELSE false
@@ -8293,7 +8295,7 @@ CREATE TABLE public.metadata_edition (
     provider_release_id uuid NOT NULL,
     pinned boolean NOT NULL,
     admitted boolean NOT NULL,
-    CHECK (CASE WHEN position_id IS NULL THEN pinned OR admitted ELSE pinned AND NOT admitted END),
+    CHECK (position_id IS NULL OR (pinned AND NOT admitted)),
     UNIQUE NULLS NOT DISTINCT (release_id, position_id),
     FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE CASCADE,
     FOREIGN KEY (release_id, provider_id, provider_release_id)

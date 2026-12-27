@@ -107,6 +107,7 @@ func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
 		{"same position", "same position", localRecheckProviderHealthy},
 		{"same position pinned Local", "same position", localRecheckPinnedLocal},
 		{"different position", "different position", localRecheckProviderHealthy},
+		{"three Local assignments and two CURRENT", "partial recovery", localRecheckProviderHealthy},
 		{"manual decision before apply", "manual decision before apply", localRecheckProviderHealthy},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -213,8 +214,11 @@ func createMatchingLocalEdition(t *testing.T, ctx context.Context, db *bun.DB, a
 // Keep the same artist and folder but give the extra file a distinct title.
 func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, number string) uuid.UUID {
 	t.Helper()
-	const path = "album/bonus.flac"
-	writeScanDispatchFile(t, filepath.Join(fixture.source, path), "bonus audio")
+	path, title, audio := "album/bonus.flac", "ZZZZ", "bonus audio"
+	if number == "3" {
+		path, title, audio = "album/third.flac", "Unmatched finale", "bonus audio 3"
+	}
+	writeScanDispatchFile(t, filepath.Join(fixture.source, path), audio)
 	fixture.track = registerAnalysisDispatchLocation(t, ctx, fixture.database, fixture.root, path, 1)
 	fixture.work = persistence.SourceAnalysisWork{
 		ID: uuid.New(), LocationID: fixture.track.ID, SourceRootID: fixture.root.ID,
@@ -231,8 +235,8 @@ func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analys
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	if _, err := fixture.database.ExecContext(ctx, `UPDATE media_metadata_result
-		SET observed_tags=jsonb_set(observed_tags,'{TITLE}','["ZZZZ"]') || jsonb_build_object('TRACKNUMBER',jsonb_build_array(?::text))
-		WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`, number, fixture.work.ID); err != nil {
+		SET observed_tags=jsonb_set(observed_tags,'{TITLE}',jsonb_build_array(?::text)) || jsonb_build_object('TRACKNUMBER',jsonb_build_array(?::text))
+		WHERE id=(SELECT success_metadata_result_id FROM source_analysis_step WHERE work_id=? AND step='metadata')`, title, number, fixture.work.ID); err != nil {
 		t.Fatal(err)
 	}
 	return fixture.work.ID
@@ -254,7 +258,12 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	defer cancel()
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
-	var freeWork uuid.UUID
+	partial := scenario == "partial recovery"
+	var freeWork, secondWork, thirdWork uuid.UUID
+	if partial {
+		secondWork = addLocalFallbackRemainder(t, ctx, fixture, "2")
+		thirdWork = addLocalFallbackRemainder(t, ctx, fixture, "3")
+	}
 	if scenario == "without CURRENT" && mode == localRecheckProviderHealthy {
 		freeWork = addLocalFallbackRemainder(t, ctx, fixture, "99")
 	}
@@ -274,9 +283,10 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	const artistMBID = "33333333-3333-4333-8333-333333333333"
 	const releaseMBID = "44444444-4444-4444-8444-444444444444"
+	const recordingQuery = "inc=artists+artist-credits+releases+genres+isrcs+work-level-rels+work-rels+artist-rels"
 	var healthy atomic.Bool
 	var initialOutageRequests atomic.Int64
-	var recordingLookups atomic.Int64
+	var recordingLookups, recordingBrowses, secondRecordingLookups atomic.Int64
 	var recheckPhase atomic.Bool
 	recheckEntered := make(chan struct{})
 	var recheckEnteredOnce sync.Once
@@ -321,15 +331,41 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			_, _ = fmt.Fprintf(w, `{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[],"relations":[]}`, artistMBID)
 		case "/ws/2/release":
 			_, _ = fmt.Fprintf(w, `{"release-count":1,"release-offset":0,"releases":[{"id":%q,"title":"Fixture Album"}]}`, releaseMBID)
+		case "/ws/2/recording":
+			// Only the two-track recovery layout merits a browse. Keep the
+			// 404 fallback so both exact Recording lookups remain mandatory.
+			const browse = "/ws/2/recording?inc=artist-credits+isrcs+genres+work-level-rels+work-rels+artist-rels&limit=100&offset=0&release=" + releaseMBID
+			if !partial || !recheckPhase.Load() || r.Method != http.MethodGet || r.URL.RequestURI() != browse || recordingBrowses.Add(1) != 1 {
+				t.Errorf("unexpected MusicBrainz browse: %s %s", r.Method, r.URL)
+			}
+			http.NotFound(w, r)
+		case "/ws/2/recording/88888888-8888-4888-8888-888888888888":
+			if !partial || !recheckPhase.Load() || recordingBrowses.Load() != 1 || r.Method != http.MethodGet ||
+				r.URL.RawQuery != recordingQuery || secondRecordingLookups.Add(1) != 1 {
+				t.Errorf("unexpected second Recording lookup: %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"id":"88888888-8888-4888-8888-888888888888","title":"ZZZZ","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"releases":[]}`, artistMBID)
 		case "/ws/2/recording/66666666-6666-4666-8666-666666666666":
+			if partial && (recordingBrowses.Load() != 1 || r.Method != http.MethodGet || r.URL.RawQuery != recordingQuery) {
+				t.Errorf("unexpected first Recording lookup: %s %s", r.Method, r.URL)
+				http.NotFound(w, r)
+				return
+			}
 			recordingLookups.Add(1)
 			_, _ = fmt.Fprintf(w, `{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"releases":[]}`, artistMBID)
 		case "/ws/2/release/" + releaseMBID:
+			count, extra := 1, ""
+			if partial {
+				count = 2
+				extra = fmt.Sprintf(`,{"id":"77777777-7777-4777-8777-777777777777","number":"2","position":2,"title":"ZZZZ","recording":{"id":"88888888-8888-4888-8888-888888888888","title":"ZZZZ","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}`, artistMBID)
+			}
 			relations := ""
 			if !recheckPhase.Load() {
 				relations = `,"relations":[]`
 			}
-			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}]}]%s}`, releaseMBID, artistMBID, artistMBID, relations)
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Fixture Album","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}],"media":[{"position":1,"track-count":%d,"track-offset":0,"tracks":[{"id":"55555555-5555-4555-8555-555555555555","number":"1","position":1,"title":"Fixture Track","recording":{"id":"66666666-6666-4666-8666-666666666666","title":"Fixture Track","artist-credit":[{"name":"Fixture Artist","artist":{"id":%q,"name":"Fixture Artist"}}]}}%s]}]%s}`, releaseMBID, artistMBID, count, artistMBID, extra, relations)
 		default:
 			t.Errorf("unexpected MusicBrainz request: %s", r.URL)
 			http.NotFound(w, r)
@@ -341,7 +377,11 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	db := fixture.database
 	// Local is eligible, but the exact MusicBrainz track title scores higher.
-	localEdition := createMatchingLocalEdition(t, ctx, db, "Fixture Album", nil, "Fixture Tracks")
+	titles := []string{"Fixture Tracks"}
+	if partial {
+		titles = []string{"Fixture Track", "ZZZZ", "Unmatched finale"}
+	}
+	localEdition := createMatchingLocalEdition(t, ctx, db, "Fixture Album", nil, titles...)
 	grouping := persistence.NewIncomingGroupingRepository(db)
 	groups := service.NewIncomingGroups(grouping)
 	if err := groups.Refresh(ctx); err != nil {
@@ -372,7 +412,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	providerWorker := NewProviderFetchWorker(fetch, operations)
 	racingCandidates := &generationRaceRecheckRepository{IncomingMatchCandidateRepository: candidates, db: db, setup: fixture.setup, t: t, destinationRace: mode == localRecheckProviderDestinationRace, expectNewDestination: mode == localRecheckProviderGenerationRace && scenario == "different position"}
 	var localRecheck *service.MatchingLocalRecheckService
-	if mode == localRecheckProviderGenerationRace || mode == localRecheckProviderDestinationRace {
+	if partial || scenario == "without CURRENT" || mode == localRecheckProviderGenerationRace || mode == localRecheckProviderDestinationRace {
 		localRecheck = service.NewMatchingLocalRecheckService(racingCandidates, fetch)
 	} else {
 		localRecheck = service.NewMatchingLocalRecheckService(candidates, fetch)
@@ -430,7 +470,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		analysis.ID).Scan(ctx, &eventID); err != nil {
 		t.Fatal(err)
 	}
-	if scenario == "without CURRENT" {
+	if scenario == "without CURRENT" || partial {
 		// The qualifying Local fallback must observe the setting before it
 		// commits its automatic album handoff.
 		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
@@ -583,11 +623,13 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		t.Fatal(deliveryErr)
 	}
 	var recheckID, associationID, position, localApplyID, localReleaseID, providerTrackID uuid.UUID
-	if err := db.NewRaw(`SELECT r.id,(r.incumbent_snapshot->'sources'->0->>'track_source_id')::uuid,
-		(r.incumbent_snapshot->'sources'->0->>'release_track_id')::uuid,r.local_apply_operation_id,
+	if err := db.NewRaw(`SELECT r.id,(src->>'track_source_id')::uuid,
+		(src->>'release_track_id')::uuid,r.local_apply_operation_id,
 		(r.incumbent_snapshot->>'local_release_id')::uuid,
-		(r.incumbent_snapshot->'sources'->0->>'provider_track_id')::uuid FROM matching_local_recheck r
-		JOIN matching_local_recheck_source s ON s.recheck_id=r.id WHERE s.work_id=? AND s.source_location_id=? AND r.state='waiting'`,
+		(src->>'provider_track_id')::uuid FROM matching_local_recheck r
+		JOIN matching_local_recheck_source s ON s.recheck_id=r.id
+		CROSS JOIN jsonb_array_elements(r.incumbent_snapshot->'sources') src
+		WHERE src->>'work_id'=s.work_id::text AND s.work_id=? AND s.source_location_id=? AND r.state='waiting'`,
 		fixture.work.ID, fixture.track.ID).Scan(ctx, &recheckID, &associationID, &position, &localApplyID, &localReleaseID, &providerTrackID); err != nil {
 		t.Fatalf("read applied Local fallback and exact source veto: %v", err)
 	}
@@ -596,9 +638,45 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		return
 	}
 	var automaticAlbumWakeID int64
-	if scenario == "without CURRENT" {
+	var localDelivery, thirdPosition uuid.UUID
+	if partial {
+		localDelivery = scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
+		if album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, localDelivery); err != nil || album == nil || len(album.Scope) != 3 {
+			t.Fatalf("missing original three-position Local grant: %+v, %v", album, err)
+		}
+		var secondPosition, secondAssociation uuid.UUID
+		second := fixture
+		second.work.ID = secondWork
+		if err := db.NewRaw(`SELECT (s->>'release_track_id')::uuid,(s->>'track_source_id')::uuid,(s->>'source_location_id')::uuid
+			FROM matching_local_recheck r CROSS JOIN jsonb_array_elements(r.incumbent_snapshot->'sources') s
+			WHERE r.id=? AND s->>'work_id'=?`, recheckID, secondWork.String()).Scan(ctx, &secondPosition, &secondAssociation, &second.track.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.NewRaw(`SELECT (s->>'release_track_id')::uuid FROM matching_local_recheck r
+			CROSS JOIN jsonb_array_elements(r.incumbent_snapshot->'sources') s
+			WHERE r.id=? AND s->>'work_id'=? AND jsonb_array_length(r.incumbent_snapshot->'sources')=3`, recheckID, thirdWork.String()).Scan(ctx, &thirdPosition); err != nil {
+			t.Fatal(err)
+		}
+		racingCandidates.unpublished = thirdPosition
+		prepareMatchingPublicationAdmissionFixture(t, ctx, second)
+		if err := fixture.settings.Set(ctx, settings.PublicationPathTemplateKey, "{TRACK_NAME}.{EXT}"); err != nil {
+			t.Fatal(err)
+		}
+		native, _ := seedLocalRecheckCurrent(t, ctx, second, secondPosition)
+		if err := os.Rename(native, filepath.Join(filepath.Dir(native), "second.flac")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `WITH moved AS (
+			UPDATE track_publication SET relative_path='second.flac' WHERE position_id=? RETURNING position_id)
+			UPDATE publication_namespace_claim SET relative_path='second.flac',canonical_key='second.flac',
+				key_digest=sha256(convert_to('second.flac','UTF8')) WHERE owner_position_id IN (SELECT position_id FROM moved)`, secondPosition); err != nil {
+			t.Fatal(err)
+		}
+		grantMatchingMovePredecessorSource(t, ctx, second, secondAssociation, secondPosition)
+	} else if scenario == "without CURRENT" {
 		// The temporary Local assignment is the automatic-album owner.
 		delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
+		localDelivery = delivery
 		album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
 		if err != nil || album == nil {
 			t.Fatalf("Local apply did not store a readable automatic album request: %+v, %v", album, err)
@@ -750,7 +828,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 				t.Fatal(err)
 			}
 			bindRecheckPositionToMusicBrainz(t, ctx, db, position, releaseMBID)
-		case "different position":
+		case "different position", "partial recovery":
 			grantMatchingMovePredecessorSource(t, ctx, fixture, associationID, position)
 		}
 	}
@@ -863,12 +941,18 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		}
 		return
 	case localRecheckProviderRedelivery:
+		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "false"); err != nil {
+			t.Fatal(err)
+		}
 		verifyMatchingLocalRecheckHandoffRedelivery(t, ctx, fixture, runner, publications, client, recheckID, server.Config.Handler)
 	default:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
 	}
 	if mode == localRecheckProviderHealthy && recordingLookups.Load() != 1 {
-		t.Fatalf("cold recheck fetched %d direct recording cards, want one", recordingLookups.Load())
+		t.Fatalf("cold recheck fetched the first Recording %d times, want one", recordingLookups.Load())
+	}
+	if partial && (recordingBrowses.Load() != 1 || secondRecordingLookups.Load() != 1) {
+		t.Fatalf("two CURRENT recordings: browses=%d second lookups=%d, want one each", recordingBrowses.Load(), secondRecordingLookups.Load())
 	}
 	if scenario == "same position" && mode == localRecheckProviderHealthy {
 		response, err := fetch.CachedResponse(ctx, "release-lookup:"+releaseMBID)
@@ -904,6 +988,25 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 				}
 			}
 		}
+	case "partial recovery":
+		var transitioned bool
+		if err := db.NewRaw(`SELECT (SELECT count(*) FROM matching_local_recheck_publication WHERE recheck_id=?)=2
+			AND (SELECT count(*) FROM matching_local_recheck_source WHERE recheck_id=?)=3
+			AND NOT EXISTS (SELECT FROM publication_automatic_album WHERE apply_operation_id=?)
+			AND NOT EXISTS (SELECT FROM track_publication_attempt WHERE position_id=?)
+			AND EXISTS (SELECT FROM release_track r JOIN provider_local_track b ON b.local_track_id=r.track_id
+				JOIN provider p ON p.id=b.provider_id AND p.code='local'
+				WHERE r.id=? AND NOT EXISTS (SELECT FROM track_source WHERE track_id=r.track_id))`,
+			recheckID, recheckID, localApplyID, thirdPosition, thirdPosition).Scan(ctx, &transitioned); err != nil || !transitioned {
+			t.Fatalf("partial recovery lost a CURRENT, source hold or Local binding, or left stale work: %v", err)
+		}
+		activity, err := persistence.ReadIncomingMembershipActivity(ctx, db, fallback.commit.GroupID)
+		if err != nil || !activity.ReviewOnly || len(activity.ActiveLocations) != 1 || activity.ActiveLocations[0].WorkID != thirdWork {
+			t.Fatalf("unassigned third source is not available for review: %+v, %v", activity, err)
+		}
+		if data, err := os.ReadFile(filepath.Join(fixture.source, "album", "third.flac")); err != nil || string(data) != "bonus audio 3" {
+			t.Fatalf("third original changed: %q, %v", data, err)
+		}
 	case "different position":
 		verifyMatchingMoveAdmission(t, ctx, fixture, client, recheckID, position, outputHash, samePath)
 		if restartMove {
@@ -911,12 +1014,43 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		}
 	}
 	if scenario == "without CURRENT" {
-		// A winning MusicBrainz recheck must invalidate the Local automatic
-		// album grant. A retained Local assignment would legitimately keep it.
-		var albumRows int
-		if err := db.NewRaw(`SELECT count(*) FROM publication_automatic_album WHERE apply_operation_id=?`, localApplyID).
-			Scan(ctx, &albumRows); err != nil || albumRows != 0 {
-			t.Fatalf("winning MusicBrainz recheck retained automatic album rows=%d err=%v", albumRows, err)
+		old, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, localDelivery)
+		if mode == localRecheckProviderRedelivery {
+			if old != nil || err != nil {
+				t.Fatalf("removed Local grant = %+v, %v", old, err)
+			}
+		} else if old != nil || !errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale) {
+			t.Fatalf("replaced Local delivery = %+v, %v", old, err)
+		}
+	}
+	if scenario == "without CURRENT" && mode == localRecheckProviderRedelivery {
+		var disabled bool
+		if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM publication_automatic_album WHERE apply_operation_id=?)
+			AND NOT EXISTS (SELECT FROM river_job WHERE kind='publication_auto_album_v1'
+				AND args->>'apply_operation_id'=? AND args->>'delivery'<>?)`,
+			localApplyID, localApplyID.String(), localDelivery.String()).Scan(ctx, &disabled); err != nil || !disabled {
+			t.Fatalf("disabled automatic publication kept a grant or scheduled another delivery: %v", err)
+		}
+	} else if scenario == "without CURRENT" {
+		delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
+		album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
+		if err != nil || album == nil || len(album.Scope) != 1 || album.ConfirmationID != uuid.Nil ||
+			album.Scope[0].ProviderEdition == nil || album.Scope[0].ProviderTrackID == providerTrackID ||
+			!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
+			t.Fatalf("recovered MusicBrainz grant = %+v, %v", album, err)
+		}
+		pos := album.Scope[0].PositionID
+		first, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, album.ReleaseID, pos)
+		if err != nil || first == nil || first.MetadataEdition != "musicbrainz" || len(first.Sources) != 1 {
+			t.Fatalf("recovered first publication = %+v, %v", first, err)
+		}
+		if err := fixture.setup.VerifyAutomaticAlbumPrerequisites(ctx, *album, pos, first.Sources[0].Selection); err != nil {
+			t.Fatalf("MusicBrainz first admission rejected the transferred source: %v", err)
+		}
+		var wakes int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind='publication_auto_album_v1'
+			AND args->>'apply_operation_id'=? AND args->>'delivery'=?`, localApplyID.String(), delivery.String()).Scan(ctx, &wakes); err != nil || wakes != 1 {
+			t.Fatalf("recovered album wakes=%d, %v", wakes, err)
 		}
 	}
 	after, err := os.ReadFile(path)
@@ -942,7 +1076,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		t.Fatal(err)
 	}
 	if result.Local || !result.MusicBrainz || result.Recheck || result.Veto || result.Attempt || result.Published {
-		t.Fatalf("strictly better MusicBrainz result did not transfer the assignment without publishing: %+v", result)
+		t.Fatalf("preferred MusicBrainz did not transfer the assignment before admission: %+v", result)
 	}
 }
 
@@ -956,6 +1090,7 @@ type generationRaceRecheckRepository struct {
 	destinationRace      bool
 	expectNewDestination bool
 	position             uuid.UUID
+	unpublished          uuid.UUID
 	called               bool
 	retried              bool
 	retryErr             error
@@ -969,6 +1104,67 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 	evidence []persistence.MatchingProviderLayoutEvidence, decision persistence.MatchingLayoutDecision,
 	plan persistence.MatchingRecheckPublicationPlan, client persistence.RiverInserter,
 ) error {
+	if repo.unpublished != uuid.Nil {
+		apply := func(d persistence.MatchingLayoutDecision) error {
+			return repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, d, plan, client)
+		}
+		if len(decision.Assignments) != 2 || len(target.Assignments) != 3 {
+			return fmt.Errorf("recovery pairs=%d, Local=%d", len(decision.Assignments), len(target.Assignments))
+		}
+		lost := decision
+		lost.Assignments = lost.Assignments[:1]
+		if err := apply(lost); !errors.Is(err, persistence.ErrMatchingAlbumReview) {
+			return fmt.Errorf("missing CURRENT must block the whole transition: %v", err)
+		}
+		// An unresolved first attempt on the omitted position must protect
+		// both CURRENTs, the Local grant and the complete source veto.
+		attempt := uuid.New()
+		if _, err := repo.db.ExecContext(ctx, `WITH op AS (
+			INSERT INTO operation(id,kind,state,stage,input_snapshot)
+			VALUES (?,'publish_track_v1','queued','queued',jsonb_build_object(
+				'version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))
+			RETURNING id,input_snapshot)
+			INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+			SELECT id,(input_snapshot->>'position_id')::uuid,(input_snapshot->>'output_epoch')::uuid,
+				?,'audio','queued','{}','{}' FROM op`, attempt, repo.unpublished, plan.Observation.Epoch, uuid.New()); err != nil {
+			return err
+		}
+		if err := apply(decision); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			return fmt.Errorf("unresolved third publication: %v", err)
+		}
+		var preserved bool
+		if err := repo.db.NewRaw(`SELECT EXISTS (SELECT FROM matching_local_recheck r
+			JOIN publication_automatic_album a ON a.apply_operation_id=r.local_apply_operation_id
+			JOIN track_publication_attempt t ON t.operation_id=? AND t.position_id=?
+			WHERE r.id=? AND r.state='waiting' AND (SELECT count(*) FROM matching_local_recheck_source WHERE recheck_id=r.id)=3
+			AND NOT EXISTS (SELECT FROM matching_local_recheck_publication WHERE recheck_id=r.id))`,
+			attempt, repo.unpublished, target.ID).Scan(ctx, &preserved); err != nil || !preserved {
+			return fmt.Errorf("busy recovery changed Local state: %v", err)
+		}
+		if _, err := repo.db.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, attempt); err != nil {
+			return err
+		}
+		return apply(decision)
+	}
+	if repo.position == uuid.Nil {
+		if err := repo.setup.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+			return err
+		}
+		if err := repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, client); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			return fmt.Errorf("unpublished apply ignored changed priority: %v", err)
+		}
+		local, err := repo.ReadDueMatchingLocalRecheck(ctx, target.ID)
+		if err != nil || local == nil || local.MusicBrainzPreferred {
+			return fmt.Errorf("unpublished Local priority: %v", err)
+		}
+		if err := repo.setup.SetCatalogPolicy(ctx, "local", 20, true); err != nil {
+			return err
+		}
+		if err := repo.RetainMatchingLocalAssignment(ctx, *local, nil, ""); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			return fmt.Errorf("unpublished retain ignored changed priority: %v", err)
+		}
+		return repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, client)
+	}
 	if repo.called {
 		repo.retried = true
 		if repo.expectNewDestination {
@@ -1127,6 +1323,18 @@ func verifyMatchingLocalRecheckHandoffRedelivery(
 	}
 	if err := fixture.settings.Set(ctx, settings.MatchingPairThresholdKey, "0.123"); err != nil {
 		t.Fatal(err)
+	}
+	// The URL change wakes matching, but all members are already linked.
+	// ACK the new request without applying another catalog decision.
+	var group uuid.UUID
+	var generation int64
+	if err := db.NewRaw(`SELECT group_id,requested_generation FROM incoming_matching_generation
+		WHERE catalog_apply_receipt->>'recheck_id'=? AND requested_generation>reconciled_generation
+		AND requested_generation>(catalog_apply_receipt->>'generation')::bigint`, id.String()).Scan(ctx, &group, &generation); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := fixture.inventory.AcknowledgeRemovedActiveCurrentGroup(ctx, group, generation); err != nil || !ok {
+		t.Fatalf("acknowledge linked group after URL change: %v, %v", ok, err)
 	}
 	setMatchingRiverJobRunning(t, ctx, db, fetchID)
 	injected := errors.New("abort after inserting settlement")

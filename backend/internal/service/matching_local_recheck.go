@@ -73,7 +73,7 @@ func (service *MatchingLocalRecheckService) RunMatchingLocalRecheckDue(ctx conte
 	if target == nil {
 		return nil
 	}
-	if target.Published && !target.MusicBrainzPreferred {
+	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
 	}
 	if err := service.dispatch(ctx, target); err != nil {
@@ -103,7 +103,7 @@ type matchingLocalRecheckMusicBrainzRetriever interface {
 // MatchingLocalRecheckService advances due Local matching rechecks. The
 // matching-local-recheck queue only dispatches and settles; the captured
 // MusicBrainz provider queue performs the bounded retrieval. For each obligation
-// it checks catalog priority for published albums and exact pair sums otherwise.
+// it checks catalog priority before requesting or applying MusicBrainz.
 // It either settles the veto (retain or apply) or postpones it. An
 // outage, a definitive no-result without accepted evidence, an indeterminate
 // provider answer, and a conflict are all distinct from a proved comparison and
@@ -178,7 +178,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 	if target == nil || handoff != nil {
 		return nil
 	}
-	if target.Published && !target.MusicBrainzPreferred {
+	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
 	}
 	wait := persistence.IdentificationWait{ID: target.ID, Due: target.Next}
@@ -260,7 +260,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 		return nil
 	}
 	target.HandoffID = handoff.ID
-	if target.Published && !target.MusicBrainzPreferred {
+	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
 	}
 	if handoff.Failure != "" {
@@ -323,7 +323,6 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	}
 	input := MatchingLayoutRecheckInput{
 		AuthorityMode:           "automatic",
-		Published:               target.Published,
 		Captures:                target.Captures,
 		MusicBrainz:             retrieval,
 		CurrentLocal:            target.Local,
@@ -334,10 +333,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 	if err != nil {
 		return errors.Join(fmt.Errorf("compare Local and MusicBrainz layouts: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 	}
-	partial := result.Status == MatchingLayoutRecheckRetained && target.Published &&
-		result.MusicBrainz.Decision.Status == MatchingLayoutSelectionSelected &&
-		!result.MusicBrainz.Decision.tied && len(result.MusicBrainz.Assignments) < len(target.Assignments)
-	if result.Status == MatchingLayoutRecheckMusicBrainz || partial {
+	if result.Status == MatchingLayoutRecheckMusicBrainz {
 		decision, err := result.MusicBrainz.DurableDecision()
 		if err != nil {
 			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
@@ -345,37 +341,27 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		if err := decision.Validate(target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Layouts); err != nil {
 			return errors.Join(fmt.Errorf("validate MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 		}
-		if partial {
-			review := *target
-			review.ReviewCandidate = &decision
-			return service.retain(ctx, review, retrieval.Evidence, "assignment_unconfirmed")
-		}
 		err = service.apply(ctx, *target, retrieval.Evidence, decision)
 		if errors.Is(err, persistence.ErrMatchingAlbumReview) {
 			review := *target
 			if !result.MusicBrainz.Decision.tied {
 				review.ReviewCandidate = &decision
 			}
-			return service.retain(ctx, review, retrieval.Evidence, "replacement_blocked")
+			reason := "replacement_blocked"
+			if len(decision.Assignments) < len(target.Assignments) {
+				reason = "assignment_unconfirmed"
+			}
+			return service.retain(ctx, review, retrieval.Evidence, reason)
 		}
 		return err
 	}
-	switch result.Status {
-	case MatchingLayoutRecheckRetained:
-		reason := ""
-		if target.Published {
-			reason = "assignment_unconfirmed"
-		}
-		return service.retain(ctx, *target, retrieval.Evidence, reason)
-	default:
-		// Complete accepted tracklists may prove that no candidate fits. A
-		// malformed/incomplete provider answer or missing Local baseline
-		// cannot make that decision.
-		if result.MusicBrainz.Decision.Status == MatchingLayoutSelectionNone {
-			return service.retain(ctx, *target, retrieval.Evidence, "")
-		}
-		return service.postpone(ctx, *target, matchingLocalRecheckRetryDelay)
+	// Complete accepted tracklists may prove that no candidate fits. A
+	// malformed/incomplete provider answer or missing Local baseline
+	// cannot make that decision.
+	if result.MusicBrainz.Decision.Status == MatchingLayoutSelectionNone {
+		return service.retain(ctx, *target, retrieval.Evidence, "")
 	}
+	return service.postpone(ctx, *target, matchingLocalRecheckRetryDelay)
 }
 
 func (service *MatchingLocalRecheckService) retain(ctx context.Context, target persistence.MatchingLocalRecheckTarget, evidence []persistence.MatchingProviderLayoutEvidence, reason string) error {
@@ -411,9 +397,10 @@ func (service *MatchingLocalRecheckService) apply(ctx context.Context, target pe
 		}
 	}
 	if err != nil {
-		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-			slog.DebugContext(ctx, "postpone Local recheck after winning layout lost authority",
-				"recheck_id", target.ID, "phase", "apply", "reason", "authority_changed")
+		if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrPublicationAdmissionConflict) ||
+			errors.Is(err, persistence.ErrMatchingManualProtection) || (!target.Published && errors.Is(err, persistence.ErrMatchingAlbumReview)) {
+			slog.WarnContext(ctx, "postpone blocked Local recheck",
+				"recheck_id", target.ID, "phase", "apply", "reason", err)
 			return service.postpone(ctx, target, matchingLocalRecheckRetryDelay)
 		}
 		return fmt.Errorf("apply MusicBrainz layout for Local matching recheck %s: %w", target.ID, err)

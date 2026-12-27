@@ -152,6 +152,9 @@ func (repository *SetupManagerRepository) resolveCatalogSelectionTx(ctx context.
 	groupID uuid.UUID, generation automaticLocalFallbackGeneration, acknowledging bool,
 ) error {
 	receipt, err := readCatalogApplyReceipt(ctx, tx, groupID, generation.RequestedGeneration)
+	if err == nil && receipt.Code == "local" && !acknowledging && generation.CurrentRunID != nil {
+		return repository.linkMusicBrainz(ctx, tx, groupID, *generation.CurrentRunID, receipt)
+	}
 	if err != nil || receipt.Generation != 0 {
 		return err
 	}
@@ -187,7 +190,18 @@ func (repository *SetupManagerRepository) resolveCatalogSelectionTx(ctx context.
 				return err
 			}
 		}
+		secondary, err := secondaryMusicBrainz(ctx, tx, groupID, choice.runID)
+		if err != nil && !secondaryConflict(err) {
+			return err
+		}
 		err = candidates.applySelectedLocal(ctx, tx, groupID, generation, choice.local)
+		if err == nil && secondary.decision.SelectedRelease != nil {
+			receipt, err := readCatalogApplyReceipt(ctx, tx, groupID, generation.RequestedGeneration)
+			if err != nil {
+				return err
+			}
+			return secondary.link(ctx, tx, receipt, candidates.secondaryScorer)
+		}
 		if !errors.Is(err, ErrMatchingAlbumReview) && !errors.Is(err, ErrMatchingManualProtection) {
 			return err
 		}

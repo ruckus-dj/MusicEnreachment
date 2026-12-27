@@ -310,14 +310,23 @@ func (repository *IncomingMatchCandidateRepository) applyLocalCatalogTx(ctx cont
 			return fmt.Errorf("apply automatic Local fallback: acknowledge observed request: %w", err)
 		}
 	}
-	if err := markCatalogApplied(ctx, tx, commit.GroupID, catalogApplyReceipt{
-		OperationID: operationID, Generation: commit.ObservedRequestGeneration, Code: "local", Digest: digest,
-		LocalReleaseID: localReleaseID, RecheckID: recheckID,
-	}); err != nil {
+	if err := markCatalogApplied(ctx, tx, commit.GroupID, incumbent.catalogReceipt(recheckID, digest)); err != nil {
 		return err
 	}
 	*result = AutomaticLocalFallbackResult{Applied: true, LocalReleaseID: localReleaseID, RecheckID: recheckID}
 	return nil
+}
+
+func (incumbent matchingLocalRecheckSnapshot) catalogReceipt(recheckID uuid.UUID, digest string) catalogApplyReceipt {
+	applied := make(map[domain.MediaVariantID]catalogPosition)
+	for _, source := range incumbent.Sources {
+		applied[*source.Capture.VariantID] = catalogPosition{source.ReleaseTrackID, source.ProviderTrackID}
+	}
+	return catalogApplyReceipt{
+		Positions: applied, ProviderReleaseID: incumbent.ProviderReleaseID,
+		OperationID: incumbent.LocalApplyOperationID, Generation: incumbent.ApplyDecision.ObservedRequestGeneration,
+		Code: "local", Digest: digest, LocalReleaseID: incumbent.LocalReleaseID, RecheckID: recheckID,
+	}
 }
 
 // Filter in place, retaining every location of each assigned member.

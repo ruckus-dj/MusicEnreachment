@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -48,6 +49,9 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 		return fmt.Errorf("score current artist calculation: %w", err)
 	}
 	changed, err := worker.repository.PublishCurrentArtistCalculationForDelivery(ctx, runID, delivery.Attempt, job.ID, delivery.Claim, start, result)
+	if errors.Is(err, persistence.ErrSecondaryCatalogBusy) {
+		return snoozeDelivery(time.Second, errDeliveryResourceBusy)
+	}
 	if err != nil {
 		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, true)
 	}

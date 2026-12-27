@@ -33,7 +33,7 @@ func (repository *SetupManagerRepository) MaterializeCurrentArtistOperationForTe
 			outcome = "review_required"
 			return nil
 		}
-		input, err := readCurrentArtistCalculationInputTx(ctx, tx, groupID, []string{decision.SelectedRelease.ProviderReleaseKey})
+		input, err := readCurrentArtistCalculationInput(ctx, tx, uuid.Nil, groupID, []string{decision.SelectedRelease.ProviderReleaseKey}, true)
 		if applyInputsUnavailable(err) {
 			outcome = "review_required"
 			return nil

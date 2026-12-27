@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -47,6 +48,8 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 				}
 				first := catalogApplyReceipt{Generation: 1, Code: "musicbrainz", Digest: "mb", LocalReleaseID: uuid.New()}
 				late := catalogApplyReceipt{Generation: 1, Code: "local", Digest: digest, LocalReleaseID: uuid.New(), RecheckID: uuid.New()}
+				first.ProviderReleaseID = uuid.New()
+				first.Positions = map[domain.MediaVariantID]catalogPosition{{1}: {uuid.New(), uuid.New()}}
 				if winner == "local" {
 					first, late = late, first
 				}
@@ -72,7 +75,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 						got, err = readCatalogApplyReceipt(ctx, tx, groupID, generation)
 						return err
 					})
-					if err != nil || got != want {
+					if err != nil || !reflect.DeepEqual(got, want) {
 						t.Fatalf("generation %d receipt = %+v, want %+v, err=%v", generation, got, want, err)
 					}
 				}

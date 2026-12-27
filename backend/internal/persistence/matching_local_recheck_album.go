@@ -52,8 +52,15 @@ func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	} else {
 		err = tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &target.Published)
 	}
-	if err != nil || !target.Published {
+	if err != nil {
 		return err
+	}
+	if target.Published {
+		if err := tx.NewRaw(`SELECT p.position_id,p.generation FROM track_publication p
+			JOIN release_track r ON r.id=p.position_id JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+			WHERE r.release_id=? ORDER BY p.position_id`, releaseID).Scan(ctx, &target.publications); err != nil {
+			return err
+		}
 	}
 	var pendingReview bool
 	if err := tx.NewRaw(`SELECT `+activeAlbumReviewSQL+` FROM local_release album WHERE album.id=?`, releaseID).Scan(ctx, &pendingReview); err != nil || pendingReview {
@@ -71,7 +78,8 @@ func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	if len(policies) != 2 || policies[0].Code != "local" || policies[1].Code != "musicbrainz" {
 		return ErrIncomingMatchConflict
 	}
-	target.MusicBrainzPreferred = matchingAlbumPrefersMusicBrainz(policies[1], policies[0])
+	target.MusicBrainzPreferred = matchingAlbumPrefersMusicBrainz(policies[1], policies[0]) ||
+		!target.Published && !policies[0].Enabled && policies[1].Enabled
 	return nil
 }
 
@@ -106,7 +114,7 @@ const matchingManualSourcesSQL = `SELECT 1 FROM track_source s JOIN release_trac
 			WHERE r.release_id IN (?) AND a.mode='manual'`
 
 func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent matchingLocalRecheckSnapshot,
-	observation MatchingRecheckObservation, decision MatchingLayoutDecision, snapshot ProviderMatchingSnapshot,
+	published bool, recheckID uuid.UUID, observation MatchingRecheckObservation, decision MatchingLayoutDecision, snapshot ProviderMatchingSnapshot,
 ) error {
 	albums := []uuid.UUID{incumbent.LocalReleaseID}
 	if id := observation.DestinationLocalReleaseID; id != uuid.Nil && id != incumbent.LocalReleaseID {
@@ -116,12 +124,28 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 		if err != nil {
 			return err
 		}
+		if err := guardLocalRecheckAttempts(ctx, tx, id, recheckID); err != nil {
+			return err
+		}
 		if published {
 			return ErrMatchingAlbumReview
 		}
 	}
 	if err := guardMatchingAlbumAuthority(ctx, tx, albums); err != nil {
 		return err
+	}
+	// An unpublished owner has no CURRENT projection to carry its manual
+	// edits through a move or a return to the incoming review queue.
+	var manual bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM release_track r
+		JOIN local_release a ON a.id=r.release_id JOIN local_track track ON track.id=r.track_id
+		LEFT JOIN local_recording recording ON recording.id=r.recording_id
+		WHERE r.release_id IN (?) AND NOT EXISTS (SELECT FROM track_publication p WHERE p.position_id=r.id AND p.epoch=?)
+		AND `+matchingManualMetadataSQL+`)`, bun.List(albums), observation.Epoch).Scan(ctx, &manual); err != nil {
+		return err
+	}
+	if manual {
+		return ErrMatchingAlbumReview
 	}
 	var current []matchingAlbumCurrent
 	if err := tx.NewRaw(`SELECT p.position_id,p.source_sha256,
@@ -133,7 +157,7 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 		incumbent.LocalReleaseID, observation.Epoch).Scan(ctx, &current); err != nil {
 		return err
 	}
-	if len(current) == 0 {
+	if published != (len(current) != 0) {
 		return ErrIncomingMatchConflict
 	}
 	slots := make(map[uuid.UUID]MatchingRecheckSlot)
@@ -207,7 +231,10 @@ func validateMatchingAlbumCoverage(current []matchingAlbumCurrent, sources []mat
 		}
 		slot, ok := destinations[*source.Capture.VariantID]
 		key := matchingAlbumSource{PositionID: source.ReleaseTrackID, Source: source.MediaVariantID}
-		if previous, found := covered[key]; !ok || found && previous != slot {
+		if !ok {
+			continue
+		}
+		if previous, found := covered[key]; found && previous != slot {
 			return ErrMatchingAlbumReview
 		}
 		covered[key] = slot
@@ -228,18 +255,38 @@ func validateMatchingAlbumCoverage(current []matchingAlbumCurrent, sources []mat
 	return nil
 }
 
-func selectMatchingAlbumEdition(ctx context.Context, tx bun.Tx, releaseID, providerReleaseID uuid.UUID) error {
+func selectMatchingAlbumEdition(ctx context.Context, tx bun.Tx, releaseID, providerReleaseID uuid.UUID, published bool) error {
 	result, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition AS e(release_id,provider_id,provider_release_id,pinned,admitted)
-		SELECT b.local_release_id,b.provider_id,b.provider_release_id,false,true
+		SELECT b.local_release_id,b.provider_id,b.provider_release_id,false,?
 		FROM provider_local_release b JOIN provider p ON p.id=b.provider_id AND p.code='musicbrainz'
 		WHERE b.local_release_id=? AND b.provider_release_id=?
 		ON CONFLICT (release_id,position_id) DO UPDATE SET provider_id=excluded.provider_id,
-			provider_release_id=excluded.provider_release_id WHERE NOT e.pinned`, releaseID, providerReleaseID)
+			provider_release_id=excluded.provider_release_id,admitted=excluded.admitted WHERE NOT e.pinned`, published, releaseID, providerReleaseID)
 	if err != nil {
 		return fmt.Errorf("select replacement album edition: %w", err)
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return ErrIncomingMatchConflict
+	}
+	return nil
+}
+
+// A live attempt owns its outcome even after a worker failure. Under the
+// album locks no new attempt can appear. Only our own just-admitted moves
+// may be present at the final fence.
+func guardLocalRecheckAttempts(ctx context.Context, tx bun.Tx, releaseID, recheckID uuid.UUID) error {
+	var busy bool
+	if err := tx.NewRaw(`SELECT EXISTS (
+		SELECT 1 FROM track_publication_attempt a JOIN release_track r ON r.id=a.position_id
+		WHERE r.release_id=? AND NOT EXISTS (SELECT 1 FROM matching_local_recheck_publication p
+			WHERE p.operation_id=a.operation_id AND p.recheck_id=?)
+		UNION ALL SELECT 1 FROM publication_install_endpoint e JOIN release_track r ON r.id::text=e.endpoint_value
+			WHERE r.release_id=? AND e.endpoint_kind='position'
+	)`, releaseID, recheckID, releaseID).Scan(ctx, &busy); err != nil {
+		return err
+	}
+	if busy {
+		return fmt.Errorf("album %s has an unresolved publication: %w", releaseID, ErrIncomingMatchConflict)
 	}
 	return nil
 }

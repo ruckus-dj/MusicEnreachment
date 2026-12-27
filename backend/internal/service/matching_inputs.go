@@ -54,26 +54,16 @@ type matchingScoringOptions struct {
 // BuildLayoutMatchingInputs scores layout pairs from frozen inputs.
 // A compilation's group credit is not a comparison with a song's performer.
 func BuildLayoutMatchingInputs(
+	ctx context.Context,
 	captures []persistence.IncomingGroupingCapture,
 	snapshot persistence.ProviderMatchingSnapshot,
-	_ map[domain.MediaVariantID]MatchingSearchKeys,
-	acoustIDScores map[MatchingAcoustIDKey]float64,
-) ([]MatchingInput, error) {
-	return buildMatchingInputs(context.Background(), captures, snapshot, matchingScoringOptions{
-		acoustIDScores: acoustIDScores, threshold: matching.TrialThreshold,
-	})
-}
-
-func buildMatchingInputs(ctx context.Context,
-	captures []persistence.IncomingGroupingCapture,
-	snapshot persistence.ProviderMatchingSnapshot,
-	options matchingScoringOptions,
+	threshold float64,
 ) ([]MatchingInput, error) {
 	candidates, err := (catalog.Candidates{Layouts: snapshot.Releases, SearchScores: snapshot.SearchScores}).Restore(snapshot.Source.ProviderID, catalogdb.SnapshotReader{ProviderCode: "musicbrainz"})
 	if err != nil {
 		return nil, err
 	}
-	return reviewCatalog(ctx, captures, candidates, options)
+	return reviewCatalog(ctx, captures, candidates, matchingScoringOptions{threshold: threshold})
 }
 
 func reviewCatalog(ctx context.Context, captures []persistence.IncomingGroupingCapture, candidates catalog.Candidates, options matchingScoringOptions) ([]MatchingInput, error) {

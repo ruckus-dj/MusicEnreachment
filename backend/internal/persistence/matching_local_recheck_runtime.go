@@ -21,11 +21,15 @@ import (
 // MatchingLocalRecheckTarget is the incumbent for comparison, even after its
 // incoming group has ceased to exist. Policy flags are revalidated on settlement.
 type MatchingLocalRecheckTarget struct {
-	ID          uuid.UUID
-	Next        time.Time
-	Local       catalogdb.MatchingRelease
-	LocalDigest string
-	// MusicBrainzPreferred only governs replacement of a published album.
+	ID           uuid.UUID
+	Next         time.Time
+	Local        catalogdb.MatchingRelease
+	LocalDigest  string
+	generation   int64
+	publications []struct {
+		PositionID uuid.UUID
+		Generation uuid.UUID
+	}
 	Published            bool
 	MusicBrainzPreferred bool
 	// CaptureDigest covers the current analysis inputs of the exact held sources.
@@ -46,6 +50,11 @@ func (repository *IncomingMatchCandidateRepository) ReadDueMatchingLocalRecheck(
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		target, _, err = readMatchingLocalRecheckTarget(ctx, tx, id, false)
+		if err == nil && target != nil && !target.MusicBrainzPreferred {
+			// A policy-only retain may need to defer before provider dispatch.
+			err = tx.NewRaw(`SELECT COALESCE((SELECT setting_value FROM app_setting
+				WHERE setting_name='musicbrainz_config_identity'),'')`).Scan(ctx, &target.ProviderConfigurationIdentity)
+		}
 		return err
 	})
 	return target, err
@@ -85,6 +94,16 @@ func (repository *IncomingMatchCandidateRepository) RetireExactSupersededMatchin
 		}
 		retired, err = matchingLocalRecheckCanRetire(ctx, tx, *incumbent)
 		if err != nil || !retired {
+			return err
+		}
+		if err := lockMatchingAlbumRows(ctx, tx, []uuid.UUID{incumbent.LocalReleaseID}); err != nil {
+			return err
+		}
+		if err := guardLocalRecheckAttempts(ctx, tx, incumbent.LocalReleaseID, uuid.Nil); err != nil {
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				retired = false
+				return nil
+			}
 			return err
 		}
 		return retireMatchingLocalRecheckTx(ctx, tx, id, incumbent.LocalApplyOperationID)
@@ -262,6 +281,19 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 	if err != nil {
 		return nil, incumbent, err
 	}
+	// Grouping can retire the original group. If it still exists, fence the
+	// generation seen by this delivery, including a newer automatic winner.
+	query := `SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`
+	if lockCatalog {
+		if _, err := lockIncomingGroupMatchingAuthority(ctx, tx, incumbent.ApplyDecision.GroupID); err != nil {
+			return nil, incumbent, err
+		}
+		query += " FOR UPDATE"
+	}
+	err = tx.NewRaw(query, incumbent.ApplyDecision.GroupID).Scan(ctx, &target.generation)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, incumbent, err
+	}
 	if err := readMatchingAlbumPolicy(ctx, tx, incumbent.LocalReleaseID, target, lockSettings); err != nil {
 		return nil, incumbent, err
 	}
@@ -353,7 +385,7 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 		}
 		// A policy-only retain needs no provider result. The target lock
 		// below must still prove that MusicBrainz cannot win.
-		if len(provider) == 0 && expected.Published && !expected.MusicBrainzPreferred {
+		if len(provider) == 0 && !expected.MusicBrainzPreferred {
 			if err := lockToolsMoveGateShared(ctx, tx); err != nil {
 				return err
 			}
@@ -362,6 +394,9 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 		}
 		target, incumbent, err := lockMatchingLocalRecheckTarget(ctx, tx, expected)
 		if err != nil {
+			return err
+		}
+		if err := guardLocalRecheckAttempts(ctx, tx, incumbent.LocalReleaseID, uuid.Nil); err != nil {
 			return err
 		}
 		if err := matchingLocalRecheckValidateHeldSourcesTx(ctx, tx, expected.ID, incumbent); err != nil {
@@ -427,7 +462,7 @@ func lockMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, expected M
 	if current == nil || current.LocalDigest != expected.LocalDigest || current.Threshold != expected.Threshold || current.CaptureDigest != expected.CaptureDigest {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
-	if current.Published != expected.Published || current.Published && current.MusicBrainzPreferred != expected.MusicBrainzPreferred {
+	if current.generation != expected.generation || current.Published != expected.Published || current.MusicBrainzPreferred != expected.MusicBrainzPreferred || !slices.Equal(current.publications, expected.publications) {
 		return nil, incumbent, ErrIncomingMatchConflict
 	}
 	if !slices.Equal(current.Assignments, expected.Assignments) ||

@@ -3,6 +3,7 @@ package jobs
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
@@ -27,6 +28,9 @@ func (worker *CurrentFallbackCalculationWorker) Work(ctx context.Context, job *r
 		return errors.New("current fallback calculation worker is not configured")
 	}
 	changed, err := worker.acquisition.WorkCurrentFallbackCalculation(ctx, worker.publisher, job.Args.OperationID, job.ID, job.Attempt)
+	if errors.Is(err, persistence.ErrSecondaryCatalogBusy) {
+		return snoozeDelivery(time.Second, errDeliveryResourceBusy)
+	}
 	if changed {
 		worker.operations.Notify(job.Args.OperationID)
 	}

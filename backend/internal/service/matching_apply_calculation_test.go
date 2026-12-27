@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -65,7 +67,7 @@ func TestArtistAcousticCompetitionAndPublication(t *testing.T) {
 		}
 	}
 	check(late.Tracks[0].ID)
-	pairs, err := BuildLayoutMatchingInputs(input.ScoringCaptures, input.Projection, nil, nil)
+	pairs, err := BuildLayoutMatchingInputs(context.Background(), input.ScoringCaptures, input.Projection, matching.TrialThreshold)
 	if err != nil || len(pairs) != 2 {
 		t.Fatalf("review pairs = %d, %v", len(pairs), err)
 	}

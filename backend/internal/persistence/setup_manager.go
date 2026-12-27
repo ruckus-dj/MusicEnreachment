@@ -124,6 +124,7 @@ type SetupManagerRepository struct {
 	riverInserter     RiverInserter
 	publicationScorer PublicationMatchingScorer
 	localAlbumScorer  PublicationLayoutMatchingScorer
+	secondaryScorer   PublishedChangeScorer
 }
 
 const existingSourceAnalysisArtifactCleanupOperationKind = SourceAnalysisArtifactCleanupOperationKind

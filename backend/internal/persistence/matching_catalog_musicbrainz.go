@@ -28,10 +28,17 @@ func validateCatalogMusicBrainzMiss(ctx context.Context, tx bun.Tx, groupID uuid
 		return ErrIncomingMatchConflict
 	}
 
+	if header.CurrentFallbackInput != nil && header.CurrentFallbackInput.SelectedStageIndex != nil {
+		return ErrIncomingMatchConflict
+	}
+	return lockCatalogMusicBrainzEvidence(ctx, tx, header)
+}
+
+func lockCatalogMusicBrainzEvidence(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader) error {
 	// Discover all card keys before locking, just as for automatic apply.
 	// A changed dependency set requires a retry in the original lock order.
 	readCards := func() (map[graphIdentity]struct{}, error) {
-		cards, err := catalogMusicBrainzMissCards(ctx, tx, header)
+		cards, err := catalogMusicBrainzCards(ctx, tx, header)
 		var missing CurrentFallbackInputMissing
 		if applyInputsUnavailable(err) || errors.As(err, &missing) || errors.Is(err, sql.ErrNoRows) {
 			return nil, ErrIncomingMatchConflict
@@ -52,18 +59,18 @@ func validateCatalogMusicBrainzMiss(ctx context.Context, tx bun.Tx, groupID uuid
 	if !maps.Equal(cards, current) {
 		return ErrIncomingMatchConflict
 	}
-	_, err = lockCurrentArtistEvaluationHeader(ctx, tx, groupID, header.EvaluationRevision)
+	_, err = lockCurrentArtistEvaluationHeader(ctx, tx, header.GroupID, header.EvaluationRevision)
 	return err
 }
 
-func catalogMusicBrainzMissCards(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader) (map[graphIdentity]struct{}, error) {
+func catalogMusicBrainzCards(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluationHeader) (map[graphIdentity]struct{}, error) {
 	switch header.ResultKind {
 	case MatchingArtistCurrentResultKind:
 		saved := header.CurrentArtistInput
 		if saved == nil || !validMatchingReleaseIDs(saved.ReleaseIDs) || len(saved.ReleaseIDs) > MatchingReleaseShortlistLimit {
 			return nil, ErrIncomingMatchConflict
 		}
-		live, err := readCurrentArtistCalculationInputTx(ctx, tx, header.GroupID, saved.ReleaseIDs)
+		live, err := readCurrentArtistCalculationInput(ctx, tx, header.TargetRunID, header.GroupID, saved.ReleaseIDs, true)
 		if err != nil {
 			return nil, err
 		}
@@ -73,7 +80,7 @@ func catalogMusicBrainzMissCards(ctx context.Context, tx bun.Tx, header Incoming
 		return applyCardKeys(live), nil
 	case MatchingFallbackCurrentResultKind:
 		saved := header.CurrentFallbackInput
-		if saved == nil || saved.SelectedStageIndex != nil {
+		if saved == nil {
 			return nil, ErrIncomingMatchConflict
 		}
 		route, err := readCurrentFallbackCalculationRoute(ctx, tx, header.TargetRunID)

@@ -196,9 +196,10 @@ type IncomingMatchCurrentReviewInputs struct {
 }
 
 type IncomingMatchCandidateRepository struct {
-	db            *bun.DB
-	riverInserter RiverInserter
-	albumScorer   PublicationLayoutMatchingScorer
+	db              *bun.DB
+	riverInserter   RiverInserter
+	albumScorer     PublicationLayoutMatchingScorer
+	secondaryScorer PublishedChangeScorer
 }
 
 func NewIncomingMatchCandidateRepository(db *bun.DB) *IncomingMatchCandidateRepository {

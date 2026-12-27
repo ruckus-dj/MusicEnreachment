@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"slices"
@@ -30,7 +31,7 @@ func TestBuildLayoutMatchingInputsSeparatesCompilationAndTrackCredits(t *testing
 			RecordingTitle: "Song", RecordingArtists: []string{"Performer"},
 		}},
 	}}}
-	pairs, err := BuildLayoutMatchingInputs(captures, snapshot, nil, nil)
+	pairs, err := BuildLayoutMatchingInputs(context.Background(), captures, snapshot, matching.TrialThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 		if probe != string(captures[0].ProbeResult) {
 			incomplete.Fingerprint = new("fp")
 		}
-		if edges, err := BuildLayoutMatchingInputs([]persistence.IncomingGroupingCapture{incomplete}, snapshot, nil, nil); err != nil || len(edges) != 0 {
+		if edges, err := BuildLayoutMatchingInputs(context.Background(), []persistence.IncomingGroupingCapture{incomplete}, snapshot, matching.TrialThreshold); err != nil || len(edges) != 0 {
 			t.Fatalf("incomplete audio %s produced %d edges, %v", probe, len(edges), err)
 		}
 	}
@@ -103,10 +104,7 @@ func TestBuildMatchingInputsMapsSavedEvidence(t *testing.T) {
 	if err != nil || after == nil || *after != *before {
 		t.Fatalf("retained publication confidence = %v, %v, want %v", after, err, *before)
 	}
-	keys := map[domain.MediaVariantID]MatchingSearchKeys{
-		fileID: {Release: "file-release-query", Recording: "file-recording-query"},
-	}
-	inputs, err := BuildLayoutMatchingInputs(captures, snapshot, keys, nil)
+	inputs, err := BuildLayoutMatchingInputs(context.Background(), captures, snapshot, matching.TrialThreshold)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +183,7 @@ func TestBuildMatchingInputsUsesRecordingProjectionForAssignment(t *testing.T) {
 		ProviderKey: "release", Name: "Album", Credits: []catalogdb.MatchingReleaseCredit{{Name: "Release Artist"}},
 		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: "recording", RecordingTitle: "Song", RecordingArtists: []string{"Recording Artist", "Recording Artist", "Guest"}, RecordingLengthMS: int64Pointer(123000)}},
 	}}}
-	inputs, err := buildMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{})
+	inputs, err := BuildLayoutMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +245,7 @@ func TestBuildMatchingInputsDoesNotInventTotalsForIncompleteTracks(t *testing.T)
 	track := catalogdb.MatchingReleaseTrack{Medium: 0, Position: 0, RecordingProviderKey: "recording", RecordingTitle: "Song"}
 	for _, complete := range []bool{false, true} {
 		snapshot := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{ProviderKey: "release", Name: "Album", Complete: complete, Tracks: []catalogdb.MatchingReleaseTrack{track}}}}
-		inputs, err := buildMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, matchingScoringOptions{})
+		inputs, err := BuildLayoutMatchingInputs(t.Context(), []persistence.IncomingGroupingCapture{capture}, snapshot, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

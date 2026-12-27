@@ -134,7 +134,7 @@ type matchingLocalRecheckIncumbentAssociation struct {
 // already-resolved MusicBrainz library positions.
 //
 // The destinations map is keyed by incumbent file member and must contain the
-// exact existing or materialized release_track ID for every incumbent member and
+// exact existing or materialized release_track ID for every accepted member and
 // nothing else. A destination is accepted only when that exact release_track
 // position already carries an established MusicBrainz binding: its local
 // release is bound to a MusicBrainz release, its local track is bound to a
@@ -236,14 +236,40 @@ func transferMatchingLocalRecheckSourcesTx(
 			return result, ErrIncomingMatchConflict
 		}
 	}
+	var omitted []domain.MediaVariantID
 	for _, group := range groups {
 		association, barrier, err := matchingLocalRecheckTransferGroupTx(ctx, tx, stored.ID, incumbent, group, proven[group.destinationReleaseTrackID],
-			movePositions[group.source.ReleaseTrackID] == group.destinationReleaseTrackID)
+			group.destinationReleaseTrackID != uuid.Nil && movePositions[group.source.ReleaseTrackID] == group.destinationReleaseTrackID)
 		if err != nil {
 			return result, err
 		}
+		if group.destinationReleaseTrackID == uuid.Nil {
+			if !association.Removed {
+				return result, fmt.Errorf("cannot release Local source %s for review (%s): %w", association.TrackSourceID, association.Retention, ErrIncomingMatchConflict)
+			}
+			omitted = append(omitted, group.fileMembers...)
+			continue
+		}
+		if association.DestinationTrackSourceID == uuid.Nil {
+			return result, fmt.Errorf("cannot transfer Local source %s (%s): %w", association.TrackSourceID, association.Retention, ErrIncomingMatchConflict)
+		}
 		result.Associations = append(result.Associations, association)
 		result.SelectionBarrier = result.SelectionBarrier || barrier
+	}
+	if len(omitted) != 0 {
+		groupID := incumbent.ApplyDecision.GroupID
+		// Previously omitted members remain in the same manual review queue.
+		var reserved []domain.MediaVariantID
+		if err := tx.NewRaw(`SELECT m.variant_id FROM incoming_group_member m
+			JOIN incoming_matching_generation g ON g.group_id=m.group_id
+			WHERE m.group_id=? AND m.variant_id=ANY(g.review_member_ids) AND m.ready
+			AND NOT EXISTS (SELECT 1 FROM incoming_group_member_media w JOIN track_source s ON s.media_variant_id=w.media_variant_id
+				WHERE w.group_id=m.group_id AND w.variant_id=m.variant_id)`, groupID).Scan(ctx, &reserved); err != nil {
+			return result, err
+		}
+		if err := reserveMatchingRemainder(ctx, tx, groupID, append(omitted, reserved...)); err != nil {
+			return result, fmt.Errorf("reserve unassigned Local sources for review: %w", err)
+		}
 	}
 	return result, nil
 }
@@ -292,7 +318,7 @@ func validateMatchingLocalRecheckTransfer(
 		memberSeen[*source.Capture.VariantID] = true
 
 		destination, exists := destinations[*source.Capture.VariantID]
-		if !exists || destination == uuid.Nil {
+		if exists && destination == uuid.Nil {
 			return nil, fmt.Errorf("transfer Local recheck sources: file member %s has no destination position: %w", *source.Capture.VariantID, ErrIncomingMatchConflict)
 		}
 		group, exists := groups[source.TrackSourceID]
@@ -553,13 +579,14 @@ func matchingLocalRecheckTransferGroupTx(
 		return result, false, nil
 	}
 
-	destinationTrackSourceID, created, err := matchingLocalRecheckEnsureDestinationAssociationTx(
-		ctx, tx, binding.LocalTrackID, source, association.SourceMetadataResultID)
-	if err != nil {
-		return result, false, err
+	if group.destinationReleaseTrackID != uuid.Nil {
+		id, created, err := matchingLocalRecheckEnsureDestinationAssociationTx(ctx, tx, binding.LocalTrackID, source, association.SourceMetadataResultID)
+		if err != nil {
+			return result, false, err
+		}
+		result.DestinationTrackSourceID = id
+		result.DestinationCreated = created
 	}
-	result.DestinationTrackSourceID = destinationTrackSourceID
-	result.DestinationCreated = created
 
 	// track_source is track-level. A different library position using the
 	// same old track still consumes the existing association even though this
@@ -758,7 +785,7 @@ func matchingLocalRecheckProvenMusicBrainzPositionTx(
 	if row.Method == "manual" && row.DecisionOrigin != nil {
 		return result, fmt.Errorf("transfer Local recheck sources: manual MusicBrainz binding carries an origin: %w", ErrIncomingMatchConflict)
 	}
-	if row.Method == "automatic" && (row.DecisionOrigin == nil || *row.DecisionOrigin != DecisionOriginLocalFallback) {
+	if row.Method == "automatic" && (row.DecisionOrigin == nil || *row.DecisionOrigin != DecisionOriginLocalFallback && *row.DecisionOrigin != DecisionOriginMatching) {
 		return result, fmt.Errorf("transfer Local recheck sources: automatic MusicBrainz binding origin changed: %w", ErrIncomingMatchConflict)
 	}
 	if row.Method != "manual" && row.Method != "automatic" {

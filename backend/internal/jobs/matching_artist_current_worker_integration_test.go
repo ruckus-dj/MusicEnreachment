@@ -30,6 +30,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
 
@@ -1392,6 +1393,15 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			WHERE g.group_id=? AND g.current_run_id=? AND g.requested_generation=? AND g.reconciled_generation=g.requested_generation
 			AND g.catalog_apply_receipt->>'code'='musicbrainz'
 			AND g.catalog_apply_receipt->>'generation'=g.requested_generation::text
+			AND EXISTS (SELECT FROM metadata_edition d JOIN release_track r ON r.release_id=d.release_id
+				JOIN provider_local_release b ON b.local_release_id=d.release_id AND b.provider_id<>d.provider_id
+				JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.provider_id=b.provider_id
+					AND t.binding_release_id=b.provider_release_id
+				WHERE d.release_id=(g.catalog_apply_receipt->>'local_release_id')::uuid AND d.position_id IS NULL
+				AND d.provider_release_id=(g.catalog_apply_receipt->>'provider_release_id')::uuid AND NOT d.pinned
+				AND d.admitted=? AND b.method='automatic' AND t.method='automatic'
+				AND b.provider_release_id=(g.local_catalog_result#>>'{evidence,evaluation_decision,selected_release,provider_release_id}')::uuid
+				AND r.id=(g.catalog_apply_receipt->'positions'->(e.evaluation_evidence#>>'{evaluation_decision,assignments,0,file_member_id}')->>'position_id')::uuid)
 			AND g.local_catalog_result->>'generation'=g.requested_generation::text
 			AND g.local_catalog_result#>>'{evidence,evaluation_decision,outcome}'='unique'
 			AND g.local_catalog_result#>>'{evidence,evaluation_decision,selected_release,provider_release_id}'=?
@@ -1399,7 +1409,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			AND e.evaluation_revision=? AND jsonb_array_length(e.evaluation_evidence#>'{evaluation_decision,assignments}')=1)
 			AND (SELECT count(*)=1 AND bool_and(apply_operation_id=?) FROM matching_apply_request)
 			AND (SELECT count(*)=1 FROM track_source)`,
-			group.ID, parentID, request.RequestGeneration, localEdition.String(), wantMembers, header.EvaluationRevision, apply.ID).Scan(ctx, &preserved)
+			group.ID, parentID, request.RequestGeneration, independentAnalysis, localEdition.String(), wantMembers, header.EvaluationRevision, apply.ID).Scan(ctx, &preserved)
 		if err != nil || !preserved {
 			t.Fatalf("catalog replay lost evidence or changed the MB assignment: %v", err)
 		}
@@ -1420,6 +1430,42 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			AND (SELECT count(*)=1 FROM operation WHERE kind=?)
 			AND (SELECT count(*)=1 FROM track_publication)`, apply.ID, (publication.TrackArgs{}).Kind()).Scan(ctx, &solePublication); err != nil || !solePublication {
 			t.Fatalf("expected a single MB publication after replay: %v", err)
+		}
+		if err := repository.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+			t.Fatal(err)
+		}
+		// The manual release_mbid clear requires a proven output. The late
+		// release and track links alone cannot resolve the Local artist credits.
+		blocked, err := repository.PreviewCatalogPriorities(ctx)
+		if err != nil || len(blocked.Albums) != 1 || blocked.Albums[0].Reason != "fixed" ||
+			blocked.Albums[0].Current == nil || blocked.Albums[0].Current.Code != "musicbrainz" ||
+			blocked.Albums[0].Proposed != nil || blocked.Albums[0].PinnedPositions != 0 {
+			t.Fatalf("unbound Local artist allowed a switch: %+v, %v", blocked, err)
+		}
+		// Supply only the known artist identity shared by both Local credits.
+		linked, err := database.NewRaw(testpostgres.BindingSQL("artist", `
+			SELECT c.provider_id,c.artist_id,a.artist_id,'manual',NULL
+			FROM provider_release_artist_credit c JOIN release_artist a ON a.release_id=? AND a.position=0
+			JOIN local_release l ON l.id=a.release_id
+			WHERE c.release_id=? AND c.present
+			AND l.metadata#>>'{local_metadata,desired,release_mbid,authority}'='manual'
+			AND l.metadata#>>'{local_metadata,desired,release_mbid,state}'='explicit_empty'`),
+			blocked.Albums[0].ReleaseID, localEdition).Exec(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := linked.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("linked %d Local artists, want one: %v", n, err)
+		}
+		preview, err := repository.PreviewCatalogPriorities(ctx)
+		if err != nil || len(preview.Albums) != 1 || preview.Albums[0].Current == nil || preview.Albums[0].Current.Code != "musicbrainz" ||
+			preview.Albums[0].Proposed == nil || preview.Albums[0].Proposed.ProviderReleaseID != localEdition ||
+			preview.Albums[0].Coverage == nil || *preview.Albums[0].Coverage != (persistence.CatalogPriorityCoverage{Covered: 1, Total: 1}) ||
+			preview.Albums[0].Reason != "change" || providerRequests.Load() != beforeApplyRequests {
+			t.Fatalf("preview must reuse the linked Local edition: %+v, %v", preview, err)
+		}
+		if err := repository.SetCatalogPolicy(ctx, "local", 20, true); err != nil {
+			t.Fatal(err)
 		}
 		t.Run("published edition restart between positions", func(t *testing.T) {
 			checkPublishedEditionRestart(t, ctx, fixture, client, key, editionMBID, recordingID)

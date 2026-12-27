@@ -593,7 +593,7 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 	setCurrentDisc("2")
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('publication_path_template','album/{DISC_NUMBER:02}.{EXT}')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`)
-	must(selectMatchingAlbumEdition(ctx, tx, f.release, old.Releases[0].ID))
+	must(selectMatchingAlbumEdition(ctx, tx, f.release, old.Releases[0].ID, true))
 	must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
 
 	g := publicationProviderGraphForKeys(key, old.Artists[0].ProviderKey, uuid.NewString(), uuid.NewString())

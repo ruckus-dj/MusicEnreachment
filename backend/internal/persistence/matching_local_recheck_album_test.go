@@ -175,7 +175,14 @@ func TestMatchingAlbumCoverage(t *testing.T) {
 			t.Fatalf("coverage error = %v, want %v", err, want)
 		}
 	}
+	third := domain.MediaVariantID{3}
+	sources = append(sources, matchingLocalRecheckSnapshotSource{
+		ReleaseTrackID: uuid.New(), MediaVariantID: third, Capture: IncomingGroupingCapture{VariantID: &third},
+	})
 	check(nil)
+	assignments[1].FileMemberID = third
+	check(ErrMatchingAlbumReview)
+	assignments[1].FileMemberID = b
 	current[0].Manual = true
 	check(ErrMatchingAlbumReview)
 	existing[slots[left]] = first

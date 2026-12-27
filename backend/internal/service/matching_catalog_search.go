@@ -286,3 +286,8 @@ func (layout MatchingLocalLayoutStage) catalogDecision(groupID uuid.UUID) (*Matc
 	}
 	return decision, validateMatchingEvaluationDecision(*decision)
 }
+
+// ScoreSecondaryEdition scores the accepted edition against CURRENT without another search.
+func ScoreSecondaryEdition(ctx context.Context, code string, album persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
+	return scorePublishedChanges(ctx, code, album)
+}

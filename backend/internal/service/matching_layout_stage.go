@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/google/uuid"
@@ -98,7 +97,7 @@ func calculateMatchingLayout(ctx context.Context, captures []persistence.Incomin
 		return stage, edges, nil
 	}
 	stage.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionSelected, ReleaseID: best.ID, Score: best.Score.Value,
-		Choices: make(map[string]string), exactScore: new(big.Rat), tied: tied}
+		Choices: make(map[string]string), tied: tied}
 	tracks := make(map[string]uuid.UUID)
 	ids := make(map[uuid.UUID]bool)
 	for _, release := range candidates.Layouts {
@@ -125,7 +124,6 @@ func calculateMatchingLayout(ctx context.Context, captures []persistence.Incomin
 			return stage, nil, fmt.Errorf("missing selected provider position")
 		}
 		stage.Decision.Choices[id] = choice
-		stage.Decision.exactScore.Add(stage.Decision.exactScore, new(big.Rat).SetFloat64(best.PairScores[id]))
 		stage.Assignments = append(stage.Assignments, MatchingLayoutAssignment{FileMemberID: file.VariantID, ProviderTrackID: tracks[choice]})
 	}
 	return stage, edges, nil

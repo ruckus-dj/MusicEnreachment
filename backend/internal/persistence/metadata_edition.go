@@ -259,11 +259,15 @@ func saveAutomaticEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (
 	var saved uuid.UUID
 	// Only first admissions contend for the album decision. Once admitted,
 	// unrelated positions read it without updating or locking the row.
+	// RETURNING reads the pre-statement snapshot. A matching winner saved
+	// before admission is promoted in place and must not be ranked again.
 	err := tx.NewRaw(`INSERT INTO metadata_edition AS e(release_id,provider_id,provider_release_id,pinned,admitted)
         SELECT ?,provider_id,provider_release_id,false,true FROM (`+metadataEditionSQL+`) choice
         WHERE NOT EXISTS (SELECT 1 FROM metadata_edition WHERE release_id=? AND position_id IS NULL AND admitted)
         ON CONFLICT (release_id,position_id) DO UPDATE SET admitted=true WHERE NOT e.admitted
-        RETURNING CASE WHEN NOT pinned THEN provider_release_id END`, releaseID, uuid.Nil, true, releaseID, releaseID).Scan(ctx, &saved)
+        RETURNING CASE WHEN NOT pinned AND NOT EXISTS (
+            SELECT FROM metadata_edition prior WHERE prior.release_id=e.release_id AND prior.position_id IS NULL
+        ) THEN provider_release_id END`, releaseID, uuid.Nil, true, releaseID, releaseID).Scan(ctx, &saved)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, nil
 	}

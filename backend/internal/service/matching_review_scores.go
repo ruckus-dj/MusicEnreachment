@@ -97,7 +97,7 @@ func scoreMatchingReview(ctx context.Context, review MatchingReview, captures []
 	if review.pairThreshold != nil {
 		threshold = *review.pairThreshold
 	}
-	edges, err := buildMatchingInputs(ctx, captures, provider, matchingScoringOptions{threshold: threshold})
+	edges, err := BuildLayoutMatchingInputs(ctx, captures, provider, threshold)
 	if err != nil {
 		return nil, err
 	}

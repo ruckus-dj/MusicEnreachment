@@ -135,9 +135,15 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 				if err != nil {
 					return false, err
 				}
-				if err := markCatalogApplied(ctx, tx, intent.GroupID, catalogApplyReceipt{
-					Generation: check.generation, Code: "musicbrainz", Digest: digest,
-				}); err != nil {
+				receipt, err := musicBrainzApplyReceipt(ctx, tx, check.header)
+				if err != nil {
+					return false, err
+				}
+				receipt.OperationID, receipt.Generation, receipt.Digest = operation.ID, check.generation, digest
+				if err := markCatalogApplied(ctx, tx, intent.GroupID, receipt); err != nil {
+					return false, err
+				}
+				if err := receipt.linkSavedLocal(ctx, tx, intent.GroupID, check.local); err != nil {
 					return false, err
 				}
 			}

@@ -65,6 +65,29 @@ func TestMatchingLayoutDecisionPartialScope(t *testing.T) {
 	if err := validate(); err != nil {
 		t.Fatal(err)
 	}
+	// A secondary edition can put the same files in a different order.
+	first, second := uuid.New(), uuid.New()
+	receipt := catalogApplyReceipt{Positions: map[domain.MediaVariantID]catalogPosition{
+		members[0]: {first, uuid.New()}, members[1]: {second, uuid.New()},
+	}}
+	pairs := []FrozenMatchingAssignment{
+		{FileMemberID: members[1], ProviderTrackID: release.Tracks[0].ID},
+		{FileMemberID: domain.MediaVariantID{3}, ProviderTrackID: uuid.New()},
+		{FileMemberID: members[0], ProviderTrackID: release.Tracks[1].ID},
+	}
+	tracks, err := receipt.secondaryTracks(pairs, nil)
+	if err != nil || len(tracks) != 2 || tracks[first].entity != release.Tracks[1].ID || tracks[second].entity != release.Tracks[0].ID {
+		t.Fatalf("secondary intersection: %v, %v", tracks, err)
+	}
+	remaining, err := receipt.secondaryTracks(pairs, map[uuid.UUID]uuid.UUID{first: uuid.New()})
+	if err != nil || len(remaining) != 1 || remaining[second].entity != release.Tracks[0].ID ||
+		len(remaining[second].members) != 1 || remaining[second].members[0] != members[1].String() {
+		t.Fatalf("unpublished secondary intersection: %v, %v", remaining, err)
+	}
+	pairs[2].ProviderTrackID = pairs[0].ProviderTrackID
+	if _, err := receipt.secondaryTracks(pairs, nil); err == nil {
+		t.Fatal("one secondary track assigned to two positions")
+	}
 	decision.SchemaVersion = 1
 	if validate() == nil {
 		t.Fatal("accepted a decision made under the previous policy")

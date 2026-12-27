@@ -70,13 +70,6 @@ func (repository *SetupManagerRepository) ReadCurrentArtistCalculationStart(ctx 
 
 var errArtistIdentificationChanged = fmt.Errorf("identified editions require a new search: %w", ErrIncomingMatchConflict)
 
-// readCurrentArtistCalculationInputTx is the write-fence counterpart of the
-// start read. The caller must take any output admission gate first and keep
-// this read's locks through the write. It must not lock evaluation rows first.
-func readCurrentArtistCalculationInputTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, releaseIDs []string) (CurrentArtistCalculationInput, error) {
-	return readCurrentArtistCalculationInput(ctx, tx, uuid.Nil, groupID, releaseIDs, true)
-}
-
 func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID, releaseIDs []string, lock bool) (CurrentArtistCalculationInput, error) {
 	input := CurrentArtistCalculationInput{GroupID: groupID}
 	if groupID == uuid.Nil || len(releaseIDs) > MatchingReleaseShortlistLimit || !slices.IsSorted(releaseIDs) {

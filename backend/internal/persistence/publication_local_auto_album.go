@@ -281,8 +281,11 @@ func deleteLocalAutomaticAlbumGrantTx(ctx context.Context, tx bun.Tx, localApply
 	if localApplyOperationID == uuid.Nil {
 		return nil
 	}
-	if _, err := tx.NewRaw(`DELETE FROM publication_automatic_album
-		WHERE apply_operation_id=? AND local_layout IS NOT NULL`, localApplyOperationID).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`WITH removed AS (
+		DELETE FROM publication_automatic_album WHERE apply_operation_id=? AND local_layout IS NOT NULL
+		AND NOT local_layout @> '{"recovered_musicbrainz":true}' RETURNING apply_operation_id
+	) UPDATE scan_pipeline_album SET completed_at=clock_timestamp()
+		WHERE apply_operation_id IN (SELECT apply_operation_id FROM removed) AND completed_at IS NULL`, localApplyOperationID).Exec(ctx); err != nil {
 		return fmt.Errorf("delete Local automatic album grant: %w", err)
 	}
 	return nil
@@ -411,6 +414,25 @@ func readPublicationLocalAutoAlbum(ctx context.Context, db bun.IDB, applyID, del
 	}
 	if err != nil {
 		return nil, err
+	}
+	if len(request.Scope) > 0 && request.Scope[0].ProviderEdition != nil {
+		var refresh bool
+		err := db.NewRaw(`SELECT grouping.needs_refresh FROM publication_automatic_album album
+			JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=album.output_epoch
+			JOIN incoming_grouping_state grouping ON grouping.singleton
+			WHERE album.apply_operation_id=? AND album.album_delivery=? AND album.local_layout @> '{"recovered_musicbrainz":true}'
+			AND EXISTS (SELECT FROM app_setting WHERE setting_name='publication_auto_complete_albums' AND setting_value='true')
+			AND `+recoveredAlbumCurrentSQL, applyID, delivery).Scan(ctx, &refresh)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if refresh {
+			return nil, ErrMatchingTargetNeedsRefresh
+		}
+		return &request, nil
 	}
 	layout, err := decodePublicationLocalLayout(request.LocalLayout)
 	if err != nil {

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"testing"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
-	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -47,29 +45,26 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("equal exact sums retain Local", func(t *testing.T) {
+	t.Run("preferred MusicBrainz wins even with identical titles", func(t *testing.T) {
 		got, err := RecheckMatchingLayout(t.Context(), input)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Status != MatchingLayoutRecheckRetained {
-			t.Fatalf("status = %q, want retained: %+v", got.Status, got)
-		}
-		if got.CurrentLocalScore == "" || got.CurrentLocalScore != got.MusicBrainzScore {
-			t.Fatalf("equal layouts must report equal exact sums: %q / %q", got.CurrentLocalScore, got.MusicBrainzScore)
+		if got.Status != MatchingLayoutRecheckMusicBrainz {
+			t.Fatalf("equal layouts = %+v", got)
 		}
 	})
 
-	t.Run("published album follows catalog priority despite equal sums", func(t *testing.T) {
-		published := input
-		published.Published = true
-		got, err := RecheckMatchingLayout(t.Context(), published)
-		if err != nil || got.Status != MatchingLayoutRecheckMusicBrainz {
-			t.Fatalf("published album = %+v, %v", got, err)
+	t.Run("incomplete Local identity cannot authorize recovery", func(t *testing.T) {
+		stale := input
+		stale.CurrentLocal.Complete = false
+		got, err := RecheckMatchingLayout(t.Context(), stale)
+		if err != nil || got.Status != MatchingLayoutRecheckIneligible {
+			t.Fatalf("incomplete Local baseline = %+v, %v", got, err)
 		}
 	})
 
-	t.Run("strict win with the same provider positions", func(t *testing.T) {
+	t.Run("preferred edition with the same provider positions", func(t *testing.T) {
 		win := input
 		win.CurrentLocal = matchingLayoutRecheckRelease(
 			"local-edition", firstLocal, secondLocal, "Wrong One", "Wrong Two",
@@ -80,10 +75,6 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 		}
 		if got.Status != MatchingLayoutRecheckMusicBrainz {
 			t.Fatalf("status = %q, want musicbrainz: %+v", got.Status, got)
-		}
-		if got.CurrentLocalScore == "" || got.MusicBrainzScore == "" ||
-			got.CurrentLocalScore == got.MusicBrainzScore {
-			t.Fatalf("strict win must report distinct exact sums: %q / %q", got.CurrentLocalScore, got.MusicBrainzScore)
 		}
 		localCoordinates := matchingLayoutRecheckCoordinates(input.CurrentLocal, localAssignments)
 		musicBrainzCoordinates := matchingLayoutRecheckCoordinates(
@@ -119,28 +110,6 @@ func TestMatchingLayoutRecheckPolicy(t *testing.T) {
 			t.Fatalf("manual authority status = %q, want ineligible", got.Status)
 		}
 	})
-}
-
-func TestMatchingLayoutRecheckExactSumIsNotRounded(t *testing.T) {
-	nearOne := math.Nextafter(1, 0)
-	var localEdges []MatchingInput
-	for _, confidence := range []float64{nearOne, nearOne, 0.75} {
-		localEdges = append(localEdges, MatchingInput{AssignmentScore: matching.MatchingScore{Confidence: confidence}})
-	}
-	localScore, err := matchingLayoutRecheckScore(localEdges)
-	if err != nil {
-		t.Fatal(err)
-	}
-	localEdges[0].AssignmentScore.Confidence = 1
-	candidate, err := matchingLayoutRecheckScore(localEdges)
-	if err != nil || !matchingLayoutRecheckStrictlyBetter(candidate, localScore) {
-		t.Fatalf("exact sum did not prefer the strictly higher layout: %v / %v", localScore, candidate)
-	}
-	localRounded, _ := localScore.Float64()
-	rounded, _ := candidate.Float64()
-	if localRounded != rounded {
-		t.Fatalf("fixture must round equal: %v / %v", localRounded, rounded)
-	}
 }
 
 func matchingLayoutRecheckCapture(

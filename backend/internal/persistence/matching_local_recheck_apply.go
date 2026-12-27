@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -242,7 +243,33 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
-		if target.Published && !target.MusicBrainzPreferred {
+		if target.generation != 0 {
+			// A fully linked group can ACK a later wake without replacing
+			// the original Local receipt. Fence both identities independently.
+			apply := incumbent.ApplyDecision
+			digest, err := digestCurrentArtistValues("matching:catalog:local", []string{apply.OutageRunID.String(), apply.DecisionDigest})
+			if err != nil {
+				return err
+			}
+			receipt, err := json.Marshal(incumbent.catalogReceipt(target.ID, digest))
+			if err != nil {
+				return err
+			}
+			var owned bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_generation m
+				LEFT JOIN incoming_group g ON g.id=m.group_id
+				LEFT JOIN incoming_group_matching_authority a ON a.group_id=m.group_id
+				WHERE m.group_id=? AND m.requested_generation=? AND m.requested_generation=m.reconciled_generation
+				AND m.requested_generation>=? AND m.current_run_id=? AND m.catalog_apply_receipt=?::jsonb
+				AND g.manual IS NOT TRUE AND COALESCE(a.mode,'automatic')='automatic')`,
+				apply.GroupID, target.generation, apply.ObservedRequestGeneration, apply.OutageRunID, string(receipt)).Scan(ctx, &owned); err != nil {
+				return err
+			}
+			if !owned {
+				return ErrIncomingMatchConflict
+			}
+		}
+		if !target.MusicBrainzPreferred {
 			return ErrIncomingMatchConflict
 		}
 		threshold, err := observeMatchingRecheckThreshold(ctx, tx, target.Threshold)
@@ -254,12 +281,8 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
-		// A replacement must preserve every already linked Local source.
-		if len(decision.Assignments) != len(target.Assignments) {
-			if target.Published {
-				return ErrMatchingAlbumReview
-			}
-			return ErrIncomingMatchConflict
+		if err := guardLocalRecheckAttempts(ctx, tx, incumbent.LocalReleaseID, uuid.Nil); err != nil {
+			return err
 		}
 		if err := lockMatchingRecheckManualAuthority(ctx, tx, incumbent); err != nil {
 			if target.Published && errors.Is(err, ErrMatchingManualProtection) {
@@ -284,13 +307,11 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err != nil {
 			return err
 		}
-		if target.Published {
-			if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, plan.Observation, decision, snapshot); err != nil {
-				return err
-			}
+		if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, target.Published, uuid.Nil, plan.Observation, decision, snapshot); err != nil {
+			return err
 		}
 		bindings := make(matchingBindingChanges)
-		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, target, snapshot, last, decision, bindings, transition)
+		destinations, err := materializeMatchingRecheckPositions(ctx, tx, client, snapshot, last, decision, bindings, transition)
 		if err != nil {
 			return fmt.Errorf("materialize matching recheck positions: %w", err)
 		}
@@ -324,12 +345,17 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		}
 		// Validate the projection against the proposed choice. A failed
 		// proof rolls the choice back together with the entire transition.
-		if target.Published {
-			if err := selectMatchingAlbumEdition(ctx, tx, transition.releaseID, *decision.ProviderReleaseID); err != nil {
-				return err
+		if err := selectMatchingAlbumEdition(ctx, tx, transition.releaseID, *decision.ProviderReleaseID, target.Published); err != nil {
+			return err
+		}
+		covered := incumbent
+		covered.Sources = nil
+		for _, source := range incumbent.Sources {
+			if destinations[*source.Capture.VariantID] != uuid.Nil {
+				covered.Sources = append(covered.Sources, source)
 			}
 		}
-		moves, err := readMatchingRecheckMovesTx(ctx, tx, incumbent, destinations, epoch)
+		moves, err := readMatchingRecheckMovesTx(ctx, tx, covered, destinations, epoch)
 		if err != nil {
 			return fmt.Errorf("read matching recheck moves: %w", err)
 		}
@@ -377,15 +403,16 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		if err := readMatchingAlbumPolicy(ctx, tx, incumbent.LocalReleaseID, &final, true); err != nil {
 			return err
 		}
-		if final.Published != target.Published || final.MusicBrainzPreferred != target.MusicBrainzPreferred {
+		if final.Published != target.Published || !final.MusicBrainzPreferred || !slices.Equal(final.publications, target.publications) {
 			return ErrIncomingMatchConflict
 		}
-		if final.Published {
-			if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, plan.Observation, decision, snapshot); err != nil {
-				return err
-			}
+		if err := guardLocalRecheckAttempts(ctx, tx, incumbent.LocalReleaseID, target.ID); err != nil {
+			return err
 		}
-		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, incumbent, destinations, epoch, plan); err != nil {
+		if err := guardMatchingAlbumReplacement(ctx, tx, incumbent, final.Published, target.ID, plan.Observation, decision, snapshot); err != nil {
+			return err
+		}
+		if err := validateMatchingRecheckPublicationPlanTx(ctx, tx, covered, destinations, epoch, plan); err != nil {
 			return fmt.Errorf("validate matching recheck publication plan: %w", err)
 		}
 		publishing := len(prepared) > 0 || len(moves) > 0
@@ -401,6 +428,24 @@ func (repository *IncomingMatchCandidateRepository) ApplyMatchingLocalRecheck(
 		}
 		if err := deleteLocalAutomaticAlbumGrantTx(ctx, tx, incumbent.LocalApplyOperationID); err != nil {
 			return err
+		}
+		// A CURRENT already owns its destination through a move, rewrite
+		// or no-op. Only other accepted positions need a first admission.
+		first := covered
+		if target.Published {
+			existing := make(map[uuid.UUID]bool)
+			for _, current := range target.publications {
+				existing[current.PositionID] = true
+				existing[movePositions[current.PositionID]] = true
+			}
+			first.Sources = slices.DeleteFunc(slices.Clone(covered.Sources), func(source matchingLocalRecheckSnapshotSource) bool {
+				return existing[destinations[*source.Capture.VariantID]]
+			})
+		}
+		if len(first.Sources) > 0 {
+			if err := requestRecoveredAlbum(ctx, tx, client, first, transfer, decision, last.ProviderSourceID, epoch, target.generation); err != nil {
+				return err
+			}
 		}
 		if !publishing {
 			rows, err := deleteTrackedMatchingLocalRechecks(ctx, tx, `DELETE FROM matching_local_recheck
@@ -495,7 +540,7 @@ func validateMatchingRecheckPublicationSlots(ctx context.Context, tx bun.Tx, pos
 }
 
 func materializeMatchingRecheckPositions(
-	ctx context.Context, tx bun.Tx, client RiverInserter, target *MatchingLocalRecheckTarget, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, bindings matchingBindingChanges,
+	ctx context.Context, tx bun.Tx, client RiverInserter, snapshot ProviderMatchingSnapshot, evidence MatchingProviderLayoutEvidence, decision MatchingLayoutDecision, bindings matchingBindingChanges,
 	transition *matchingRecheckTransition,
 ) (map[domain.MediaVariantID]uuid.UUID, error) {
 	evaluation, err := BuildFrozenMatchingLayoutEvaluation(&decision, FrozenMatchingReviewReleases(snapshot.Releases))
@@ -508,7 +553,7 @@ func materializeMatchingRecheckPositions(
 		ProviderReleaseKey string    `json:"provider_release_key"`
 	}{*decision.ProviderReleaseID, evaluation.SelectedRelease}
 	group := IncomingMatchGroupEvaluation{}
-	for _, assignment := range target.Assignments {
+	for _, assignment := range decision.Assignments {
 		group.Members = append(group.Members, IncomingMatchMemberFence{FileMemberID: assignment.FileMemberID})
 	}
 	fence := IncomingMatchProviderFence{

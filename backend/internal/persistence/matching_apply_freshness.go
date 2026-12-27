@@ -22,6 +22,7 @@ var ErrMatchingApplyWaitingLocal = errors.New("matching apply waiting for Local 
 type MatchingApplyCalculator func(context.Context, CurrentArtistCalculationInput, IncomingMatchEvaluationHeader) (json.RawMessage, error)
 
 type matchingApplyCheck struct {
+	local      LocalCatalogResult
 	generation int64
 	header     IncomingMatchEvaluationHeader
 	witness    CurrentArtistInputV1
@@ -228,6 +229,7 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 		}
 		check.generation = generation.Requested
+		check.local = choice.local
 	}
 	return input, true, nil
 }

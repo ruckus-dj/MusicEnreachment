@@ -3,11 +3,14 @@ package persistence
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
+
+var errPublishedCatalogBusy = fmt.Errorf("catalog promotion waiting for publication: %w", ErrIncomingMatchConflict)
 
 type publishedCatalogPosition struct {
 	PositionID uuid.UUID
@@ -69,7 +72,7 @@ func promotePublishedCatalog(ctx context.Context, tx bun.Tx, args PublishedSearc
 	}
 	if publishing {
 		// Roll back the new bindings together with the event acknowledgement.
-		return ErrIncomingMatchConflict
+		return errPublishedCatalogBusy
 	}
 
 	source, available, err := lockPublishedProjectionSource(ctx, tx, args.Code)

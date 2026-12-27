@@ -351,6 +351,8 @@ func Run(ctx context.Context, config Config) error {
 	localRecheckRepository := persistence.NewIncomingMatchCandidateRepository(db).
 		WithRiverInserter(riverSlot).
 		WithAutomaticAlbumPublicationScorer(service.ScorePublicationMatchingLayoutCapture)
+	setupManagerRepository.SetSecondaryScorer(service.ScoreSecondaryEdition)
+	localRecheckRepository.SetSecondaryScorer(service.ScoreSecondaryEdition)
 	localFallbackCatalog := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
 		CheckEnabled: func(ctx context.Context) error {
 			return persistence.CheckCatalogEnabled(ctx, db, "local")

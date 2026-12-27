@@ -63,6 +63,8 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 		switch {
 		case errors.Is(err, service.ErrIncomingMatchingDeliverySettled):
 			return nil // Coalescence completed the fence, or a takeover owns it.
+		case errors.Is(err, persistence.ErrSecondaryCatalogBusy):
+			delay = time.Second
 		case errors.Is(err, persistence.ErrIncomingGroupingInvalidated), errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty):
 			slog.DebugContext(ctx, "retry incoming matching reconciliation", "stage", "matching", "reason", "grouping_invalidated")
 			delay = incomingMatchingInputsChangedSnooze

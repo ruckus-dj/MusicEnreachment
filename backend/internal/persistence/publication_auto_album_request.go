@@ -70,7 +70,7 @@ type PublicationAutoAlbumRequest struct {
 	OutputEpoch      uuid.UUID                      `bun:"output_epoch"`
 	ReleaseID        uuid.UUID                      `bun:"release_id"`
 	Scope            []PublicationAutoAlbumPosition `bun:"scope,type:jsonb"`
-	// LocalLayout is null for the MusicBrainz matching apply path. A non-null
+	// LocalLayout also anchors recovery to the original Local operation. A non-null
 	// value binds this request to one succeeded matching_evaluation_v1
 	// local_fallback_applied operation and its exact Local source evidence.
 	LocalLayout      json.RawMessage `bun:"local_layout"`
@@ -364,6 +364,28 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 		expected.ReleaseID != admission.ExpectedReleaseID || expected.OutputEpoch != admission.ExpectedEpoch {
 		return ErrPublicationAdmissionConflict
 	}
+	position := expected.position(admission.PositionID)
+	if admission.firstAdmission != nil && expected.LocalLayout != nil && position.ProviderEdition != nil {
+		var recovery struct {
+			GroupID    uuid.UUID `json:"group_id"`
+			Generation int64     `json:"generation"`
+		}
+		if json.Unmarshal(expected.LocalLayout, &recovery) != nil || recovery.GroupID == uuid.Nil || recovery.Generation < 1 {
+			return ErrAutomaticAlbumPositionSuperseded
+		}
+		if _, err := requireAutomaticMatchingAuthority(ctx, tx, recovery.GroupID); err != nil {
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				return ErrAutomaticAlbumPositionSuperseded
+			}
+			return err
+		}
+		if _, err := lockAutomaticLocalFallbackGeneration(ctx, tx, "admit recovered MusicBrainz album", recovery.GroupID, recovery.Generation); err != nil {
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				return ErrAutomaticAlbumPositionSuperseded
+			}
+			return err
+		}
+	}
 	current, err := readPublicationAutoAlbum(ctx, tx, expected.ApplyOperationID, expected.Delivery)
 	if errors.Is(err, ErrPublicationAlbumDeliveryStale) {
 		return ErrAutomaticAlbumPositionSuperseded
@@ -374,10 +396,9 @@ func validatePublicationAutoAlbum(ctx context.Context, tx bun.Tx, admission Publ
 	if !reflect.DeepEqual(current, expected) {
 		return ErrAutomaticAlbumPositionSuperseded
 	}
-	if expected.LocalLayout != nil {
+	if expected.LocalLayout != nil && position.ProviderEdition == nil {
 		return validatePublicationLocalAutoAlbum(ctx, tx, admission, expected)
 	}
-	position := expected.position(admission.PositionID)
 	if expected.ConfirmationID != uuid.Nil {
 		if err := validatePublicationManualEdition(ctx, tx, expected.ReleaseID, position); err != nil {
 			return err

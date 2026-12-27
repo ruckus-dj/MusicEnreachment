@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -171,13 +172,13 @@ func TestCanonicalMetadataAfterSHAWithPostgreSQL(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(retrievalTags, want) || !sameJSON(members[0].Tags, observed) {
 			t.Fatalf("%s: retrieval tags = %v, %v; want %v", stage, retrievalTags, err, want)
 		}
-		pairs, err := service.BuildLayoutMatchingInputs(captures, persistence.ProviderMatchingSnapshot{
+		pairs, err := service.BuildLayoutMatchingInputs(context.Background(), captures, persistence.ProviderMatchingSnapshot{
 			Releases: []catalogdb.MatchingRelease{{
 				ProviderKey: "edition", Name: readableAlbum,
 				Credits: []catalogdb.MatchingReleaseCredit{{Name: readableArtist}},
 				Tracks:  []catalogdb.MatchingReleaseTrack{{RecordingTitle: "Track"}},
 			}},
-		}, nil, nil)
+		}, matching.TrialThreshold)
 		if err != nil || len(pairs) != 1 {
 			t.Fatalf("%s: expected one scoring pair: %v", stage, err)
 		}

@@ -467,6 +467,14 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					AND e.result_kind=? AND e.calc_order=? AND e.current_fallback_input IS NOT NULL
 					AND e.evaluation_evidence#>>'{evaluation_decision,outcome}'='unique'
 					AND e.evaluation_evidence#>>'{evaluation_decision,selected_release,provider_release_key}'=?
+					AND EXISTS (SELECT FROM metadata_edition d JOIN release_track r ON r.release_id=d.release_id
+						JOIN provider_local_release b ON b.local_release_id=d.release_id AND b.provider_id=e.provider_id
+						JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.provider_id=b.provider_id
+							AND t.binding_release_id=b.provider_release_id
+						WHERE d.release_id=(g.catalog_apply_receipt->>'local_release_id')::uuid AND d.position_id IS NULL
+						AND d.provider_release_id=(g.catalog_apply_receipt->>'provider_release_id')::uuid
+						AND NOT d.pinned AND NOT d.admitted AND b.method='automatic' AND t.method='automatic'
+						AND t.provider_track_id=(e.evaluation_evidence#>>'{evaluation_decision,assignments,0,provider_track_id}')::uuid)
 					AND NOT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=e.target_run_id)
 					AND (SELECT count(*)=1 AND bool_and(apply_operation_id=(g.catalog_apply_receipt->>'operation_id')::uuid)
 						FROM publication_automatic_album)

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -82,6 +83,189 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 				album.ReleaseID, album.Current, album.Proposed, album.Coverage, album.Reason, covered)
 		}
 		return token
+	}
+
+	// Exercise the actual CURRENT joins and savepoint without changing the
+	// manual fixture used below. The fresh score names a different member.
+	tx, err := base.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	write := func(query string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
+	write(`DELETE FROM provider_local_release WHERE provider_release_id=?`, local)
+	write(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, mb)
+	write(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted) VALUES (?,?,?,false,true)`, f.release, f.source.ProviderID, mb)
+	write(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+		SELECT ?,?,source_sha256,'{"TITLE":["Local track"]}','{}',now() FROM track_publication WHERE position_id=?`, uuid.New(), uuid.New(), f.position)
+	// Local.Save provisioned provider_track. The publication fixture inserted
+	// local_track via raw SQL, so seed track_binding before the first link.
+	if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockPublishedCatalog(ctx, tx, PublishedSearchArgs{Code: "local"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, []uuid.UUID{local}, false); err != nil {
+		t.Fatal(err)
+	}
+	layout, err := readMatchingLocalSelectionSnapshotTx(ctx, tx, []uuid.UUID{local})
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := layout.Releases[0]
+	member := domain.MediaVariantID{9}
+	receipt := catalogApplyReceipt{Code: "musicbrainz", OperationID: uuid.New(), ProviderReleaseID: mb, LocalReleaseID: f.release,
+		Positions: map[domain.MediaVariantID]catalogPosition{member: {f.position, uuid.New()}}}
+	group := uuid.New()
+	result := LocalCatalogResult{ReleaseIDs: []uuid.UUID{local}, Evidence: mustJSON(map[string]any{"evaluation_decision": map[string]any{
+		"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
+		"selected_release": map[string]any{"provider_release_id": local, "provider_release_key": row.ProviderKey},
+		"assignments":      []FrozenMatchingAssignment{{FileMemberID: member, ProviderTrackID: row.Tracks[0].ID, Medium: 1, Position: 1}},
+	}})}
+	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if code != "local" || album.Generations[f.position] != base.guard.CandidateGeneration || album.Snapshot.Releases[0].ID != local {
+			t.Fatal("late result did not score the CURRENT album and accepted edition")
+		}
+		return PublishedSearchResult{Target: local, Pairs: []MatchingLayoutDecisionAssignment{
+			{FileMemberID: album.Positions[f.position], ProviderTrackID: row.Tracks[0].ID},
+		}}, nil
+	}
+	// A CURRENT miss must still reach the receipt guard for an unpublished
+	// member. This synthetic group has no generation authorizing the write.
+	decision, err := decodePersistedMatchingDecision(result.Evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondary := secondaryEdition{args: PublishedSearchArgs{Code: "local"}, provider: localProviderID, decision: decision}
+	secondary.snapshot.Releases = layout.Releases
+	unpublished := receipt
+	unpublished.Positions = map[domain.MediaVariantID]catalogPosition{member: {uuid.New(), uuid.New()}}
+	for _, target := range []uuid.UUID{uuid.Nil, local} {
+		miss := func(context.Context, string, PublishedAlbum) (PublishedSearchResult, error) {
+			return PublishedSearchResult{Target: target}, nil
+		}
+		if err := secondary.bind(ctx, tx, unpublished, miss); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("CURRENT miss bypassed unpublished receipt validation: %v", err)
+		}
+	}
+	// A shared track conflicts after release insertion. The savepoint
+	// must leave neither a binding nor a publication request behind.
+	shared := uuid.New()
+	write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
+		SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, shared, f.position)
+	unchanged := state(tx)
+	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+		t.Fatal(err)
+	}
+	var linked bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM provider_local_release WHERE provider_release_id=?)`, local).Scan(ctx, &linked); err != nil || linked || state(tx) != unchanged {
+		t.Fatalf("shared track left a partial secondary binding: %v, %v", linked, err)
+	}
+	write(`DELETE FROM release_track WHERE id=?`, shared)
+	unchanged = state(tx)
+	for _, fill := range []bool{false, true} {
+		if fill {
+			write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
+		}
+		if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+			t.Fatal(err)
+		}
+		source, err := readMetadataSource(ctx, tx, f.release)
+		if err != nil || len(source.Tracks) != 1 || len(source.Tracks[0].Choices) != 2 ||
+			source.Tracks[0].Choices[0].Covered != 1 || source.Tracks[0].Choices[1].Covered != 1 || state(tx) != unchanged {
+			t.Fatalf("CURRENT secondary binding fill=%v: %+v, %v", fill, source, err)
+		}
+	}
+	// Review a new Local edition while MusicBrainz still supplies CURRENT.
+	// Roll back just this branch so promotion below starts with the original pair.
+	write(`SAVEPOINT before_replacement`)
+	second, secondTrack := uuid.New(), uuid.New()
+	write(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Second edition')`,
+		second, localProviderID, second.String())
+	write(`INSERT INTO provider_release_artist_credit(provider_id,release_id,position,artist_id)
+		SELECT provider_id,?,position,artist_id FROM provider_release_artist_credit WHERE release_id=? AND present`, second, local)
+	write(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+		SELECT ?,provider_id,?,recording_id,medium,position,displayed_number FROM provider_release_track WHERE id=?`,
+		secondTrack, second, row.Tracks[0].ID)
+	if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := requestPublishedLocalChanges(ctx, tx, second); err != nil {
+		t.Fatal(err)
+	}
+	reviewAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	changes := PublishedSearchArgs{Code: "local", ReleaseID: f.release, LocalChanges: true, DeliveryID: uuid.New()}
+	write(`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=? WHERE release_id=? AND code='local'`,
+		changes.DeliveryID, reviewAt.Add(time.Minute), f.release)
+	cache := ProviderCacheRepository{db: tx}
+	replace := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if album.CurrentKey != row.ProviderKey || len(album.Snapshot.Releases) != 2 {
+			return PublishedSearchResult{}, errors.New("Local review did not compare the incumbent and new edition")
+		}
+		return PublishedSearchResult{Target: second, Pairs: []MatchingLayoutDecisionAssignment{
+			{FileMemberID: album.Positions[f.position], ProviderTrackID: secondTrack},
+		}}, nil
+	}
+	if err := cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); err != nil {
+		t.Fatal(err)
+	}
+	assertReplacement := func() {
+		t.Helper()
+		var intact bool
+		if err := tx.NewRaw(`SELECT b.provider_release_id=? AND p.provider_track_id=?
+			AND s.delivery_id IS NULL AND s.retry_after IS NULL AND s.pending_local_editions='{}'::jsonb
+			AND s.edition_event IS NULL
+			FROM provider_local_release b JOIN release_track r ON r.release_id=b.local_release_id
+			JOIN provider_local_track p ON p.provider_id=b.provider_id AND p.binding_release_id=b.provider_release_id
+				AND p.local_track_id=r.track_id
+			JOIN catalog_search_schedule s ON s.release_id=r.release_id AND s.code='local'
+			WHERE r.id=? AND b.provider_id=?`, second, secondTrack, f.position, localProviderID).Scan(ctx, &intact); err != nil || !intact || state(tx) != unchanged {
+			t.Fatalf("Local replacement, delivery or publication state changed unexpectedly: %v, %v", intact, err)
+		}
+	}
+	assertReplacement()
+	noScore := func(context.Context, string, PublishedAlbum) (PublishedSearchResult, error) {
+		return PublishedSearchResult{}, errors.New("stale Local answer rescored an occupied edition")
+	}
+	// Both late delivery and replay still name the displaced edition.
+	for range 2 {
+		if err := receipt.linkLocal(ctx, tx, group, result, noScore); err != nil {
+			t.Fatal(err)
+		}
+		assertReplacement()
+	}
+	write(`ROLLBACK TO SAVEPOINT before_replacement`)
+
+	// A fresh pair can now promote Local. Replay the original MusicBrainz receipt.
+	write(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('local',5,true)`)
+	write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
+	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+		t.Fatal(err)
+	}
+	var promoted bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM metadata_edition e
+		JOIN release_track r ON r.release_id=e.release_id
+		JOIN publication_reconciliation_dirty_scope d ON d.position_id=r.id
+		WHERE e.position_id IS NULL AND e.provider_release_id=? AND r.id=? AND d.output_epoch=? AND d.scope=?)`,
+		local, f.position, base.guard.Epoch, localReviewScope).Scan(ctx, &promoted); err != nil || !promoted {
+		t.Fatalf("late Local promotion = %v, %v", promoted, err)
+	}
+	afterPromotion := state(tx)
+	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil || state(tx) != afterPromotion {
+		t.Fatalf("replay after Local promotion changed publication or job state: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
 	}
 
 	token := preview(1)
@@ -355,7 +539,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			must(lockPublishedDestination(ctx, tx, f.release, provider, edition))
 			pending := state(tx)
 			err = tx.RunInTx(ctx, nil, apply)
-			if !errors.Is(err, ErrIncomingMatchConflict) || state(tx) != pending {
+			if !errors.Is(err, ErrIncomingMatchConflict) || secondaryConflict(err) || state(tx) != pending {
 				t.Fatalf("first publication did not defer the complete switch: %v", err)
 			}
 			write(`DELETE FROM track_publication_attempt WHERE operation_id=?`, operation)
