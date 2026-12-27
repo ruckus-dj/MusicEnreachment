@@ -131,6 +131,11 @@ func readPublishedInputs(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, au
 	return album, nil
 }
 
+const missingPublishedRecordingsSQL = `EXISTS (SELECT FROM jsonb_array_elements(e.fields->'normalized_tracks') AS t
+			WHERE NOT EXISTS (SELECT FROM provider_source_entity
+				WHERE provider_source_id=e.provider_source_id AND entity_kind='recording'
+				AND provider_key=lower(t->>'recording_provider_key') AND content_revision>0 AND ` + storedRecordingMarkerSQL + `))`
+
 // A cached Release may predate enrichment or have exhausted its deliveries.
 // Only wake the existing cursor when idle. Live jobs and repair own the ledger.
 func ensurePublishedRecordings(ctx context.Context, tx bun.Tx, source uuid.UUID, identity string, keys []string) error {
@@ -140,10 +145,7 @@ func ensurePublishedRecordings(ctx context.Context, tx bun.Tx, source uuid.UUID,
 		Missing, Renew bool
 	}
 	if err := tx.NewRaw(`SELECT e.provider_key::uuid AS mbid,e.content_revision AS revision,
-		EXISTS (SELECT FROM jsonb_array_elements(e.fields->'normalized_tracks') AS t
-			WHERE NOT EXISTS (SELECT FROM provider_source_entity
-				WHERE provider_source_id=e.provider_source_id AND entity_kind='recording'
-				AND provider_key=lower(t->>'recording_provider_key') AND content_revision>0 AND `+storedRecordingMarkerSQL+`)) AS missing,
+		`+missingPublishedRecordingsSQL+` AS missing,
 		EXISTS (SELECT FROM provider_musicbrainz_enrichment
 			WHERE provider_source_id=e.provider_source_id AND configuration_identity=? AND predecessor_kind='release'
 			AND predecessor_mbid=e.provider_key::uuid AND content_revision=e.content_revision

@@ -146,13 +146,28 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 	if err := requireCurrentMatchingRelease(ctx, tx, providerID, target); err != nil {
 		return err
 	}
-	if err := insertMatchingBinding(ctx, tx, "release", providerID, target, releaseID, "automatic", DecisionOriginMatching); err != nil {
-		return err
+	fill := args.EditionEvent != uuid.Nil
+	if !fill {
+		if err := insertMatchingBinding(ctx, tx, "release", providerID, target, releaseID, "automatic", DecisionOriginMatching); err != nil {
+			return err
+		}
 	}
 	for _, position := range positions {
 		entity := tracks[position]
 		if err := lockAutomaticBinding(ctx, tx, "track", providerID, entity); err != nil {
 			return err
+		}
+		if fill {
+			if choices[position].Code == args.Code {
+				continue
+			}
+			free, err := publishedPairFree(ctx, tx, position, providerID, entity)
+			if err != nil {
+				return err
+			}
+			if !free {
+				continue
+			}
 		}
 		var local uuid.UUID
 		// MusicBrainz stores presence on the accepted source projection.
@@ -171,17 +186,19 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		if err != nil {
 			return err
 		}
-		var existing uuid.UUID
-		err = tx.NewRaw(`SELECT provider_track_id FROM provider_local_track
-			WHERE provider_id=? AND local_track_id=? FOR UPDATE`, providerID, local).Scan(ctx, &existing)
-		if err == nil {
-			if existing != entity {
-				return ErrIncomingMatchConflict
+		if !fill {
+			var existing uuid.UUID
+			err = tx.NewRaw(`SELECT provider_track_id FROM provider_local_track
+				WHERE provider_id=? AND local_track_id=? FOR UPDATE`, providerID, local).Scan(ctx, &existing)
+			if err == nil {
+				if existing != entity {
+					return ErrIncomingMatchConflict
+				}
+				continue
 			}
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return err
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 		}
 		if err := insertMatchingBinding(ctx, tx, "track", providerID, entity, local, "automatic", DecisionOriginMatching); err != nil {
 			return err

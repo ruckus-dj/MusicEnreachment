@@ -12,6 +12,7 @@ import (
 )
 
 type PublishedSearchArgs struct {
+	EditionEvent          uuid.UUID `json:"edition_event,omitzero"`
 	LocalChanges          bool      `json:"local_changes,omitempty"`
 	ReleaseID             uuid.UUID `json:"release_id"`
 	DeliveryID            uuid.UUID `json:"delivery_id"`
@@ -123,32 +124,45 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		}
 		// Expired reservations move behind albums that were already due.
 		sourceID, identity := args.sourceFields()
-		err := tx.NewRaw(`SELECT s.release_id,changes.due
+		err := tx.NewRaw(`SELECT s.release_id,changes.due AND pairs.event IS NULL,COALESCE(pairs.event,?::uuid)
 			FROM catalog_search_schedule s JOIN provider p ON p.code=s.code LEFT JOIN catalog_policy policy ON policy.code=p.code
+			LEFT JOIN LATERAL (SELECT s.edition_event AS event`+publishedEditionPairsFrom+`
+				AND (p.code='local' OR (s.edition_source_id=? AND s.edition_configuration=? AND EXISTS (
+					SELECT FROM provider_source_entity e WHERE e.provider_source_id=s.edition_source_id
+					AND e.entity_kind='release' AND e.provider_key=b.binding_provider_key
+					AND e.content_revision=s.edition_revision AND `+directReleaseTracksSQL+`
+					AND NOT `+missingPublishedRecordingsSQL+`)))) pairs ON true
 			CROSS JOIN LATERAL (SELECT p.code='local' AND COALESCE(policy.enabled,true) AND
 				(s.pending_local_editions<>'{}'::jsonb OR EXISTS (
 					SELECT 1`+publishedLocalArtistsFrom+`
 					AND d.release_id=s.release_id AND NOT (b.provider_artist_id::text=ANY(s.reviewed_artist_keys))
 				)) AS due) changes
 			WHERE s.release_id IS NOT NULL AND s.code=? AND (
-				changes.due OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
+				pairs.event IS NOT NULL OR changes.due OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
 					AND d.release_id=s.release_id)))
 			AND (s.retry_after IS NULL OR s.retry_after<=?)
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
 				WHERE busy.release_id IS NOT NULL AND busy.code=p.code
 				AND busy.delivery_id IS NOT NULL AND busy.retry_after>?)
 			ORDER BY COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),s.release_id
-			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, code, code, now, now, now).Scan(ctx, &args.ReleaseID, &args.LocalChanges)
+			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, uuid.Nil, sourceID, identity, code, code, now, now, now).
+			Scan(ctx, &args.ReleaseID, &args.LocalChanges, &args.EditionEvent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
+		// An edition event has its own source. Preserve the scope of artist reviews.
+		pairs := args.EditionEvent != uuid.Nil
 		if err := writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
-			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?,
+			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,edition_reserved=?,
+			source_id=CASE WHEN ? THEN source_id ELSE ? END,
+			configuration_identity=CASE WHEN ? THEN configuration_identity ELSE ? END,
 			reviewed_artist_keys=CASE WHEN ? THEN reviewed_artist_keys ELSE ARRAY[]::text[] END
-			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), sourceID, identity, args.LocalChanges, args.ReleaseID, code); err != nil {
+			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), pairs,
+			pairs, sourceID, pairs, identity,
+			pairs || args.LocalChanges, args.ReleaseID, code); err != nil {
 			return err
 		}
 		opts := args.InsertOpts()

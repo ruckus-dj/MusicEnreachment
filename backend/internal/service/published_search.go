@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -14,6 +15,9 @@ import (
 // SearchPublishedAlbum only discovers secondary bindings. In particular it
 // cannot apply an incoming decision or replace the published edition.
 func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, args persistence.PublishedSearchArgs, local *MatchingLocalCatalogSnapshotService) error {
+	if args.EditionEvent != uuid.Nil {
+		return publishedSearchError(fetch.cache.ReviewPublishedEditionPairs(ctx, args, fetch.now().UTC(), scorePublishedChanges))
+	}
 	if args.LocalChanges {
 		return publishedSearchError(fetch.cache.ReviewPublishedLocalChanges(ctx, args, fetch.now().UTC(), scorePublishedChanges))
 	}
@@ -113,8 +117,8 @@ func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbu
 	return result, err
 }
 
-// A changed artist list supplies the entire candidate set. Never widen it
-// through the catalog search or compare it against another catalog's edition.
+// Score only the supplied artist list or changed secondary edition. Never
+// widen it through catalog search or compare it against another catalog's edition.
 func scorePublishedChanges(ctx context.Context, code string, album persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
 	var result persistence.PublishedSearchResult
 	if album.CurrentKey != "" || !matchingGroupAudioReady(album.Captures) {

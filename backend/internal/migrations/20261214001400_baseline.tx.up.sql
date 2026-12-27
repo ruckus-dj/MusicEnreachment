@@ -8243,6 +8243,17 @@ CREATE TABLE public.catalog_policy (
 -- A scheduled search is independent of metadata TTL and of publication priority.
 -- Ownership follows the target, including deletion during regrouping.
 CREATE TABLE public.catalog_search_schedule (
+    edition_reserved boolean NOT NULL DEFAULT false,
+    edition_event uuid,
+    edition_id uuid,
+    edition_source_id uuid,
+    edition_configuration text,
+    edition_revision bigint,
+    CHECK ((edition_event IS NULL AND edition_id IS NULL AND num_nonnulls(edition_source_id,edition_configuration,edition_revision)=0)
+        OR (release_id IS NOT NULL AND edition_event IS NOT NULL AND edition_id IS NOT NULL AND
+            ((code='local' AND num_nonnulls(edition_source_id,edition_configuration,edition_revision)=0)
+            OR (code='musicbrainz' AND edition_source_id IS NOT NULL AND edition_configuration IS NOT NULL
+                AND edition_revision IS NOT NULL AND edition_revision>0)))),
     reviewed_artist_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
     pending_local_editions jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(pending_local_editions)='object'),
     code text NOT NULL CHECK (code IN ('musicbrainz','local')),
@@ -8261,6 +8272,8 @@ CREATE TABLE public.catalog_search_schedule (
     run_id uuid,
     CHECK (delivery_id IS NULL OR retry_after IS NOT NULL)
 );
+CREATE INDEX catalog_search_schedule_local_edition ON public.catalog_search_schedule (edition_id)
+    WHERE code='local' AND edition_id IS NOT NULL;
 CREATE INDEX catalog_search_schedule_age ON public.catalog_search_schedule
     (code, (coalesce(retry_after,last_success_at,first_seen_at)), group_id) WHERE group_id IS NOT NULL;
 CREATE INDEX catalog_search_schedule_delivery ON public.catalog_search_schedule (retry_after,group_id)

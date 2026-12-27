@@ -62,10 +62,21 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 		t.Fatalf("changed edition without source evidence = %v", err)
 	}
 	album.Captures[0].Fingerprint = new("fp")
+	firstPair := persistence.MatchingLayoutDecisionAssignment{FileMemberID: first, ProviderTrackID: other.Tracks[0].ID}
+	secondPair := persistence.MatchingLayoutDecisionAssignment{FileMemberID: second, ProviderTrackID: other.Tracks[1].ID}
+	album.Snapshot.Releases[0].Tracks = slices.Clone(other.Tracks)
+	track := &album.Snapshot.Releases[0].Tracks[1]
 	for _, code := range []string{"local", "musicbrainz"} {
+		track.TrackTitle = "ZZZZZZZ"
 		change, err := scorePublishedChanges(ctx, code, album)
-		if err != nil || change.Target != other.ID || len(change.Pairs) != len(album.Positions) {
-			t.Fatalf("%s changed edition = %+v, %v", code, change, err)
+		if err != nil || change.Target != other.ID || len(change.Pairs) != 1 || change.Pairs[0] != firstPair {
+			t.Fatalf("%s before title correction = %+v, %v", code, change, err)
+		}
+		track.TrackTitle = "Track 2"
+		change, err = scorePublishedChanges(ctx, code, album)
+		if err != nil || change.Target != other.ID || len(change.Pairs) != 2 ||
+			!slices.Contains(change.Pairs, firstPair) || !slices.Contains(change.Pairs, secondPair) {
+			t.Fatalf("%s after title correction = %+v, %v", code, change, err)
 		}
 	}
 	result, err := searchPublishedCatalog(ctx, album, provider)

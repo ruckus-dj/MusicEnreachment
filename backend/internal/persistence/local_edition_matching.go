@@ -30,6 +30,9 @@ func requestLocalEditionMatchingTx(ctx context.Context, tx bun.Tx, releaseID, ex
 	if err := requestPublishedLocalChanges(ctx, tx, releaseID); err != nil {
 		return fmt.Errorf("register published Local edition: %w", err)
 	}
+	if err := requestPublishedEditionPairs(ctx, tx, releaseID, ProviderRefreshTicket{ProviderID: localProviderID}, "", 0); err != nil {
+		return fmt.Errorf("register published Local pairs: %w", err)
+	}
 	if err := CheckCatalogEnabled(ctx, tx, "local"); err != nil {
 		if errors.Is(err, ErrCatalogDisabled) {
 			return nil

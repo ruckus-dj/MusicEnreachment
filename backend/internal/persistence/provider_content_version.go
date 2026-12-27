@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
@@ -136,6 +137,9 @@ func recordProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefres
 		(provider_source_id, entity_kind, provider_key, content_revision, changed_at)
 		VALUES (?, ?, ?, ?, ?)`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey, revision, checkedAt).Exec(ctx); err != nil {
 		return fmt.Errorf("record provider content change: %w", err)
+	}
+	if entity.Kind == "release" {
+		return requestPublishedEditionPairs(ctx, tx, uuid.Nil, ticket, entity.ProviderKey, revision)
 	}
 	return nil
 }

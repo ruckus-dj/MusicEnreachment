@@ -338,6 +338,8 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	}
 	checkLocal()
 
+	checkPublishedEditionPairs(t, f, nil, reviewAt, result, latest, publication, func() { request(local) })
+
 	// Reverse the catalogs, retaining the existing manual track correspondence.
 	if err := f.repo.SetMetadataEdition(ctx, f.release, uuid.Nil, local); err != nil {
 		t.Fatal(err)
@@ -471,6 +473,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if publication() != before || jobCount() != jobs {
 		t.Fatal("partial binding changed CURRENT, pinned Local, source choices or publication work")
 	}
+	checkPublishedEditionPairs(t, f, &source, now, proposal, latest, publication, nil)
 	checkPublishedArtistLists(t, f, source, now, proposal, publication)
 }
 
@@ -552,10 +555,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		}
 	}
 	initial(0, 0) // Release alone cannot substitute for the Recording.
-	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,fetch_order,complete,content_revision,last_successful_check_at)
-		SELECT provider_source_id,provider_id,'recording',fields#>>'{normalized_tracks,0,recording_provider_key}','Track',
-		'{"title":"Track","artist-credit":[]}','{"__direct_recording_lookup":{"authority":3,"fetch_order":2}}',3,2,true,1,now()
-		FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, f.releaseKey)
+	seedPublishedRecording(t, f)
 	initial(1, 1)
 	initial(1, 1)
 
