@@ -15,6 +15,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -129,6 +130,47 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	current := readReview()
 	if err := f.repo.ConfirmAlbumReview(ctx, f.release, current.Token, uuid.New()); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("unbound edition = %v", err)
+	}
+	var edition uuid.UUID
+	if err := f.f.db.NewRaw(`SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id=? AND provider_id=?`, f.release, f.source.ProviderID).Scan(ctx, &edition); err != nil {
+		t.Fatal(err)
+	}
+	// The default path template must reject an invalid CURRENT number even
+	// when MusicBrainz supplies a valid target. Confirmation must roll back.
+	var originalMetadata, invalidCurrent string
+	if err := base.db.NewRaw(`SELECT actual_metadata::text FROM track_publication
+		WHERE position_id=? AND epoch=?`, f.position, base.guard.Epoch).Scan(ctx, &originalMetadata); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.db.NewRaw(`UPDATE track_publication AS p
+		SET actual_metadata=jsonb_set(actual_metadata,'{tags,TRACKNUMBER}','["A1"]')
+		WHERE position_id=? AND epoch=? RETURNING to_jsonb(p)::text`, f.position, base.guard.Epoch).Scan(ctx, &invalidCurrent); err != nil {
+		t.Fatal(err)
+	}
+	invalidReview := readReview()
+	if err := repo.ConfirmAlbumReview(ctx, f.release, invalidReview.Token, edition); !errors.Is(err, ErrPublicationAdmissionConflict) || !errors.Is(err, publication.ErrInvalidValue) {
+		t.Fatalf("confirmation with invalid CURRENT track number = %v", err)
+	}
+	if readReview().Token != invalidReview.Token {
+		t.Fatal("failed confirmation changed the review or edition choice")
+	}
+	var unchanged, requestedWork, hasDelta bool
+	if err := base.db.NewRaw(`SELECT to_jsonb(p)::text=?,
+		EXISTS (SELECT 1 FROM publication_reconciliation_request
+			WHERE output_epoch=p.epoch AND position_id=p.position_id),
+		EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope
+			WHERE output_epoch=p.epoch AND position_id=p.position_id AND provider_delta IS NOT NULL)
+		FROM track_publication p WHERE p.position_id=? AND p.epoch=?`,
+		invalidCurrent, f.position, base.guard.Epoch).Scan(ctx, &unchanged, &requestedWork, &hasDelta); err != nil {
+		t.Fatal(err)
+	}
+	if !unchanged || requestedWork || hasDelta {
+		t.Fatalf("failed confirmation: CURRENT unchanged=%v request=%v provider delta=%v", unchanged, requestedWork, hasDelta)
+	}
+	if _, err := base.db.ExecContext(ctx, `UPDATE track_publication SET actual_metadata=?::jsonb
+		WHERE position_id=? AND epoch=?`, originalMetadata, f.position, base.guard.Epoch); err != nil {
+		t.Fatal(err)
 	}
 	if err := repo.ConfirmAlbumReview(ctx, f.release, current.Token, uuid.Nil); err != nil {
 		t.Fatal(err)
@@ -277,11 +319,6 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 		t.Fatalf("independent review was changed: %+v", preserved)
 	}
 	choice := record()
-	var edition uuid.UUID
-	if err := f.f.db.NewRaw(`SELECT provider_release_id FROM provider_local_release
-		WHERE local_release_id=? AND provider_id=?`, f.release, f.source.ProviderID).Scan(ctx, &edition); err != nil {
-		t.Fatal(err)
-	}
 	if err := f.repo.ConfirmAlbumReview(ctx, f.release, choice.Token, edition); err != nil {
 		t.Fatal(err)
 	}

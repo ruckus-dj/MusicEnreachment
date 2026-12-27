@@ -1,11 +1,14 @@
 package persistence
 
 import (
+	"encoding/json"
+	"errors"
 	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
 func TestMusicBrainzAlbumReviewBeforeDeltas(t *testing.T) {
@@ -71,4 +74,20 @@ func TestMusicBrainzAlbumReviewBeforeDeltas(t *testing.T) {
 	delete(capture.positions, positions[1])
 	delete(capture.positions, positions[2])
 	check("assignment_unconfirmed", 1, positions[1:]...)
+}
+
+func TestMusicBrainzProjectionRejectsInvalidPath(t *testing.T) {
+	after := publicationTagProjectionFixture()
+	after.Release.Fields = json.RawMessage(`{"barcode":"12345"}`)
+	after.Release.FieldEvidence["barcode"] = catalogdb.FieldEvidence{}
+	valid := map[string]string{"TRACK_NUMBER": "1"}
+	invalid := map[string]string{"TRACK_NUMBER": "A1"}
+	for _, pair := range [][2]map[string]string{{invalid, valid}, {valid, invalid}, {invalid, invalid}} {
+		before := musicBrainzPublicationBefore{context: &after, extension: "flac", protected: []string{"TRACKNUMBER"},
+			pathTokens: pair[0], base: pair[1]}
+		delta, err := musicBrainzProjectionDelta(ProviderSource{}, publication.DefaultTemplate, before, &after)
+		if delta != nil || !errors.Is(err, ErrPublicationAdmissionConflict) || !errors.Is(err, publication.ErrInvalidValue) {
+			t.Fatalf("paths %v: delta=%v, err=%v", pair, delta, err)
+		}
+	}
 }

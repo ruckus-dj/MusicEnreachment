@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"path"
 	"reflect"
@@ -368,6 +369,8 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 			blocked[releaseID] = true
 		}
 	}
+	// Validate the whole album before scheduling even its first position.
+	deltas := make(map[uuid.UUID]*PublicationMusicBrainzDelta)
 	for _, position := range positions {
 		before := capture.positions[position]
 		after := updates[position]
@@ -381,7 +384,26 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 		after.RecordingOwner = before.context.RecordingOwner
 		after.RecordingBound = before.context.RecordingBound
 		after.ArtistFacts = before.context.ArtistFacts
-		if err := reconcileMusicBrainzProjection(ctx, tx, capture.epoch, position, source, capture.template, before, after); err != nil {
+		delta, err := musicBrainzProjectionDelta(source, capture.template, before, after)
+		if errors.Is(err, publication.ErrInvalidTemplate) || errors.Is(err, publication.ErrInvalidValue) {
+			// A path error must not roll back accepted catalog cards.
+			blocked[before.context.ReleaseOwner.ID] = true
+			slog.WarnContext(ctx, "MusicBrainz publication path unavailable", "position_id", position, "error", err)
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if delta != nil {
+			deltas[position] = delta
+		}
+	}
+	for _, position := range positions {
+		delta := deltas[position]
+		if delta == nil || blocked[capture.positions[position].context.ReleaseOwner.ID] {
+			continue
+		}
+		if err := writeMusicBrainzPublicationDelta(ctx, tx, capture.epoch, position, *delta); err != nil {
 			return err
 		}
 	}
@@ -391,9 +413,31 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 func reconcileMusicBrainzProjection(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, source ProviderSource,
 	template string, before musicBrainzPublicationBefore, after *PublicationProviderTagContext,
 ) error {
+	delta, err := musicBrainzProjectionDelta(source, template, before, after)
+	if err != nil || delta == nil {
+		return err
+	}
+	return writeMusicBrainzPublicationDelta(ctx, tx, epoch, position, *delta)
+}
+
+func musicBrainzPathChanged(template, extension string, before, after map[string]string) (bool, error) {
+	oldPath, err := publication.RenderPathFromTokens(template, extension, before)
+	if err != nil {
+		return false, fmt.Errorf("%w: render previous MusicBrainz path: %w", ErrPublicationAdmissionConflict, err)
+	}
+	newPath, err := publication.RenderPathFromTokens(template, extension, after)
+	if err != nil {
+		return false, fmt.Errorf("%w: render proposed MusicBrainz path: %w", ErrPublicationAdmissionConflict, err)
+	}
+	return !slices.Equal(oldPath, newPath), nil
+}
+
+func musicBrainzProjectionDelta(source ProviderSource, template string, before musicBrainzPublicationBefore,
+	after *PublicationProviderTagContext,
+) (*PublicationMusicBrainzDelta, error) {
 	projection, err := BuildMusicBrainzRefreshTagProjection(*after)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	afterPath := BuildMusicBrainzPublicationPathTokens(after, before.base, before.protected)
 	delta := PublicationMusicBrainzDelta{
@@ -416,27 +460,27 @@ func reconcileMusicBrainzProjection(ctx context.Context, tx bun.Tx, epoch, posit
 		}
 		delta.AfterTags[key] = value
 	}
-	if !reflect.DeepEqual(before.pathTokens, afterPath) {
-		oldPath, oldErr := publication.RenderPathFromTokens(template, before.extension, before.pathTokens)
-		newPath, newErr := publication.RenderPathFromTokens(template, before.extension, afterPath)
-		if oldErr == nil && newErr == nil && !slices.Equal(oldPath, newPath) {
-			delta.PathTemplate = template
-			for key, value := range afterPath {
-				if before.pathTokens[key] != value {
-					delta.BeforePathTokens[key], delta.AfterPathTokens[key] = before.pathTokens[key], value
-				}
+	changed, err := musicBrainzPathChanged(template, before.extension, before.pathTokens, afterPath)
+	if err != nil {
+		return nil, err
+	}
+	if changed {
+		delta.PathTemplate = template
+		for key, value := range afterPath {
+			if before.pathTokens[key] != value {
+				delta.BeforePathTokens[key], delta.AfterPathTokens[key] = before.pathTokens[key], value
 			}
-			for key, value := range before.pathTokens {
-				if _, present := afterPath[key]; !present && value != "" {
-					delta.BeforePathTokens[key], delta.AfterPathTokens[key] = value, ""
-				}
+		}
+		for key, value := range before.pathTokens {
+			if _, present := afterPath[key]; !present && value != "" {
+				delta.BeforePathTokens[key], delta.AfterPathTokens[key] = value, ""
 			}
 		}
 	}
 	if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
-		return nil
+		return nil, nil
 	}
-	return writeMusicBrainzPublicationDelta(ctx, tx, epoch, position, delta)
+	return &delta, nil
 }
 
 func (capture *musicBrainzPublicationCapture) albumReviewReason(releaseID uuid.UUID, updates map[uuid.UUID]*PublicationProviderTagContext, confirm func(uuid.UUID, uuid.UUID, *PublicationProviderTagContext) (bool, error)) (string, []uuid.UUID, error) {
