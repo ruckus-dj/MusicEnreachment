@@ -861,7 +861,17 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		var accepted acceptedProviderSourceChanges
+		var secondary []catalogdb.MatchingRelease
 		if !replayed && !reuse {
+			// A fresh Recording can restore scoring evidence even when its
+			// content revision and publication metadata stay unchanged.
+			if directEntity != nil && (directEntity.Kind == "recording" || directEntity.Kind == "artist") {
+				var err error
+				secondary, err = publishedDependencyEditions(ctx, tx, source, *directEntity)
+				if err != nil {
+					return fmt.Errorf("apply successful provider response: capture dependent editions: %w", err)
+				}
+			}
 			if directEntity != nil && decision.PreviousRevision == 0 {
 				// Discovery-only fields are not a direct-lookup baseline.
 				var wakes providerLibraryChanges
@@ -929,6 +939,9 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 			if err := recordProviderContent(ctx, tx, ticket, *directEntity, decision, checkedAt); err != nil {
 				return fmt.Errorf("apply successful provider response: record content: %w", err)
+			}
+			if err := refreshEditionPairs(ctx, tx, source, ticket, secondary); err != nil {
+				return fmt.Errorf("apply successful provider response: refresh dependent pairs: %w", err)
 			}
 			if directEntity.Kind == "release" && directEntity.Complete {
 				if _, ok := accepted.TracksReleaseKeys[directEntity.ProviderKey]; ok || equal {

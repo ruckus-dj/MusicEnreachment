@@ -613,6 +613,42 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	// The binding arrives with B already pending. A wins the full comparison
 	// without covering the album. Comparing B alone would create a binding.
 	late, a := uuid.NewString(), edition()
+	// While the guest is detached the list advances and is acknowledged.
+	// Recreating the same binding must restore just its initial review.
+	var guest, localGuest uuid.UUID
+	if err := db.NewRaw(`SELECT provider_artist_id,local_artist_id FROM provider_local_artist
+		WHERE provider_id=? AND binding_provider_key=?`, source.ProviderID, key).Scan(ctx, &guest, &localGuest); err != nil {
+		t.Fatal(err)
+	}
+	exec(`DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, source.ProviderID, guest)
+	addEdition(key, a.ProviderKey)
+	detached, err := f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || detached == nil || detached.ListMBID != key {
+		t.Fatalf("detached list = %+v, %v", detached, err)
+	}
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *detached, score); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return insertMatchingBinding(ctx, tx, "artist", source.ProviderID, guest, localGuest, "manual", nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rebound := 0
+	for range 2 {
+		if err := f.cache.ReviewInitialArtist(ctx, source, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+			rebound++
+			if rows := album.Snapshot.Releases; len(rows) != 1 || rows[0].ID != a.ID {
+				t.Fatalf("rebound guest candidates = %+v", rows)
+			}
+			return PublishedSearchResult{}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rebound != 1 {
+		t.Fatalf("rebound comparisons = %d", rebound)
+	}
 	seedList(late, a.ProviderKey)
 	addEdition(late, f.releaseKey)
 	bindGuest(late, 2)
@@ -703,13 +739,13 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if err != nil || delta == nil || delta.ListMBID != key || len(delta.incumbentInputs) != 0 {
 		t.Fatalf("artist delta = %+v, %v", delta, err)
 	}
-	exec(`UPDATE provider_artist_discography SET content_revision=3
+	exec(`UPDATE provider_artist_discography SET content_revision=4
 		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`, source.ID, source.ConfigurationIdentity, key)
 	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || calls != 1 {
 		t.Fatalf("obsolete artist revision = %v, calls=%d", err, calls)
 	}
 	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
-	if err != nil || delta == nil || delta.Revision != 3 {
+	if err != nil || delta == nil || delta.Revision != 4 {
 		t.Fatalf("lost current artist delta = %+v, %v", delta, err)
 	}
 	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil {
@@ -737,6 +773,52 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	if next, err := f.cache.ReadyEditionDelta(ctx, source, now); err != nil || next == nil || next.ListMBID != artist.ProviderKey {
 		t.Fatalf("incumbent change lost pending list: %+v, %v", next, err)
+	}
+
+	// Manual rematches move the binding in place. Returning to the original
+	// MBID must invalidate its old review without touching the guest.
+	var localArtist uuid.UUID
+	if err := db.NewRaw(`SELECT b.local_artist_id FROM provider_local_artist b
+		JOIN catalog_search_schedule s ON s.release_id=? AND s.code='musicbrainz'
+		WHERE b.provider_id=? AND b.provider_artist_id=? AND b.binding_provider_key=ANY(s.reviewed_artist_keys)`,
+		f.release, source.ProviderID, artist.ID).Scan(ctx, &localArtist); err != nil {
+		t.Fatal(err)
+	}
+	other := uuid.NewString()
+	raw := json.RawMessage(`{"id":"` + other + `","name":"Other","sort-name":"Other"}`)
+	ticket, err := f.cache.BeginRefresh(ctx, source.ID, "artist-lookup:"+other, source.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entity := graph.Entities[1]
+	entity.Name, entity.ProviderKey, entity.RawSource, entity.Fields = "Other", other, raw, raw
+	if err := f.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: now, Payload: raw,
+		Graph: ProviderGraph{Artists: []ProviderArtist{{ID: uuid.New(), ProviderKey: other, Name: "Other", RawSource: raw}},
+			Entities: []ProviderSourceEntity{entity}}}); err != nil {
+		t.Fatal(err)
+	}
+	library := NewLibraryRepository(CheckMusicBrainzBindingSQL(t, db))
+	move := func(from, to string) {
+		t.Helper()
+		exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,observed_at,generation,fetch_order)
+			VALUES (?,?,'artist',?,'not_found',now(),1,1)`, source.ID, source.ConfigurationIdentity, from)
+		intent := LibraryMusicBrainzRematchIntent{Kind: "artist", Source: source, LocalID: localArtist,
+			OldMBID: uuid.MustParse(from), TargetMBID: uuid.MustParse(to), FreshAfter: time.Unix(1, 0)}
+		candidate, err := library.ReadLibraryMusicBrainzRematchCandidate(ctx, intent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := library.ConfirmLibraryMusicBrainzRematch(ctx, intent, candidate.PreviewDigest); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move(artist.ProviderKey, other)
+	exec(`DELETE FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND entity_kind='artist' AND mbid=?`, source.ID, artist.ProviderKey)
+	move(other, artist.ProviderKey)
+	var reset bool
+	if err := db.NewRaw(`SELECT NOT (?::text=ANY(reviewed_artist_keys)) AND ?::text=ANY(reviewed_artist_keys)
+		FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`, artist.ProviderKey, key, f.release).Scan(ctx, &reset); err != nil || !reset {
+		t.Fatalf("manual round trip review reset = %v, %v", reset, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -57,6 +58,29 @@ func TestMusicBrainzAlbumReviewBeforeDeltas(t *testing.T) {
 		}
 	}
 	check("", 0)
+	// A shared recording changes only the pair whose position uses its fields.
+	capture.root = ProviderSourceEntity{Kind: "recording", ProviderKey: "a"}
+	check("", 1)
+	first := updates[positions[0]]
+	previous := capture.positions[positions[0]].context
+	previous.Position.TrackTitle, first.Position.TrackTitle = "Position", "Position"
+	first.Position.RecordingLengthMS = new(int64(2000))
+	check("", 1)
+	previous.Position.ReleaseLengthMS, first.Position.ReleaseLengthMS = new(int64(1000)), new(int64(1000))
+	first.Position.RecordingArtists = []string{"Changed"}
+	check("", 1)
+	override := []string{"Position artist"}
+	previous.Position.TrackArtists, first.Position.TrackArtists = &override, &override
+	check("", 0)
+	capture.root = ProviderSourceEntity{Kind: "artist", ProviderKey: "artist"}
+	previous.Position.ScoringCredits = []domain.ArtistCredit{{Name: "Alias", EmbeddedName: "Before"}}
+	first.Position.ScoringCredits = []domain.ArtistCredit{{Name: "Alias", EmbeddedName: "After"}}
+	check("", 1)
+	first.Position.ScoringCredits = previous.Position.ScoringCredits
+	first.Digest = "metadata only"
+	check("", 0)
+	previous.Position, first.Position = tracks[0], next[0]
+	capture.root = ProviderSourceEntity{Kind: "release", ProviderKey: "release"}
 	// A pending projection after acceptance cannot authorize a sibling delta.
 	second := updates[positions[1]]
 	updates[positions[1]] = nil

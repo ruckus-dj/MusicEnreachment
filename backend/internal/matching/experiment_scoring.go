@@ -32,7 +32,8 @@ type ExperimentScore struct {
 	Weight int // zero means no comparable data
 }
 
-func artistFactor(component MatchingComponent, source []string, credits []domain.ArtistCredit) (MatchingFactor, error) {
+// ArtistCandidates returns the two strings actually compared against file tags.
+func ArtistCandidates(credits []domain.ArtistCredit) (string, string) {
 	var signature strings.Builder
 	var names []string
 	var join string
@@ -53,7 +54,11 @@ func artistFactor(component MatchingComponent, source []string, credits []domain
 		join = credit.JoinPhrase
 		names = append(names, name)
 	}
-	original, canonical := signature.String(), strings.Join(names, "; ")
+	return signature.String(), strings.Join(names, "; ")
+}
+
+func artistFactor(component MatchingComponent, source []string, credits []domain.ArtistCredit) (MatchingFactor, error) {
+	original, canonical := ArtistCandidates(credits)
 	best := MatchingFactor{Component: component, State: MatchingFactorMissing}
 	for _, candidate := range []string{original, canonical} {
 		f, err := TextFactor(component, MatchingTextPair{Source: source, Candidate: []string{candidate}})

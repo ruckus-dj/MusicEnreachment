@@ -239,14 +239,16 @@ func canonicalMatchingRecordingArtistKeys(fields json.RawMessage) []string {
 		}
 		var keys []string
 		for _, credit := range credits {
-			if matchingJSONString(credit["name"]) != "" {
+			// Display and scoring resolve missing names independently.
+			var artist map[string]json.RawMessage
+			if json.Unmarshal(credit["artist"], &artist) != nil {
 				continue
 			}
-			var artist map[string]json.RawMessage
-			if json.Unmarshal(credit["artist"], &artist) == nil {
-				if key := strings.ToLower(matchingJSONString(artist["id"])); key != "" {
-					keys = append(keys, key)
-				}
+			if matchingJSONString(credit["name"]) != "" && matchingJSONString(artist["name"]) != "" {
+				continue
+			}
+			if key := strings.ToLower(matchingJSONString(artist["id"])); key != "" {
+				keys = append(keys, key)
 			}
 		}
 		return keys

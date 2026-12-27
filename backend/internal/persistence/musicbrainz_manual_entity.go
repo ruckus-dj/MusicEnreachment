@@ -262,6 +262,9 @@ func (repository *LibraryRepository) ConfirmLibraryMusicBrainzRematch(ctx contex
 			return err
 		}
 		if intent.Kind == "artist" {
+			if err := resetPublishedArtist(ctx, tx, intent.Source.ProviderID, state.TargetProviderID, intent.LocalID); err != nil {
+				return err
+			}
 			if err := enqueueRematchedArtistPhotoTx(ctx, tx, repository.artistPhotoJobs, intent.LocalID, intent.TargetMBID.String()); err != nil {
 				return err
 			}

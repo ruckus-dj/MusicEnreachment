@@ -67,17 +67,32 @@ func requestPublishedLocalChanges(ctx context.Context, tx bun.Tx, id uuid.UUID) 
 type PublishedChangeScorer func(context.Context, string, PublishedAlbum) (PublishedSearchResult, error)
 
 // A binding can disappear and be recreated between two sweeps. Invalidate
-// only its previous review, in the same album order as CURRENT settlement.
-func resetPublishedLocalArtist(ctx context.Context, tx bun.Tx, artist, local uuid.UUID) error {
-	_, err := tx.ExecContext(ctx, `WITH affected AS (
-		SELECT s.release_id FROM catalog_search_schedule s
-		WHERE s.code='local' AND ?::text=ANY(s.reviewed_artist_keys)
-		AND EXISTS (SELECT FROM release_artist a WHERE a.release_id=s.release_id AND a.artist_id=?)
-		ORDER BY s.release_id FOR UPDATE OF s
-	)
-	UPDATE catalog_search_schedule s SET reviewed_artist_keys=array_remove(s.reviewed_artist_keys,?::text)
-	FROM affected WHERE s.release_id=affected.release_id AND s.code='local'`, artist, local, artist)
-	return err
+// only its previous review.
+func resetPublishedArtist(ctx context.Context, tx bun.Tx, provider, artist, local uuid.UUID) error {
+	// Manual rematches use optimistic reads. Take schedule locks only through
+	// the writes, in release order, and preserve concurrent reviews of other keys.
+	var affected []struct {
+		ReleaseID uuid.UUID
+		Code, Key string
+	}
+	err := tx.NewRaw(`SELECT s.release_id,s.code,k.key FROM catalog_search_schedule s
+		JOIN provider p ON p.code=s.code
+		JOIN provider_local_artist b ON b.provider_id=p.id
+		CROSS JOIN LATERAL (SELECT CASE WHEN p.code='local' THEN b.provider_artist_id::text
+			ELSE b.binding_provider_key END AS key) k
+		WHERE p.id=? AND b.provider_artist_id=? AND b.local_artist_id=? AND k.key=ANY(s.reviewed_artist_keys)
+		AND EXISTS (SELECT FROM release_artist a WHERE a.release_id=s.release_id AND a.artist_id=b.local_artist_id)
+		ORDER BY s.release_id`, provider, artist, local).Scan(ctx, &affected)
+	if err != nil {
+		return err
+	}
+	for _, row := range affected {
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule SET reviewed_artist_keys=array_remove(reviewed_artist_keys,?::text)
+			WHERE release_id=? AND code=?`, row.Key, row.ReleaseID, row.Code); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type publishedLocalBatch struct {

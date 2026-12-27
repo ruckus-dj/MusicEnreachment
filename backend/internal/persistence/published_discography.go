@@ -199,7 +199,19 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 }
 
 func rememberArtist(ctx context.Context, tx bun.Tx, source AutomaticFallbackProviderSource, id uuid.UUID, mbid string) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule AS s
+	// Serialize the mark with deletion. A subsequent insert clears this key,
+	// including when the artist returns before the next sweep.
+	var bound uuid.UUID
+	err := tx.NewRaw(`SELECT b.provider_artist_id FROM release_artist a JOIN provider_local_artist b
+		ON b.local_artist_id=a.artist_id WHERE a.release_id=? AND b.provider_id=? AND b.binding_provider_key=?
+		LIMIT 1 FOR SHARE OF a,b`, id, source.ProviderID, mbid).Scan(ctx, &bound)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule AS s
 		(release_id,code,source_id,configuration_identity,reviewed_artist_keys,first_seen_at)
 		SELECT target.release_id,'musicbrainz',?,?,ARRAY[?]::text[],(`+firstPublishedAtSQL+`)
 		FROM (SELECT ?::uuid AS release_id) target WHERE true

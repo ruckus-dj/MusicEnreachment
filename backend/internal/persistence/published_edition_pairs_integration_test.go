@@ -4,12 +4,14 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -134,6 +136,32 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 			track).Scan(ctx, &partial); err != nil || partial {
 			t.Fatalf("pair survived failed ACK = %v, %v", partial, err)
 		}
+		// Full Local coverage would promote the admitted edition, but an
+		// in-flight publication must leave this same delivery retryable.
+		var admitted bool
+		if err := db.NewRaw(`UPDATE metadata_edition SET pinned=false,admitted=true
+			WHERE release_id=? AND position_id IS NULL RETURNING old.admitted`, f.release).Scan(ctx, &admitted); err != nil {
+			t.Fatal(err)
+		}
+		op := uuid.New()
+		exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'publish_track_v1','queued','queued',
+			jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))`,
+			op, f.position, f.f.guard.Epoch)
+		exec(`INSERT INTO track_publication_attempt(operation_id,position_id,epoch,expected_generation,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+			SELECT ?,position_id,epoch,generation,?,'audio','queued','{}','{}' FROM track_publication WHERE position_id=? AND epoch=?`,
+			op, uuid.New(), f.position, f.f.guard.Epoch)
+		if err := review(job); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("promotion during publication = %v", err)
+		}
+		var reserved bool
+		if err := db.NewRaw(`SELECT edition_reserved AND edition_event=? AND delivery_id=?
+			AND NOT EXISTS (SELECT FROM provider_local_track WHERE provider_track_id=?)
+			FROM catalog_search_schedule WHERE release_id=? AND code='local'`,
+			job.EditionEvent, job.DeliveryID, track, f.release).Scan(ctx, &reserved); err != nil || !reserved {
+			t.Fatalf("promotion conflict retained reservation without pair = %v, %v", reserved, err)
+		}
+		exec(`DELETE FROM track_publication_attempt WHERE operation_id=?`, op)
+		exec(`UPDATE metadata_edition SET pinned=true,admitted=? WHERE release_id=? AND position_id IS NULL`, admitted, f.release)
 	}
 	apply := func(job PublishedSearchArgs, before string) {
 		t.Helper()
@@ -158,6 +186,63 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 	apply(job, before)
 	if source != nil {
 		// Start a separate gap after the delayed Recording has already completed the first event.
+		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
+		// Position title shadows the Recording. A new duration is effective
+		// even without a Release revision and must reopen this gap.
+		refreshRecording := func(length string) {
+			t.Helper()
+			r := pendingGraphAuthorityGraph(t).Recordings[0]
+			r.Title = "Other"
+			r.RawSource = json.RawMessage(`{"id":"` + r.ProviderKey + `","title":"Other","artist-credit":[],"releases":[]` + length + `}`)
+			ticket, err := f.cache.BeginRefresh(ctx, source.ID, "recording-lookup:"+r.ProviderKey, source.ConfigurationIdentity)
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := ProviderSourceEntity{Kind: "recording", ProviderKey: r.ProviderKey, Name: r.Title, Fields: r.RawSource,
+				RawSource: r.RawSource, Authority: 3, Complete: true, FieldEvidence: map[string]catalogdb.FieldEvidence{
+					DirectRecordingLookupEvidence: {Authority: 3}, "title": {Authority: 3}, "artist-credit": {Authority: 3},
+				}}
+			if length != "" {
+				e.FieldEvidence["length"] = catalogdb.FieldEvidence{Authority: 3}
+			}
+			if err := f.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: now, Payload: r.RawSource,
+				Graph: ProviderGraph{Recordings: []ProviderRecording{r}, Entities: []ProviderSourceEntity{e}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		refreshRecording("")
+		schedule(false)
+		refreshRecording(`,"length":123456`)
+		dependent := schedule(true)
+		refreshRecording(`,"length":123456`)
+		apply(dependent, publication())
+		// Losing direct evidence hides the old projection. Its recovery
+		// must fill a gap even when the Recording revision does not move.
+		recording := pendingGraphAuthorityGraph(t).Recordings[0].ProviderKey
+		for i, length := range []string{`,"length":123456`, `,"length":123457`} {
+			exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
+			var revision, current int64
+			const recordingRow = ` WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`
+			if err := db.NewRaw(`UPDATE provider_source_entity SET field_evidence=jsonb_set(field_evidence,
+				'{__direct_recording_lookup,fetch_order}','0'::jsonb)`+recordingRow+` RETURNING content_revision`,
+				source.ID, recording).Scan(ctx, &revision); err != nil {
+				t.Fatal(err)
+			}
+			before = publication()
+			refreshRecording(length)
+			if err := db.NewRaw(`SELECT content_revision FROM provider_source_entity`+recordingRow,
+				source.ID, recording).Scan(ctx, &current); err != nil || current != revision+int64(i) {
+				t.Fatalf("Recording revision after recovery = %d, want %d: %v", current, revision+int64(i), err)
+			}
+			recovered := schedule(true)
+			refreshRecording(length)
+			apply(recovered, before)
+			refreshRecording(length)
+			schedule(false)
+			if publication() != before {
+				t.Fatal("repeated Recording refresh changed CURRENT or manual source choices")
+			}
+		}
 		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
 		refreshBoundPublicationProvider(t, ctx, f, "Reserved secondary edition")
 		old := schedule(true)

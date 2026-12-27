@@ -4,11 +4,77 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
+
+// A missing pair has no track binding to follow. Start from the accepted
+// release edges and keep only automatic secondary editions with CURRENT gaps.
+func publishedDependencyEditions(ctx context.Context, tx bun.Tx, source ProviderSource, root ProviderSourceEntity) ([]catalogdb.MatchingRelease, error) {
+	var recording, artist string
+	if root.Kind == "recording" {
+		recording = root.ProviderKey
+	} else {
+		artist = root.ProviderKey
+	}
+	var keys []string
+	err := tx.NewRaw(`SELECT DISTINCT b.binding_provider_key FROM (`+publishedDependencyTracks+`) edge
+		JOIN provider_local_release b ON b.provider_id=edge.provider_id AND b.provider_release_id=edge.release_id
+		JOIN metadata_edition d ON d.release_id=b.local_release_id AND d.position_id IS NULL AND d.provider_id<>b.provider_id
+		JOIN release_track r ON r.release_id=d.release_id
+		JOIN track_publication t ON t.position_id=r.id
+		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
+		WHERE b.method='automatic' AND NOT EXISTS (SELECT FROM provider_local_track link
+			WHERE link.provider_id=b.provider_id AND link.local_track_id=r.track_id)
+		ORDER BY b.binding_provider_key`, source.ID, recording, artist != "", artist).Scan(ctx, &keys)
+	if err != nil {
+		return nil, err
+	}
+	var editions []catalogdb.MatchingRelease
+	for _, key := range keys {
+		snapshot, err := readCanonicalMatchingProjection(ctx, tx, source.Endpoint, source.ConfigurationIdentity, []string{key}, nil, false, false)
+		if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
+			// Retain the key so a repaired Recording can reopen this gap.
+			editions = append(editions, catalogdb.MatchingRelease{ProviderKey: key})
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		editions = append(editions, snapshot.Releases...)
+	}
+	return editions, nil
+}
+
+func refreshEditionPairs(ctx context.Context, tx bun.Tx, source ProviderSource, ticket ProviderRefreshTicket, editions []catalogdb.MatchingRelease) error {
+	for _, before := range editions {
+		snapshot, err := readCanonicalMatchingProjection(ctx, tx, source.Endpoint, source.ConfigurationIdentity, []string{before.ProviderKey}, nil, false, false)
+		if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		after := snapshot.Releases[0]
+		if before.ID != uuid.Nil && slices.EqualFunc(before.Tracks, after.Tracks, func(a, b catalogdb.MatchingReleaseTrack) bool {
+			return a.ID == b.ID && !matchingTrackInputsChanged(a, b)
+		}) {
+			continue
+		}
+		for _, ref := range snapshot.CanonicalDependencies.Entities {
+			if ref.Kind == "release" {
+				if err := requestPublishedEditionPairs(ctx, tx, after.ID, ticket, after.ProviderKey, ref.ContentRevision); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
 
 // One secondary edition per album and catalog. Only a change to that
 // edition can replace the event, independently of artist and search clocks.

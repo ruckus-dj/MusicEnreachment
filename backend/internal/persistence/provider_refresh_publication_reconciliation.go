@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -94,8 +96,8 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		if err != nil {
 			return nil, err
 		}
-		capture.current = make(map[uuid.UUID][]musicBrainzAlbumCurrent)
 	}
+	capture.current = make(map[uuid.UUID][]musicBrainzAlbumCurrent)
 	err = tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`,
 		appsettings.PublicationPathTemplateKey).Scan(ctx, &capture.template)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -145,7 +147,7 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 			reviewOnly = decodeStrictJSON(audioRaw, &audio) != nil
 			if !reviewOnly {
 				container, extension = audio.Facts.Container, strings.TrimPrefix(path.Ext(currentPath), ".")
-			} else if root.Kind != "release" || generation == uuid.Nil {
+			} else if generation == uuid.Nil {
 				continue
 			}
 		} else if len(inputsRaw) != 0 {
@@ -204,6 +206,9 @@ func captureMusicBrainzPublicationBefore(ctx context.Context, tx bun.Tx, ticket 
 		}
 		if provider == nil {
 			continue
+		}
+		if root.Kind != "release" && generation != uuid.Nil {
+			capture.current[releaseID] = append(capture.current[releaseID], musicBrainzAlbumCurrent{position, generation})
 		}
 		// An unreadable output format prevents a delta, but CURRENT still
 		// participates in the album decision through its original capture.
@@ -476,6 +481,41 @@ func musicBrainzProjectionDelta(source ProviderSource, template string, before m
 	return &delta, nil
 }
 
+// Compare the values used by matchingEdition and ScoreTrack after applying
+// position overrides. Tag-only changes still go through projection deltas.
+func matchingTrackInputsChanged(a, b catalogdb.MatchingReleaseTrack) bool {
+	type inputs struct {
+		title, credited, canonical string
+		length                     *int64
+	}
+	project := func(t catalogdb.MatchingReleaseTrack) inputs {
+		title := t.TrackTitle
+		if title == "" {
+			title = t.RecordingTitle
+		}
+		length := t.ReleaseLengthMS
+		if length == nil {
+			length = t.TrackLengthMS
+		}
+		if length == nil {
+			length = t.RecordingLengthMS
+		}
+		credits := t.ScoringCredits
+		if credits == nil {
+			names, join := t.RecordingArtists, ""
+			if t.TrackArtists != nil {
+				names, join = *t.TrackArtists, "; "
+			}
+			for _, name := range names {
+				credits = append(credits, domain.ArtistCredit{Name: name, JoinPhrase: join})
+			}
+		}
+		credited, canonical := matching.ArtistCandidates(credits)
+		return inputs{title, credited, canonical, length}
+	}
+	return !reflect.DeepEqual(project(a), project(b))
+}
+
 func (capture *musicBrainzPublicationCapture) albumReviewReason(releaseID uuid.UUID, updates map[uuid.UUID]*PublicationProviderTagContext, confirm func(uuid.UUID, uuid.UUID, *PublicationProviderTagContext) (bool, error)) (string, []uuid.UUID, error) {
 	// Each projection includes the same full tracklist, ordered by medium,
 	// position and ID. Check it once, even when only a sibling moved.
@@ -484,7 +524,7 @@ func (capture *musicBrainzPublicationCapture) albumReviewReason(releaseID uuid.U
 	for _, current := range capture.current[releaseID] {
 		before := capture.positions[current.position]
 		after, bound := updates[current.position]
-		if before.context == nil || before.context.Release.ProviderKey != capture.root.ProviderKey {
+		if before.context == nil || (capture.root.Kind == "release" && before.context.Release.ProviderKey != capture.root.ProviderKey) {
 			ids = append(ids, current.position)
 			continue
 		}
@@ -493,7 +533,9 @@ func (capture *musicBrainzPublicationCapture) albumReviewReason(releaseID uuid.U
 			ids = append(ids, current.position)
 			continue
 		}
-		if !compared {
+		if capture.root.Kind != "release" {
+			changed = matchingTrackInputsChanged(before.context.Position, after.Position)
+		} else if !compared {
 			changed = !slices.EqualFunc(before.context.Release.Tracks, after.Release.Tracks, func(a, b catalogdb.MatchingReleaseTrack) bool {
 				return a.ID == b.ID && a.Medium == b.Medium && a.Position == b.Position && a.RecordingProviderKey == b.RecordingProviderKey
 			})
@@ -643,6 +685,16 @@ func sameMusicBrainzDeltaAuthority(delta PublicationMusicBrainzDelta, source uui
 		delta.ConfigurationIdentity == configuration && delta.ReleaseKey == release && delta.TrackKey == track
 }
 
+const publishedDependencyTracks = `SELECT edge.provider_id,edge.release_id,edge.track_id
+	FROM provider_source_release_track edge
+	JOIN provider_recording r ON r.provider_id=edge.provider_id AND r.id=edge.recording_id
+	WHERE edge.provider_source_id=? AND edge.present AND (r.provider_key=ANY(ARRAY[?]::text[]) OR (? AND EXISTS (
+		SELECT FROM provider_source_entity e
+		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(e.fields->'artist-credit')='array'
+			THEN e.fields->'artist-credit' ELSE '[]'::jsonb END) credit
+		WHERE e.provider_source_id=edge.provider_source_id AND e.entity_kind='recording'
+		AND e.provider_key=r.provider_key AND lower(credit#>>'{artist,id}')=ANY(ARRAY[?]::text[]))))`
+
 func providerRefreshPotentialPublicationPositions(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, accepted acceptedProviderSourceChanges) (uuid.UUID, []uuid.UUID, error) {
 	releaseKeys := providerChangeKeys(accepted.ReleaseKeys)
 	recordingKeys := providerChangeKeys(accepted.RecordingKeys)
@@ -661,6 +713,12 @@ func providerRefreshPotentialPublicationPositions(ctx context.Context, tx bun.Tx
 		query string
 		args  []any
 	}{
+		{
+			query: `SELECT DISTINCT position.id FROM (` + publishedDependencyTracks + `) edge
+				JOIN provider_local_track link ON link.provider_id=edge.provider_id AND link.provider_track_id=edge.track_id
+				JOIN release_track position ON position.track_id=link.local_track_id`,
+			args: []any{ticket.ProviderSourceID, bun.List(recordingKeys), len(artistKeys) != 0, bun.List(artistKeys)},
+		},
 		{
 			query: `SELECT DISTINCT position.id FROM provider_release release
 				JOIN provider_local_release binding ON binding.provider_id=release.provider_id AND binding.provider_release_id=release.id
@@ -727,7 +785,7 @@ func providerRefreshPotentialPublicationPositions(ctx context.Context, tx bun.Tx
 			args: []any{ticket.ProviderSourceID, ticket.ProviderID, bun.List(artistKeys)},
 		},
 	}
-	inputs := [][]string{releaseKeys, trackReleaseKeys, recordingKeys, artistKeys, artistKeys, artistKeys}
+	inputs := [][]string{slices.Concat(recordingKeys, artistKeys), releaseKeys, trackReleaseKeys, recordingKeys, artistKeys, artistKeys, artistKeys}
 	for i, query := range queries {
 		if len(inputs[i]) == 0 {
 			continue

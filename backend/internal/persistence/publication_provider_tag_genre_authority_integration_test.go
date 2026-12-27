@@ -248,6 +248,20 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 	if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL("artist", 1), fixture.source.ProviderID, artist.ID, owner); err != nil {
 		t.Fatal(err)
 	}
+	// Changing the recording credit also requires confirmation against CURRENT.
+	if _, err := db.ExecContext(ctx, `INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+		SELECT ?,?,source_sha256,'{"ARTIST":["B"]}','{}',now() FROM track_publication WHERE position_id=?`,
+		uuid.New(), uuid.New(), fixture.position); err != nil {
+		t.Fatal(err)
+	}
+	scored := 0
+	fixture.cache.SetPublicationMatchingScorer(func(_ IncomingGroupingCapture, provider PublicationProviderTagContext) (*float64, error) {
+		scored++
+		if credits := provider.Position.ScoringCredits; len(credits) != 1 || credits[0].DisplayName() != "B" {
+			t.Fatalf("refreshed recording credits = %+v", credits)
+		}
+		return new(1.0), nil
+	})
 	recording := pendingGraphAuthorityGraph(t).Recordings[0]
 	raw = json.RawMessage(`{"id":"` + recording.ProviderKey + `","title":"Recording","artist-credit":[{"name":"B","artist":{"id":"` + key + `","name":"B"}}],"releases":[]}`)
 	recording.Title, recording.RawSource = "Recording", raw
@@ -255,6 +269,9 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 		Kind: "recording", ProviderKey: recording.ProviderKey, Name: "Recording", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
 		FieldEvidence: map[string]catalogdb.FieldEvidence{DirectRecordingLookupEvidence: {Authority: 3}, "artist-credit": {Authority: 3}},
 	}}})
+	if scored != 1 {
+		t.Fatalf("recording comparisons = %d", scored)
+	}
 	// The refresh must use B's existing edit while computing the persisted delta.
 	var genre string
 	if err := db.NewRaw(`SELECT provider_delta->'after_tags'->'GENRE'->>0 FROM publication_reconciliation_dirty_scope

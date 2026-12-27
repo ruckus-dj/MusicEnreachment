@@ -113,13 +113,23 @@ func TestCanonicalMatchingTrackEmbeddedCreditDoesNotUseGlobalArtist(t *testing.T
 
 func TestCanonicalMatchingRecordingArtistKeys(t *testing.T) {
 	id := "10000000-0000-4000-8000-000000000001"
-	fields := json.RawMessage(`{"artist-credit":[{"name":"Override","artist":{"id":"ignored"}},{"artist":{"id":"` + id + `"}}]}`)
-	if got := canonicalMatchingRecordingArtistKeys(fields); !reflect.DeepEqual(got, []string{id}) {
+	alias := "10000000-0000-4000-8000-000000000002"
+	embedded := "10000000-0000-4000-8000-000000000003"
+	fields := json.RawMessage(`{"artist-credit":[{"name":"Override","artist":{"id":"ignored","name":"Embedded"}},
+		{"artist":{"id":"` + id + `"}},{"name":"Alias","artist":{"id":"` + alias + `"}},
+		{"artist":{"id":"` + embedded + `","name":"Embedded only"}}]}`)
+	if got := canonicalMatchingRecordingArtistKeys(fields); !reflect.DeepEqual(got, []string{id, alias, embedded}) {
 		t.Fatalf("artist dependencies = %v", got)
 	}
-	names := map[string]string{id: "Canonical", "ignored": "Other"}
+	names := map[string]string{id: "Canonical", alias: "Original", embedded: "Display", "ignored": "Other"}
+	object, _ := matchingRawObject(fields)
+	credits := matchingScoringCredits(object["artist-credit"], names)
+	if len(credits) != 4 || credits[0].EmbeddedName != "Embedded" || credits[3].EmbeddedName != "Embedded only" ||
+		credits[2].DisplayName() != "Alias" || credits[2].EmbeddedName != "Original" {
+		t.Fatalf("scoring credits = %+v", credits)
+	}
 	got, present := matchingRecordingArtistNames(fields, names)
-	if !present || !reflect.DeepEqual(got, []string{"Override", "Canonical"}) {
+	if !present || !reflect.DeepEqual(got, []string{"Override", "Canonical", "Alias", "Display"}) {
 		t.Fatalf("recording artists = %v, present=%t", got, present)
 	}
 	for _, raw := range []string{`null`, `[]`, `[{"artist":{"id":"unknown"}}]`, `{}`} {

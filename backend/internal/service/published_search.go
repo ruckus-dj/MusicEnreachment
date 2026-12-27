@@ -12,8 +12,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// SearchPublishedAlbum only discovers secondary bindings. In particular it
-// cannot apply an incoming decision or replace the published edition.
+// SearchPublishedAlbum dispatches catalog discovery and pair updates for CURRENT.
+// Binding admission owns the coverage check and any change of catalog.
 func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, args persistence.PublishedSearchArgs, local *MatchingLocalCatalogSnapshotService) error {
 	if args.EditionEvent != uuid.Nil {
 		return publishedSearchError(fetch.cache.ReviewPublishedEditionPairs(ctx, args, fetch.now().UTC(), scorePublishedChanges))
