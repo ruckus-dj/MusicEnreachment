@@ -5,6 +5,7 @@ package settings_test
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
+
+func TestMain(m *testing.M) {
+	os.Exit(testpostgres.Run(m))
+}
 
 func TestMusicBrainzCredentialsRotationAndTargetBinding(t *testing.T) {
 	ctx := context.Background()
