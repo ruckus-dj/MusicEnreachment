@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,7 @@ import (
 
 type catalogConfirmFake struct {
 	CatalogSettingsRepository
+	update    catalogPoliciesUpdate
 	calls     int
 	requestID uuid.UUID
 	token     string
@@ -28,15 +30,53 @@ func (fake *catalogConfirmFake) ConfirmCatalogPriorities(_ context.Context, requ
 	return persistence.CatalogPriorityConfirmation{Applied: 2}, fake.err
 }
 
-func TestConfirmCatalogPrioritiesHTTP(t *testing.T) {
+func (fake *catalogConfirmFake) UpdateCatalogPolicies(_ context.Context, expected []persistence.CatalogPolicy, desired []persistence.CatalogPreference) error {
+	fake.update = catalogPoliciesUpdate{Expected: expected, Desired: desired}
+	return fake.err
+}
+
+func catalogSettingsHandler(t *testing.T, fake *catalogConfirmFake) http.Handler {
+	t.Helper()
 	store := apiSettingsStore{}
 	registry := settings.New(store, nil)
 	if err := registry.CompleteSetup(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	setup := service.NewSetup(&store, registry, settings.PlatformState{Platform: settings.Platform{GOOS: "linux", GOARCH: "amd64"}}, nil, nil)
+	return HandlerWithDependencies(Dependencies{Setup: setup, CatalogSettings: fake})
+}
+
+func TestUpdateCatalogPoliciesHTTP(t *testing.T) {
 	fake := &catalogConfirmFake{}
-	handler := HandlerWithDependencies(Dependencies{Setup: setup, CatalogSettings: fake})
+	handler := catalogSettingsHandler(t, fake)
+	const body = `{"expected":[{"code":"musicbrainz","priority":10,"enabled":true},{"code":"local","priority":20,"enabled":false}],
+		"desired":[{"code":"local","enabled":false},{"code":"musicbrainz","enabled":true}]}`
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{nil, http.StatusNoContent},
+		{persistence.ErrCatalogPolicyConflict, http.StatusConflict},
+		{persistence.ErrCatalogPolicyInvalid, http.StatusBadRequest},
+	} {
+		fake.err = tc.err
+		response := libraryPublicationRequest(t, handler, http.MethodPut, "/settings/catalogs", body)
+		if response.Code != tc.want {
+			t.Fatalf("update %v: status=%d body=%s", tc.err, response.Code, response.Body)
+		}
+	}
+	if !slices.Equal(fake.update.Expected, []persistence.CatalogPolicy{
+		{Code: "musicbrainz", Priority: 10, Enabled: true}, {Code: "local", Priority: 20},
+	}) || !slices.Equal(fake.update.Desired, []persistence.CatalogPreference{
+		{Code: "local"}, {Code: "musicbrainz", Enabled: true},
+	}) {
+		t.Fatalf("unexpected policy update: %+v", fake.update)
+	}
+}
+
+func TestConfirmCatalogPrioritiesHTTP(t *testing.T) {
+	fake := &catalogConfirmFake{}
+	handler := catalogSettingsHandler(t, fake)
 	const path = "/settings/catalogs/confirm"
 	id := uuid.New()
 	token := strings.Repeat("a", 64)

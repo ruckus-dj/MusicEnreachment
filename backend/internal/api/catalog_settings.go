@@ -18,6 +18,7 @@ type CatalogSettingsRepository interface {
 	PreviewCatalogPriorities(context.Context) (persistence.CatalogPriorityPreview, error)
 	ConfirmCatalogPriorities(context.Context, uuid.UUID, string) (persistence.CatalogPriorityConfirmation, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
+	UpdateCatalogPolicies(context.Context, []persistence.CatalogPolicy, []persistence.CatalogPreference) error
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
 	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
 	SetMetadataEdition(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
@@ -39,6 +40,11 @@ type catalogConfirmInput struct {
 
 type catalogConfirmOutput struct {
 	Body persistence.CatalogPriorityConfirmation
+}
+
+type catalogPoliciesUpdate struct {
+	Expected []persistence.CatalogPolicy     `json:"expected" minItems:"2" maxItems:"2"`
+	Desired  []persistence.CatalogPreference `json:"desired" minItems:"2" maxItems:"2"`
 }
 
 type CatalogTarget struct {
@@ -202,6 +208,25 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 			return nil, huma.Error500InternalServerError("failed to confirm catalog priorities")
 		}
 		return &catalogConfirmOutput{Body: result}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "update-catalog-policies", Method: http.MethodPut, Path: policies,
+		Summary: "Reorder catalogs or toggle one catalog for new decisions", Tags: []string{"Settings"}, DefaultStatus: http.StatusNoContent,
+		Errors: []int{http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable},
+	}, func(ctx context.Context, input *struct{ Body catalogPoliciesUpdate }) (*struct{}, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		err := store.UpdateCatalogPolicies(ctx, input.Body.Expected, input.Body.Desired)
+		switch {
+		case errors.Is(err, persistence.ErrCatalogPolicyInvalid):
+			return nil, huma.Error400BadRequest("invalid catalog policy change")
+		case errors.Is(err, persistence.ErrCatalogPolicyConflict):
+			return nil, huma.Error409Conflict("catalog policies changed")
+		case err != nil:
+			return nil, huma.Error500InternalServerError("failed to save catalog policies")
+		}
+		return nil, nil
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "update-catalog-policy", Method: http.MethodPut, Path: policies + "/{code}",

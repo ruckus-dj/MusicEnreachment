@@ -32,6 +32,7 @@ import type {
   BrowseServerDirectoriesParams,
   CatalogBody,
   CatalogConfirmInputBody,
+  CatalogPoliciesUpdate,
   CatalogPolicy,
   CatalogPolicyUpdate,
   CatalogPriorityConfirmation,
@@ -14288,6 +14289,140 @@ export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatal
 
 
 
+
+export type updateCatalogPoliciesResponse204 = {
+  data: void
+  status: 204
+}
+
+export type updateCatalogPoliciesResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type updateCatalogPoliciesResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type updateCatalogPoliciesResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type updateCatalogPoliciesResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type updateCatalogPoliciesResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type updateCatalogPoliciesResponseSuccess = (updateCatalogPoliciesResponse204) & {
+  headers: Headers;
+};
+export type updateCatalogPoliciesResponseError = (updateCatalogPoliciesResponse400 | updateCatalogPoliciesResponse409 | updateCatalogPoliciesResponse422 | updateCatalogPoliciesResponse500 | updateCatalogPoliciesResponse503) & {
+  headers: Headers;
+};
+
+export type updateCatalogPoliciesResponse = (updateCatalogPoliciesResponseSuccess | updateCatalogPoliciesResponseError)
+
+export const getUpdateCatalogPoliciesUrl = () => {
+
+
+
+
+  return `/api/settings/catalogs`
+}
+
+/**
+ * @summary Reorder catalogs or toggle one catalog for new decisions
+ */
+export const updateCatalogPolicies = async (catalogPoliciesUpdate: NonReadonly<CatalogPoliciesUpdate>, options?: RequestInit): Promise<updateCatalogPoliciesResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUpdateCatalogPoliciesUrl(),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogPoliciesUpdate)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updateCatalogPoliciesResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as updateCatalogPoliciesResponse
+}
+
+
+
+
+
+export const getUpdateCatalogPoliciesMutationKey = () => ['updateCatalogPolicies'] as const;
+
+export const getUpdateCatalogPoliciesMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicies>>, TError,UpdateCatalogPoliciesMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicies>>, TError,UpdateCatalogPoliciesMutationVariables, TContext> => {
+
+const mutationKey = getUpdateCatalogPoliciesMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateCatalogPolicies>>, UpdateCatalogPoliciesMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  updateCatalogPolicies(data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateCatalogPoliciesMutationResult = NonNullable<Awaited<ReturnType<typeof updateCatalogPolicies>>>
+    export type UpdateCatalogPoliciesMutationBody = NonReadonly<CatalogPoliciesUpdate>
+    export type UpdateCatalogPoliciesMutationError = ErrorModel
+    export type UpdateCatalogPoliciesMutationVariables = {data: NonReadonly<CatalogPoliciesUpdate>}
+
+    /**
+ * @summary Reorder catalogs or toggle one catalog for new decisions
+ */
+export const useUpdateCatalogPolicies = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogPolicies>>, TError,UpdateCatalogPoliciesMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateCatalogPolicies>>,
+        TError,
+        UpdateCatalogPoliciesMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateCatalogPoliciesMutationOptions(options), queryClient);
+    }
 
 export type confirmCatalogPrioritiesResponse200 = {
   data: CatalogPriorityConfirmation

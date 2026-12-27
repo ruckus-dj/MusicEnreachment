@@ -10,14 +10,25 @@ export type ProviderCategory = "catalogs" | "lyrics" | "covers" | "portraits";
 export type LyricsMode = "any" | "synced" | "plain";
 export type PriorityRow = {
   id: string;
-  current: EditionInfo;
+  current?: EditionInfo;
   proposed?: EditionInfo;
   coverage?: { covered: number; total: number };
-  reason: "fixed" | "partial" | "same" | "change" | "unavailable";
+  reason: "fixed" | "partial" | "same" | "change" | "unavailable" | "review";
   pinned: number;
 };
 type Candidate = { name: string; album: number; accepted: number };
 export type ProviderOrderModel = {
+  busy?: boolean;
+  error?:
+    | "load"
+    | "save"
+    | "unconfirmed"
+    | "changed"
+    | "preview"
+    | "busy"
+    | "unknown"
+    | "conflict";
+  retry?: () => void;
   example?: {
     threshold: number;
     candidates: Candidate[];
@@ -33,8 +44,8 @@ export type ProviderOrderModel = {
       move: (target: number) => void;
     }[];
   }[];
-  lyricsMode: LyricsMode;
-  setLyricsMode: (value: LyricsMode) => void;
+  lyricsMode?: LyricsMode;
+  setLyricsMode?: (value: LyricsMode) => void;
   library?: {
     preview?: { rows: PriorityRow[]; stale: boolean };
     applied?: number;
@@ -48,14 +59,17 @@ const help = "text-xs text-[var(--muted)]";
 function ProviderList({
   locale,
   providers,
+  busy,
 }: {
   locale: Locale;
   providers: ProviderOrderModel["groups"][number]["providers"];
+  busy: boolean;
 }) {
   const order = useReorder(
     locale,
     providers.map((p) => p.name),
     (from, to) => providers[from].move(to),
+    busy,
   );
   return (
     <ol className="m-0 list-none divide-y divide-[var(--line)] p-0">
@@ -73,6 +87,7 @@ function ProviderList({
                 : provider.name + " is enabled"
             }
             isSelected={provider.enabled}
+            isDisabled={busy}
             onChange={provider.toggle}
           />
         </li>
@@ -104,25 +119,55 @@ export function ProviderOrder({
       };
   const reasons = ru
     ? {
-        fixed: "Издание закреплено",
+        fixed: "Издание останется без изменений",
+        review: "Нужен ручной разбор",
         partial: "Новое издание не покрывает все опубликованные позиции",
         same: "Источник уже выбран",
         change: "Сменится источник",
         unavailable: "Нет доступных изданий",
       }
     : {
-        fixed: "Edition pinned",
+        fixed: "Edition will stay unchanged",
+        review: "Manual review required",
         partial: "The new edition lacks published positions",
         same: "Source already selected",
         change: "Source will change",
         unavailable: "No available editions",
       };
-  const { library, example } = model;
+  const errors = ru
+    ? {
+        load: "Не удалось загрузить порядок поиска.",
+        save: "Не удалось сохранить порядок поиска.",
+        unconfirmed:
+          "Сохранение не подтверждено. Проверьте перечитанные настройки каталогов.",
+        changed:
+          "Настройки каталогов изменились. Проверьте текущий порядок и повторите действие.",
+        preview: "Не удалось рассчитать предпросмотр. Повторите расчёт.",
+        busy: "Сервис временно занят. Попробуйте применить изменения ещё раз.",
+        unknown:
+          "Неизвестно, применены ли изменения. Повторите подтверждение. Закрытие предпросмотра не отменит уже внесённые изменения.",
+        conflict: "Данные изменились. Обновите страницу или предпросмотр.",
+      }
+    : {
+        load: "Could not load the search order.",
+        save: "Could not save the search order.",
+        unconfirmed: "Save not confirmed. Check the reloaded catalog settings.",
+        changed:
+          "Catalog settings changed. Check the current order and try again.",
+        preview: "Could not calculate the preview. Try again.",
+        busy: "The service is temporarily busy. Try applying the changes again.",
+        unknown:
+          "It’s unclear whether the changes were applied. Retry confirmation. Closing the preview won’t undo changes already made.",
+        conflict: "Data changed. Reload the page or refresh the preview.",
+      };
+  const { library, example, busy = false, error, retry, setLyricsMode } = model;
+  const unknown = error === "unknown";
   const percent = new Intl.NumberFormat(locale, {
     style: "percent",
     maximumFractionDigits: 2,
   });
   const preview = library?.preview;
+  const stale = preview?.stale || error === "conflict";
   const changes = preview?.rows.filter((row) => row.reason === "change").length;
   return (
     <section className="grid min-w-0 gap-4 border-t border-[var(--line)] pt-4">
@@ -134,6 +179,18 @@ export function ProviderOrder({
           ? "Перетащите провайдера за рукоятку или выберите номер. Первым используется подходящий включённый провайдер с наименьшим номером. Отключение останавливает запросы и фоновые обновления. Данные и связи сохраняются."
           : "Drag a provider by its grip or choose a position. The first eligible enabled provider takes priority. Disabling stops requests and background updates. Saved data and links remain available."}
       </p>
+      {error && (
+        <div className="grid justify-items-start gap-2">
+          <p role="alert" className="text-[var(--error)]">
+            {errors[error]}
+          </p>
+          {error === "load" && retry && (
+            <AppButton isDisabled={busy} onPress={retry}>
+              {ru ? "Повторить загрузку" : "Retry loading"}
+            </AppButton>
+          )}
+        </div>
+      )}
       <div className="grid gap-3 lg:grid-cols-2">
         {model.groups.map(({ category, providers }) => (
           <section
@@ -142,20 +199,21 @@ export function ProviderOrder({
             className="min-w-0 rounded-lg border border-[var(--line)] p-3"
           >
             <h4 className="mb-2 font-semibold">{labels[category]}</h4>
-            <ProviderList locale={locale} providers={providers} />
+            <ProviderList locale={locale} providers={providers} busy={busy} />
             {!providers.some((p) => p.enabled) && (
               <p className={help}>
                 {ru ? "Поиск отключён" : "Search disabled"}
               </p>
             )}
-            {category === "lyrics" && (
+            {category === "lyrics" && model.lyricsMode && setLyricsMode && (
               <label className="mt-2 grid gap-1">
                 {ru ? "Тип текста" : "Lyrics type"}
                 <select
                   className="min-h-9 w-full rounded-lg border border-[var(--control)] bg-[var(--surface)] px-2"
                   value={model.lyricsMode}
+                  disabled={busy}
                   onChange={(event) =>
-                    model.setLyricsMode(event.target.value as LyricsMode)
+                    setLyricsMode(event.target.value as LyricsMode)
                   }
                 >
                   <option value="any">
@@ -247,7 +305,13 @@ export function ProviderOrder({
                       <p className={help}>
                         {ru ? "Текущее издание" : "Current edition"}
                       </p>
-                      <EditionCard edition={row.current} locale={locale} />
+                      {row.current ? (
+                        <EditionCard edition={row.current} locale={locale} />
+                      ) : (
+                        <p>
+                          {ru ? "Нет текущего издания" : "No current edition"}
+                        </p>
+                      )}
                     </div>
                     {row.proposed && (
                       <div className="min-w-0">
@@ -275,7 +339,7 @@ export function ProviderOrder({
                   </div>
                 </div>
               ))}
-              {preview.stale && (
+              {preview.stale && error !== "conflict" && (
                 <p role="alert" className="text-[var(--error)]">
                   {ru
                     ? "Данные изменились. Обновите предпросмотр."
@@ -285,9 +349,10 @@ export function ProviderOrder({
             </div>
           )}
           <div className="flex flex-wrap gap-2">
-            {(!preview || preview.stale) && (
+            {(!preview || stale || error === "preview") && (
               <AppButton
                 className="whitespace-normal"
+                isDisabled={busy}
                 onPress={library.calculate}
               >
                 {preview
@@ -303,13 +368,23 @@ export function ProviderOrder({
               <>
                 <AppButton
                   variant="primary"
-                  isDisabled={preview.stale || !changes}
+                  isDisabled={busy || stale || !changes || error === "preview"}
                   onPress={library.apply}
                 >
-                  {ru ? "Применить" : "Apply"} · {changes}
+                  {unknown
+                    ? ru
+                      ? "Повторить подтверждение"
+                      : "Retry confirmation"
+                    : `${ru ? "Применить" : "Apply"} · ${changes}`}
                 </AppButton>
-                <AppButton onPress={library.cancel}>
-                  {ru ? "Отмена" : "Cancel"}
+                <AppButton isDisabled={busy} onPress={library.cancel}>
+                  {unknown
+                    ? ru
+                      ? "Закрыть предпросмотр"
+                      : "Close preview"
+                    : ru
+                      ? "Отмена"
+                      : "Cancel"}
                 </AppButton>
               </>
             )}

@@ -142,6 +142,19 @@ export interface CatalogConfirmInputBody {
   token: string;
 }
 
+export type CatalogPreferenceCode = typeof CatalogPreferenceCode[keyof typeof CatalogPreferenceCode];
+
+
+export const CatalogPreferenceCode = {
+  musicbrainz: 'musicbrainz',
+  local: 'local',
+} as const;
+
+export interface CatalogPreference {
+  code: CatalogPreferenceCode;
+  enabled: boolean;
+}
+
 export type CatalogPolicyCode = typeof CatalogPolicyCode[keyof typeof CatalogPolicyCode];
 
 
@@ -154,6 +167,23 @@ export interface CatalogPolicy {
   code: CatalogPolicyCode;
   enabled: boolean;
   priority: number;
+}
+
+export interface CatalogPoliciesUpdate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /**
+     * @minItems 2
+     * @maxItems 2
+     * @nullable
+     */
+  desired: CatalogPreference[] | null;
+  /**
+     * @minItems 2
+     * @maxItems 2
+     * @nullable
+     */
+  expected: CatalogPolicy[] | null;
 }
 
 export interface CatalogPolicyUpdate {

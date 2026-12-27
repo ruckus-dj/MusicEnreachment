@@ -48,6 +48,12 @@ const defaultSettings: SetupStateBody = {
 };
 
 const defaultHandlers = [
+  http.get("/api/settings/catalogs", () =>
+    HttpResponse.json([
+      { code: "musicbrainz", priority: 10, enabled: true },
+      { code: "local", priority: 20, enabled: true },
+    ]),
+  ),
   // Library surfaces resolve the accepted MusicBrainz website base lazily.
   http.get("/api/settings", () => HttpResponse.json(defaultSettings)),
   http.get("/api/settings/catalogs/search-intervals", () =>

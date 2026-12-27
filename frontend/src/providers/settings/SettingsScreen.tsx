@@ -96,6 +96,7 @@ import {
   settingsDraftIsDirty,
   writeSettingsDraft,
 } from "./settingsDraft";
+import { useCatalogPriorities } from "./useCatalogPriorities";
 import { useSettingsToolOperations } from "./useSettingsToolOperations";
 
 const catalogCheckedKey = "melotrove.catalog-checked-at";
@@ -941,6 +942,7 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
   const installStartRevision = useRef(0);
   const moveStartRevision = useRef(0);
   const effectiveBusy = busy || generalPendingCount > 0;
+  const order = useCatalogPriorities(Boolean(state), effectiveBusy);
   const isEffectivelyBusy = () => busy || generalPending.current > 0;
 
   const invalidateMovePlan = useCallback(() => {
@@ -4062,6 +4064,7 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                               })
                             : [],
                         },
+                  order,
                   acoustID: {
                     hasKey: state.settings.has_acoustid_application_key,
                   },

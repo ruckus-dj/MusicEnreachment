@@ -26,8 +26,12 @@ func CheckCatalogEnabled(ctx context.Context, db bun.IDB, code string) error {
 // SetCatalogPolicy only affects new decisions. Lower numbers rank first,
 // with MusicBrainz before Local on a tie.
 func (repository *SetupManagerRepository) SetCatalogPolicy(ctx context.Context, code string, priority int, enabled bool) error {
-	_, err := repository.db.ExecContext(ctx, `INSERT INTO catalog_policy(code,priority,enabled) VALUES (?,?,?)
-		ON CONFLICT (code) DO UPDATE SET priority=excluded.priority, enabled=excluded.enabled`, code, priority, enabled)
+	return setCatalogPolicy(ctx, repository.db, CatalogPolicy{Code: code, Priority: priority, Enabled: enabled})
+}
+
+func setCatalogPolicy(ctx context.Context, db bun.IDB, policy CatalogPolicy) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO catalog_policy(code,priority,enabled) VALUES (?,?,?)
+		ON CONFLICT (code) DO UPDATE SET priority=excluded.priority, enabled=excluded.enabled`, policy.Code, policy.Priority, policy.Enabled)
 	if err != nil {
 		return fmt.Errorf("set catalog policy: %w", err)
 	}

@@ -4,6 +4,7 @@ import {
   MusicBrainzBasicAuthFields,
   type MusicBrainzBasicAuthProps,
 } from "../setup/MusicBrainzBasicAuthFields";
+import { ProviderOrder, type ProviderOrderModel } from "./ProviderOrder";
 import { SettingsHelpDetails } from "./SettingsHelpDetails";
 
 const english = {
@@ -149,6 +150,7 @@ export interface SettingsProvidersSnapshot {
     }[];
   };
   busy: boolean;
+  order?: ProviderOrderModel;
   acoustID: {
     /** Write-only draft. A saved key is never read back into this value. */
     applicationKey: string;
@@ -255,7 +257,7 @@ export function SettingsProvidersSection({
 }: SettingsProvidersSectionProps) {
   const copy = messages[locale];
   const errors = snapshot.errors;
-  const { acoustID, musicBrainz, lrclib } = snapshot;
+  const { order, acoustID, musicBrainz, lrclib } = snapshot;
   return (
     <section
       aria-labelledby="settings-providers-title"
@@ -272,6 +274,8 @@ export function SettingsProvidersSection({
           <p>{copy.autosaveDetails}</p>
         </SettingsHelpDetails>
       </div>
+
+      {order && <ProviderOrder locale={locale} model={order} />}
 
       <section
         aria-labelledby="settings-acoustid-title"
