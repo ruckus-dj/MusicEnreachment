@@ -153,7 +153,7 @@ func TestRegisteredPublicationWorkspaceCleanupBoundsDirectoryEnumeration(t *test
 }
 
 func TestRegisteredPublicationWorkspaceCleanupRechecksAfterIntent(t *testing.T) {
-	t.Parallel()
+	// A concurrent fork can retain the writer until exec after our Close.
 	journal := newWorkspaceCleanupJournal(t, persistence.PublicationWorkspaceOrdinary, true)
 	journal.afterStep = func(step string) error {
 		if step == "after_payload_intent" {
@@ -163,15 +163,22 @@ func TestRegisteredPublicationWorkspaceCleanupRechecksAfterIntent(t *testing.T) 
 		}
 		return nil
 	}
-	for range 2 {
+	for pass := 1; pass <= 2; pass++ {
 		err := journal.run(sourcefs.NewOutputOpener())
-		if err == nil || publicationWorkspaceCleanupReason(err) != "unknown_contents" || journal.retired ||
-			journal.row.Phase != persistence.PublicationWorkspaceCleanupPhasePayloadUnlink {
-			t.Fatalf("intent authorized removing a changed payload: %v", err)
+		if reason := publicationWorkspaceCleanupReason(err); err == nil || reason != "unknown_contents" {
+			t.Errorf("pass %d: want unknown_contents, got %q (%v)", pass, reason, err)
 		}
-		assertWorkspaceCleanupName(t, journal.mark, true)
+		if journal.retired {
+			t.Errorf("pass %d: workspace unexpectedly retired", pass)
+		}
+		if journal.row.Phase != persistence.PublicationWorkspaceCleanupPhasePayloadUnlink {
+			t.Errorf("pass %d: want PayloadUnlink, got %v", pass, journal.row.Phase)
+		}
+		if _, err := os.Lstat(journal.mark); err != nil {
+			t.Errorf("pass %d: marker not preserved: %v", pass, err)
+		}
 		if contents, err := os.ReadFile(journal.payload); err != nil || string(contents) != "WXYZ" {
-			t.Fatalf("replacement payload not preserved: %q, %v", contents, err)
+			t.Errorf("pass %d: want payload WXYZ, got %q (%v)", pass, contents, err)
 		}
 	}
 }
