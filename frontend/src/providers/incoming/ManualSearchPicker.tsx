@@ -251,7 +251,7 @@ export function useManualSearchPicker({
         : resultQuery.error.message;
     errors.push({
       id: "results",
-      onRetry: editions ? () => void resultQuery.refetch() : undefined,
+      onRetry: () => void resultQuery.refetch(),
       message: editions ? `${musicBrainzSearch.name} · ${message}` : message,
     });
   }
@@ -457,7 +457,9 @@ export function useManualSearchPicker({
       return;
     }
 
-    const previous = operation?.state === "failed" ? undefined : state.body;
+    // Only an unacknowledged POST can reuse its key. Accepted pages are
+    // reread by operation ID, even when reading the result failed.
+    const previous = state.operationId ? undefined : state.body;
     const requestId =
       previous &&
       previous.query === submittedQuery &&
