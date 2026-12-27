@@ -87,6 +87,10 @@ func (repository *SetupManagerRepository) retryMatchingArtistHeaders(ctx context
 	if err := json.Unmarshal(output["lookups"], &lookups); err != nil {
 		return fmt.Errorf("retry matching release headers: decode lookups: %w", err)
 	}
+	opts, err := scheduledMusicBrainzOpts(ctx, tx, runID, nil)
+	if err != nil {
+		return err
+	}
 	replaced := make([]uuid.UUID, 0, len(failed))
 	for _, prior := range failed {
 		if !validCanonicalID(prior.ReleaseID) || prior.CacheKey != "release-lookup:"+prior.ReleaseID {
@@ -102,7 +106,7 @@ func (repository *SetupManagerRepository) retryMatchingArtistHeaders(ctx context
 			ProviderSourceID:              &prior.SourceID,
 			ProviderConfigurationIdentity: &prior.Configuration, ProviderCacheKey: &prior.CacheKey,
 		}
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, matchingHeaderRetryArgs{OperationID: id}, nil); err != nil {
+		if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, matchingHeaderRetryArgs{OperationID: id}, opts); err != nil {
 			return fmt.Errorf("retry matching release headers: enqueue exact lookup: %w", err)
 		}
 		if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,

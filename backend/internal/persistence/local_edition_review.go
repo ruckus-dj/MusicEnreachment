@@ -22,6 +22,7 @@ type LocalEditionChanges struct {
 	Ordinary      *LocalCatalogResult
 	Layouts       catalogdb.MatchingLocalSelectionSnapshot
 	IDs           []uuid.UUID
+	scheduled     uuid.UUID
 	settled       bool
 	pending       string
 	previous      string
@@ -31,12 +32,17 @@ type LocalEditionChanges struct {
 func (repository *IncomingMatchCandidateRepository) ReadLocalEditionChanges(ctx context.Context, groupID uuid.UUID, generation int64, settled bool) (*LocalEditionChanges, error) {
 	batch := &LocalEditionChanges{settled: settled}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		err := tx.NewRaw(`SELECT pending_local_editions::text, COALESCE(local_catalog_result::text,'null'), current_run_id
-			FROM incoming_matching_generation
-			WHERE group_id=? AND requested_generation=? AND (requested_generation=reconciled_generation)=?
-			AND pending_local_editions<>'{}'::jsonb
-			AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text`,
-			groupID, generation, settled).Scan(ctx, &batch.pending, &batch.previous, &batch.runID)
+		// A full scheduled search also evaluates outstanding Local edits.
+		// Neither obligation may wait for the other catalog to run first.
+		err := tx.NewRaw(`SELECT m.pending_local_editions::text, COALESCE(m.local_catalog_result::text,'null'), m.current_run_id,
+				COALESCE(s.delivery_id,?::uuid)
+			FROM incoming_matching_generation m
+			LEFT JOIN catalog_search_schedule s ON ? AND s.group_id=m.group_id AND s.code='local'
+				AND s.generation=m.requested_generation AND s.retry_after>now()
+			WHERE m.group_id=? AND m.requested_generation=? AND (m.requested_generation=m.reconciled_generation)=?
+			AND (m.pending_local_editions<>'{}'::jsonb OR s.delivery_id IS NOT NULL)
+			AND m.catalog_apply_receipt->>'generation' IS DISTINCT FROM m.requested_generation::text`,
+			uuid.Nil, settled, groupID, generation, settled).Scan(ctx, &batch.pending, &batch.previous, &batch.runID, &batch.scheduled)
 		if err != nil {
 			return err
 		}
@@ -50,7 +56,9 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalEditionChanges(ctx 
 			localProviderID, batch.pending).Scan(ctx, &batch.IDs); err != nil {
 			return err
 		}
-		if settled && batch.runID != nil {
+		if batch.scheduled != uuid.Nil {
+			batch.RefreshMiss = true
+		} else if settled && batch.runID != nil {
 			batch.RefreshMiss, err = needsCurrentLocalMiss(ctx, tx, groupID, generation, *batch.runID)
 			if err != nil {
 				return err
@@ -81,9 +89,21 @@ func (repository *IncomingMatchCandidateRepository) LocalEditionFinalists(ctx co
 	})
 }
 
+func scheduledLocalReconsideration(ctx context.Context, tx bun.Tx, groupID, runID uuid.UUID) (bool, error) {
+	scheduled, err := scheduledMusicBrainzRun(ctx, tx, runID)
+	if err != nil || !scheduled {
+		return false, err
+	}
+	outage, err := currentMatchingMusicBrainzOutage(ctx, tx, groupID)
+	return outage == runID, err
+}
+
 // A lower-priority MB publication validates the whole Local shortlist.
 // Refresh that evidence if its run is still in flight or waiting to apply.
 func needsCurrentLocalMiss(ctx context.Context, tx bun.Tx, groupID uuid.UUID, generation int64, runID uuid.UUID) (bool, error) {
+	if resume, err := scheduledLocalReconsideration(ctx, tx, groupID, runID); err != nil || resume {
+		return resume, err
+	}
 	policies, err := readCatalogPolicies(ctx, tx)
 	if err != nil {
 		return false, err
@@ -139,6 +159,11 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 				return err
 			}
 		}
+		if batch.scheduled != uuid.Nil {
+			if err := lockCatalogSearchTx(ctx, tx, groupID, generation, "local", batch.scheduled); err != nil {
+				return err
+			}
+		}
 		if err := batch.consumeTx(ctx, tx, groupID); err != nil {
 			return err
 		}
@@ -154,7 +179,7 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 			}
 			return nil
 		}
-		if batch.settled {
+		if batch.settled && batch.scheduled == uuid.Nil {
 			var previous struct {
 				Generation int64 `json:"generation"`
 				LocalCatalogResult
@@ -163,8 +188,25 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 				return err
 			}
 			miss, err := localCatalogMiss(groupID, previous.Evidence)
-			if err != nil || !miss || previous.Generation != generation {
+			if err != nil || previous.Generation != generation {
 				return errAwaitCatalogEvidence
+			}
+			if !miss {
+				// An edit can supersede an unapplied saved winner between an
+				// isolated outage and its wake. Never replace a review decision.
+				if batch.runID == nil || !batch.RefreshMiss {
+					return errAwaitCatalogEvidence
+				}
+				if _, err := previous.LocalIntent(groupID); err != nil {
+					return errAwaitCatalogEvidence
+				}
+				resume, err := scheduledLocalReconsideration(ctx, tx, groupID, *batch.runID)
+				if err != nil {
+					return err
+				}
+				if !resume {
+					return errAwaitCatalogEvidence
+				}
 			}
 			// A regrouping of unrelated files can advance the global epoch.
 			// Apply the same group-specific fence to both snapshots.
@@ -188,8 +230,28 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 				result.OutageRunID = outage
 			}
 		}
+		// A scheduled full search can be the first after enabling Local.
+		// Only the current outage can authorize an exception to MB priority.
+		if batch.scheduled != uuid.Nil && batch.runID != nil {
+			outage, err := currentMatchingMusicBrainzOutageFallback(ctx, tx, groupID, generation)
+			if err != nil {
+				return err
+			}
+			if outage != uuid.Nil && outage == *batch.runID {
+				result.OutageRunID = &outage
+			}
+		}
 		if err := writeLocalCatalogResult(ctx, tx, groupID, generation, result); err != nil || !batch.settled {
 			return err
+		}
+		if result.OutageRunID != nil && batch.scheduled != uuid.Nil {
+			outcome, err := decodeMatchingApplyOutcome(result.Evidence)
+			if err != nil || outcome.GroupID != groupID {
+				return ErrIncomingMatchConflict
+			}
+			if outcome.Outcome != "unique" {
+				return nil
+			}
 		}
 		if result.OutageRunID == nil {
 			choice, err := readCatalogSelection(ctx, tx, groupID)
@@ -202,6 +264,9 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 				return setup.enqueueCatalogWinner(ctx, tx, groupID, choice)
 			}
 			if choice.pending {
+				if batch.scheduled != uuid.Nil {
+					return nil
+				}
 				if miss, _ := localCatalogMiss(groupID, result.Evidence); miss {
 					return nil
 				}
@@ -213,6 +278,11 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 			if choice.checkMBMiss {
 				err := validateCatalogMusicBrainzMiss(ctx, tx, groupID, choice.runID)
 				if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
+					if batch.scheduled != uuid.Nil {
+						// This Local result is complete. A stale MB miss cannot
+						// authorize publication or roll back the Local clock.
+						return nil
+					}
 					return errAwaitCatalogEvidence
 				}
 				if err != nil {
@@ -235,11 +305,17 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 func (batch *LocalEditionChanges) consumeTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID) error {
 	// The row lock serializes registration and acknowledgement. Failure of
 	// any evidence fence rolls this update back, including the pending IDs.
-	res, err := tx.ExecContext(ctx, `UPDATE incoming_matching_generation SET pending_local_editions='{}'::jsonb
-		WHERE group_id=? AND pending_local_editions=?::jsonb AND current_run_id IS NOT DISTINCT FROM ?::uuid
+	// A full Local calculation does not depend on MB. The only permitted
+	// change of owner is the scheduled MB admission for this same ACK.
+	res, err := tx.ExecContext(ctx, `UPDATE incoming_matching_generation m SET pending_local_editions='{}'::jsonb
+		WHERE group_id=? AND pending_local_editions=?::jsonb
+		AND (current_run_id IS NOT DISTINCT FROM ?::uuid OR (? AND EXISTS (
+			SELECT FROM catalog_search_schedule mb WHERE mb.group_id=m.group_id AND mb.code='musicbrainz'
+			AND mb.generation=m.requested_generation AND mb.generation=m.reconciled_generation
+			AND mb.run_id=m.current_run_id)))
 		AND COALESCE(local_catalog_result,'null'::jsonb)=?::jsonb
 		AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text`,
-		groupID, batch.pending, batch.runID, batch.previous)
+		groupID, batch.pending, batch.runID, batch.scheduled != uuid.Nil, batch.previous)
 	if err != nil {
 		return err
 	}

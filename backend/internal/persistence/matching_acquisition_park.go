@@ -322,6 +322,19 @@ func (repository *SetupManagerRepository) parkMatchingAcquisition(
 		if _, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).Column("state", "stage", "safe_error", "finished_at", "updated_at").WherePK()); err != nil {
 			return fmt.Errorf("park matching acquisition: complete parent for manual review: %w", err)
 		}
+		// All terminal paths above require an accepted empty search, an
+		// empty catalog or a rejected artist. Keep the review disposition.
+		for _, target := range targets {
+			generation, err := lockCurrentFallbackGeneration(ctx, tx, operationID, target.GroupID)
+			if err != nil {
+				return err
+			}
+			if generation.Owned && generation.CurrentRequest {
+				if err := catalogSearchSucceededTx(ctx, tx, target.GroupID, "musicbrainz", &sourceFence.SourceID, &sourceFence.Identity, operationID); err != nil {
+					return err
+				}
+			}
+		}
 		changed = true
 		return nil
 	})

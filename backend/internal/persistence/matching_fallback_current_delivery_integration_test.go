@@ -926,4 +926,89 @@ func TestCurrentFallbackAdmissionReplaysWithOneRegisteredDelivery(t *testing.T) 
 		WHERE group_id=? AND target_run_id=?`, admission.GroupID, f.runID).Scan(ctx, &result); err != nil || result != "no_query" {
 		t.Fatalf("no-query publication completion=%q err=%v", result, err)
 	}
+
+	// The fixture admitted an explicit run at generation zero. ACK the first
+	// request and age its clock against the same SQL time used at admission.
+	inventory := persistence.NewSourceInventoryRepository(f.db)
+	if _, err := f.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=1
+		WHERE group_id=?`, admission.GroupID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.AcknowledgeCurrentRequest(ctx, admission.GroupID, 1); err != nil {
+		t.Fatal(err)
+	}
+	var tick time.Time
+	if err := f.db.NewRaw(`UPDATE catalog_search_schedule SET first_seen_at=now()-interval '720 hours'
+		WHERE group_id=? AND code='musicbrainz' RETURNING now()`, admission.GroupID).Scan(ctx, &tick); err != nil {
+		t.Fatal(err)
+	}
+	cache := persistence.NewProviderCacheRepository(f.db)
+	if err := cache.ScheduleIncomingCatalogSearch(ctx, "musicbrainz", &admission.Source, tick); err != nil {
+		t.Fatal(err)
+	}
+	var pending bool
+	if err := f.db.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_reconcile_event
+		WHERE reason='current' AND state='pending')`).Scan(ctx, &pending); err != nil || !pending {
+		t.Fatalf("scheduled reconciliation wake pending=%t err=%v", pending, err)
+	}
+	requests, err := inventory.ReadPendingCurrentRequests(ctx)
+	if err != nil || len(requests) != 1 || requests[0].GroupID != admission.GroupID ||
+		requests[0].RequestedGeneration != 1 || requests[0].ReconciledGeneration != 1 ||
+		requests[0].ScheduledCatalog != "musicbrainz" || requests[0].ScheduledSearchID == uuid.Nil || requests[0].ResumeScheduledLocal {
+		t.Fatalf("expected one scheduled MusicBrainz search on the ACKed generation: %+v, %v", requests, err)
+	}
+
+	// The original reconciliation delivery is still claimed. A retry proposes
+	// a fresh parent but must resolve to the run that consumed this token.
+	admission.RequestGeneration = requests[0].RequestedGeneration
+	admission.ScheduledSearchID = requests[0].ScheduledSearchID
+	admit := func() persistence.AutomaticArtistMatchingAdmissionResult {
+		t.Helper()
+		id := uuid.New()
+		admission.Parent = &persistence.Operation{ID: id, Kind: "matching_evaluation_v1", State: "queued", Stage: "queued", Attempt: 1}
+		admission.ParentArgs = persistence.MatchingEvaluationWakeArgs{OperationID: id}
+		got, err := f.repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	scheduled := admit()
+	if scheduled.AlreadyAdmitted || scheduled.OriginalRunID == f.runID || scheduled.OriginalRunID != admission.Parent.ID {
+		t.Fatalf("expected a new scheduled run: %+v", scheduled)
+	}
+	f.runID = scheduled.OriginalRunID
+	if retry := admit(); !retry.AlreadyAdmitted || retry.OriginalRunID != f.runID {
+		t.Fatalf("scheduled replay did not reuse %s: %+v", f.runID, retry)
+	}
+	var priorities []int
+	if err := f.db.NewRaw(`SELECT j.priority FROM matching_run_target t
+		JOIN matching_delivery d ON d.run_id=t.run_id
+		JOIN river_job j ON j.id=d.river_job_id
+		WHERE t.group_id=? AND t.run_id=? AND t.reconciliation_generation=1`,
+		admission.GroupID, f.runID).Scan(ctx, &priorities); err != nil || len(priorities) != 1 || priorities[0] != 4 {
+		t.Fatalf("expected one scheduled wake with priority 4, got %v, %v", priorities, err)
+	}
+	wake = currentFallbackRunningJob(t, f)
+	if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wake, 1); err != nil || !handled || !changed {
+		t.Fatalf("scheduled no-query wake: handled=%t changed=%t err=%v", handled, changed, err)
+	}
+	score = currentFallbackRunningJob(t, f)
+	if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+		JobRow: &rivertype.JobRow{ID: score, Attempt: 1}, Args: persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var accepted bool
+	if err := f.db.NewRaw(`SELECT m.requested_generation=1 AND m.reconciled_generation=1
+		AND (SELECT count(*) FROM matching_run_target WHERE group_id=m.group_id)=2
+		AND s.last_success_at>=? AND s.retry_after IS NULL AND s.delivery_id IS NULL
+		AND e.current_fallback_input->>'completion'='no_query'
+		FROM incoming_matching_generation m
+		JOIN catalog_search_schedule s ON s.group_id=m.group_id AND s.run_id=m.current_run_id
+		JOIN incoming_match_evaluation e ON e.group_id=m.group_id AND e.target_run_id=s.run_id
+		WHERE m.group_id=? AND s.code='musicbrainz' AND s.run_id=?`,
+		tick, admission.GroupID, f.runID).Scan(ctx, &accepted); err != nil || !accepted {
+		t.Fatalf("scheduled no-query run %s did not advance the clock on generation 1: %v", f.runID, err)
+	}
 }

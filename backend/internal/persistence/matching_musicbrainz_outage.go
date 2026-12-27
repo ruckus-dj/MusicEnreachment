@@ -34,6 +34,11 @@ func requestMatchingOutageFallback(ctx context.Context, tx bun.Tx, operationID, 
 	if err != nil || outage != operationID {
 		return err
 	}
+	if scheduled, err := scheduledMusicBrainzRun(ctx, tx, operationID); err != nil {
+		return err
+	} else if scheduled {
+		return deferScheduledOutageTx(ctx, tx, operationID, groupID)
+	}
 	if err := RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{groupID}); err != nil {
 		return fmt.Errorf("fail matching delivery: request local fallback: %w", err)
 	}

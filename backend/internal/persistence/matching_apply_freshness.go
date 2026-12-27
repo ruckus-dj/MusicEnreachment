@@ -198,12 +198,12 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 		return input, false, nil
 	}
 	if !current || !reflect.DeepEqual(header.CurrentArtistInput, check.header.CurrentArtistInput) || !reflect.DeepEqual(header.CurrentFallbackInput, check.header.CurrentFallbackInput) || !slices.Equal(header.EvaluationEvidence, check.header.EvaluationEvidence) {
-		return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+		return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 	}
 	if sameRequest {
 		choice, err := readCatalogSelection(ctx, tx, intent.GroupID)
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
-			return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 		}
 		if err != nil {
 			return input, false, err
@@ -222,7 +222,7 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 			return input, false, ErrIncomingMatchConflict
 		}
 		if choice.code != "musicbrainz" || choice.runID != intent.ParentRunID || choice.revision != intent.EvaluationRevision {
-			return input, false, requestMatchingRunRefresh(ctx, tx, intent.ParentRunID, intent.GroupID)
+			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 		}
 		check.generation = generation.Requested
 	}

@@ -36,6 +36,7 @@ type AutomaticArtistMatchingAdmission struct {
 	// RequestGeneration binds current-state admissions to the coalesced request
 	// they durably satisfy. Zero retains the legacy event-driven admission path.
 	RequestGeneration int64
+	ScheduledSearchID uuid.UUID
 }
 
 // AutomaticArtistMatchingAdmissionResult keeps the permanent receipt identity
@@ -147,6 +148,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if grouping.NeedsRefresh {
 			return ErrIncomingMatchingGroupingDirty
 		}
+		if admission.ScheduledSearchID != uuid.Nil && admission.RequestGeneration == 0 {
+			return ErrIncomingMatchConflict
+		}
 		if admission.RequestGeneration > 0 {
 			var requested int64
 			err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &requested)
@@ -254,10 +258,11 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			Endpoint          string                        `json:"provider_endpoint"`
 			Configuration     string                        `json:"provider_configuration_identity"`
 			RequestGeneration int64                         `json:"request_generation,omitempty"`
+			ScheduledSearchID uuid.UUID                     `json:"scheduled_search_id,omitzero"`
 		}{3, captureBytes, targetDigest, layoutEvidence.PairThreshold, layoutEvidence.Captures,
 			admission.ArtistQueryPlanVersion, descriptor,
 			*admission.Provider.Operation.ProviderSourceID, *admission.Provider.Operation.ProviderID, admission.Provider.Operation.ProviderEndpoint,
-			*admission.Provider.Operation.ProviderConfigurationIdentity, admission.RequestGeneration}
+			*admission.Provider.Operation.ProviderConfigurationIdentity, admission.RequestGeneration, admission.ScheduledSearchID}
 		semanticBytes, err := json.Marshal(semantic)
 		if err != nil {
 			return err
@@ -317,11 +322,19 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 			return fmt.Errorf("canonicalize automatic artist matching parent snapshot: %w", err)
 		}
 		planDigest := sha256.Sum256(planBytes)
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, nil); err != nil {
+		provider := admission.Provider.Operation
+		var opts *river.InsertOpts
+		if admission.ScheduledSearchID != uuid.Nil {
+			if err := claimScheduledMusicBrainzTx(ctx, tx, admission.GroupID, admission.RequestGeneration,
+				admission.ScheduledSearchID, admission.Parent.ID, *provider.ProviderSourceID, *provider.ProviderConfigurationIdentity); err != nil {
+				return err
+			}
+			opts = &river.InsertOpts{Priority: 4}
+		}
+		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, opts); err != nil {
 			return err
 		}
-		provider := admission.Provider.Operation
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, provider, client, admission.Provider.Args, nil); err != nil {
+		if err := repository.createOperationAndEnqueueTx(ctx, tx, provider, client, admission.Provider.Args, opts); err != nil {
 			return err
 		}
 		// Scope survives job replacement and retirement of the parent/dependency.

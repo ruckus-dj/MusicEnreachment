@@ -30,6 +30,7 @@ type AutomaticFallbackMatchingAdmission struct {
 	EventRiverAttempt     int
 	EventDeliveryEpoch    int64
 	RequestGeneration     int64
+	ScheduledSearchID     uuid.UUID
 }
 
 // AutomaticFallbackProviderSource binds a fallback run to the saved provider
@@ -129,6 +130,9 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		}
 		if grouping.NeedsRefresh {
 			return ErrIncomingMatchingGroupingDirty
+		}
+		if admission.ScheduledSearchID != uuid.Nil && admission.RequestGeneration == 0 {
+			return ErrIncomingMatchConflict
 		}
 		if admission.RequestGeneration > 0 {
 			var requested int64
@@ -233,7 +237,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			RequestGeneration int64           `json:"request_generation,omitempty"`
 			CanonicalMode     string          `json:"canonical_mode,omitempty"`
 			RuntimeRoute      string          `json:"runtime_route,omitempty"`
-		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode, MatchingAcquisitionCurrentFallbackWait})
+			ScheduledSearchID uuid.UUID       `json:"scheduled_search_id,omitzero"`
+		}{3, targetDigest, metadataDigest, layoutTargetSHA256, planBytes, admission.Source.ID, admission.Source.ProviderID, admission.Source.Endpoint, admission.Source.ConfigurationIdentity, admission.RequestGeneration, canonicalMode, MatchingAcquisitionCurrentFallbackWait, admission.ScheduledSearchID})
 		if err != nil {
 			return err
 		}
@@ -293,16 +298,24 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return err
 		}
 		planHash := sha256.Sum256(planDocument)
-		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, nil); err != nil {
+		sourceID := admission.Source.ID
+		configuration := admission.Source.ConfigurationIdentity
+		var opts *river.InsertOpts
+		if admission.ScheduledSearchID != uuid.Nil {
+			if err := claimScheduledMusicBrainzTx(ctx, tx, admission.GroupID, admission.RequestGeneration,
+				admission.ScheduledSearchID, admission.Parent.ID, sourceID, configuration); err != nil {
+				return err
+			}
+			opts = &river.InsertOpts{Priority: 4}
+		}
+		if err := repository.createOperationAndEnqueueTx(ctx, tx, admission.Parent, client, admission.ParentArgs, opts); err != nil {
 			return err
 		}
 		if provider != nil {
-			if err := repository.createOperationAndEnqueueTx(ctx, tx, provider, client, admission.Provider.Args, nil); err != nil {
+			if err := repository.createOperationAndEnqueueTx(ctx, tx, provider, client, admission.Provider.Args, opts); err != nil {
 				return err
 			}
 		}
-		sourceID := admission.Source.ID
-		configuration := admission.Source.ConfigurationIdentity
 		if _, err := tx.NewRaw(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state,fence_version) VALUES (?,?,?,?,?::jsonb,?,?,?,?,'queued',2)`, admission.Parent.ID, admission.Parent.ID, "automatic-fallback:"+hex.EncodeToString(fingerprint[:]), planHash[:], string(planDocument), grouping.Revision, grouping.Revision, sourceID, configuration).Exec(ctx); err != nil {
 			return err
 		}

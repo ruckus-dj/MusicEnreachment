@@ -120,7 +120,11 @@ func (recovery emptyArtistRecovery) route(
 
 	now := time.Now().UTC()
 	if recovery.result == nil {
-		err := replaceCurrentArtistDelivery(ctx, tx, recovery.client, operation, jobID, args, opts,
+		opts, err = scheduledMusicBrainzOpts(ctx, tx, operation.ID, opts)
+		if err != nil {
+			return true, false, err
+		}
+		err = replaceCurrentArtistDelivery(ctx, tx, recovery.client, operation, jobID, args, opts,
 			"queued", "evaluation_queued", now)
 		return true, err == nil, err
 	}

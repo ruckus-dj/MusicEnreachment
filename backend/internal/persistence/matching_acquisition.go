@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -208,8 +209,12 @@ func (repository *SetupManagerRepository) StartMatchingReleaseHydrationForDelive
 		if affected, err := consume.RowsAffected(); err != nil || affected != 1 {
 			return nil
 		}
+		opts, err := scheduledMusicBrainzOpts(ctx, tx, runID, nil)
+		if err != nil {
+			return err
+		}
 		for _, child := range children {
-			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
+			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, opts); err != nil {
 				return err
 			}
 			if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, runID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {
@@ -878,8 +883,16 @@ func (repository *SetupManagerRepository) AdvanceMatchingAcquisitionForDelivery(
 				}
 			}
 		}
+		var opts *river.InsertOpts
+		if len(children) > 0 {
+			var err error
+			opts, err = scheduledMusicBrainzOpts(ctx, tx, operationID, nil)
+			if err != nil {
+				return err
+			}
+		}
 		for _, child := range children {
-			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
+			if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, opts); err != nil {
 				return fmt.Errorf("advance matching acquisition: admit provider child: %w", err)
 			}
 			if _, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id, request_id, cache_key) VALUES (?, ?, ?)`, operationID, child.Operation.ID, *child.Operation.ProviderCacheKey).Exec(ctx); err != nil {

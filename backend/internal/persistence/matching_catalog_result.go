@@ -161,5 +161,8 @@ func writeLocalCatalogResult(ctx context.Context, tx bun.Tx, groupID uuid.UUID, 
 	} else if n != 1 {
 		return ErrIncomingMatchConflict
 	}
+	if result.Changes == nil || !result.Changes.settled || result.Changes.scheduled != uuid.Nil {
+		return catalogSearchSucceededTx(ctx, tx, groupID, "local", nil, nil, uuid.Nil)
+	}
 	return nil
 }

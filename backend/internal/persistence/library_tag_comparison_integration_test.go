@@ -9,8 +9,10 @@ import (
 	"maps"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	mbprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -55,7 +57,7 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	seedGroup := func() uuid.UUID {
 		id := uuid.New()
 		exec(`WITH added AS (INSERT INTO incoming_group(id,revision) VALUES (?,?) RETURNING id)
-			INSERT INTO incoming_group_member(group_id,variant_id) SELECT id,uuid_send(id) FROM added`, id, id.String())
+			INSERT INTO incoming_group_member(group_id,variant_id) SELECT id,uuid_send(id)||uuid_send(id) FROM added`, id, id.String())
 		exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,reconciled_generation) VALUES (?,1,1)`, id)
 		return id
 	}
@@ -132,6 +134,238 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	}
 	if _, err := repo.ReadPositionTagComparison(ctx, uuid.New(), fixture.position); !errors.Is(err, ErrLibraryPositionNotFound) {
 		t.Fatalf("wrong release for exact position returned %v", err)
+	}
+
+	// Use two independent ACKed groups to exercise bounded scheduling and retry.
+	assertCatalogSchedule(t, db, exec, seedGroup(), seedGroup(), fixture.source)
+}
+
+func assertCatalogSchedule(t *testing.T, db *bun.DB, exec func(string, ...any), first, second uuid.UUID, source ProviderSource) {
+	t.Helper()
+	ctx := t.Context()
+	var now time.Time
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		for _, groupID := range []uuid.UUID{first, second} {
+			if err := startCatalogClocksTx(ctx, tx, groupID); err != nil {
+				return err
+			}
+		}
+		return tx.NewRaw("SELECT now()").Scan(ctx, &now)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// The lock uses PostgreSQL now(), so age the targets before advancing the scheduler clock.
+	exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
+	exec(`UPDATE catalog_search_schedule SET first_seen_at=first_seen_at-
+		CASE WHEN group_id=? THEN interval '72 hours' ELSE interval '48 hours' END
+		WHERE group_id IN (?,?) AND code='local'`, first, first, second)
+	exec(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('local',5,true)
+		ON CONFLICT (code) DO UPDATE SET enabled=true, search_interval_hours=EXCLUDED.search_interval_hours`)
+
+	cache := NewProviderCacheRepository(db)
+	type delivery struct {
+		GroupID    uuid.UUID
+		DeliveryID uuid.UUID
+		RetryAfter time.Time
+	}
+	schedule := func(at time.Time, want uuid.UUID) delivery {
+		t.Helper()
+		if err := cache.ScheduleIncomingCatalogSearch(ctx, "local", nil, at); err != nil {
+			t.Fatal(err)
+		}
+		var rows []delivery
+		if err := db.NewRaw(`SELECT group_id,delivery_id,retry_after FROM catalog_search_schedule
+			WHERE group_id IN (?,?) AND code='local' AND delivery_id IS NOT NULL AND retry_after>?`, first, second, at).Scan(ctx, &rows); err != nil {
+			t.Fatal(err)
+		}
+		if want == uuid.Nil && len(rows) == 0 {
+			return delivery{}
+		}
+		if len(rows) != 1 || rows[0].GroupID != want || rows[0].DeliveryID == uuid.Nil || !rows[0].RetryAfter.After(at) {
+			t.Fatalf("Local deliveries at %v = %+v, want group %s", at, rows, want)
+		}
+		return rows[0]
+	}
+	schedule(now, uuid.Nil)
+	exec(`UPDATE catalog_policy SET enabled=false, search_interval_hours=24 WHERE code='local'`)
+	schedule(now, uuid.Nil)
+	exec(`UPDATE catalog_policy SET enabled=true WHERE code='local'`)
+	// Even when Local needs an MB answer before it can commit a new
+	// candidate, the pending candidate must not block a full search.
+	exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text) WHERE group_id=?`,
+		uuid.NewString(), uuid.NewString(), first)
+	lost := schedule(now, first)
+	changes, err := NewIncomingMatchCandidateRepository(db).ReadLocalEditionChanges(ctx, first, 1, true)
+	if err != nil || changes == nil || !changes.RefreshMiss || changes.scheduled != lost.DeliveryID {
+		t.Fatalf("pending edit hid Local reservation: %+v %v", changes, err)
+	}
+	if got := schedule(now, first); got.DeliveryID != lost.DeliveryID || !got.RetryAfter.Equal(lost.RetryAfter) {
+		t.Fatalf("replaced outstanding Local delivery %+v with %+v", lost, got)
+	}
+	// Lose the wake-up without acknowledging the search or clearing its reservation.
+	exec(`DELETE FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`)
+	retryAt := lost.RetryAfter.Add(time.Minute)
+	// A broken oldest target must not monopolize every delivery.
+	schedule(retryAt, second)
+	exec(`UPDATE incoming_matching_generation SET requested_generation=2 WHERE group_id=?`, second)
+	retry := schedule(retryAt.Add(16*time.Minute), first)
+	if retry.DeliveryID == lost.DeliveryID {
+		t.Fatal("lost Local delivery reused its token")
+	}
+	var pending bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_reconcile_event
+		WHERE reason='current' AND state='pending')`).Scan(ctx, &pending); err != nil || !pending {
+		t.Fatalf("pending reconciliation after Local retry = %v, %v", pending, err)
+	}
+	lock := func(token uuid.UUID) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return lockCatalogSearchTx(ctx, tx, first, 1, "local", token)
+		})
+	}
+	if err := lock(lost.DeliveryID); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("superseded Local delivery: %v", err)
+	}
+	if err := lock(retry.DeliveryID); err != nil {
+		t.Fatalf("current Local delivery: %v", err)
+	}
+	exec(`UPDATE incoming_matching_generation SET requested_generation=2,reconciled_generation=2 WHERE group_id=?`, first)
+	if err := lock(retry.DeliveryID); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("stale Local generation: %v", err)
+	}
+	exec(`DELETE FROM incoming_group WHERE id=?`, first)
+	var remaining bool
+	if err := db.NewRaw(`SELECT EXISTS (SELECT FROM catalog_search_schedule WHERE group_id=?)`, first).Scan(ctx, &remaining); err != nil || remaining {
+		t.Fatalf("schedule survived group deletion = %v, %v", remaining, err)
+	}
+	exec(`UPDATE incoming_matching_generation SET reconciled_generation=2 WHERE group_id=?`, second)
+	schedule(retryAt.Add(33*time.Minute), second)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return catalogSearchSucceededTx(ctx, tx, second, "local", nil, nil, uuid.Nil)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	schedule(retryAt.Add(time.Hour), uuid.Nil)
+
+	// Use the original first_seen_at to exercise the exact 720h boundary.
+	mb := AutomaticFallbackProviderSource{ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}
+	exec(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('musicbrainz',10,true)
+		ON CONFLICT (code) DO UPDATE SET enabled=true, search_interval_hours=720`)
+	at := now.Add(720 * time.Hour)
+	for _, tick := range []time.Time{at.Add(-time.Microsecond), at} {
+		if err := cache.ScheduleIncomingCatalogSearch(ctx, "musicbrainz", &mb, tick); err != nil {
+			t.Fatal(err)
+		}
+		var due bool
+		if err := db.NewRaw(`SELECT delivery_id IS NOT NULL FROM catalog_search_schedule WHERE group_id=? AND code='musicbrainz'`, second).Scan(ctx, &due); err != nil || due != tick.Equal(at) {
+			t.Fatalf("MB due at %v: %v, %v", tick, due, err)
+		}
+	}
+	// Align the eligibility fence with the database clock for admission.
+	exec(`UPDATE catalog_search_schedule SET first_seen_at=now()-interval '31 days' WHERE group_id=? AND code='musicbrainz'`, second)
+	// The earlier MB token and a later Local search must both reach
+	// reconciliation. The Local search also covers the intervening edit.
+	exec(`UPDATE catalog_search_schedule SET last_success_at=now()-interval '31 days' WHERE group_id=? AND code='local'`, second)
+	exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text) WHERE group_id=?`,
+		uuid.NewString(), uuid.NewString(), second)
+	localReservation := schedule(at.Add(time.Minute), second)
+	requests, err := NewSourceInventoryRepository(db).ReadPendingCurrentRequests(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var codes []string
+	for _, request := range requests {
+		if request.GroupID == second {
+			codes = append(codes, request.ScheduledCatalog)
+		}
+	}
+	if !slices.Equal(codes, []string{"musicbrainz", "local"}) {
+		t.Fatalf("concurrent obligations: %v", codes)
+	}
+	beforeAdmission, err := NewIncomingMatchCandidateRepository(db).ReadLocalEditionChanges(ctx, second, 2, true)
+	if err != nil || beforeAdmission == nil || beforeAdmission.runID != nil || beforeAdmission.scheduled != localReservation.DeliveryID {
+		t.Fatalf("read Local before MB admission: %+v, %v", beforeAdmission, err)
+	}
+	var token uuid.UUID
+	if err := db.NewRaw(`SELECT delivery_id FROM catalog_search_schedule WHERE group_id=? AND code='musicbrainz'`, second).Scan(ctx, &token); err != nil {
+		t.Fatal(err)
+	}
+	run := uuid.New()
+	claim := func(identity string) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return claimScheduledMusicBrainzTx(ctx, tx, second, 2, token, run, source.ID, identity)
+		})
+	}
+	if err := claim("stale"); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("wrong source accepted: %v", err)
+	}
+	if err := claim(source.ConfigurationIdentity); err != nil {
+		t.Fatal(err)
+	}
+	if err := claim(source.ConfigurationIdentity); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("replayed admission: %v", err)
+	}
+	var outstanding bool
+	if err := db.NewRaw(`SELECT last_success_at IS NULL AND run_id=? AND delivery_id IS NULL
+		FROM catalog_search_schedule WHERE group_id=? AND code='musicbrainz'`, run, second).Scan(ctx, &outstanding); err != nil || !outstanding {
+		t.Fatalf("MB admission advanced successful search clock: %v, %v", outstanding, err)
+	}
+	// Retain ownership across the result/apply boundary, but never across
+	// generations. A stale background decision must not fan out both catalogs.
+	if err := NewSetupManagerRepository(db).CreateOperation(ctx, &Operation{ID: run, Kind: "matching_evaluation_v1",
+		State: "queued", Stage: "queued", InputSnapshot: json.RawMessage(`{}`)}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO matching_run(id,operation_id,plan_admission_key,plan_digest,immutable_plan,
+		grouping_revision,grouping_epoch,provider_source_id,provider_configuration_identity,state)
+		VALUES (?,?,?,?,'{}',1,1,?,?,'queued')`, run, run, run.String(), make([]byte, 32), source.ID, source.ConfigurationIdentity)
+	exec(`UPDATE incoming_matching_generation SET current_run_id=? WHERE group_id=?`, run, second)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		// Another worker can admit MB first. The reserved Local search
+		// must still be able to commit on this exact scheduled generation.
+		if err := lockCatalogSearchTx(ctx, tx, second, 2, "local", localReservation.DeliveryID); err != nil {
+			return err
+		}
+		ordinary := *beforeAdmission
+		ordinary.scheduled = uuid.Nil
+		if err := ordinary.consumeTx(ctx, tx, second); !errors.Is(err, ErrIncomingMatchConflict) {
+			return errors.New("ordinary edit accepted a different run")
+		}
+		if err := beforeAdmission.consumeTx(ctx, tx, second); err != nil {
+			return err
+		}
+		if err := catalogSearchSucceededTx(ctx, tx, second, "local", nil, nil, uuid.Nil); err != nil {
+			return err
+		}
+		if err := catalogSearchSucceededTx(ctx, tx, second, "musicbrainz", &source.ID, &source.ConfigurationIdentity, run); err != nil {
+			return err
+		}
+		if err := refreshCatalogChoiceTx(ctx, tx, run, second); err != nil {
+			return err
+		}
+		opts := &river.InsertOpts{Queue: MusicBrainzFetchQueue, MaxAttempts: 3}
+		for _, id := range []uuid.UUID{run, uuid.New()} {
+			got, err := scheduledMusicBrainzOpts(ctx, tx, id, opts)
+			if err != nil {
+				return err
+			}
+			if (got.Priority == 4) != (id == run) || got.Queue != opts.Queue || got.MaxAttempts != 3 || opts.Priority != 0 {
+				return errors.New("scheduled priority leaked or lost routing")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE incoming_matching_generation SET requested_generation=3,reconciled_generation=3
+		WHERE group_id=? AND requested_generation=2 AND reconciled_generation=2`, second)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		got, err := scheduledMusicBrainzOpts(ctx, tx, run, nil)
+		if got != nil {
+			return errors.New("scheduled priority crossed a generation")
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -15,6 +15,7 @@ func (MusicBrainzTTLSweepArgs) Kind() string { return "musicbrainz_ttl_sweep_v1"
 
 type musicBrainzTTLSweeper interface {
 	Sweep(context.Context) error
+	ScheduleCatalogSearches(context.Context) error
 }
 
 type MusicBrainzTTLSweepWorker struct {
@@ -30,7 +31,11 @@ func (worker *MusicBrainzTTLSweepWorker) Work(ctx context.Context, job *river.Jo
 	if worker == nil || worker.sweeper == nil || job == nil {
 		return errors.New("MusicBrainz TTL sweep worker is unavailable")
 	}
-	return worker.sweeper.Sweep(ctx)
+	err := worker.sweeper.Sweep(ctx)
+	if ctx.Err() != nil {
+		return errors.Join(err, ctx.Err())
+	}
+	return errors.Join(err, worker.sweeper.ScheduleCatalogSearches(ctx))
 }
 
 func NewMusicBrainzTTLSweepPeriodicJob() *river.PeriodicJob {

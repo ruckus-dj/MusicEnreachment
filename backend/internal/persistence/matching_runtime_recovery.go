@@ -224,8 +224,12 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 		}
 		if phase == MatchingAcquisitionReleaseHydration && operation.Stage == artistRecordingBrowseStage {
 			// A lost job changes only the delivery ID, not the admission time.
+			opts, err := scheduledMusicBrainzOpts(ctx, tx, operation.ID, MusicBrainzFetchOpts(operation.ProviderEndpoint, nil))
+			if err != nil {
+				return err
+			}
 			if err := replaceCurrentArtistDelivery(ctx, tx, client, operation, jobID,
-				MatchingEvaluationWakeArgs{OperationID: operation.ID}, MusicBrainzFetchOpts(operation.ProviderEndpoint, nil),
+				MatchingEvaluationWakeArgs{OperationID: operation.ID}, opts,
 				"queued", artistRecordingBrowseStage, time.Now().UTC()); err != nil {
 				return err
 			}

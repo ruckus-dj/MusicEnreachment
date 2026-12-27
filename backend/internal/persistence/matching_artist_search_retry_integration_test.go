@@ -30,6 +30,9 @@ func TestExplicitMatchingRetryReopensMandatoryArtistSearchPostgreSQL(t *testing.
 
 func assertMatchingRetryRetainsMandatoryArtistReceipt(t *testing.T, run pendingAutomaticArtistDelivery, attemptTaggedReceipt bool) {
 	t.Helper()
+	if attemptTaggedReceipt {
+		markScheduledArtistRun(t, run.automaticArtistReviewDelivery)
+	}
 	oldFence := failMandatoryArtistSearchForRetry(t, run, attemptTaggedReceipt)
 	parentID := run.admission.OriginalRunID
 	childID := run.operation.ID
@@ -62,6 +65,10 @@ func assertMatchingRetryRetainsMandatoryArtistReceipt(t *testing.T, run pendingA
 		child.MandatoryArtistSearchRetryAt != nil || child.MandatoryArtistSearchLastChargedEpoch != nil ||
 		child.ProviderDeliveryClaimedAt != nil || !sameJSON(child.InputSnapshot, run.operation.InputSnapshot) {
 		t.Fatalf("retry did not replace only the child's application attempt: %+v", child)
+	}
+	var priority int
+	if err := run.db.NewRaw(`SELECT priority FROM river_job WHERE id=?`, *child.RiverJobID).Scan(run.ctx, &priority); err != nil || (priority == 4) != attemptTaggedReceipt {
+		t.Fatalf("same-run retry priority=%d scheduled=%v err=%v", priority, attemptTaggedReceipt, err)
 	}
 	assertMandatoryArtistRetryOwnership(t, run, childID, 0)
 	if got := readArtistSearchRetryReceipt(t, run, childID); got != oldReceipt {

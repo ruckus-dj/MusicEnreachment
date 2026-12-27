@@ -109,6 +109,28 @@ func readCatalogSelection(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (ca
 		local.Outcome = outcome.Outcome
 	}
 	choice.selectCatalog(policies, publication, local, changed, active)
+	if choice.pending && !active && !changed && local.Outcome == "unique" && publication.outcome == "" {
+		// A scheduled terminal failure is valid only for its own current
+		// run. A missing result or an ordinary outage cannot release Local.
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('musicbrainz-config'))`); err != nil {
+			return choice, err
+		}
+		run, err := currentMatchingMusicBrainzOutage(ctx, tx, groupID)
+		if err != nil {
+			return choice, err
+		}
+		if run != uuid.Nil {
+			scheduled, err := scheduledMusicBrainzRun(ctx, tx, run)
+			if err != nil {
+				return choice, err
+			}
+			if scheduled {
+				choice.code, choice.pending = ChooseMatchingCatalog(policies, map[string]CatalogOutcome{
+					"musicbrainz": {Failed: true}, "local": local,
+				})
+			}
+		}
+	}
 	if choice.code == "local" && publication.outcome == "infeasible" {
 		_, choice.checkMBMiss = (currentMatchingPublication{}).catalogChoice(policies, local)
 	}
@@ -145,7 +167,7 @@ func (repository *SetupManagerRepository) resolveCatalogSelectionTx(ctx context.
 	}
 	if err != nil || choice.pending {
 		if choice.pending && choice.missing && generation.ReconciledGeneration == generation.RequestedGeneration {
-			return requestMatchingRunRefresh(ctx, tx, choice.runID, groupID)
+			return refreshCatalogChoiceTx(ctx, tx, choice.runID, groupID)
 		}
 		return err
 	}
@@ -159,7 +181,7 @@ func (repository *SetupManagerRepository) resolveCatalogSelectionTx(ctx context.
 		if choice.checkMBMiss {
 			err := validateCatalogMusicBrainzMiss(ctx, tx, groupID, choice.runID)
 			if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
-				return requestMatchingRunRefresh(ctx, tx, choice.runID, groupID)
+				return refreshCatalogChoiceTx(ctx, tx, choice.runID, groupID)
 			}
 			if err != nil {
 				return err

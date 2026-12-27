@@ -15,6 +15,9 @@ import (
 // current projection for one group. Generations are independent of run
 // high-water marks and immutable source-event history.
 type IncomingMatchingCurrentRequest struct {
+	ResumeScheduledLocal bool      `bun:"resume_scheduled_local"`
+	ScheduledSearchID    uuid.UUID `bun:"scheduled_search_id"`
+	ScheduledCatalog     string    `bun:"scheduled_catalog"`
 	LocalOnly            bool      `bun:"local_only"`
 	ResumeLocal          bool      `bun:"resume_local"`
 	GroupID              uuid.UUID `bun:"group_id"`
@@ -180,7 +183,29 @@ func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx cont
 		ORDER BY group_id`).Scan(ctx, &requests); err != nil {
 		return nil, fmt.Errorf("read pending current incoming matching requests: %w", err)
 	}
-	return requests, nil
+	// Keep scheduled work behind interactive and first-pass work. A lost
+	// wake is recoverable from the schedule even when no generation is open.
+	var scheduled []IncomingMatchingCurrentRequest
+	if err := repository.db.NewRaw(`SELECT s.group_id, m.requested_generation, m.reconciled_generation,
+		s.delivery_id AS scheduled_search_id,s.code AS scheduled_catalog,true AS local_only,
+		s.run_id IS NOT NULL AS resume_scheduled_local`+searchableIncomingSQL+`
+		AND s.delivery_id IS NOT NULL AND s.generation=m.requested_generation AND s.retry_after>now()
+		ORDER BY s.retry_after,s.group_id LIMIT 2`, bun.Safe("now()")).Scan(ctx, &scheduled); err != nil {
+		return nil, fmt.Errorf("read scheduled catalog searches: %w", err)
+	}
+	// Merge only the ordinary Local edit, never another scheduled catalog.
+	for _, next := range scheduled {
+		if next.ScheduledCatalog != "local" {
+			continue
+		}
+		for i, pending := range requests {
+			if pending.GroupID == next.GroupID && pending.LocalOnly && pending.RequestedGeneration == next.RequestedGeneration {
+				requests = append(requests[:i], requests[i+1:]...)
+				break
+			}
+		}
+	}
+	return append(requests, scheduled...), nil
 }
 
 // AcknowledgeCurrentRequestWith acknowledges no more than the generation the
@@ -200,6 +225,9 @@ func (repository *SourceInventoryRepository) AcknowledgeCurrentRequestWith(ctx c
 	if count, err := result.RowsAffected(); err != nil {
 		return err
 	} else if count != 0 {
+		if err := startCatalogClocksTx(ctx, tx, groupID); err != nil {
+			return err
+		}
 		return acknowledgeScanPipelineMatching(ctx, tx, groupID, observedGeneration)
 	}
 	return nil

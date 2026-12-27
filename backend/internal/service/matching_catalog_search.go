@@ -105,10 +105,32 @@ func (service *IncomingMatchingReconciliation) searchCurrentCatalogs(ctx context
 	}
 	defer service.searching.Delete(groupID)
 
-	wait := persistence.IdentificationWait{ID: groupID, Generation: generation}
-	identified, err := identifyMatchingGroup(ctx, service.providers, captures, wait)
-	if err != nil {
-		return fmt.Errorf("identify automatic matching group: %w", err)
+	// The initial fingerprint wait belongs to the open generation. After
+	// ACK use only accepted responses for these exact fingerprint keys.
+	var identified map[domain.MediaVariantID]domain.MusicBrainzIDs
+	var err error
+	if delivery.scheduledSearchID != uuid.Nil {
+		reader, ok := service.snapshots.(interface {
+			LoadMatchingIdentification(context.Context, []persistence.IncomingGroupingCapture) error
+		})
+		if !ok {
+			return errors.New("scheduled matching identification reader unavailable")
+		}
+		if err := reader.LoadMatchingIdentification(ctx, captures); err != nil {
+			return err
+		}
+		identified = make(map[domain.MediaVariantID]domain.MusicBrainzIDs, len(captures))
+		for _, capture := range captures {
+			if capture.VariantID != nil {
+				identified[*capture.VariantID] = capture.Identification
+			}
+		}
+	} else {
+		wait := persistence.IdentificationWait{ID: groupID, Generation: generation}
+		identified, err = identifyMatchingGroup(ctx, service.providers, captures, wait)
+		if err != nil {
+			return fmt.Errorf("identify automatic matching group: %w", err)
+		}
 	}
 	for _, observations := range group.MemberCaptures {
 		for i, capture := range observations {
@@ -116,6 +138,11 @@ func (service *IncomingMatchingReconciliation) searchCurrentCatalogs(ctx context
 				observations[i].Identification = identified[*capture.VariantID]
 			}
 		}
+	}
+	if delivery.scheduledSearchID != uuid.Nil {
+		// The catalog publisher checks the other catalog's current evidence.
+		// Do not reopen the acknowledged generation or start a Local search.
+		return service.admitCurrentMusicBrainz(ctx, group, delivery, generation)
 	}
 	policies := []persistence.CatalogPolicy{{Code: "musicbrainz", Enabled: true}}
 	var outage uuid.UUID

@@ -12,6 +12,7 @@ import (
 )
 
 type incomingMatchingOutageFallbackRepository interface {
+	ResumeScheduledLocal(context.Context, uuid.UUID, int64, uuid.UUID) error
 	ReadLocalEditionChanges(context.Context, uuid.UUID, int64, bool) (*persistence.LocalEditionChanges, error)
 	UnpublishableLocalEditions(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error)
 	LocalEditionFinalists(context.Context, []uuid.UUID) (catalogdb.MatchingLocalSelection, error)

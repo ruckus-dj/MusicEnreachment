@@ -14,6 +14,7 @@ import (
 )
 
 type reconcileOutageFallbackStub struct {
+	resumed       uuid.UUID
 	changes       *persistence.LocalEditionChanges
 	finalist      *catalogdb.MatchingRelease
 	excluded      map[uuid.UUID]bool
@@ -415,4 +416,9 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 			}
 		})
 	}
+}
+
+func (stub *reconcileOutageFallbackStub) ResumeScheduledLocal(_ context.Context, _ uuid.UUID, _ int64, runID uuid.UUID) error {
+	stub.resumed = runID
+	return nil
 }

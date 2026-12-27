@@ -143,21 +143,27 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	if err != nil {
 		return fmt.Errorf("read persisted incoming matching projection: %w", err)
 	}
-	requested := make(map[uuid.UUID]persistence.IncomingMatchingCurrentRequest, len(requests))
-	requestOrder := make([]uuid.UUID, 0, len(requests))
-	for _, request := range requests {
-		requested[request.GroupID] = request
-		requestOrder = append(requestOrder, request.GroupID)
-	}
-	sort.Slice(requestOrder, func(i, j int) bool { return requestOrder[i].String() < requestOrder[j].String() })
+	// An edit and a scheduled MusicBrainz search for the same group are
+	// distinct obligations. Keep primary work first without losing either.
+	sort.SliceStable(requests, func(i, j int) bool {
+		left, right := requests[i], requests[j]
+		if (left.ScheduledCatalog == "") != (right.ScheduledCatalog == "") {
+			return left.ScheduledCatalog == ""
+		}
+		if left.GroupID == right.GroupID {
+			// Publish Local evidence before admitting the asynchronous MB branch.
+			return left.ScheduledCatalog < right.ScheduledCatalog
+		}
+		return left.GroupID.String() < right.GroupID.String()
+	})
 	groups := make(map[uuid.UUID]persistence.IncomingMatchingReconcileGroup, len(snapshot.Groups))
 	for _, group := range snapshot.Groups {
 		groups[group.Group.ID] = group
 	}
 	deferred := false
 	var conflict error
-	for _, groupID := range requestOrder {
-		request := requested[groupID]
+	for _, request := range requests {
+		groupID := request.GroupID
 		group, exists := groups[groupID]
 		if request.LocalOnly && (!exists || group.Authority.Mode != "automatic" || len(group.Group.UnreadyMembers) != 0) {
 			continue
@@ -248,11 +254,21 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			}
 			continue
 		}
-		if request.LocalOnly {
+		if request.ResumeScheduledLocal {
+			err = service.localFallback.ResumeScheduledLocal(ctx, groupID, request.RequestedGeneration, request.ScheduledSearchID)
+		} else if request.ScheduledCatalog == "musicbrainz" {
+			scheduled := delivery
+			scheduled.scheduledSearchID = request.ScheduledSearchID
+			err = service.searchCurrentCatalogs(ctx, group, captures, scheduled, request.RequestedGeneration)
+		} else if request.LocalOnly {
 			// A Local write never reopens identification or external searches.
 			err = service.reviewLocalEditions(ctx, groupID, request.RequestedGeneration)
 		} else {
 			err = service.searchCurrentCatalogs(ctx, group, captures, delivery, request.RequestedGeneration)
+		}
+		if request.ScheduledCatalog != "" && (errors.Is(err, persistence.ErrIncomingMatchConflict) ||
+			errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || errors.Is(err, persistence.ErrMatchingLocalCatalogLocked)) {
+			continue
 		}
 		if request.LocalOnly && (errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) ||
 			errors.Is(err, persistence.ErrCatalogDisabled) || errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh)) {
@@ -329,7 +345,7 @@ func (service *IncomingMatchingReconciliation) admitCurrentMusicBrainz(ctx conte
 		QueryDescriptor:        append([]byte(nil), providerOperation.InputSnapshot...),
 		EventID:                delivery.EventID, EventRiverJobID: delivery.RiverJobID,
 		EventRiverAttempt: delivery.RiverAttempt, EventDeliveryEpoch: delivery.Epoch,
-		RequestGeneration: generation,
+		RequestGeneration: generation, ScheduledSearchID: delivery.scheduledSearchID,
 	}
 	_, err = service.admissions.AdmitAutomaticArtistMatchingRun(ctx, service.river, admission)
 	return err

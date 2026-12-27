@@ -115,7 +115,11 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		}
 		selection := currentFallbackSelection{StageIndex: &index}
 		if live.NextStage.Kind == policy.ArtistCatalogStage {
-			inserted, err := client.InsertTx(ctx, tx.Tx, FallbackArtistCatalogArgs{RunID: runID}, MusicBrainzFetchOpts(source.Endpoint, &river.InsertOpts{MaxAttempts: 3}))
+			opts, err := scheduledMusicBrainzOpts(ctx, tx, runID, MusicBrainzFetchOpts(source.Endpoint, &river.InsertOpts{MaxAttempts: 3}))
+			if err != nil {
+				return err
+			}
+			inserted, err := client.InsertTx(ctx, tx.Tx, FallbackArtistCatalogArgs{RunID: runID}, opts)
 			if err != nil {
 				return err
 			}
@@ -132,7 +136,11 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 			if err := validateFallbackProviderInput(*live.NextStage, child.Operation); err != nil {
 				return err
 			}
-			if err := repository.createCurrentFallbackDependency(ctx, tx, client, runID, child); err != nil {
+			opts, err := scheduledMusicBrainzOpts(ctx, tx, runID, nil)
+			if err != nil {
+				return err
+			}
+			if err := repository.createCurrentFallbackDependency(ctx, tx, client, runID, child, opts); err != nil {
 				return err
 			}
 			if err := registerFallbackRequest(ctx, tx, runID, index, "search", source.ID, source.ConfigurationIdentity, child.Operation); err != nil {
@@ -169,8 +177,8 @@ func currentFallbackProviderMatches(child MatchingProviderRequest, source Provid
 		validateFallbackSearchRiverArgs(child.Args, op.ID) == nil
 }
 
-func (repository *SetupManagerRepository) createCurrentFallbackDependency(ctx context.Context, tx bun.Tx, client RiverInserter, runID uuid.UUID, child MatchingProviderRequest) error {
-	if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, nil); err != nil {
+func (repository *SetupManagerRepository) createCurrentFallbackDependency(ctx context.Context, tx bun.Tx, client RiverInserter, runID uuid.UUID, child MatchingProviderRequest, opts *river.InsertOpts) error {
+	if err := repository.createOperationAndEnqueueTx(ctx, tx, child.Operation, client, child.Args, opts); err != nil {
 		return err
 	}
 	_, err := artistSearchWrite(tx, artistSearchDependencyMutation, `INSERT INTO matching_provider_dependency(parent_run_id,request_id,cache_key) VALUES (?,?,?)`,
@@ -411,6 +419,10 @@ func (repository *SetupManagerRepository) admitCurrentFallbackLookups(ctx contex
 		keys = append(keys, fallbackStageCacheKey(plan.Stages[missing.StageIndex]))
 	}
 	var recordings []MatchingRecordingLookup
+	opts, err := scheduledMusicBrainzOpts(ctx, tx, op.ID, nil)
+	if err != nil {
+		return nil, err
+	}
 	for _, child := range children {
 		if !currentFallbackProviderMatches(child, source) {
 			return nil, errors.New("invalid current fallback lookup provider")
@@ -439,7 +451,7 @@ func (repository *SetupManagerRepository) admitCurrentFallbackLookups(ctx contex
 		if exists {
 			continue
 		}
-		if err := repository.createCurrentFallbackDependency(ctx, tx, client, op.ID, child); err != nil {
+		if err := repository.createCurrentFallbackDependency(ctx, tx, client, op.ID, child, opts); err != nil {
 			return nil, err
 		}
 		if recording {

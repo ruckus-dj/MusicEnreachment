@@ -28,9 +28,12 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 		WHERE n.nspname='public' AND c.relkind='r' AND c.relname NOT LIKE 'bun\_%' ESCAPE '\'`).Scan(ctx, &tableCount); err != nil {
 		t.Fatal(err)
 	}
-	const currentApplicationTables = 175
+	const currentApplicationTables = 176
 	if tableCount != currentApplicationTables {
 		t.Fatalf("current schema contains %d application tables, want %d", tableCount, currentApplicationTables)
+	}
+	if relationName(t, database, "catalog_search_schedule") == nil {
+		t.Fatal("baseline missing catalog search schedule")
 	}
 	if relationName(t, database, "provider_release_group_list") == nil {
 		t.Fatal("baseline missing release group lists")
@@ -76,6 +79,9 @@ func TestCurrentSchemaRollbackPreservesRiverAndUnrelatedData(t *testing.T) {
 	}
 	if _, err := migrations.RollbackLastGroup(ctx, database); err != nil {
 		t.Fatalf("roll back empty current application schema alongside River: %v", err)
+	}
+	if relationName(t, database, "catalog_search_schedule") != nil {
+		t.Fatal("rollback retained catalog search schedule")
 	}
 	if relationName(t, database, "provider_release_group_list") != nil {
 		t.Fatal("rollback retained release group lists")

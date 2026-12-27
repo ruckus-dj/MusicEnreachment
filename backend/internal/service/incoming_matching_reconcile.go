@@ -38,10 +38,11 @@ type incomingMatchingFallbackSourceResolver interface {
 // IncomingMatchingReconcileDelivery is the exact event delivery fence owned by
 // one River attempt. No user-controlled or provider data is carried in job args.
 type IncomingMatchingReconcileDelivery struct {
-	EventID      uuid.UUID
-	RiverJobID   int64
-	RiverAttempt int
-	Epoch        int64
+	scheduledSearchID uuid.UUID
+	EventID           uuid.UUID
+	RiverJobID        int64
+	RiverAttempt      int
+	Epoch             int64
 }
 
 // IncomingMatchingReconciliation admits idempotent artist matching runs from
@@ -100,7 +101,7 @@ func (service *IncomingMatchingReconciliation) admitFallback(ctx context.Context
 		Parent: parent, ParentArgs: MatchingEvaluationOperationArgs{OperationID: parent.ID}, Provider: provider, Source: source,
 		GroupID: target.GroupID, ExpectedGroupRevision: target.GroupRevision, Plan: target.Plan,
 		EventID: delivery.EventID, EventRiverJobID: delivery.RiverJobID, EventRiverAttempt: delivery.RiverAttempt,
-		EventDeliveryEpoch: delivery.Epoch, RequestGeneration: generation,
+		EventDeliveryEpoch: delivery.Epoch, RequestGeneration: generation, ScheduledSearchID: delivery.scheduledSearchID,
 	})
 	if err != nil {
 		return fmt.Errorf("persist automatic fallback admission: %w", err)

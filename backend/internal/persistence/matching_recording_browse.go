@@ -19,9 +19,13 @@ func recordingBrowseTransition(ctx context.Context, tx bun.Tx, client RiverInser
 	if owner.cursor.phase == MatchingAcquisitionReleaseHydration {
 		stage = artistRecordingBrowseStage
 	}
+	opts, err := scheduledMusicBrainzOpts(ctx, tx, owner.operation.ID, MusicBrainzFetchOpts(source.Endpoint, nil))
+	if err != nil {
+		return err
+	}
 	return owner.transition(ctx, tx, client, currentArtistTransition{
 		state: "queued", stage: stage, job: MatchingEvaluationWakeArgs{OperationID: owner.operation.ID},
-		opts: MusicBrainzFetchOpts(source.Endpoint, nil),
+		opts: opts,
 	}, time.Now().UTC())
 }
 

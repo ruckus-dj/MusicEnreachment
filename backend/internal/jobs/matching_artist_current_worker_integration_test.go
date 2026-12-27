@@ -353,6 +353,21 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	if err := database.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, group.ID).Scan(ctx, &request.RequestGeneration); err != nil {
 		t.Fatal(err)
 	}
+	if probe {
+		// Start at a reserved periodic delivery, then use real admission and
+		// River recovery to check both browse jobs on the same ACKed run.
+		if err := inventory.AcknowledgeCurrentRequest(ctx, group.ID, request.RequestGeneration); err != nil {
+			t.Fatal(err)
+		}
+		request.ScheduledSearchID = uuid.New()
+		if _, err := database.ExecContext(ctx, `UPDATE catalog_search_schedule
+			SET first_seen_at=now()-interval '31 days', delivery_id=?, retry_after=now()+interval '15 minutes',
+				generation=?, source_id=?, configuration_identity=?
+			WHERE group_id=? AND code='musicbrainz'`, request.ScheduledSearchID, request.RequestGeneration,
+			sourceID, artistSearch.ProviderConfigurationIdentity, group.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	admitted, err := repository.AdmitAutomaticArtistMatchingRun(ctx, client, request)
 	if err != nil {
 		t.Fatalf("admit automatic version-2 matching run: %v", err)
@@ -1015,7 +1030,19 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	}
 	var browseAdmission time.Time
 	if !wireOnly {
+		assertBrowsePriority := func(id int64) {
+			t.Helper()
+			want := 1
+			if request.ScheduledSearchID != uuid.Nil {
+				want = 4
+			}
+			var priority int
+			if err := database.NewRaw(`SELECT priority FROM river_job WHERE id=? AND queue=?`, id, persistence.MusicBrainzFetchQueue).Scan(ctx, &priority); err != nil || priority != want {
+				t.Fatalf("recording browse job %d priority=%d want %d: %v", id, priority, want, err)
+			}
+		}
 		jobID := nextWake()
+		assertBrowsePriority(jobID)
 		if err := database.NewRaw(`SELECT registered_at FROM matching_delivery WHERE run_id=? AND river_job_id=?`, parentID, jobID).Scan(ctx, &browseAdmission); err != nil {
 			t.Fatal(err)
 		}
@@ -1049,6 +1076,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				t.Fatal(err)
 			}
 			replacement := nextWake()
+			assertBrowsePriority(replacement)
 			if probe {
 				var id string
 				err := database.NewRaw(`SELECT prior.recording_probe_mbid::text FROM matching_delivery prior

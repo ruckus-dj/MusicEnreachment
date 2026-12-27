@@ -368,10 +368,16 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
 			// Local evidence changed after admission. Keep the MB result and
 			// arrange a fresh decision even if the request was already ACKed.
-			err = requestMatchingRunRefresh(ctx, tx, operation.ID, groupID)
+			err = refreshCatalogChoiceTx(ctx, tx, operation.ID, groupID)
 		}
 		if err != nil {
 			return err
+		}
+		if !publication.reviewOnly {
+			source := publication.live.Projection.Source
+			if err := catalogSearchSucceededTx(ctx, tx, groupID, "musicbrainz", &source.ID, &source.ConfigurationIdentity, operation.ID); err != nil {
+				return err
+			}
 		}
 	} else if !publication.reviewOnly && publication.outcome == "unique" {
 		// Explicit refreshes have no reconciliation generation or Local branch.

@@ -8233,8 +8233,35 @@ INSERT INTO public.publication_namespace_state (singleton, output_epoch) VALUES 
 CREATE TABLE public.catalog_policy (
     code text PRIMARY KEY CHECK (code IN ('musicbrainz', 'local')),
     priority integer NOT NULL CHECK (priority > 0),
-    enabled boolean NOT NULL
+    enabled boolean NOT NULL,
+    search_interval_hours integer DEFAULT 720 NOT NULL CHECK (search_interval_hours BETWEEN 1 AND 2562047)
 );
+
+-- A scheduled search is independent of metadata TTL and of publication priority.
+-- Ownership follows the target, including deletion during regrouping.
+CREATE TABLE public.catalog_search_schedule (
+    code text NOT NULL CHECK (code IN ('musicbrainz','local')),
+    group_id uuid REFERENCES public.incoming_group(id) ON DELETE CASCADE,
+    release_id uuid REFERENCES public.local_release(id) ON DELETE CASCADE,
+    CHECK (num_nonnulls(group_id, release_id)=1),
+    UNIQUE (group_id,code),
+    UNIQUE (release_id,code),
+    first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_success_at timestamptz,
+    retry_after timestamptz,
+    delivery_id uuid,
+    generation bigint,
+    source_id uuid,
+    configuration_identity text,
+    run_id uuid,
+    CHECK (delivery_id IS NULL OR retry_after IS NOT NULL)
+);
+CREATE INDEX catalog_search_schedule_age ON public.catalog_search_schedule
+    (code, (coalesce(retry_after,last_success_at,first_seen_at)), group_id) WHERE group_id IS NOT NULL;
+CREATE INDEX catalog_search_schedule_delivery ON public.catalog_search_schedule (retry_after,group_id)
+    WHERE delivery_id IS NOT NULL;
+CREATE INDEX catalog_search_schedule_run ON public.catalog_search_schedule (run_id)
+    WHERE run_id IS NOT NULL;
 
 -- A saved edition always names a real binding of this album. A position
 -- inherits the album unless the owner explicitly chooses another edition.

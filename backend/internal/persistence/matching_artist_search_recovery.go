@@ -83,7 +83,7 @@ func (repository *SetupManagerRepository) recoverMandatoryArtistSearchDelivery(
 				return job.confirmRecovery(ctx, tx, operation)
 			}
 			if startup && operation.MandatoryArtistSearchAttempts < MandatoryArtistSearchMaxAttempts {
-				if err := replaceMissingMandatoryArtistSearchDelivery(ctx, tx, client, operation); err != nil {
+				if err := replaceMissingMandatoryArtistSearchDelivery(ctx, tx, client, scope.RunID, operation); err != nil {
 					return err
 				}
 				if err := scope.confirm(ctx, tx); err != nil {
@@ -126,13 +126,17 @@ func (repository *SetupManagerRepository) recoverMandatoryArtistSearchDelivery(
 	return settled && err == nil, err
 }
 
-func replaceMissingMandatoryArtistSearchDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
+func replaceMissingMandatoryArtistSearchDelivery(ctx context.Context, tx bun.Tx, client RiverInserter, runID uuid.UUID, operation *Operation) error {
 	if client == nil {
 		return errors.New("replace missing mandatory artist search delivery: River client is required")
 	}
 	opts := &river.InsertOpts{Queue: MusicBrainzFetchQueue}
 	if operation.MandatoryArtistSearchRetryAt != nil {
 		opts.ScheduledAt = *operation.MandatoryArtistSearchRetryAt
+	}
+	opts, err := scheduledMusicBrainzOpts(ctx, tx, runID, opts)
+	if err != nil {
+		return err
 	}
 	inserted, err := client.InsertTx(ctx, tx.Tx, mandatoryArtistSearchRecoveryArgs{OperationID: operation.ID}, opts)
 	if err != nil {

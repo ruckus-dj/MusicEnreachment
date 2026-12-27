@@ -300,7 +300,7 @@ func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid
 	if target.CurrentRunID != nil && *target.CurrentRunID != runID {
 		return recordScanPipelineMatchingReplacement(ctx, tx, runID, *target.CurrentRunID, target.GroupID, admitted)
 	}
-	return requestMatchingRunRefresh(ctx, tx, runID, target.GroupID)
+	return refreshCatalogChoiceTx(ctx, tx, runID, target.GroupID)
 }
 
 type matchingClaimRun struct {
@@ -664,7 +664,7 @@ func (repository *SetupManagerRepository) finishMatchingDelivery(ctx context.Con
 				if target.ReconciliationGeneration != nil && target.RequestedGeneration != *target.ReconciliationGeneration {
 					continue
 				}
-				if err := requestMatchingRunRefresh(ctx, tx, operationID, target.GroupID); err != nil {
+				if err := refreshCatalogChoiceTx(ctx, tx, operationID, target.GroupID); err != nil {
 					return fmt.Errorf("fail matching delivery: request fresh artist matching: %w", err)
 				}
 			}

@@ -575,6 +575,24 @@ func TestAutomaticArtistManualReviewParkCompletesOperation(t *testing.T) {
 	if stage := review.AutomaticHistory.Stages[0]; stage.Query != "" || stage.Count != nil {
 		t.Fatalf("unattributed artist history guessed a query or count: %+v", stage)
 	}
+	var checked time.Time
+	var source persistence.AutomaticFallbackProviderSource
+	if err := run.db.NewRaw(`SELECT s.last_success_at,p.id,p.provider_id,p.endpoint,p.configuration_identity
+		FROM catalog_search_schedule s JOIN provider_source p ON p.id=s.source_id
+		WHERE s.group_id=? AND s.code='musicbrainz'`, run.source.group.ID).Scan(run.ctx, &checked, &source.ID, &source.ProviderID, &source.Endpoint, &source.ConfigurationIdentity); err != nil || checked.IsZero() {
+		t.Fatalf("completed empty search not recorded: %v", err)
+	}
+	if _, err := run.db.NewRaw(`UPDATE incoming_matching_generation SET reconciled_generation=requested_generation WHERE group_id=?`, run.source.group.ID).Exec(run.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := run.cache.ScheduleIncomingCatalogSearch(run.ctx, "musicbrainz", &source, checked.Add(720*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var scheduled bool
+	if err := run.db.NewRaw(`SELECT delivery_id IS NOT NULL FROM catalog_search_schedule
+		WHERE group_id=? AND code='musicbrainz'`, run.source.group.ID).Scan(run.ctx, &scheduled); err != nil || !scheduled {
+		t.Fatalf("finished waiting_policy blocked rescheduling: %v", err)
+	}
 }
 
 func prepareAutomaticArtistOutageDelivery(t *testing.T) *automaticArtistReviewDelivery {
@@ -748,4 +766,18 @@ func preparePendingAutomaticArtistDelivery(t *testing.T, setup func(context.Cont
 		operation: providerOperation, client: client,
 		fence: persistence.ProviderDeliveryFence{OperationID: providerOperation.ID, Attempt: 1, RiverJobID: providerJobID, ExecutionEpoch: providerEpoch},
 	}
+}
+
+func markScheduledArtistRun(t *testing.T, run *automaticArtistReviewDelivery) int64 {
+	t.Helper()
+	var generation int64
+	if err := run.db.NewRaw(`WITH ack AS (
+		UPDATE incoming_matching_generation SET reconciled_generation=requested_generation
+		WHERE current_run_id=? RETURNING group_id,current_run_id,requested_generation)
+		INSERT INTO catalog_search_schedule(group_id,code,generation,run_id,source_id,configuration_identity,first_seen_at)
+		SELECT group_id,'musicbrainz',requested_generation,current_run_id,r.provider_source_id,r.provider_configuration_identity,now()-interval '31 days'
+		FROM ack JOIN matching_run r ON r.id=ack.current_run_id RETURNING generation`, run.admission.OriginalRunID).Scan(run.ctx, &generation); err != nil || generation < 1 {
+		t.Fatalf("seed scheduled run: %v", err)
+	}
+	return generation
 }
