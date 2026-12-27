@@ -13,7 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func readScoredMatchingReview(ctx context.Context, reader matchingReviewInputReader, review *MatchingReview, proposal *reviewProposal, evidence json.RawMessage) ([]MatchingReviewCandidate, error) {
+func readScoredMatchingReview(ctx context.Context, reader matchingReviewReader, review *MatchingReview, proposal *reviewProposal, evidence json.RawMessage) ([]MatchingReviewCandidate, error) {
 	result := make([]MatchingReviewCandidate, 0)
 	if !review.ProposalAvailable || len(review.Releases) == 0 {
 		return result, nil

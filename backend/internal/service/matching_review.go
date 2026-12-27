@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"slices"
 
 	"github.com/google/uuid"
@@ -15,9 +14,6 @@ import (
 
 type matchingReviewReader interface {
 	GetReviewSnapshot(context.Context, uuid.UUID) (*persistence.IncomingMatchReviewSnapshot, error)
-}
-
-type matchingReviewInputReader interface {
 	ReadMatchingReviewInputs(context.Context, uuid.UUID, string, []string, []string) ([]persistence.IncomingGroupingCapture, persistence.ProviderMatchingSnapshot, error)
 }
 
@@ -139,12 +135,10 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		AuthorityMode: snapshot.AuthorityMode, AuthorityRevision: snapshot.AuthorityRevision,
 		AutomaticHistory:                  snapshot.AutomaticHistory,
 		CurrentLinkedManualMediaSourceIDs: snapshot.CurrentLinkedManualMediaSourceIDs,
-		Releases:                          []MatchingReviewRelease{}, Candidates: make([]MatchingReviewCandidate, 0, len(snapshot.Candidates)), Members: append([]domain.MediaVariantID(nil), snapshot.Members...)}
+		Releases:                          []MatchingReviewRelease{}, Candidates: []MatchingReviewCandidate{}, Members: append([]domain.MediaVariantID(nil), snapshot.Members...)}
 	var envelope struct {
 		Proposal json.RawMessage `json:"review_proposal"`
 	}
-	selectedReleaseID := uuid.Nil
-	selectedDisplayNumbers := make(map[[2]int]string)
 	var proposal reviewProposal
 	var savedSelectedRelease *reviewProposalRelease
 	if err := json.Unmarshal(snapshot.Header.EvaluationEvidence, &envelope); err != nil {
@@ -159,10 +153,6 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 			result.Proposal = append(json.RawMessage(nil), envelope.Proposal...)
 			if proposal.SelectedRelease != nil {
 				savedSelectedRelease = proposal.SelectedRelease
-				selectedReleaseID = proposal.SelectedRelease.ProviderReleaseID
-				for _, position := range proposal.SelectedRelease.Positions {
-					selectedDisplayNumbers[[2]int{position.Medium, position.Position}] = position.DisplayedNumber
-				}
 			}
 			for _, release := range proposal.Releases {
 				result.Releases = append(result.Releases, MatchingReviewRelease{
@@ -198,64 +188,9 @@ func (s *MatchingReviewService) Get(ctx context.Context, groupID uuid.UUID) (Mat
 		result.Candidates = candidates
 		return result, nil
 	}
-	if reader, ok := s.reader.(matchingReviewInputReader); ok {
-		candidates, err := readScoredMatchingReview(ctx, reader, &result, &proposal, snapshot.Header.EvaluationEvidence)
-		if err != nil {
-			return MatchingReview{}, err
-		}
-		result.Candidates = candidates
-		return result, nil
-	}
-	for _, candidate := range snapshot.Candidates {
-		if candidate.ProviderID == uuid.Nil || candidate.ProviderSourceID == uuid.Nil || candidate.ReleaseID == uuid.Nil || math.IsNaN(candidate.Score) || math.IsInf(candidate.Score, 0) {
-			return MatchingReview{}, fmt.Errorf("persisted matching review candidate identity is invalid")
-		}
-		if !slices.Contains(snapshot.Members, candidate.FileMemberID) {
-			return MatchingReview{}, fmt.Errorf("persisted matching review candidate is outside group scope")
-		}
-		item := MatchingReviewCandidate{FileMemberID: candidate.FileMemberID, ReleaseID: candidate.ReleaseID, ReleaseConfidence: candidate.Score, Positions: make([]MatchingReviewPosition, 0, len(candidate.Positions)), Edges: make([]json.RawMessage, 0)}
-		seenPositions := make(map[string]bool)
-		for _, position := range candidate.Positions {
-			key := fmt.Sprintf("%d/%d", position.Medium, position.Position)
-			if position.TrackID == uuid.Nil || position.Medium < 0 || position.Position < 0 || seenPositions[key] {
-				return MatchingReview{}, fmt.Errorf("persisted matching review candidate position is invalid")
-			}
-			seenPositions[key] = true
-			displayedNumber := ""
-			if candidate.ReleaseID == selectedReleaseID {
-				displayedNumber = selectedDisplayNumbers[[2]int{position.Medium, position.Position}]
-			}
-			item.Positions = append(item.Positions, MatchingReviewPosition{TrackID: position.TrackID, Medium: position.Medium, Position: position.Position, DisplayedNumber: displayedNumber})
-		}
-		var evidence struct {
-			Edges []json.RawMessage `json:"edge_evidence"`
-		}
-		if err := json.Unmarshal(candidate.Evidence, &evidence); err != nil {
-			return MatchingReview{}, fmt.Errorf("decode persisted matching candidate evidence: %w", err)
-		}
-		for _, raw := range evidence.Edges {
-			var edge struct {
-				Version    int `json:"schema_version"`
-				Medium     int `json:"medium"`
-				Position   int `json:"position"`
-				Assignment struct {
-					Profile    string  `json:"profile"`
-					Confidence float64 `json:"confidence"`
-				} `json:"assignment_profile"`
-			}
-			if err := json.Unmarshal(raw, &edge); err != nil || edge.Version != 1 || edge.Medium < 0 || edge.Position < 0 || edge.Assignment.Profile == "" || math.IsNaN(edge.Assignment.Confidence) || math.IsInf(edge.Assignment.Confidence, 0) || edge.Assignment.Confidence < 0 || edge.Assignment.Confidence > 1 {
-				return MatchingReview{}, fmt.Errorf("persisted matching review edge is invalid")
-			}
-			for i := range item.Positions {
-				if item.Positions[i].Medium == edge.Medium && item.Positions[i].Position == edge.Position {
-					confidence := edge.Assignment.Confidence
-					item.Positions[i].AssignmentConfidence = &confidence
-					break
-				}
-			}
-		}
-		item.Edges = evidence.Edges
-		result.Candidates = append(result.Candidates, item)
+	result.Candidates, err = readScoredMatchingReview(ctx, s.reader, &result, &proposal, snapshot.Header.EvaluationEvidence)
+	if err != nil {
+		return MatchingReview{}, err
 	}
 	return result, nil
 }

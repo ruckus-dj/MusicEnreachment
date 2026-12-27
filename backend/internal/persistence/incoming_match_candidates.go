@@ -179,7 +179,6 @@ type IncomingMatchReviewSnapshot struct {
 	PairThreshold                     *float64
 	AutomaticHistory                  *IncomingMatchAutomaticHistory
 	Header                            *IncomingMatchEvaluationHeader
-	Candidates                        []IncomingMatchCandidate
 	Members                           []domain.MediaVariantID
 	AuthorityMode                     string
 	AuthorityRevision                 int64

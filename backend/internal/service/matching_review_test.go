@@ -3,86 +3,112 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type matchingReviewSnapshotReader struct {
 	snapshot *persistence.IncomingMatchReviewSnapshot
+	captures []persistence.IncomingGroupingCapture
+	provider persistence.ProviderMatchingSnapshot
 }
 
 func (reader matchingReviewSnapshotReader) GetReviewSnapshot(context.Context, uuid.UUID) (*persistence.IncomingMatchReviewSnapshot, error) {
 	return reader.snapshot, nil
 }
 
-func TestMatchingReviewProjectsSavedReleaseAndAssignmentConfidenceSeparately(t *testing.T) {
-	groupID, memberID, providerID, sourceID, releaseID := uuid.New(), domain.MediaVariantID{2}, uuid.New(), uuid.New(), uuid.New()
-	trackA, trackB := uuid.New(), uuid.New()
-	proposal := map[string]any{
-		"version": 1, "group_id": groupID,
-		"selected_release": map[string]any{
-			"provider_release_id": releaseID, "release_id": "release-key", "title": "Album", "tracklist_complete": true,
-			"positions": []any{
-				map[string]any{"track_id": trackA, "medium": 1, "position": 1, "displayed_number": "A1", "recording_id": "recording-a", "title": "Track A"},
-				map[string]any{"track_id": trackB, "medium": 2, "position": 1, "displayed_number": "B1", "recording_id": "recording-b", "title": "Track B"},
-			},
-		},
-		"files": []any{map[string]any{"file_member_id": memberID, "raw_tags": map[string][]string{}, "diagnostics": []any{}}},
-	}
-	proposalJSON, err := json.Marshal(proposal)
-	if err != nil {
-		t.Fatal(err)
-	}
-	evidence, err := json.Marshal(map[string]any{"review_proposal": json.RawMessage(proposalJSON)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	candidateEvidence := json.RawMessage(`{"edge_evidence":[` +
-		`{"schema_version":1,"medium":1,"position":1,"assignment_profile":{"profile":"recording_release","confidence":0.31}},` +
-		`{"schema_version":1,"medium":2,"position":1,"assignment_profile":{"profile":"recording_release","confidence":0.82}}]}`)
-	reader := matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
-		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "revision", EvaluationEvidence: evidence},
-		Members: []domain.MediaVariantID{memberID},
-		Candidates: []persistence.IncomingMatchCandidate{{
-			FileMemberID: memberID, ProviderID: providerID, ProviderSourceID: sourceID, ReleaseID: releaseID,
-			Score: 0.91, Evidence: candidateEvidence,
-			Positions: []persistence.IncomingMatchPosition{{TrackID: trackA, Medium: 1, Position: 1}, {TrackID: trackB, Medium: 2, Position: 1}},
-		}},
-	}}
+func (reader matchingReviewSnapshotReader) ReadMatchingReviewInputs(context.Context, uuid.UUID, string, []string, []string) ([]persistence.IncomingGroupingCapture, persistence.ProviderMatchingSnapshot, error) {
+	return reader.captures, reader.provider, nil
+}
 
-	got, err := NewMatchingReviewService(reader).Get(context.Background(), groupID)
+func TestMatchingReviewProjectsReleaseAndAssignmentConfidenceSeparately(t *testing.T) {
+	groupID, releaseID := uuid.New(), uuid.New()
+	memberID, unscored := domain.MediaVariantID{1}, domain.MediaVariantID{2}
+	trackA, trackB := uuid.New(), uuid.New()
+	release := reviewProposalRelease{
+		ProviderReleaseID: releaseID, ReleaseID: "release-key", Title: "Album", TracklistComplete: true,
+		Positions: []MatchingReviewLayoutPosition{
+			{TrackID: trackA, Medium: 1, Position: 1, DisplayedNumber: "A1", RecordingID: "recording-a", Title: "Track A"},
+			{TrackID: trackB, Medium: 2, Position: 1, DisplayedNumber: "B1", RecordingID: "recording-b", Title: "Track B"},
+		},
+	}
+	proposal, err := json.Marshal(map[string]any{
+		"version": 1, "group_id": groupID, "selected_release": release, "releases": []reviewProposalRelease{release},
+		"files": []any{map[string]any{"file_member_id": memberID}, map[string]any{"file_member_id": unscored}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Evaluated || !got.ProposalAvailable || len(got.Candidates) != 1 {
+	evidence, err := json.Marshal(map[string]any{"review_proposal": json.RawMessage(proposal)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := matchingReviewSnapshotReader{
+		snapshot: &persistence.IncomingMatchReviewSnapshot{
+			Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "revision", EvaluationEvidence: evidence},
+			Members: []domain.MediaVariantID{memberID, unscored},
+		},
+		captures: []persistence.IncomingGroupingCapture{{
+			VariantID: &memberID, CaptureAnalysisID: new(uuid.New()), Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
+			Tags: json.RawMessage(`{}`), AcoustIDScores: map[string]float64{"recording-a": 0, "recording-b": .875},
+		}},
+		provider: persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
+			ID: releaseID, ProviderKey: "release-key", Name: "Album", Complete: true,
+			Tracks: []catalogdb.MatchingReleaseTrack{
+				{ID: trackB, Medium: 2, Position: 1, RecordingProviderKey: "recording-b", RecordingTitle: "Track B"},
+				{ID: trackA, Medium: 1, Position: 1, RecordingProviderKey: "recording-a", RecordingTitle: "Track A"},
+			},
+		}}},
+	}
+	review := NewMatchingReviewService(reader)
+	got, err := review.Get(t.Context(), groupID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Evaluated || !got.ProposalAvailable || string(got.Proposal) != string(proposal) || !slices.Equal(got.Members, reader.snapshot.Members) || len(got.Candidates) != 1 {
 		t.Fatalf("unexpected review state: %+v", got)
 	}
 	candidate := got.Candidates[0]
-	if candidate.ReleaseConfidence != 0.91 {
-		t.Fatalf("release confidence = %v, want 0.91", candidate.ReleaseConfidence)
+	// Only B1 is assigned, so coverage is 2/3.
+	const releaseScore = (8*.875 + 4*2.0/3) / 12
+	if candidate.FileMemberID != memberID || candidate.ReleaseID != releaseID || math.Abs(candidate.ReleaseConfidence-releaseScore) > 1e-12 ||
+		len(candidate.Positions) != 2 || len(candidate.Edges) != 2 {
+		t.Fatalf("unexpected candidate: %+v", candidate)
 	}
-	if len(candidate.Positions) != 2 || candidate.Positions[0].AssignmentConfidence == nil || candidate.Positions[1].AssignmentConfidence == nil || *candidate.Positions[0].AssignmentConfidence != 0.31 || *candidate.Positions[1].AssignmentConfidence != 0.82 {
-		t.Fatalf("assignment confidence was not projected per position: %+v", candidate.Positions)
+	for i, want := range release.Positions {
+		pos := candidate.Positions[i]
+		score := []float64{0, .875}[i]
+		if pos.TrackID != want.TrackID || pos.Medium != want.Medium || pos.Position != want.Position || pos.DisplayedNumber != want.DisplayedNumber ||
+			pos.AssignmentConfidence == nil || *pos.AssignmentConfidence != score {
+			t.Fatalf("assignment for %s = %+v", want.DisplayedNumber, pos)
+		}
+		var edge struct {
+			Version    int                    `json:"schema_version"`
+			Medium     int                    `json:"medium"`
+			Position   int                    `json:"position"`
+			Release    matching.MatchingScore `json:"release_profile"`
+			Assignment matching.MatchingScore `json:"assignment_profile"`
+		}
+		if err := json.Unmarshal(candidate.Edges[i], &edge); err != nil || edge.Version != 1 || edge.Medium != pos.Medium || edge.Position != pos.Position ||
+			edge.Release.Profile != matching.ReleaseMatchingProfile || edge.Release.Confidence != candidate.ReleaseConfidence ||
+			edge.Assignment.Profile != matching.RecordingReleaseMatchingProfile || edge.Assignment.Confidence != score || edge.Assignment.TotalWeight == 0 {
+			t.Fatalf("edge for %s = %s, %v", want.DisplayedNumber, candidate.Edges[i], err)
+		}
 	}
-	if candidate.Positions[0].DisplayedNumber != "A1" || candidate.Positions[1].DisplayedNumber != "B1" {
-		t.Fatalf("candidate positions did not expose saved displayed numbers: %+v", candidate.Positions)
-	}
-	var returnedProposal struct {
-		SelectedRelease struct {
-			Positions []struct {
-				DisplayedNumber string `json:"displayed_number"`
-			} `json:"positions"`
-		} `json:"selected_release"`
-	}
-	if err := json.Unmarshal(got.Proposal, &returnedProposal); err != nil {
-		t.Fatal(err)
-	}
-	if len(returnedProposal.SelectedRelease.Positions) != 2 || returnedProposal.SelectedRelease.Positions[0].DisplayedNumber != "A1" {
-		t.Fatalf("proposal layout lost displayed number: %s", got.Proposal)
+
+	delete(reader.captures[0].AcoustIDScores, "recording-a")
+	reader.provider.Releases[0].Tracks[0].ID = uuid.New() // Same B1 coordinates, different track.
+	again, err := review.Get(t.Context(), groupID)
+	if err != nil || len(again.Candidates) != 1 || len(again.Candidates[0].Positions) != 1 ||
+		again.Candidates[0].Positions[0].TrackID != trackA || again.Candidates[0].Positions[0].AssignmentConfidence != nil {
+		t.Fatalf("missing score or replaced track projected incorrectly: %+v, %v", again, err)
 	}
 }
 
@@ -126,13 +152,23 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 	}
 	snapshot := &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "writer-revision", EvaluationEvidence: result.Groups[0].Evidence},
-		Members: []domain.MediaVariantID{member}, Candidates: result.Groups[0].Candidates,
+		Members: []domain.MediaVariantID{member},
 	}
-	got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: snapshot}).Get(t.Context(), group.ID)
+	reader := matchingReviewSnapshotReader{
+		snapshot: snapshot,
+		captures: []persistence.IncomingGroupingCapture{{
+			VariantID: &member, CaptureAnalysisID: new(uuid.New()), Ready: true, ProbeResult: json.RawMessage(matchingAudioProbe), Fingerprint: new("fp"),
+			Tags: json.RawMessage(`{"TITLE":["First"]}`),
+		}},
+		provider: provider,
+	}
+	evidence := string(snapshot.Header.EvaluationEvidence)
+	review := NewMatchingReviewService(reader)
+	got, err := review.Get(t.Context(), group.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.ProposalAvailable || len(got.Releases) != 2 {
+	if !got.ProposalAvailable || len(got.Releases) != 2 || len(got.Candidates) != 2 || got.Candidates[0].ReleaseID != releaseA.ID || got.Candidates[1].ReleaseID != releaseB.ID {
 		t.Fatalf("review layouts = %+v, proposal=%s", got.Releases, groupEvidence.Proposal)
 	}
 	if got.Releases[0].ReleaseID != "release-a" || len(got.Releases[0].Positions) != 2 || got.Releases[0].Positions[0].DisplayedNumber != "A1" || got.Releases[0].Positions[1].DisplayedNumber != "B1" {
@@ -150,9 +186,7 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	provider.Releases[0].Name = "Changed after evaluation"
-	provider.Releases[0].Tracks = nil
-	again, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: snapshot}).Get(t.Context(), group.ID)
+	again, err := review.Get(t.Context(), group.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +195,31 @@ func TestMatchingReviewRoundTripsAllGroupScopedWriterLayouts(t *testing.T) {
 		t.Fatal(err)
 	}
 	if string(firstJSON) != string(secondJSON) {
-		t.Fatalf("GET changed after the provider cache changed: %s != %s", firstJSON, secondJSON)
+		t.Fatalf("GET changed with identical inputs: %s != %s", firstJSON, secondJSON)
+	}
+
+	if positions := got.Candidates[0].Positions; len(positions) != 2 ||
+		positions[0].TrackID != got.Releases[0].Positions[0].TrackID ||
+		positions[1].TrackID != got.Releases[0].Positions[1].TrackID {
+		t.Fatalf("expected both A1 and B1 to be eligible on release A: %+v", positions)
+	}
+	provider.Releases[0].Name = "Changed after evaluation"
+	provider.Releases[0].Tracks[0].ID = uuid.New()
+	updated, err := review.Get(t.Context(), group.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.Releases) != 2 || updated.Releases[0].Title != provider.Releases[0].Name ||
+		!slices.Equal(updated.Releases[0].Positions, got.Releases[0].Positions) {
+		t.Fatalf("expected refreshed title and saved positions: %+v", updated.Releases)
+	}
+	if len(updated.Candidates) != 2 || updated.Candidates[0].ReleaseID != releaseA.ID ||
+		len(updated.Candidates[0].Positions) != 1 || updated.Candidates[0].Positions[0].TrackID != got.Releases[0].Positions[1].TrackID ||
+		len(updated.Candidates[0].Edges) != 1 || updated.Candidates[1].ReleaseID != releaseB.ID {
+		t.Fatalf("expected only B1 to remain eligible on release A: %+v", updated.Candidates)
+	}
+	if string(snapshot.Header.EvaluationEvidence) != evidence {
+		t.Fatal("GET modified saved evaluation evidence")
 	}
 }
 
@@ -195,13 +253,13 @@ func TestMatchingReviewRoundTripsSelectedReleaseAndAlternativeLayouts(t *testing
 	}
 	snapshot := &persistence.IncomingMatchReviewSnapshot{
 		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "writer-revision", EvaluationEvidence: result.Groups[0].Evidence},
-		Members: []domain.MediaVariantID{member}, Candidates: result.Groups[0].Candidates,
+		Members: []domain.MediaVariantID{member},
 	}
 	got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: snapshot}).Get(t.Context(), group.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.ProposalAvailable || len(got.Releases) != 2 {
+	if !got.ProposalAvailable || len(got.Releases) != 2 || got.Releases[0].ProviderReleaseID != alternativeID {
 		t.Fatalf("selected/alternative layouts = %+v", got.Releases)
 	}
 	selected := got.Releases[1]
@@ -237,7 +295,7 @@ func TestMatchingReviewMarksUnsupportedOrIncompleteProposalUnavailable(t *testin
 	}
 }
 
-func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmptyAndKeepsEdgeLessMembers(t *testing.T) {
+func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmpty(t *testing.T) {
 	groupID := uuid.New()
 	unevaluated, err := NewMatchingReviewService(matchingReviewSnapshotReader{}).Get(context.Background(), groupID)
 	if err != nil {
@@ -248,30 +306,14 @@ func TestMatchingReviewDistinguishesUnevaluatedAndEvaluatedEmptyAndKeepsEdgeLess
 	}
 
 	evaluatedEmpty, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
-		Header:     &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "empty-revision", EvaluationEvidence: json.RawMessage(`{}`)},
-		Candidates: []persistence.IncomingMatchCandidate{}, Members: []domain.MediaVariantID{},
+		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "empty-revision", EvaluationEvidence: json.RawMessage(`{}`)},
+		Members: []domain.MediaVariantID{},
 	}}).Get(context.Background(), groupID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !evaluatedEmpty.Evaluated || evaluatedEmpty.EvaluationRevision != "empty-revision" || evaluatedEmpty.ProposalAvailable || len(evaluatedEmpty.Candidates) != 0 || len(evaluatedEmpty.Members) != 0 {
 		t.Fatalf("evaluated-empty group response = %+v", evaluatedEmpty)
-	}
-
-	memberWithCandidate, memberWithoutCandidate := domain.MediaVariantID{1}, domain.MediaVariantID{2}
-	withEdgeLessCandidate, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
-		Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "members-revision", EvaluationEvidence: json.RawMessage(`{}`)},
-		Members: []domain.MediaVariantID{memberWithCandidate, memberWithoutCandidate},
-		Candidates: []persistence.IncomingMatchCandidate{{
-			FileMemberID: memberWithCandidate, ProviderID: uuid.New(), ProviderSourceID: uuid.New(), ReleaseID: uuid.New(),
-			Score: .7, Evidence: json.RawMessage(`{}`), Positions: []persistence.IncomingMatchPosition{},
-		}},
-	}}).Get(context.Background(), groupID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !withEdgeLessCandidate.Evaluated || len(withEdgeLessCandidate.Members) != 2 || len(withEdgeLessCandidate.Candidates) != 1 || len(withEdgeLessCandidate.Candidates[0].Edges) != 0 {
-		t.Fatalf("complete evaluated member scope was not retained: %+v", withEdgeLessCandidate)
 	}
 }
 
@@ -356,7 +398,7 @@ func TestMatchingReviewProjectsOnlySavedUniqueAutomaticAssignment(t *testing.T) 
 		}
 		got, err := NewMatchingReviewService(matchingReviewSnapshotReader{snapshot: &persistence.IncomingMatchReviewSnapshot{
 			Header:  &persistence.IncomingMatchEvaluationHeader{EvaluationRevision: "revision", EvaluationEvidence: evidence},
-			Members: []domain.MediaVariantID{memberA, memberB}, Candidates: []persistence.IncomingMatchCandidate{},
+			Members: []domain.MediaVariantID{memberA, memberB},
 		}}).Get(t.Context(), groupID)
 		if err != nil {
 			t.Fatalf("review should remain readable: %v", err)
