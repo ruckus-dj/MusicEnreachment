@@ -274,10 +274,10 @@ func seedPublicationArtistReview(t *testing.T, db *bun.DB, position uuid.UUID) f
 		t.Helper()
 		var ok bool
 		if err := db.NewRaw(`SELECT count(*)=2 AND bool_and(reviewed_artist_keys=
-			CASE WHEN code='musicbrainz' AND ? THEN ARRAY[]::text[] ELSE ARRAY[?] END)
+			CASE WHEN ? THEN ARRAY[]::text[] ELSE ARRAY[?] END)
 			FROM catalog_search_schedule WHERE release_id=(SELECT release_id FROM release_track WHERE id=?)`,
 			reset, artist, position).Scan(t.Context(), &ok); err != nil || !ok {
-			t.Fatalf("position %s expected MusicBrainz review reset=%v, Local unchanged: %v", position, reset, err)
+			t.Fatalf("position %s expected both catalog reviews reset=%v: %v", position, reset, err)
 		}
 	}
 }

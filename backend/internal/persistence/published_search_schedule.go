@@ -81,9 +81,11 @@ const publishedSearchFrom = `
 	) pub ON pub.first_at IS NOT NULL
 	`
 
-const publishedSearchEligible = `WHERE d.position_id IS NULL AND COALESCE(policy.enabled,true)
+const missingPublishedEdition = `WHERE d.position_id IS NULL AND COALESCE(policy.enabled,true)
 	AND NOT EXISTS (SELECT FROM provider_local_release b
-		WHERE b.local_release_id=d.release_id AND b.provider_id=p.id)
+		WHERE b.local_release_id=d.release_id AND b.provider_id=p.id)`
+
+const publishedSearchEligible = missingPublishedEdition + `
 	AND NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
 		WHERE a.release_id=d.release_id AND b.provider_id=p.id)`
 
@@ -112,18 +114,24 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		// Freeze the first observation even when nothing is due yet. A later
 		// rewrite may update validated_at but cannot restart this clock.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule(release_id,code,first_seen_at)
-			SELECT d.release_id,p.code,pub.first_at`+publishedSearchFrom+publishedSearchEligible+`
+			SELECT d.release_id,p.code,pub.first_at`+publishedSearchFrom+missingPublishedEdition+`
+			AND (p.code='local' OR NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
+				WHERE a.release_id=d.release_id AND b.provider_id=p.id))
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule s WHERE s.release_id=d.release_id AND s.code=p.code)
 			ORDER BY pub.first_at,d.release_id LIMIT 32 ON CONFLICT (release_id,code) DO NOTHING`, code); err != nil {
 			return err
 		}
 		// Expired reservations move behind albums that were already due.
 		sourceID, identity := args.sourceFields()
-		err := tx.NewRaw(`SELECT s.release_id,s.pending_local_editions<>'{}'::jsonb
+		err := tx.NewRaw(`SELECT s.release_id,changes.due
 			FROM catalog_search_schedule s JOIN provider p ON p.code=s.code LEFT JOIN catalog_policy policy ON policy.code=p.code
+			CROSS JOIN LATERAL (SELECT p.code='local' AND COALESCE(policy.enabled,true) AND
+				(s.pending_local_editions<>'{}'::jsonb OR EXISTS (
+					SELECT 1`+publishedLocalArtistsFrom+`
+					AND d.release_id=s.release_id AND NOT (b.provider_artist_id::text=ANY(s.reviewed_artist_keys))
+				)) AS due) changes
 			WHERE s.release_id IS NOT NULL AND s.code=? AND (
-				(p.code='local' AND s.pending_local_editions<>'{}'::jsonb AND COALESCE(policy.enabled,true))
-				OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
+				changes.due OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
 					AND d.release_id=s.release_id)))
 			AND (s.retry_after IS NULL OR s.retry_after<=?)
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
@@ -138,8 +146,9 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 			return err
 		}
 		if err := writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
-			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?,reviewed_artist_keys=ARRAY[]::text[]
-			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), sourceID, identity, args.ReleaseID, code); err != nil {
+			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?,
+			reviewed_artist_keys=CASE WHEN ? THEN reviewed_artist_keys ELSE ARRAY[]::text[] END
+			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), sourceID, identity, args.LocalChanges, args.ReleaseID, code); err != nil {
 			return err
 		}
 		opts := args.InsertOpts()

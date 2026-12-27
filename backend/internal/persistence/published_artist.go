@@ -30,8 +30,9 @@ const publishedArtistTargetsSQL = `SELECT DISTINCT d.release_id,b.binding_provid
 	publishedArtistFrom + ` AND chosen.code='local' AND p.code='musicbrainz'
 	AND b.binding_provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`
 
-const publishedLocalTargetsSQL = `SELECT DISTINCT d.release_id,c.release_id AS edition_id` +
-	publishedArtistFrom + ` AND chosen.code='musicbrainz' AND p.code='local'
+const publishedLocalArtistsFrom = publishedArtistFrom + ` AND chosen.code='musicbrainz' AND p.code='local'`
+
+const publishedLocalTargetsSQL = `SELECT DISTINCT d.release_id,c.release_id AS edition_id` + publishedLocalArtistsFrom + `
 	AND EXISTS (SELECT FROM provider_release_artist_credit credit WHERE credit.release_id=c.release_id
 		AND credit.provider_id=p.id AND credit.present AND credit.artist_id=b.provider_artist_id)
 	AND NOT EXISTS (SELECT FROM provider_local_release owner
@@ -43,6 +44,14 @@ const firstPublishedAtSQL = `SELECT min(t.validated_at) FROM release_track r
 	WHERE r.release_id=target.release_id`
 
 func requestPublishedLocalChanges(ctx context.Context, tx bun.Tx, id uuid.UUID) error {
+	// Save can see no published target and still be in flight when the
+	// first artist review starts. Take shared locks even in that case, then
+	// discover targets in a new READ COMMITTED statement.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('published-local-artist'),hashtext(id::text))
+		FROM (SELECT DISTINCT artist_id AS id FROM provider_release_artist_credit
+			WHERE provider_id=? AND release_id=? AND present ORDER BY artist_id) credits ORDER BY id`, localProviderID, id); err != nil {
+		return err
+	}
 	// Preserve the obligation across a disabled period. Dispatch, not this
 	// write, checks the policy. Do not disturb an unrelated full-search clock.
 	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule(release_id,code,pending_local_editions,first_seen_at)
@@ -57,8 +66,64 @@ func requestPublishedLocalChanges(ctx context.Context, tx bun.Tx, id uuid.UUID) 
 
 type PublishedChangeScorer func(context.Context, string, PublishedAlbum) (PublishedSearchResult, error)
 
-// A reservation is a wake, not a copy of the changes. Lock the exact batch
-// through the decision. A concurrent Local write appends after the ACK.
+// A binding can disappear and be recreated between two sweeps. Invalidate
+// only its previous review, in the same album order as CURRENT settlement.
+func resetPublishedLocalArtist(ctx context.Context, tx bun.Tx, artist, local uuid.UUID) error {
+	_, err := tx.ExecContext(ctx, `WITH affected AS (
+		SELECT s.release_id FROM catalog_search_schedule s
+		WHERE s.code='local' AND ?::text=ANY(s.reviewed_artist_keys)
+		AND EXISTS (SELECT FROM release_artist a WHERE a.release_id=s.release_id AND a.artist_id=?)
+		ORDER BY s.release_id FOR UPDATE OF s
+	)
+	UPDATE catalog_search_schedule s SET reviewed_artist_keys=array_remove(s.reviewed_artist_keys,?::text)
+	FROM affected WHERE s.release_id=affected.release_id AND s.code='local'`, artist, local, artist)
+	return err
+}
+
+type publishedLocalBatch struct {
+	Pending, Reviewed, Artists, Bindings string
+	IDs                                  []uuid.UUID `bun:"ids,type:jsonb"`
+}
+
+// Expand credits only for the reserved album. UNION folds a release shared by
+// artists or present in pending into one comparison. Keep the revision map
+// intact until ACK, even when a pending release also belongs to a first list.
+func readPublishedLocalBatch(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time, lock bool) (publishedLocalBatch, error) {
+	var batch publishedLocalBatch
+	guard := ""
+	if lock {
+		guard = " ORDER BY b.provider_artist_id,a.position FOR SHARE OF b,a NOWAIT"
+	}
+	err := tx.NewRaw(`WITH work AS (
+		SELECT pending_local_editions AS pending,reviewed_artist_keys AS reviewed
+		FROM catalog_search_schedule WHERE release_id=? AND code='local' AND delivery_id=? AND retry_after>?
+		AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
+	), artists AS (
+		SELECT b.provider_artist_id AS id,b.local_artist_id,b.created_at`+publishedLocalArtistsFrom+`
+		AND d.release_id=?`+guard+`
+	), candidates AS (
+		SELECT c.release_id FROM artists a JOIN provider_release_artist_credit c ON c.artist_id=a.id
+		CROSS JOIN work w WHERE c.provider_id=? AND c.present AND NOT (a.id::text=ANY(w.reviewed))
+		UNION
+		SELECT c.release_id FROM work w CROSS JOIN LATERAL jsonb_object_keys(w.pending) k(id)
+		JOIN provider_release_artist_credit c ON c.release_id=k.id::uuid
+		JOIN artists a ON a.id=c.artist_id WHERE c.provider_id=? AND c.present
+	)
+	SELECT pending::text AS pending,reviewed::text AS reviewed,
+		ARRAY(SELECT DISTINCT id::text FROM artists ORDER BY 1)::text AS artists,
+		(SELECT COALESCE(jsonb_agg(jsonb_build_array(id,local_artist_id,created_at) ORDER BY id,local_artist_id),'[]') FROM artists)::text AS bindings,
+		to_jsonb(ARRAY(SELECT release_id FROM candidates c WHERE NOT EXISTS (
+			SELECT FROM provider_local_release b WHERE b.provider_id=? AND b.provider_release_id=c.release_id
+		) ORDER BY release_id)) AS ids FROM work`, args.ReleaseID, args.DeliveryID, now, args.ReleaseID,
+		localProviderID, localProviderID, localProviderID).Scan(ctx, &batch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return batch, ErrIncomingMatchConflict
+	}
+	return batch, err
+}
+
+// Lock the schedule last. A concurrent Local save either invalidates this
+// batch or appends its new revision after this transaction commits.
 func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx context.Context, args PublishedSearchArgs, now time.Time, score PublishedChangeScorer) error {
 	if args.Code != "local" || !args.LocalChanges {
 		return ErrIncomingMatchConflict
@@ -70,28 +135,13 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 		if err := lockPublishedCatalog(ctx, tx, args, nil); err != nil {
 			return err
 		}
-		var batch string
-		err := tx.NewRaw(`SELECT pending_local_editions::text FROM catalog_search_schedule
-			WHERE release_id=? AND code='local' AND delivery_id=? AND retry_after>?
-			AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
-			FOR UPDATE`, args.ReleaseID, args.DeliveryID, now).Scan(ctx, &batch)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrIncomingMatchConflict
-		}
+		batch, err := readPublishedLocalBatch(ctx, tx, args, now, false)
 		if err != nil {
 			return err
 		}
-		readIDs := func() ([]uuid.UUID, error) {
-			var ids []uuid.UUID
-			err := tx.NewRaw(`SELECT c.release_id FROM (SELECT jsonb_object_keys(?::jsonb)::uuid AS release_id) c
-				CROSS JOIN LATERAL (`+publishedLocalTargetsSQL+`) target
-				WHERE target.release_id=? ORDER BY c.release_id`, batch, args.ReleaseID).Scan(ctx, &ids)
-			return ids, err
-		}
-		ids, err := readIDs()
-		if err != nil {
-			return err
-		}
+		ids := batch.IDs
+		var album PublishedAlbum
+		var result PublishedSearchResult
 		if len(ids) != 0 {
 			if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, ids, false); err != nil {
 				return err
@@ -100,29 +150,45 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 			if err != nil {
 				return err
 			}
-			album, err := readPublishedCurrent(ctx, tx, args.ReleaseID)
+			album, err = readPublishedCurrent(ctx, tx, args.ReleaseID)
 			if err != nil {
 				return err
 			}
 			album.Snapshot.Source.ProviderID = localProviderID
 			album.Snapshot.Releases = snapshot.Releases
-			result, err := score(ctx, args.Code, album)
+			result, err = score(ctx, args.Code, album)
 			if err != nil {
 				return err
 			}
 			if result.Target != uuid.Nil && !slices.Contains(ids, result.Target) {
 				return ErrIncomingMatchConflict
 			}
-			if err := lockPublishedDestination(ctx, tx, args.ReleaseID, localProviderID, result.Target); err != nil {
+		}
+		if err := lockPublishedDestination(ctx, tx, args.ReleaseID, localProviderID, result.Target); err != nil {
+			return err
+		}
+		// Never wait for a Save while holding CURRENT. If the writer has
+		// already committed, the separate read below sees its new releases.
+		if batch.Artists != "{}" && batch.Artists != batch.Reviewed {
+			var acquired []bool
+			if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock(hashtext('published-local-artist'),hashtext(id::text))
+				FROM unnest(?::uuid[]) AS artist(id) WHERE NOT (id=ANY(?::uuid[])) ORDER BY id`,
+				batch.Artists, batch.Reviewed).Scan(ctx, &acquired); err != nil {
 				return err
 			}
-			current, err := readIDs()
-			if err != nil {
-				return err
-			}
-			if !slices.Equal(ids, current) {
+			if slices.Contains(acquired, false) {
 				return ErrIncomingMatchConflict
 			}
+		}
+		current, err := readPublishedLocalBatch(ctx, tx, args, now, true)
+		if err != nil {
+			return err
+		}
+		if current.Pending != batch.Pending || current.Reviewed != batch.Reviewed ||
+			current.Bindings != batch.Bindings || !slices.Equal(ids, current.IDs) {
+			return ErrIncomingMatchConflict
+		}
+		if len(ids) != 0 {
 			if err := validatePublishedInputs(ctx, tx, args.ReleaseID, album); err != nil {
 				return err
 			}
@@ -131,8 +197,9 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 			}
 		}
 		return writeCurrentMatchingRow(ctx, tx, "consume published Local changes",
-			`UPDATE catalog_search_schedule SET pending_local_editions='{}',delivery_id=NULL,retry_after=NULL
-			WHERE release_id=? AND code='local' AND delivery_id=? AND pending_local_editions=?::jsonb`,
-			args.ReleaseID, args.DeliveryID, batch)
+			`UPDATE catalog_search_schedule SET pending_local_editions='{}',delivery_id=NULL,retry_after=NULL,
+			reviewed_artist_keys=?::text[]
+			WHERE release_id=? AND code='local' AND delivery_id=? AND pending_local_editions=?::jsonb AND reviewed_artist_keys=?::text[]`,
+			batch.Artists, args.ReleaseID, args.DeliveryID, batch.Pending, batch.Reviewed)
 	})
 }

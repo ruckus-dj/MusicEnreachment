@@ -137,5 +137,10 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 		}
 		return matchingWriteConflict(err)
 	}
+	if kind == "artist" && providerID == localProviderID {
+		if err := resetPublishedLocalArtist(ctx, tx, entityID, localID); err != nil {
+			return err
+		}
+	}
 	return notifyProviderLocalBindings(ctx, tx, kind, localID)
 }

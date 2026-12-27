@@ -57,8 +57,8 @@ func (positions publicationSearchChanges) resetReviewedArtists(ctx context.Conte
 	}
 	for _, release := range releases {
 		if _, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule SET reviewed_artist_keys=DEFAULT
-			WHERE release_id=? AND code='musicbrainz' AND cardinality(reviewed_artist_keys)>0`, release); err != nil {
-			return fmt.Errorf("reset reviewed MusicBrainz artists: %w", err)
+			WHERE release_id=? AND cardinality(reviewed_artist_keys)>0`, release); err != nil {
+			return fmt.Errorf("reset reviewed catalog artists: %w", err)
 		}
 	}
 	return nil

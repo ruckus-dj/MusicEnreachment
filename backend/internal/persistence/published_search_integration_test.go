@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -85,7 +87,9 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &initialJobs); err != nil {
 		t.Fatal(err)
 	}
+	priorSearches := 0
 	schedule := func(now time.Time, want int) {
+		want += priorSearches
 		t.Helper()
 		if err := f.cache.SchedulePublishedSearch(ctx, client, "local", nil, now); err != nil {
 			t.Fatal(err)
@@ -123,6 +127,12 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, localProviderID, local)
 	}
 	unbindLocal()
+	initialPublication := publication()
+	checkInitialLocalArtists(t, f, local, start, schedule, latest)
+	priorSearches = 3
+	if publication() != initialPublication {
+		t.Fatal("Local artist discovery changed the pinned edition, source or CURRENT")
+	}
 	schedule(due, 0) // The artist alone still supplies catalog discovery.
 	exec(`DELETE FROM provider_local_artist WHERE provider_id=? AND local_artist_id IN
 		(SELECT artist_id FROM release_artist WHERE release_id=?)`, localProviderID, f.release)
@@ -698,4 +708,138 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if next, err := f.cache.ReadyEditionDelta(ctx, source, now); err != nil || next == nil || next.ListMBID != artist.ProviderKey {
 		t.Fatalf("incumbent change lost pending list: %+v, %v", next, err)
 	}
+}
+
+// Real transactions exercise the missing schedule row, a save between
+// selection and ACK, and a binding removed and recreated between sweeps.
+func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.UUID, now time.Time,
+	schedule func(time.Time, int), latest func(string) PublishedSearchArgs,
+) {
+	t.Helper()
+	ctx, db := t.Context(), f.f.db
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var artist uuid.UUID
+	must(db.NewRaw(`SELECT artist_id FROM provider_release_artist_credit WHERE release_id=? AND position=0`, edition).Scan(ctx, &artist))
+	native := NewLocalProviderRepository(db, localcatalog.NewRepository(db))
+	guest, libraryGuest := uuid.New(), uuid.New()
+	exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Guest')`, guest, localProviderID, guest.String())
+	exec(`INSERT INTO local_artist(id,name) VALUES (?,'Guest')`, libraryGuest)
+	exec(`INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,7,?)`, f.release, libraryGuest)
+	var added, hidden uuid.UUID
+	calls := 0
+	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
+		calls++
+		rows := album.Snapshot.Releases
+		var ids []uuid.UUID
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		if code != "local" || (calls == 1 && !slices.Equal(ids, []uuid.UUID{edition})) ||
+			(calls == 2 && (len(ids) != 2 || !slices.Contains(ids, edition) || !slices.Contains(ids, added))) ||
+			(calls == 3 && !slices.Equal(ids, []uuid.UUID{added})) ||
+			(calls > 3 && (len(ids) != 2 || !slices.Contains(ids, hidden) || !slices.Contains(ids, added))) {
+			t.Fatalf("Local comparison %d received %v", calls, ids)
+		}
+		if calls == 1 {
+			// A second connection must be able to append its revision while
+			// the first connection is scoring the original album.
+			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			err := native.RunInTx(writeCtx, func(ctx context.Context, tx bun.Tx) error {
+				var err error
+				added, err = native.Save(ctx, tx, LocalProviderItem{Kind: "release", Title: "Joint",
+					Credits: []catalogdb.Credit{{ArtistID: artist, Name: "Local artist"}, {ArtistID: guest, Name: "Guest"}}}, true)
+				return err
+			})
+			if err != nil {
+				return PublishedSearchResult{}, err
+			}
+		}
+		return PublishedSearchResult{}, nil
+	}
+	state := func(n int, pending bool) {
+		t.Helper()
+		var ok bool
+		must(db.NewRaw(`SELECT cardinality(reviewed_artist_keys)=? AND
+			(?=0 OR ?::text=ANY(reviewed_artist_keys)) AND (?=2)=(?::text=ANY(reviewed_artist_keys))
+			AND jsonb_exists(pending_local_editions,?::text)=? AND last_success_at IS NULL AND first_seen_at=?
+			FROM catalog_search_schedule WHERE release_id=? AND code='local'`,
+			n, n, artist, n, guest, added, pending, now, f.release).Scan(ctx, &ok))
+		if !ok {
+			t.Fatalf("unexpected Local review state: artists=%d pending=%v", n, pending)
+		}
+	}
+	schedule(now, 1)
+	first := latest("local")
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, first, now, score); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("concurrent Local save was lost: %v", err)
+	}
+	state(0, true)
+	must(f.cache.ReviewPublishedLocalChanges(ctx, first, now, score))
+	state(1, false)
+	schedule(now, 1)
+
+	bind := func(remove bool, after error) error {
+		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if remove {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`,
+					localProviderID, guest); err != nil {
+					return err
+				}
+			}
+			if err := insertMatchingBinding(ctx, tx, "artist", localProviderID, guest, libraryGuest, "manual", nil); err != nil {
+				return err
+			}
+			return after
+		})
+	}
+	// This Save has already found no linked target. Its new release is
+	// invisible to the worker until the outer transaction commits.
+	writerCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	must(native.RunInTx(writerCtx, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		hidden, err = native.Save(ctx, tx, LocalProviderItem{Kind: "release", Title: "Late guest",
+			Credits: []catalogdb.Credit{{ArtistID: guest, Name: "Guest"}}}, true)
+		if err != nil {
+			return err
+		}
+		if err := bind(false, nil); err != nil {
+			return err
+		}
+		schedule(now, 2)
+		if err := f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("marked artist before the invisible Save committed: %v", err)
+		}
+		state(1, false)
+		return nil
+	}))
+	must(f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score))
+	state(2, false)
+	if err := bind(false, nil); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("duplicate binding = %v", err)
+	}
+	rollback := errors.New("rollback artist rebind")
+	if err := bind(true, rollback); !errors.Is(err, rollback) {
+		t.Fatalf("rollback = %v", err)
+	}
+	state(2, false)
+	schedule(now, 2)
+	must(bind(true, nil))
+	state(1, false)
+	schedule(now, 3)
+	must(f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score))
+	state(2, false)
+	schedule(now.Add(time.Hour), 3)
+	if calls != 5 {
+		t.Fatalf("unexpected Local comparisons: %d", calls)
+	}
+	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, added)
+	exec(`DELETE FROM release_artist WHERE release_id=? AND artist_id=?`, f.release, libraryGuest)
 }

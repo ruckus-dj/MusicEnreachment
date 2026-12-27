@@ -6034,6 +6034,9 @@ CREATE UNIQUE INDEX output_reset_one_unresolved_idx ON public.output_reset_journ
 
 CREATE INDEX provider_artist_lower_provider_key_idx ON public.provider_artist USING btree (lower(provider_key));
 
+CREATE INDEX provider_release_artist_credit_present_idx
+    ON public.provider_release_artist_credit (provider_id, artist_id, release_id) WHERE present;
+
 
 --
 -- Name: provider_local_artist_provider_id_binding_provider_key_idx; Type: INDEX; Schema: public; Owner: -
