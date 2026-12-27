@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -112,6 +113,28 @@ func TestManualReleaseRematchAuthorizationAndRetirementPostgreSQL(t *testing.T) 
 	retired, err = checkRetired()
 	if err != nil || !retired {
 		t.Fatalf("withdrawn key not retired: %v, %v", retired, err)
+	}
+}
+
+func TestManualReleaseRematchDigestDistinguishesZeroAcoustID(t *testing.T) {
+	captures := []IncomingGroupingCapture{{WorkID: uuid.New(), AcoustIDScores: map[string]float64{}}}
+	recording := uuid.NewString()
+	digest := func() string {
+		t.Helper()
+		captureDigest, err := matchingLocalRecheckCaptureDigest(captures)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := musicBrainzManualReleaseDigest(musicBrainzManualReleaseState{CaptureDigest: captureDigest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	missing := digest()
+	captures[0].AcoustIDScores[recording] = 0
+	if digest() == missing {
+		t.Fatal("rematch digest ignored an explicit zero AcoustID score for the same file and recording")
 	}
 }
 
@@ -309,6 +332,32 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	confirmation.PreviewDigest = digest
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,'0.81')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.MatchingPairThresholdKey)
+	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+		t.Fatalf("changed pair threshold accepted stale preview: %v", err)
+	}
+	confirmation.PreviewDigest, err = repo.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil || confirmation.PreviewDigest == digest {
+		t.Fatalf("changed pair threshold did not produce a new preview: %q, %v", confirmation.PreviewDigest, err)
+	}
+
+	// ON UPDATE CASCADE would silently move either pin to the new edition.
+	for _, pin := range []*uuid.UUID{nil, &position} {
+		exec(`INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
+			VALUES (?,?,?,?,true,false)`, local, pin, provider.ID, oldRelease)
+		if _, err := repo.PreviewLibraryReleaseRematch(ctx, intent); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+			t.Fatalf("preview with old edition pinned at %v: %v", pin, err)
+		}
+		if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+			t.Fatalf("confirm with old edition pinned at %v: %v", pin, err)
+		}
+		var retained uuid.UUID
+		if err := db.NewRaw(`DELETE FROM metadata_edition WHERE release_id=? AND position_id IS NOT DISTINCT FROM ?::uuid
+			AND provider_id=? AND pinned RETURNING provider_release_id`, local, pin, provider.ID).Scan(ctx, &retained); err != nil || retained != oldRelease {
+			t.Fatalf("old edition pin at %v after conflict: %s, %v", pin, retained, err)
+		}
+	}
 	// A retained first attempt remains the owner of its frozen output; rematch
 	// should commit new binding debt rather than waiting for its worker.
 	var epoch uuid.UUID

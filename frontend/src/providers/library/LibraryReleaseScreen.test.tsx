@@ -1298,6 +1298,8 @@ it("rematches an unavailable linked release only after a checked preview", async
   vi.stubGlobal("localStorage", storage);
   const old = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
   const target = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+  const selected = `https://musicbrainz.org/release/${target}`;
+  const lookup = vi.fn();
   let confirmed = false;
   const requests: unknown[] = [];
   installReleaseHandlers(release(false));
@@ -1325,8 +1327,13 @@ it("rematches an unavailable linked release only after a checked preview", async
     ),
     http.post(
       "*/api/library/releases/:releaseId/musicbrainz-rematch/lookup",
-      () =>
-        HttpResponse.json({ id: "op", state: "succeeded" }, { status: 202 }),
+      async ({ request }) => {
+        lookup(await request.json());
+        return HttpResponse.json(
+          { id: "op", state: "succeeded", target_mbid: target },
+          { status: 202 },
+        );
+      },
     ),
     http.get(
       "*/api/library/releases/:releaseId/musicbrainz-rematch/candidate",
@@ -1335,6 +1342,9 @@ it("rematches an unavailable linked release only after a checked preview", async
           local_id: releaseID,
           old_mbid: old,
           target_mbid: target,
+          suggested_assignments: [
+            { position_id: positionID, target_track_id: "target-track" },
+          ],
           positions: [
             {
               position_id: positionID,
@@ -1379,12 +1389,18 @@ it("rematches an unavailable linked release only after a checked preview", async
     await screen.findByRole("button", { name: "Rematch release" }),
   );
   fireEvent.change(screen.getByLabelText("MusicBrainz release MBID or URL"), {
-    target: { value: target },
+    target: { value: `  ${selected}  ` },
   });
   fireEvent.click(screen.getByRole("button", { name: "Load release" }));
   const selector = await screen.findByRole("combobox", {
     name: /Position One/,
   });
+  expect(lookup).toHaveBeenCalledExactlyOnceWith({
+    old_mbid: old,
+    selected_release: selected,
+  });
+  expect(selector).toHaveValue("target-track");
+  fireEvent.change(selector, { target: { value: "" } });
   expect(
     screen.getByRole("button", { name: "Preview replacement" }),
   ).toBeDisabled();

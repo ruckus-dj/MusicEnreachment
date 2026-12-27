@@ -104,8 +104,10 @@ import type {
   LibraryReleaseRematchCandidate,
   LibraryReleaseRematchChange,
   LibraryReleaseRematchConfirmInputBody,
+  LibraryReleaseRematchLookupSelection,
   LibraryReleaseRematchPreviewOutputBody,
   LibraryReleaseRematchSelection,
+  LibraryReleaseRematchStartOutputBody,
   LibrarySelectionResolveInputBody,
   LibrarySelectionResponse,
   LibraryTagComparisonResponse,
@@ -8972,7 +8974,7 @@ export const useConfirmLibraryReleaseRematch = <TError = ErrorModel,
     }
 
 export type startLibraryReleaseRematchLookupResponse202 = {
-  data: OperationResponse
+  data: LibraryReleaseRematchStartOutputBody
   status: 202
 }
 
@@ -9027,7 +9029,7 @@ export const getStartLibraryReleaseRematchLookupUrl = (releaseId: string,) => {
  * @summary Look up a proposed MusicBrainz edition for manual rematching
  */
 export const startLibraryReleaseRematchLookup = async (releaseId: string,
-    libraryReleaseRematchSelection: NonReadonly<LibraryReleaseRematchSelection>, options?: RequestInit): Promise<startLibraryReleaseRematchLookupResponse> => {
+    libraryReleaseRematchLookupSelection: NonReadonly<LibraryReleaseRematchLookupSelection>, options?: RequestInit): Promise<startLibraryReleaseRematchLookupResponse> => {
 
     const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
     if (!h) return {};
@@ -9048,7 +9050,7 @@ const res = await fetch(getStartLibraryReleaseRematchLookupUrl(releaseId),
     ...options,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
-    body: JSON.stringify(libraryReleaseRematchSelection)
+    body: JSON.stringify(libraryReleaseRematchLookupSelection)
   }
 )
 
@@ -9093,9 +9095,9 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
   return  { mutationFn, ...mutationOptions }}
 
     export type StartLibraryReleaseRematchLookupMutationResult = NonNullable<Awaited<ReturnType<typeof startLibraryReleaseRematchLookup>>>
-    export type StartLibraryReleaseRematchLookupMutationBody = NonReadonly<LibraryReleaseRematchSelection>
+    export type StartLibraryReleaseRematchLookupMutationBody = NonReadonly<LibraryReleaseRematchLookupSelection>
     export type StartLibraryReleaseRematchLookupMutationError = ErrorModel
-    export type StartLibraryReleaseRematchLookupMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseRematchSelection>}
+    export type StartLibraryReleaseRematchLookupMutationVariables = {releaseId: string;data: NonReadonly<LibraryReleaseRematchLookupSelection>}
 
     /**
  * @summary Look up a proposed MusicBrainz edition for manual rematching

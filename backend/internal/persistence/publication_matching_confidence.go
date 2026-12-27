@@ -64,6 +64,10 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 	if input.Rewrite == nil {
 		return nil, nil
 	}
+	return publicationRewriteCapture(ctx, tx, positionID, input.Rewrite.CurrentGeneration, true)
+}
+
+func publicationRewriteCapture(ctx context.Context, tx bun.Tx, positionID, generation uuid.UUID, lock bool) (*IncomingGroupingCapture, error) {
 	// A rewrite scores the original recording. Neither the selected path nor
 	// CURRENT's rewritten tags identify the generation's source.
 	var capture IncomingGroupingCapture
@@ -84,7 +88,7 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 		JOIN media_metadata_result m ON m.source_sha256=v.source_sha256
 		LEFT JOIN media_fingerprint_result f ON f.source_sha256=v.source_sha256
 		WHERE p.position_id=? AND p.generation=? AND probe.ffprobe_json IS NOT NULL`,
-		positionID, input.Rewrite.CurrentGeneration).Scan(ctx, &capture)
+		positionID, generation).Scan(ctx, &capture)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -92,7 +96,7 @@ func publicationMatchingCapture(ctx context.Context, tx bun.Tx, positionID uuid.
 		return nil, fmt.Errorf("read original publication analysis for matching: %w", err)
 	}
 	captures := []IncomingGroupingCapture{capture}
-	return &captures[0], loadMatchingIdentification(ctx, tx, captures, true)
+	return &captures[0], loadMatchingIdentification(ctx, tx, captures, lock)
 }
 
 func publicationMatchingProvider(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (*PublicationProviderTagContext, error) {

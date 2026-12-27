@@ -2506,6 +2506,8 @@ export interface LibraryReleaseRematchCandidate {
   old_mbid: string;
   /** @nullable */
   positions: LibraryReleaseRematchPosition[] | null;
+  /** @nullable */
+  suggested_assignments: LibraryReleaseRematchAssignment[] | null;
   target_mbid: string;
   /** @nullable */
   tracks: LibraryReleaseRematchTargetTrack[] | null;
@@ -2535,6 +2537,29 @@ export interface LibraryReleaseRematchConfirmInputBody {
   target_mbid: string;
 }
 
+export type LibraryReleaseRematchLookupSelection = ({
+  old_mbid: string;
+  target_mbid: string;
+} & {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  old_mbid: string;
+  /** Release MBID or exact release page on musicbrainz.org or the configured MusicBrainz website. */
+  selected_release?: string;
+  target_mbid?: string;
+}) | ({
+  old_mbid: string;
+  /** Release MBID or exact release page on musicbrainz.org or the configured MusicBrainz website. */
+  selected_release: string;
+} & {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  old_mbid: string;
+  /** Release MBID or exact release page on musicbrainz.org or the configured MusicBrainz website. */
+  selected_release?: string;
+  target_mbid?: string;
+});
+
 export interface LibraryReleaseRematchPreviewOutputBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -2546,6 +2571,123 @@ export interface LibraryReleaseRematchSelection {
   readonly $schema?: string;
   old_mbid: string;
   target_mbid: string;
+}
+
+/**
+ * Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry.
+ */
+export type LibraryReleaseRematchStartOutputBodyDeliveryReason = typeof LibraryReleaseRematchStartOutputBodyDeliveryReason[keyof typeof LibraryReleaseRematchStartOutputBodyDeliveryReason];
+
+
+export const LibraryReleaseRematchStartOutputBodyDeliveryReason = {
+  cancelled: 'cancelled',
+  deadline_exceeded: 'deadline_exceeded',
+  database_error: 'database_error',
+  database_contention: 'database_contention',
+  filesystem_error: 'filesystem_error',
+  network_error: 'network_error',
+  provider_cooldown: 'provider_cooldown',
+  provider_unavailable: 'provider_unavailable',
+  admission_deadline: 'admission_deadline',
+  http_slot_deadline: 'http_slot_deadline',
+  rate_limit_deadline: 'rate_limit_deadline',
+  http_deadline: 'http_deadline',
+  http_status: 'http_status',
+  inputs_changed: 'inputs_changed',
+  resource_busy: 'resource_busy',
+  album_position_busy: 'album_position_busy',
+  publication_staging_quota_locked: 'publication_staging_quota_locked',
+  publication_staging_capacity_full: 'publication_staging_capacity_full',
+  publication_staging_writer_busy: 'publication_staging_writer_busy',
+  dependency_pending: 'dependency_pending',
+  provider_result_missing: 'provider_result_missing',
+  provider_result_replaced: 'provider_result_replaced',
+  invalid_response: 'invalid_response',
+  empty_response: 'empty_response',
+  retry_window_expired: 'retry_window_expired',
+  worker_panic: 'worker_panic',
+  invalid_command: 'invalid_command',
+  invalid_input: 'invalid_input',
+  encode_failed: 'encode_failed',
+  permission_denied: 'permission_denied',
+  file_version_unavailable: 'file_version_unavailable',
+  atomic_install_unavailable: 'atomic_install_unavailable',
+  source_path_unavailable: 'source_path_unavailable',
+  reason_unknown: 'reason_unknown',
+} as const;
+
+/**
+ * Current list presentation and filter state, not the durable operation state.
+ */
+export type LibraryReleaseRematchStartOutputBodyDisplayState = typeof LibraryReleaseRematchStartOutputBodyDisplayState[keyof typeof LibraryReleaseRematchStartOutputBodyDisplayState];
+
+
+export const LibraryReleaseRematchStartOutputBodyDisplayState = {
+  failed: 'failed',
+  running: 'running',
+  queued: 'queued',
+  waiting_retry: 'waiting_retry',
+  waiting_dependency: 'waiting_dependency',
+  unconfirmed: 'unconfirmed',
+} as const;
+
+export interface LibraryReleaseRematchStartOutputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  bytes_completed: number;
+  bytes_total?: number;
+  /** @nullable */
+  cleanup_results?: SourceAnalysisArtifactCleanupItemResult[] | null;
+  created_at: string;
+  /** Validated detail for the current delivery, if recorded. Only populated by the current list. */
+  delivery_diagnostic?: DeliveryDiagnostic;
+  /**
+     * HTTP status of the current delivery's recorded HTTP failure, if known. Only populated by the current list.
+     * @minimum 100
+     * @maximum 599
+     */
+  delivery_http_status?: number;
+  /** Safe reason of the current delivery's retry or terminal failure. Only populated by the current list; does not change operation state or authorize a retry. */
+  delivery_reason?: LibraryReleaseRematchStartOutputBodyDeliveryReason;
+  /** Current list presentation and filter state, not the durable operation state. */
+  display_state?: LibraryReleaseRematchStartOutputBodyDisplayState;
+  finished_at?: string;
+  id: string;
+  kind: string;
+  /** Durable upstream request budget, only for the mandatory artist search. */
+  mandatory_artist_search?: MandatoryArtistSearchProgress;
+  matching_recheck_member?: boolean;
+  /**
+     * Durable application operation attempt, not a delivery or upstream request count.
+     * @minimum 1
+     */
+  operation_attempt?: number;
+  /** Safe reason of an attributed provider failure, shown under the matching issue rather than as another issue. */
+  provider_failure?: string;
+  /** Validated attribution to a provider child, separate from the operation's own delivery diagnostic. Only populated by the current list. */
+  provider_failure_diagnostic?: ProviderFailureDiagnostic;
+  /**
+     * Scheduled retry time of the current delivery, if retryable. Only populated by the current list; does not change operation state or guarantee when work will resume.
+     * @nullable
+     */
+  retry_scheduled_at?: string | null;
+  /**
+     * Confirmed River attempt for the selected delivery, if available.
+     * @minimum 1
+     */
+  river_attempt?: number;
+  safe_error?: string;
+  stage: string;
+  started_at?: string;
+  state: string;
+  target_identity?: string;
+  target_installation_id?: string;
+  target_label?: string;
+  target_mbid: string;
+  target_ref?: OperationTargetRef;
+  target_source_location_id?: string;
+  target_source_root_id?: string;
+  updated_at: string;
 }
 
 export interface LibrarySelectionPositionResponse {

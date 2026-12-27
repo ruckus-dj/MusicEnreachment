@@ -3,6 +3,8 @@
 package persistence
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -14,6 +16,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 // Exercise the CURRENT join, River reservation and rollback of a release
@@ -49,6 +52,21 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
 		SELECT ?,?,source_sha256,'{"TITLE":["Local track"]}','{}',? FROM track_publication WHERE position_id=?`,
 		uuid.New(), uuid.New(), start, f.position)
+
+	// The same CURRENT must be readable by manual rematch without the
+	// automatic search locks, including after the original source is gone.
+	if err := CheckMusicBrainzBindingSQL(t, db).RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		album, err := readPublishedInputs(ctx, tx, f.release, false)
+		if err != nil {
+			return err
+		}
+		if len(album.Captures) != 1 || album.Generations[f.position] != base.guard.CandidateGeneration {
+			t.Errorf("manual rematch did not read the original CURRENT analysis")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	publication := func() string {
 		t.Helper()

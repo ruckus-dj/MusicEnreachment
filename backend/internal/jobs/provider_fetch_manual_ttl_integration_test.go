@@ -258,6 +258,12 @@ func TestRematchCandidateWorkerAcquiresExactRelease(t *testing.T) {
 			t.Fatalf("candidate %d = %+v, %v", i, op, errs[i])
 		}
 	}
+	rematch := service.NewLibraryReleaseRematch(persistence.NewLibraryRepository(db), fetch, registry)
+	page := server.URL + "/release/" + id.String()
+	lookup, err := rematch.Start(ctx, localID, oldMBID, nil, &page)
+	if err != nil || lookup.TargetMBID != id || lookup.OperationID != results[0].ID || requests.Load() != 0 {
+		t.Fatalf("configured URL did not reuse the exact candidate: %+v, requests=%d, err=%v", lookup, requests.Load(), err)
+	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND entity_kind='release' AND mbid=?`, scope.ID, oldMBID); err != nil {
 		t.Fatal(err)
 	}

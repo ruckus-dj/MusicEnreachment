@@ -16,11 +16,12 @@ import type {
   ReleaseRematchPosition,
 } from "../../ui/features/library/ReleaseRematchView";
 import type { Locale } from "../../ui/i18n/types";
-import { parseRematchTarget } from "./libraryReleaseRematchIdentity";
+import { isUuid } from "./libraryRoute";
 
 type State = {
   candidate: string;
   target?: string;
+  edits?: Record<string, string>;
   positions: ReleaseRematchPosition[] | null;
   digest?: string;
   busy: boolean;
@@ -189,8 +190,8 @@ export function useLibraryReleaseRematch({
       update({ ...initial(), candidate: value });
     },
     onLoad() {
-      const target = parseRematchTarget(state.candidate, website);
-      if (!target || target === oldMBID) {
+      const input = state.candidate.trim();
+      if (!input) {
         update({
           ...state,
           positions: null,
@@ -204,10 +205,24 @@ export function useLibraryReleaseRematch({
         async (signal, valid) => {
           const start = await startLibraryReleaseRematchLookup(
             releaseId,
-            { old_mbid: oldMBID, target_mbid: target },
+            { old_mbid: oldMBID, selected_release: input },
             { signal },
           );
+          if (!valid()) return;
+          if (start.status === 400) {
+            update({
+              ...state,
+              positions: null,
+              digest: undefined,
+              busy: false,
+              error: invalid,
+            });
+            return;
+          }
           if (start.status !== 202) throw new Error("lookup rejected");
+          const target = start.data.target_mbid;
+          if (!target || !isUuid(target) || target === oldMBID)
+            throw new Error("invalid target");
           if (start.data.state !== "succeeded")
             await waitForOperation(start.data.id, signal);
           if (!valid()) return;
@@ -225,6 +240,12 @@ export function useLibraryReleaseRematch({
           )
             throw new Error("candidate unavailable");
           const tracks = response.data.tracks ?? [];
+          const suggestions = new Map(
+            (response.data.suggested_assignments ?? []).map((pair) => [
+              pair.position_id,
+              pair.target_track_id,
+            ]),
+          );
           const mapped = (response.data.positions ?? []).map((position) => {
             const local = localPositions.find(
               (item) => item.id === position.position_id,
@@ -233,12 +254,19 @@ export function useLibraryReleaseRematch({
               (track) =>
                 track.target_track_id === position.compatible_target_track_id,
             );
+            const selected =
+              state.edits?.[position.position_id] ??
+              suggestions.get(position.position_id);
             const label = local
               ? `${local.displayed_number || `${position.medium}.${position.position}`} · ${local.title}`
               : `${position.medium}.${position.position}`;
             return {
               id: position.position_id,
               label,
+              selectedTargetId:
+                targetTrack && selected === targetTrack.target_track_id
+                  ? selected
+                  : undefined,
               choices: targetTrack
                 ? [
                     {
@@ -265,6 +293,7 @@ export function useLibraryReleaseRematch({
       update({
         ...state,
         digest: undefined,
+        edits: { ...state.edits, [positionId]: targetId },
         positions:
           state.positions?.map((position) =>
             position.id === positionId
@@ -329,6 +358,11 @@ export function useLibraryReleaseRematch({
           { signal },
         );
         if (!valid()) return;
+        if (response.status === 409) {
+          confirmation.current = undefined;
+          update({ ...state, digest: undefined, busy: false, error: failure });
+          return;
+        }
         if (response.status !== 204) throw new Error("confirm failed");
         update(initial());
         try {

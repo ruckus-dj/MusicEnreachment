@@ -236,6 +236,10 @@ func (service *ProviderFetchService) ResolveCurrentMusicBrainzSource(ctx context
 	if err != nil {
 		return persistence.AutomaticFallbackProviderSource{}, fmt.Errorf("read MusicBrainz provider configuration: %w", err)
 	}
+	return service.resolveMusicBrainzSource(ctx, config)
+}
+
+func (service *ProviderFetchService) resolveMusicBrainzSource(ctx context.Context, config settings.MusicBrainzConfig) (persistence.AutomaticFallbackProviderSource, error) {
 	if config.Identity == "" {
 		return persistence.AutomaticFallbackProviderSource{}, ErrMusicBrainzConfigurationMissing
 	}
@@ -266,6 +270,10 @@ func (service *ProviderFetchService) StartProviderOperation(ctx context.Context,
 // StartMusicBrainzRematchCandidate acquires an exact release independently of
 // any local release binding. The caller is responsible for authorizing scope.
 func (service *ProviderFetchService) StartMusicBrainzRematchCandidate(ctx context.Context, localID, oldMBID, mbid uuid.UUID) (*persistence.Operation, error) {
+	return service.startRematchCandidate(ctx, localID, oldMBID, mbid, nil)
+}
+
+func (service *ProviderFetchService) startRematchCandidate(ctx context.Context, localID, oldMBID, mbid uuid.UUID, config *settings.MusicBrainzConfig) (*persistence.Operation, error) {
 	if localID == uuid.Nil || oldMBID == uuid.Nil || mbid == uuid.Nil || oldMBID == mbid {
 		return nil, errors.New("invalid MusicBrainz release id")
 	}
@@ -273,7 +281,17 @@ func (service *ProviderFetchService) StartMusicBrainzRematchCandidate(ctx contex
 	if !ok || service.river == nil {
 		return nil, errors.New("durable provider operations are unavailable")
 	}
-	operation, err := service.PrepareOperation(ctx, "release_lookup", mbid.String(), 0, 0, false)
+	var source persistence.AutomaticFallbackProviderSource
+	var err error
+	if config == nil {
+		source, err = service.ResolveCurrentMusicBrainzSource(ctx)
+	} else {
+		source, err = service.resolveMusicBrainzSource(ctx, *config)
+	}
+	if err != nil {
+		return nil, err
+	}
+	operation, err := prepareMusicBrainzOperation(source, "release_lookup", mbid.String(), 0, 0, false)
 	if err != nil {
 		return nil, err
 	}

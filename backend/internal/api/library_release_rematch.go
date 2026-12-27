@@ -16,9 +16,37 @@ type libraryReleaseRematchSelection struct {
 	TargetMBID uuid.UUID `json:"target_mbid"`
 }
 
+type libraryReleaseRematchLookupSelection struct {
+	OldMBID         uuid.UUID  `json:"old_mbid"`
+	TargetMBID      *uuid.UUID `json:"target_mbid,omitempty" nullable:"false"`
+	SelectedRelease *string    `json:"selected_release,omitempty" nullable:"false" doc:"Release MBID or exact release page on musicbrainz.org or the configured MusicBrainz website."`
+}
+
+func (libraryReleaseRematchLookupSelection) TransformSchema(_ huma.Registry, schema *huma.Schema) *huma.Schema {
+	for _, field := range []string{"target_mbid", "selected_release"} {
+		schema.OneOf = append(schema.OneOf, &huma.Schema{
+			Type:                 huma.TypeObject,
+			AdditionalProperties: false,
+			Required:             []string{"old_mbid", field},
+			Properties: map[string]*huma.Schema{
+				"old_mbid": schema.Properties["old_mbid"],
+				field:      schema.Properties[field],
+			},
+		})
+	}
+	return schema
+}
+
 type libraryReleaseRematchStartInput struct {
 	ReleaseID uuid.UUID `path:"release_id"`
-	Body      libraryReleaseRematchSelection
+	Body      libraryReleaseRematchLookupSelection
+}
+
+type libraryReleaseRematchStartOutput struct {
+	Body struct {
+		OperationResponse
+		TargetMBID uuid.UUID `json:"target_mbid"`
+	}
 }
 
 type libraryReleaseRematchCandidateInput struct {
@@ -68,20 +96,23 @@ func registerLibraryReleaseRematch(api huma.API, rematch *service.LibraryRelease
 		OperationID: "start-library-release-rematch-lookup", Method: http.MethodPost, Path: root + "/lookup",
 		Summary: "Look up a proposed MusicBrainz edition for manual rematching", Tags: []string{"Library"},
 		DefaultStatus: http.StatusAccepted, Errors: errorStatuses,
-	}, func(ctx context.Context, input *libraryReleaseRematchStartInput) (*libraryMusicBrainzRefreshOutput, error) {
+	}, func(ctx context.Context, input *libraryReleaseRematchStartInput) (*libraryReleaseRematchStartOutput, error) {
 		if rematch == nil || operations == nil {
 			return nil, libraryReleaseRematchError(service.ErrLibraryReleaseRematchUnavailable)
 		}
-		id, err := rematch.Start(ctx, input.ReleaseID, input.Body.OldMBID, input.Body.TargetMBID)
+		lookup, err := rematch.Start(ctx, input.ReleaseID, input.Body.OldMBID, input.Body.TargetMBID, input.Body.SelectedRelease)
 		if err != nil {
 			return nil, libraryReleaseRematchError(err)
 		}
-		snapshot, err := operations.Snapshot(ctx, id)
+		snapshot, err := operations.Snapshot(ctx, lookup.OperationID)
 		if err != nil {
 			return nil, huma.Error500InternalServerError("failed to read the admitted MusicBrainz operation")
 		}
-		operations.Notify(id)
-		return &libraryMusicBrainzRefreshOutput{Status: http.StatusAccepted, Body: operationOutput(snapshot).Body}, nil
+		operations.Notify(lookup.OperationID)
+		output := &libraryReleaseRematchStartOutput{}
+		output.Body.OperationResponse = operationOutput(snapshot).Body
+		output.Body.TargetMBID = lookup.TargetMBID
+		return output, nil
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "get-library-release-rematch-candidate", Method: http.MethodGet, Path: root + "/candidate",

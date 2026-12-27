@@ -19,7 +19,7 @@ type musicBrainzManualReleaseTrackPlan struct {
 	Medium                  int             `json:"medium" bun:"medium"`
 	Position                int             `json:"position" bun:"position"`
 	MetadataRevision        int64           `json:"metadata_revision" bun:"metadata_revision"`
-	InputRevision           int64           `json:"-" bun:"input_revision"`
+	InputRevision           int64           `json:"input_revision" bun:"input_revision"`
 	CurrentGeneration       *uuid.UUID      `json:"current_generation" bun:"current_generation"`
 	SourceAuthorityRevision *uuid.UUID      `json:"source_authority_revision" bun:"source_authority_revision"`
 	SourceAssociations      json.RawMessage `json:"source_associations" bun:"source_associations"`

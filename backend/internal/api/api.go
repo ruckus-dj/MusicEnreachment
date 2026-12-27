@@ -38,8 +38,13 @@ func redactAcoustIDKeyErrors(ctx huma.Context, status string, response any) (any
 // Huma can include the raw body or invalid field value in pre-handler errors.
 // The MusicBrainz write endpoints accept passwords in that body.
 func redactMusicBrainzInputErrors(ctx huma.Context, status string, response any) (any, error) {
+	var detail string
 	switch ctx.Operation().OperationID {
 	case "save-setup-musicbrainz", "update-musicbrainz-settings":
+		detail = "Invalid MusicBrainz settings request."
+	case "start-library-release-rematch-lookup":
+		// A failed oneOf validation can echo the entire submitted URL.
+		detail = "Invalid MusicBrainz rematch selection."
 	default:
 		return response, nil
 	}
@@ -48,7 +53,7 @@ func redactMusicBrainzInputErrors(ctx huma.Context, status string, response any)
 		return response, nil
 	}
 	safe := *model
-	safe.Detail = "Invalid MusicBrainz settings request."
+	safe.Detail = detail
 	safe.Errors = nil
 	return &safe, nil
 }

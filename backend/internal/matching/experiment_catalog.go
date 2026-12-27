@@ -30,6 +30,17 @@ type TrialPosition struct {
 	AcousticByFile  map[string]float64
 }
 
+// TrackFor scores only acoustic evidence for this file and Recording.
+// A measured zero is distinct from a missing observation.
+func (p TrialPosition) TrackFor(fileID string) ExperimentTrack {
+	track := p.Track
+	track.AcoustID = nil
+	if value, ok := p.AcousticByFile[fileID]; ok {
+		track.AcoustID = &value
+	}
+	return track
+}
+
 type TrialRelease struct {
 	ID        string
 	Album     ExperimentAlbum
@@ -73,11 +84,7 @@ func PreviewTrial(ctx context.Context, sources []TrialSource, release TrialRelea
 			if err := ctx.Err(); err != nil {
 				return TrialResult{}, err
 			}
-			track := p.Track
-			track.AcoustID = nil
-			if value, ok := p.AcousticByFile[source.ID]; ok {
-				track.AcoustID = &value
-			}
+			track := p.TrackFor(source.ID)
 			var factors *[]MatchingFactor
 			if observe != nil {
 				factors = new([]MatchingFactor)

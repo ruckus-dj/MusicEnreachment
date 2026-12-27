@@ -1,7 +1,6 @@
 import { expect, it } from "vitest";
 import {
   entityRematchOldMBID,
-  parseRematchTarget,
   rematchOldMBID,
 } from "./libraryReleaseRematchIdentity";
 
@@ -42,19 +41,4 @@ it("requires explicit entity rematch eligibility", () => {
       can_rematch: true,
     }),
   ).toBe(old);
-});
-
-it("accepts only exact IDs or release pages on the configured website", () => {
-  const base = "https://example.test/music";
-  expect(parseRematchTarget(other.toUpperCase(), base)).toBe(other);
-  expect(parseRematchTarget(`${base}/release/${other}`, base)).toBe(other);
-  expect(
-    parseRematchTarget(`https://evil.test/music/release/${other}`, base),
-  ).toBeUndefined();
-  expect(
-    parseRematchTarget(`${base}/release-group/${other}`, base),
-  ).toBeUndefined();
-  expect(
-    parseRematchTarget(`${base}/release/${other}?x=1`, base),
-  ).toBeUndefined();
 });

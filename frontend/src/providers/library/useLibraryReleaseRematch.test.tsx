@@ -27,40 +27,48 @@ const input = {
   oldMBID: old,
   locale: "en" as const,
   website: "https://musicbrainz.org",
-  positions: [{ id: "position", title: "Song" }],
+  positions: [
+    { id: "position", title: "Song" },
+    { id: "weak", title: "Another song" },
+  ],
   onConfirmed: vi.fn(),
 };
 
-beforeEach(() => {
-  vi.clearAllMocks();
+const suggested = { position_id: "position", target_track_id: "track" };
+const manual = { position_id: "weak", target_track_id: "other-track" };
+
+function mockCandidate(mbid: string) {
   api.start.mockResolvedValue({
     status: 202,
-    data: { id: "operation", state: "succeeded" },
+    data: { id: "operation", state: "succeeded", target_mbid: mbid },
   });
   api.candidate.mockResolvedValue({
     status: 200,
     data: {
       local_id: "release",
       old_mbid: old,
-      target_mbid: target,
-      positions: [
-        {
-          position_id: "position",
-          medium: 1,
-          position: 1,
-          compatible_target_track_id: "track",
-        },
-      ],
-      tracks: [
-        {
-          target_track_id: "track",
-          medium: 1,
-          position: 1,
-          track_mbid: "native",
-        },
-      ],
+      target_mbid: mbid,
+      suggested_assignments: [suggested],
+      positions: [suggested, manual].map((item, index) => ({
+        position_id: item.position_id,
+        medium: 1,
+        position: index + 1,
+        compatible_target_track_id: item.target_track_id,
+      })),
+      tracks: [suggested, manual].map((item, index) => ({
+        target_track_id: item.target_track_id,
+        medium: 1,
+        position: index + 1,
+        track_mbid: `native-${index}`,
+        recording_mbid: `recording-${index}`,
+      })),
     },
   });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mockCandidate(target);
   api.preview.mockResolvedValue({
     status: 200,
     data: { preview_digest: "digest" },
@@ -68,15 +76,35 @@ beforeEach(() => {
   api.confirm.mockResolvedValue({ status: 204 });
 });
 
-it("loads an exact candidate, previews an explicit selection, and confirms the same evidence", async () => {
+it("prefills only suggested matches and confirms a weak compatible track after manual selection", async () => {
   const { result } = renderHook(() => useLibraryReleaseRematch(input));
-  act(() => result.current?.onCandidateChange(target));
+  const selected = `https://musicbrainz.org/release/${target.toUpperCase()}`;
+  act(() => result.current?.onCandidateChange(` ${selected} `));
   act(() => result.current?.onLoad());
-  await waitFor(() => expect(result.current?.positions).toHaveLength(1));
-  expect(result.current?.positions?.[0].choices[0].id).toBe("track");
-  act(() => result.current?.onSelect("position", "track"));
+  await waitFor(() => expect(result.current?.positions).toHaveLength(2));
+  expect(api.start).toHaveBeenCalledWith(
+    "release",
+    { old_mbid: old, selected_release: selected },
+    expect.anything(),
+  );
+  expect(api.candidate).toHaveBeenCalledWith(
+    "release",
+    { old_mbid: old, target_mbid: target },
+    expect.anything(),
+  );
+  expect(result.current?.positions?.[0].selectedTargetId).toBe("track");
+  expect(result.current?.positions?.[1].selectedTargetId).toBeFalsy();
+  expect(result.current?.positions?.[1].choices[0].id).toBe("other-track");
+  act(() => result.current?.onPreview());
+  expect(api.preview).not.toHaveBeenCalled();
+  act(() => result.current?.onSelect("weak", "other-track"));
   act(() => result.current?.onPreview());
   await waitFor(() => expect(result.current?.preview).not.toBeNull());
+  expect(api.preview).toHaveBeenCalledWith(
+    "release",
+    { old_mbid: old, target_mbid: target, assignments: [suggested, manual] },
+    expect.anything(),
+  );
   act(() => result.current?.onConfirm());
   await waitFor(() => expect(input.onConfirmed).toHaveBeenCalledOnce());
   expect(api.confirm).toHaveBeenCalledWith(
@@ -85,11 +113,38 @@ it("loads an exact candidate, previews an explicit selection, and confirms the s
       old_mbid: old,
       target_mbid: target,
       preview_digest: "digest",
-      assignments: [{ position_id: "position", target_track_id: "track" }],
+      assignments: [suggested, manual],
     }),
     expect.anything(),
   );
   expect(result.current?.positions).toBeNull();
+});
+
+it("keeps explicit clears and manual picks only for the same candidate", async () => {
+  const { result } = renderHook(() => useLibraryReleaseRematch(input));
+  const selections = () =>
+    result.current?.positions?.map((row) => row.selectedTargetId ?? "");
+  async function load(count: number) {
+    act(() => result.current?.onLoad());
+    await waitFor(() => {
+      expect(api.candidate).toHaveBeenCalledTimes(count);
+      expect(result.current?.busy).toBe(false);
+    });
+  }
+  act(() => result.current?.onCandidateChange(target));
+  await load(1);
+  expect(selections()).toEqual(["track", ""]);
+  act(() => result.current?.onSelect("position", ""));
+  act(() => result.current?.onSelect("weak", "other-track"));
+  await load(2);
+  expect(selections()).toEqual(["", "other-track"]);
+
+  // Keep the choice IDs identical so only the new release invalidates the edits.
+  const next = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  mockCandidate(next);
+  act(() => result.current?.onCandidateChange(next));
+  await load(3);
+  expect(selections()).toEqual(["track", ""]);
 });
 
 it("does not apply an obsolete candidate response or expose unverified choices", async () => {
@@ -112,6 +167,7 @@ it("does not apply an obsolete candidate response or expose unverified choices",
         local_id: "release",
         old_mbid: old,
         target_mbid: target,
+        suggested_assignments: [],
         positions: [],
         tracks: [],
       },
@@ -133,7 +189,7 @@ it("does not show a preview on request failure", async () => {
 it("reads the operation snapshot before using the candidate and omits unverified targets", async () => {
   api.start.mockResolvedValue({
     status: 202,
-    data: { id: "operation", state: "running" },
+    data: { id: "operation", state: "running", target_mbid: target },
   });
   api.operation.mockResolvedValue({
     status: 200,
@@ -145,6 +201,7 @@ it("reads the operation snapshot before using the candidate and omits unverified
       local_id: "release",
       old_mbid: old,
       target_mbid: target,
+      suggested_assignments: [],
       positions: [{ position_id: "position", medium: 1, position: 1 }],
       tracks: [
         {

@@ -58,11 +58,13 @@ type LibraryReleaseRematchTargetTrack struct {
 }
 
 type LibraryReleaseRematchCandidate struct {
-	LocalID    uuid.UUID                          `json:"local_id"`
-	OldMBID    uuid.UUID                          `json:"old_mbid"`
-	TargetMBID uuid.UUID                          `json:"target_mbid"`
-	Positions  []LibraryReleaseRematchPosition    `json:"positions"`
-	Tracks     []LibraryReleaseRematchTargetTrack `json:"tracks"`
+	SuggestedAssignments []LibraryReleaseRematchAssignment  `json:"suggested_assignments"`
+	Matching             *PublishedAlbum                    `json:"-"`
+	LocalID              uuid.UUID                          `json:"local_id"`
+	OldMBID              uuid.UUID                          `json:"old_mbid"`
+	TargetMBID           uuid.UUID                          `json:"target_mbid"`
+	Positions            []LibraryReleaseRematchPosition    `json:"positions"`
+	Tracks               []LibraryReleaseRematchTargetTrack `json:"tracks"`
 }
 
 type musicBrainzManualReleaseInput struct {
@@ -148,6 +150,7 @@ func (repository *LibraryRepository) ReadLibraryReleaseRematchCandidate(ctx cont
 		if err != nil {
 			return err
 		}
+		result.Matching = state.Matching
 		if err := tx.NewRaw(`SELECT p.id AS position_id,p.medium,p.position,
 			old_track.release_id AS old_release_id,
 			COALESCE(old_recording.provider_key,'') AS old_recording_key,
@@ -206,17 +209,23 @@ func (repository *LibraryRepository) ReadLibraryReleaseRematchCandidate(ctx cont
 }
 
 type musicBrainzManualReleaseState struct {
-	SourceID         uuid.UUID
-	Configuration    string
-	OutputEpoch      uuid.UUID
-	IssueFetchOrder  int64
-	LocalID          uuid.UUID
-	OldProviderID    uuid.UUID
-	TargetProviderID uuid.UUID
-	TargetRevision   int64
-	TargetGeneration int64
-	TargetSHA256     []byte
-	Tracks           []musicBrainzManualReleaseTrackPlan
+	Editions           json.RawMessage
+	Matching           *PublishedAlbum `json:"-"`
+	Threshold          float64
+	CaptureDigest      string
+	ProjectionRevision string
+	Dependencies       *MatchingCanonicalDependencies
+	SourceID           uuid.UUID
+	Configuration      string
+	OutputEpoch        uuid.UUID
+	IssueFetchOrder    int64
+	LocalID            uuid.UUID
+	OldProviderID      uuid.UUID
+	TargetProviderID   uuid.UUID
+	TargetRevision     int64
+	TargetGeneration   int64
+	TargetSHA256       []byte
+	Tracks             []musicBrainzManualReleaseTrackPlan
 }
 
 func (repository *LibraryRepository) previewMusicBrainzManualRelease(ctx context.Context, input musicBrainzManualReleaseInput) (string, error) {
@@ -412,6 +421,9 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 	if err != nil {
 		return state, fmt.Errorf("read target for manual musicbrainz release rematch: %w", err)
 	}
+	if err := state.readRematchInputs(ctx, tx, input); err != nil {
+		return state, err
+	}
 	if input.Assignments == nil {
 		return state, nil
 	}
@@ -469,4 +481,48 @@ func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, provi
 		return errMusicBrainzManualReleaseConflict
 	}
 	return notifyProviderLocalBindings(ctx, tx, "release", state.LocalID)
+}
+
+// Candidate, preview and confirm read the same inputs in their respective
+// repeatable-read snapshots. Missing scoring evidence never grants compatibility.
+func (state *musicBrainzManualReleaseState) readRematchInputs(ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput) error {
+	// metadata_edition follows the binding via ON UPDATE CASCADE. A pin on
+	// that binding cannot be silently transferred to a different edition.
+	var pinned bool
+	if err := tx.NewRaw(`SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY d.position_id),'[]'::jsonb),
+		COALESCE(bool_or(d.pinned AND d.provider_id=? AND d.provider_release_id=?),false)
+		FROM metadata_edition d WHERE d.release_id=?`, input.Source.ProviderID, state.OldProviderID, input.LocalID).
+		Scan(ctx, &state.Editions, &pinned); err != nil {
+		return fmt.Errorf("read rematch editions: %w", err)
+	}
+	if pinned {
+		return ErrLibraryReleaseRematchConflict
+	}
+	album, err := readPublishedInputs(ctx, tx, input.LocalID, false)
+	if err != nil {
+		return err
+	}
+	state.Threshold = album.Threshold
+	if len(album.Captures) == 0 {
+		return nil
+	}
+	state.CaptureDigest, err = matchingLocalRecheckCaptureDigest(album.Captures)
+	if err != nil {
+		return err
+	}
+	album.Snapshot, err = readCanonicalMusicBrainzMatchingSnapshot(ctx, tx, input.Source.Endpoint,
+		input.Source.ConfigurationIdentity, []string{input.TargetMBID.String()}, nil, false)
+	if errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || errors.Is(err, ErrMatchingRecordingCardsUnavailable) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if album.Snapshot.Source.ID != input.Source.ID {
+		return ErrLibraryReleaseRematchConflict
+	}
+	state.ProjectionRevision = album.Snapshot.AcceptedProjectionRevision
+	state.Dependencies = album.Snapshot.CanonicalDependencies
+	state.Matching = &album
+	return nil
 }

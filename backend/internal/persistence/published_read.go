@@ -78,6 +78,12 @@ func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid
 }
 
 func readPublishedCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (PublishedAlbum, error) {
+	return readPublishedInputs(ctx, tx, releaseID, true)
+}
+
+// Automatic comparison requires complete evidence and locks its inputs.
+// Manual suggestions use the transaction snapshot and skip missing evidence.
+func readPublishedInputs(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, automatic bool) (PublishedAlbum, error) {
 	var rows []struct {
 		PositionID uuid.UUID
 		Generation uuid.UUID
@@ -89,7 +95,7 @@ func readPublishedCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (
 		WHERE r.release_id=? ORDER BY r.medium,r.position,r.id`, releaseID).Scan(ctx, &rows); err != nil {
 		return PublishedAlbum{}, fmt.Errorf("read published album positions: %w", err)
 	}
-	if len(rows) == 0 {
+	if automatic && len(rows) == 0 {
 		return PublishedAlbum{}, ErrIncomingMatchConflict
 	}
 	album := PublishedAlbum{
@@ -100,20 +106,21 @@ func readPublishedCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (
 	for _, row := range rows {
 		// The rewrite reader follows CURRENT's original SHA and probe even
 		// after source cleanup. It also reads saved AcoustID evidence.
-		capture, err := publicationMatchingCapture(ctx, tx, row.PositionID, PublicationInputs{
-			Rewrite: &PublicationRewriteInput{CurrentGeneration: row.Generation},
-		})
+		capture, err := publicationRewriteCapture(ctx, tx, row.PositionID, row.Generation, automatic)
 		if err != nil {
 			return PublishedAlbum{}, err
 		}
 		if capture == nil || capture.VariantID == nil || *capture.VariantID != row.Source {
-			return PublishedAlbum{}, ErrMatchingAlbumReview
+			if automatic {
+				return PublishedAlbum{}, ErrMatchingAlbumReview
+			}
+			continue
 		}
 		album.Positions[row.PositionID] = row.Source
 		album.Generations[row.PositionID] = row.Generation
 		album.Captures = append(album.Captures, *capture)
 	}
-	raw, err := readMatchingLayoutPairThreshold(ctx, tx, true)
+	raw, err := readMatchingLayoutPairThreshold(ctx, tx, automatic)
 	if err != nil {
 		return PublishedAlbum{}, err
 	}
