@@ -46,7 +46,7 @@ func TestDetachedDeliveryDiagnosticRequiresMatchingObject(t *testing.T) {
 type operationDiagnosticStoreFuncs struct {
 	find   func(context.Context, deliverydiagnostic.ExecutionStamp, uuid.UUID) (persistence.OperationDiagnosticOwner, bool, error)
 	record func(context.Context, persistence.OperationDiagnosticOwner, deliverydiagnostic.ExecutionStamp, deliverydiagnostic.Facts, bool) (bool, error)
-	output func()
+	output func(deliverydiagnostic.ExecutionStamp, deliverydiagnostic.DeliveryOutput)
 }
 
 func (s operationDiagnosticStoreFuncs) FindOwner(ctx context.Context, stamp deliverydiagnostic.ExecutionStamp, id uuid.UUID) (persistence.OperationDiagnosticOwner, bool, error) {
@@ -57,9 +57,9 @@ func (s operationDiagnosticStoreFuncs) Record(ctx context.Context, owner persist
 	return s.record(ctx, owner, stamp, facts, failed)
 }
 
-func (s operationDiagnosticStoreFuncs) RecordOutput(context.Context, deliverydiagnostic.ExecutionStamp, deliverydiagnostic.DeliveryOutput) error {
+func (s operationDiagnosticStoreFuncs) RecordOutput(_ context.Context, stamp deliverydiagnostic.ExecutionStamp, output deliverydiagnostic.DeliveryOutput) error {
 	if s.output != nil {
-		s.output()
+		s.output(stamp, output)
 	}
 	return nil
 }
@@ -144,7 +144,7 @@ func TestDetachedDeliveryDoesNotReplaceCommittedRiverOutput(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	start := time.Now().UTC()
 	job := &rivertype.JobRow{ID: 31, Attempt: 1, AttemptedAt: &start}
-	store := operationDiagnosticStoreFuncs{output: func() {
+	store := operationDiagnosticStoreFuncs{output: func(deliverydiagnostic.ExecutionStamp, deliverydiagnostic.DeliveryOutput) {
 		t.Fatal("middleware tried to replace committed detached output")
 	}}
 	for _, workerErr := range []error{nil, errors.New("private error")} {

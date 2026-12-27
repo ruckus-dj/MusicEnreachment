@@ -53,11 +53,11 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) ||
 			!bytes.Equal(row.LocalLayout, request.LocalLayout) {
-			return automaticAlbumDispatchConflict("position_dispatch_grant_changed", ErrPublicationAdmissionConflict)
+			return automaticAlbumDispatchConflict("position_dispatch_grant_changed", ErrPublicationAdmissionInputsChanged)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("position_dispatch_scope_changed", ErrPublicationAdmissionConflict)
+				return automaticAlbumDispatchConflict("position_dispatch_scope_changed", ErrPublicationAdmissionInputsChanged)
 			}
 		}
 		for _, position := range scope {
@@ -270,7 +270,7 @@ func recheckAutomaticAlbumDemandAuthority(ctx context.Context, tx bun.Tx, grant 
 		return fmt.Errorf("recheck automatic album demand grant: %w", err)
 	}
 	if !sameGrant {
-		return automaticAlbumDispatchConflict(conflictReason, ErrPublicationAdmissionConflict)
+		return automaticAlbumDispatchConflict(conflictReason, ErrPublicationAdmissionInputsChanged)
 	}
 	return ErrPublicationAlbumDeliveryStale
 }

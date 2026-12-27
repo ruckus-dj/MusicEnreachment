@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -17,9 +20,24 @@ func TestPublicationRetryReportsStaleInputs(t *testing.T) {
 	t.Parallel()
 
 	cause := fmt.Errorf("revalidate publication candidate: %w", persistence.ErrPublicationAdmissionConflict)
-	facts, safeErr := safeDeliveryError(t.Context(), cause)
-	if facts.Reason != "inputs_changed" || safeErr == nil || safeErr.Error() != "delivery:inputs_changed" {
-		t.Fatalf("retry diagnostic = (%q, %v), want a safe inputs_changed reason", facts.Reason, safeErr)
+	for _, tt := range []struct {
+		err  error
+		want string
+	}{
+		{cause, "reason_unknown"},
+		{persistence.ErrPublicationAdmissionInputsChanged, "inputs_changed"},
+		{persistence.ErrAutomaticAlbumInvalidLookup, "invalid_input"},
+		{persistence.ErrPublicationAdmissionBusy, "resource_busy"},
+		{errors.Join(errors.New("read recheck"), cause), "reason_unknown"},
+		{errors.Join(persistence.ErrPublicationAlbumDeliveryStale, cause), "reason_unknown"},
+		{errors.Join(persistence.ErrPublicationProjectionBusy, cause), "database_contention"},
+		{errors.Join(persistence.ErrPublicationAdmissionInputsChanged, &pgconn.PgError{Code: "40001"}), "database_contention"},
+	} {
+		facts, safeErr := safeDeliveryError(t.Context(), fmt.Errorf("private: %w", tt.err))
+		if facts.Reason != tt.want || !errors.Is(safeErr, persistence.ErrPublicationAdmissionConflict) ||
+			safeErr.Error() != "delivery:"+tt.want {
+			t.Fatalf("retry diagnostic = (%q, %v), want a safe %s reason", facts.Reason, safeErr, tt.want)
+		}
 	}
 
 	// A snooze can reuse the attempt number. Only the actual start time
@@ -48,15 +66,57 @@ func TestPublicationRetryReportsStaleInputs(t *testing.T) {
 	}
 
 	// Do not invent a cause for legacy or unexpected errors without a typed reason.
-	facts, _ = safeDeliveryError(t.Context(), errors.New(cause.Error()))
+	facts, _ := safeDeliveryError(t.Context(), errors.New(cause.Error()))
 	if facts.Reason != "reason_unknown" {
 		t.Fatalf("untyped retry reason = %q, want reason_unknown", facts.Reason)
 	}
+}
 
-	busy := errors.Join(persistence.ErrPublicationAdmissionConflict, persistence.ErrPublicationProjectionBusy)
-	facts, _ = safeDeliveryError(t.Context(), busy)
-	if facts.Reason != "database_contention" {
-		t.Fatalf("contended projection retry reason = %q, want database_contention", facts.Reason)
+type albumRetryCase struct {
+	cause  error
+	reason string
+	state  string
+	snooze time.Duration
+}
+
+// Drive the same River job twice. A snooze returns the attempt number to River.
+func exerciseAlbumRetry(t *testing.T, row *rivertype.JobRow, retry albumRetryCase, work func(context.Context) error, redeliver func()) {
+	t.Helper()
+	start := time.Unix(100, 0).UTC()
+	row.AttemptedAt = &start
+	first := deliverydiagnostic.ExecutionStamp{JobID: row.ID, Attempt: row.Attempt, AttemptedAt: start}
+	outputs := 0
+	store := operationDiagnosticStoreFuncs{output: func(stamp deliverydiagnostic.ExecutionStamp, output deliverydiagnostic.DeliveryOutput) {
+		outputs++
+		if stamp != first || output.Reason != retry.reason || output.SQLState != retry.state || output.Failed || output.Cancelled {
+			t.Fatalf("retry output for %+v = %+v, want %+v for %+v", stamp, output, retry, first)
+		}
+	}}
+	run := diagnoseDelivery(slog.New(slog.DiscardHandler), store)
+	err := run(t.Context(), row, work)
+	var snooze *river.JobSnoozeError
+	if retry.snooze > 0 {
+		if !errors.As(err, &snooze) || snooze.Duration != retry.snooze {
+			t.Fatalf("expected %v snooze, got %v", retry.snooze, err)
+		}
+	} else {
+		if !errors.Is(err, retry.cause) || err.Error() != "delivery:"+retry.reason {
+			t.Fatalf("expected ordinary retry, got %v", err)
+		}
+		row.Attempt++
+	}
+	redeliver()
+	next := start.Add(max(retry.snooze, time.Second))
+	row.AttemptedAt = &next
+	err = run(t.Context(), row, func(ctx context.Context) error {
+		stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+		if !ok || stamp.JobID != first.JobID || stamp.Attempt != row.Attempt || stamp.AttemptedAt != next || stamp.Reference() == first.Reference() {
+			t.Fatalf("redelivery stamp = %+v after %+v", stamp, first)
+		}
+		return work(ctx)
+	})
+	if err != nil || outputs != 1 {
+		t.Fatalf("redelivery = %v, retry outputs = %d", err, outputs)
 	}
 }
 

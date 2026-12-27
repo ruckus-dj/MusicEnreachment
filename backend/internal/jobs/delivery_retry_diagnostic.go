@@ -131,7 +131,10 @@ func deliveryDomainReason(err error) string {
 		return "publication_staging_writer_busy"
 	case errors.Is(err, service.ErrPublicationStagingBusy):
 		return "publication_staging_capacity_full"
+	case errors.Is(err, persistence.ErrAutomaticAlbumInvalidLookup):
+		return "invalid_input"
 	case errors.Is(err, errDeliveryResourceBusy),
+		errors.Is(err, persistence.ErrPublicationAdmissionBusy),
 		errors.Is(err, persistence.ErrCoverArtOriginalRequestBusy),
 		errors.Is(err, persistence.ErrPreparedPublicationInstallPending),
 		errors.Is(err, persistence.ErrOrdinaryPublicationInstallPending),
@@ -139,6 +142,9 @@ func deliveryDomainReason(err error) string {
 		errors.Is(err, persistence.ErrToolsRootMoveActive),
 		errors.Is(err, persistence.ErrArtistDiscographyBusy):
 		return "resource_busy"
+	case errors.Is(err, persistence.ErrPublicationSlotClaimLost):
+		// The position must replan, but the slot also checks ownership.
+		return "reason_unknown"
 	case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh),
 		errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged),
 		errors.Is(err, persistence.ErrCurrentArtistWakeInputsChanged),
@@ -146,10 +152,9 @@ func deliveryDomainReason(err error) string {
 		errors.Is(err, persistence.ErrIncomingMatchConflict),
 		errors.Is(err, service.ErrMatchingGroupingDirty),
 		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged),
-		errors.Is(err, persistence.ErrPublicationAdmissionConflict),
+		errors.Is(err, persistence.ErrPublicationAdmissionInputsChanged),
 		errors.Is(err, persistence.ErrPublicationAssetInputsChanged),
 		errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged),
-		errors.Is(err, persistence.ErrPublicationAlbumDeliveryStale),
 		errors.Is(err, persistence.ErrSourceAnalysisStale),
 		errors.Is(err, service.ErrSourceAnalysisInputChanged):
 		return "inputs_changed"

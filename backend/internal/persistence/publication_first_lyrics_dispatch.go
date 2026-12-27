@@ -41,11 +41,11 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			return ErrPublicationAlbumDeliveryStale
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) {
-			return automaticAlbumDispatchConflict("lyrics_demand_grant_changed", ErrPublicationAdmissionConflict)
+			return automaticAlbumDispatchConflict("lyrics_demand_grant_changed", ErrPublicationAdmissionInputsChanged)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("lyrics_demand_scope_changed", ErrPublicationAdmissionConflict)
+				return automaticAlbumDispatchConflict("lyrics_demand_scope_changed", ErrPublicationAdmissionInputsChanged)
 			}
 		}
 		for _, position := range scope {
@@ -59,11 +59,11 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 		for _, lookup := range lookups {
 			if lookup.ApplyOperationID != request.ApplyOperationID || lookup.Delivery != request.Delivery ||
 				len(request.PositionWorkIDs(lookup.PositionID)) == 0 || !validSHA256(lookup.LookupKey) {
-				return automaticAlbumDispatchConflict("lyrics_demand_invalid_lookup", ErrPublicationAdmissionConflict)
+				return automaticAlbumDispatchConflict("lyrics_demand_invalid_lookup", ErrAutomaticAlbumInvalidLookup)
 			}
 			if key, exists := seen[lookup.PositionID]; exists {
 				if key != lookup.LookupKey {
-					return automaticAlbumDispatchConflict("lyrics_demand_conflicting_lookup_keys", ErrPublicationAdmissionConflict)
+					return automaticAlbumDispatchConflict("lyrics_demand_conflicting_lookup_keys", ErrAutomaticAlbumInvalidLookup)
 				}
 				continue
 			}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -169,21 +170,51 @@ func TestPublicationAutoAlbumWorkerRefreshesAfterAdmissionNeedsRefresh(t *testin
 }
 
 func TestPublicationAutoAlbumWorkerKeepsTransientDependencyAtFinalAttempt(t *testing.T) {
-	repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
-		return &persistence.PublicationAutoAlbumRequest{}, nil
-	}}
-	admitter := &publicationAutoAlbumWorkerAdmitter{admit: func(int) error {
-		return fmt.Errorf("%w: %w", service.ErrPublicationArtwork, service.ErrProviderArtworkPending)
-	}}
-	worker := NewPublicationAutoAlbumWorker(repository, admitter)
-
-	err := worker.Work(context.Background(), publicationAutoAlbumTestJob(5, 5))
-	var snooze *river.JobSnoozeError
-	if !errors.As(err, &snooze) || snooze.Duration != publicationAutoAlbumTransientSnooze {
-		t.Fatalf("Work() error = %v, want short transient snooze", err)
-	}
-	if len(repository.completions) != 0 {
-		t.Fatalf("transient dependency settled the durable request: %v", repository.completions)
+	pending := fmt.Errorf("%w: %w", service.ErrPublicationArtwork, service.ErrProviderArtworkPending)
+	for _, retry := range []albumRetryCase{
+		{pending, "dependency_pending", "", publicationAutoAlbumTransientSnooze},
+		{persistence.ErrPublicationAdmissionInputsChanged, "inputs_changed", "", 0},
+		{persistence.ErrAutomaticAlbumInvalidLookup, "invalid_input", "", 0},
+		{persistence.ErrPublicationAdmissionConflict, "reason_unknown", "", 0},
+		{errors.Join(persistence.ErrPublicationAdmissionConflict, &pgconn.PgError{Code: "40001"}), "database_contention", "40001", 0},
+		{errors.Join(persistence.ErrPublicationAdmissionConflict, &pgconn.PgError{Code: "40P01"}), "database_contention", "40P01", 0},
+	} {
+		job := publicationAutoAlbumTestJob(4, 5)
+		job.Kind = job.Args.Kind()
+		if retry.snooze > 0 {
+			job.Attempt = job.MaxAttempts
+		}
+		current := persistence.PublicationAutoAlbumRequest{ApplyOperationID: job.Args.ApplyOperationID, Delivery: job.Args.Delivery, OutputEpoch: uuid.New()}
+		repository := &publicationAutoAlbumWorkerRepository{read: func(int) (*persistence.PublicationAutoAlbumRequest, error) {
+			snapshot := current
+			return &snapshot, nil
+		}}
+		admitter := &publicationAutoAlbumWorkerAdmitter{}
+		admitter.admit = func(call int) error {
+			if call == 1 {
+				if !errors.Is(retry.cause, persistence.ErrPublicationAdmissionInputsChanged) {
+					return retry.cause
+				}
+				current.OutputEpoch = uuid.New()
+			}
+			if admitter.request.OutputEpoch != current.OutputEpoch {
+				return persistence.ErrPublicationAdmissionInputsChanged
+			}
+			return nil
+		}
+		worker := NewPublicationAutoAlbumWorker(repository, admitter)
+		exerciseAlbumRetry(t, job.JobRow, retry, func(ctx context.Context) error {
+			return worker.Work(ctx, job)
+		}, func() {
+			if len(repository.completions) != 0 || repository.reads != 1 || admitter.calls != 1 {
+				t.Fatalf("premature settlement or inline retry: %+v", repository)
+			}
+		})
+		if repository.reads != 2 || admitter.calls != 2 || admitter.request.OutputEpoch != current.OutputEpoch ||
+			len(repository.completions) != 1 || repository.completions[0] ||
+			repository.completedID != job.Args.ApplyOperationID || repository.completedDelivery != job.Args.Delivery {
+			t.Fatalf("redelivery after %+v: %+v", retry, repository)
+		}
 	}
 }
 

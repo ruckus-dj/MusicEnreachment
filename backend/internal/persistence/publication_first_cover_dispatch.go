@@ -66,12 +66,15 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 		if row == nil {
 			return ErrPublicationAlbumDeliveryStale
 		}
-		if len(scope) == 0 || len(scope) != len(request.Scope) || row.ReleaseID != request.ReleaseID || row.OutputEpoch != request.OutputEpoch {
+		if len(scope) != len(request.Scope) || row.ReleaseID != request.ReleaseID || row.OutputEpoch != request.OutputEpoch {
+			return automaticAlbumDispatchConflict("cover_demand_grant_changed", ErrPublicationAdmissionInputsChanged)
+		}
+		if len(scope) == 0 {
 			return automaticAlbumDispatchConflict("cover_demand_grant_changed", ErrPublicationAdmissionConflict)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("cover_demand_scope_changed", ErrPublicationAdmissionConflict)
+				return automaticAlbumDispatchConflict("cover_demand_scope_changed", ErrPublicationAdmissionInputsChanged)
 			}
 		}
 		grant = row
@@ -177,7 +180,7 @@ func planAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automati
 		return plan, err
 	}
 	if current.Library.ActiveEpoch != row.OutputEpoch {
-		return plan, automaticAlbumDispatchConflict("cover_demand_epoch_changed", ErrPublicationAdmissionConflict)
+		return plan, automaticAlbumDispatchConflict("cover_demand_epoch_changed", ErrPublicationAdmissionInputsChanged)
 	}
 	if current.ArtworkEditionMBID != editionID {
 		return plan, automaticAlbumDispatchConflict("cover_demand_edition_changed", ErrPublicationAlbumEditionChanged)

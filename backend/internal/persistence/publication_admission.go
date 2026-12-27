@@ -29,7 +29,14 @@ import (
 
 // ErrPublicationAdmissionConflict reports that authoritative publication state
 // changed or refuses the requested admission.
-var ErrPublicationAdmissionConflict = errors.New("publication admission conflicts with current state")
+var (
+	ErrPublicationAdmissionConflict = errors.New("publication admission conflicts with current state")
+
+	// Refine the diagnostic without changing the admission contract or retry policy.
+	ErrPublicationAdmissionInputsChanged = fmt.Errorf("%w", ErrPublicationAdmissionConflict)
+	ErrPublicationAdmissionBusy          = fmt.Errorf("%w", ErrPublicationAdmissionConflict)
+	ErrAutomaticAlbumInvalidLookup       = fmt.Errorf("%w", ErrPublicationAdmissionConflict)
+)
 
 // PublicationAdmissionConflictReason reports only a fixed diagnostic code
 // for a recognized witness failure, never the underlying error text.
@@ -42,7 +49,7 @@ func PublicationAdmissionConflictReason(err error) string {
 	case errors.Is(err, errPublicationSourceSelectionChanged),
 		errors.Is(err, ErrAutomaticAlbumCurrentSourceChanged):
 		return "source_association_changed"
-	case errors.Is(err, errPublicationSlotChanged):
+	case errors.Is(err, ErrPublicationSlotClaimLost):
 		// The slot write checks both ownership and the planning witness.
 		// It does not expose which predicate failed.
 		return "position_slot_witness_changed"
@@ -463,7 +470,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if currentAlbum {
 			return uuid.Nil, ErrAutomaticAlbumPositionSuperseded
 		}
-		return uuid.Nil, fmt.Errorf("admit publication: output epoch changed: %w", ErrPublicationAdmissionConflict)
+		return uuid.Nil, fmt.Errorf("admit publication: output epoch changed: %w", ErrPublicationAdmissionInputsChanged)
 	}
 	// Observe the slot before checking CURRENT and any matching bridge.
 	// Its revision is independent of producer demand and catalog writes.
@@ -487,8 +494,11 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, fmt.Errorf("admit publication: position does not belong to expected release: %w", ErrPublicationAdmissionConflict)
 	}
 	blocked, err := matchingRecheckPublicationUsesPosition(ctx, tx, epoch, position)
-	if err != nil || blocked {
+	if err != nil {
 		return uuid.Nil, fmt.Errorf("admit publication: check unsettled matching recheck: %w", errors.Join(err, ErrPublicationAdmissionConflict))
+	}
+	if blocked {
+		return uuid.Nil, fmt.Errorf("admit publication: check unsettled matching recheck: %w", ErrPublicationAdmissionBusy)
 	}
 	// Automatic and explicit first selection prove the resulting association
 	// after their conditional selection update below.
@@ -590,7 +600,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if currentAlbum {
 			return uuid.Nil, AutomaticAlbumPositionBusy{OwnerOperationID: active}
 		}
-		return uuid.Nil, fmt.Errorf("admit publication: position already has an unfinished attempt: %w", ErrPublicationAdmissionConflict)
+		return uuid.Nil, fmt.Errorf("admit publication: position already has an unfinished attempt: %w", ErrPublicationAdmissionBusy)
 	} else if err != sql.ErrNoRows {
 		return uuid.Nil, fmt.Errorf("admit publication: check active attempt: %w", err)
 	}
@@ -627,7 +637,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		return uuid.Nil, err
 	}
 	if err := claimAdmissionSlots(ctx, tx, request, releaseID, positionTrackID, ownerRevision); err != nil {
-		if currentAlbum && errors.Is(err, errPublicationSlotChanged) {
+		if currentAlbum && errors.Is(err, ErrPublicationSlotClaimLost) {
 			return uuid.Nil, fmt.Errorf("%w: %w", ErrAutomaticAlbumCurrentInputsChanged, err)
 		}
 		return uuid.Nil, fmt.Errorf("admit publication: position ownership changed: %w", err)

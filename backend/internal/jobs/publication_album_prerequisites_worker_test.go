@@ -5,7 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -15,12 +18,14 @@ import (
 
 type automaticAlbumPositionWorkerFixture struct {
 	err        error
+	execution  persistence.AutomaticAlbumJobExecution
 	completed  bool
 	failed     bool
 	diagnostic *deliverydiagnostic.Facts
 }
 
-func (fixture *automaticAlbumPositionWorkerFixture) AdmitAutomaticAlbumPosition(context.Context, persistence.AutomaticAlbumPositionArgs, persistence.AutomaticAlbumJobExecution) error {
+func (fixture *automaticAlbumPositionWorkerFixture) AdmitAutomaticAlbumPosition(_ context.Context, _ persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution) error {
+	fixture.execution = execution
 	return fixture.err
 }
 
@@ -31,15 +36,38 @@ func (fixture *automaticAlbumPositionWorkerFixture) CompleteAutomaticAlbumReadyP
 
 func TestAutomaticAlbumPositionWorkerReplansChangedInputs(t *testing.T) {
 	t.Parallel()
-	fixture := &automaticAlbumPositionWorkerFixture{err: service.ErrAutomaticAlbumCurrentInputsChanged}
-	worker := NewAutomaticAlbumPositionWorker(fixture, fixture, nil)
-	job := &river.Job[persistence.AutomaticAlbumPositionArgs]{
-		JobRow: &rivertype.JobRow{ID: 1, Attempt: 1, MaxAttempts: 2},
-	}
-	err := worker.Work(t.Context(), job)
-	var snooze *river.JobSnoozeError
-	if !errors.As(err, &snooze) || snooze.Duration != publicationAutoAlbumTransientSnooze || fixture.completed {
-		t.Fatalf("changed inputs: err=%v completed=%t", err, fixture.completed)
+	for _, retry := range []albumRetryCase{
+		{service.ErrAutomaticAlbumCurrentInputsChanged, "inputs_changed", "", publicationAutoAlbumTransientSnooze},
+		{errors.Join(service.ErrAutomaticAlbumCurrentInputsChanged, persistence.ErrPublicationSlotClaimLost), "reason_unknown", "", publicationAutoAlbumTransientSnooze},
+		{service.AutomaticAlbumPositionBusy{OwnerOperationID: uuid.New()}, "album_position_busy", "", time.Minute},
+		{persistence.ErrPublicationAdmissionBusy, "resource_busy", "", 0},
+		{persistence.ErrPublicationAdmissionConflict, "reason_unknown", "", 0},
+		{errors.Join(persistence.ErrPublicationAdmissionConflict, &pgconn.PgError{Code: "40001"}), "database_contention", "40001", 0},
+		{errors.Join(persistence.ErrPublicationAdmissionConflict, &pgconn.PgError{Code: "40P01"}), "database_contention", "40P01", 0},
+	} {
+		fixture := &automaticAlbumPositionWorkerFixture{err: retry.cause}
+		worker := NewAutomaticAlbumPositionWorker(fixture, fixture, nil)
+		job := &river.Job[persistence.AutomaticAlbumPositionArgs]{
+			JobRow: &rivertype.JobRow{ID: 1, Attempt: 1, MaxAttempts: 2},
+			Args:   persistence.AutomaticAlbumPositionArgs{ApplyOperationID: uuid.New(), Delivery: uuid.New(), PositionID: uuid.New()},
+		}
+		job.Kind = job.Args.Kind()
+		exerciseAlbumRetry(t, job.JobRow, retry, func(ctx context.Context) error {
+			err := worker.Work(ctx, job)
+			want := persistence.AutomaticAlbumJobExecution{ID: job.ID, Attempt: job.Attempt, AttemptedAt: job.AttemptedAt}
+			if fixture.execution != want {
+				t.Fatalf("position execution = %+v, want %+v", fixture.execution, want)
+			}
+			return err
+		}, func() {
+			if fixture.completed {
+				t.Fatalf("retry settled position: %+v", retry)
+			}
+			fixture.err = nil
+		})
+		if !fixture.completed || fixture.failed || fixture.diagnostic != nil {
+			t.Fatalf("redelivery after %+v: %+v", retry, fixture)
+		}
 	}
 }
 
@@ -66,7 +94,7 @@ func TestAutomaticAlbumPositionWorkerReportsOnlyTerminalFailure(t *testing.T) {
 		{
 			name: "unclassified admission conflict is a final failure",
 			err:  persistence.ErrPublicationAdmissionConflict, wantErr: persistence.ErrPublicationAdmissionConflict,
-			attempt: 2, complete: true, reason: "inputs_changed",
+			attempt: 2, complete: true, reason: "reason_unknown",
 		},
 		{name: "satisfied grant", err: persistence.ErrAutomaticAlbumPositionSuperseded, attempt: 1, complete: true},
 		{
