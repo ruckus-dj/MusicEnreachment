@@ -30,7 +30,7 @@ func (repository *SourceInventoryRepository) RetireSourceAnalysisWorkArtifact(
 		return errors.New("retire staged source analysis artifact: invalid delivery or remover")
 	}
 	var removalErr error
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := advisoryXactLock(ctx, tx, true, toolsCoordinationNamespace, workDirectoryCoordinationLock); err != nil {
 			return fmt.Errorf("lock staged work directory for retirement: %w", err)
 		}
@@ -86,9 +86,41 @@ func (repository *SourceInventoryRepository) RetireSourceAnalysisWorkArtifact(
 		// If a crash prevents this commit, recovery still owns the registered
 		// leaf. Reconciliation treats an already absent leaf as cleaned.
 		_, err := tx.NewRaw(`DELETE FROM source_analysis_artifact WHERE id=?`, artifact.ID).Exec(ctx)
-		return err
+		if err != nil || artifact.OwnerOperationID == operationID {
+			return err
+		}
+		return deleteOrphanedArtifactExecution(ctx, tx.Tx, &artifact)
 	})
 	return errors.Join(err, removalErr)
+}
+
+func deleteOrphanedArtifactExecution(ctx context.Context, tx *sql.Tx, artifact *SourceAnalysisArtifact) error {
+	args := []any{artifact.WorkID, artifact.OwnerOperationID, artifact.OwnerOperationAttempt, artifact.OwnerJobID}
+	// Wait for history deletion, or keep the creator locked until commit so
+	// history cleanup can see the artifact removal when it takes ownership.
+	var locked int
+	err := tx.QueryRowContext(ctx, `SELECT 1 FROM source_analysis_work_execution
+		WHERE work_id=$1 AND operation_id=$2 AND operation_attempt=$3 AND job_id=$4
+		AND NOT EXISTS (SELECT 1 FROM operation WHERE id=$2 FOR KEY SHARE)
+		FOR UPDATE`, args...).Scan(&locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock orphaned artifact execution: %w", err)
+	}
+	// A separate READ COMMITTED snapshot sees sibling removals committed
+	// while waiting for the execution lock. Never null out a borrower.
+	_, err = tx.ExecContext(ctx, `DELETE FROM source_analysis_work_execution
+		WHERE work_id=$1 AND operation_id=$2 AND operation_attempt=$3 AND job_id=$4
+		AND NOT EXISTS (SELECT 1 FROM source_analysis_artifact
+			WHERE work_id=$1 AND owner_operation_id=$2 AND owner_operation_attempt=$3 AND owner_job_id=$4)
+		AND NOT EXISTS (SELECT 1 FROM source_analysis_work_artifact_binding
+			WHERE work_id=$1 AND borrower_operation_id=$2 AND borrower_operation_attempt=$3 AND borrower_job_id=$4)`, args...)
+	if err != nil {
+		return fmt.Errorf("delete orphaned artifact execution: %w", err)
+	}
+	return nil
 }
 
 // RetireIdleSourceAnalysisArtifacts detaches temporary inputs left behind by

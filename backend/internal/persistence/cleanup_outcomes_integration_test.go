@@ -44,6 +44,91 @@ func admitCleanupOutcomeFixtureWithDatabase(t *testing.T, db *bun.DB) (context.C
 	return ctx, repo, id, SourceAnalysisArtifactCleanupFence{OperationID: op.ID, OperationAttempt: op.Attempt, JobID: client.jobID}
 }
 
+func finishCleanupWithConcurrentSibling(ctx context.Context, repo *SetupManagerRepository, session *OutputAdmissionSession,
+	fence SourceAnalysisArtifactCleanupFence, artifact *SourceAnalysisArtifact,
+) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	siblingID := uuid.New()
+	if _, err := repo.db.ExecContext(ctx, `INSERT INTO source_analysis_artifact
+		(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,owner_operation_attempt,owner_job_id,state)
+		SELECT ?,work_id,replace(relative_output_path,id::text,?::text),source_size_bytes,source_mtime,
+			owner_operation_id,owner_operation_attempt,owner_job_id,state FROM source_analysis_artifact WHERE id=?`,
+		siblingID, siblingID, artifact.ID); err != nil {
+		return err
+	}
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		return err
+	}
+	var pid int
+	if err := session.conn.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid); err != nil {
+		return err
+	}
+	tx, err := repo.db.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	var done chan struct{}
+	defer func() {
+		_ = tx.Rollback()
+		cancel()
+		if done != nil {
+			<-done
+		}
+	}()
+	var sibling SourceAnalysisArtifact
+	if err := tx.QueryRowContext(ctx, `DELETE FROM source_analysis_artifact WHERE id=$1
+		RETURNING work_id,owner_operation_id,owner_operation_attempt,owner_job_id`, siblingID).
+		Scan(&sibling.WorkID, &sibling.OwnerOperationID, &sibling.OwnerOperationAttempt, &sibling.OwnerJobID); err != nil {
+		return err
+	}
+	if err := deleteOrphanedArtifactExecution(ctx, tx, &sibling); err != nil {
+		return err
+	}
+
+	// Both statements initially see the other copy. Only a fresh snapshot after
+	// waiting for the execution lock can see the sibling's committed deletion.
+	var finishErr error
+	done = make(chan struct{})
+	go func() {
+		defer close(done)
+		finishErr = finishCleanupArtifact(ctx, session, fence, artifact.ID, SourceAnalysisArtifactCleanupOutcome{Succeeded: true})
+	}()
+	for {
+		select {
+		case <-done:
+			return errors.Join(errors.New("cleanup finished without waiting for the sibling execution lock"), finishErr)
+		default:
+		}
+		var blocked bool
+		if err := tx.QueryRowContext(ctx, "SELECT pg_backend_pid()=ANY(pg_blocking_pids($1))", pid).Scan(&blocked); err != nil {
+			return err
+		}
+		if blocked {
+			break
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	<-done
+	if finishErr != nil {
+		return finishErr
+	}
+	var settled bool
+	if err := session.conn.QueryRowContext(ctx, `SELECT
+		NOT EXISTS (SELECT FROM operation WHERE id=$2)
+		AND NOT EXISTS (SELECT FROM source_analysis_artifact WHERE work_id=w.id)
+		AND NOT EXISTS (SELECT FROM source_analysis_work_execution WHERE work_id=w.id)
+		FROM source_analysis_work w WHERE w.id=$1`, artifact.WorkID, artifact.OwnerOperationID).Scan(&settled); err != nil {
+		return err
+	}
+	if !settled {
+		return errors.New("concurrent cleanup left creator history, artifact or execution behind")
+	}
+	return nil
+}
+
 func runCleanupOutcomeDeletedAndMissingFinalizeArtifactAndRedelivery(t *testing.T, db *bun.DB) {
 	for _, outcomeName := range []string{"deleted", "missing"} {
 		t.Run(outcomeName, func(t *testing.T) {

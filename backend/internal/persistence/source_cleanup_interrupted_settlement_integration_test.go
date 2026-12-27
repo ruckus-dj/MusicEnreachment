@@ -20,12 +20,13 @@ import (
 func TestInterruptedCleanupFinishesFromCommittedOutcomes(t *testing.T) {
 	ctx, repo, artifactID, fence := admitCleanupOutcomeFixture(t)
 	if err := repo.withCleanupDeliverySession(ctx, fence.OperationID, func(session *OutputAdmissionSession) error {
-		if _, err := claimCleanupArtifact(ctx, session, fence, artifactID); err != nil {
+		artifact, err := claimCleanupArtifact(ctx, session, fence, artifactID)
+		if err != nil {
 			return err
 		}
 		// Commit the successful item outcome, but simulate losing the delivery
 		// before it could settle its enclosing operation.
-		return finishCleanupArtifact(ctx, session, fence, artifactID, SourceAnalysisArtifactCleanupOutcome{Succeeded: true})
+		return finishCleanupWithConcurrentSibling(ctx, repo, session, fence, artifact)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -165,5 +166,7 @@ func TestInterruptedCleanupAfterUnlinkRequiresExplicitSettlement(t *testing.T) {
 		creatorID, workID).Scan(ctx, &creatorExecution); err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("remaining work %s after explicit settlement: creator execution present=%t", workID, creatorExecution)
+	if creatorExecution {
+		t.Fatalf("explicit settlement left orphaned creator execution for work %s, creator %s", workID, creatorID)
+	}
 }

@@ -115,7 +115,11 @@ func (repository *SetupManagerRepository) withCleanupDeliverySession(ctx context
 }
 
 func (session *OutputAdmissionSession) RunInTx(ctx context.Context, callback func(*sql.Tx) error) error {
-	tx, err := session.conn.BeginTx(ctx, nil)
+	return session.runInTx(ctx, nil, callback)
+}
+
+func (session *OutputAdmissionSession) runInTx(ctx context.Context, options *sql.TxOptions, callback func(*sql.Tx) error) error {
+	tx, err := session.conn.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("begin output admission session transaction: %w", err)
 	}
@@ -665,7 +669,11 @@ func (repository *SetupManagerRepository) recoverInterruptedSourceAnalysisArtifa
 }
 
 func finishCleanupArtifact(ctx context.Context, session *OutputAdmissionSession, fence SourceAnalysisArtifactCleanupFence, artifactID uuid.UUID, outcome SourceAnalysisArtifactCleanupOutcome) error {
-	return session.RunInTx(ctx, func(tx *sql.Tx) error {
+	var options *sql.TxOptions
+	if outcome.Succeeded {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	return session.runInTx(ctx, options, func(tx *sql.Tx) error {
 		var path string
 		if err := tx.QueryRowContext(ctx, `SELECT relative_output_path FROM source_analysis_artifact_cleanup_item
 			WHERE artifact_id=$1 AND operation_id=$2 AND operation_attempt=$3 AND job_id=$4 AND state='claimed' FOR UPDATE`,
@@ -673,13 +681,19 @@ func finishCleanupArtifact(ctx context.Context, session *OutputAdmissionSession,
 			return fmt.Errorf("read exact cleanup claim: %w", err)
 		}
 		if outcome.Succeeded {
-			deleted, err := tx.ExecContext(ctx, `DELETE FROM source_analysis_artifact
+			var artifact SourceAnalysisArtifact
+			err := tx.QueryRowContext(ctx, `DELETE FROM source_analysis_artifact
 				WHERE id=$1 AND relative_output_path=$2 AND state IN ('cleanup_eligible','cleanup_failed')
-				AND NOT EXISTS (SELECT 1 FROM source_analysis_work_artifact_binding WHERE artifact_id=$1)`, artifactID, path)
+				AND NOT EXISTS (SELECT 1 FROM source_analysis_work_artifact_binding WHERE artifact_id=$1)
+				RETURNING work_id,owner_operation_id,owner_operation_attempt,owner_job_id`, artifactID, path).
+				Scan(&artifact.WorkID, &artifact.OwnerOperationID, &artifact.OwnerOperationAttempt, &artifact.OwnerJobID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return errors.New("delete cleaned artifact ownership row: ownership fence no longer matches")
+			}
 			if err != nil {
 				return fmt.Errorf("delete cleaned artifact ownership row: %w", err)
 			}
-			if err := requireOneRow(deleted, "delete cleaned artifact ownership row"); err != nil {
+			if err := deleteOrphanedArtifactExecution(ctx, tx, &artifact); err != nil {
 				return err
 			}
 			finalized, err := tx.ExecContext(ctx, `UPDATE source_analysis_artifact_cleanup_item SET state='succeeded',finished_at=now()

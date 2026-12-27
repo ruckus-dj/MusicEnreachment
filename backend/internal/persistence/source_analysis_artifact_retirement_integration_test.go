@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -18,7 +19,13 @@ import (
 func TestSourceAnalysisWorkArtifactRetirementWithPostgreSQL(t *testing.T) {
 	database := testpostgres.OpenMigratedWithRiver(t)
 	t.Run("removes_current_borrower_copy_and_binding", func(t *testing.T) {
-		runRetirementRemovesCurrentBorrowerCopy(t, database)
+		runRetirementRemovesCurrentBorrowerCopy(t, prepareArtifactRetirement(t, database))
+	})
+	t.Run("last_copy_releases_creator_execution_after_history_deletion", func(t *testing.T) {
+		fixture := prepareArtifactRetirement(t, database)
+		creator := assignRetirementCreatorWithoutHistory(t, fixture)
+		runRetirementRemovesCurrentBorrowerCopy(t, fixture)
+		assertRetirementExecution(t, database, creator, false)
 	})
 	t.Run("stale_delivery_never_removes_bound_copy", func(t *testing.T) {
 		runRetirementRejectsStaleDelivery(t, database)
@@ -103,9 +110,37 @@ func prepareArtifactRetirement(t *testing.T, database *bun.DB) artifactRetiremen
 	}
 }
 
-func runRetirementRemovesCurrentBorrowerCopy(t *testing.T, database *bun.DB) {
+func assignRetirementCreatorWithoutHistory(t *testing.T, fixture artifactRetirementFixture) persistence.SourceAnalysisArtifactFence {
+	t.Helper()
 	ctx := context.Background()
-	fixture := prepareArtifactRetirement(t, database)
+	// History is gone, but the artifact still references its creator's execution.
+	creator := fixture.fence
+	creator.OperationID = uuid.New()
+	creator.JobID++
+	insertWorkExecution(t, ctx, fixture.normalizedAnalysisFixture, creator, "staged")
+	if _, err := fixture.database.ExecContext(ctx, `UPDATE source_analysis_artifact
+		SET owner_operation_id=?, owner_operation_attempt=?, owner_job_id=? WHERE id=?`,
+		creator.OperationID, creator.OperationAttempt, creator.JobID, fixture.artifactID); err != nil {
+		t.Fatal(err)
+	}
+	return creator
+}
+
+func assertRetirementExecution(t *testing.T, database *bun.DB, fence persistence.SourceAnalysisArtifactFence, want bool) {
+	t.Helper()
+	var present bool
+	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_work_execution
+		WHERE work_id=? AND operation_id=? AND operation_attempt=? AND job_id=?)`,
+		fence.WorkID, fence.OperationID, fence.OperationAttempt, fence.JobID).Scan(context.Background(), &present); err != nil {
+		t.Fatal(err)
+	}
+	if present != want {
+		t.Fatalf("execution %+v present = %t, want %t", fence, present, want)
+	}
+}
+
+func runRetirementRemovesCurrentBorrowerCopy(t *testing.T, fixture artifactRetirementFixture) {
+	ctx := context.Background()
 	removals := 0
 	var removedDirectory string
 	var removedArtifact persistence.SourceAnalysisArtifact
@@ -139,6 +174,17 @@ func runRetirementRemovesCurrentBorrowerCopy(t *testing.T, database *bun.DB) {
 func runRetirementRejectsStaleDelivery(t *testing.T, database *bun.DB) {
 	ctx := context.Background()
 	fixture := prepareArtifactRetirement(t, database)
+	creator := assignRetirementCreatorWithoutHistory(t, fixture)
+	siblingID := uuid.New()
+	siblingPath := sourcefs.StagedArtifactPath(fixture.root.ID, creator.WorkID, siblingID, fixture.work.RelativePath)
+	if _, err := database.ExecContext(ctx, `INSERT INTO source_analysis_artifact
+		(id,work_id,relative_output_path,source_size_bytes,source_mtime,owner_operation_id,
+		 owner_operation_attempt,owner_job_id,state,cleanup_error,cleanup_at)
+		SELECT ?,work_id,?,source_size_bytes,source_mtime,owner_operation_id,
+		 owner_operation_attempt,owner_job_id,'cleanup_failed','removal failed',now()
+		FROM source_analysis_artifact WHERE id=?`, siblingID, siblingPath, fixture.artifactID); err != nil {
+		t.Fatal(err)
+	}
 	removals := 0
 	remove := func(string, persistence.SourceAnalysisArtifact) error {
 		removals++
@@ -182,6 +228,17 @@ func runRetirementRejectsStaleDelivery(t *testing.T, database *bun.DB) {
 		t.Fatalf("removal callbacks = %d, want one after the authorized delivery", removals)
 	}
 	assertArtifactRetirementRows(t, fixture, 0, 0)
+	assertRetirementExecution(t, database, creator, true)
+	var retained bool
+	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_artifact
+		WHERE id=? AND relative_output_path=? AND state='cleanup_failed' AND work_id=?
+		AND owner_operation_id=? AND owner_operation_attempt=? AND owner_job_id=?)`,
+		siblingID, siblingPath, creator.WorkID, creator.OperationID, creator.OperationAttempt, creator.JobID).Scan(ctx, &retained); err != nil {
+		t.Fatal(err)
+	}
+	if !retained {
+		t.Fatalf("retirement lost or changed cleanup_failed sibling %s", siblingID)
+	}
 }
 
 func runRetirementRecordsRemovalError(t *testing.T, database *bun.DB) {
@@ -227,6 +284,7 @@ func runRetirementRecordsRemovalError(t *testing.T, database *bun.DB) {
 
 func assertArtifactRetirementRows(t *testing.T, fixture artifactRetirementFixture, wantBindings, wantArtifacts int) {
 	t.Helper()
+	assertRetirementExecution(t, fixture.database, fixture.fence, true)
 	ctx := context.Background()
 	var bindings, artifacts int
 	if err := fixture.database.NewRaw(`SELECT count(*) FROM source_analysis_work_artifact_binding WHERE work_id=?`, fixture.work.ID).Scan(ctx, &bindings); err != nil {
