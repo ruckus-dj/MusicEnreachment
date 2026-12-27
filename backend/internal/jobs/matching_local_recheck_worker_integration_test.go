@@ -104,6 +104,8 @@ func TestLocalFallbackAndMusicBrainzRecoveryPostgreSQL(t *testing.T) {
 		mode           localRecheckProviderMode
 	}{
 		{"without CURRENT", "without CURRENT", localRecheckProviderHealthy},
+		{"enable automatic publication after Local history cleanup", "cleanup while waiting", localRecheckProviderHealthy},
+		{"manual selection cancels waiting Local recheck", "cancel while waiting", localRecheckProviderHealthy},
 		{"preferred Local before MusicBrainz responds", "without CURRENT", localPreferredFirstPublication},
 		{"first Local publication with MusicBrainz disabled", "without CURRENT", localOnlyFirstPublication},
 		{"same position", "same position", localRecheckProviderHealthy},
@@ -261,6 +263,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	analysis := fixture.startWithMetadata(t, ctx)
 	awaitRiverCompletion(t, ctx, fixture.events, *analysis.RiverJobID)
 	partial := scenario == "partial recovery"
+	cancelWaiting := scenario == "cancel while waiting"
+	cleanupWaiting := scenario == "cleanup while waiting" || cancelWaiting
 	var freeWork, secondWork, thirdWork uuid.UUID
 	if partial {
 		secondWork = addLocalFallbackRemainder(t, ctx, fixture, "2")
@@ -497,7 +501,11 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		analysis.ID).Scan(ctx, &eventID); err != nil {
 		t.Fatal(err)
 	}
-	if scenario == "without CURRENT" || partial {
+	if cleanupWaiting {
+		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "false"); err != nil {
+			t.Fatal(err)
+		}
+	} else if scenario == "without CURRENT" || partial {
 		// The qualifying Local fallback must observe the setting before it
 		// commits its automatic album handoff.
 		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
@@ -830,6 +838,41 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			t.Fatalf("disabled automatic album setting stored %d requests, %d attributed jobs, err=%v", albumRows, attributedRows, err)
 		}
 	}
+	const cleanedApplySQL = `SELECT NOT EXISTS (SELECT FROM operation WHERE id=?)
+		AND EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=? AND kind='matching_evaluation_v1'
+			AND stage='local_fallback_applied' AND created_at=? AND updated_at=? AND finished_at=?)`
+	var created, updated, finished, cutoff time.Time
+	if cleanupWaiting {
+		// Exercise PostgreSQL history cleanup before any album protects the Local apply.
+		if err := db.NewRaw(`SELECT created_at,updated_at,finished_at FROM operation WHERE id=? AND state='succeeded'
+			AND stage='local_fallback_applied' AND EXISTS (SELECT FROM operation WHERE id=? AND state='succeeded')`,
+			localApplyID, analysis.ID).Scan(ctx, &created, &updated, &finished); err != nil || finished.IsZero() {
+			t.Fatalf("read Local apply %s completion: %v", localApplyID, err)
+		}
+		cutoff = finished.Add(time.Microsecond)
+		if err := fixture.setup.DeleteSucceededBefore(ctx, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var held, live, receipted, analysisCleaned bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT FROM matching_local_recheck r
+			JOIN matching_local_recheck_source s ON s.recheck_id=r.id
+			WHERE r.id=? AND r.state='waiting' AND r.local_apply_operation_id=? AND s.work_id=? AND s.source_location_id=?),
+			EXISTS (SELECT FROM operation WHERE id=?),
+			EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=?),
+			NOT EXISTS (SELECT FROM operation WHERE id=?)
+				AND EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=? AND kind='analyze_source')`,
+			recheckID, localApplyID, fixture.work.ID, fixture.track.ID, localApplyID, localApplyID, analysis.ID, analysis.ID).
+			Scan(ctx, &held, &live, &receipted, &analysisCleaned); err != nil {
+			t.Fatal(err)
+		}
+		if !held || !live || receipted || !analysisCleaned {
+			t.Fatalf("Local apply %s after waiting cleanup: held=%t operation=%t receipt=%t analysis cleaned=%t",
+				localApplyID, held, live, receipted, analysisCleaned)
+		}
+		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	// Verify admission created the exact scheduled delivery before advancing the
 	// fixture's due version, without waiting for the real recheck interval.
 	var admittedDue time.Time
@@ -856,13 +899,42 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	if count, err := updateResult.RowsAffected(); err != nil || count != 1 {
 		t.Fatalf("advance exact due job: rows=%d err=%v", count, err)
 	}
+	if cancelWaiting {
+		result, err := db.ExecContext(ctx, `UPDATE track_source SET selected=true,decision_method='manual',decision_origin=NULL WHERE id=?`, associationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			t.Fatalf("manual selection for association %s: rows=%d err=%v", associationID, count, err)
+		}
+		dispatchMatchingLocalRecheck(t, ctx, fixture, localRecheck, recheckID)
+		var retired bool
+		if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM matching_local_recheck WHERE id=?)
+			AND NOT EXISTS (SELECT FROM matching_local_recheck_source WHERE recheck_id=?)
+			AND EXISTS (SELECT FROM operation WHERE id=?)`, recheckID, recheckID, localApplyID).Scan(ctx, &retired); err != nil || !retired {
+			t.Fatalf("manual selection did not retire waiting recheck %s: %v", recheckID, err)
+		}
+		if err := fixture.setup.DeleteSucceededBefore(ctx, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var cleaned bool
+		if err := db.NewRaw(cleanedApplySQL, localApplyID, localApplyID, created, updated, finished).Scan(ctx, &cleaned); err != nil || !cleaned {
+			t.Fatalf("expected cleanup and receipt after cancellation for Local apply %s: %v", localApplyID, err)
+		}
+		var preserved bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT FROM track_source WHERE id=? AND selected=true
+			AND decision_method='manual' AND decision_origin IS NULL)`, associationID).Scan(ctx, &preserved); err != nil || !preserved {
+			t.Fatalf("cleanup lost manual selection for association %s: %v", associationID, err)
+		}
+		return
+	}
 	healthy.Store(true)
 	coordinator := publication.NewCoordinator()
 	publications := service.NewLibraryPublications(fixture.setup, fixture.registry, client,
 		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH}).
 		WithPublicationCoordinator(coordinator).WithPublicationCommands(matchingRecheckHashCommands{})
 	var outputPath, outputHash string
-	if scenario != "without CURRENT" {
+	if scenario != "without CURRENT" && !cleanupWaiting {
 		outputPath, outputHash = seedLocalRecheckCurrent(t, ctx, fixture, position)
 		racingCandidates.position = position
 		switch scenario {
@@ -1076,14 +1148,6 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			t.Fatalf("disabled automatic publication kept a grant or scheduled another delivery: %v", err)
 		}
 	} else if scenario == "without CURRENT" {
-		delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
-		album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
-		if err != nil || album == nil || album.ApplyOperationID != localApplyID || delivery == localDelivery ||
-			len(album.Scope) != 1 || album.ConfirmationID != uuid.Nil ||
-			album.Scope[0].ProviderEdition == nil || album.Scope[0].ProviderTrackID == providerTrackID ||
-			!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
-			t.Fatalf("recovered MusicBrainz grant = %+v, %v", album, err)
-		}
 		activity, err := persistence.ReadIncomingMembershipActivity(ctx, db, fallback.commit.GroupID)
 		if err != nil || !activity.ReviewOnly || len(activity.ActiveReady) != 2 || len(activity.ActiveLocations) != 2 {
 			t.Fatalf("expected both unmatched files for review: %+v, %v", activity, err)
@@ -1106,6 +1170,39 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			JOIN source_analysis_work w ON w.location_id=l.id WHERE w.id IN (?,?))`, secondWork, freeWork).Scan(ctx, &unassigned); err != nil || !unassigned {
 			t.Fatalf("review files retained a track assignment: %v", err)
 		}
+		for name, want := range map[string]string{"bonus.flac": "bonus audio", "third.flac": "bonus audio 3"} {
+			if data, err := os.ReadFile(filepath.Join(fixture.source, "album", name)); err != nil || string(data) != want {
+				t.Fatalf("review file %s changed: %q, %v", name, data, err)
+			}
+		}
+	}
+	if cleanupWaiting {
+		if err := fixture.setup.DeleteSucceededBefore(ctx, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var protected bool
+		if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM matching_local_recheck WHERE id=?)
+			AND EXISTS (SELECT FROM operation op JOIN publication_automatic_album a ON a.apply_operation_id=op.id
+				JOIN scan_pipeline_album p ON p.apply_operation_id=op.id
+				JOIN river_job j ON j.id=p.job_id AND j.args->>'apply_operation_id'=op.id::text
+				AND j.args->>'delivery'=a.album_delivery::text
+				WHERE op.id=? AND p.completed_at IS NULL AND NOT p.failed)
+			AND NOT EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=?)`,
+			recheckID, localApplyID, localApplyID).Scan(ctx, &protected); err != nil || !protected {
+			t.Fatalf("open recovered album lost Local apply %s after recheck settlement: %v", localApplyID, err)
+		}
+	}
+	var recoveredDelivery uuid.UUID
+	if cleanupWaiting || (scenario == "without CURRENT" && mode != localRecheckProviderRedelivery) {
+		delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
+		recoveredDelivery = delivery
+		album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
+		if err != nil || album == nil || album.ApplyOperationID != localApplyID || delivery == localDelivery ||
+			len(album.Scope) != 1 || album.ConfirmationID != uuid.Nil ||
+			album.Scope[0].ProviderEdition == nil || album.Scope[0].ProviderTrackID == providerTrackID ||
+			!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
+			t.Fatalf("recovered MusicBrainz grant = %+v, %v", album, err)
+		}
 		pos := album.Scope[0].PositionID
 		first, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, album.ReleaseID, pos)
 		if err != nil || first == nil || first.MetadataEdition != "musicbrainz" || len(first.Sources) != 1 {
@@ -1117,37 +1214,36 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		if persistence.LocalFirstSelectionCandidateForTest(album, pos, first.Sources[0]) {
 			t.Fatal("recovered MusicBrainz grant claimed Local selection ownership")
 		}
-		// Isolate ProviderEdition from the changed position and association after recovery.
-		if !persistence.LocalFirstSelectionCandidateForTest(firstAlbum, position, localSource) {
-			t.Fatal("original Local grant is not a selection candidate")
-		}
-		withEdition := *firstAlbum
-		withEdition.Scope = slices.Clone(firstAlbum.Scope)
-		for i := range withEdition.Scope {
-			if withEdition.Scope[i].PositionID == position {
-				withEdition.Scope[i].ProviderEdition = album.Scope[0].ProviderEdition
+		wantTotal := 1
+		if scenario == "without CURRENT" {
+			wantTotal = 2
+			// Isolate ProviderEdition from the changed position and association after recovery.
+			if !persistence.LocalFirstSelectionCandidateForTest(firstAlbum, position, localSource) {
+				t.Fatal("original Local grant is not a selection candidate")
 			}
-		}
-		if persistence.LocalFirstSelectionCandidateForTest(&withEdition, position, localSource) {
-			t.Fatal("provider edition did not exclude an otherwise eligible Local source")
+			withEdition := *firstAlbum
+			withEdition.Scope = slices.Clone(firstAlbum.Scope)
+			for i := range withEdition.Scope {
+				if withEdition.Scope[i].PositionID == position {
+					withEdition.Scope[i].ProviderEdition = album.Scope[0].ProviderEdition
+				}
+			}
+			if persistence.LocalFirstSelectionCandidateForTest(&withEdition, position, localSource) {
+				t.Fatal("provider edition did not exclude an otherwise eligible Local source")
+			}
 		}
 		var wakes, total int
 		if err := db.NewRaw(`SELECT count(*) FILTER (WHERE args->>'delivery'=?),count(*) FROM river_job
 			WHERE kind='publication_auto_album_v1' AND args->>'apply_operation_id'=?`, delivery.String(), localApplyID.String()).
-			Scan(ctx, &wakes, &total); err != nil || wakes != 1 || total != 2 {
+			Scan(ctx, &wakes, &total); err != nil || wakes != 1 || total != wantTotal {
 			t.Fatalf("recovered album wakes=%d, total=%d, %v", wakes, total, err)
-		}
-		for name, want := range map[string]string{"bonus.flac": "bonus audio", "third.flac": "bonus audio 3"} {
-			if data, err := os.ReadFile(filepath.Join(fixture.source, "album", name)); err != nil || string(data) != want {
-				t.Fatalf("review file %s changed: %q, %v", name, data, err)
-			}
 		}
 	}
 	after, err := os.ReadFile(path)
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatalf("Local outage/recovery modified the original file: %v", err)
 	}
-	if scenario != "without CURRENT" {
+	if scenario != "without CURRENT" && !cleanupWaiting {
 		return
 	}
 	var result struct {
@@ -1167,6 +1263,24 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	if result.Local || !result.MusicBrainz || result.Recheck || result.Veto || result.Attempt || result.Published {
 		t.Fatalf("preferred MusicBrainz did not transfer the assignment after FIRST returned: %+v", result)
+	}
+	if cleanupWaiting {
+		if err := fixture.setup.CompletePublicationAutoAlbumDelivery(ctx, localApplyID, recoveredDelivery, false); err != nil {
+			t.Fatal(err)
+		}
+		var completed bool
+		if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM publication_automatic_album WHERE apply_operation_id=?)
+			AND EXISTS (SELECT FROM scan_pipeline_album WHERE apply_operation_id=? AND completed_at IS NOT NULL AND NOT failed)`,
+			localApplyID, localApplyID).Scan(ctx, &completed); err != nil || !completed {
+			t.Fatalf("recovered album did not complete for Local apply %s: %v", localApplyID, err)
+		}
+		if err := fixture.setup.DeleteSucceededBefore(ctx, cutoff); err != nil {
+			t.Fatal(err)
+		}
+		var cleaned bool
+		if err := db.NewRaw(cleanedApplySQL, localApplyID, localApplyID, created, updated, finished).Scan(ctx, &cleaned); err != nil || !cleaned {
+			t.Fatalf("expected cleanup and completion receipt for Local apply %s: %v", localApplyID, err)
+		}
 	}
 }
 

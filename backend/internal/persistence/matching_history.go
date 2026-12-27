@@ -15,6 +15,9 @@ const matchingHistoryDeletionAllowedSQL = `
 		OR EXISTS (SELECT FROM matching_delivery WHERE run_id=run.id AND consumed_at IS NULL)
 		OR EXISTS (SELECT FROM matching_provider_dependency WHERE parent_run_id=run.id AND terminal_outcome IS NULL)
 	))
+	-- Recovery can still request an album using the live Local apply snapshot.
+	AND NOT EXISTS (SELECT FROM matching_local_recheck recheck
+		WHERE recheck.local_apply_operation_id=operation.id AND recheck.state='waiting')
 	AND NOT EXISTS (SELECT FROM matching_apply_request request
 		LEFT JOIN matching_apply_receipt receipt USING (apply_operation_id,group_id)
 		LEFT JOIN matching_acquisition acquisition ON acquisition.run_id=request.parent_run_id
