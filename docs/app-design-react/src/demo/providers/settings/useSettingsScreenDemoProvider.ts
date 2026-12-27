@@ -10,6 +10,7 @@ import {
   backgroundLoadValues,
 } from "../../../ui/features/settings/backgroundLoadSettings";
 import type { ProviderOrderModel } from "../../../ui/features/settings/ProviderOrder";
+import { searchIntervalHours } from "../../../ui/features/settings/SettingsProvidersSection";
 import type {
   SettingsScreenTabsViewProps,
   SettingsScreenViewProps,
@@ -22,6 +23,7 @@ import type {
   SettingsDraftSaveResult,
   SettingsNoticeCode,
   SettingsReview,
+  SettingsReviewEvent,
 } from "../../../ui/features/settings/settingsInteractions";
 import { useI18n } from "../demoPreferences";
 import { genreCatalog } from "../genres/catalogue";
@@ -47,12 +49,14 @@ import {
   backgroundLoadDraftPatch,
   backgroundLoadTextFields,
   backgroundLoadValuesFromDraft,
+  editSearchInterval,
   getSettingsDraftStorage,
   mergeSettingsDraft,
   readSettingsDraft,
   rebaseSettingsDraft,
   type SettingsDraftField,
   type SettingsTextDraft,
+  searchIntervalFields,
   settingsDraftConflicts,
   settingsDraftIsDirty,
   validConcurrency,
@@ -113,6 +117,7 @@ export interface DemoSettings {
   musicBrainzThrottle?: boolean;
   musicBrainzDelay?: string;
   musicBrainzMetadataInterval?: string;
+  searchIntervals?: Record<"musicbrainz" | "local", string>;
   musicBrainzVerified?: boolean;
   musicBrainzVerifiedFingerprint?: string;
   hasAcoustIDApplicationKey?: boolean;
@@ -215,6 +220,12 @@ export type SettingsScreenProps = {
   };
 };
 
+type SearchIntervalField = (typeof searchIntervalFields)[number];
+const searchIntervalCodes = {
+  musicBrainzSearchInterval: "musicbrainz",
+  localSearchInterval: "local",
+} as const;
+
 function settingsTextBaseline(settings: DemoSettings): SettingsTextDraft {
   return {
     concurrency: settings.concurrency ?? "4",
@@ -229,6 +240,8 @@ function settingsTextBaseline(settings: DemoSettings): SettingsTextDraft {
     musicBrainzURL: settings.musicBrainzURL ?? "",
     musicBrainzDelay: settings.musicBrainzDelay ?? "",
     musicBrainzMetadataInterval: settings.musicBrainzMetadataInterval ?? "336",
+    musicBrainzSearchInterval: settings.searchIntervals?.musicbrainz ?? "720",
+    localSearchInterval: settings.searchIntervals?.local ?? "720",
     ...backgroundLoadDraftPatch(
       backgroundLoadValues(
         settings.backgroundLoad ?? initialDemoBackgroundLoad,
@@ -250,6 +263,7 @@ type FolderReplacement = {
 const conflictGroups: readonly SettingsConflictGroup[] = [
   "concurrency",
   "matchingThreshold",
+  ...searchIntervalFields,
   "publicationTemplate",
   "workDirectory",
   "outputDirectory",
@@ -264,6 +278,8 @@ const conflictGroupFields: Record<
 > = {
   concurrency: ["concurrency"],
   matchingThreshold: ["matchingPairThreshold"],
+  musicBrainzSearchInterval: ["musicBrainzSearchInterval"],
+  localSearchInterval: ["localSearchInterval"],
   publicationTemplate: ["publicationTemplate"],
   workDirectory: ["workDirectory"],
   outputDirectory: ["outputDirectory"],
@@ -302,6 +318,9 @@ function conflictGroupValue(
       return displaySettingValue(values.concurrency);
     case "matchingThreshold":
       return displaySettingValue(values.matchingPairThreshold);
+    case "musicBrainzSearchInterval":
+    case "localSearchInterval":
+      return displaySettingValue(values[group]);
     case "publicationTemplate":
       return displaySettingValue(values.publicationTemplate);
     case "workDirectory":
@@ -351,6 +370,7 @@ type ValueReplacement = {
   group:
     | "concurrency"
     | "matchingThreshold"
+    | SearchIntervalField
     | "musicBrainz"
     | "toolsDirectory"
     | "backgroundLoad";
@@ -419,6 +439,9 @@ export function useDemoSettingsModel({
     );
   };
   const toolCatalog = useToolCatalogDemoProvider();
+  const publishReview = useRef<((event: SettingsReviewEvent) => void) | null>(
+    null,
+  );
   const [authConfigured, setAuthConfigured] = useState(false);
   const [authEnabled, setAuthEnabled] = useState(false);
   const [authUsername, setAuthUsername] = useState("");
@@ -438,7 +461,9 @@ export function useDemoSettingsModel({
   const [draftState, setDraftState] = useState(() => {
     const baseline = settingsTextBaseline(settings);
     const restored = readSettingsDraft(getSettingsDraftStorage());
-    return restored ?? { value: baseline, baseline };
+    return restored
+      ? rebaseSettingsDraft(restored, baseline)
+      : { value: baseline, baseline };
   });
   const [pendingMusicBrainzCheck, setPendingMusicBrainzCheck] =
     useState<PendingMusicBrainzCheck>();
@@ -596,6 +621,9 @@ export function useDemoSettingsModel({
       kind: "conflict",
       receipt,
       values: replacement.details,
+      ...(group in searchIntervalCodes && {
+        replacement: { group, value: replacement.details.saved },
+      }),
     }));
   };
   useEffect(() => {
@@ -697,6 +725,16 @@ export function useDemoSettingsModel({
     const merged = mergeSettingsDraft(draftState, currentDraftValues);
     const invalid = validateDraft(merged);
     if (invalid) return invalid;
+    const intervals = {
+      musicBrainzSearchInterval: merged.musicBrainzSearchInterval,
+      localSearchInterval: merged.localSearchInterval,
+    };
+    for (const field of searchIntervalFields) {
+      const hours = searchIntervalHours(merged[field]);
+      if (hours === undefined)
+        return { ...invalidField(field), reason: "saveLeaveInvalid" };
+      intervals[field] = String(hours);
+    }
     const {
       concurrency,
       matchingPairThreshold,
@@ -742,6 +780,7 @@ export function useDemoSettingsModel({
     const baseline = {
       ...draftState.baseline,
       ...backgroundPatch,
+      ...intervals,
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -754,6 +793,7 @@ export function useDemoSettingsModel({
     const value = {
       ...draftState.value,
       ...backgroundPatch,
+      ...intervals,
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -765,6 +805,10 @@ export function useDemoSettingsModel({
     commitSettings({
       ...settings,
       backgroundLoad: backgroundNumbers,
+      searchIntervals: {
+        musicbrainz: intervals.musicBrainzSearchInterval,
+        local: intervals.localSearchInterval,
+      },
       concurrency,
       matchingPairThreshold,
       musicBrainzMode,
@@ -791,6 +835,28 @@ export function useDemoSettingsModel({
     setFieldErrors({});
     setNotice("saved");
     return { kind: "saved" };
+  };
+  const commitSearchInterval = (
+    field: SearchIntervalField,
+    approval?: ValueReplacement,
+  ): SettingsActionResult => {
+    const conflict = confirmValueConflict(field, approval);
+    if (conflict) return conflict;
+    const hours = searchIntervalHours(draftState.value[field]);
+    if (hours === undefined) return invalidField(field);
+    const value = String(hours);
+    update({
+      searchIntervals: {
+        musicbrainz: currentDraftValues.musicBrainzSearchInterval,
+        local: currentDraftValues.localSearchInterval,
+        [searchIntervalCodes[field]]: value,
+      },
+    });
+    setDraftState((current) => ({
+      baseline: { ...current.baseline, [field]: value },
+      value: { ...current.value, [field]: value },
+    }));
+    setNotice("saved");
   };
   const commitConcurrency = (approval?: ValueReplacement) => {
     if (!validConcurrency(draftState.value.concurrency)) {
@@ -1475,6 +1541,13 @@ export function useDemoSettingsModel({
           case "matchingThreshold":
             result = commitMatchingThreshold(approval.replacement);
             break;
+          case "musicBrainzSearchInterval":
+          case "localSearchInterval":
+            result = commitSearchInterval(
+              approval.replacement.group,
+              approval.replacement,
+            );
+            break;
           case "musicBrainz":
             result = commitProviders(approval.replacement);
             break;
@@ -1697,6 +1770,30 @@ export function useDemoSettingsModel({
             (!authConfigured || !!authUsername || !!authPassword) &&
             (!authUsername.trim() || !authPassword),
         },
+        searchIntervals: {
+          rows: searchIntervalFields.map((field) => ({
+            code: searchIntervalCodes[field],
+            saved: currentDraftValues[field],
+            value: draftState.value[field],
+            onChange: (value: string) =>
+              setDraftState((draft) =>
+                editSearchInterval(
+                  draft,
+                  field,
+                  value,
+                  currentDraftValues[field],
+                ),
+              ),
+            onSave: () => {
+              const result = commitSearchInterval(field);
+              if (result?.kind === "review")
+                publishReview.current?.({
+                  type: "review",
+                  review: result.review,
+                });
+            },
+          })),
+        },
         order: providerOrder(settings, update, libraryPriorities),
         errors: {
           musicBrainzMode: Boolean(fieldErrors.musicBrainzMode),
@@ -1772,6 +1869,21 @@ export function useDemoSettingsModel({
       },
     },
     confirmReview,
+    reviewSource: {
+      subscribe(listener) {
+        publishReview.current = listener;
+        return () => {
+          publishReview.current = null;
+        };
+      },
+      confirm(receipt) {
+        confirmReview(receipt);
+        publishReview.current?.({ type: "invalidate", kind: "conflict" });
+      },
+      abandon(receipt) {
+        approvals.delete(receipt);
+      },
+    },
     toolReviewDisabled: platformMismatch,
   };
 }

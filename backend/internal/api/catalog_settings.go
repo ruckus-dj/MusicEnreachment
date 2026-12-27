@@ -13,6 +13,8 @@ import (
 
 type CatalogSettingsRepository interface {
 	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
+	ReadCatalogSearchIntervals(context.Context) ([]persistence.CatalogSearchInterval, error)
+	SetCatalogSearchInterval(context.Context, string, int, int) error
 	PreviewCatalogPriorities(context.Context) (persistence.CatalogPriorityPreview, error)
 	ConfirmCatalogPriorities(context.Context, uuid.UUID, string) (persistence.CatalogPriorityConfirmation, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
@@ -39,8 +41,26 @@ type catalogConfirmOutput struct {
 	Body persistence.CatalogPriorityConfirmation
 }
 
-type catalogPolicyInput struct {
+type CatalogTarget struct {
 	Code string `path:"code" enum:"musicbrainz,local"`
+}
+
+type catalogSearchIntervalsOutput struct {
+	Body []persistence.CatalogSearchInterval
+}
+
+type catalogSearchIntervalInput struct {
+	CatalogTarget
+	Body catalogSearchIntervalUpdate
+}
+
+type catalogSearchIntervalUpdate struct {
+	ExpectedSearchIntervalHours int `json:"expected_search_interval_hours" minimum:"1" maximum:"2562047"`
+	SearchIntervalHours         int `json:"search_interval_hours" minimum:"1" maximum:"2562047"`
+}
+
+type catalogPolicyInput struct {
+	CatalogTarget
 	Body catalogPolicyUpdate
 }
 
@@ -113,6 +133,37 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 			return nil, huma.Error500InternalServerError("failed to read catalog policies")
 		}
 		return &catalogPoliciesOutput{Body: values}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "get-catalog-search-intervals", Method: http.MethodGet, Path: policies + "/search-intervals",
+		Summary: "Read catalog search intervals", Tags: []string{"Settings"},
+		Errors: []int{http.StatusServiceUnavailable},
+	}, func(ctx context.Context, _ *struct{}) (*catalogSearchIntervalsOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		values, err := store.ReadCatalogSearchIntervals(ctx)
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to read catalog search intervals")
+		}
+		return &catalogSearchIntervalsOutput{Body: values}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "update-catalog-search-interval", Method: http.MethodPut, Path: policies + "/{code}/search-interval",
+		Summary: "Set catalog search interval", Tags: []string{"Settings"}, DefaultStatus: http.StatusNoContent,
+		Errors: []int{http.StatusConflict, http.StatusServiceUnavailable},
+	}, func(ctx context.Context, input *catalogSearchIntervalInput) (*struct{}, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		err := store.SetCatalogSearchInterval(ctx, input.Code, input.Body.ExpectedSearchIntervalHours, input.Body.SearchIntervalHours)
+		if errors.Is(err, persistence.ErrCatalogSearchIntervalConflict) {
+			return nil, huma.Error409Conflict("catalog search interval changed")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to save catalog search interval")
+		}
+		return nil, nil
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "preview-catalog-priorities", Method: http.MethodGet, Path: policies + "/preview",

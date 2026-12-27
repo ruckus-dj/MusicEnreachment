@@ -25,7 +25,7 @@ export function getSettingsDraftStorage(): Storage | undefined {
   }
 }
 
-export type SettingsTextDraft = {
+export type SettingsTextDraft<Interval = string> = {
   concurrency: string;
   matchingPairThreshold: string;
   toolsPath: string;
@@ -37,6 +37,8 @@ export type SettingsTextDraft = {
   musicBrainzURL: string;
   musicBrainzDelay: string;
   musicBrainzMetadataInterval: string;
+  musicBrainzSearchInterval: Interval;
+  localSearchInterval: Interval;
   backgroundQueueSourceScan: string;
   backgroundQueueMatchingLocal: string;
   backgroundQueuePublicationPreparation: string;
@@ -44,9 +46,12 @@ export type SettingsTextDraft = {
   backgroundSelfHostedConcurrency: string;
 };
 
+// An explicit edit back to a superseded interval has no accepted baseline.
+type SettingsDraftBaseline = SettingsTextDraft<string | null>;
+
 type SettingsDraftSnapshot = {
   value: SettingsTextDraft;
-  baseline: SettingsTextDraft;
+  baseline: SettingsDraftBaseline;
 };
 
 export type SettingsDraftField = Exclude<
@@ -76,6 +81,23 @@ export const backgroundLoadTextFields: (keyof SettingsTextDraft)[] = [
   backgroundLoadDraftFields.selfHostedConcurrency,
 ];
 
+export const searchIntervalFields = [
+  "musicBrainzSearchInterval",
+  "localSearchInterval",
+] as const;
+
+export function editSearchInterval(
+  snapshot: SettingsDraftSnapshot,
+  field: (typeof searchIntervalFields)[number],
+  value: string,
+  saved: string,
+): SettingsDraftSnapshot {
+  const baseline = { ...snapshot.baseline };
+  if (value === saved) baseline[field] = saved;
+  else if (value === baseline[field]) baseline[field] = null;
+  return { value: { ...snapshot.value, [field]: value }, baseline };
+}
+
 const settingsTextDraftFields: SettingsDraftField[] = [
   "concurrency",
   "matchingPairThreshold",
@@ -87,6 +109,7 @@ const settingsTextDraftFields: SettingsDraftField[] = [
   "musicBrainzURL",
   "musicBrainzDelay",
   "musicBrainzMetadataInterval",
+  ...searchIntervalFields,
   ...backgroundLoadTextFields,
 ] as SettingsDraftField[];
 
@@ -174,8 +197,14 @@ export function rebaseSettingsDraft(
       }
       continue;
     }
-    const locallyChanged = value[field] !== baseline[field];
-    if (!locallyChanged && baseline[field] !== current[field]) {
+    const matchesSavedInterval =
+      (field === "localSearchInterval" ||
+        field === "musicBrainzSearchInterval") &&
+      value[field] === current[field];
+    if (
+      baseline[field] !== current[field] &&
+      (value[field] === baseline[field] || matchesSavedInterval)
+    ) {
       Object.assign(value, { [field]: current[field] });
       Object.assign(baseline, { [field]: current[field] });
       changed = true;
@@ -230,7 +259,7 @@ export function readSettingsDraft(
       return null;
     }
     if (!parsed.value || !parsed.baseline) return null;
-    const valid = (draft: Partial<SettingsTextDraft>) =>
+    const valid = (draft: Partial<SettingsDraftBaseline>) =>
       typeof draft.concurrency === "string" &&
       typeof draft.matchingPairThreshold === "string" &&
       typeof draft.toolsPath === "string" &&
@@ -244,10 +273,15 @@ export function readSettingsDraft(
         draft.musicBrainzMode === "public" ||
         draft.musicBrainzMode === "self-hosted");
     if (!valid(parsed.value) || !valid(parsed.baseline)) return null;
-    const complete = (draft: Partial<SettingsTextDraft>): SettingsTextDraft => {
+    const complete = (
+      draft: Partial<SettingsDraftBaseline>,
+    ): SettingsTextDraft => {
       const next = { ...draft } as SettingsTextDraft;
       if (typeof next.musicBrainzMetadataInterval !== "string")
         next.musicBrainzMetadataInterval = "336";
+      for (const field of searchIntervalFields) {
+        if (typeof next[field] !== "string") next[field] = "720";
+      }
       for (const field of backgroundLoadTextFields) {
         if (typeof next[field] !== "string")
           Object.assign(next, {
@@ -259,10 +293,15 @@ export function readSettingsDraft(
       }
       return next;
     };
-    return {
-      value: complete(parsed.value),
-      baseline: complete(parsed.baseline),
-    };
+    const baseline: SettingsDraftBaseline = complete(parsed.baseline);
+    for (const field of searchIntervalFields) {
+      if (
+        parsed.baseline[field] === null &&
+        typeof parsed.value[field] === "string"
+      )
+        baseline[field] = null;
+    }
+    return { value: complete(parsed.value), baseline };
   } catch {
     return null;
   }
@@ -295,7 +334,7 @@ export function writeSettingsDraft(
 
 export function settingsDraftIsDirty(
   value: SettingsTextDraft,
-  baseline: SettingsTextDraft,
+  baseline: SettingsDraftBaseline,
 ) {
   return Object.keys(value).some(
     (key) =>
@@ -305,7 +344,7 @@ export function settingsDraftIsDirty(
 }
 
 export function settingsDraftConflicts(
-  baseline: SettingsTextDraft,
+  baseline: SettingsDraftBaseline,
   current: SettingsTextDraft,
   value?: SettingsTextDraft,
 ) {

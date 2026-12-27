@@ -3,6 +3,8 @@ import type { Locale } from "../../i18n/types";
 const english = {
   conflictConcurrency: "analysis concurrency",
   conflictMatchingThreshold: "matching threshold",
+  conflictLocalSearchInterval: "Local search interval",
+  conflictMusicBrainzSearchInterval: "MusicBrainz search interval",
   conflictTemplate: "publication path template",
   conflictMusicBrainz: "MusicBrainz settings",
   conflictWorkDirectory: "work directory",
@@ -151,6 +153,8 @@ export type SettingsMessageKey = keyof typeof english;
 const russian: Record<SettingsMessageKey, string> = {
   conflictConcurrency: "параллельность анализа",
   conflictMatchingThreshold: "порог сопоставления",
+  conflictLocalSearchInterval: "интервал поиска Local",
+  conflictMusicBrainzSearchInterval: "интервал поиска MusicBrainz",
   conflictTemplate: "шаблон пути публикации",
   conflictMusicBrainz: "настройки MusicBrainz",
   conflictWorkDirectory: "рабочая папка",

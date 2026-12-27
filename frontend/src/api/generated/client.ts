@@ -36,6 +36,8 @@ import type {
   CatalogPolicyUpdate,
   CatalogPriorityConfirmation,
   CatalogPriorityPreview,
+  CatalogSearchInterval,
+  CatalogSearchIntervalUpdate,
   CheckMusicBrainzBody,
   CheckPathsBody,
   CheckPathsInputBody,
@@ -14553,6 +14555,138 @@ export function usePreviewCatalogPriorities<TData = Awaited<ReturnType<typeof pr
 
 
 
+export type getCatalogSearchIntervalsResponse200 = {
+  data: CatalogSearchInterval[] | null
+  status: 200
+}
+
+export type getCatalogSearchIntervalsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogSearchIntervalsResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogSearchIntervalsResponseSuccess = (getCatalogSearchIntervalsResponse200) & {
+  headers: Headers;
+};
+export type getCatalogSearchIntervalsResponseError = (getCatalogSearchIntervalsResponse500 | getCatalogSearchIntervalsResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogSearchIntervalsResponse = (getCatalogSearchIntervalsResponseSuccess | getCatalogSearchIntervalsResponseError)
+
+export const getGetCatalogSearchIntervalsUrl = () => {
+
+
+
+
+  return `/api/settings/catalogs/search-intervals`
+}
+
+/**
+ * @summary Read catalog search intervals
+ */
+export const getCatalogSearchIntervals = async ( options?: RequestInit): Promise<getCatalogSearchIntervalsResponse> => {
+
+  const res = await fetch(getGetCatalogSearchIntervalsUrl(),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogSearchIntervalsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogSearchIntervalsResponse
+}
+
+
+
+
+
+export const getGetCatalogSearchIntervalsQueryKey = () => {
+    return [
+    `/api/settings/catalogs/search-intervals`
+    ] as const;
+    }
+
+
+export const getGetCatalogSearchIntervalsQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError = ErrorModel>( options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogSearchIntervalsQueryKey();
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogSearchIntervals>>> = ({ signal }) => getCatalogSearchIntervals({ signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogSearchIntervalsQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogSearchIntervals>>>
+export type GetCatalogSearchIntervalsQueryError = ErrorModel
+
+
+export function useGetCatalogSearchIntervals<TData = Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError = ErrorModel>(
+  options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogSearchIntervals>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogSearchIntervals>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogSearchIntervals<TData = Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogSearchIntervals>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogSearchIntervals>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogSearchIntervals<TData = Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read catalog search intervals
+ */
+
+export function useGetCatalogSearchIntervals<TData = Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError = ErrorModel>(
+  options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogSearchIntervals>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogSearchIntervalsQueryOptions(options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
 export type updateCatalogPolicyResponse204 = {
   data: void
   status: 204
@@ -14681,6 +14815,136 @@ export const useUpdateCatalogPolicy = <TError = ErrorModel,
         TContext
       > => {
       return useMutation(getUpdateCatalogPolicyMutationOptions(options), queryClient);
+    }
+
+export type updateCatalogSearchIntervalResponse204 = {
+  data: void
+  status: 204
+}
+
+export type updateCatalogSearchIntervalResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type updateCatalogSearchIntervalResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type updateCatalogSearchIntervalResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type updateCatalogSearchIntervalResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type updateCatalogSearchIntervalResponseSuccess = (updateCatalogSearchIntervalResponse204) & {
+  headers: Headers;
+};
+export type updateCatalogSearchIntervalResponseError = (updateCatalogSearchIntervalResponse409 | updateCatalogSearchIntervalResponse422 | updateCatalogSearchIntervalResponse500 | updateCatalogSearchIntervalResponse503) & {
+  headers: Headers;
+};
+
+export type updateCatalogSearchIntervalResponse = (updateCatalogSearchIntervalResponseSuccess | updateCatalogSearchIntervalResponseError)
+
+export const getUpdateCatalogSearchIntervalUrl = (code: 'musicbrainz' | 'local',) => {
+
+
+
+
+  return `/api/settings/catalogs/${code}/search-interval`
+}
+
+/**
+ * @summary Set catalog search interval
+ */
+export const updateCatalogSearchInterval = async (code: 'musicbrainz' | 'local',
+    catalogSearchIntervalUpdate: NonReadonly<CatalogSearchIntervalUpdate>, options?: RequestInit): Promise<updateCatalogSearchIntervalResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getUpdateCatalogSearchIntervalUrl(code),
+  {
+    ...options,
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogSearchIntervalUpdate)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: updateCatalogSearchIntervalResponse['data'] = body ? JSON.parse(body) : undefined
+  return { data, status: res.status, headers: res.headers } as updateCatalogSearchIntervalResponse
+}
+
+
+
+
+
+export const getUpdateCatalogSearchIntervalMutationKey = () => ['updateCatalogSearchInterval'] as const;
+
+export const getUpdateCatalogSearchIntervalMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogSearchInterval>>, TError,UpdateCatalogSearchIntervalMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof updateCatalogSearchInterval>>, TError,UpdateCatalogSearchIntervalMutationVariables, TContext> => {
+
+const mutationKey = getUpdateCatalogSearchIntervalMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof updateCatalogSearchInterval>>, UpdateCatalogSearchIntervalMutationVariables> = (props) => {
+          const {code,data} = props ?? {};
+
+          return  updateCatalogSearchInterval(code,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type UpdateCatalogSearchIntervalMutationResult = NonNullable<Awaited<ReturnType<typeof updateCatalogSearchInterval>>>
+    export type UpdateCatalogSearchIntervalMutationBody = NonReadonly<CatalogSearchIntervalUpdate>
+    export type UpdateCatalogSearchIntervalMutationError = ErrorModel
+    export type UpdateCatalogSearchIntervalMutationVariables = {code: 'musicbrainz' | 'local';data: NonReadonly<CatalogSearchIntervalUpdate>}
+
+    /**
+ * @summary Set catalog search interval
+ */
+export const useUpdateCatalogSearchInterval = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateCatalogSearchInterval>>, TError,UpdateCatalogSearchIntervalMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof updateCatalogSearchInterval>>,
+        TError,
+        UpdateCatalogSearchIntervalMutationVariables,
+        TContext
+      > => {
+      return useMutation(getUpdateCatalogSearchIntervalMutationOptions(options), queryClient);
     }
 
 export type deleteGithubTokenResponse204 = {

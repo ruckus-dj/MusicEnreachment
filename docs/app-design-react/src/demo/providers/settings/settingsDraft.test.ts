@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  editSearchInterval,
   mergeSettingsDraft,
   rebaseSettingsDraft,
   settingsDraftConflicts,
@@ -9,7 +10,7 @@ import {
 
 type SettingsDraftSnapshot = Parameters<typeof mergeSettingsDraft>[0];
 
-const baseline: SettingsDraftSnapshot["baseline"] = {
+const baseline: SettingsDraftSnapshot["value"] = {
   concurrency: "4",
   matchingPairThreshold: "0.70",
   toolsPath: "/tools",
@@ -21,6 +22,8 @@ const baseline: SettingsDraftSnapshot["baseline"] = {
   musicBrainzURL: "",
   musicBrainzDelay: "0",
   musicBrainzMetadataInterval: "336",
+  musicBrainzSearchInterval: "720",
+  localSearchInterval: "720",
   backgroundQueueSourceScan: "3",
   backgroundQueueMatchingLocal: "4",
   backgroundQueuePublicationPreparation: "5",
@@ -41,7 +44,7 @@ describe("settings text drafts", () => {
     const storage = window.sessionStorage;
     const snapshot: SettingsDraftSnapshot = {
       baseline,
-      value: { ...baseline, concurrency: "not valid" },
+      value: { ...baseline, concurrency: "not valid", localSearchInterval: "" },
     };
     const initial = await reloadDraftStorage();
     expect(initial.writeSettingsDraft(storage, snapshot)).toBe(true);
@@ -49,6 +52,53 @@ describe("settings text drafts", () => {
     expect(reloaded.readSettingsDraft(storage)).toEqual(snapshot);
     expect(reloaded.writeSettingsDraft(storage, null)).toBe(true);
     expect(storage.length).toBe(0);
+  });
+
+  it("keeps older edits and takes both missing intervals from current settings", async () => {
+    const { readSettingsDraft } = await reloadDraftStorage();
+    const legacy = {
+      ...baseline,
+      musicBrainzSearchInterval: undefined,
+      localSearchInterval: undefined,
+    };
+    window.sessionStorage.setItem(
+      "melotrove.settings-text-draft.v1",
+      JSON.stringify({
+        baseline: legacy,
+        value: { ...legacy, concurrency: "8" },
+      }),
+    );
+    const restored = readSettingsDraft(window.sessionStorage);
+    if (!restored) throw new Error("Missing draft");
+    const current = {
+      ...baseline,
+      musicBrainzSearchInterval: "48",
+      localSearchInterval: "96",
+    };
+    expect(rebaseSettingsDraft(restored, current)).toEqual({
+      baseline: current,
+      value: { ...current, concurrency: "8" },
+    });
+  });
+
+  it("keeps a superseded interval in conflict across reload until the saved value is entered", async () => {
+    const field = "localSearchInterval";
+    const current = { ...baseline, [field]: "744" };
+    const edited = { baseline, value: { ...baseline, [field]: "48" } };
+    const draft = editSearchInterval(edited, field, "720", current[field]);
+    const storage = window.sessionStorage;
+    const initial = await reloadDraftStorage();
+    initial.writeSettingsDraft(storage, draft);
+    const restored = (await reloadDraftStorage()).readSettingsDraft(storage);
+    if (!restored) throw new Error("Missing draft");
+    const { value, baseline: base } = rebaseSettingsDraft(restored, current);
+    expect(value[field]).toBe("720");
+    expect(settingsDraftIsDirty(value, base)).toBe(true);
+    expect(settingsDraftConflicts(base, current, value)).toEqual([field]);
+    expect(editSearchInterval(restored, field, "744", current[field])).toEqual({
+      value: current,
+      baseline: current,
+    });
   });
 
   it("ignores malformed storage and tolerates unavailable storage", async () => {

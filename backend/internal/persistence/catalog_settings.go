@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -34,6 +35,43 @@ func readCatalogPolicies(ctx context.Context, db bun.IDB) ([]CatalogPolicy, erro
 		return nil, fmt.Errorf("read catalog policies: %w", err)
 	}
 	return policies, nil
+}
+
+type CatalogSearchInterval struct {
+	Code                string `json:"code" enum:"local,musicbrainz"`
+	SearchIntervalHours int    `json:"search_interval_hours" minimum:"1" maximum:"2562047"`
+}
+
+var ErrCatalogSearchIntervalConflict = errors.New("catalog search interval changed")
+
+const catalogSearchIntervalsSQL = `SELECT p.*,COALESCE(c.search_interval_hours,720) AS search_interval_hours
+	FROM (` + catalogPoliciesSQL + `) p LEFT JOIN catalog_policy c USING(code)`
+
+func (repository *SetupManagerRepository) ReadCatalogSearchIntervals(ctx context.Context) ([]CatalogSearchInterval, error) {
+	var intervals []CatalogSearchInterval
+	err := repository.db.NewRaw(`SELECT code,search_interval_hours FROM (`+catalogSearchIntervalsSQL+`) p ORDER BY code`).Scan(ctx, &intervals)
+	if err != nil {
+		return nil, fmt.Errorf("read catalog search intervals: %w", err)
+	}
+	return intervals, nil
+}
+
+func (repository *SetupManagerRepository) SetCatalogSearchInterval(ctx context.Context, code string, expectedHours, hours int) error {
+	// Check the effective default on insert and recheck the locked row after a concurrent write.
+	var saved string
+	err := repository.db.NewRaw(`INSERT INTO catalog_policy(code,priority,enabled,search_interval_hours)
+		SELECT code,priority,enabled,? FROM (`+catalogSearchIntervalsSQL+`) p
+		WHERE code=? AND search_interval_hours=?
+		ON CONFLICT (code) DO UPDATE SET search_interval_hours=excluded.search_interval_hours
+		WHERE catalog_policy.search_interval_hours=?
+		RETURNING code`, hours, code, expectedHours, expectedHours).Scan(ctx, &saved)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrCatalogSearchIntervalConflict
+	}
+	if err != nil {
+		return fmt.Errorf("set catalog search interval: %w", err)
+	}
+	return nil
 }
 
 type BoundMetadataEdition struct {

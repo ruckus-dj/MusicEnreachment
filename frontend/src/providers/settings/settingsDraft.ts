@@ -11,6 +11,8 @@ const settingsDraftFields = [
   "musicBrainzURL",
   "musicBrainzDelay",
   "musicBrainzMetadataInterval",
+  "musicBrainzSearchInterval",
+  "localSearchInterval",
   "backgroundQueueSourceScan",
   "backgroundQueueMatchingLocal",
   "backgroundQueuePublicationPreparation",
@@ -28,6 +30,7 @@ export type SettingsDraftValue = {
   baseline: string;
   revision: number;
   configurationIdentity?: string;
+  expectedHours?: string;
 };
 export type SettingsDraftSnapshot = Partial<
   Record<SettingsDraftField, SettingsDraftValue>
@@ -101,6 +104,12 @@ export function readSettingsDraft(
         value: draft.value,
         baseline: draft.baseline,
         revision: draft.revision,
+        ...((field === "localSearchInterval" ||
+          field === "musicBrainzSearchInterval") &&
+        typeof draft.expectedHours === "string" &&
+        /^\d+$/.test(draft.expectedHours)
+          ? { expectedHours: draft.expectedHours }
+          : {}),
         ...(field === "musicBrainzURL" &&
         draft.configurationIdentity !== undefined
           ? { configurationIdentity: draft.configurationIdentity }

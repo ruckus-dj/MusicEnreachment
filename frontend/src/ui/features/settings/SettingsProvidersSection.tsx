@@ -20,6 +20,14 @@ const english = {
   saveAcoustIDKey: "Save AcoustID key",
   deleteAcoustIDKey: "Delete AcoustID key",
   musicBrainzTitle: "MusicBrainz",
+  searchTitle: "Repeat catalog searches",
+  searchHelp:
+    "When both the artist and release group are unknown, each enabled catalog is searched again after its own interval. The default is 720 hours (30 days).",
+  searchHours: "search interval (hours)",
+  searchInvalid: "Enter a whole number from 1 to 2,562,047.",
+  searchFailed: "Could not load search intervals.",
+  searchRetry: "Retry",
+  searchSave: "Save interval",
   musicBrainzMode: "MusicBrainz mode",
   publicService: "Public",
   selfHosted: "Self-hosted",
@@ -69,6 +77,14 @@ const russian: SettingsProvidersCopy = {
   saveAcoustIDKey: "Сохранить ключ AcoustID",
   deleteAcoustIDKey: "Удалить ключ AcoustID",
   musicBrainzTitle: "MusicBrainz",
+  searchTitle: "Повторный поиск по каталогам",
+  searchHelp:
+    "Если неизвестны и исполнитель, и группа релизов, поиск повторяется отдельно в каждом включённом каталоге. По умолчанию раз в 720 часов (30 дней).",
+  searchHours: "интервал поиска (часы)",
+  searchInvalid: "Введите целое число от 1 до 2 562 047.",
+  searchFailed: "Не удалось загрузить интервалы поиска.",
+  searchRetry: "Повторить",
+  searchSave: "Сохранить интервал",
   musicBrainzMode: "Режим MusicBrainz",
   publicService: "Публичный",
   selfHosted: "Собственный сервер",
@@ -114,7 +130,24 @@ export interface SettingsProvidersErrors {
   musicBrainzMetadataInterval?: boolean;
 }
 
+export function searchIntervalHours(value: string) {
+  const hours = Number(value);
+  return /^\d+$/.test(value) && hours >= 1 && hours <= 2562047
+    ? hours
+    : undefined;
+}
+
 export interface SettingsProvidersSnapshot {
+  searchIntervals?: {
+    retry?: () => void;
+    rows: {
+      code: "musicbrainz" | "local";
+      value: string;
+      saved: string;
+      onChange: (value: string) => void;
+      onSave: () => void;
+    }[];
+  };
   busy: boolean;
   acoustID: {
     /** Write-only draft. A saved key is never read back into this value. */
@@ -492,6 +525,74 @@ export function SettingsProvidersSection({
           </AppButton>
         </div>
       </section>
+
+      {snapshot.searchIntervals && (
+        <section
+          aria-labelledby="settings-search-title"
+          className={styles.group}
+        >
+          <h3 id="settings-search-title" className={styles.groupHeading}>
+            {copy.searchTitle}
+          </h3>
+          <p id="settings-search-help" className={styles.help}>
+            {copy.searchHelp}
+          </p>
+          {snapshot.searchIntervals.retry && (
+            <div className={styles.actions}>
+              <p role="alert" className={styles.error}>
+                {copy.searchFailed}
+              </p>
+              <AppButton
+                isDisabled={snapshot.busy}
+                onPress={snapshot.searchIntervals.retry}
+              >
+                {copy.searchRetry}
+              </AppButton>
+            </div>
+          )}
+          {snapshot.searchIntervals.rows.map((row) => {
+            const id = `settings-search-${row.code}`;
+            const name = row.code === "local" ? "Local" : "MusicBrainz";
+            const invalid = searchIntervalHours(row.value) === undefined;
+            const dirty = row.value !== row.saved;
+            return (
+              <div key={id} className={styles.field}>
+                <label htmlFor={id}>
+                  {name} — {copy.searchHours}
+                </label>
+                <div className={styles.actions}>
+                  <input
+                    id={id}
+                    inputMode="numeric"
+                    className={`${styles.input} max-w-36`}
+                    value={row.value}
+                    aria-invalid={invalid}
+                    aria-describedby={describedBy(
+                      "settings-search-help",
+                      invalid ? `${id}-error` : undefined,
+                    )}
+                    onChange={(event) =>
+                      row.onChange(event.currentTarget.value)
+                    }
+                  />
+                  <AppButton
+                    aria-label={`${copy.searchSave} ${name}`}
+                    isDisabled={snapshot.busy || invalid || !dirty}
+                    onPress={row.onSave}
+                  >
+                    {copy.searchSave}
+                  </AppButton>
+                </div>
+                {invalid && (
+                  <p role="alert" id={`${id}-error`} className={styles.error}>
+                    {copy.searchInvalid}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </section>
+      )}
 
       <section aria-labelledby="settings-lrclib-title" className={styles.group}>
         <h3 id="settings-lrclib-title" className={styles.groupHeading}>

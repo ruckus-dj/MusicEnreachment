@@ -159,6 +159,8 @@ export type SettingsDraftNavigation = {
 export type SettingsConflictGroup =
   | "concurrency"
   | "matchingThreshold"
+  | "localSearchInterval"
+  | "musicBrainzSearchInterval"
   | "publicationTemplate"
   | "workDirectory"
   | "outputDirectory"
@@ -169,6 +171,8 @@ export type SettingsConflictGroup =
 const conflictGroupLabelKeys = {
   concurrency: "conflictConcurrency",
   matchingThreshold: "conflictMatchingThreshold",
+  localSearchInterval: "conflictLocalSearchInterval",
+  musicBrainzSearchInterval: "conflictMusicBrainzSearchInterval",
   publicationTemplate: "conflictTemplate",
   workDirectory: "conflictWorkDirectory",
   outputDirectory: "conflictOutputDirectory",

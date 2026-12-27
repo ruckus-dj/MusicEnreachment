@@ -606,6 +606,264 @@ describe("SettingsScreen", () => {
     });
   });
 
+  describe("catalog search intervals", () => {
+    const catalogs = "/api/settings/catalogs";
+    const localLabel = "Local — интервал поиска (часы)";
+    const mbLabel = "MusicBrainz — интервал поиска (часы)";
+    const save = (name: string) =>
+      screen.getByRole("button", { name: `Сохранить интервал ${name}` });
+
+    it("validates hours and saves only the selected catalog, leaving TTL and Local dirty", async () => {
+      const writes = vi.fn();
+      server.use(
+        http.put("/api/settings/*", async ({ request }) => {
+          writes(new URL(request.url).pathname, await request.json());
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      renderSettings();
+      await selectSettingsTab("Провайдеры");
+      const mb = await screen.findByLabelText(mbLabel);
+      const local = screen.getByLabelText(localLabel);
+      const ttl = screen.getByLabelText(
+        "Интервал обновления метаданных (часы)",
+      );
+      const submit = save("MusicBrainz");
+      expect(mb).toHaveValue("720");
+      expect(local).toHaveValue("720");
+      for (const value of ["0", "1.5", "2562048"]) {
+        fireEvent.change(mb, { target: { value } });
+        expect(mb).toBeInvalid();
+        expect(submit).toBeDisabled();
+      }
+      fireEvent.change(ttl, { target: { value: "480" } });
+      fireEvent.change(local, { target: { value: "2562047" } });
+      fireEvent.change(mb, { target: { value: "1" } });
+      expect(submit).toBeEnabled();
+      fireEvent.click(submit);
+      await waitFor(() =>
+        expect(writes).toHaveBeenCalledExactlyOnceWith(
+          `${catalogs}/musicbrainz/search-interval`,
+          { search_interval_hours: 1, expected_search_interval_hours: 720 },
+        ),
+      );
+      await waitFor(() => expect(save("Local")).toBeEnabled());
+      expect(submit).toBeDisabled();
+      expect(mb).toHaveValue("1");
+      expect(local).toHaveValue("2562047");
+      expect(ttl).toHaveValue(480);
+    });
+
+    it("keeps edits made during a Local PUT against the newly saved baseline", async () => {
+      let finish!: () => void;
+      const pending = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      const write = vi.fn();
+      server.use(
+        http.put(`${catalogs}/local/search-interval`, async ({ request }) => {
+          write(await request.json());
+          await pending;
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      renderSettings();
+      await selectSettingsTab("Провайдеры");
+      const local = await screen.findByLabelText(localLabel);
+      fireEvent.change(local, { target: { value: "24" } });
+      fireEvent.click(save("Local"));
+      try {
+        await waitFor(() =>
+          expect(write).toHaveBeenCalledExactlyOnceWith({
+            search_interval_hours: 24,
+            expected_search_interval_hours: 720,
+          }),
+        );
+        fireEvent.change(local, { target: { value: "48" } });
+      } finally {
+        finish();
+      }
+      await waitFor(() =>
+        expect(
+          readSettingsDraft(sessionStorage)?.localSearchInterval,
+        ).toMatchObject({
+          baseline: "24",
+          value: "48",
+        }),
+      );
+      expect(local).toHaveValue("48");
+      expect(save("Local")).toBeEnabled();
+    });
+
+    it("rechecks a confirmed replacement and keeps the other catalog draft", async () => {
+      let saved = 720;
+      const writes = vi.fn();
+      server.use(
+        http.get(`${catalogs}/search-intervals`, () =>
+          json([
+            { code: "local", search_interval_hours: saved },
+            { code: "musicbrainz", search_interval_hours: 720 },
+          ]),
+        ),
+        http.put(`${catalogs}/local/search-interval`, async ({ request }) => {
+          writes(await request.json());
+          saved += 24;
+          return HttpResponse.json({ detail: "changed" }, { status: 409 });
+        }),
+      );
+      renderSettings();
+      await selectSettingsTab("Провайдеры");
+      fireEvent.change(await screen.findByLabelText(mbLabel), {
+        target: { value: "72" },
+      });
+      fireEvent.change(screen.getByLabelText(localLabel), {
+        target: { value: "48" },
+      });
+      fireEvent.click(save("Local"));
+      const conflict = () =>
+        screen.findByRole("status", {
+          name: "Конфликт настроек: интервал поиска Local",
+        });
+      const first = await conflict();
+      expect(first).toHaveTextContent("744");
+      fireEvent.click(
+        within(first).getByRole("button", {
+          name: "Продолжить редактирование: интервал поиска Local",
+        }),
+      );
+      fireEvent.change(screen.getByLabelText(localLabel), {
+        target: { value: "720" },
+      });
+      await waitFor(() =>
+        expect(
+          readSettingsDraft(sessionStorage)?.localSearchInterval,
+        ).toMatchObject({
+          baseline: "744",
+          value: "720",
+          expectedHours: "720",
+        }),
+      );
+      fireEvent.click(save("Local"));
+      const confirmation = await screen.findByRole("dialog", {
+        name: "Заменить сохранённое значение?",
+      });
+      expect(confirmation).toHaveTextContent("744");
+      expect(writes).toHaveBeenCalledOnce();
+      fireEvent.click(
+        within(confirmation).getByRole("button", {
+          name: "Заменить сохранённое значение",
+        }),
+      );
+      const second = await conflict();
+      expect(second).toHaveTextContent("768");
+      expect(writes.mock.calls).toEqual([
+        [{ search_interval_hours: 48, expected_search_interval_hours: 720 }],
+        [{ search_interval_hours: 720, expected_search_interval_hours: 744 }],
+      ]);
+      expect(screen.getByLabelText(localLabel)).toHaveValue("720");
+      fireEvent.click(
+        within(second).getByRole("button", {
+          name: "Взять сохранённое: интервал поиска Local",
+        }),
+      );
+      expect(screen.getByLabelText(localLabel)).toHaveValue("768");
+      expect(screen.getByLabelText(mbLabel)).toHaveValue("72");
+      expect(save("MusicBrainz")).toBeEnabled();
+    });
+
+    it("confirms a restored draft against the latest interval before leaving", async () => {
+      writeSettingsDraft(sessionStorage, {
+        localSearchInterval: { baseline: "720", value: "30", revision: 1 },
+      });
+      const write = vi.fn();
+      server.use(
+        http.get(`${catalogs}/search-intervals`, () =>
+          json([
+            { code: "local", search_interval_hours: 96 },
+            { code: "musicbrainz", search_interval_hours: 720 },
+          ]),
+        ),
+        http.put(`${catalogs}/local/search-interval`, async ({ request }) => {
+          write(await request.json());
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+      renderSettings();
+      await selectSettingsTab("Провайдеры");
+      expect(await screen.findByLabelText(localLabel)).toHaveValue("30");
+      await screen.findByRole("status", {
+        name: "Конфликт настроек: интервал поиска Local",
+      });
+      act(() => {
+        window.history.pushState(null, "", "#/library");
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
+      });
+      const leave = await screen.findByRole("dialog", {
+        name: "Несохранённые настройки",
+      });
+      fireEvent.click(
+        within(leave).getByRole("button", { name: "Сохранить и уйти" }),
+      );
+      const confirmation = await screen.findByRole("dialog", {
+        name: "Заменить сохранённое значение?",
+      });
+      expect(confirmation).toHaveTextContent("96");
+      expect(write).not.toHaveBeenCalled();
+      fireEvent.click(
+        within(confirmation).getByRole("button", {
+          name: "Заменить сохранённое значение",
+        }),
+      );
+      await waitFor(() =>
+        expect(write).toHaveBeenCalledExactlyOnceWith({
+          search_interval_hours: 30,
+          expected_search_interval_hours: 96,
+        }),
+      );
+      await waitFor(() => expect(window.location.hash).toBe("#/library"));
+      expect(
+        screen.queryByRole("dialog", { name: "Несохранённые настройки" }),
+      ).toBeNull();
+    });
+
+    it("restores a rejected draft after remount and a failed interval read", async () => {
+      const reject = vi.fn(() => new HttpResponse(null, { status: 500 }));
+      server.use(http.put(`${catalogs}/musicbrainz/search-interval`, reject));
+      const view = renderSettings();
+      await selectSettingsTab("Провайдеры");
+      const mb = await screen.findByLabelText(mbLabel);
+      fireEvent.change(mb, { target: { value: "96" } });
+      fireEvent.click(save("MusicBrainz"));
+      await waitFor(() => {
+        expect(reject).toHaveBeenCalledOnce();
+        expect(save("MusicBrainz")).toBeEnabled();
+      });
+      expect(mb).toHaveValue("96");
+      view.unmount();
+
+      server.use(
+        http.get(
+          `${catalogs}/search-intervals`,
+          () => new HttpResponse(null, { status: 500 }),
+          { once: true },
+        ),
+      );
+      renderSettings();
+      await selectSettingsTab("Провайдеры");
+      await screen.findByText("Не удалось загрузить интервалы поиска.");
+      expect(
+        readSettingsDraft(sessionStorage)?.musicBrainzSearchInterval,
+      ).toMatchObject({
+        baseline: "720",
+        value: "96",
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Повторить" }));
+      expect(await screen.findByLabelText(mbLabel)).toHaveValue("96");
+      expect(save("MusicBrainz")).toBeEnabled();
+      expect(reject).toHaveBeenCalledOnce();
+    });
+  });
+
   it("saves the MusicBrainz metadata interval with its expected value", async () => {
     let hours = 336;
     const writes = vi.fn();

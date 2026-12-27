@@ -114,6 +114,15 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if err := f.repo.SetCatalogPolicy(ctx, "local", 1, true); err != nil {
 		t.Fatal(err)
 	}
+	// Changing just the Local interval affects the next sweep, not the
+	// original observation or the MusicBrainz clock.
+	if err := repository.SetCatalogSearchInterval(ctx, "local", 720, 721); err != nil {
+		t.Fatal(err)
+	}
+	schedule(due, 0)
+	if err := repository.SetCatalogSearchInterval(ctx, "local", 721, 720); err != nil {
+		t.Fatal(err)
+	}
 	schedule(due, 1)
 	schedule(due, 1)
 	before := publication()

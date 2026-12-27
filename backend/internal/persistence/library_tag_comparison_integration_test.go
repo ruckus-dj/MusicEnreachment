@@ -159,8 +159,21 @@ func assertCatalogSchedule(t *testing.T, db *bun.DB, exec func(string, ...any), 
 	exec(`UPDATE catalog_search_schedule SET first_seen_at=first_seen_at-
 		CASE WHEN group_id=? THEN interval '72 hours' ELSE interval '48 hours' END
 		WHERE group_id IN (?,?) AND code='local'`, first, first, second)
-	exec(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('local',5,true)
-		ON CONFLICT (code) DO UPDATE SET enabled=true, search_interval_hours=EXCLUDED.search_interval_hours`)
+	settings := NewSetupManagerRepository(db)
+	assertIntervals := func(localHours, mbHours int) {
+		t.Helper()
+		want := []CatalogSearchInterval{
+			{Code: "local", SearchIntervalHours: localHours},
+			{Code: "musicbrainz", SearchIntervalHours: mbHours},
+		}
+		if got, err := settings.ReadCatalogSearchIntervals(ctx); err != nil || !slices.Equal(got, want) {
+			t.Fatalf("catalog intervals = %+v, %v, want %+v", got, err, want)
+		}
+	}
+	assertIntervals(720, 720)
+	if err := settings.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+		t.Fatal(err)
+	}
 
 	cache := NewProviderCacheRepository(db)
 	type delivery struct {
@@ -187,9 +200,47 @@ func assertCatalogSchedule(t *testing.T, db *bun.DB, exec func(string, ...any), 
 		return rows[0]
 	}
 	schedule(now, uuid.Nil)
-	exec(`UPDATE catalog_policy SET enabled=false, search_interval_hours=24 WHERE code='local'`)
+	if err := settings.SetCatalogPolicy(ctx, "local", 5, false); err != nil {
+		t.Fatal(err)
+	}
+	// Compare all clock and reservation fields before the next sweep can change them.
+	scheduleState := func() string {
+		t.Helper()
+		var state string
+		if err := db.NewRaw(`SELECT jsonb_agg(s ORDER BY group_id,code)::text
+			FROM catalog_search_schedule s WHERE group_id IN (?,?)`, first, second).Scan(ctx, &state); err != nil {
+			t.Fatal(err)
+		}
+		return state
+	}
+	before := scheduleState()
+	if err := settings.SetCatalogSearchInterval(ctx, "musicbrainz", 48, 96); !errors.Is(err, ErrCatalogSearchIntervalConflict) {
+		t.Fatalf("stale write against default: %v", err)
+	}
+	if err := settings.SetCatalogSearchInterval(ctx, "musicbrainz", 720, 96); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.SetCatalogSearchInterval(ctx, "musicbrainz", 720, 48); !errors.Is(err, ErrCatalogSearchIntervalConflict) {
+		t.Fatalf("stale write after interval change: %v", err)
+	}
+	if err := settings.SetCatalogSearchInterval(ctx, "local", 720, 24); err != nil {
+		t.Fatal(err)
+	}
+	assertIntervals(24, 96)
+	wantPolicies := []CatalogPolicy{
+		{Code: "local", Priority: 5, Enabled: false},
+		{Code: "musicbrainz", Priority: 10, Enabled: true},
+	}
+	if got, err := settings.ReadCatalogPolicies(ctx); err != nil || !slices.Equal(got, wantPolicies) {
+		t.Fatalf("policies after interval writes = %+v, %v, want %+v", got, err, wantPolicies)
+	}
+	if after := scheduleState(); after != before {
+		t.Fatalf("interval writes changed schedule before sweep: %s -> %s", before, after)
+	}
 	schedule(now, uuid.Nil)
-	exec(`UPDATE catalog_policy SET enabled=true WHERE code='local'`)
+	if err := settings.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+		t.Fatal(err)
+	}
 	// Even when Local needs an MB answer before it can commit a new
 	// candidate, the pending candidate must not block a full search.
 	exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text) WHERE group_id=?`,
@@ -248,8 +299,10 @@ func assertCatalogSchedule(t *testing.T, db *bun.DB, exec func(string, ...any), 
 
 	// Use the original first_seen_at to exercise the exact 720h boundary.
 	mb := AutomaticFallbackProviderSource{ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity}
-	exec(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('musicbrainz',10,true)
-		ON CONFLICT (code) DO UPDATE SET enabled=true, search_interval_hours=720`)
+	if err := settings.SetCatalogSearchInterval(ctx, "musicbrainz", 96, 720); err != nil {
+		t.Fatal(err)
+	}
+	assertIntervals(24, 720)
 	at := now.Add(720 * time.Hour)
 	for _, tick := range []time.Time{at.Add(-time.Microsecond), at} {
 		if err := cache.ScheduleIncomingCatalogSearch(ctx, "musicbrainz", &mb, tick); err != nil {

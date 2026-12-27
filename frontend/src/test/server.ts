@@ -50,6 +50,12 @@ const defaultSettings: SetupStateBody = {
 const defaultHandlers = [
   // Library surfaces resolve the accepted MusicBrainz website base lazily.
   http.get("/api/settings", () => HttpResponse.json(defaultSettings)),
+  http.get("/api/settings/catalogs/search-intervals", () =>
+    HttpResponse.json([
+      { code: "local", search_interval_hours: 720 },
+      { code: "musicbrainz", search_interval_hours: 720 },
+    ]),
+  ),
   http.get("/api/settings/background-load", () =>
     HttpResponse.json<BackgroundLoadSettings>({
       queue_workers: {

@@ -208,6 +208,38 @@ export interface CatalogPriorityPreview {
   token: string;
 }
 
+export type CatalogSearchIntervalCode = typeof CatalogSearchIntervalCode[keyof typeof CatalogSearchIntervalCode];
+
+
+export const CatalogSearchIntervalCode = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface CatalogSearchInterval {
+  code: CatalogSearchIntervalCode;
+  /**
+     * @minimum 1
+     * @maximum 2562047
+     */
+  search_interval_hours: number;
+}
+
+export interface CatalogSearchIntervalUpdate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /**
+     * @minimum 1
+     * @maximum 2562047
+     */
+  expected_search_interval_hours: number;
+  /**
+     * @minimum 1
+     * @maximum 2562047
+     */
+  search_interval_hours: number;
+}
+
 export interface CheckMusicBrainzBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;

@@ -5,6 +5,7 @@ import {
   deleteAcoustidApplicationKey,
   deleteToolInstallation,
   getBackgroundLoadSettings,
+  getCatalogSearchIntervals,
   getSettings,
   listInstallations,
   listOperations,
@@ -12,6 +13,7 @@ import {
   setAcoustidApplicationKey,
   startToolsRootMove,
   updateBackgroundLoadSettings,
+  updateCatalogSearchInterval,
   updateLogLevel,
   updateLrclibSetting,
   updateMusicbrainzSettings,
@@ -55,6 +57,7 @@ import type {
   ManagedPackageCatalog,
   ManagedPackageLifeState,
 } from "../../ui/features/settings/SettingsManagedPackageCards";
+import { searchIntervalHours } from "../../ui/features/settings/SettingsProvidersSection";
 import type {
   SettingsScreenTabsViewProps,
   SettingsScreenViewProps,
@@ -127,6 +130,8 @@ type GeneralSettingKey = "publicationFormat" | "logLevel";
 type ConflictGroup =
   | "concurrency"
   | "matchingThreshold"
+  | "localSearchInterval"
+  | "musicBrainzSearchInterval"
   | "publicationTemplate"
   | "musicBrainz"
   | "backgroundLoad"
@@ -304,6 +309,7 @@ type SettingsSaveOutcome = SettingsGuardedSaveOutcome & {
     | "backgroundLoad"
     | "outputDirectory"
     | "toolsDirectory"
+    | "searchIntervals"
     | "all";
   validSavedTarget?: boolean;
   confirmationRead?: boolean;
@@ -462,7 +468,7 @@ function useSectionDraft<T>(
     if (pendingRevision.current === revision)
       pendingRevision.current = undefined;
   }, []);
-  const acknowledge = useCallback((value: T, revision: number) => {
+  const acknowledge = useCallback((value: T, revision: number | undefined) => {
     const previous = current.current;
     const next = {
       ...previous,
@@ -614,6 +620,117 @@ function tokenSource(
   };
 }
 
+const searchCatalogs = ["musicbrainz", "local"] as const;
+type SearchCatalog = (typeof searchCatalogs)[number];
+const searchFields = {
+  local: "localSearchInterval",
+  musicbrainz: "musicBrainzSearchInterval",
+} as const;
+
+function useIntervalDraft(restored?: SettingsDraftValue) {
+  const draft = useSectionDraft<string>(Object.is, restored);
+  const { capture, acknowledge, persisted, update } = draft;
+  // Dirty compares against the latest server value. Keep the original
+  // expectation separately until the user resolves a conflicting edit.
+  const [expected, setExpected] = useState(restored?.expectedHours);
+  const load = useCallback(
+    (saved: string) => {
+      const current = capture();
+      const keep =
+        current.value !== current.baseline && current.value !== saved;
+      setExpected((previous) => {
+        const original = previous ?? current.baseline;
+        return keep && original !== saved ? original : undefined;
+      });
+      acknowledge(saved, keep ? undefined : current.revision);
+    },
+    [capture, acknowledge],
+  );
+  const withExpectation = useCallback(
+    (entry?: SettingsDraftValue) =>
+      entry && expected !== undefined && entry.value !== entry.baseline
+        ? { ...entry, expectedHours: expected }
+        : entry,
+    [expected],
+  );
+  const snapshot = useCallback(
+    () => withExpectation(persisted()),
+    [persisted, withExpectation],
+  );
+  const { value, baseline, revision } = draft;
+  const entry = useMemo(
+    () => withExpectation(persistedTextDraft(value, baseline, revision)),
+    [value, baseline, revision, withExpectation],
+  );
+  return {
+    ...draft,
+    load,
+    expected,
+    snapshot,
+    entry,
+    update(value: string) {
+      if (value === capture().baseline) setExpected(undefined);
+      update(value);
+    },
+    acknowledge(value: string, revision: number) {
+      setExpected(undefined);
+      acknowledge(value, revision);
+    },
+  };
+}
+
+function intervalDrafts(
+  local?: SettingsDraftValue,
+  mb?: SettingsDraftValue,
+): SettingsDraftSnapshot {
+  return {
+    ...(local ? { localSearchInterval: local } : {}),
+    ...(mb ? { musicBrainzSearchInterval: mb } : {}),
+  };
+}
+
+function useCatalogSearchIntervals(restored: SettingsDraftSnapshot | null) {
+  const local = useIntervalDraft(restored?.localSearchInterval);
+  const musicbrainz = useIntervalDraft(restored?.musicBrainzSearchInterval);
+  const [saved, setSaved] = useState<Record<SearchCatalog, string> | null>();
+  useEffect(() => {
+    if (saved !== undefined) return;
+    const controller = new AbortController();
+    async function load() {
+      const result = await getCatalogSearchIntervals({
+        signal: controller.signal,
+        cache: "no-store",
+      });
+      if (controller.signal.aborted) return;
+      const rows = settingsSuccessful(result, 200).data;
+      const read = (code: SearchCatalog) => {
+        const value = String(
+          rows?.find((row) => row.code === code)?.search_interval_hours,
+        );
+        if (!searchIntervalHours(value))
+          throw new Error("Missing search interval");
+        return value;
+      };
+      const values = { local: read("local"), musicbrainz: read("musicbrainz") };
+      local.load(values.local);
+      musicbrainz.load(values.musicbrainz);
+      setSaved(values);
+    }
+    void load().catch(() => {
+      if (!controller.signal.aborted) setSaved(null);
+    });
+    return () => controller.abort();
+  }, [saved, local.load, musicbrainz.load]);
+
+  return {
+    local,
+    musicbrainz,
+    saved,
+    setSaved,
+    retry: () => setSaved(undefined),
+  };
+}
+
 export function useProductionSettingsModel(): SettingsScreenViewProps {
   const { locale } = useI18n();
   const t = (
@@ -623,6 +740,7 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
   const [restoredSettingsDraft] = useState(() =>
     readSettingsDraft(getSettingsDraftStorage()),
   );
+  const intervals = useCatalogSearchIntervals(restoredSettingsDraft);
   const [state, setState] = useState<SetupStateBody>();
   const [backgroundLoad, setBackgroundLoad] =
     useState<BackgroundLoadSettings>();
@@ -966,6 +1084,10 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
       const thresholdDraft = matchingThreshold.persisted();
       const backgroundDraft = backgroundLoadDraft.capture();
       return {
+        ...intervalDrafts(
+          intervals.local.snapshot(),
+          intervals.musicbrainz.snapshot(),
+        ),
         ...(outputDraft ? { outputDirectory: outputDraft } : {}),
         ...(workDraft ? { workDirectory: workDraft } : {}),
         ...(templateDraft ? { publicationPathTemplate: templateDraft } : {}),
@@ -1014,6 +1136,8 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
           : {}),
       };
     }, [
+      intervals.local.snapshot,
+      intervals.musicbrainz.snapshot,
       musicBrainz.snapshot,
       outputDirectory.persisted,
       workDirectory.persisted,
@@ -1292,6 +1416,8 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     }
   }, [checkedAt, initialLoadComplete, requestCatalog, state]);
 
+  const localSearch = intervals.local.entry;
+  const mbSearch = intervals.musicbrainz.entry;
   const persistedSettingsDraftSnapshot = useMemo<SettingsDraftSnapshot>(() => {
     const output = persistedTextDraft(
       outputDirectory.value,
@@ -1323,6 +1449,7 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     const musicValue = musicBrainz.value;
     const musicBaseline = musicBrainz.baseline;
     return {
+      ...intervalDrafts(localSearch, mbSearch),
       ...(output ? { outputDirectory: output } : {}),
       ...(work ? { workDirectory: work } : {}),
       ...(template ? { publicationPathTemplate: template } : {}),
@@ -1371,6 +1498,8 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     };
   }, [
     state,
+    localSearch,
+    mbSearch,
     outputDirectory.value,
     outputDirectory.baseline,
     outputDirectory.revision,
@@ -1715,6 +1844,80 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     if (confirmationPending)
       return { status: "confirmation_pending", group: "backgroundLoad" };
     return (await attempt) ?? { status: "failed", group: "backgroundLoad" };
+  }
+
+  async function saveSearchInterval(
+    code: SearchCatalog,
+    attemptId?: number,
+  ): Promise<SettingsSaveOutcome> {
+    const group = "searchIntervals";
+    const field = searchFields[code];
+    const draft = intervals[code];
+    const { value, baseline, revision } = draft.capture();
+    if (isEffectivelyBusy() || !intervals.saved || baseline === undefined)
+      return { status: "failed", group };
+    const hours = searchIntervalHours(value ?? "");
+    if (hours === undefined) return { status: "invalid", group, field };
+    const current = intervals.saved[code];
+    if (value === current) return { status: "saved", group };
+    const expected = expectedForSave(field, draft.expected ?? baseline);
+    if (expected !== current) {
+      requestConflictApproval({
+        group: field,
+        currentValue: current,
+        onConfirm: () => {
+          if (draft.capture().revision !== revision) {
+            delete authorizedConflictExpected.current[field];
+            setError(settingsNotice("newChangesWhileSaving"));
+            return;
+          }
+          void saveSearchInterval(code).then((outcome) => {
+            if (attemptId !== undefined) publishGuardedSave(attemptId, outcome);
+          });
+        },
+      });
+      return { status: "confirmation_pending", group };
+    }
+
+    setBusy(true);
+    setError("");
+    setNotice(null);
+    draft.beginSave(revision);
+    try {
+      const response = await updateCatalogSearchInterval(code, {
+        expected_search_interval_hours: Number(expected),
+        search_interval_hours: hours,
+      });
+      if (response.status === 409) {
+        intervals.retry();
+        refreshConflictNotices((generation) => generation + 1);
+        return {
+          status: "conflict",
+          group,
+          message: settingsNotice("settingsConflictDraftKept"),
+        };
+      }
+      settingsSuccessful(response, 204);
+      draft.acknowledge(String(hours), revision);
+      intervals.setSaved(
+        (previous) => previous && { ...previous, [code]: String(hours) },
+      );
+      if (draft.capture().revision !== revision) {
+        return {
+          status: "failed",
+          group,
+          message: settingsNotice("newChangesWhileSaving"),
+        };
+      }
+      setNotice(settingsNotice("settingConfirmed"));
+      return { status: "saved", group };
+    } catch (reason) {
+      setError(message(reason));
+      return { status: "failed", group, message: message(reason) };
+    } finally {
+      draft.endSave(revision);
+      setBusy(false);
+    }
   }
 
   async function saveMatchingThreshold(): Promise<SettingsSaveOutcome> {
@@ -2853,6 +3056,11 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
         };
     }
 
+    for (const code of searchCatalogs) {
+      if (!intervals[code].dirty) continue;
+      const outcome = await saveSearchInterval(code, attemptId);
+      if (outcome.status !== "saved") return outcome;
+    }
     if (authEnabledDraft !== undefined || authUsername || authPassword)
       return { status: "invalid", group: "musicBrainz" };
     if (musicBrainz.dirty) return checkMusicBrainz();
@@ -3280,6 +3488,10 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
   const backgroundDraft = backgroundLoadDraft.snapshot();
   const conflictValues = useMemo(() => {
     const values: Partial<Record<ConflictGroup, unknown>> = {};
+    if (intervals.saved && localSearch?.expectedHours !== undefined)
+      values.localSearchInterval = intervals.saved.local;
+    if (intervals.saved && mbSearch?.expectedHours !== undefined)
+      values.musicBrainzSearchInterval = intervals.saved.musicbrainz;
     if (
       state &&
       concurrencyDraft.value !== undefined &&
@@ -3378,6 +3590,9 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     return values;
   }, [
     state,
+    intervals.saved,
+    localSearch,
+    mbSearch,
     concurrencyDraft.value,
     concurrencyDraft.baseline,
     thresholdDraft.value,
@@ -3400,6 +3615,14 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
     const current = state?.settings;
     if (!current) return;
     switch (group) {
+      case "localSearchInterval":
+      case "musicBrainzSearchInterval": {
+        const code = group === "localSearchInterval" ? "local" : "musicbrainz";
+        if (!intervals.saved) return;
+        const draft = intervals[code];
+        draft.update(intervals.saved[code]);
+        break;
+      }
       case "concurrency": {
         const value = String(current.source_file_concurrency);
         sourceFileConcurrency.update(value);
@@ -3817,6 +4040,28 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                 locale,
                 snapshot: {
                   busy: effectiveBusy,
+                  searchIntervals:
+                    intervals.saved === undefined
+                      ? undefined
+                      : {
+                          retry:
+                            intervals.saved === null
+                              ? intervals.retry
+                              : undefined,
+                          rows: intervals.saved
+                            ? searchCatalogs.map((code) => {
+                                const draft = intervals[code];
+                                const saved = intervals.saved?.[code] ?? "";
+                                return {
+                                  code,
+                                  saved,
+                                  value: draft.value ?? saved,
+                                  onChange: draft.update,
+                                  onSave: () => void saveSearchInterval(code),
+                                };
+                              })
+                            : [],
+                        },
                   acoustID: {
                     hasKey: state.settings.has_acoustid_application_key,
                   },
@@ -3926,7 +4171,10 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
       ? {
           label: t("refreshState"),
           disabled: effectiveBusy,
-          onPress: () => void loadScreen(),
+          onPress: () => {
+            intervals.retry();
+            void loadScreen();
+          },
         }
       : undefined,
     guardedNavigation: {

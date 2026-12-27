@@ -8,6 +8,8 @@
 const settingsFocusSelectors = {
   concurrency: "#settings-concurrency",
   matchingThreshold: "#settings-matching-threshold",
+  localSearchInterval: "#settings-search-local",
+  musicBrainzSearchInterval: "#settings-search-musicbrainz",
   musicBrainzMode: "#settings-musicBrainzMode",
   musicBrainzURL: "#settings-musicBrainzURL",
   musicBrainzDelay: "#settings-musicBrainzDelay",
