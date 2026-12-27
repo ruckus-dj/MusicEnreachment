@@ -7,8 +7,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,12 +19,14 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	integrationtools "github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 	"runtime"
 )
@@ -185,9 +189,100 @@ func TestPublicationSimpleDeliveryRetriesSettlementAndAcknowledgesRedeliveryPost
 	}})
 }
 
+// Only the accepted MusicBrainz recording credits B. All local credits still refer to A.
+func seedPublicationRecordingArtistB(t *testing.T, ctx context.Context, db *bun.DB, releaseID, artistID uuid.UUID) uuid.UUID {
+	t.Helper()
+	var positionID, trackID, recordingID uuid.UUID
+	if err := db.NewRaw(`SELECT id,track_id,recording_id FROM release_track WHERE release_id=?`, releaseID).Scan(ctx, &positionID, &trackID, &recordingID); err != nil {
+		t.Fatal(err)
+	}
+	fetch, config, source := newMusicBrainzFetch(t, db, nil)
+	accept := func(kind, key, body string, normalize func(musicbrainz.LookupResult) (persistence.ProviderGraph, error)) persistence.ProviderGraph {
+		t.Helper()
+		raw := json.RawMessage(body)
+		graph, err := normalize(musicbrainz.LookupResult{Entity: musicbrainz.Entity{ID: key, Raw: raw}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ticket, err := fetch.cache.BeginRefresh(ctx, source.ID, kind+"-lookup:"+key, config.Identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fetch.cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: raw, Graph: graph,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return graph
+	}
+	const creditA = `[{"name":"Artist","artist":{"id":"00000000-0000-4000-8000-000000000005","name":"Artist"}}]`
+	release := accept("release", releaseMBID, `{"id":"`+releaseMBID+`","title":"Album","artist-credit":`+creditA+`,
+		"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":"`+trackMBID+`","position":1,"number":"1","title":"Published track",
+		"artist-credit":`+creditA+`,"recording":{"id":"`+recordingMBID+`","title":"Published track"}}]}]}`, NormalizeMusicBrainzReleaseLookup)
+	recording := accept("recording", recordingMBID, `{"id":"`+recordingMBID+`","title":"Published track","releases":[],
+		"artist-credit":[{"name":"B","artist":{"id":"`+artistMBID+`","name":"B"}}]}`, NormalizeMusicBrainzRecordingLookup)
+	artist := accept("artist", artistMBID, `{"id":"`+artistMBID+`","name":"B","sort-name":"B","genres":[]}`, NormalizeMusicBrainzArtistLookup)
+	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name,metadata) VALUES (?, 'B',
+		'{"local_metadata":{"version":1,"scope":"artist","desired":{"genre":{"state":"value","authority":"manual","provenance":{"kind":"manual"},
+		"value":[{"id":"00000000-0000-4000-8000-000000000006","source_name":"manual","name":"Manual"}]}}}}')`, artistID); err != nil {
+		t.Fatal(err)
+	}
+	bind := func(kind string, providerID, localID uuid.UUID) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, testpostgres.ManualBindingSQL(kind, 1), source.ProviderID, providerID, localID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind("release", release.Releases[0].ID, releaseID)
+	bind("track", release.Tracks[0].ID, trackID)
+	bind("recording", recording.Recordings[0].ID, recordingID)
+	bind("artist", artist.Artists[0].ID, artistID)
+	return positionID
+}
+
 func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgreSQL(t *testing.T) {
 	t.Parallel()
-	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
+	artistB := uuid.New()
+	bumpRevision := func(ctx context.Context, db *bun.DB, preview FirstPublicationPreview) {
+		t.Helper()
+		if preview.Epoch == uuid.Nil || !validFirstPublicationPreviewDigest(preview.ContextDigest) ||
+			!slices.Equal(preview.DesiredTags.Tags["GENRE"], []string{"Manual"}) {
+			t.Fatalf("expected valid preview with B's manual genre: %+v", preview)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE local_artist SET metadata_revision=metadata_revision+1 WHERE id=?`, artistB); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertUnchangedTags := func(attempt *persistence.TrackPublicationAttempt, want map[string][]string) {
+		t.Helper()
+		inputs, err := persistence.DecodePublicationInputs(attempt.FrozenInputs)
+		if err != nil || !maps.EqualFunc(want, inputs.DesiredTags, slices.Equal[[]string]) {
+			t.Fatalf("admitted tags after B's revision change: %v, want %v, err=%v", inputs.DesiredTags, want, err)
+		}
+	}
+	var firstTags map[string][]string
+	beforeAdmission := func(ctx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, releaseID uuid.UUID) {
+		positionID := seedPublicationRecordingArtistB(t, ctx, db, releaseID, artistB)
+		registry := settings.New(persistence.NewSettingsRepository(db), nil)
+		publications := NewLibraryPublications(manager, registry, libraryPublicationTestInserter{}, integrationtools.Platform{GOOS: runtime.GOOS, GOARCH: runtime.GOARCH})
+		preview, err := publications.PreviewFirst(ctx, releaseID, positionID)
+		if err != nil || len(preview.Blockers) != 0 || preview.SelectedSource == nil {
+			t.Fatalf("first preview before B's revision change: %+v, %v", preview, err)
+		}
+		firstTags = preview.DesiredTags.Tags
+		bumpRevision(ctx, db, preview)
+		if _, err := publications.AdmitFirst(ctx, releaseID, positionID, FirstPublicationConfirmation{
+			PreviewDigest: preview.ContextDigest, ExpectedEpoch: preview.Epoch,
+		}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("first admission with stale artist revision: %v, want conflict", err)
+		}
+	}
+	testPublicationSourceExecution(t, sourceEncoderTagFixture{}, publicationDeliveryScenario{beforeAdmission: beforeAdmission, run: func(ctx, deliveryCtx context.Context, db *bun.DB, manager *persistence.SetupManagerRepository, executor *PublicationExecutor, firstOperationID uuid.UUID, firstRiverJobID int64, sourceFile, output, target string, _ []byte) {
+		firstAttempt, err := manager.ReadPublicationAttempt(ctx, firstOperationID)
+		if err != nil || firstAttempt == nil {
+			t.Fatalf("read first attempt: %v", err)
+		}
+		assertUnchangedTags(firstAttempt, firstTags)
 		if err := executor.ExecutePublicationDelivery(deliveryCtx, firstOperationID, firstRiverJobID, 1); err != nil {
 			t.Fatalf("first publication delivery: %v", err)
 		}
@@ -281,7 +376,19 @@ func TestSourceRepublishRetainsSelectedSourceAndCompletedRedeliveryIsNoopPostgre
 			t.Fatal(err)
 		}
 		updateComment("will be reverted before delivery")
+		stale, err := publications.PreviewSourceRepublishRetainingSelection(ctx, releaseID, before.PositionID, firstPublicationPreviewModeOrdinary)
+		if err != nil || len(stale.Blockers) != 0 || stale.ConfirmationCapability == nil || stale.ConfirmationCapability.CurrentGeneration != before.Generation {
+			t.Fatalf("republish preview before B's revision change: %+v, %v", stale, err)
+		}
+		bumpRevision(ctx, db, stale)
+		if _, err := publications.AdmitSourceRepublishRetainingSelection(ctx, releaseID, before.PositionID, SourceRepublishConfirmation{
+			PreviewDigest: stale.ContextDigest, ExpectedEpoch: stale.Epoch,
+			ExpectedGeneration: stale.ConfirmationCapability.CurrentGeneration, Mode: firstPublicationPreviewModeOrdinary,
+		}); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
+			t.Fatalf("republish admission with stale artist revision: %v, want conflict", err)
+		}
 		unchangedAttempt, unchangedJob := admitRepublish()
+		assertUnchangedTags(unchangedAttempt, stale.DesiredTags.Tags)
 		updateComment("")
 		if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, unchangedJob); err != nil {
 			t.Fatal(err)
