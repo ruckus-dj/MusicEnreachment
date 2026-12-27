@@ -546,6 +546,15 @@ func checkComparison(t *testing.T, row comparison, wantModes map[string]modeTota
 		t.Fatalf("unexpected standalone control: %s", &out)
 	}
 	noChanges(onlyA)
+	// Reuse the empty counters. Moving the same assignment between files
+	// must count both changes even though the totals stay equal.
+	position := *row.Control.A["a"].Selected
+	swap := comparison{Control: control{A: map[string]observation{"a": {Selected: &position}, "b": {}}}}
+	onlyA.add(swap, map[string]map[string]assignment{"B": {"b": position}}, nil)
+	if *onlyA.Modes["A"] != *onlyA.Modes["B"] || onlyA.Modes["B"].Automatic != 1 ||
+		*onlyA.Changes["A>B"] != (changes{Lost: 1, Gained: 1}) {
+		t.Fatalf("equal totals: A=%+v B=%+v changes=%+v", onlyA.Modes["A"], onlyA.Modes["B"], onlyA.Changes["A>B"])
+	}
 	excluded := func(reason string) {
 		t.Helper()
 		r := compare(row, false)

@@ -161,8 +161,9 @@ func TestCurrentAutomaticAlbumDispatchPostgreSQL(t *testing.T) {
 	if positions, err := repo.ReadAutomaticAlbumConsumedPositions(ctx, applyID, delivery); err != nil || len(positions) != 1 || positions[0] != consumed {
 		t.Fatalf("consumed scope = %v, %v", positions, err)
 	}
-	if _, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{consumed}, client); !errors.Is(err, persistence.ErrPublicationAdmissionConflict) {
-		t.Fatalf("consumed sibling could be dispatched again: %v", err)
+	if dispatched, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{consumed}, client); dispatched ||
+		!errors.Is(err, persistence.ErrPublicationAdmissionConflict) || persistence.AutomaticAlbumDispatchConflictReason(err) != "position_dispatch_selected_consumed" {
+		t.Fatalf("consumed sibling: dispatched=%t reason=%q err=%v", dispatched, persistence.AutomaticAlbumDispatchConflictReason(err), err)
 	}
 	if _, err := repo.DispatchCurrentAutomaticAlbum(ctx, request, []uuid.UUID{position}, prerequisiteFailInserter{}); err == nil {
 		t.Fatal("expected atomic insertion failure")

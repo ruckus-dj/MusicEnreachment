@@ -226,24 +226,32 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 		{"key":"ARTIST","index":0,"original":"Original","replacement":"Corrected"}
 	]}}`)
 	reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests)
-	if err := reconciler.ReconcileCurrent(context.Background(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9}); err != nil {
-		t.Fatal(err)
+	delivery := IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9}
+	for i, want := range []string{`(artist:"Corrected" OR artist:"corrected")`, `(artist:"Original" OR artist:"original")`} {
+		if i == 1 {
+			// Undo persists an empty overlay on the same raw capture.
+			captures[0].TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[]},"user_revision":"` + uuid.NewString() + `"}`)
+			requests.requests[0].ReconciledGeneration = 7
+			requests.requests[0].RequestedGeneration = 8
+		}
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+			t.Fatal(err)
+		}
+		if len(admission.groups) != i+1 || len(requests.acked) != i+1 || requests.acked[i].GroupID != groupID || requests.acked[i].RequestedGeneration != int64(7+i) {
+			t.Fatalf("admissions=%v acknowledgements=%#v", admission.groups, requests.acked)
+		}
+		localQuery, err := mbcatalog.ArtistQuery(persistence.MatchingMembersFromCaptures(captures))
+		if err != nil || len(provider.queries) != i+1 || provider.queries[i] != want || localQuery != want {
+			t.Fatalf("provider queries=%v; Local recheck=%q, %v; want %q", provider.queries, localQuery, err, want)
+		}
 	}
-	if len(admission.groups) != 1 || len(requests.acked) != 1 || requests.acked[0].GroupID != groupID || requests.acked[0].RequestedGeneration != 7 {
-		t.Fatalf("admissions=%v acknowledgements=%#v", admission.groups, requests.acked)
-	}
-	requests.requests[0].RequestedGeneration = 8
+	requests.requests[0].RequestedGeneration = 9
 	captures[0].ProbeResult = json.RawMessage(`{"format":{"duration":"180"},"streams":[{"codec_type":"audio"},{"codec_type":"audio"}]}`)
 	if err := reconciler.ReconcileCurrent(t.Context(), IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 18, RiverAttempt: 1, Epoch: 10}); err != nil {
 		t.Fatal(err)
 	}
-	if len(admission.groups) != 1 || len(requests.acked) != 2 || requests.acked[1].RequestedGeneration != 8 {
+	if len(provider.queries) != 2 || len(admission.groups) != 2 || len(requests.acked) != 3 || requests.acked[2].RequestedGeneration != 9 {
 		t.Fatalf("ineligible audio should settle without admission: %v, %#v", admission.groups, requests.acked)
-	}
-	localQuery, err := mbcatalog.ArtistQuery(persistence.MatchingMembersFromCaptures(captures))
-	if err != nil || len(provider.queries) != 1 || provider.queries[0] != localQuery ||
-		localQuery != `(artist:"Corrected" OR artist:"corrected")` {
-		t.Fatalf("provider queries=%v; Local recheck=%q, %v", provider.queries, localQuery, err)
 	}
 }
 

@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -26,16 +27,6 @@ type automaticAlbumInputChange struct {
 
 func (err automaticAlbumInputChange) Error() string { return err.cause.Error() }
 func (err automaticAlbumInputChange) Unwrap() error { return err.cause }
-
-// AutomaticAlbumInputChangeReason returns the fixed code for a service-side
-// input conflict, if it was observed at a known planning step.
-func AutomaticAlbumInputChangeReason(err error) string {
-	var changed automaticAlbumInputChange
-	if errors.As(err, &changed) {
-		return changed.reason
-	}
-	return ""
-}
 
 // ErrAutomaticAlbumPrerequisitesPending means exact child deliveries own the grant.
 var ErrAutomaticAlbumPrerequisitesPending = errors.New("automatic album position prerequisites scheduled")
@@ -241,6 +232,7 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 	}
 	request, err := positions.ReadPublicationAutoAlbumDelivery(ctx, args.ApplyOperationID, args.Delivery)
 	if err != nil || request == nil {
+		logAutomaticAlbumPositionAdmissionConflict(ctx, args, execution, err)
 		return err
 	}
 	prepared := preparedAutomaticAlbum{
@@ -269,21 +261,54 @@ func (service *LibraryPublications) AdmitAutomaticAlbumPosition(ctx context.Cont
 }
 
 func logAutomaticAlbumPositionAdmissionConflict(ctx context.Context, args persistence.AutomaticAlbumPositionArgs, execution persistence.AutomaticAlbumJobExecution, err error) {
-	reason := AutomaticAlbumInputChangeReason(err)
+	attrs := AutomaticAlbumConflictAttributes(execution, err)
+	if len(attrs) == 0 {
+		return
+	}
+	attrs = append(attrs, slog.String("job_kind", args.Kind()))
+	slog.LogAttrs(ctx, slog.LevelInfo, "automatic album position admission conflict", attrs...)
+}
+
+// AutomaticAlbumConflictAttributes identifies the observed conflict and the
+// River execution that encountered it, for both dispatch and position logs.
+func AutomaticAlbumConflictAttributes(execution persistence.AutomaticAlbumJobExecution, err error) []slog.Attr {
+	reason := persistence.AutomaticAlbumDispatchConflictReason(err)
+	var changed automaticAlbumInputChange
+	if reason == "" && errors.As(err, &changed) {
+		reason = changed.reason
+	}
 	if reason == "" {
 		reason = persistence.PublicationAdmissionConflictReason(err)
 	}
 	if reason == "" {
-		return
+		switch {
+		case errors.Is(err, persistence.ErrPublicationAlbumEditionChanged):
+			reason = "artwork_edition_changed"
+		case errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged):
+			reason = "artwork_witness_changed"
+		case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh):
+			reason = "matching_target_needs_refresh"
+		case errors.Is(err, persistence.ErrAutomaticAlbumPositionSuperseded):
+			return nil
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			reason = "unattributed_admission_conflict"
+		default:
+			return nil
+		}
 	}
-	attrs := []slog.Attr{
-		slog.String("job_kind", args.Kind()),
-		slog.Int64("river_job_id", execution.ID),
-		slog.Int("river_attempt", execution.Attempt),
-		slog.String("reason", reason),
+	attrs := []slog.Attr{slog.String("reason", reason)}
+	if execution.ID > 0 && execution.Attempt > 0 {
+		attrs = append(attrs, slog.Int64("river_job_id", execution.ID), slog.Int("river_attempt", execution.Attempt))
 	}
-	if execution.AttemptedAt != nil {
-		attrs = append(attrs, slog.Time("attempted_at", *execution.AttemptedAt))
+	if execution.AttemptedAt != nil && !execution.AttemptedAt.IsZero() {
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: execution.ID, Attempt: execution.Attempt, AttemptedAt: *execution.AttemptedAt}
+		attrs = append(attrs, slog.Time("attempted_at", stamp.AttemptedAt))
+		if ref := stamp.Reference(); ref != "" {
+			attrs = append(attrs, slog.String("diagnostic_ref", ref))
+		}
 	}
-	slog.LogAttrs(ctx, slog.LevelInfo, "automatic album position admission conflict", attrs...)
+	if state := deliverydiagnostic.SQLStateOf(err); state != "" {
+		attrs = append(attrs, slog.String("sqlstate", state))
+	}
+	return attrs
 }

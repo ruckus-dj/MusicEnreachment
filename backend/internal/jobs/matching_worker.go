@@ -214,7 +214,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, err)
 			case errors.Is(err, persistence.ErrMatchingAcquisitionValidationContention):
 				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
-					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
+					Reason: "database_contention", Stage: deliverydiagnostic.StageMatching, Action: deliverydiagnostic.ActionReconcileMatching,
+					RetryCondition: deliverydiagnostic.RetryResourceAvailable, NextStep: deliverydiagnostic.NextWait,
 				}))
 			case errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged):
 				return worker.snoozeClaimedDelivery(ctx, operation, claim, job.ID, err)
@@ -224,9 +225,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 					RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
 				})
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
-			case errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale):
-				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
-			case len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
+			case errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale),
+				len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
 				err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
 					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
 				})

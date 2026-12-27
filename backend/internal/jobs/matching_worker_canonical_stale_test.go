@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -55,7 +57,7 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 		wantSnooze  bool
 	}{
 		{name: "wrapped stale dependencies", readErr: fmt.Errorf("read: %w", persistence.ErrMatchingCanonicalDependenciesStale), wantRefresh: 1},
-		{name: "validation contention", readErr: persistence.ErrMatchingAcquisitionValidationContention, wantSnooze: true},
+		{name: "validation contention", readErr: fmt.Errorf("validate: %w", persistence.ErrMatchingAcquisitionValidationContention), wantSnooze: true},
 		{name: "transient", readErr: transient, wantErr: transient},
 		{name: "completed delivery replay", readErr: persistence.ErrMatchingCanonicalDependenciesStale, consume: true},
 	} {
@@ -80,14 +82,24 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 			}
 			if tc.wantSnooze {
 				var snooze *river.JobSnoozeError
-				if !errors.As(err, &snooze) || repo.releaseCalls != 1 || describeDeliveryCause(err).Reason != "inputs_changed" {
-					t.Fatalf("contention must release and snooze as inputs_changed: err=%v releases=%d facts=%+v", err, repo.releaseCalls, describeDeliveryCause(err))
+				facts, _ := safeDeliveryError(t.Context(), err)
+				if !errors.As(err, &snooze) || snooze.Duration != time.Second || repo.releaseCalls != 1 ||
+					facts.Reason != "database_contention" || facts.Stage != deliverydiagnostic.StageMatching ||
+					facts.Action != deliverydiagnostic.ActionReconcileMatching || facts.Impact != deliverydiagnostic.ImpactDeferred ||
+					facts.RetryCondition != deliverydiagnostic.RetryResourceAvailable || facts.NextStep != deliverydiagnostic.NextWait || facts.SQLState != "" {
+					t.Fatalf("validation contention: err=%v releases=%d facts=%+v", err, repo.releaseCalls, facts)
 				}
 			} else if !errors.Is(err, tc.wantErr) || repo.releaseCalls != 0 {
 				t.Fatalf("err=%v, want %v; unexpected releases=%d", err, tc.wantErr, repo.releaseCalls)
 			}
 			if tc.wantRefresh != 0 && (repo.refreshOp != op.ID || repo.attempt != op.Attempt || repo.jobID != job.ID || repo.claim.ExecutionEpoch != 7 || !errors.Is(repo.cause, tc.readErr)) {
 				t.Fatalf("wrong refresh ownership: operation=%s attempt=%d job=%d claim=%+v", repo.refreshOp, repo.attempt, repo.jobID, repo.claim)
+			}
+			if tc.wantRefresh != 0 {
+				facts := deliverydiagnostic.FactsOf(repo.cause)
+				if facts.Reason != "inputs_changed" || facts.RetryCondition != deliverydiagnostic.RetryInputsRefreshed || facts.NextStep != deliverydiagnostic.NextCheckInputs {
+					t.Fatalf("stale dependencies: %+v", facts)
+				}
 			}
 		})
 	}

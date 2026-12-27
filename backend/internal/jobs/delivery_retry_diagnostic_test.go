@@ -22,6 +22,31 @@ func TestPublicationRetryReportsStaleInputs(t *testing.T) {
 		t.Fatalf("retry diagnostic = (%q, %v), want a safe inputs_changed reason", facts.Reason, safeErr)
 	}
 
+	// A snooze can reuse the attempt number. Only the actual start time
+	// distinguishes the dispatcher or position log from the next execution.
+	start := time.Unix(100, 0)
+	next := start.Add(time.Second)
+	for _, at := range []*time.Time{&start, &next, nil, new(time.Time)} {
+		execution := persistence.AutomaticAlbumJobExecution{ID: 73, Attempt: 2, AttemptedAt: at}
+		fields := map[string]string{}
+		for _, attr := range service.AutomaticAlbumConflictAttributes(execution, cause) {
+			fields[attr.Key] = attr.Value.String()
+		}
+		if fields["reason"] != "unattributed_admission_conflict" {
+			t.Fatalf("unproven admission change: %v", fields)
+		}
+		if at == nil || at.IsZero() {
+			if _, ok := fields["diagnostic_ref"]; ok || fields["attempted_at"] != "" {
+				t.Fatalf("invented execution identity: %v", fields)
+			}
+			continue
+		}
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: 73, Attempt: 2, AttemptedAt: *at}
+		if fields["diagnostic_ref"] != stamp.Reference() {
+			t.Fatalf("conflict reference for %+v: %v", stamp, fields)
+		}
+	}
+
 	// Do not invent a cause for legacy or unexpected errors without a typed reason.
 	facts, _ = safeDeliveryError(t.Context(), errors.New(cause.Error()))
 	if facts.Reason != "reason_unknown" {

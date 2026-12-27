@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -80,6 +82,7 @@ func TestCurrentAutomaticPublicationUsesOnlyExactManualConfirmationSource(t *tes
 type currentAlbumFixture struct {
 	*automaticAdmissionServiceRepository
 	request         persistence.PublicationAutoAlbumRequest
+	readErr         error
 	dispatched      []uuid.UUID
 	coverReady      bool
 	redispatched    int
@@ -92,6 +95,9 @@ func (*currentAlbumFixture) ReadAutomaticAlbumConsumedPositions(context.Context,
 }
 
 func (r *currentAlbumFixture) ReadPublicationAutoAlbumDelivery(context.Context, uuid.UUID, uuid.UUID) (*persistence.PublicationAutoAlbumRequest, error) {
+	if r.readErr != nil {
+		return nil, r.readErr
+	}
 	return &r.request, nil
 }
 
@@ -152,6 +158,9 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		wantReason  string
 	}{
 		{name: "uses source lyrics changed after dispatch", wantWrites: 1, wantReceipt: "source"},
+		{name: "delivery read requires matching refresh", wantErr: persistence.ErrMatchingTargetNeedsRefresh, wantReason: "matching_target_needs_refresh", change: func(r *currentAlbumFixture) {
+			r.readErr = persistence.ErrMatchingTargetNeedsRefresh
+		}},
 		{name: "does not report a corrupt namespace as a superseded grant", wantErr: ErrAutomaticAlbumNamespaceUnavailable, change: func(r *currentAlbumFixture) {
 			r.authoritative.NamespaceClaims = []persistence.PublicationNamespaceClaim{
 				{CanonicalKey: "a", RelativePath: "artist", NodeKind: "dir"},
@@ -218,7 +227,7 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 		{name: "returns unresolved cover demand to dispatcher", wantWake: 1, change: func(r *currentAlbumFixture) {
 			r.coverReady = false
 		}},
-		{name: "returns changed artwork edition to dispatcher", wantWake: 1, change: func(r *currentAlbumFixture) {
+		{name: "returns changed artwork edition to dispatcher", wantWake: 1, wantReason: "artwork_edition_changed", change: func(r *currentAlbumFixture) {
 			r.admissionErr = persistence.ErrPublicationAlbumEditionChanged
 		}},
 		{name: "reports a preview blocker instead of superseding the position", wantErr: ErrAutomaticAlbumAdmissionBlocked, change: func(r *currentAlbumFixture) {
@@ -285,7 +294,13 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 			previous := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(previous) })
-			err := service.AdmitAutomaticAlbumPosition(t.Context(), args, persistence.AutomaticAlbumJobExecution{ID: 1, Attempt: 1})
+			stamp := deliverydiagnostic.ExecutionStamp{JobID: 1, Attempt: 1, AttemptedAt: time.Unix(100, 123456000).UTC()}
+			err := service.AdmitAutomaticAlbumPosition(t.Context(), args, persistence.AutomaticAlbumJobExecution{
+				ID: stamp.JobID, Attempt: stamp.Attempt, AttemptedAt: &stamp.AttemptedAt,
+			})
+			if r.readErr != nil && err != r.readErr {
+				t.Fatalf("delivery read error changed: got %v, want %v", err, r.readErr)
+			}
 			if !errors.Is(err, scenario.wantErr) || r.admissionWrites != scenario.wantWrites || r.redispatched != scenario.wantWake || artwork.calls != 0 {
 				t.Fatalf("position err=%v writes=%d wakes=%d provider calls=%d", err, r.admissionWrites, r.redispatched, artwork.calls)
 			}
@@ -299,7 +314,8 @@ func TestCurrentAutomaticAlbumPositionUsesInputsAtStart(t *testing.T) {
 					t.Fatalf("expected one structured conflict log: %v", err)
 				}
 				if record["reason"] != scenario.wantReason || record["job_kind"] != args.Kind() ||
-					record["river_job_id"] != float64(1) || record["river_attempt"] != float64(1) {
+					record["river_job_id"] != float64(stamp.JobID) || record["river_attempt"] != float64(stamp.Attempt) ||
+					record["diagnostic_ref"] != stamp.Reference() || record["attempted_at"] != stamp.AttemptedAt.Format(time.RFC3339Nano) {
 					t.Fatalf("wrong conflict diagnostic: %v", record)
 				}
 				if bytes.Contains(logs.Bytes(), []byte(privateValue)) {

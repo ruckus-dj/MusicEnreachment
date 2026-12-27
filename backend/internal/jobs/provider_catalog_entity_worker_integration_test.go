@@ -200,6 +200,7 @@ func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
 		unavailable bool
 	}{
 		{name: "502 after all HTTP attempts", status: http.StatusBadGateway, calls: 6, reason: "http_status", httpStatus: http.StatusBadGateway, unavailable: true},
+		{name: "recording 401 then successful redelivery", status: http.StatusUnauthorized, calls: 1, reason: "http_status", httpStatus: http.StatusUnauthorized},
 		{name: "HTTP deadline", transport: fmt.Errorf("%s: %w", private, context.DeadlineExceeded), calls: 1, reason: "http_deadline", unavailable: true},
 		{name: "connection reset", transport: fmt.Errorf("%s: %w", private, syscall.ECONNRESET), calls: 1, reason: "network_error", unavailable: true},
 		{name: "invalid response", status: http.StatusOK, calls: 1, reason: "invalid_response"},
