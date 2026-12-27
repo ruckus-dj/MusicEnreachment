@@ -352,8 +352,8 @@ func TestProviderFetchWorkerArtistLookupPostgreSQL(t *testing.T) {
 				t.Fatalf("legacy projection was reused before cleanup: requests=%d", requests.Load())
 			}
 			session.stop()
-			deleteLookupHistory(t, ctx, session.repo, op.ID)
 			db = testpostgres.Reopen(t, db)
+			deleteLookupHistory(t, ctx, persistence.NewSetupManagerRepository(db), op.ID)
 			var name string
 			if err := db.NewRaw(`SELECT name FROM provider_source_entity
 				WHERE provider_source_id=? AND entity_kind='artist' AND provider_key=? AND content_revision IS NOT NULL`,

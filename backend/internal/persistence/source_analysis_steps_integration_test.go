@@ -199,17 +199,27 @@ func runSourceAnalysisStepAppliesAndPromotion(t *testing.T, database *bun.DB) {
 	if err := repository.SettleNormalizedSourceAnalysisOperation(ctx, operation.ID, "succeeded", "fingerprint", ""); err != nil {
 		t.Fatalf("finish initial normalized operation: %v", err)
 	}
-	history := persistence.NewSetupManagerRepository(database)
 	cutoff := time.Now().Add(time.Hour)
 	if _, err := database.ExecContext(ctx, `UPDATE river_job SET state='running', attempted_at=now() WHERE id=?`, jobID); err != nil {
 		t.Fatal(err)
 	}
+	// Force fresh sessions for history cleanup without closing the parent pool shared by later subtests.
+	stats := database.Stats()
+	if stats.InUse != 0 {
+		t.Fatalf("cannot rotate analysis connections: %d still in use", stats.InUse)
+	}
+	database.SetMaxIdleConns(0)
+	database.SetMaxIdleConns(stats.MaxOpenConnections / 2)
+	history := persistence.NewSetupManagerRepository(database)
+	client = openScanEnqueueRiver(t, database)
 	if err := history.DeleteSucceededBefore(ctx, cutoff); err != nil {
 		t.Fatal(err)
 	}
 	var live bool
-	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_work_execution e JOIN operation o ON o.id=e.operation_id
-		WHERE e.operation_id=? AND e.work_id=? AND e.job_id=?)`, operation.ID, work.ID, jobID).Scan(ctx, &live); err != nil || !live {
+	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_work_execution e
+		JOIN operation o ON o.id=e.operation_id AND o.attempt=e.operation_attempt
+		WHERE e.operation_id=? AND e.operation_attempt=? AND e.work_id=? AND e.job_id=?)`,
+		operation.ID, operation.Attempt, work.ID, jobID).Scan(ctx, &live); err != nil || !live {
 		t.Fatalf("lost running analysis delivery after settlement: %v", err)
 	}
 	if _, err := database.ExecContext(ctx, `UPDATE river_job SET state='completed', finalized_at=now() WHERE id=?`, jobID); err != nil {

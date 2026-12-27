@@ -4,13 +4,17 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
+	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
 func TestInterruptedCleanupFinishesFromCommittedOutcomes(t *testing.T) {
@@ -43,10 +47,11 @@ func TestInterruptedCleanupFinishesFromCommittedOutcomes(t *testing.T) {
 func TestInterruptedCleanupAfterUnlinkRequiresExplicitSettlement(t *testing.T) {
 	ctx, repo, artifactID, fence := admitCleanupOutcomeFixture(t)
 	output := t.TempDir()
-	var rootID, workID uuid.UUID
+	var rootID, workID, creatorID uuid.UUID
 	var relativeSource string
-	if err := repo.db.NewRaw(`SELECT work.source_root_id,work.id,work.relative_path FROM source_analysis_work work
-		JOIN source_analysis_artifact artifact ON artifact.work_id=work.id WHERE artifact.id=?`, artifactID).Scan(ctx, &rootID, &workID, &relativeSource); err != nil {
+	if err := repo.db.NewRaw(`SELECT work.source_root_id,work.id,work.relative_path,artifact.owner_operation_id
+		FROM source_analysis_work work JOIN source_analysis_artifact artifact ON artifact.work_id=work.id
+		WHERE artifact.id=?`, artifactID).Scan(ctx, &rootID, &workID, &relativeSource, &creatorID); err != nil {
 		t.Fatal(err)
 	}
 	relative := filepath.FromSlash(sourcefs.StagedArtifactPath(rootID, workID, artifactID, relativeSource))
@@ -78,8 +83,29 @@ func TestInterruptedCleanupAfterUnlinkRequiresExplicitSettlement(t *testing.T) {
 		t.Fatalf("owned file still exists after simulated unlink: %v", err)
 	}
 
+	repo = NewSetupManagerRepository(testpostgres.Reopen(t, repo.db))
+	if err := repo.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.GetOperation(ctx, creatorID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected deleted artifact creator %s, got %v", creatorID, err)
+	}
+	var claimed bool
+	if err := repo.db.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_artifact_cleanup_item i
+		JOIN operation o ON o.id=i.operation_id AND o.attempt=i.operation_attempt AND o.river_job_id=i.job_id
+		WHERE i.artifact_id=? AND i.operation_id=? AND i.operation_attempt=? AND i.job_id=?
+		AND i.state='claimed' AND o.state='running')`,
+		artifactID, fence.OperationID, fence.OperationAttempt, fence.JobID).Scan(ctx, &claimed); err != nil || !claimed {
+		t.Fatalf("lost running cleanup claim after history deletion: %v", err)
+	}
 	if err := repo.RecoverInterruptedSourceAnalysisArtifactCleanupAtStartup(ctx, fence.OperationID, fence.OperationAttempt, fence.JobID); err != nil {
 		t.Fatalf("recover orphaned cleanup: %v", err)
+	}
+	if err := repo.RunSourceAnalysisArtifactCleanupDelivery(ctx, fence, func(context.Context, SourceAnalysisArtifact) (SourceAnalysisArtifactCleanupOutcome, error) {
+		t.Fatal("recovered delivery invoked the filesystem callback")
+		return SourceAnalysisArtifactCleanupOutcome{}, nil
+	}); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected stale cleanup fence rejection, got %v", err)
 	}
 	active, err := repo.ListOperations(ctx, "queued", "running")
 	if err != nil {
@@ -133,4 +159,11 @@ func TestInterruptedCleanupAfterUnlinkRequiresExplicitSettlement(t *testing.T) {
 	if _, err := os.Stat(full); !os.IsNotExist(err) {
 		t.Fatalf("settlement changed absent file: %v", err)
 	}
+	var creatorExecution bool
+	if err := repo.db.NewRaw(`SELECT EXISTS (SELECT FROM source_analysis_work_execution e
+		WHERE e.work_id=w.id AND e.operation_id=?) FROM source_analysis_work w WHERE w.id=?`,
+		creatorID, workID).Scan(ctx, &creatorExecution); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("remaining work %s after explicit settlement: creator execution present=%t", workID, creatorExecution)
 }
