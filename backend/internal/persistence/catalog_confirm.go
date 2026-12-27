@@ -94,30 +94,35 @@ func (repository *SetupManagerRepository) ConfirmCatalogPriorities(ctx context.C
 				}
 			}
 		}
-		preview, err := readCatalogPriorityPreview(ctx, tx)
+		plans := make(map[uuid.UUID]catalogSelectionPlan)
+		preview, err := readCatalogPriorityPreview(ctx, tx, plans)
 		if err != nil {
 			return err
 		}
 		if preview.Token != token {
 			return ErrPublicationAdmissionConflict
 		}
-		var changed []CatalogPriorityAlbum
+		// The initial lock set is a superset: a manual field may have
+		// ruled out a switch only after checking the actual target tags.
+		locked := make(map[uuid.UUID]bool, len(ids))
+		for _, id := range ids {
+			locked[id] = true
+		}
 		for _, album := range preview.Albums {
-			if album.Reason == "change" {
-				changed = append(changed, album)
+			if album.Reason != "change" {
+				continue
 			}
-		}
-		if !slices.EqualFunc(ids, changed, func(id uuid.UUID, album CatalogPriorityAlbum) bool {
-			return id == album.ReleaseID
-		}) {
-			return ErrPublicationAdmissionConflict
-		}
-		for _, album := range changed {
-			if err := applyCatalogPriority(ctx, tx, album, source); err != nil {
+			if !locked[album.ReleaseID] {
+				return ErrPublicationAdmissionConflict
+			}
+			if err := applyCatalogPriority(ctx, tx, album, source, plans[album.ReleaseID]); err != nil {
 				return err
 			}
+			result.Applied++
 		}
-		result.Applied = len(ids)
+		if result.Applied == 0 {
+			return ErrPublicationAdmissionConflict
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_priority_receipt(request_id,token,applied) VALUES (?,?,?)`,
 			requestID, token, result.Applied); err != nil {
 			return err
@@ -163,6 +168,18 @@ func lockCatalogPriorityAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, 
 		WHERE provider_source_id=? AND release_id IN (?) ORDER BY track_id FOR SHARE NOWAIT`, sourceID, bun.List(editions)); err != nil {
 		return err
 	}
+	// A binding inserted after the child-row scan could otherwise appear in
+	// the projection and disappear before commit. Guard its immediate FK.
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_recording
+		WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?))
+		ORDER BY id FOR UPDATE NOWAIT`, bun.List(ids)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT m.provider_recording_id FROM provider_local_recording m
+		WHERE m.local_recording_id IN (SELECT recording_id FROM release_track WHERE release_id IN (?))
+		ORDER BY m.provider_recording_id FOR SHARE NOWAIT`, bun.List(ids)); err != nil {
+		return err
+	}
 	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, editions, false); err != nil {
 		return err
 	}
@@ -173,7 +190,7 @@ func lockCatalogPriorityAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, 
 	return err
 }
 
-func applyCatalogPriority(ctx context.Context, tx bun.Tx, album CatalogPriorityAlbum, source catalogdb.Source) error {
+func applyCatalogPriority(ctx context.Context, tx bun.Tx, album CatalogPriorityAlbum, source catalogdb.Source, plan catalogSelectionPlan) error {
 	result, err := tx.ExecContext(ctx, `UPDATE metadata_edition e SET provider_id=b.provider_id,
 		provider_release_id=b.provider_release_id FROM provider_local_release b
 		WHERE e.release_id=? AND e.position_id IS NULL AND e.admitted AND NOT e.pinned
@@ -185,5 +202,13 @@ func applyCatalogPriority(ctx context.Context, tx bun.Tx, album CatalogPriorityA
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return ErrPublicationAdmissionConflict
 	}
-	return reconcileAlbumSelection(ctx, tx, album.ReleaseID, true, source)
+	if plan == nil {
+		return reconcileAlbumSelection(ctx, tx, album.ReleaseID, true, source, nil)
+	}
+	for _, step := range plan {
+		if err := step.apply(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return nil
 }

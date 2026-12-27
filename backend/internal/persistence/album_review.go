@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -351,10 +352,10 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	if err != nil {
 		return err
 	}
-	return reconcileAlbumSelection(ctx, tx, releaseID, false, source)
+	return reconcileAlbumSelection(ctx, tx, releaseID, false, source, nil)
 }
 
-func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, row *TrackPublication, strict bool) (*LibraryFirstPublicationContext, error) {
+func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, row *TrackPublication, strict bool, choice metadataEdition) (*LibraryFirstPublicationContext, error) {
 	if !strict {
 		var first *LibraryFirstPublicationContext
 		err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, row.PositionID, &first)
@@ -370,7 +371,7 @@ func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 		return nil, ErrPublicationAdmissionConflict
 	}
 	first := &LibraryFirstPublicationContext{Library: library, TemplateTokens: make(map[string]string)}
-	if err := readFirstPublicationTagsTx(ctx, tx, first, &firstPublicationPosition{}); err != nil {
+	if err := readFirstPublicationTagsForEdition(ctx, tx, first, &firstPublicationPosition{}, choice); err != nil {
 		return nil, err
 	}
 	return first, nil
@@ -378,7 +379,7 @@ func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 
 // A policy switch needs a proven projection for every effective edition.
 // The caller rolls back the entire selection on any error.
-func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, requireProjection bool, source catalogdb.Source) error {
+func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, requireProjection bool, source catalogdb.Source, plan *catalogSelectionPlan) error {
 	var current []TrackPublication
 	if err := tx.NewRaw(`SELECT p.position_id,p.epoch,p.actual_audio,p.actual_metadata,p.relative_path
 		FROM track_publication p JOIN release_track r ON r.id=p.position_id
@@ -395,16 +396,14 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		return err
 	}
 	for _, row := range current {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM publication_reconciliation_dirty_scope
-			WHERE output_epoch=? AND position_id=? AND scope IN (?,?)`, row.Epoch, row.PositionID, musicbrainzMetadataReconciliationScope, localReviewScope); err != nil {
-			return err
-		}
-		choice, err := readMetadataEdition(ctx, tx, releaseID, row.PositionID)
+		step := catalogSelectionStep{epoch: row.Epoch, position: row.PositionID}
+		// During a preview, ignore only the automatic album choice. Pins still win.
+		choice, err := resolveMetadataEdition(ctx, tx, releaseID, row.PositionID, plan == nil)
 		if err != nil {
 			return err
 		}
 		if choice.Code == "local" {
-			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection)
+			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection, choice)
 			if err != nil {
 				if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
 					return ErrLocalOutputUnconfirmed
@@ -414,10 +413,15 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			if requireProjection && first.MetadataReleaseID != choice.ProviderReleaseID {
 				return ErrLocalOutputUnconfirmed
 			}
-			if _, _, err := LocalReviewTagInput(first, template); err != nil {
+			_, desired, err := LocalReviewTagInput(first, template)
+			if err != nil {
 				return err
 			}
-			if err := requestPublicationReconciliationWith(ctx, tx, row.Epoch, []uuid.UUID{row.PositionID}, []string{localReviewScope}); err != nil {
+			if plan != nil && !catalogManualFieldsPreserved(first, first.providerFacts.RecordingBound, desired) {
+				return ErrPublicationAdmissionConflict
+			}
+			step.scope = localReviewScope
+			if err := plan.record(ctx, tx, step); err != nil {
 				return err
 			}
 			continue
@@ -438,7 +442,8 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			return ErrPublicationAdmissionConflict
 		}
 		if provider == nil {
-			if err := requestPublicationReconciliationWith(ctx, tx, row.Epoch, []uuid.UUID{row.PositionID}, []string{"album_review"}); err != nil {
+			step.scope = "album_review"
+			if err := plan.record(ctx, tx, step); err != nil {
 				return err
 			}
 			continue
@@ -453,7 +458,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if err != nil {
 			return err
 		}
-		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection)
+		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection, choice)
 		if err != nil {
 			return err
 		}
@@ -465,7 +470,23 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		before := musicBrainzPublicationBefore{context: provider, base: base, tags: metadata.Tags,
 			pathTokens: reviewedPathTokens(base, metadata.Tags, protection.Keys),
 			protected:  protection.Keys, extension: strings.TrimPrefix(path.Ext(row.RelativePath), ".")}
-		if err := reconcileMusicBrainzProjection(ctx, tx, row.Epoch, row.PositionID, provider.Source, template, before, provider); err != nil {
+		step.delta, err = musicBrainzProjectionDelta(provider.Source, template, before, provider)
+		if err != nil {
+			return err
+		}
+		if plan != nil {
+			desired := metadata.Tags
+			if step.delta != nil {
+				desired, err = publication.ApplyProviderTagPatch(metadata.Tags, step.delta.AfterTags, protection.Keys)
+				if err != nil {
+					return err
+				}
+			}
+			if !catalogManualFieldsPreserved(first, provider.RecordingBound, desired) {
+				return ErrPublicationAdmissionConflict
+			}
+		}
+		if err := plan.record(ctx, tx, step); err != nil {
 			return err
 		}
 	}

@@ -329,7 +329,11 @@ func assertFirstPublicationProviderAlbum(t *testing.T, ctx context.Context, fixt
 		},
 	}}
 	if err := fixture.f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return readFirstPublicationProviderRelease(ctx, tx, releaseID, uuid.Nil, 0, 0, nil, result)
+		choice, err := readMetadataEdition(ctx, tx, releaseID, uuid.Nil)
+		if err != nil {
+			return err
+		}
+		return readFirstPublicationProviderRelease(ctx, tx, releaseID, uuid.Nil, 0, 0, nil, result, choice)
 	}); err != nil {
 		t.Fatalf("read first publication provider release: %v", err)
 	}

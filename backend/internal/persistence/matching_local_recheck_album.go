@@ -90,11 +90,15 @@ type matchingAlbumCurrent struct {
 	Manual     bool                  `bun:"manual"`
 }
 
-const matchingManualMetadataSQL = `EXISTS (SELECT 1 FROM (VALUES (a.metadata),(r.metadata),(track.metadata),(recording.metadata)) AS owner(data)
+const matchingManualOverrideSQL = `EXISTS (SELECT 1 FROM (VALUES (a.metadata),(r.metadata),(track.metadata),(recording.metadata)) AS owner(data)
 			WHERE owner.data->'manual_matching_override'->'title_override' IS NOT NULL
-				OR owner.data->'manual_matching_override'->'artist_overrides' IS NOT NULL
-				OR EXISTS (SELECT 1 FROM jsonb_each(owner.data->'local_metadata'->'desired') AS field
+				OR owner.data->'manual_matching_override'->'artist_overrides' IS NOT NULL)`
+
+const matchingManualFieldsSQL = `EXISTS (SELECT 1 FROM (VALUES (a.metadata),(r.metadata),(track.metadata),(recording.metadata)) AS owner(data)
+			WHERE EXISTS (SELECT 1 FROM jsonb_each(owner.data->'local_metadata'->'desired') AS field
 					WHERE field.value->>'authority'='manual'))`
+
+const matchingManualMetadataSQL = `(` + matchingManualOverrideSQL + ` OR ` + matchingManualFieldsSQL + `)`
 
 const matchingManualSourcesSQL = `SELECT 1 FROM track_source s JOIN release_track r ON r.track_id=s.track_id
 			WHERE r.release_id IN (?) AND s.decision_method='manual' AND s.selected

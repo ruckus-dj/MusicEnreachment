@@ -3,6 +3,7 @@ package publication
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -496,6 +497,17 @@ func genreTagValues(value any) ([]string, bool) {
 	return values, true
 }
 
+func contentAdvisoryTag(value any) (string, bool) {
+	switch value {
+	case "explicit":
+		return "1", true
+	case "clean":
+		return "2", true
+	default:
+		return "", false
+	}
+}
+
 func projectStructuredDesired(tags map[string][]string, fields map[string]TagFieldResult, scope librarymetadata.Scope, field string, value any, outputContainer AudioContainer, notices *[]string) {
 	fieldName := string(scope) + "." + field
 	if field == "contributors" {
@@ -503,18 +515,14 @@ func projectStructuredDesired(tags map[string][]string, fields map[string]TagFie
 		return
 	}
 	if field == "content_advisory" {
-		advisory, ok := value.(string)
-		if !ok || (advisory != "explicit" && advisory != "clean") {
+		advisory, ok := contentAdvisoryTag(value)
+		if !ok {
 			fields[fieldName] = TagFieldResult{Status: "unsupported", Reason: "value cannot be represented by the approved normalized mapping"}
 			return
 		}
-		value := "1"
-		if advisory == "clean" {
-			value = "2"
-		}
 		// This is the portable ITUNESADVISORY property, not M4A's native
 		// rtng atom; normalized TagLib ReadTags does not observe rtng.
-		tags["ITUNESADVISORY"] = []string{value}
+		tags["ITUNESADVISORY"] = []string{advisory}
 		fields[fieldName] = TagFieldResult{Status: "represented"}
 		return
 	}
@@ -908,4 +916,36 @@ func normalizedTagValues(field string, value any) ([]string, bool) {
 		return []string{strconv.FormatFloat(typed, 'f', -1, 64)}, true
 	}
 	return nil, false
+}
+
+// MatchesDesiredTag compares an effective output with a manual field.
+// Clearing a compound field requires the entire footprint to be empty.
+// Contributor keys can be qualified by instruments absent from the edit.
+func MatchesDesiredTag(tags map[string][]string, scope librarymetadata.Scope, name string, field librarymetadata.FieldValue) bool {
+	keys, ok := normalizedTagKeys(scope, name)
+	if !ok || len(keys) == 0 || name == "contributors" {
+		return false
+	}
+	if field.State == librarymetadata.StateExplicitEmpty {
+		for _, key := range keys {
+			if len(tags[key]) != 0 {
+				return false
+			}
+		}
+		return true
+	}
+	if field.State != librarymetadata.StateValue || len(keys) != 1 {
+		return false
+	}
+	var expected []string
+	switch name {
+	case "genre":
+		expected, ok = genreTagValues(field.Value)
+	case "content_advisory":
+		advisory, valid := contentAdvisoryTag(field.Value)
+		return valid && slices.Equal(tags[keys[0]], []string{advisory})
+	default:
+		expected, ok = normalizedTagValues(name, field.Value)
+	}
+	return ok && len(expected) != 0 && slices.Equal(tags[keys[0]], expected)
 }

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -18,13 +19,14 @@ import (
 // ranking. Only the coverage check applies individual position pins.
 const catalogPreviewSQL = `WITH published AS (
 	SELECT a.id, p.epoch, ` + albumSnapshotTokenSQL + `,
-		bool_or(` + matchingManualMetadataSQL + `) AS manual
+		bool_or(` + matchingManualOverrideSQL + `) AS overridden,
+		bool_or(` + matchingManualFieldsSQL + `) AS manual
 	` + albumSnapshotFromSQL + `
 	GROUP BY a.id,p.epoch
 )
-SELECT album.id AS release_id, published.token, published.epoch,
+SELECT album.id AS release_id, published.token, published.epoch, published.manual,
 	(` + activeAlbumReviewSQL + `) AS review,
-	(COALESCE(saved.pinned,false) OR published.manual OR EXISTS (` + matchingManualSourcesSQL + `)) AS fixed,
+	(COALESCE(saved.pinned,false) OR published.overridden OR EXISTS (` + matchingManualSourcesSQL + `)) AS fixed,
 	saved.provider_release_id AS current_id, provider.code AS current_code, previous.title AS current_title,
 	best.provider_release_id AS candidate_id, best.code AS candidate_code, candidate.title AS candidate_title,
 	CASE WHEN entity.field_evidence->'title' IS NOT NULL THEN entity.fields->>'title' END AS accepted_title,
@@ -46,7 +48,7 @@ func (repository *SetupManagerRepository) PreviewCatalogPriorities(ctx context.C
 	var preview CatalogPriorityPreview
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		preview, err = readCatalogPriorityPreview(ctx, tx)
+		preview, err = readCatalogPriorityPreview(ctx, tx, nil)
 		return err
 	})
 	if err != nil {
@@ -55,7 +57,7 @@ func (repository *SetupManagerRepository) PreviewCatalogPriorities(ctx context.C
 	return preview, nil
 }
 
-func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx) (CatalogPriorityPreview, error) {
+func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx, plans map[uuid.UUID]catalogSelectionPlan) (CatalogPriorityPreview, error) {
 	var preview CatalogPriorityPreview
 	policies, err := readCatalogPolicies(ctx, tx)
 	if err != nil {
@@ -68,6 +70,24 @@ func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx) (CatalogPriority
 	rows, err := readCatalogPriorityRows(ctx, tx, source.ID)
 	if err != nil {
 		return CatalogPriorityPreview{}, err
+	}
+
+	// Only manual fields require a projected output to classify a candidate.
+	// In confirm these reads run under the same locks as the edition update.
+	for i, row := range rows {
+		if !row.Manual || row.album().Reason != "change" {
+			continue
+		}
+		var plan catalogSelectionPlan
+		err := reconcileAlbumSelection(ctx, tx, row.ReleaseID, true, source, &plan)
+		switch {
+		case errors.Is(err, ErrPublicationAdmissionConflict), errors.Is(err, ErrLocalOutputUnconfirmed):
+			rows[i].Fixed = true
+		case err != nil:
+			return CatalogPriorityPreview{}, err
+		case plans != nil:
+			plans[row.ReleaseID] = plan
+		}
 	}
 
 	// Ordered rows include the private CURRENT revision, never returned as album data.

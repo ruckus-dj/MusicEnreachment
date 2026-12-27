@@ -410,16 +410,6 @@ func finishMusicBrainzPublicationCapture(ctx context.Context, tx bun.Tx, ticket 
 	return advanceCatalogEdgeRevisions(ctx, tx, capture.edges)
 }
 
-func reconcileMusicBrainzProjection(ctx context.Context, tx bun.Tx, epoch, position uuid.UUID, source ProviderSource,
-	template string, before musicBrainzPublicationBefore, after *PublicationProviderTagContext,
-) error {
-	delta, err := musicBrainzProjectionDelta(source, template, before, after)
-	if err != nil || delta == nil {
-		return err
-	}
-	return writeMusicBrainzPublicationDelta(ctx, tx, epoch, position, *delta)
-}
-
 func musicBrainzPathChanged(template, extension string, before, after map[string]string) (bool, error) {
 	oldPath, err := publication.RenderPathFromTokens(template, extension, before)
 	if err != nil {

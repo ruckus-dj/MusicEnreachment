@@ -4,12 +4,17 @@ package persistence
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -41,14 +46,15 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	state := func(db bun.IDB) string {
 		t.Helper()
 		var snapshot string
-		if err := db.NewRaw(`SELECT jsonb_build_array(r.matching_review,
+		if err := db.NewRaw(`SELECT jsonb_build_array(r.matching_review,r.metadata,r.metadata_revision,
+			(SELECT to_jsonb(pos) FROM release_track pos WHERE pos.id=?),
 			(SELECT jsonb_agg(c ORDER BY c.request_id) FROM catalog_priority_receipt c),
 			(SELECT jsonb_agg(e ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=r.id),
 			(SELECT jsonb_agg(p ORDER BY p.position_id) FROM track_publication p),
 			(SELECT jsonb_agg(q ORDER BY q.output_epoch,q.position_id) FROM publication_reconciliation_request q),
 			(SELECT jsonb_agg(d ORDER BY d.output_epoch,d.position_id,d.scope) FROM publication_reconciliation_dirty_scope d),
 			(SELECT count(*) FROM operation), (SELECT count(*) FROM river_job))::text
-			FROM local_release r WHERE r.id=?`, f.release).Scan(ctx, &snapshot); err != nil {
+			FROM local_release r WHERE r.id=?`, f.position, f.release).Scan(ctx, &snapshot); err != nil {
 			t.Fatal(err)
 		}
 		return snapshot
@@ -195,7 +201,8 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	conflict(requestID, reverse)
 	confirm(uuid.New(), reverse)
-	if checkEdition(local, localReviewScope) <= mbGeneration {
+	localGeneration := checkEdition(local, localReviewScope)
+	if localGeneration <= mbGeneration {
 		t.Fatal("Local did not supersede the MusicBrainz request")
 	}
 	before := state(base.db)
@@ -205,10 +212,137 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	testCatalogCardFence(t, f)
 
-	// Identity still supplies full track coverage, but the endpoint has no active projection.
+	// Both projections must keep the published manual title while replacing or clearing GENRE.
+	var original, originalRelease string
+	var revision, releaseRevision int64
+	if err := base.db.NewRaw(`SELECT p.metadata::text,p.metadata_revision,r.metadata::text,r.metadata_revision
+		FROM release_track p JOIN local_release r ON r.id=p.release_id WHERE p.id=?`, f.position).
+		Scan(ctx, &original, &revision, &originalRelease, &releaseRevision); err != nil {
+		t.Fatal(err)
+	}
+	const title = "Manual album"
+	releaseFields := map[string]librarymetadata.FieldValue{
+		"title":            librarymetadata.ManualFieldValue(librarymetadata.StateValue, title, true),
+		"content_advisory": librarymetadata.ManualFieldValue(librarymetadata.StateValue, "clean", true),
+	}
+	setRelease := func() string {
+		t.Helper()
+		data, err := json.Marshal(resolutionEnvelope(librarymetadata.ScopeRelease, releaseFields))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE local_release SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb),
+			metadata_revision=metadata_revision+1 WHERE id=?`, string(data), f.release)
+		return string(data)
+	}
+	releaseEnvelope := setRelease()
+	if err := base.db.NewRaw(`UPDATE track_publication p SET actual_metadata=jsonb_set(actual_metadata,'{tags}',
+		(actual_metadata->'tags') || '{"GENRE":["Old"],"TITLE":["Manual track"],"ITUNESADVISORY":["2"]}'::jsonb
+		|| jsonb_build_object('ALBUM',jsonb_build_array(?::text)))
+		WHERE position_id=? RETURNING to_jsonb(p)::text`, title, f.position).Scan(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	var genreRequests []uuid.UUID
+	for _, tc := range []struct {
+		field librarymetadata.FieldValue
+		want  []string
+	}{
+		{resolutionExplicitEmpty(), []string{}},
+		{resolutionGenreValue("Jazz", "Ambient"), []string{"Jazz", "Ambient"}},
+	} {
+		envelope, err := json.Marshal(resolutionEnvelope(librarymetadata.ScopePosition, map[string]librarymetadata.FieldValue{
+			"genre": tc.field,
+			"title": librarymetadata.ManualFieldValue(librarymetadata.StateValue, "Manual track", true),
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE release_track SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb),
+			metadata_revision=metadata_revision+1 WHERE id=?`, string(envelope), f.position)
+		for _, step := range []struct {
+			priority int
+			edition  uuid.UUID
+			scope    string
+		}{{5, mb, musicbrainzMetadataReconciliationScope}, {30, local, localReviewScope}} {
+			if err := repo.SetCatalogPolicy(ctx, "musicbrainz", step.priority, true); err != nil {
+				t.Fatal(err)
+			}
+			album, stale := read()
+			if album.Reason != "change" || album.PinnedPositions != 0 || album.Proposed == nil || album.Proposed.ProviderReleaseID != step.edition {
+				t.Fatalf("manual position GENRE %s, expected automatic switch to %s: %+v", tc.field.State, step.scope, album)
+			}
+			exec(`UPDATE release_track SET metadata_revision=metadata_revision+1 WHERE id=?`, f.position)
+			conflict(uuid.New(), stale)
+			_, fresh := read()
+			id := uuid.New()
+			confirm(id, fresh)
+			genreRequests = append(genreRequests, id)
+			generation := checkEdition(step.edition, step.scope)
+			assertCatalogManualTags(t, f, generation, step.scope, title, tc.want)
+			var preserved bool
+			if err := base.db.NewRaw(`SELECT p.metadata->'local_metadata'=?::jsonb AND r.metadata->'local_metadata'=?::jsonb
+				FROM release_track p JOIN local_release r ON r.id=p.release_id WHERE p.id=?`,
+				string(envelope), releaseEnvelope, f.position).Scan(ctx, &preserved); err != nil || !preserved {
+				t.Fatalf("%s changed manual ALBUM or GENRE %s: %v", step.scope, tc.field.State, err)
+			}
+		}
+	}
 	if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 5, true); err != nil {
 		t.Fatal(err)
 	}
+	expectFixed := func(reason string) string {
+		t.Helper()
+		fixed, token := read()
+		if fixed.Reason != "fixed" || fixed.Current == nil || fixed.Current.ProviderReleaseID != local || fixed.Proposed != nil {
+			t.Fatalf("%s allowed MusicBrainz switch: %+v", reason, fixed)
+		}
+		return token
+	}
+	conflicting := uuid.NewString()
+	exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags,MUSICBRAINZ_ALBUMID}',
+		jsonb_build_array(?::text)) WHERE position_id=?`, conflicting, f.position)
+	releaseFields["release_mbid"] = librarymetadata.ManualFieldValue(librarymetadata.StateValue, conflicting, true)
+	setRelease()
+	expectFixed("incompatible manual release_mbid")
+	exec(`UPDATE track_publication SET actual_metadata=actual_metadata #- '{tags,MUSICBRAINZ_ALBUMID}' WHERE position_id=?`, f.position)
+	exec(`UPDATE local_release SET metadata=?::jsonb,metadata_revision=? WHERE id=?`, originalRelease, releaseRevision, f.release)
+
+	// The position wins GENRE resolution. Identical ordered genres on CURRENT and
+	// both owners must not hide the loss of the recording's MusicBrainz binding.
+	var owner uuid.UUID
+	if err := base.db.NewRaw(`INSERT INTO local_recording(id,metadata)
+		SELECT gen_random_uuid(),jsonb_set(metadata,'{local_metadata,scope}','"recording"')
+		FROM release_track WHERE id=? AND metadata#>>'{local_metadata,desired,genre,value,0,name}'='Jazz'
+		RETURNING id`, f.position).Scan(ctx, &owner); err != nil {
+		t.Fatalf("copy manual genres from position to recording: %v", err)
+	}
+	exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags,GENRE}','["Jazz","Ambient"]')
+		WHERE position_id=?`, f.position)
+	exec(`UPDATE release_track SET recording_id=? WHERE id=?`, owner, f.position)
+	exec(testpostgres.BindingSQL("recording", `SELECT provider_id,recording_id,?::uuid,'manual',NULL
+		FROM provider_release_track WHERE release_id=? AND present
+		UNION ALL SELECT provider_id,recording_id,?::uuid,'manual',NULL FROM provider_source_release_track
+		WHERE provider_source_id=? AND release_id=? AND present`), owner, local, owner, f.source.ID, mb)
+	bound := preview(1)
+	exec(`DELETE FROM provider_local_recording WHERE local_recording_id=? AND provider_id=?`, owner, f.source.ProviderID)
+	if expectFixed("missing MusicBrainz recording binding with matching manual GENRE") == bound {
+		t.Fatal("lost recording binding retained the preview token")
+	}
+	conflict(uuid.New(), bound)
+	exec(`DELETE FROM provider_local_recording WHERE local_recording_id=?`, owner)
+	exec(`UPDATE release_track SET recording_id=NULL,metadata=?::jsonb,metadata_revision=? WHERE id=?`, original, revision, f.position)
+	exec(`DELETE FROM local_recording WHERE id=?`, owner)
+	exec(`UPDATE track_publication SET actual_metadata=?::jsonb WHERE position_id=?`, string(sibling.ActualMetadata), f.position)
+	exec(`DELETE FROM catalog_priority_receipt WHERE request_id IN (?)`, bun.List(genreRequests))
+	exec(`UPDATE publication_reconciliation_dirty_scope SET generation=? WHERE output_epoch=? AND position_id=? AND scope=?`,
+		localGeneration, base.guard.Epoch, f.position, localReviewScope)
+	exec(`UPDATE publication_reconciliation_request SET requested_generation=? WHERE output_epoch=? AND position_id=?`,
+		localGeneration, base.guard.Epoch, f.position)
+	if state(base.db) != before {
+		t.Fatal("manual tag round trips did not restore the Local fixture")
+	}
+
+	// Identity still supplies full track coverage, but the endpoint has no active projection.
 	exec(`UPDATE app_setting SET setting_value='https://missing.example' WHERE setting_name='musicbrainz_base_url'`)
 	conflict(uuid.New(), preview(1))
 	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_base_url'`, pendingGraphMusicBrainzWebsite)
@@ -281,6 +415,48 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	exec(`UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, uuid.New())
 	if result, err := repo.PreviewCatalogPriorities(ctx); err != nil || len(result.Albums) != 0 {
 		t.Fatalf("old epoch included: %+v, %v", result, err)
+	}
+}
+
+func assertCatalogManualTags(t *testing.T, f pendingGraphFixture, generation int64, scope, title string, want []string) {
+	t.Helper()
+	ctx := t.Context()
+	first, err := f.repo.ReadLibraryFirstPublicationContext(ctx, f.release, f.position)
+	if err != nil || first == nil || first.Library == nil || first.Library.Current == nil {
+		t.Fatalf("read CURRENT for %s: %v", scope, err)
+	}
+	tags := first.Library.Current.Metadata.Tags
+	if !slices.Equal(tags["GENRE"], []string{"Old"}) || !slices.Equal(tags["ALBUM"], []string{title}) {
+		t.Fatalf("CURRENT GENRE = %v, ALBUM = %v, want Old and %q", tags["GENRE"], tags["ALBUM"], title)
+	}
+	var desired map[string][]string
+	if scope == localReviewScope {
+		_, desired, err = LocalReviewTagInput(first, *settings.DefaultRuntimeSettingsExpected().PublicationPathTemplate)
+	} else {
+		guard := PendingPublicationUpdate{OutputEpoch: f.f.guard.Epoch, PositionID: f.position, ObservedGeneration: generation}
+		var delta *PublicationMusicBrainzDelta
+		readErr := f.f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var err error
+			delta, err = readPublicationMusicBrainzDeltaTx(ctx, tx, guard)
+			return err
+		})
+		if readErr != nil || delta == nil {
+			t.Fatalf("read saved MusicBrainz delta: %v", readErr)
+		}
+		protection, protectionErr := BuildPublicationProviderTagProtection(readProviderGenreAuthorityContext(t, ctx, f))
+		if protectionErr != nil {
+			t.Fatal(protectionErr)
+		}
+		desired, err = publication.ApplyProviderTagPatch(tags, delta.AfterTags, protection.Keys)
+	}
+	if err != nil || desired["GENRE"] == nil || !slices.Equal(desired["GENRE"], want) {
+		t.Fatalf("%s desired GENRE = %v, want %v: %v", scope, desired["GENRE"], want, err)
+	}
+	if !slices.Equal(desired["TITLE"], []string{"Manual track"}) || !slices.Equal(desired["ITUNESADVISORY"], []string{"2"}) {
+		t.Fatalf("%s TITLE=%v ITUNESADVISORY=%v", scope, desired["TITLE"], desired["ITUNESADVISORY"])
+	}
+	if !slices.Equal(desired["ALBUM"], []string{title}) {
+		t.Fatalf("%s desired ALBUM = %v, want %q", scope, desired["ALBUM"], title)
 	}
 }
 

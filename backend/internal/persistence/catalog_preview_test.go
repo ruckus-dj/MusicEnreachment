@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
 func TestCatalogPreviewAlbum(t *testing.T) {
@@ -38,6 +39,39 @@ func TestCatalogPreviewAlbum(t *testing.T) {
 			}
 		} else if got.Proposed != nil || got.Coverage != nil {
 			t.Fatalf("%s: unexpected proposal or coverage", tc.reason)
+		}
+	}
+}
+
+func TestCatalogManualTags(t *testing.T) {
+	id := uuid.New()
+	current := &LibraryPublicationCurrent{Metadata: PublicationCommitMetadata{Tags: map[string][]string{"MUSICBRAINZ_ALBUMID": {id.String()}}}}
+	first := &LibraryFirstPublicationContext{
+		Library:       &LibraryPublicationContext{Current: current},
+		providerFacts: &firstPublicationProviderFacts{ReleaseID: &id},
+	}
+	value := func(v any) librarymetadata.FieldValue {
+		return librarymetadata.ManualFieldValue(librarymetadata.StateValue, v, true)
+	}
+	for _, tc := range []struct {
+		name  string
+		field librarymetadata.FieldValue
+		tags  map[string][]string
+		ok    bool
+	}{
+		{"label", value([]string{"B", "A"}), map[string][]string{"LABEL": {"B", "A"}}, true},
+		{"label", value([]string{"B", "A"}), map[string][]string{"LABEL": {"A", "B"}}, false},
+		{"label", resolutionExplicitEmpty(), map[string][]string{"LABEL": {"B"}}, false},
+		{"artist_credit", resolutionExplicitEmpty(), map[string][]string{"ALBUMARTIST": {}}, true},
+		{"artist_credit", resolutionExplicitEmpty(), map[string][]string{"ALBUMARTISTS": {"B"}}, false},
+		{"content_advisory", value("explicit"), map[string][]string{"ITUNESADVISORY": {"1"}}, true},
+		{"content_advisory", value("clean"), map[string][]string{"ITUNESADVISORY": {"1"}}, false},
+		{"release_mbid", value(id.String()), map[string][]string{"MUSICBRAINZ_ALBUMID": {id.String()}}, true},
+		{"release_mbid", resolutionExplicitEmpty(), map[string][]string{}, true},
+	} {
+		first.Metadata.Release.Envelope = resolutionEnvelope(librarymetadata.ScopeRelease, map[string]librarymetadata.FieldValue{tc.name: tc.field})
+		if catalogManualFieldsPreserved(first, false, tc.tags) != tc.ok {
+			t.Fatalf("unexpected decision for %s and %v", tc.name, tc.tags)
 		}
 	}
 }

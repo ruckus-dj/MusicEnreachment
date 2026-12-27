@@ -32,6 +32,7 @@ type catalogPreviewRow struct {
 	CurrentTitle    string
 	CandidateCode   string
 	CandidateTitle  string
+	Manual          bool
 	Fixed           bool
 	Review          bool
 	PinnedPositions int

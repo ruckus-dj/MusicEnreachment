@@ -188,6 +188,14 @@ type firstPublicationPosition struct {
 // Asset preparation needs the same effective tags without rereading sources,
 // namespace claims or artwork. CURRENT retries only use the artist credits.
 func readFirstPublicationTagsTx(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, position *firstPublicationPosition) error {
+	choice, err := readMetadataEdition(ctx, tx, result.Library.ReleaseID, result.Library.PositionID)
+	if err != nil {
+		return err
+	}
+	return readFirstPublicationTagsForEdition(ctx, tx, result, position, choice)
+}
+
+func readFirstPublicationTagsForEdition(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, position *firstPublicationPosition, choice metadataEdition) error {
 	library := result.Library
 	releaseID, positionID := library.ReleaseID, library.PositionID
 	var release struct {
@@ -225,7 +233,7 @@ func readFirstPublicationTagsTx(ctx context.Context, tx bun.Tx, result *LibraryF
 	releaseProjection := releaseEnv.ForPublication()
 	releaseEnv = &releaseProjection
 	result.Tags.Release.Desired = releaseEnv
-	if err := readFirstPublicationProviderRelease(ctx, tx, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result); err != nil {
+	if err := readFirstPublicationProviderRelease(ctx, tx, releaseID, positionID, position.Medium, position.Ordinal, position.RecordingID, result, choice); err != nil {
 		return err
 	}
 	facts := result.providerFacts
@@ -374,11 +382,8 @@ func readFirstPublicationTagsTx(ctx context.Context, tx bun.Tx, result *LibraryF
 	return nil
 }
 
-func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext) error {
-	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
-	if err != nil {
-		return fmt.Errorf("read first publication metadata edition: %w", err)
-	}
+func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext, choice metadataEdition) error {
+	var err error
 	if choice.Disabled && result.Library.Current == nil {
 		result.Blockers = append(result.Blockers, "no enabled catalog has a matching edition")
 	}
@@ -1185,7 +1190,8 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 		return nil, nil
 	}
 	var result *PublicationProviderTagContext
-	if err := readPublicationProviderTagContextForPositionTx(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result); err != nil {
+	// The caller already resolved the effective edition, including a proposed priority switch.
+	if err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result, nil); err != nil {
 		if (errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, errPublicationProjectionChanged)) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

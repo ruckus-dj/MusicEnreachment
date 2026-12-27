@@ -23,6 +23,7 @@ type firstPublicationProviderFacts struct {
 	TrackLengthMS, RecordingLengthMS         *int64
 	PositionOverride                         bool
 	LocalExternalRecording                   bool
+	RecordingBound                           bool
 	ReleaseFields                            map[string]librarymetadata.FieldValue
 	PositionFields                           map[string]librarymetadata.FieldValue
 	ReleaseID                                *uuid.UUID
@@ -470,6 +471,7 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		Medium, Position, TrackTotal, DiscTotal int
 		Title                                   string
 		RecordingTitle                          string
+		RecordingBound                          bool
 		ID                                      uuid.UUID
 		ProviderID                              uuid.UUID
 		ProviderKey                             string
@@ -478,7 +480,9 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 	err = tx.NewRaw(`SELECT t.medium,t.position,
         (SELECT count(*) FROM provider_release_track x WHERE x.provider_id=t.provider_id AND x.release_id=t.release_id AND x.medium=t.medium AND x.present) AS track_total,
         (SELECT count(DISTINCT x.medium) FROM provider_release_track x WHERE x.provider_id=t.provider_id AND x.release_id=t.release_id AND x.present) AS disc_total,
-        t.metadata->>'title_override' AS title,r.title AS recording_title,r.id,r.provider_id,r.provider_key,r.metadata
+        t.metadata->>'title_override' AS title,r.title AS recording_title,r.id,r.provider_id,r.provider_key,r.metadata,
+        EXISTS (SELECT 1 FROM provider_local_recording m WHERE m.provider_id=r.provider_id
+            AND m.provider_recording_id=r.id AND m.local_recording_id=p.recording_id) AS recording_bound
 		FROM release_track p JOIN provider_local_track b ON b.local_track_id=p.track_id AND b.provider_id=?
 		JOIN provider_release_track t ON t.id=b.provider_track_id AND t.provider_id=b.provider_id AND t.release_id=? AND t.present
 		JOIN provider_recording r ON r.id=t.recording_id
@@ -487,6 +491,7 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		return nil, err
 	}
 	if err == nil {
+		facts.RecordingBound = edge.RecordingBound
 		facts.TrackNumber = firstPublicationIntPointer(edge.Position + 1)
 		facts.DiscNumber = firstPublicationIntPointer(edge.Medium + 1)
 		facts.TrackTotal, facts.DiscTotal = &edge.TrackTotal, &edge.DiscTotal
