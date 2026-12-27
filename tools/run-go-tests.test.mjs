@@ -7,7 +7,9 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { consumeJSONLines, createAggregator, prepareGoCache, runGoTests as runScheduled } from "./run-go-tests.mjs";
 
-// Exercise the ./... fallback without invoking Go from a unit test.
+const persistence = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
+const testArgs = ["test", "-json", "-tags=integration", "-count=1", "-p", "8", "-parallel", "8"];
+
 function runGoTests(options) {
 	return runScheduled({ list: () => ({ status: 1 }), ...options });
 }
@@ -169,17 +171,7 @@ test("runner finalizes artifacts on success and includes the final JSON line", a
 		propagateSignal: assert.fail,
 	});
 	assert.equal(invokedWith[0], "go");
-	assert.deepEqual(invokedWith[1], [
-		"test",
-		"-json",
-		"-tags=integration",
-		"-count=1",
-		"-p",
-		"8",
-		"-parallel",
-		"8",
-		"./...",
-	]);
+	assert.deepEqual(invokedWith[1], [...testArgs, "./..."]);
 	assert.deepEqual(invokedWith[2], {
 		cwd: path.join(f.root, "backend"),
 		env: { ...process.env, GOCACHE: "/go-cache-under-test" },
@@ -190,17 +182,69 @@ test("runner finalizes artifacts on success and includes the final JSON line", a
 	assert.deepEqual(JSON.parse(await readFile(path.join(f.root, "build/test-results/go-summary.json"), "utf8")).packageCounts, { pass: 1, fail: 0, skip: 0 });
 });
 
-test("runner replays complete diagnostics on nonzero exit after artifacts finish", async (t) => {
+test("duplicate packages or missing persistence fall back to ./...", async (t) => {
 	const f = await fixture(t);
-	const diagnostic = JSON.stringify({ Package: "p", Action: "output", Output: "FAIL detail\n" });
-	const fake = fakeProcess({ code: 7, json: `${diagnostic}\n`, stderr: "compiler diagnostic\n" });
+	for (const stdout of [`jobs\n${persistence}\njobs`, "jobs\nnew/package"]) {
+		const calls = [];
+		await runGoTests({
+			root: f.root,
+			prepareCache: () => ({ dir: f.root }),
+			list: () => ({ status: 0, stdout }),
+			spawnProcess(command, args) {
+				assert.equal(command, "go");
+				calls.push(args);
+				const fake = fakeProcess();
+				process.nextTick(fake.finish);
+				return fake.child;
+			},
+		});
+		assert.deepEqual(calls, [[...testArgs, "./..."]]);
+	}
+});
+
+test("one Go run preserves interleaved package events and replays diagnostics on failure", async (t) => {
+	const f = await fixture(t);
+	const json = [
+		{ Package: "p", Action: "run", Test: "TestP" },
+		{ Package: "q", Action: "run", Test: "TestQ" },
+		{ Package: "p", Action: "output", Output: "FAIL detail\n" },
+		{ Package: "p", Action: "fail" },
+		{ Package: "q", Action: "pass" },
+	].map((event) => JSON.stringify(event) + "\n").join("");
+	const stderr = "compiler diagnostic\n";
+	const calls = [];
 	let exitCode;
-	await runGoTests({ root: f.root, prepareCache: () => ({ dir: f.root }), spawnProcess: () => { process.nextTick(fake.finish); return fake.child; }, stdout: f.output, stderr: f.errors, setExitCode: (code) => { exitCode = code; } });
+	const summary = await runGoTests({
+		root: f.root,
+		prepareCache: () => ({ dir: f.root }),
+		list(command, args, options) {
+			assert.equal(command, "go");
+			assert.deepEqual(args, ["list", "-tags=integration", "./..."]);
+			assert.equal(options.cwd, path.join(f.root, "backend"));
+			assert.equal(options.env.GOCACHE, f.root);
+			return { status: 0, stdout: ["p", "jobs", persistence, "new/package", "q", ""].join("\r\n") };
+		},
+		spawnProcess(command, args) {
+			assert.equal(command, "go");
+			calls.push(args);
+			const fake = fakeProcess({ code: 7, json, stderr });
+			process.nextTick(fake.finish);
+			return fake.child;
+		},
+		stdout: f.output,
+		stderr: f.errors,
+		setExitCode: (code) => { exitCode = code; },
+	});
+	assert.deepEqual(calls, [[
+		...testArgs, persistence, "p", "jobs", "new/package", "q",
+	]]);
 	assert.equal(exitCode, 7);
-	assert.match(f.stdoutText, /FAIL detail/);
-	assert.match(f.stderrText, /compiler diagnostic/);
-	assert.equal(await readFile(path.join(f.root, "build/test-results/go.jsonl"), "utf8"), `${diagnostic}\n`);
-	assert.equal(await readFile(path.join(f.root, "build/test-results/go.stderr.txt"), "utf8"), "compiler diagnostic\n");
+	assert.equal(summary.packages.p.status, "fail");
+	assert.equal(summary.packages.q.status, "pass");
+	assert.equal(f.stdoutText, json);
+	assert.equal(f.stderrText, stderr);
+	assert.equal(await readFile(path.join(f.root, "build/test-results/go.jsonl"), "utf8"), json);
+	assert.equal(await readFile(path.join(f.root, "build/test-results/go.stderr.txt"), "utf8"), stderr);
 });
 
 test("runner finalizes artifacts after spawn errors", async (t) => {
@@ -230,43 +274,4 @@ test("runner forwards parent cancellation and propagates it after child close", 
 	assert.deepEqual(fake.child.killedWith, ["SIGTERM"]);
 	assert.equal(propagated, "SIGTERM");
 	assert.equal(signals.listenerCount("SIGTERM"), 0);
-});
-
-test("tagged scheduling preserves new packages, diagnostics and failures in either batch", async (t) => {
-	const persistence = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
-	for (const codes of [[7, 0], [0, 9], [7, 9], [0, 0]]) {
-		const f = await fixture(t);
-		const calls = [];
-		let exitCode = 0;
-		const summary = await runGoTests({
-			root: f.root,
-			prepareCache: () => ({ dir: f.root }),
-			list(command, args, options) {
-				assert.equal(command, "go");
-				assert.deepEqual(args, ["list", "-tags=integration", "./..."]);
-				assert.equal(options.env.GOCACHE, f.root);
-				return { status: 0, stdout: ["jobs", persistence, "new/package", ""].join("\r\n") };
-			},
-			spawnProcess(command, args) {
-				const code = codes[calls.length];
-				const packages = args.slice(8);
-				calls.push(packages);
-				const json = packages.map((pkg) => JSON.stringify({
-					Package: pkg, Action: code ? "fail" : "pass",
-				}) + "\n").join("");
-				const fake = fakeProcess({ code, json, stderr: "batch " + calls.length + "\n" });
-				process.nextTick(fake.finish);
-				return fake.child;
-			},
-			stdout: f.output,
-			stderr: f.errors,
-			setExitCode: (code) => { exitCode = code; },
-		});
-		assert.deepEqual(calls, [[persistence], ["jobs", "new/package"]]);
-		assert.equal(exitCode, codes[0] || codes[1]);
-		assert.equal(summary.packageCounts.fail, (codes[0] ? 1 : 0) + (codes[1] ? 2 : 0));
-		assert.deepEqual(Object.keys(summary.packages), calls.flat());
-		assert.equal(await readFile(path.join(f.root, "build/test-results/go.stderr.txt"), "utf8"), "batch 1\nbatch 2\n");
-		if (exitCode) assert.match(f.stdoutText, /new\/package/);
-	}
 });

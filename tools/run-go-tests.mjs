@@ -124,17 +124,16 @@ export function consumeJSONLines(stream, onLine) {
 const persistencePackage = "github.com/ruckus/MusicEnreachment/backend/internal/persistence";
 const integrationTag = "-tags=integration";
 
-// Use exactly Go's tagged package discovery. If enumeration fails (including
-// malformed packages), let the ordinary ./... invocation report diagnostics.
-function schedule(options, list) {
+function testPackages(options, list) {
 	const result = list("go", ["list", integrationTag, "./..."], {
 		...options, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
 	});
-	if (result.error || result.status !== 0) return [["./..."]];
+	if (result.error || result.status !== 0) return ["./..."];
 	const packages = result.stdout.trim().split(/\r?\n/);
-	const remaining = packages.filter((pkg) => pkg !== persistencePackage);
-	if (!remaining.length || remaining.length + 1 !== packages.length) return [["./..."]];
-	return [[persistencePackage], remaining];
+	if (!packages.includes(persistencePackage) || new Set(packages).size !== packages.length) {
+		return ["./..."];
+	}
+	return [persistencePackage, ...packages.filter((pkg) => pkg !== persistencePackage)];
 }
 
 export async function runGoTests({
@@ -160,21 +159,10 @@ export async function runGoTests({
 		cwd: path.join(root, "backend"),
 		env: { ...process.env, GOCACHE: gocache },
 	};
-	const batches = schedule(options, list);
-	let failure;
-	let interrupted;
-	for (const [index, packages] of batches.entries()) {
-		const result = await runBatch({
-			packages, options, spawnProcess, signals, aggregator,
-			jsonPath, stderrPath, append: index > 0,
-		});
-		if (result.error || result.signal) {
-			interrupted = result;
-			break;
-		}
-		// A test failure must not prevent coverage of the remaining packages.
-		if (result.code !== 0) failure ??= result.code ?? 1;
-	}
+	const result = await runTestProcess({
+		packages: testPackages(options, list),
+		options, spawnProcess, signals, aggregator, jsonPath, stderrPath,
+	});
 	// A single build can exceed the budget, even when starting from an empty cache.
 	// Keep test diagnostics and cancellation authoritative if cleanup also fails.
 	let cleanupError;
@@ -190,24 +178,23 @@ export async function runGoTests({
 		path.join(outputDir, "go-summary.json"),
 		`${JSON.stringify(summary, null, 2)}\n`,
 	);
-	if (interrupted || failure) {
+	if (result.error || result.signal || result.code !== 0) {
 		await replay(jsonPath, stdout);
 		await replay(stderrPath, stderr);
-		if (interrupted?.error) throw interrupted.error;
-		if (interrupted?.signal) propagateSignal(interrupted.signal);
-		else setExitCode(failure);
+		if (result.error) throw result.error;
+		if (result.signal) propagateSignal(result.signal);
+		else setExitCode(result.code ?? 1);
 	} else if (cleanupError) {
 		throw cleanupError;
 	}
 	return summary;
 }
 
-async function runBatch({
-	packages, options, spawnProcess, signals, aggregator, jsonPath, stderrPath, append,
+async function runTestProcess({
+	packages, options, spawnProcess, signals, aggregator, jsonPath, stderrPath,
 }) {
-	const flags = append ? "a" : "w";
-	const raw = createWriteStream(jsonPath, { flags });
-	const errors = createWriteStream(stderrPath, { flags });
+	const raw = createWriteStream(jsonPath);
+	const errors = createWriteStream(stderrPath);
 	const child = spawnProcess(
 		"go",
 		[
