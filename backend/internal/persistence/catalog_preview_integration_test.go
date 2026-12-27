@@ -249,6 +249,48 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	// A fresh pair can now promote Local. Replay the original MusicBrainz receipt.
 	write(`INSERT INTO catalog_policy(code,priority,enabled) VALUES ('local',5,true)`)
 	write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
+	// Either pin blocks promotion, but the missing Local pair must still be stored.
+	bindings := func() (string, string) {
+		t.Helper()
+		var protected, pair string
+		if err := tx.NewRaw(`SELECT jsonb_build_array(
+			(SELECT jsonb_agg(b ORDER BY b.provider_id,b.provider_release_id) FROM provider_local_release b),
+			(SELECT jsonb_agg(b ORDER BY b.provider_id,b.provider_track_id) FROM provider_local_track b
+				WHERE (b.provider_id,b.provider_track_id)<>(?,?)))::text,
+			COALESCE((SELECT to_jsonb(b)::text FROM provider_local_track b JOIN release_track r ON r.track_id=b.local_track_id
+				WHERE r.id=? AND b.provider_id=? AND b.provider_track_id=? AND b.binding_release_id=?
+					AND b.method='automatic' AND b.decision_origin='matching'),'')`,
+			localProviderID, row.Tracks[0].ID, f.position, localProviderID, row.Tracks[0].ID, local).Scan(ctx, &protected, &pair); err != nil {
+			t.Fatal(err)
+		}
+		return protected, pair
+	}
+	for _, position := range []uuid.UUID{uuid.Nil, f.position} {
+		write(`SAVEPOINT pinned_musicbrainz`)
+		if err := pinMetadataEdition(ctx, tx, f.release, position, mb); err != nil {
+			t.Fatal(err)
+		}
+		before := state(tx)
+		protected, pair := bindings()
+		if pair != "" {
+			t.Fatalf("Local pair already present before delivery with MusicBrainz pin %v", position)
+		}
+		for attempt := range 2 {
+			if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+				t.Fatal(err)
+			}
+			after, linkedPair := bindings()
+			if linkedPair == "" || attempt == 1 && linkedPair != pair {
+				t.Fatalf("MusicBrainz pin %v, attempt %d: missing or changed automatic Local pair", position, attempt+1)
+			}
+			if after != protected || state(tx) != before {
+				t.Fatalf("MusicBrainz pin %v, attempt %d: changed protected bindings, edition, review, CURRENT or work", position, attempt+1)
+			}
+			pair = linkedPair
+		}
+		write(`ROLLBACK TO SAVEPOINT pinned_musicbrainz`)
+		write(`RELEASE SAVEPOINT pinned_musicbrainz`)
+	}
 	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
 		t.Fatal(err)
 	}
