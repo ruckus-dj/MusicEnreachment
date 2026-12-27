@@ -5,7 +5,9 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -139,8 +142,59 @@ func (rejectedInstaller) InsertTx(ctx context.Context, tx *sql.Tx, args river.Jo
 	return nil, errors.New("injected definite handoff rollback")
 }
 
+type busyRollbackRepository struct {
+	*rollbackCandidateRepository
+	marker os.FileInfo
+}
+
+func (repo *busyRollbackRepository) WithPublicationWorkspaceCleanup(ctx context.Context, workspace persistence.PublicationWorkspace,
+	clean func(context.Context, persistence.PublicationWorkspaceCleanupRow, persistence.PublicationWorkspaceCleanupJournal) error,
+) (bool, error) {
+	// The producer has closed its lease. The path helper can create a marker,
+	// so require the original empty file before taking the competing lease.
+	path := filepath.Join(workspace.RootPath, workspace.RelativePath, publicationStagingWriterLock)
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != 0 {
+		return false, errors.New("expected existing empty writer marker before cleanup")
+	}
+	lease, acquired, err := tools.TryPublicationStagingLeasePath(path)
+	if err != nil || !acquired {
+		return false, errors.Join(errors.New("could not acquire competing writer lease"), err)
+	}
+	invoked, cleanupErr := repo.rollbackCandidateRepository.WithPublicationWorkspaceCleanup(ctx, workspace, clean)
+	if err := lease.Close(); err != nil {
+		return false, errors.Join(cleanupErr, err)
+	}
+	repo.marker = info
+	return invoked, cleanupErr
+}
+
+func (repo *busyRollbackRepository) assertDeferredRollback(t *testing.T, f *t11FirstPublication, dir string, deliveryErr error) {
+	t.Helper()
+	var cleanup publicationWorkspaceCleanupError
+	if repo.marker == nil || !errors.As(deliveryErr, &cleanup) || cleanup.reason != "busy" {
+		t.Fatalf("expected busy cleanup with competing writer: %v", deliveryErr)
+	}
+	var pending int
+	err := f.db.NewRaw(`SELECT count(*) FROM publication_workspace w JOIN river_job j ON j.id=w.river_job_id
+		WHERE w.id=? AND w.prepared_aborted AND w.cleanup_phase='pending' AND w.payload_file_name=?
+		AND j.id=? AND j.state='running'`, repo.candidate.DirectoryName, repo.candidate.FileName, f.riverJobID).Scan(f.ctx, &pending)
+	if err != nil || pending != 1 {
+		t.Fatalf("pending aborted workspaces with live job = %d, want 1, error %v", pending, err)
+	}
+	marker, err := os.Lstat(filepath.Join(dir, publicationStagingWriterLock))
+	if err != nil || !os.SameFile(repo.marker, marker) || marker.Size() != 0 {
+		t.Fatalf("writer marker changed during busy cleanup: %v", err)
+	}
+	payload, err := os.ReadFile(filepath.Join(dir, repo.candidate.FileName))
+	sum := sha256.Sum256(payload)
+	if err != nil || hex.EncodeToString(sum[:]) != repo.candidate.Result.InstalledOwnership.Identity.SHA256 {
+		t.Fatalf("prepared payload missing or changed during busy cleanup: %v", err)
+	}
+}
+
 func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
-	t.Parallel()
+	// A concurrent fork can retain the writer until exec after our Close.
 	runT11FirstPublication(t, func(fixture *t11FirstPublication) {
 		ctx := fixture.ctx
 		source, err := os.ReadFile(fixture.sourceFile)
@@ -154,12 +208,17 @@ func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
 		// Eleven real renders exceed the ten nominal 3 GiB reservations which
 		// fit under the 32 GiB staging limit if rollback leaves marker-only dirs.
 		// The same River job stays nonterminal for every attempt.
-		for n := 1; n <= 11; n++ {
+		const deferredAttempt = 12
+		busy := &busyRollbackRepository{rollbackCandidateRepository: repo}
+		for n := 1; n <= deferredAttempt; n++ {
+			if n == deferredAttempt {
+				executor.repository = busy
+			}
 			fixture.startRiverJob(t, fixture.riverJobID, n, publication.PreparationQueue)
 			repo.candidate = nil
-			err = executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, n)
-			if !errors.Is(err, persistence.ErrPreparedHandoffNotCommitted) || !strings.Contains(err.Error(), "injected definite handoff rollback") {
-				t.Fatalf("attempt %d preparation error = %v, want injected transaction rollback after render", n, err)
+			deliveryErr := executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, n)
+			if !errors.Is(deliveryErr, persistence.ErrPreparedHandoffNotCommitted) || !strings.Contains(deliveryErr.Error(), "injected definite handoff rollback") {
+				t.Fatalf("attempt %d preparation error = %v, want injected transaction rollback after render", n, deliveryErr)
 			}
 			if repo.candidate == nil {
 				t.Fatalf("attempt %d handoff was not reached after rendering", n)
@@ -170,11 +229,35 @@ func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
 				t.Fatalf("attempt %d rolled-back candidate unexpectedly durable: %+v", n, attempt)
 			}
 			fixture.assertNoCurrent(t)
-			var payloads int
-			if err := fixture.db.NewRaw(`SELECT count(*) FROM publication_workspace WHERE id=? AND payload_file_name IS NOT NULL`, candidate.DirectoryName).Scan(ctx, &payloads); err != nil || payloads != 0 {
-				t.Fatalf("attempt %d durable workspace payloads = %d, error %v", n, payloads, err)
-			}
 			dir := filepath.Join(fixture.output, publicationStagingTechnicalDir, publicationStagingDir, candidate.DirectoryName)
+			if n == deferredAttempt {
+				executor.repository = repo
+				busy.assertDeferredRollback(t, fixture, dir, deliveryErr)
+				if err := NewPublicationWorkspaceSweeper(fixture.manager, nil).Sweep(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var payloads int
+			sqlErr := fixture.db.NewRaw(`SELECT count(*) FROM publication_workspace WHERE id=? AND payload_file_name IS NOT NULL`, candidate.DirectoryName).Scan(ctx, &payloads)
+			if sqlErr != nil || payloads != 0 {
+				var aborted bool
+				var phase string
+				stateErr := fixture.db.NewRaw(`SELECT prepared_aborted, cleanup_phase FROM publication_workspace WHERE id=?`,
+					candidate.DirectoryName).Scan(ctx, &aborted, &phase)
+				status := func(path string) string {
+					_, statErr := os.Lstat(path)
+					if os.IsNotExist(statErr) {
+						return "absent"
+					}
+					if statErr != nil {
+						return "unknown"
+					}
+					return "present"
+				}
+				t.Fatalf("attempt %d durable workspace payloads = %d, SQL error %v, prepared_aborted=%t cleanup_phase=%q state error %v directory=%s marker=%s payload=%s delivery=%v",
+					n, payloads, sqlErr, aborted, phase, stateErr, status(dir), status(filepath.Join(dir, publicationStagingWriterLock)),
+					status(filepath.Join(dir, candidate.FileName)), deliveryErr)
+			}
 			if _, err := os.Stat(dir); !os.IsNotExist(err) {
 				t.Errorf("attempt %d definitely rolled-back workspace remains at %s: %v", n, dir, err)
 			}
@@ -191,8 +274,8 @@ func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
 			t.Errorf("output appeared after rollback: %v", err)
 		}
 		executor.candidateJobs = libraryPublicationTestInserter{}
-		fixture.startRiverJob(t, fixture.riverJobID, 12, publication.PreparationQueue)
-		if err := executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, 12); err != nil {
+		fixture.startRiverJob(t, fixture.riverJobID, deferredAttempt+1, publication.PreparationQueue)
+		if err := executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, fixture.riverJobID, deferredAttempt+1); err != nil {
 			t.Fatalf("retry preparation after rollback: %v", err)
 		}
 		attempt := fixture.readAttempt(t)
@@ -201,7 +284,7 @@ func TestPreparedCandidateDefiniteRollbackReleasesExactWorkspace(t *testing.T) {
 		}
 		job := fixture.startInstall(t, 1)
 		if err := executor.ExecutePublicationDelivery(ctx, fixture.operationID, job, 1); err != nil {
-			t.Fatalf("install after eleven rollbacks: %v", err)
+			t.Fatalf("install after twelve rollbacks: %v", err)
 		}
 		fixture.assertCurrent(t, attempt)
 	})
