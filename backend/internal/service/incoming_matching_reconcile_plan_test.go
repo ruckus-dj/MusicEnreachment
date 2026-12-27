@@ -55,6 +55,24 @@ func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(
 		plan.Stages[3].Kind != "artist_releases" || plan.Stages[4].Kind != policy.ArtistCatalogStage || plan.Stages[4].Query != want {
 		t.Fatalf("incomplete or duplicated identified plan: %+v", plan)
 	}
+	c := uuid.UUID{0xab}.String()
+	for _, alias := range []string{"musicbrainz_trackid", "MUSICBRAINZ RECORDING ID", "MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID"} {
+		tags := []map[string][]string{
+			{alias: {b, " " + strings.ToUpper(c) + " ", "invalid", uuid.Nil.String()}, "MUSICBRAINZ_RELEASETRACKID": {uuid.UUID{3}.String()}},
+			{alias: {c}},
+		}
+		members := []domain.CatalogMember{{Identification: domain.MusicBrainzIDs{Recordings: []string{b, a}}}}
+		combined, artist := policy.PlanIdentifiedQueries(tags, members)
+		if artist || len(combined.Stages) != 3 || !slices.Equal(combined.Stages[:2], plan.Stages[1:3]) ||
+			combined.Stages[2].Kind != "recording_id" || combined.Stages[2].Query != `(rid:"`+c+`") AND reid:*` ||
+			!slices.Equal(members[0].Identification.Recordings, []string{b, a}) {
+			t.Fatalf("%s: combined plan=%+v, members=%+v", alias, combined, members)
+		}
+		tagOnly, artist := policy.PlanFallbackQueries(tags[1:])
+		if artist || !slices.Equal(tagOnly.Stages, combined.Stages[2:]) {
+			t.Fatalf("%s: tag-only plan=%+v", alias, tagOnly)
+		}
+	}
 	raw, err := json.Marshal(plan)
 	if err != nil {
 		t.Fatal(err)

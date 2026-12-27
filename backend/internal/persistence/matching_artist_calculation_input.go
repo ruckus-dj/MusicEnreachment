@@ -91,13 +91,9 @@ func readCurrentArtistCalculationInput(ctx context.Context, tx bun.Tx, runID, gr
 	if err != nil {
 		return input, err
 	}
-	// A late identification (for example after an explicit refresh) changes
-	// the route. An artist-only delivery cannot authorize this smaller set.
 	if lock {
-		for _, capture := range input.Captures {
-			if len(capture.Identification.Recordings)+len(capture.Identification.Releases) != 0 {
-				return input, errArtistIdentificationChanged
-			}
+		if err := (currentSearchScope{}).validate(input.Captures); err != nil {
+			return input, err
 		}
 	}
 	err = readCurrentArtistCalculationGraph(ctx, tx, &input, releaseIDs, lock)

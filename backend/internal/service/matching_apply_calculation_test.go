@@ -9,7 +9,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func TestMatchingApplyRecoveryRejectsTiedCompetitorWithoutRunHistory(t *testing.T) {
+func TestMatchingApplyRecoverySelectsStableIDWithoutRunHistory(t *testing.T) {
 	t.Parallel()
 	input := persistence.CurrentArtistCalculationInput{
 		GroupID: uuid.New(), PairThreshold: .7,
@@ -21,20 +21,17 @@ func TestMatchingApplyRecoveryRejectsTiedCompetitorWithoutRunHistory(t *testing.
 	}
 	addDirectRecordings(&input.Projection)
 	header := persistence.IncomingMatchEvaluationHeader{ResultKind: persistence.MatchingArtistCurrentResultKind, CurrentArtistInput: &input.Witness}
-	for _, tc := range []struct {
-		recovery bool
-		want     MatchingEvaluationDecisionOutcome
-	}{
-		{false, MatchingDecisionOutcomeUnique}, {true, MatchingDecisionOutcomeTie},
-	} {
-		header.CurrentArtistInput.Recovery = tc.recovery
+	for _, recovery := range []bool{false, true} {
+		header.CurrentArtistInput.Recovery = recovery
 		raw, err := RecalculateMatchingApply(t.Context(), input, header)
 		if err != nil {
 			t.Fatal(err)
 		}
 		decision, err := DecodeMatchingDecision(raw)
-		if err != nil || decision.Outcome != tc.want {
-			t.Fatalf("recovery=%t: got %q, want %q, err=%v", tc.recovery, decision.Outcome, tc.want, err)
+		if err != nil || decision.Outcome != MatchingDecisionOutcomeUnique || decision.SelectedRelease == nil ||
+			decision.SelectedRelease.ProviderReleaseKey != "a" || len(decision.Assignments) != 1 ||
+			decision.Assignments[0].ProviderTrackID != input.Projection.Releases[0].Tracks[0].ID {
+			t.Fatalf("recovery=%t: decision=%+v, err=%v", recovery, decision, err)
 		}
 	}
 }
@@ -45,6 +42,8 @@ func TestArtistAcousticCompetitionAndPublication(t *testing.T) {
 	capture.MediaVariantID = &file
 	early, late := matchingLayoutIncomingRelease("a", 1, "{}"), matchingLayoutIncomingRelease("b", 1, "{}")
 	first, second := uuid.NewString(), uuid.NewString()
+	// A tag pointing at the weaker recording must not override its zero acoustic score.
+	capture.Tags = append(capture.Tags[:len(capture.Tags)-1], `,"MUSICBRAINZ_TRACKID":["`+first+`"]}`...)
 	early.Tracks[0].RecordingProviderKey = first
 	late.Tracks[0].RecordingProviderKey = second
 	capture.AcoustIDScores = map[string]float64{first: 0, second: .8, uuid.NewString(): 1}

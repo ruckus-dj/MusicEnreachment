@@ -50,6 +50,9 @@ func readApplyInputs(ctx context.Context, tx bun.Tx, header IncomingMatchEvaluat
 	if err != nil {
 		return input, err
 	}
+	if err := (currentSearchScope{witness: header.CurrentFallbackInput}).validate(input.Captures); err != nil {
+		return input, err
+	}
 	if lock {
 		if err := lockMatchingCards(ctx, tx, header.ProviderSourceID, cards, true); err != nil {
 			return input, err

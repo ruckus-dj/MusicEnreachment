@@ -170,6 +170,16 @@ func PlanIdentifiedQueries(tagSets []map[string][]string, members []domain.Catal
 	for _, release := range slices.Compact(releases) {
 		add("release_id", release)
 	}
+	// Tag IDs extend discovery only. Keep the per-file acoustic evidence intact.
+	for _, tags := range tagSets {
+		values, _ := fallbackTagValues(tags, "MUSICBRAINZ_TRACKID", "MUSICBRAINZ RECORDING ID",
+			"MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID")
+		for _, value := range values {
+			if recording, err := uuid.Parse(strings.TrimSpace(value)); err == nil && recording != uuid.Nil {
+				recordings = append(recordings, recording.String())
+			}
+		}
+	}
 	slices.Sort(recordings)
 	for _, recording := range slices.Compact(recordings) {
 		add("recording_id", recordingIDQuery(recording))

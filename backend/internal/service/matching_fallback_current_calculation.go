@@ -60,11 +60,6 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	if err != nil {
 		return result, err
 	}
-	if slices.ContainsFunc(input.Stages, func(stage persistence.CurrentFallbackStageInput) bool {
-		return stage.Witness.Recovery
-	}) {
-		layout.requireRecoveryWinner()
-	}
 	if layout.Decision.Status == MatchingLayoutSelectionSelected {
 		result.StageIndex = firstStage[layout.Decision.ReleaseID]
 	}

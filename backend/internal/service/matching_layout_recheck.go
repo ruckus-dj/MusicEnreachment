@@ -75,7 +75,7 @@ func RecheckMatchingLayout(ctx context.Context, input MatchingLayoutRecheckInput
 	if !validMatchingConfidence(input.Threshold) {
 		return MatchingLayoutRecheck{}, fmt.Errorf("matching layout recheck threshold must be between 0 and 1")
 	}
-	return recheckLocalGlobal(ctx, input, false)
+	return recheckLocalGlobal(ctx, input)
 }
 
 func ineligibleMatchingLayoutRecheck(reason string) MatchingLayoutRecheck {

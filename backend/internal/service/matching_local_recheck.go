@@ -330,19 +330,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		CurrentLocalAssignments: target.Assignments,
 		Threshold:               target.Threshold,
 	}
-	var result MatchingLayoutRecheck
-	var err error
-	if retrieval.Recovery != nil || len(retrieval.AlbumFirst) != 0 {
-		recovery := retrieval.Recovery != nil
-		for _, receipt := range retrieval.AlbumFirst {
-			if receipt.Artist != nil && receipt.Artist.Recovery != nil {
-				recovery = true
-			}
-		}
-		result, err = recheckLocalGlobal(ctx, input, recovery)
-	} else {
-		result, err = RecheckMatchingLayout(ctx, input)
-	}
+	result, err := RecheckMatchingLayout(ctx, input)
 	if err != nil {
 		return errors.Join(fmt.Errorf("compare Local and MusicBrainz layouts: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
 	}

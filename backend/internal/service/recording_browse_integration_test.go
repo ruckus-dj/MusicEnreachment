@@ -151,14 +151,20 @@ func TestRecordingBrowseAndLookupPostgreSQL(t *testing.T) {
 	check(current, 3, 5, 5)
 
 	// A cached body alone cannot repair invalid evidence.
-	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity
-		SET field_evidence=jsonb_set(field_evidence, ARRAY[?, 'fetch_order'], '0'::jsonb)
-		WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`,
-		persistence.DirectRecordingLookupEvidence, source.ID, recordingMBID); err != nil {
-		t.Fatal(err)
+	for i, marker := range []string{
+		`{"authority":3,"fetch_order":0}`,
+		`{"authority":"3","fetch_order":7}`,
+	} {
+		if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity
+			SET field_evidence=jsonb_set(field_evidence, ARRAY[?], ?::jsonb)
+			WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`,
+			persistence.DirectRecordingLookupEvidence, marker, source.ID, recordingMBID); err != nil {
+			t.Fatal(err)
+		}
+		readable(false)
+		step := int64(7 + i)
+		fresh := response(direct, "New", step)
+		save(fresh)
+		check(fresh, 3, step, step)
 	}
-	readable(false)
-	fresh := response(direct, "New", 7)
-	save(fresh)
-	check(fresh, 3, 7, 7)
 }

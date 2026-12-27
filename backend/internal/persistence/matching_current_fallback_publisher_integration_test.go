@@ -3,6 +3,7 @@
 package persistence_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -361,20 +362,49 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				if history.Status != want || last.Stage != "apply" || last.Reason != want || last.Count != nil {
 					t.Fatalf("fallback apply history: %+v; want %s", history, want)
 				}
+				exec(`DELETE FROM matching_apply_receipt WHERE group_id=?`, start.Target.GroupID)
 				if tc.full {
 					// Deliver the queued fallback after Local has won and its
 					// recheck and operation history are no longer available.
-					exec(`DELETE FROM matching_apply_receipt WHERE group_id=?`, start.Target.GroupID)
 					exec(`UPDATE incoming_matching_generation SET requested_generation=1, reconciled_generation=1,
 						catalog_apply_receipt=jsonb_build_object('generation',1,'code','local','digest','local',
 							'local_release_id',?::uuid,'recheck_id',?::uuid) WHERE group_id=?`, uuid.New(), uuid.New(), start.Target.GroupID)
-					id, job, epoch, _ := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, start.Target.GroupID)
-					for _, wantChange := range []bool{true, false} {
-						changed, err := f.repository.ApplyMatchingOperation(ctx, id, job, epoch, service.RecalculateMatchingApply)
-						if err != nil || changed != wantChange {
-							t.Fatalf("late fallback delivery changed=%v want=%v err=%v", changed, wantChange, err)
-						}
+				} else {
+					// ISRC changes only discovery. The queued decision, scoring
+					// target and graph still agree, but a search stage is gone.
+					exec(`UPDATE media_metadata_result SET observed_tags=observed_tags-'ISRC' WHERE id=?`, f.metadataID)
+					live, err := f.repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, start.Target.GroupID, []string{releaseID})
+					if err != nil || live.Witness.TargetSHA256 != result.Witness.TargetSHA256 ||
+						live.Witness.EffectiveGraphSHA256 != result.Witness.ScoredStages[0].EffectiveGraphSHA256 {
+						t.Fatalf("plan drift also changed scoring inputs: %+v, %v", live.Witness, err)
 					}
+				}
+				id, job, epoch, before := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, start.Target.GroupID)
+				calculate := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
+					if tc.partial {
+						t.Fatal("obsolete fallback plan reached scoring with the old candidates")
+					}
+					return service.RecalculateMatchingApply(ctx, input, header)
+				}
+				for _, wantChange := range []bool{true, false} {
+					changed, err := f.repository.ApplyMatchingOperation(ctx, id, job, epoch, calculate)
+					if err != nil || changed != wantChange {
+						t.Fatalf("late fallback delivery changed=%v want=%v err=%v", changed, wantChange, err)
+					}
+				}
+				if tc.partial {
+					var stale bool
+					if err := f.db.NewRaw(`SELECT r.outcome='stale' AND o.state='succeeded' AND o.stage='stale'
+						AND g.requested_generation=? AND g.reconciled_generation=?
+						AND NOT EXISTS (SELECT 1 FROM track_source)
+						AND NOT EXISTS (SELECT 1 FROM local_release)
+						AND NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)
+						FROM matching_apply_receipt r JOIN incoming_matching_generation g USING(group_id)
+						JOIN operation o ON o.id=r.apply_operation_id
+						WHERE r.apply_operation_id=?`, before+1, before, id, id).Scan(ctx, &stale); err != nil || !stale {
+						t.Fatalf("obsolete plan must request one new search without materializing: %v", err)
+					}
+				} else {
 					var rejected bool
 					if err := f.db.NewRaw(`SELECT r.outcome='stale' AND g.catalog_apply_receipt->>'code'='local'
 						AND NOT EXISTS (SELECT 1 FROM publication_automatic_album WHERE apply_operation_id=?)

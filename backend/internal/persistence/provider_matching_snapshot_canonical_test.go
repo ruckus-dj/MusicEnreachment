@@ -38,6 +38,12 @@ func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 }
 
 func TestMatchingDirectRecordingEvidence(t *testing.T) {
+	fresh := ProviderSourceEntity{Kind: "recording", FieldEvidence: map[string]catalogdb.FieldEvidence{
+		DirectRecordingLookupEvidence: {Authority: 3},
+	}}
+	if _, err := providerEvidenceForMerge([]byte(`{"title":{"authority":"3"}}`), fresh, 8); err == nil {
+		t.Fatal("invalid field evidence must still block the merge")
+	}
 	for _, tc := range []struct {
 		name, marker  string
 		stored, fresh bool
@@ -70,6 +76,11 @@ func TestMatchingDirectRecordingEvidence(t *testing.T) {
 			_, usable, err := canonicalMatchingDirectFields(entity.Kind, entity.Name, entity.Fields, entity.FieldEvidence, entity.Complete)
 			if err != nil || usable != tc.stored {
 				t.Errorf("canonical usable = %v, want %v, err = %v", usable, tc.stored, err)
+			}
+			merged, err := providerEvidenceForMerge(entity.FieldEvidence, fresh, 8)
+			if err != nil || merged[DirectRecordingLookupEvidence] != (catalogdb.FieldEvidence{Authority: 3, FetchOrder: 8}) ||
+				merged["title"] != (catalogdb.FieldEvidence{Authority: 3, FetchOrder: 7}) {
+				t.Fatalf("fresh proof did not preserve field evidence: %+v, %v", merged, err)
 			}
 			err = ProjectRecoveryTracks(&snapshot)
 			if !tc.fresh {

@@ -242,22 +242,23 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		}
 	})
 
-	t.Run("empty artist recovery tie is not an automatic selection", func(t *testing.T) {
+	t.Run("empty artist recovery tie selects stable ID across stages", func(t *testing.T) {
 		input := baseInput
 		input.Exhausted = true
 		input.Target.GroupID = uuid.New()
-		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", full), makeStage(1, "track", matchingLayoutIncomingRelease("peer", 1, "{}"))}
+		input.Stages = []persistence.CurrentFallbackStageInput{makeStage(0, "album", matchingLayoutIncomingRelease("peer", 1, "{}")), makeStage(1, "track", full)}
 		input.Stages[1].Witness.Recovery = true
 		result, err := CalculateCurrentFallbackLayout(t.Context(), input)
-		if err != nil || result.StageIndex != -1 || result.Layout.ProviderReleaseID != nil || len(result.Layout.Assignments) != 0 {
-			t.Fatalf("recovery selected a tied edition: %+v, %v", result, err)
+		if err != nil || result.StageIndex != 1 || !result.Layout.Decision.tied || result.Layout.Decision.ReleaseID != full.ProviderKey {
+			t.Fatalf("wrong recovery winner: %+v, %v", result, err)
 		}
 		terminal, err := CurrentFallbackTerminalResult(input, result)
 		if err != nil {
 			t.Fatal(err)
 		}
 		decision, err := DecodeMatchingDecision(terminal.Evidence)
-		if err != nil || decision.Outcome != MatchingDecisionOutcomeTie {
+		if err != nil || decision.Outcome != MatchingDecisionOutcomeUnique || len(decision.Assignments) != 1 ||
+			decision.Assignments[0].ProviderTrackID != full.Tracks[0].ID {
 			t.Fatalf("tie outcome: %+v, %v", decision, err)
 		}
 	})

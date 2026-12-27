@@ -23,8 +23,7 @@ func CalculateCurrentArtistResult(ctx context.Context, input persistence.Current
 	return CalculateArtistDeliveryResult(ctx, input, 0)
 }
 
-// CalculateArtistDeliveryResult preserves normal artist ranking. Only recovery
-// requires an edition winner independent of the final stable-ID tie break.
+// CalculateArtistDeliveryResult uses the same ranking for normal and recovery searches.
 func CalculateArtistDeliveryResult(ctx context.Context, input persistence.CurrentArtistCalculationInput, recoveryVersion int) (persistence.CurrentArtistCalculationResult, error) {
 	var result persistence.CurrentArtistCalculationResult
 	if recoveryVersion != 0 && recoveryVersion != policy.RecoveryPlanVersion {
@@ -43,9 +42,6 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, input.PairThreshold)
 	if err != nil {
 		return result, err
-	}
-	if recoveryVersion != 0 {
-		layout.requireRecoveryWinner()
 	}
 	// Scoring copies retain the representative's observed raw tags for review,
 	// but avoid treating equivalent location observations as conflicting tags.

@@ -27,14 +27,6 @@ type MatchingLayoutStage struct {
 
 type MatchingLayoutAssignment = persistence.MatchingLayoutDecisionAssignment
 
-// Recovery requires an unambiguous winner before the stable ID tie-break.
-func (stage *MatchingLayoutStage) requireRecoveryWinner() {
-	if stage.Decision.tied {
-		stage.Decision = MatchingLayoutSelection{Status: MatchingLayoutSelectionNone, tied: true, Reason: "recovery has no unambiguous edition winner"}
-		stage.ProviderReleaseID, stage.Assignments = nil, nil
-	}
-}
-
 // DurableDecision projects the calculation into the write-once result consumed
 // by continuation and apply. Diagnostic scores and coordinate strings are not
 // part of that result. Its caller binds the independently authorized evidence.

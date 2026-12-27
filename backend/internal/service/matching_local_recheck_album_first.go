@@ -10,7 +10,6 @@ import (
 func recheckLocalGlobal(
 	ctx context.Context,
 	input MatchingLayoutRecheckInput,
-	reviewTies bool,
 ) (MatchingLayoutRecheck, error) {
 	if input.AuthorityMode != "automatic" {
 		return ineligibleMatchingLayoutRecheck("manual matching authority is never overridden"), nil
@@ -25,7 +24,6 @@ func recheckLocalGlobal(
 	}
 
 	stage, err := CalculateMatchingLayoutStage(ctx, input.Captures, input.MusicBrainz, input.MusicBrainzAcoustIDScores, input.Threshold)
-	tied := reviewTies && stage.Decision.tied
 	if err != nil {
 		return MatchingLayoutRecheck{}, err
 	}
@@ -37,11 +35,6 @@ func recheckLocalGlobal(
 	if len(stage.Assignments) != len(localPairs) {
 		result.Status = MatchingLayoutRecheckRetained
 		result.Reason = "MusicBrainz does not cover the current Local sources"
-		return result, nil
-	}
-	if tied {
-		result.Status = MatchingLayoutRecheckRetained
-		result.Reason = "equally scored MusicBrainz recovery editions need manual review"
 		return result, nil
 	}
 	if input.Published {

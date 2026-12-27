@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 func TestCurrentArtistScoringProbeUsesExactEffectiveDuration(t *testing.T) {
@@ -179,6 +180,35 @@ func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *tes
 		t.Fatal("restoring equivalent values did not restore the witness")
 	}
 	a, b, c := uuid.UUID{1}.String(), uuid.UUID{2}.String(), uuid.UUID{3}.String()
+	// The same captured tags used to produce an artist-only search or an
+	// album plan without the recording stage. Neither covers the new scope.
+	member := first
+	member.Tags = json.RawMessage(`{"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["invalid"]}`)
+	if err := (currentSearchScope{}).validate([]IncomingGroupingCapture{member}); err != nil {
+		t.Fatalf("invalid recording tag changed artist route: %v", err)
+	}
+	member.Tags = json.RawMessage(`{"ARTIST":["Artist"],"MUSICBRAINZ_TRACKID":["` + a + `"]}`)
+	if err := (currentSearchScope{}).validate([]IncomingGroupingCapture{member}); !errors.Is(err, errArtistIdentificationChanged) {
+		t.Fatalf("artist delivery missed tag-only recording: %v", err)
+	}
+	member.Tags = json.RawMessage(`{"ALBUM":["Album"],"MUSICBRAINZ_TRACKID":["` + a + `"]}`)
+	for _, includeRecording := range []bool{false, true} {
+		tags := map[string][]string{"ALBUM": {"Album"}}
+		if includeRecording {
+			tags["MUSICBRAINZ_TRACKID"] = []string{a}
+		}
+		plan, _ := policy.PlanFallbackQueries([]map[string][]string{tags})
+		digest, err := digestCurrentArtistValues(fallbackPlanDomain, plan)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope := currentSearchScope{witness: &CurrentFallbackInputV1{PlanSHA256: digest}}
+		err = scope.validate([]IncomingGroupingCapture{member})
+		if includeRecording && err != nil || !includeRecording && !errors.Is(err, ErrCurrentFallbackScopeChanged) {
+			t.Fatalf("fallback plan includes recording=%t: %v", includeRecording, err)
+		}
+	}
+
 	ids, scores := projectAcoustID(acoustid.LookupResult{Available: true, Matches: []acoustid.Match{
 		{RecordingIDs: []string{a, b}, Score: new(0.0)},
 		{RecordingIDs: []string{a}, Score: new(0.42)},

@@ -299,21 +299,22 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			addEdition(fmt.Sprintf("a-%02d", i), "Wrong One", "Wrong Two")
 		}
 		addEdition("late-winner", "One", "Two")
-		result, err := recheckLocalGlobal(t.Context(), input, false)
+		result, err := RecheckMatchingLayout(t.Context(), input)
 		if err != nil || result.Status != MatchingLayoutRecheckRetained ||
 			result.MusicBrainz.Decision.ReleaseID != "late-winner" || result.CurrentLocalScore != result.MusicBrainzScore {
 			t.Fatalf("equal incumbent pair sum must retain despite the winning edition's rank: %+v, %v", result, err)
 		}
 		input.CurrentLocal = matchingLayoutRecheckRelease("local", localFirst, localSecond, "Wrong One", "Wrong Two")
-		result, err = recheckLocalGlobal(t.Context(), input, false)
+		result, err = RecheckMatchingLayout(t.Context(), input)
 		if err != nil || result.Status != MatchingLayoutRecheckMusicBrainz {
 			t.Fatalf("strict pair sum improvement must win: %+v, %v", result, err)
 		}
+		input.MusicBrainz.Recovery = &catalog.Recovery{}
 		addEdition("tied-late-edition", "One", "Two")
-		result, err = recheckLocalGlobal(t.Context(), input, true)
-		if err != nil || result.Status != MatchingLayoutRecheckRetained ||
-			result.Reason != "equally scored MusicBrainz recovery editions need manual review" {
-			t.Fatalf("tied recovery cannot replace Local: %+v, %v", result, err)
+		result, err = RecheckMatchingLayout(t.Context(), input)
+		if err != nil || result.Status != MatchingLayoutRecheckMusicBrainz ||
+			!result.MusicBrainz.Decision.tied || result.MusicBrainz.Decision.ReleaseID != "late-winner" {
+			t.Fatalf("stable winner must still beat Local: %+v, %v", result, err)
 		}
 
 		third, localThird := domain.MediaVariantID{3}, uuid.New()
@@ -333,7 +334,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		input.Threshold = .9
-		result, err = recheckLocalGlobal(t.Context(), input, false)
+		result, err = RecheckMatchingLayout(t.Context(), input)
 		if err != nil || result.Status != MatchingLayoutRecheckRetained || len(result.MusicBrainz.Assignments) != 2 {
 			t.Fatalf("a partial candidate must keep Local without retrying: %+v, %v", result, err)
 		}
@@ -349,6 +350,11 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		if repo.candidate == nil || *repo.candidate.ProviderReleaseID != split.ID ||
 			!slices.Equal(repo.candidate.Assignments, result.MusicBrainz.Assignments) {
 			t.Fatalf("lost partial review candidate: %+v", repo.candidate)
+		}
+		addEdition("tied-partial", "One", "Two")
+		repo.retained, repo.candidate = false, nil
+		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil || !repo.retained || repo.candidate != nil {
+			t.Fatalf("tied partial recovery must retain without a review binding: %+v, %v", repo.candidate, err)
 		}
 	})
 }

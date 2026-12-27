@@ -202,7 +202,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		return input, err
 	}
 	source := input.Target.Projection.Source
-	input.PlanSHA256, err = digestCurrentArtistValues("melo:matching:fallback:plan:v1", plan)
+	input.PlanSHA256, err = digestCurrentArtistValues(fallbackPlanDomain, plan)
 	if err != nil {
 		return input, err
 	}
@@ -413,21 +413,54 @@ func readFallbackTarget(ctx context.Context, tx bun.Tx, runID uuid.UUID, route c
 		return target, ErrCurrentFallbackScopeChanged
 	}
 	target.Projection.Source = source
-	if err := validateCurrentFallbackPlan(target.Captures, plan); err != nil {
+	if err := (currentSearchScope{plan: &plan}).validate(target.Captures); err != nil {
 		return target, err
 	}
 	return target, nil
 }
 
-func validateCurrentFallbackPlan(captures []IncomingGroupingCapture, plan policy.TypedFallbackQueryPlan) error {
+const fallbackPlanDomain = "melo:matching:fallback:plan:v1"
+
+// A fallback delivery has its original plan, while deferred apply has only
+// the plan digest. An artist-only search has neither.
+type currentSearchScope struct {
+	plan    *policy.TypedFallbackQueryPlan
+	witness *CurrentFallbackInputV1
+}
+
+// An unchanged target can require a different search after a planner change.
+func (scope currentSearchScope) validate(captures []IncomingGroupingCapture) error {
 	members := MatchingMembersFromCaptures(captures)
 	tags, err := MatchingCapturedTagSets(members)
 	if err != nil {
-		return fmt.Errorf("project current fallback search tags: %w", err)
+		return fmt.Errorf("project current search tags: %w", err)
 	}
-	live, artistBearing := policy.PlanIdentifiedQueries(tags, members)
-	if artistBearing || live.SchemaVersion != plan.SchemaVersion || !slices.Equal(live.Stages, plan.Stages) {
-		return ErrCurrentFallbackScopeChanged
+	live, artist := policy.PlanIdentifiedQueries(tags, members)
+	switch {
+	case scope.plan != nil:
+		if artist || live.SchemaVersion != scope.plan.SchemaVersion || !slices.Equal(live.Stages, scope.plan.Stages) {
+			return ErrCurrentFallbackScopeChanged
+		}
+	case scope.witness != nil:
+		digest, err := digestCurrentArtistValues(fallbackPlanDomain, live)
+		if err != nil {
+			return err
+		}
+		if artist || digest != scope.witness.PlanSHA256 {
+			return ErrCurrentFallbackScopeChanged
+		}
+	default:
+		// Check late identification on every observation, including duplicates.
+		for _, capture := range captures {
+			if len(capture.Identification.Recordings)+len(capture.Identification.Releases) != 0 {
+				return errArtistIdentificationChanged
+			}
+		}
+		for _, stage := range live.Stages {
+			if stage.Kind == "recording_id" {
+				return errArtistIdentificationChanged
+			}
+		}
 	}
 	return nil
 }

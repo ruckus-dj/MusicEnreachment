@@ -240,7 +240,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 			intent.FallbackProviderSource.ProviderID != source.ProviderID || intent.FallbackProviderSource.Endpoint != source.Endpoint {
 			return ErrCurrentFallbackScopeChanged
 		}
-		if err := validateCurrentFallbackPlan(target.Captures, plan); err != nil {
+		if err := (currentSearchScope{plan: &plan}).validate(target.Captures); err != nil {
 			return err
 		}
 		selection, err := route.selection(plan)

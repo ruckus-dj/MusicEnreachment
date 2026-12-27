@@ -1247,6 +1247,35 @@ type acceptedProviderSourceChanges struct {
 	CreditsReleaseKeys map[string]struct{}
 }
 
+func providerEvidenceForMerge(current []byte, entity ProviderSourceEntity, order int64) (map[string]catalogdb.FieldEvidence, error) {
+	stored := make(map[string]catalogdb.FieldEvidence)
+	if entity.Kind != "recording" {
+		err := json.Unmarshal(current, &stored)
+		return stored, err
+	}
+	// A fresh recording replaces both proof markers. Decode only the fields
+	// that still compete on authority, even when an old marker is malformed.
+	var previous map[string]json.RawMessage
+	if err := json.Unmarshal(current, &previous); err != nil {
+		return nil, err
+	}
+	for _, key := range []string{DirectRecordingLookupEvidence, RecordingBrowseEvidence} {
+		delete(previous, key)
+		if marker, ok := entity.FieldEvidence[key]; ok {
+			marker.FetchOrder = order
+			stored[key] = marker
+		}
+	}
+	for key, raw := range previous {
+		var field catalogdb.FieldEvidence
+		if err := json.Unmarshal(raw, &field); err != nil {
+			return nil, err
+		}
+		stored[key] = field
+	}
+	return stored, nil
+}
+
 func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, graph ProviderGraph, cards *musicBrainzGraphCapture) (acceptedProviderSourceChanges, error) {
 	var wakes providerLibraryChanges
 	accepted := acceptedProviderSourceChanges{
@@ -1303,22 +1332,12 @@ func applyProviderSourceGraph(ctx context.Context, tx bun.Tx, ticket ProviderRef
 			continue
 		}
 		storedFields := map[string]json.RawMessage{}
-		storedEvidence := map[string]catalogdb.FieldEvidence{}
 		if err := json.Unmarshal([]byte(currentFields), &storedFields); err != nil {
 			return acceptedProviderSourceChanges{}, err
 		}
-		if err := json.Unmarshal([]byte(currentEvidence), &storedEvidence); err != nil {
+		storedEvidence, err := providerEvidenceForMerge([]byte(currentEvidence), entity, ticket.FetchOrder)
+		if err != nil {
 			return acceptedProviderSourceChanges{}, err
-		}
-		if entity.Kind == "recording" {
-			delete(storedEvidence, DirectRecordingLookupEvidence)
-			delete(storedEvidence, RecordingBrowseEvidence)
-			for _, key := range []string{DirectRecordingLookupEvidence, RecordingBrowseEvidence} {
-				if marker, ok := entity.FieldEvidence[key]; ok {
-					marker.FetchOrder = ticket.FetchOrder
-					storedEvidence[key] = marker
-				}
-			}
 		}
 		incomingFields := map[string]json.RawMessage{}
 		if err := json.Unmarshal(json.RawMessage(fields), &incomingFields); err != nil {
