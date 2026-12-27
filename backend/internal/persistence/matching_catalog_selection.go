@@ -229,15 +229,9 @@ func (repository *IncomingMatchCandidateRepository) lockCatalogSelection(ctx con
 }
 
 func (candidates *IncomingMatchCandidateRepository) applySelectedLocal(ctx context.Context, tx bun.Tx, groupID uuid.UUID, generation automaticLocalFallbackGeneration, local LocalCatalogResult) error {
-	intent, err := local.LocalIntent(groupID)
+	commit, err := local.LocalFallbackCommit(groupID, generation.RequestedGeneration)
 	if err != nil {
 		return err
-	}
-	commit := AutomaticLocalFallbackCommit{
-		GroupID: groupID, ObservedRequestGeneration: generation.RequestedGeneration,
-		ProviderReleaseID: intent.ProviderReleaseID, Assignments: intent.Assignments,
-		LayoutTarget: local.LayoutTarget, HeaderDigest: local.HeaderDigest,
-		ReleaseIDs: local.ReleaseIDs, LayoutDigest: local.LayoutDigest,
 	}
 	if local.OutageRunID != nil && local.Changes != nil && local.Changes.settled {
 		commit.OutageRunID = *local.OutageRunID

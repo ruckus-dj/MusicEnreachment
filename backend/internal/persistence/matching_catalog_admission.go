@@ -80,3 +80,21 @@ func (result LocalCatalogResult) LocalIntent(groupID uuid.UUID) (MatchingLocalIn
 	}
 	return intent, nil
 }
+
+// LocalFallbackCommit leaves change tracking and outage authority to the caller.
+func (result LocalCatalogResult) LocalFallbackCommit(groupID uuid.UUID, requestedGeneration int64) (AutomaticLocalFallbackCommit, error) {
+	intent, err := result.LocalIntent(groupID)
+	if err != nil {
+		return AutomaticLocalFallbackCommit{}, err
+	}
+	return AutomaticLocalFallbackCommit{
+		GroupID:                   groupID,
+		ObservedRequestGeneration: requestedGeneration,
+		ProviderReleaseID:         intent.ProviderReleaseID,
+		Assignments:               intent.Assignments,
+		LayoutTarget:              result.LayoutTarget,
+		HeaderDigest:              result.HeaderDigest,
+		ReleaseIDs:                result.ReleaseIDs,
+		LayoutDigest:              result.LayoutDigest,
+	}, nil
+}

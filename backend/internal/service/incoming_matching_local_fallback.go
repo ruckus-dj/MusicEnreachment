@@ -42,22 +42,13 @@ func (service *IncomingMatchingReconciliation) WithLocalFallback(repository inco
 // A proved terminal outage also needs the durable source hold for M18.
 func (service *IncomingMatchingReconciliation) settleLocalSearch(ctx context.Context, groupID uuid.UUID, requestedGeneration int64, outageRunID uuid.UUID, local persistence.LocalCatalogResult, state MatchingGroupDecision) error {
 	if state == MatchingDecisionSelected {
-		intent, err := local.LocalIntent(groupID)
+		commit, err := local.LocalFallbackCommit(groupID, requestedGeneration)
 		if err != nil {
 			return err
 		}
-		_, err = service.localFallback.ApplyAutomaticLocalFallback(ctx, persistence.AutomaticLocalFallbackCommit{
-			GroupID:                   groupID,
-			OutageRunID:               outageRunID,
-			Changes:                   local.Changes,
-			ObservedRequestGeneration: requestedGeneration,
-			ProviderReleaseID:         intent.ProviderReleaseID,
-			Assignments:               intent.Assignments,
-			LayoutTarget:              local.LayoutTarget,
-			HeaderDigest:              local.HeaderDigest,
-			ReleaseIDs:                local.ReleaseIDs,
-			LayoutDigest:              local.LayoutDigest,
-		})
+		commit.OutageRunID = outageRunID
+		commit.Changes = local.Changes
+		_, err = service.localFallback.ApplyAutomaticLocalFallback(ctx, commit)
 		if err == nil {
 			return nil
 		}
