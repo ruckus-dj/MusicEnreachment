@@ -327,6 +327,7 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		input.CurrentLocalAssignments = append(input.CurrentLocalAssignments,
 			MatchingLayoutAssignment{FileMemberID: third, ProviderTrackID: localThird})
 		split := &input.MusicBrainz.Layouts[11]
+		split.ProviderKey = "10000000-0000-4000-8000-000000000001"
 		split.Fields = json.RawMessage(`{"release-group":{"primary-type":"Album"}}`)
 		input.MusicBrainz.Layouts = []catalogdb.MatchingRelease{*split}
 		input.MusicBrainz.Shortlist = []string{split.ProviderKey}
@@ -339,22 +340,67 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		if err != nil || result.Status != MatchingLayoutRecheckMusicBrainz || len(result.MusicBrainz.Assignments) != 2 {
 			t.Fatalf("a partial candidate must reach locked coverage validation: %+v, %v", result, err)
 		}
-		repo := &localContinuationRepository{target: persistence.MatchingLocalRecheckTarget{
-			Published: true, MusicBrainzPreferred: true, Local: input.CurrentLocal, Captures: input.Captures,
+		// Album-first and Artist share the locked transfer. Exercise the
+		// fallback handoff before CURRENT with the same three Local pairs.
+		fallback := input.MusicBrainz
+		fallback.Recovery = nil
+		files, err := MatchingLayoutRetrievalMembers(input.Captures)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queries, err := mbcatalog.AlbumPlan(files)
+		if err != nil || len(queries.Stages) == 0 {
+			t.Fatalf("fallback plan: %+v, %v", queries, err)
+		}
+		for i, query := range queries.Stages {
+			_, key, _ := mbcatalog.StageKey(query)
+			fallback.AlbumFirst = append(fallback.AlbumFirst, mbcatalog.AlbumReceipt{Key: key, Digest: fmt.Sprintf("%064x", i+1)})
+		}
+		fallback.AlbumFirst[0].ReleaseIDs = fallback.Shortlist
+		if err := mbcatalog.ValidateAlbumTarget(files, fallback.AlbumFirst); err != nil {
+			t.Fatal(err)
+		}
+		evidence := mbcatalog.AlbumEvidence(fallback.AlbumFirst)
+		evidence.ProviderSourceID, evidence.ConfigurationIdentity = scope.ProviderSourceID, scope.ConfigurationIdentity
+		fallback.Evidence = []persistence.MatchingProviderLayoutEvidence{evidence}
+		fallback.CacheKeys = evidence.HydrationKeys
+		fallback.CanonicalDependencies, fallback.CanonicalScoringDependencies = deps, deps
+		if err := mbcatalog.ValidateAlbumContinuation(matchingLocalRecheckRetrievalResult(fallback)); err != nil {
+			t.Fatal(err)
+		}
+		target := persistence.MatchingLocalRecheckTarget{
+			ID: uuid.New(), MusicBrainzPreferred: true, Local: input.CurrentLocal, Captures: input.Captures,
 			Assignments: input.CurrentLocalAssignments, Threshold: input.Threshold,
-		}}
+		}
+		for _, conflict := range []error{persistence.ErrIncomingMatchConflict, persistence.ErrMatchingManualProtection} {
+			blocked := &localContinuationRepository{target: target, applyErr: conflict}
+			if err := NewMatchingLocalRecheckService(blocked, nil).settle(t.Context(), &target, fallback); err != nil ||
+				!blocked.postponed || blocked.retained || blocked.applied == nil {
+				t.Fatalf("expected postponement on %v: %+v, %v", conflict, blocked, err)
+			}
+		}
+		retry := &localContinuationRepository{target: target, epoch: uuid.New()}
+		if err := NewMatchingLocalRecheckService(retry, nil).settle(t.Context(), &target, fallback); err != nil ||
+			retry.postponed || retry.retained || retry.applied == nil || retry.appliedEpoch != retry.epoch ||
+			retry.applied.ProviderReleaseID == nil || *retry.applied.ProviderReleaseID != split.ID ||
+			!slices.Equal(retry.applied.Assignments, result.MusicBrainz.Assignments) {
+			t.Fatalf("fallback must submit only the two MB pairs after release: %+v, %v", retry, err)
+		}
+
+		target.Published = true
+		repo := &localContinuationRepository{target: target, applyErr: persistence.ErrMatchingAlbumReview}
 		input.MusicBrainz.Evidence = []persistence.MatchingProviderLayoutEvidence{{ProviderSourceID: uuid.New()}}
 		service := NewMatchingLocalRecheckService(repo, nil)
 		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil {
 			t.Fatal(err)
 		}
-		if !repo.applied || repo.candidate == nil || *repo.candidate.ProviderReleaseID != split.ID ||
+		if repo.applied == nil || repo.candidate == nil || *repo.candidate.ProviderReleaseID != split.ID ||
 			!slices.Equal(repo.candidate.Assignments, result.MusicBrainz.Assignments) {
 			t.Fatalf("lost partial review candidate: %+v", repo.candidate)
 		}
 		addEdition("tied-partial", "One", "Two")
-		repo.applied, repo.retained, repo.candidate = false, false, nil
-		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil || !repo.applied || !repo.retained || repo.candidate != nil {
+		repo.applied, repo.retained, repo.candidate = nil, false, nil
+		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil || repo.applied == nil || !repo.retained || repo.candidate != nil {
 			t.Fatalf("tied partial recovery must retain without a review binding: %+v, %v", repo.candidate, err)
 		}
 	})
@@ -362,21 +408,25 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 
 type localContinuationRepository struct {
 	matchingLocalRecheckRepository
-	target    persistence.MatchingLocalRecheckTarget
-	handoff   persistence.MatchingLocalRecheckHandoff
-	applied   bool
-	postponed bool
-	retained  bool
-	candidate *persistence.MatchingLayoutDecision
+	target       persistence.MatchingLocalRecheckTarget
+	handoff      persistence.MatchingLocalRecheckHandoff
+	epoch        uuid.UUID
+	appliedEpoch uuid.UUID
+	applyErr     error
+	applied      *persistence.MatchingLayoutDecision
+	postponed    bool
+	retained     bool
+	candidate    *persistence.MatchingLayoutDecision
 }
 
 func (repo *localContinuationRepository) ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) (persistence.MatchingLocalRecheckPublicationPreflight, error) {
-	return persistence.MatchingLocalRecheckPublicationPreflight{}, nil
+	return persistence.MatchingLocalRecheckPublicationPreflight{Observation: persistence.MatchingRecheckObservation{Epoch: repo.epoch}}, nil
 }
 
-func (repo *localContinuationRepository) ApplyMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence, persistence.MatchingLayoutDecision, persistence.MatchingRecheckPublicationPlan, persistence.RiverInserter) error {
-	repo.applied = true
-	return persistence.ErrMatchingAlbumReview
+func (repo *localContinuationRepository) ApplyMatchingLocalRecheck(_ context.Context, _ persistence.MatchingLocalRecheckTarget, _ []persistence.MatchingProviderLayoutEvidence, decision persistence.MatchingLayoutDecision, plan persistence.MatchingRecheckPublicationPlan, _ persistence.RiverInserter) error {
+	repo.applied = &decision
+	repo.appliedEpoch = plan.Observation.Epoch
+	return repo.applyErr
 }
 
 func (repo *localContinuationRepository) RetainMatchingLocalAssignment(_ context.Context, expected persistence.MatchingLocalRecheckTarget, evidence []persistence.MatchingProviderLayoutEvidence, _ string) error {

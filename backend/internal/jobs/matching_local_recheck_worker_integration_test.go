@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -265,7 +266,8 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		thirdWork = addLocalFallbackRemainder(t, ctx, fixture, "3")
 	}
 	if scenario == "without CURRENT" && mode == localRecheckProviderHealthy {
-		freeWork = addLocalFallbackRemainder(t, ctx, fixture, "99")
+		secondWork = addLocalFallbackRemainder(t, ctx, fixture, "2")
+		freeWork = addLocalFallbackRemainder(t, ctx, fixture, "3")
 	}
 	stopRiverClient(t, fixture.client)
 	if scenario != "same position" && scenario != "manual decision before apply" {
@@ -378,6 +380,9 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	db := fixture.database
 	// Local is eligible, but the exact MusicBrainz track title scores higher.
 	titles := []string{"Fixture Tracks"}
+	if freeWork != uuid.Nil {
+		titles = append(titles, "ZZZZ")
+	}
 	if partial {
 		titles = []string{"Fixture Track", "ZZZZ", "Unmatched finale"}
 	}
@@ -685,12 +690,22 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
 			t.Fatal(err)
 		}
+		wantPositions := 1
+		if secondWork != uuid.Nil {
+			wantPositions++
+		}
 		if album.ApplyOperationID != localApplyID || album.ReleaseID != localReleaseID || album.OutputEpoch != epoch ||
-			len(album.Scope) != 1 || album.Scope[0].PositionID != position ||
-			album.Scope[0].ProviderTrackID != providerTrackID ||
-			!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
-			t.Fatalf("Local automatic album request=%+v; want apply=%s release=%s epoch=%s position=%s provider_track=%s works=[%s]",
-				album, localApplyID, localReleaseID, epoch, position, providerTrackID, fixture.work.ID)
+			len(album.Scope) != wantPositions || !slices.Equal(album.PositionWorkIDs(position), []uuid.UUID{fixture.work.ID}) {
+			t.Fatalf("unexpected Local grant for apply %s release %s epoch %s: %+v", localApplyID, localReleaseID, epoch, album)
+		}
+		for _, item := range album.Scope {
+			if item.PositionID == position {
+				if item.ProviderTrackID != providerTrackID {
+					t.Fatalf("Local track = %s, want %s", item.ProviderTrackID, providerTrackID)
+				}
+			} else if !slices.Equal(item.WorkIDs, []uuid.UUID{secondWork}) {
+				t.Fatalf("missing second Local assignment %s: %+v", secondWork, item)
+			}
 		}
 		snapshot, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, localReleaseID, position)
 		if err != nil || snapshot == nil || len(snapshot.Sources) != 1 {
@@ -737,24 +752,20 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 				t.Fatalf("library release accepted as a Local catalog edition: %v", err)
 			}
 			var assignedOnly bool
-			if err := db.NewRaw(`SELECT jsonb_array_length(r.incumbent_snapshot->'sources')=1
-				AND (r.incumbent_snapshot->'sources'->0->>'work_id')::uuid=?
-				AND (SELECT count(*) FROM matching_local_recheck_source WHERE recheck_id=r.id)=1
-				AND EXISTS(SELECT FROM matching_local_recheck_source WHERE recheck_id=r.id AND work_id=?)
-				AND jsonb_array_length(album.local_layout->'sources')=1
-				AND (album.local_layout->'sources'->0->>'work_id')::uuid=?
+			if err := db.NewRaw(`SELECT jsonb_array_length(r.incumbent_snapshot->'sources')=2
+				AND jsonb_array_length(album.local_layout->'sources')=2
+				AND (SELECT count(*) FROM matching_local_recheck_source WHERE recheck_id=r.id)=2
+				AND (SELECT count(DISTINCT h.work_id)=2 FROM matching_local_recheck_source h
+					JOIN LATERAL jsonb_array_elements(r.incumbent_snapshot->'sources') s ON s->>'work_id'=h.work_id::text
+					JOIN LATERAL jsonb_array_elements(album.local_layout->'sources') a ON a->>'work_id'=h.work_id::text
+					WHERE h.recheck_id=r.id AND h.work_id IN (?,?))
 				FROM matching_local_recheck r JOIN publication_automatic_album album ON album.apply_operation_id=r.local_apply_operation_id
-				WHERE r.id=?`, fixture.work.ID, fixture.work.ID, fixture.work.ID, recheckID).Scan(ctx, &assignedOnly); err != nil || !assignedOnly {
+				WHERE r.id=?`, fixture.work.ID, secondWork, recheckID).Scan(ctx, &assignedOnly); err != nil || !assignedOnly {
 				t.Fatalf("Local replay must retain only the assigned work in the snapshot, hold and album: %v", err)
 			}
 		}
 		replayedAlbum, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
-		if err != nil || replayedAlbum == nil ||
-			replayedAlbum.ApplyOperationID != album.ApplyOperationID || replayedAlbum.ReleaseID != album.ReleaseID ||
-			replayedAlbum.OutputEpoch != album.OutputEpoch || len(replayedAlbum.Scope) != 1 ||
-			replayedAlbum.Scope[0].PositionID != album.Scope[0].PositionID ||
-			replayedAlbum.Scope[0].ProviderTrackID != album.Scope[0].ProviderTrackID ||
-			!slices.Equal(replayedAlbum.Scope[0].WorkIDs, album.Scope[0].WorkIDs) {
+		if err != nil || !reflect.DeepEqual(replayedAlbum, album) {
 			t.Fatalf("exact outage replay changed its automatic album request: %+v, %v", replayedAlbum, err)
 		}
 		var replayedAlbumRows, replayedAlbumWakes int
@@ -776,7 +787,10 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			Scan(ctx, &associations); err != nil || associations != 1 {
 			t.Fatalf("exact outage replay changed source associations: count=%d, err=%v", associations, err)
 		}
-		verifyLocalAlbumCanAdmitDuringOutage(t, ctx, fixture, client, automaticAlbumWakeID, *album, artistMBID)
+		// Redelivery retains the single-position fixture for the admission probes.
+		if mode == localRecheckProviderRedelivery {
+			verifyLocalAlbumCanAdmitDuringOutage(t, ctx, fixture, client, automaticAlbumWakeID, *album, artistMBID)
+		}
 	} else {
 		// The same Local apply with the setting off must leave no grant.
 		var albumRows, attributedRows int
@@ -1034,10 +1048,28 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	} else if scenario == "without CURRENT" {
 		delivery := scheduledAutomaticAlbumDelivery(t, ctx, db, localApplyID)
 		album, err := fixture.setup.ReadPublicationAutoAlbumDelivery(ctx, localApplyID, delivery)
-		if err != nil || album == nil || len(album.Scope) != 1 || album.ConfirmationID != uuid.Nil ||
+		if err != nil || album == nil || album.ApplyOperationID != localApplyID || delivery == localDelivery ||
+			len(album.Scope) != 1 || album.ConfirmationID != uuid.Nil ||
 			album.Scope[0].ProviderEdition == nil || album.Scope[0].ProviderTrackID == providerTrackID ||
 			!slices.Equal(album.Scope[0].WorkIDs, []uuid.UUID{fixture.work.ID}) {
 			t.Fatalf("recovered MusicBrainz grant = %+v, %v", album, err)
+		}
+		activity, err := persistence.ReadIncomingMembershipActivity(ctx, db, fallback.commit.GroupID)
+		if err != nil || !activity.ReviewOnly || len(activity.ActiveReady) != 2 || len(activity.ActiveLocations) != 2 {
+			t.Fatalf("expected both unmatched files for review: %+v, %v", activity, err)
+		}
+		// ReviewOnly alone would also be true if only the original free file were reserved.
+		var reserved int
+		if err := db.NewRaw(`SELECT count(DISTINCT l.work_id) FROM incoming_group_location_execution l
+			JOIN incoming_matching_generation g ON g.group_id=l.group_id AND l.variant_id=ANY(g.review_member_ids)
+			WHERE l.group_id=? AND l.work_id IN (?,?)`, fallback.commit.GroupID, secondWork, freeWork).
+			Scan(ctx, &reserved); err != nil || reserved != 2 {
+			t.Fatalf("reserved review files=%d, want both: %v", reserved, err)
+		}
+		for _, work := range []uuid.UUID{secondWork, freeWork} {
+			if activity.ActiveLocations[0].WorkID != work && activity.ActiveLocations[1].WorkID != work {
+				t.Fatalf("missing review work %s: %+v", work, activity)
+			}
 		}
 		pos := album.Scope[0].PositionID
 		first, err := fixture.setup.ReadLibraryFirstPublicationContext(ctx, album.ReleaseID, pos)
@@ -1118,7 +1150,7 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 		}
 		// An unresolved first attempt on the omitted position must protect
 		// both CURRENTs, the Local grant and the complete source veto.
-		attempt := uuid.New()
+		attempt, candidate := uuid.New(), uuid.New()
 		if _, err := repo.db.ExecContext(ctx, `WITH op AS (
 			INSERT INTO operation(id,kind,state,stage,input_snapshot)
 			VALUES (?,'publish_track_v1','queued','queued',jsonb_build_object(
@@ -1126,7 +1158,7 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 			RETURNING id,input_snapshot)
 			INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
 			SELECT id,(input_snapshot->>'position_id')::uuid,(input_snapshot->>'output_epoch')::uuid,
-				?,'audio','queued','{}','{}' FROM op`, attempt, repo.unpublished, plan.Observation.Epoch, uuid.New()); err != nil {
+				?,'audio','queued','{}','{}' FROM op`, attempt, repo.unpublished, plan.Observation.Epoch, candidate); err != nil {
 			return err
 		}
 		if err := apply(decision); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
@@ -1141,8 +1173,41 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 			attempt, repo.unpublished, target.ID).Scan(ctx, &preserved); err != nil || !preserved {
 			return fmt.Errorf("busy recovery changed Local state: %v", err)
 		}
-		if _, err := repo.db.ExecContext(ctx, `DELETE FROM track_publication_attempt WHERE operation_id=?`, attempt); err != nil {
+		// Model the committed slot change only. The album was already published,
+		// so checking Published alone cannot detect this third CURRENT.
+		var generation uuid.UUID
+		if err := repo.db.NewRaw(`WITH freed AS (
+			DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING position_id,epoch,candidate_generation)
+			INSERT INTO track_publication(position_id,epoch,generation,relative_path,ownership,actual_audio,
+				actual_metadata,actual_assets,quality_policy_version,validated_at,source_sha256,source_probe_result_id)
+			SELECT f.position_id,f.epoch,f.candidate_generation,'third.flac','{}','{}','{}','{}',1,now(),p.source_sha256,p.id
+			FROM freed f JOIN release_track r ON r.id=f.position_id JOIN track_source s ON s.track_id=r.track_id
+			JOIN matching_local_recheck_source h ON h.recheck_id=? AND h.media_variant_id=s.media_variant_id
+			JOIN source_analysis_step step ON step.work_id=h.work_id AND step.step='probe'
+			JOIN media_probe_result p ON p.id=step.success_probe_result_id RETURNING generation`,
+			attempt, target.ID).Scan(ctx, &generation); err != nil || generation != candidate {
+			return fmt.Errorf("publish third CURRENT: %s, %v", generation, err)
+		}
+		if err := apply(decision); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			return fmt.Errorf("stale plan after third CURRENT: %v", err)
+		}
+		// Restore coverage and isolate a manual choice made after preflight.
+		var revision uuid.UUID
+		if err := repo.db.NewRaw(`WITH restored AS (
+			DELETE FROM track_publication WHERE position_id=? AND generation=? RETURNING position_id)
+			UPDATE position_source_authority SET mode='manual' WHERE position_id=? AND mode='automatic'
+			AND EXISTS (SELECT FROM restored) RETURNING revision`, repo.unpublished, candidate, repo.position).Scan(ctx, &revision); err != nil {
 			return err
+		}
+		if err := apply(decision); !errors.Is(err, persistence.ErrMatchingAlbumReview) {
+			return fmt.Errorf("manual source after slot release: %v", err)
+		}
+		if err := repo.db.NewRaw(`UPDATE position_source_authority SET mode='automatic'
+			WHERE position_id=? AND revision=? AND mode='manual'
+			AND NOT EXISTS (SELECT FROM track_publication_attempt)
+			AND NOT EXISTS (SELECT FROM matching_local_recheck_publication WHERE recheck_id=?)
+			RETURNING revision`, repo.position, revision, target.ID).Scan(ctx, &revision); err != nil {
+			return fmt.Errorf("stale recovery changed manual authority or admitted work: %w", err)
 		}
 		return apply(decision)
 	}

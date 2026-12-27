@@ -37,12 +37,12 @@ import (
 type currentArtistAcquisitionScenario struct {
 	wireOnly, notFit, emptyCatalog, independentAnalysis, recoveredRecording, supersededApply bool
 	recordingOutage                                                                          bool
-	lateLocal                                                                                bool
+	lateLocal, autoPublish                                                                   bool
 	headerRetry                                                                              string
 }
 
 func TestMatchingCanonicalArtistAcquisitionDispatchesCurrentCalculationPostgreSQL(t *testing.T) {
-	runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{})
+	runCurrentArtistAcquisition(t, currentArtistAcquisitionScenario{lateLocal: true, autoPublish: true})
 }
 
 func TestMatchingCurrentArtistIgnoresHistoricalRecordingWaveFailurePostgreSQL(t *testing.T) {
@@ -86,7 +86,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	t.Parallel()
 	wireOnly, notFit, emptyCatalog, independentAnalysis := options.wireOnly, options.notFit, options.emptyCatalog, options.independentAnalysis
 	var fixture analysisDispatchFixture
-	if independentAnalysis {
+	if independentAnalysis || options.autoPublish {
 		audio, err := os.ReadFile("../integrations/metadata/testdata/eg.flac")
 		if err != nil {
 			t.Fatal(err)
@@ -301,6 +301,8 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	if independentAnalysis {
 		assertPendingAnalysis = prepareIndependentPendingAnalysis(t, ctx, fixture)
 		assertPendingAnalysis()
+	}
+	if independentAnalysis || options.autoPublish {
 		if err := fixture.settings.Set(ctx, settings.PublicationAutoCompleteAlbumsKey, "true"); err != nil {
 			t.Fatal(err)
 		}
@@ -1346,12 +1348,44 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		apply.ID, group.ID).Scan(ctx, &outcome); err != nil || outcome != wantOutcome {
 		t.Fatalf("current artist automatic apply receipt=%q err=%v; want %s", outcome, err, wantOutcome)
 	}
+	// A replacement grant or River job can leave both counts unchanged.
+	publicationState := func() string {
+		t.Helper()
+		want := 0
+		if options.autoPublish {
+			want = 1
+		}
+		kind := (persistence.PublicationAutoAlbumArgs{}).Kind()
+		var albums, wakes, operations int
+		var state string
+		if err := database.NewRaw(`SELECT
+			(SELECT count(*) FROM publication_automatic_album),
+			(SELECT count(*) FROM river_job WHERE kind=?),
+			(SELECT count(*) FROM operation WHERE kind=?),
+			COALESCE((SELECT jsonb_build_array(a,j)::text FROM publication_automatic_album a
+				JOIN scan_pipeline_album p USING (apply_operation_id)
+				JOIN river_job j ON j.id=p.job_id
+				WHERE a.apply_operation_id=? AND j.kind=? AND j.queue=?
+				AND j.args=jsonb_build_object('apply_operation_id',a.apply_operation_id,'delivery',a.album_delivery)
+				AND jsonb_array_length(a.scope)=1 AND a.scope->0->'work_ids'=jsonb_build_array(?::uuid)), '')`,
+			kind, (publication.TrackArgs{}).Kind(), apply.ID, kind, persistence.PublicationAutoAlbumQueue, fixture.work.ID).
+			Scan(ctx, &albums, &wakes, &operations, &state); err != nil || albums != want || wakes != want ||
+			operations != 0 || options.autoPublish && state == "" {
+			t.Fatalf("first publication after apply %s: albums=%d wakes=%d operations=%d state=%s err=%v", apply.ID, albums, wakes, operations, state, err)
+		}
+		return state
+	}
+	var originalPublication string
 	if options.lateLocal {
+		originalPublication = publicationState()
 		pending, err := inventory.ReadPendingCurrentRequests(ctx)
 		if err != nil || len(pending) != 1 || pending[0].GroupID != group.ID || !pending[0].ResumeLocal {
 			t.Fatalf("missing Local continuation after MB apply: %+v, %v", pending, err)
 		}
 		resumeCatalogs()
+		if got := publicationState(); got != originalPublication {
+			t.Fatalf("late Local changed first publication: %s → %s", originalPublication, got)
+		}
 	}
 	if providerRequests.Load() != beforeApplyRequests {
 		t.Fatalf("manual preview or automatic apply fetched from the provider: %d → %d", beforeApplyRequests, providerRequests.Load())
@@ -1366,9 +1400,8 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			t.Fatalf("obsolete apply materialized %d track sources: %v", links, err)
 		}
 	}
-	if independentAnalysis {
-		assertPendingAnalysis()
-		assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
+	publishMB := func() uuid.UUID {
+		t.Helper()
 		delivery := scheduledAutomaticAlbumDelivery(t, ctx, database, apply.ID)
 		album, err := repository.ReadPublicationAutoAlbumDelivery(ctx, apply.ID, delivery)
 		if err != nil || album == nil {
@@ -1379,6 +1412,12 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		}
 		verifyAutomaticMatchedAlbumWaitsForSavedCover(t, ctx, fixture, repository, client, *album, editionMBID)
 		installIndependentFirstPublication(t, ctx, fixture, client, album.Scope[0].PositionID)
+		return album.Scope[0].PositionID
+	}
+	if independentAnalysis {
+		assertPendingAnalysis()
+		assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
+		publishMB()
 		assertPendingAnalysis()
 		assertOptionalReleaseEnrichmentPending(t, ctx, database, sourceID, editionMBID)
 	}
@@ -1386,6 +1425,9 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		restart := persistence.NewIncomingMatchCandidateRepository(database).WithRiverInserter(client)
 		if err := restart.ResolveCatalogSelection(ctx, group.ID, request.RequestGeneration); err != nil {
 			t.Fatalf("replay completed catalog selection: %v", err)
+		}
+		if options.lateLocal && publicationState() != originalPublication {
+			t.Fatalf("catalog replay changed first publication for %s", apply.ID)
 		}
 		var preserved bool
 		err := database.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_generation g
@@ -1419,6 +1461,12 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		if err != nil || !activity.ReviewOnly || len(activity.ActiveLocations) != 1 || activity.ActiveLocations[0].WorkID != remainder {
 			t.Fatalf("expected only the bonus track for review: %+v, %v", activity, err)
 		}
+	}
+	var publishedPosition uuid.UUID
+	if options.autoPublish {
+		publishedPosition = publishMB()
+	}
+	if independentAnalysis || options.autoPublish {
 		var solePublication bool
 		if err := database.NewRaw(`SELECT EXISTS (SELECT FROM automatic_publication_outcome a
 			JOIN publication_result_receipt r ON r.operation_id=a.publication_operation_id
@@ -1463,6 +1511,44 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			preview.Albums[0].Coverage == nil || *preview.Albums[0].Coverage != (persistence.CatalogPriorityCoverage{Covered: 1, Total: 1}) ||
 			preview.Albums[0].Reason != "change" || providerRequests.Load() != beforeApplyRequests {
 			t.Fatalf("preview must reuse the linked Local edition: %+v, %v", preview, err)
+		}
+		if options.autoPublish {
+			var current string
+			var requested int64
+			if err := database.NewRaw(`SELECT to_jsonb(p)::text, COALESCE(q.requested_generation,0)
+				FROM track_publication p LEFT JOIN publication_reconciliation_request q
+				ON q.position_id=p.position_id AND q.output_epoch=p.epoch WHERE p.position_id=?`,
+				publishedPosition).Scan(ctx, &current, &requested); err != nil {
+				t.Fatal(err)
+			}
+			if result, err := repository.ConfirmCatalogPriorities(ctx, uuid.New(), preview.Token); err != nil || result.Applied != 1 {
+				t.Fatalf("confirm late Local edition: %+v, %v", result, err)
+			}
+			var pending bool
+			if err := database.NewRaw(`SELECT EXISTS (SELECT FROM publication_reconciliation_request q
+				JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
+				JOIN track_publication p ON p.position_id=q.position_id AND p.epoch=q.output_epoch
+				JOIN metadata_edition e ON e.release_id=? AND e.position_id IS NULL
+				WHERE e.admitted AND NOT e.pinned AND e.provider_release_id=?
+				AND p.position_id=? AND to_jsonb(p)=?::jsonb AND q.requested_generation>?
+				AND q.requested_generation>q.reconciled_generation AND d.generation=q.requested_generation
+				AND d.scope='local_album_review' AND d.provider_delta IS NULL)`,
+				preview.Albums[0].ReleaseID, localEdition, publishedPosition, current, requested).Scan(ctx, &pending); err != nil || !pending {
+				t.Fatalf("expected new Local review with unchanged MB CURRENT: %v", err)
+			}
+			first, err := repository.ReadLibraryFirstPublicationContext(ctx, preview.Albums[0].ReleaseID, publishedPosition)
+			if err != nil || first == nil || first.MetadataReleaseID != localEdition {
+				t.Fatalf("expected selected Local edition %s: %v", localEdition, err)
+			}
+			runtime, err := registry.ReadPublicationPlanningSettings(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input, desired, err := persistence.LocalReviewTagInput(first, runtime.PublicationPathTemplate)
+			if err != nil || len(input.Patch) == 0 || !slices.Equal(desired["ALBUM"], []string{"Local Album"}) {
+				t.Fatalf("expected Local review to change the MB album: %v, %v", desired["ALBUM"], err)
+			}
+			return
 		}
 		if err := repository.SetCatalogPolicy(ctx, "local", 20, true); err != nil {
 			t.Fatal(err)
