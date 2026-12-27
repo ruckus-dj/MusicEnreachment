@@ -97,27 +97,7 @@ func installIndependentFirstPublication(t *testing.T, ctx context.Context, fixtu
 	executor := service.NewPublicationExecutor(fixture.setup, fixture.registry,
 		tools.Platform{GOOS: fixture.platform.Platform.GOOS, GOARCH: fixture.platform.Platform.GOARCH},
 		publication.NewCoordinator(), uuid.New(), independentPublicationCommands{}).WithPreparedCandidateInserter(client)
-	worker := NewPublicationWorker(executor, nil)
-	deliver := func(jobID int64, queue string) {
-		t.Helper()
-		var started time.Time
-		if err := fixture.database.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
-			WHERE id=? AND queue=? RETURNING attempted_at`, jobID, queue).Scan(ctx, &started); err != nil {
-			t.Fatal(err)
-		}
-		if err := worker.Work(ctx, &river.Job[publication.TrackArgs]{
-			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: queue, State: rivertype.JobStateRunning, AttemptedAt: &started},
-			Args:   publication.TrackArgs{OperationID: operationID},
-		}); err != nil {
-			t.Fatalf("deliver %s: %v", queue, err)
-		}
-	}
-	deliver(jobID, publication.PreparationQueue)
-	op, err := fixture.setup.GetOperation(ctx, operationID)
-	if err != nil || op == nil || op.RiverJobID == nil || *op.RiverJobID == jobID {
-		t.Fatalf("read install delivery: %+v err=%v", op, err)
-	}
-	deliver(*op.RiverJobID, publication.Queue)
+	deliverIndependentPublication(t, ctx, fixture, executor, operationID, jobID)
 	var relative string
 	if err := fixture.database.NewRaw(`SELECT relative_path FROM track_publication WHERE position_id=?`, position).Scan(ctx, &relative); err != nil {
 		t.Fatalf("read committed CURRENT: %v", err)
@@ -146,4 +126,29 @@ func installIndependentFirstPublication(t *testing.T, ctx context.Context, fixtu
 			t.Fatalf("installed %s=%q, want %q", key, capture.Tags[key], want)
 		}
 	}
+}
+
+func deliverIndependentPublication(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, executor *service.PublicationExecutor, operationID uuid.UUID, jobID int64) {
+	t.Helper()
+	worker := NewPublicationWorker(executor, nil)
+	deliver := func(jobID int64, queue string) {
+		t.Helper()
+		var started time.Time
+		if err := fixture.database.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+			WHERE id=? AND queue=? RETURNING attempted_at`, jobID, queue).Scan(ctx, &started); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Work(ctx, &river.Job[publication.TrackArgs]{
+			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: queue, State: rivertype.JobStateRunning, AttemptedAt: &started},
+			Args:   publication.TrackArgs{OperationID: operationID},
+		}); err != nil {
+			t.Fatalf("deliver %s: %v", queue, err)
+		}
+	}
+	deliver(jobID, publication.PreparationQueue)
+	op, err := fixture.setup.GetOperation(ctx, operationID)
+	if err != nil || op == nil || op.RiverJobID == nil || *op.RiverJobID == jobID {
+		t.Fatalf("read install delivery: %+v err=%v", op, err)
+	}
+	deliver(*op.RiverJobID, publication.Queue)
 }

@@ -618,15 +618,35 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 		t.Fatal("unproven projection changed the album")
 	}
 	exec(`ROLLBACK TO SAVEPOINT missing_projection`)
-	for _, blocked := range []bool{true, false} {
+	for _, scenario := range []string{"occupied", "recording override", "target recording override", "conflicting release ID", "allowed"} {
+		blocked := scenario != "allowed"
+		targetBound := scenario == "target recording override"
 		want, pos := g, 0
 		if blocked {
+			exec(`SAVEPOINT protected_move`)
+			want, pos = old, 1
+		}
+		switch scenario {
+		case "recording override", "target recording override":
+			owner := local
+			if targetBound {
+				owner = uuid.New()
+				exec(`INSERT INTO local_recording(id,title) VALUES (?,'Existing target')`, owner)
+				exec(testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic','matching')`), provider, g.Recordings[0].ID, owner)
+				must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
+			}
+			exec(`UPDATE local_recording SET metadata=jsonb_set(metadata,'{local_metadata}',
+				'{"version":1,"scope":"recording","desired":{"genre":{"state":"explicit_empty","authority":"manual","provenance":{"kind":"manual"}}}}'::jsonb),
+				metadata_revision=metadata_revision+1 WHERE id=?`, owner)
+		case "conflicting release ID":
+			exec(`UPDATE local_release SET metadata=jsonb_set(metadata,'{local_metadata}',?::jsonb),
+				metadata_revision=metadata_revision+1 WHERE id=?`,
+				`{"version":1,"scope":"release","desired":{"release_mbid":{"state":"value","value":"`+f.releaseKey+`","authority":"manual","provenance":{"kind":"manual"}}}}`, f.release)
+		case "occupied":
 			// Renumbering discovers this occupant after changing recording and track.
-			exec(`SAVEPOINT occupied`)
 			exec(`WITH extra AS (INSERT INTO local_track(id,title) VALUES (?,'Occupied') RETURNING id)
 				INSERT INTO release_track(release_id,track_id,position) SELECT ?,id,0 FROM extra`, uuid.New(), f.release)
 			must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
-			want, pos = old, 1
 		}
 		must(replacePublishedEdition(ctx, tx, f.release, album, g.Releases[0].ID, pairs))
 		var bindings, unchanged, work, review bool
@@ -650,13 +670,13 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 			LEFT JOIN publication_reconciliation_request q ON q.position_id=r.id AND q.output_epoch=p.epoch
 			LEFT JOIN publication_reconciliation_dirty_scope d ON d.position_id=r.id AND d.output_epoch=p.epoch AND d.scope=?
 			WHERE r.id=? AND l.id=?`, local, blocked, want.Recordings[0].ID, pos, want.Tracks[0].ID, want.Releases[0].ID,
-			g.Recordings[0].ID, !blocked, current, blocked, generation, generation, key, g.Tracks[0].ID.String(), blocked,
+			g.Recordings[0].ID, targetBound || !blocked, current, blocked, generation, generation, key, g.Tracks[0].ID.String(), blocked,
 			provider, epoch, musicbrainzMetadataReconciliationScope, f.position, f.release).Scan(ctx, &bindings, &unchanged, &work, &review))
 		if !bindings || !unchanged || !work || !review {
-			t.Fatalf("blocked=%v: bindings=%v CURRENT=%v reconciliation=%v review=%v", blocked, bindings, unchanged, work, review)
+			t.Fatalf("%s: bindings=%v CURRENT=%v reconciliation=%v review=%v", scenario, bindings, unchanged, work, review)
 		}
 		if blocked {
-			exec(`ROLLBACK TO SAVEPOINT occupied`)
+			exec(`ROLLBACK TO SAVEPOINT protected_move`)
 		}
 	}
 	// With the disc already correct the remaining tag changes must not move the file.

@@ -1421,6 +1421,10 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			AND (SELECT count(*)=1 FROM track_publication)`, apply.ID, (publication.TrackArgs{}).Kind()).Scan(ctx, &solePublication); err != nil || !solePublication {
 			t.Fatalf("expected a single MB publication after replay: %v", err)
 		}
+		t.Run("published edition restart between positions", func(t *testing.T) {
+			checkPublishedEditionRestart(t, ctx, fixture, client, key, editionMBID, recordingID)
+		})
+		assertPendingAnalysis()
 	}
 }
 

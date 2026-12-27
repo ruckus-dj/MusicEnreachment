@@ -3,20 +3,25 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
 type publishedPositionMove struct {
 	PositionID, LocalTrackID, OldTrackID uuid.UUID
 	OldRecordingID, RecordingID          uuid.UUID
+	OldMetadata                          json.RawMessage
 	RecordingKey, RecordingTitle         string
 	Medium, Position                     int
 }
@@ -24,8 +29,8 @@ type publishedPositionMove struct {
 // The caller holds CURRENT and album authority in a serializable transaction.
 // Roll back the entire savepoint before recording a review, even on a late
 // binding collision. Serialization failures must reach the delivery retry.
-func movePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, album PublishedAlbum, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID) error {
-	err := applyPublishedEditionMove(ctx, tx, releaseID, album, target, tracks)
+func movePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, album PublishedAlbum, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID, blocked *[]uuid.UUID) error {
+	err := applyPublishedEditionMove(ctx, tx, releaseID, album, target, tracks, blocked)
 	if err == nil || isMatchingWriteContention(err) {
 		return err
 	}
@@ -36,7 +41,7 @@ func movePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, a
 	return err
 }
 
-func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, album PublishedAlbum, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID) error {
+func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, album PublishedAlbum, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID, blocked *[]uuid.UUID) error {
 	source := album.Snapshot.Source
 	providerID := source.ProviderID
 	var old uuid.UUID
@@ -84,10 +89,11 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 	}
 	var moves []publishedPositionMove
 	err = tx.NewRaw(`SELECT p.id AS position_id,p.track_id AS local_track_id,b.provider_track_id AS old_track_id,
-			p.medium,p.position,p.recording_id AS old_recording_id,s.recording_id,r.provider_key AS recording_key,r.title AS recording_title
+			prior.metadata AS old_metadata,p.medium,p.position,p.recording_id AS old_recording_id,s.recording_id,r.provider_key AS recording_key,r.title AS recording_title
 		FROM unnest(ARRAY[?]::uuid[],ARRAY[?]::uuid[]) AS assignment(position_id,track_id)
 		JOIN release_track p ON p.id=assignment.position_id
 		JOIN local_track owner ON owner.id=p.track_id
+		JOIN local_recording prior ON prior.id=p.recording_id
 		JOIN provider_local_track b ON b.local_track_id=p.track_id AND b.provider_id=? AND b.binding_release_id=?
 		JOIN provider_local_recording c ON c.local_recording_id=p.recording_id AND c.provider_id=b.provider_id
 		JOIN provider_source_release_track s ON s.provider_source_id=? AND s.provider_id=b.provider_id
@@ -196,11 +202,105 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 		if pending || projection == nil || projection.Release.ID != target || projection.Position.ID != targets[i] || !projection.RecordingBound {
 			return ErrMatchingCanonicalGraphUnavailable
 		}
+		safe, err := preservesPublishedMetadata(ctx, tx, moves[i], projection)
+		if err != nil {
+			return err
+		}
+		if !safe {
+			*blocked = append(*blocked, position)
+		}
+	}
+	if len(*blocked) != 0 {
+		return ErrMatchingAlbumReview
 	}
 	if err := notifyProviderLocalBindings(ctx, tx, "release", releaseID); err != nil {
 		return err
 	}
 	return bindings.request(ctx, tx, positions)
+}
+
+// Release, position and track retain their owners. A different recording
+// must neither discard an override nor introduce another owner's decision.
+func preservesPublishedMetadata(ctx context.Context, tx bun.Tx, move publishedPositionMove, projection *PublicationProviderTagContext) (bool, error) {
+	if projection.RecordingOwner.ID == uuid.Nil {
+		return false, nil
+	}
+	if move.OldRecordingID != projection.RecordingOwner.ID {
+		previous := publicationTagOwner(move.OldRecordingID, move.OldMetadata, 0, "", nil)
+		for _, owner := range []PublicationProviderTagOwner{previous, projection.RecordingOwner} {
+			manual, err := matchingRecheckManualAuthority(librarymetadata.ScopeRecording, owner)
+			if err != nil {
+				return false, err
+			}
+			if len(manual.Desired) != 0 || len(manual.Override) != 0 {
+				return false, nil
+			}
+		}
+	}
+	// Genre is resolved by scope in the provider projection. Other protected
+	// tags are retained from CURRENT, which must already reflect the override.
+	protection, err := BuildPublicationProviderTagProtection(projection)
+	if err != nil || len(protection.Keys) == 0 {
+		return err == nil, err
+	}
+	var library *LibraryPublicationContext
+	if err := readLibraryPublicationContextTx(ctx, tx, projection.ReleaseOwner.ID, move.PositionID, &library); err != nil {
+		if errors.Is(err, ErrPublicationPositionNotFound) || errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if library.Current == nil {
+		return false, nil
+	}
+	first := &LibraryFirstPublicationContext{Library: library, TemplateTokens: make(map[string]string)}
+	if err := readFirstPublicationTagsTx(ctx, tx, first, &firstPublicationPosition{}); err != nil {
+		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if first.MetadataEdition != "musicbrainz" || first.MetadataReleaseID != projection.Release.ID {
+		return false, nil
+	}
+	current := library.Current
+	input := WithFirstPublicationTitle(first).Tags
+	input.OutputContainer = current.Audio.Facts.Container
+	next, err := publication.ProjectTags(input)
+	if err != nil || current.Metadata.Tags == nil {
+		return false, nil
+	}
+	projection.OutputContainer = input.OutputContainer
+	canonical, err := BuildMusicBrainzRefreshTagProjection(*projection)
+	if err != nil {
+		return false, err
+	}
+	return publishedProtectedTagsMatch(protection.Keys, current.Metadata.Tags, next.Tags, canonical.Tags,
+		first.Metadata.Release.Envelope.Desired["release_mbid"]), nil
+}
+
+func publishedProtectedTagsMatch(keys []string, current, next, canonical map[string][]string, releaseID librarymetadata.FieldValue) bool {
+	for _, key := range keys {
+		actual, present := current[key]
+		// ProjectTags expresses a clear as an empty list. A physical file
+		// with that override already applied has no such tag.
+		if !slices.Equal(actual, next[key]) {
+			return false
+		}
+		if !strings.HasPrefix(key, "MUSICBRAINZ_") {
+			continue
+		}
+		if key == "MUSICBRAINZ_ALBUMID" && releaseID.Authority == librarymetadata.AuthorityManual && releaseID.State == librarymetadata.StateExplicitEmpty {
+			if present {
+				return false
+			}
+			continue
+		}
+		if len(actual) == 0 || !slices.Equal(actual, canonical[key]) {
+			return false
+		}
+	}
+	return true
 }
 
 func renumberPublishedPositions(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, moves []publishedPositionMove,

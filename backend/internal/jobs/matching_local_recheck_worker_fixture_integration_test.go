@@ -482,12 +482,15 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 	}
 	var settled bool
 	if err := fixture.database.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=?
-		AND ownership->'identity'->>'sha256'<>?)
+		AND ownership->'identity'->>'sha256'<>?
+		AND (source_sha256,source_probe_result_id)=(SELECT probe.source_sha256,probe.id
+			FROM source_analysis_step step JOIN media_probe_result probe ON probe.id=step.success_probe_result_id
+			WHERE step.work_id=? AND step.step='probe'))
 		AND EXISTS(SELECT 1 FROM track_source WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM track_publication_attempt WHERE operation_id=?)`,
-		position, task.Generation, beforeHash, association, recheck, task.OperationID).Scan(ctx, &settled); err != nil || !settled {
-		t.Fatalf("same-position CURRENT was not rewritten with the Local association intact: %v, %v", settled, err)
+		position, task.Generation, beforeHash, fixture.work.ID, association, recheck, task.OperationID).Scan(ctx, &settled); err != nil || !settled {
+		t.Fatalf("same-position rewrite did not preserve the audio source, probe and Local association: %v, %v", settled, err)
 	}
 	capture, err := (metadata.Reader{}).Read(ctx, outputPath, metadata.ReadRequest{})
 	if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{"Fixture Track"}) {

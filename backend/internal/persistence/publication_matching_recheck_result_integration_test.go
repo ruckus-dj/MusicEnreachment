@@ -496,8 +496,19 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Each fixture starts with a separate release. Put the two distinct
+	// sources on one album on each side before freezing the move receipts.
+	secondTrack := func(left, right uuid.UUID) {
+		t.Helper()
+		if _, err := first.db.ExecContext(ctx, `UPDATE release_track SET position=1,
+			release_id=(SELECT release_id FROM release_track WHERE id=?) WHERE id=?`, left, right); err != nil {
+			t.Fatal(err)
+		}
+	}
+	secondTrack(first.guard.ExpectedPositionID, second.guard.ExpectedPositionID)
 	firstOld, firstClaim, firstSource, firstResult := seedMatchingRecheckMove(t, first, root, false)
 	secondOld, secondClaim, secondSource, secondResult := seedMatchingRecheckMove(t, second, root, false)
+	secondTrack(firstOld.PositionID, secondOld.PositionID)
 	recheck := seedMatchingRecheckBatch(t, first.db, firstSource, secondSource)
 	seedMatchingRecheckReceipt(t, first, recheck, firstOld, firstClaim, false)
 	seedMatchingRecheckReceipt(t, second, recheck, secondOld, secondClaim, false)
@@ -515,6 +526,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		}
 	}
 	settleLegacy(first, firstResult)
+	firstReceipt := requirePublicationResultReceipt(t, first.db, first.guard)
 	var jobs int
 	countFinalizeJobs := func() int {
 		t.Helper()
@@ -584,7 +596,16 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if err := first.db.NewRaw(`SELECT committed_at IS NOT NULL FROM matching_local_recheck_publication WHERE operation_id=?`, second.guard.OperationID).Scan(ctx, &receiptCommitted); err != nil || receiptCommitted || countFinalizeJobs() != 0 {
 		t.Fatalf("failed enqueue did not roll back receipt and job: committed=%v err=%v", receiptCommitted, err)
 	}
+	// Restart after only the first result survived. Redelivery of that
+	// result must not replace the first generation or finish the album.
+	repository = NewSetupManagerRepository(first.db)
 	repository.SetRiverInserter(openPublicationRiver(t, first.db))
+	if committed, err := repository.CommitPublicationResult(ctx, first.guard, firstResult); err != nil || committed {
+		t.Fatalf("replayed first position: committed=%v err=%v", committed, err)
+	}
+	if !requirePublicationResultReceipt(t, first.db, first.guard).Equal(firstReceipt) || countFinalizeJobs() != 0 {
+		t.Fatal("replaying the first position changed its receipt or finalized an incomplete album")
+	}
 	settleLegacy(second, secondResult)
 	if countFinalizeJobs() != 1 {
 		t.Fatal("complete receipt set did not enqueue exact finalization")
@@ -722,11 +743,14 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	err = first.db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id IN (?,?))
 		AND NOT EXISTS(SELECT 1 FROM track_source WHERE id=?)
-		AND EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=?)
+		AND EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=? AND source_sha256=? AND source_probe_result_id=?)
+		AND EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=? AND source_sha256=? AND source_probe_result_id=?)
 		AND EXISTS(SELECT 1 FROM obsolete_publication_output_cleanup c JOIN operation o ON o.id=c.operation_id
 			JOIN river_job job ON job.id=o.river_job_id WHERE c.namespace_claim_id=? AND c.position_id=? AND c.generation=?)`,
 		recheck, firstOld.PositionID, secondOld.PositionID, firstSource.TrackSourceID,
-		first.guard.ExpectedPositionID, first.guard.CandidateGeneration, firstClaim, firstOld.PositionID, firstOld.Generation).Scan(ctx, &settled)
+		first.guard.ExpectedPositionID, first.guard.CandidateGeneration, firstOld.SourceSHA256, *firstOld.SourceProbeResultID,
+		second.guard.ExpectedPositionID, second.guard.CandidateGeneration, secondOld.SourceSHA256, *secondOld.SourceProbeResultID,
+		firstClaim, firstOld.PositionID, firstOld.Generation).Scan(ctx, &settled)
 	if err != nil || !settled || captures != 4 {
 		t.Fatalf("settle complete move with old/new output proofs: settled=%v captures=%d err=%v", settled, captures, err)
 	}

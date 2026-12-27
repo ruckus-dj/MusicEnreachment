@@ -139,14 +139,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			if err := guardMatchingAlbumAuthority(ctx, tx, []uuid.UUID{releaseID}); err != nil {
 				return err
 			}
-			if err := tx.NewRaw(`SELECT r.id `+albumSnapshotFromSQL+`
-				WHERE r.release_id=? AND `+matchingManualMetadataSQL, releaseID).Scan(ctx, &blocked); err != nil {
-				return err
-			}
-			if len(blocked) > 0 {
-				return ErrMatchingAlbumReview
-			}
-			if err := movePublishedEdition(ctx, tx, releaseID, album, target, tracks); err != nil {
+			if err := movePublishedEdition(ctx, tx, releaseID, album, target, tracks, &blocked); err != nil {
 				return err
 			}
 			return reconcileConfirmedAlbum(ctx, tx, releaseID)

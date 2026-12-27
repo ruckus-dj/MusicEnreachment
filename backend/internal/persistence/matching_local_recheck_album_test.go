@@ -199,3 +199,23 @@ func TestPublishedAlbumDeferral(t *testing.T) {
 		t.Fatalf("waiting for Recording hid a failed album: %v", err)
 	}
 }
+
+func TestPublishedProtectedTagsMatch(t *testing.T) {
+	const key = "MUSICBRAINZ_ALBUMID"
+	keys := []string{key}
+	canonical := map[string][]string{key: {uuid.NewString()}}
+	previous := map[string][]string{key: {uuid.NewString()}}
+	clear := librarymetadata.FieldValue{Authority: librarymetadata.AuthorityManual, State: librarymetadata.StateExplicitEmpty}
+	cleared := map[string][]string{key: {}}
+	if !publishedProtectedTagsMatch(keys, nil, cleared, canonical, clear) ||
+		publishedProtectedTagsMatch(keys, cleared, cleared, canonical, clear) ||
+		publishedProtectedTagsMatch(keys, previous, nil, canonical, clear) ||
+		publishedProtectedTagsMatch(keys, canonical, canonical, canonical, clear) ||
+		publishedProtectedTagsMatch(keys, nil, canonical, canonical, clear) {
+		t.Fatal("manual clear requires absence in both CURRENT and the new projection")
+	}
+	if publishedProtectedTagsMatch(keys, nil, nil, canonical, librarymetadata.FieldValue{}) ||
+		publishedProtectedTagsMatch(keys, previous, previous, canonical, librarymetadata.FieldValue{}) {
+		t.Fatal("missing or conflicting identity accepted without a manual clear")
+	}
+}
