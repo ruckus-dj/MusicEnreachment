@@ -4,6 +4,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"image/color"
@@ -148,6 +149,10 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 		if err := executor.ExecutePublicationPreparationDelivery(fixture.ctx, fixture.operationID, fixture.riverJobID, 1); err != nil {
 			t.Fatalf("prepare current FIRST: %v", err)
 		}
+		if _, err := fixture.db.ExecContext(fixture.ctx,
+			`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, fixture.riverJobID); err != nil {
+			t.Fatal(err)
+		}
 		attempt := fixture.readAttempt(t)
 		if attempt == nil || attempt.PreparedCandidate == nil || attempt.CurrentFirstStart == nil ||
 			attempt.CurrentFirstStart.Lyrics.Lyrics != "[00:01.00]At worker start" ||
@@ -219,6 +224,9 @@ func TestCurrentFirstPreparationAdoptsReadyInputsAndReclaimsReservedFile(t *test
 		reopened := persistence.NewSetupManagerRepository(fixture.db)
 		if err := reopened.DeleteSucceededBefore(fixture.ctx, time.Now().Add(time.Hour)); err != nil {
 			t.Fatal(err)
+		}
+		if _, err := reopened.GetOperation(fixture.ctx, fixture.operationID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("get publication operation after cleanup: %v, want sql.ErrNoRows", err)
 		}
 		snapshot, err := reopened.ReadLibraryPublicationContext(fixture.ctx, fixture.releaseID, fixture.positionID)
 		if err != nil || snapshot.Current == nil || snapshot.Current.CoverEmbedding == nil ||
