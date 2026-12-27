@@ -3337,6 +3337,46 @@ export interface MetadataEditionSettings {
   selected_provider_release_id?: string;
 }
 
+export interface MetadataSourceChoice {
+  /** Number of positions with an exact binding in this scope. */
+  covered: number;
+  edition: BoundMetadataEdition;
+  /** The catalog is disabled. Its stored edition remains readable. */
+  saved: boolean;
+  /** Cannot pin in this scope. Partial coverage does not prevent an album pin. */
+  unavailable: boolean;
+}
+
+export interface MetadataSourceSelection {
+  /** @nullable */
+  choices: MetadataSourceChoice[] | null;
+  current?: BoundMetadataEdition;
+  disabled: boolean;
+  pinned?: string;
+}
+
+export interface MetadataSourceTrack {
+  /** @nullable */
+  choices: MetadataSourceChoice[] | null;
+  current?: BoundMetadataEdition;
+  disabled: boolean;
+  displayed_number: string;
+  id: string;
+  medium: number;
+  pinned?: string;
+  position: number;
+  title: string;
+}
+
+export interface MetadataSource {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  album: MetadataSourceSelection;
+  token: string;
+  /** @nullable */
+  tracks: MetadataSourceTrack[] | null;
+}
+
 export interface MovePreflightBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -4571,6 +4611,11 @@ export type UnpinMetadataEditionParams = {
  * Omit to address the album.
  */
 position_id?: string;
+/**
+ * Token returned by the album metadata-source read.
+ * @pattern ^[0-9a-f]{64}$
+ */
+expected_token?: string;
 };
 
 export type GetMetadataEditionParams = {
@@ -4585,6 +4630,11 @@ export type PinMetadataEditionParams = {
  * Omit to address the album.
  */
 position_id?: string;
+/**
+ * Token returned by the album metadata-source read.
+ * @pattern ^[0-9a-f]{64}$
+ */
+expected_token?: string;
 };
 
 export type GetLibraryReleaseRematchCandidateParams = {

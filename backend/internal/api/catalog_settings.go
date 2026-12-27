@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"net/url"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -19,9 +20,11 @@ type CatalogSettingsRepository interface {
 	ConfirmCatalogPriorities(context.Context, uuid.UUID, string) (persistence.CatalogPriorityConfirmation, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
 	UpdateCatalogPolicies(context.Context, []persistence.CatalogPolicy, []persistence.CatalogPreference) error
+	ReadMetadataSource(context.Context, uuid.UUID) (persistence.MetadataSource, error)
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
 	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
 	SetMetadataEdition(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
+	SetMetadataEditionIfCurrent(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) error
 }
 
 type catalogPoliciesOutput struct{ Body []persistence.CatalogPolicy }
@@ -80,8 +83,28 @@ type MetadataEditionTarget struct {
 	PositionID string    `query:"position_id" format:"uuid" doc:"Omit to address the album."`
 }
 
-type metadataEditionInput struct {
+type MetadataEditionWriteTarget struct {
 	MetadataEditionTarget
+	ExpectedToken string `query:"expected_token" pattern:"^[0-9a-f]{64}$" doc:"Token returned by the album metadata-source read."`
+}
+
+// A malformed parameter must not turn a conditional position write into
+// an unconditional command or an album-wide change.
+func (target *MetadataEditionWriteTarget) Resolve(ctx huma.Context) []error {
+	params, err := url.ParseQuery(ctx.URL().RawQuery)
+	if err != nil {
+		return []error{huma.Error400BadRequest("invalid metadata edition query")}
+	}
+	for name, value := range map[string]string{"position_id": target.PositionID, "expected_token": target.ExpectedToken} {
+		if values, ok := params[name]; ok && (len(values) != 1 || value == "" || values[0] != value) {
+			return []error{huma.Error400BadRequest("invalid " + name)}
+		}
+	}
+	return nil
+}
+
+type metadataEditionInput struct {
+	MetadataEditionWriteTarget
 	Body metadataEditionPin
 }
 
@@ -92,6 +115,15 @@ type metadataEditionPin struct {
 type albumReviewConfirmation struct {
 	Token             string     `json:"token" minLength:"64" maxLength:"64"`
 	ProviderReleaseID *uuid.UUID `json:"provider_release_id,omitempty"`
+}
+
+type metadataSourceInput struct {
+	ReleaseID uuid.UUID `path:"release_id"`
+}
+
+type metadataSourceOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         persistence.MetadataSource
 }
 
 type metadataEditionOutput struct {
@@ -274,6 +306,25 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		return nil, nil
 	})
 
+	huma.Register(api, huma.Operation{
+		OperationID: "get-metadata-source", Method: http.MethodGet, Path: "/library/releases/{release_id}/metadata-source",
+		Summary: "Read album and track metadata sources and pin eligibility", Tags: []string{"Library"}, Errors: []int{400, 404, 503},
+	}, func(ctx context.Context, input *metadataSourceInput) (*metadataSourceOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		if input.ReleaseID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid release ID")
+		}
+		result, err := store.ReadMetadataSource(ctx, input.ReleaseID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, huma.Error404NotFound("release not found")
+		}
+		if err != nil {
+			return nil, huma.Error500InternalServerError("failed to read metadata source")
+		}
+		return &metadataSourceOutput{CacheControl: "no-store", Body: result}, nil
+	})
 	const path = "/library/releases/{release_id}/metadata-edition"
 	huma.Register(api, huma.Operation{
 		OperationID: "get-metadata-edition", Method: http.MethodGet, Path: path,
@@ -295,7 +346,7 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		}
 		return &metadataEditionOutput{Body: result}, nil
 	})
-	save := func(ctx context.Context, target MetadataEditionTarget, edition uuid.UUID) (*struct{}, error) {
+	save := func(ctx context.Context, target MetadataEditionWriteTarget, edition uuid.UUID) (*struct{}, error) {
 		if err := check(ctx, true); err != nil {
 			return nil, err
 		}
@@ -303,12 +354,18 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, err
 		}
-		err = store.SetMetadataEdition(ctx, target.ReleaseID, position, edition)
+		if target.ExpectedToken != "" {
+			err = store.SetMetadataEditionIfCurrent(ctx, target.ReleaseID, position, edition, target.ExpectedToken)
+		} else {
+			err = store.SetMetadataEdition(ctx, target.ReleaseID, position, edition)
+		}
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			return nil, huma.Error404NotFound("release not found")
+		case errors.Is(err, persistence.ErrCatalogPriorityBusy):
+			return nil, huma.Error503ServiceUnavailable("metadata source is busy")
 		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
-			return nil, huma.Error409Conflict("edition is not bound to this release or position")
+			return nil, huma.Error409Conflict("metadata source changed or edition is no longer bound")
 		case err != nil:
 			return nil, huma.Error500InternalServerError("failed to save metadata edition")
 		}
@@ -321,12 +378,12 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		if input.Body.ProviderReleaseID == uuid.Nil {
 			return nil, huma.Error400BadRequest("invalid provider release ID")
 		}
-		return save(ctx, input.MetadataEditionTarget, input.Body.ProviderReleaseID)
+		return save(ctx, input.MetadataEditionWriteTarget, input.Body.ProviderReleaseID)
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "unpin-metadata-edition", Method: http.MethodDelete, Path: path,
 		Summary: "Remove the pin for an album or position", Tags: []string{"Library"}, DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
-	}, func(ctx context.Context, input *MetadataEditionTarget) (*struct{}, error) {
+	}, func(ctx context.Context, input *MetadataEditionWriteTarget) (*struct{}, error) {
 		return save(ctx, *input, uuid.Nil)
 	})
 }

@@ -1,32 +1,33 @@
 import { useState } from "react";
 import { AppButton } from "../../components/AppButton";
 import { AppSearchField } from "../../components/AppSearchField";
-import {
-  EditionCard,
-  type EditionInfo,
-  editionDetails,
-  editionLabel,
-} from "../../components/EditionCard";
+import { EditionCard, type EditionInfo } from "../../components/EditionCard";
 import { StatusBadge } from "../../components/StatusBadge";
 import { ui } from "../../components/uiStyles";
 import type { Locale } from "../../i18n/types";
 import { settingsTabHash } from "../settings/settingsRoute";
 
 type Choice = {
-  current: EditionInfo;
+  current?: EditionInfo & { id: string };
+  disabled: boolean;
   pinned?: string;
   choices: {
     id: string;
     edition: EditionInfo;
+    covered: number;
     unavailable: boolean;
     saved: boolean;
   }[];
-  choose: (value: string) => void;
+  busy?: boolean;
+  choose: (value: string, onSaved?: () => void) => void;
 };
 
 type Track = Choice & { id: string; position: string; title: string };
 
-export type MetadataSourceModel = {
+export type MetadataSourceModel = { retry: () => void } | MetadataSourceData;
+
+export type MetadataSourceData = {
+  feedback?: "saved" | "conflict" | "uncertain";
   album: Choice;
   tracks: Track[];
 };
@@ -35,13 +36,78 @@ function trackLabel(track: Track) {
   return `${track.position} · ${track.title}`;
 }
 
+function choiceDetails(
+  choice: Choice["choices"][number],
+  locale: Locale,
+  total?: number,
+) {
+  const ru = locale === "ru";
+  const details: string[] = [];
+  if (choice.saved) {
+    details.push(
+      ru
+        ? "Каталог отключён, данные сохранены"
+        : "Catalogue disabled, saved data",
+    );
+  }
+  if (total !== undefined && total > 0) {
+    details.push(
+      ru
+        ? `Связано треков: ${choice.covered} из ${total}`
+        : `Linked tracks: ${choice.covered} of ${total}`,
+    );
+  }
+  if (choice.unavailable) {
+    details.push(
+      ru ? "Нет точной связи с треком" : "No exact match for this track",
+    );
+  }
+  return details.join(" · ");
+}
+
+function CurrentEdition({
+  source,
+  locale,
+  total,
+}: {
+  source: Choice;
+  locale: Locale;
+  total?: number;
+}) {
+  const ru = locale === "ru";
+  const { current, choices, disabled } = source;
+  if (!current) {
+    return (
+      <p className={ui.fieldHelp}>
+        {disabled
+          ? ru
+            ? "Источник не выбран. Связанные каталоги отключены."
+            : "No source selected. Linked catalogues are disabled."
+          : ru
+            ? "Источник метаданных не выбран"
+            : "No metadata source selected"}
+      </p>
+    );
+  }
+  const choice = choices.find((item) => item.id === current.id);
+  const details = choice && choiceDetails(choice, locale, total);
+  return (
+    <div className="grid min-w-0 gap-1">
+      <EditionCard edition={current} locale={locale} />
+      {details && <p className={ui.fieldHelp}>{details}</p>}
+    </div>
+  );
+}
+
 function Editions({
   source,
   locale,
+  total,
   onDone,
 }: {
   source: Choice;
   locale: Locale;
+  total?: number;
   onDone?: () => void;
 }) {
   const ru = locale === "ru";
@@ -54,36 +120,42 @@ function Editions({
   }
   return (
     <div className="grid min-w-0 divide-y divide-[var(--line)]">
-      {source.choices.map(({ id, edition, saved, unavailable }) => (
-        <details key={id} className="min-w-0 py-2">
-          <summary className="cursor-pointer wrap-anywhere py-1 font-medium">
-            {editionLabel(edition)} {editionDetails(edition)}
-            {saved && (ru ? " · сохранено" : " · saved")}
-            {unavailable &&
-              (ru ? " · неполное издание" : " · incomplete edition")}
-          </summary>
-          <div className="grid min-w-0 justify-items-start gap-2 py-2">
-            <EditionCard edition={edition} locale={locale} />
-            {source.pinned === id ? (
-              <StatusBadge tone="info">
-                {ru ? "Закреплено" : "Pinned"}
-              </StatusBadge>
-            ) : (
-              <AppButton
-                size="sm"
-                variant="primary"
-                isDisabled={unavailable}
-                onPress={() => {
-                  source.choose(id);
-                  onDone?.();
-                }}
-              >
-                {ru ? "Закрепить издание" : "Pin edition"}
-              </AppButton>
-            )}
-          </div>
-        </details>
-      ))}
+      {source.choices.map((choice) => {
+        const { id, edition, unavailable } = choice;
+        const summary = [
+          edition.provider,
+          edition.artist,
+          edition.title,
+          edition.year,
+          edition.country,
+          edition.catalog,
+          choiceDetails(choice, locale, total),
+        ];
+        return (
+          <details key={id} className="min-w-0 py-2">
+            <summary className="cursor-pointer wrap-anywhere py-1 font-medium">
+              {summary.filter(Boolean).join(" · ")}
+            </summary>
+            <div className="grid min-w-0 justify-items-start gap-2 py-2">
+              <EditionCard edition={edition} locale={locale} />
+              {source.pinned === id ? (
+                <StatusBadge tone="info">
+                  {ru ? "Закреплено" : "Pinned"}
+                </StatusBadge>
+              ) : (
+                <AppButton
+                  size="sm"
+                  variant="primary"
+                  isDisabled={unavailable || source.busy}
+                  onPress={() => source.choose(id, onDone)}
+                >
+                  {ru ? "Закрепить издание" : "Pin edition"}
+                </AppButton>
+              )}
+            </div>
+          </details>
+        );
+      })}
     </div>
   );
 }
@@ -144,6 +216,7 @@ function AddTrackPin({
       {track && (
         <div key={track.id} className="min-w-0">
           <p className="wrap-anywhere font-semibold">{trackLabel(track)}</p>
+          <CurrentEdition source={track} locale={locale} />
           <Editions source={track} locale={locale} onDone={onClose} />
         </div>
       )}
@@ -162,10 +235,23 @@ export function MetadataSource({
   locale: Locale;
 }) {
   const ru = locale === "ru";
-  const { album, tracks } = model;
   const [adding, setAdding] = useState(false);
+  if ("retry" in model)
+    return (
+      <div role="alert" className={ui.toolbar}>
+        {ru
+          ? "Не удалось прочитать источники метаданных."
+          : "Could not read metadata sources."}
+        <AppButton size="sm" onPress={model.retry}>
+          {ru ? "Повторить" : "Retry"}
+        </AppButton>
+      </div>
+    );
+  const { album, tracks, feedback } = model;
   const pins = tracks.filter((track) => track.pinned);
-  const mixed = new Set(tracks.map((track) => track.current.provider)).size > 1;
+  const mixed =
+    new Set(tracks.flatMap(({ current }) => (current ? [current.id] : [])))
+      .size > 1;
 
   return (
     <section className={`${ui.panel} grid gap-4 p-4 text-sm`}>
@@ -184,12 +270,35 @@ export function MetadataSource({
                 : "Automatic by priority"}
           </StatusBadge>
         </div>
+        {feedback && (
+          <p role={feedback === "saved" ? "status" : "alert"}>
+            {feedback === "saved"
+              ? ru
+                ? "Выбор сохранён. Опубликованные файлы не изменены."
+                : "Selection saved. Published files are unchanged."
+              : feedback === "conflict"
+                ? ru
+                  ? "Данные изменились. Проверьте источники и выберите снова."
+                  : "Sources changed. Review them and choose again."
+                : ru
+                  ? "Сохранение не подтверждено. Проверьте текущий выбор."
+                  : "Save not confirmed. Check the current selection."}
+          </p>
+        )}
         <div className="min-w-0 rounded-lg border-s-4 border-[var(--accent)] bg-[var(--raised)] p-3">
-          <EditionCard edition={album.current} locale={locale} />
+          <CurrentEdition
+            source={album}
+            locale={locale}
+            total={tracks.length}
+          />
         </div>
         <div className={ui.toolbar}>
           {album.pinned && (
-            <AppButton size="sm" onPress={() => album.choose("")}>
+            <AppButton
+              size="sm"
+              isDisabled={album.busy}
+              onPress={() => album.choose("")}
+            >
               {ru ? "Вернуть автовыбор" : "Use automatic selection"}
             </AppButton>
           )}
@@ -211,7 +320,7 @@ export function MetadataSource({
             ? "Раскройте издание, чтобы посмотреть данные и закрепить его. Поиск других связей продолжится."
             : "Expand an edition to review and pin it. The search for other matches continues."}
         </p>
-        <Editions source={album} locale={locale} />
+        <Editions source={album} locale={locale} total={tracks.length} />
       </details>
       <div className="grid min-w-0 gap-3 border-t border-[var(--line)] pt-3">
         <div className={`${ui.toolbar} justify-between`}>
@@ -255,13 +364,14 @@ export function MetadataSource({
               <AppButton
                 size="sm"
                 variant="ghost"
+                isDisabled={track.busy}
                 aria-label={`${ru ? "Снять фиксацию" : "Remove pin"} · ${trackLabel(track)}`}
                 onPress={() => track.choose("")}
               >
                 {ru ? "Снять фиксацию" : "Remove pin"}
               </AppButton>
             </div>
-            <EditionCard edition={track.current} locale={locale} />
+            <CurrentEdition source={track} locale={locale} />
             <details key={track.pinned}>
               <summary className="cursor-pointer text-[var(--accent-strong)]">
                 {ru ? "Изменить издание" : "Change edition"}

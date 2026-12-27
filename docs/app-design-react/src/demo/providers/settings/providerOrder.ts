@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { EditionInfo } from "../../../ui/components/EditionCard";
-import type { MetadataSourceModel } from "../../../ui/features/library/MetadataSource";
+import type { MetadataSourceData } from "../../../ui/features/library/MetadataSource";
 import type {
   LyricsMode,
   PriorityRow,
@@ -235,14 +235,33 @@ export function useDemoPriorities(
       [id]: { source: "Local", fixed: true, pins: {} },
     }));
   }
-  function forRelease(release: OriginalRelease): MetadataSourceModel {
+  function forRelease(release: OriginalRelease): MetadataSourceData {
     const current = selection(release, choices);
-    const editions = new Map(
-      linked(release).map((name) => [name, edition(release, name)]),
-    );
-    function info(name: string) {
-      return editions.get(name) ?? edition(release, name);
-    }
+    const names = release.providerId || release.provider ? linked(release) : [];
+    const automatic = catalogs.find((name) => names.includes(name));
+    const admitted = release.tracks.some((track) => track.published);
+    const albumId = current.fixed || admitted ? current.source : automatic;
+    const editions = names.map((id) => {
+      const source = linkedEdition(release, id);
+      const positions = new Set(
+        release.tracks
+          .filter(
+            (track) =>
+              covers(release, id, track.id) &&
+              (source === release ||
+                source.tracks.some(
+                  (item) => item.id === track.providerTrackId,
+                )),
+          )
+          .map((track) => track.id),
+      );
+      return {
+        id,
+        edition: { ...edition(release, id), id },
+        saved: !catalogs.includes(id),
+        positions,
+      };
+    });
     function control(track?: OriginalRelease["tracks"][number]) {
       const trackId = track?.id;
       const pinned = trackId
@@ -250,31 +269,37 @@ export function useDemoPriorities(
         : current.fixed
           ? current.source
           : undefined;
+      const selected = editions.find(({ id }) => id === (pinned ?? albumId));
+      const options = editions.map(({ positions, ...choice }) => {
+        const unavailable = !!track && !positions.has(track.id);
+        return {
+          ...choice,
+          covered: track ? Number(!unavailable) : positions.size,
+          unavailable,
+        };
+      });
       return {
-        current: info(pinned ?? current.source),
+        current: selected?.edition,
+        disabled: !selected && names.length > 0 && !automatic,
         pinned,
-        choices: linked(release).map((id) => ({
-          id,
-          edition: info(id),
-          saved: !catalogs.includes(id),
-          unavailable: track
-            ? !covers(release, id, track.id) ||
-              !linkedEdition(release, id).tracks.some(
-                (item) => item.position === track.position,
-              )
-            : release.tracks.some((t) => !covers(release, id, t.id)),
-        })),
-        choose(id: string) {
+        choices: options,
+        choose(id: string, onSaved?: () => void) {
+          if (
+            id &&
+            !options.some((item) => item.id === id && !item.unavailable)
+          )
+            return;
           const next = { ...current, pins: { ...current.pins } };
           if (trackId) {
             if (id) next.pins[trackId] = id;
             else delete next.pins[trackId];
           } else {
             next.fixed = !!id;
-            next.source = id || decide(release, next, catalogs).next;
+            next.source = id || automatic || current.source;
           }
           setChoices({ ...choices, [release.id]: next });
           setApplied(undefined);
+          onSaved?.();
         },
       };
     }

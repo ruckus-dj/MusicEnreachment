@@ -521,6 +521,10 @@ it("preserves AcoustID verification across independent provider edits until key 
     year: "2025",
     trackCount: 8,
   });
+  expect(album.choices.find((c) => c.id === "Orbit")).toMatchObject({
+    covered: 8,
+    unavailable: false,
+  });
   const double = {
     ...north,
     tracks: north.tracks.map((t, i) => ({
@@ -561,7 +565,7 @@ it("preserves AcoustID verification across independent provider edits until key 
   expect(priorities.result.current.library.preview?.stale).toBe(true);
   act(() => priorities.result.current.library.apply());
   expect(
-    priorities.result.current.forRelease(north).album.current.provider,
+    priorities.result.current.forRelease(north).album.current?.provider,
   ).toBe("MusicBrainz");
   act(() => priorities.result.current.library.calculate());
   expect(
@@ -576,7 +580,7 @@ it("preserves AcoustID verification across independent provider edits until key 
   });
   act(() => priorities.result.current.library.apply());
   expect(
-    priorities.result.current.forRelease(north).album.current.provider,
+    priorities.result.current.forRelease(north).album.current?.provider,
   ).toBe("Local");
   expect(priorities.result.current.forRelease(north).tracks[0].pinned).toBe(
     "Orbit",

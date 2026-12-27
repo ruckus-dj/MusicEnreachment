@@ -7,6 +7,7 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -38,29 +39,58 @@ func setCatalogPolicy(ctx context.Context, db bun.IDB, policy CatalogPolicy) err
 	return nil
 }
 
-const boundEditionsSQL = `SELECT p.code,b.provider_release_id,r.title
+const boundAlbumEditionsFromSQL = `
     FROM provider_local_release b JOIN provider p ON p.id=b.provider_id
     JOIN provider_release r ON r.id=b.provider_release_id AND r.provider_id=b.provider_id
-    WHERE b.local_release_id=? AND p.code IN ('musicbrainz','local')
-    AND (?::uuid=?::uuid OR EXISTS (
-        SELECT 1 FROM release_track rt JOIN provider_local_track t ON t.local_track_id=rt.track_id
+    WHERE b.local_release_id=? AND p.code IN ('musicbrainz','local')`
+
+const boundPositionTrackSQL = `SELECT t.provider_track_id FROM release_track rt JOIN provider_local_track t ON t.local_track_id=rt.track_id
         WHERE rt.id=? AND rt.release_id=b.local_release_id AND t.provider_id=b.provider_id
-        AND t.binding_release_id=b.provider_release_id))`
+        AND t.binding_release_id=b.provider_release_id`
+
+const boundEditionsSQL = `SELECT p.code,b.provider_release_id,r.title` + boundAlbumEditionsFromSQL + `
+    AND (?::uuid=?::uuid OR EXISTS (` + boundPositionTrackSQL + `))`
 
 // SetMetadataEdition pins a bound edition for an album or a single position.
 // A nil position addresses the album. A nil edition removes the pin.
 func (repository *SetupManagerRepository) SetMetadataEdition(ctx context.Context, releaseID, positionID, providerReleaseID uuid.UUID) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		var owner uuid.UUID
-		if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=?
-            AND (?::uuid=?::uuid OR EXISTS (SELECT 1 FROM release_track WHERE id=? AND release_id=local_release.id))`, releaseID, positionID, uuid.Nil, positionID).Scan(ctx, &owner); err != nil {
-			return err
-		}
+	return repository.setMetadataEdition(ctx, releaseID, positionID, providerReleaseID, "")
+}
+
+// SetMetadataEditionIfCurrent requires the album-wide token from ReadMetadataSource.
+func (repository *SetupManagerRepository) SetMetadataEditionIfCurrent(ctx context.Context, releaseID, positionID, providerReleaseID uuid.UUID, expected string) error {
+	if expected == "" {
+		return ErrPublicationAdmissionConflict
+	}
+	err := repository.setMetadataEdition(ctx, releaseID, positionID, providerReleaseID, expected)
+	if deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)) {
+		return ErrCatalogPriorityBusy
+	}
+	return err
+}
+
+func (repository *SetupManagerRepository) setMetadataEdition(ctx context.Context, releaseID, positionID, providerReleaseID uuid.UUID, expected string) error {
+	var options *sql.TxOptions
+	if expected != "" {
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	return repository.db.RunInTx(ctx, options, func(ctx context.Context, tx bun.Tx) error {
 		// A pin update otherwise locks metadata_edition before checking the
 		// binding FK. Use the same binding order as bulk selection, including
 		// the automatic choice that an unpin can restore.
-		if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
-			return err
+		if expected != "" {
+			if err := checkMetadataSource(ctx, tx, releaseID, positionID, expected); err != nil {
+				return err
+			}
+		} else {
+			var owner uuid.UUID
+			if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=?
+            AND (?::uuid=?::uuid OR EXISTS (SELECT 1 FROM release_track WHERE id=? AND release_id=local_release.id))`, releaseID, positionID, uuid.Nil, positionID).Scan(ctx, &owner); err != nil {
+				return err
+			}
+			if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
+				return err
+			}
 		}
 		if providerReleaseID == uuid.Nil {
 			// The first admission marks an existing album pin in the same
@@ -92,6 +122,57 @@ func (repository *SetupManagerRepository) SetMetadataEdition(ctx context.Context
 		}
 		return pinMetadataEdition(ctx, tx, releaseID, positionID, providerReleaseID)
 	})
+}
+
+func checkMetadataSource(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, expected string) error {
+	// Serialize even the first pin through its binding FK, in the same order
+	// as catalog confirmation. Later locks must not wait behind a writer
+	// that already owns the album or a track and needs the binding.
+	const bindings = `SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id=? ORDER BY provider_release_id,provider_id FOR UPDATE`
+	if _, err := tx.ExecContext(ctx, bindings, releaseID); err != nil {
+		return err
+	}
+	// Default policies may have no row yet.
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE catalog_policy IN SHARE MODE NOWAIT`); err != nil {
+		return err
+	}
+	// Parent locks fence new FK references. Revisit bindings after locking
+	// their parent to include any added during the initial wait.
+	var owner uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE NOWAIT`, releaseID).Scan(ctx, &owner); err != nil {
+		return err
+	}
+	for _, query := range []string{
+		bindings + ` NOWAIT`,
+		`SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE NOWAIT`,
+		`SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE release_id=?)
+			ORDER BY id FOR UPDATE NOWAIT`,
+		`SELECT release_id FROM metadata_edition WHERE release_id=? ORDER BY position_id FOR UPDATE NOWAIT`,
+		`SELECT provider_track_id FROM provider_local_track WHERE local_track_id IN
+			(SELECT track_id FROM release_track WHERE release_id=?) ORDER BY provider_track_id,provider_id FOR SHARE NOWAIT`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, releaseID); err != nil {
+			return err
+		}
+	}
+	// READ COMMITTED gives this read a fresh snapshot after serialization.
+	source, err := readMetadataSource(ctx, tx, releaseID)
+	if err != nil {
+		return err
+	}
+	if source.Token != expected {
+		return ErrPublicationAdmissionConflict
+	}
+	if positionID != uuid.Nil {
+		for _, track := range source.Tracks {
+			if track.ID == positionID {
+				return nil
+			}
+		}
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func pinMetadataEdition(ctx context.Context, tx bun.Tx, releaseID, positionID, providerReleaseID uuid.UUID) error {

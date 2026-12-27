@@ -147,6 +147,7 @@ import type {
   MediaPolicy,
   MetadataEditionPin,
   MetadataEditionSettings,
+  MetadataSource,
   MovePreflightBody,
   MovePreflightInputBody,
   OperationResponse,
@@ -8535,6 +8536,153 @@ export const usePinMetadataEdition = <TError = ErrorModel,
       > => {
       return useMutation(getPinMetadataEditionMutationOptions(options), queryClient);
     }
+
+export type getMetadataSourceResponse200 = {
+  data: MetadataSource
+  status: 200
+}
+
+export type getMetadataSourceResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getMetadataSourceResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getMetadataSourceResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getMetadataSourceResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getMetadataSourceResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getMetadataSourceResponseSuccess = (getMetadataSourceResponse200) & {
+  headers: Headers;
+};
+export type getMetadataSourceResponseError = (getMetadataSourceResponse400 | getMetadataSourceResponse404 | getMetadataSourceResponse422 | getMetadataSourceResponse500 | getMetadataSourceResponse503) & {
+  headers: Headers;
+};
+
+export type getMetadataSourceResponse = (getMetadataSourceResponseSuccess | getMetadataSourceResponseError)
+
+export const getGetMetadataSourceUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/metadata-source`
+}
+
+/**
+ * @summary Read album and track metadata sources and pin eligibility
+ */
+export const getMetadataSource = async (releaseId: string, options?: RequestInit): Promise<getMetadataSourceResponse> => {
+
+  const res = await fetch(getGetMetadataSourceUrl(releaseId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getMetadataSourceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getMetadataSourceResponse
+}
+
+
+
+
+
+export const getGetMetadataSourceQueryKey = (releaseId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/metadata-source`
+    ] as const;
+    }
+
+
+export const getGetMetadataSourceQueryOptions = <TData = Awaited<ReturnType<typeof getMetadataSource>>, TError = ErrorModel>(releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetMetadataSourceQueryKey(releaseId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getMetadataSource>>> = ({ signal }) => getMetadataSource(releaseId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetMetadataSourceQueryResult = NonNullable<Awaited<ReturnType<typeof getMetadataSource>>>
+export type GetMetadataSourceQueryError = ErrorModel
+
+
+export function useGetMetadataSource<TData = Awaited<ReturnType<typeof getMetadataSource>>, TError = ErrorModel>(
+ releaseId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataSource>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataSource>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataSource<TData = Awaited<ReturnType<typeof getMetadataSource>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataSource>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataSource>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataSource<TData = Awaited<ReturnType<typeof getMetadataSource>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read album and track metadata sources and pin eligibility
+ */
+
+export function useGetMetadataSource<TData = Awaited<ReturnType<typeof getMetadataSource>>, TError = ErrorModel>(
+ releaseId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSource>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetMetadataSourceQueryOptions(releaseId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export type refreshLibraryReleaseMusicbrainzResponse202 = {
   data: OperationResponse

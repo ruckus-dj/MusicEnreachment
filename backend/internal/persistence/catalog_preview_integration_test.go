@@ -134,6 +134,28 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	requestID := uuid.New()
 	conflict(requestID, token)
+	// An explicit pin only changes the decision, even for published tracks.
+	readSource := func(positions int) (MetadataSource, int) {
+		t.Helper()
+		hook := new(reconciliationBatchQueryCount)
+		source, err := NewSetupManagerRepository(base.db.WithQueryHook(hook)).ReadMetadataSource(ctx, f.release)
+		if err != nil || len(source.Tracks) != positions || hook.count == 0 {
+			t.Fatalf("read %d positions: %v, %d queries, err=%v", positions, source, hook.count, err)
+		}
+		return source, hook.count
+	}
+	beforePin := state(base.db)
+	single, statements := readSource(1)
+	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, mb, single.Token); err != nil {
+		t.Fatal(err)
+	}
+	pinnedSource, _ := readSource(1)
+	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, uuid.Nil, pinnedSource.Token); err != nil {
+		t.Fatal(err)
+	}
+	if state(base.db) != beforePin {
+		t.Fatal("pin cycle changed CURRENT, publication requests, metadata or jobs")
+	}
 	// UUID order makes the pinned Local position run before the MB position.
 	// An invalid second CURRENT must roll back even the first request and wake.
 	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
@@ -147,8 +169,16 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if _, err := base.db.NewInsert().Model(&sibling).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.SetMetadataEdition(ctx, f.release, first, local); err != nil {
+	pair, count := readSource(2)
+	if count != statements {
+		t.Fatalf("batch read took %d queries for two positions, want %d", count, statements)
+	}
+	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, first, local, pair.Token); err != nil {
 		t.Fatal(err)
+	}
+	afterPin := state(base.db)
+	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, mb, pair.Token); !errors.Is(err, ErrPublicationAdmissionConflict) || state(base.db) != afterPin {
+		t.Fatalf("stale pin after another position changed: %v", err)
 	}
 	listener, err := pgx.Connect(ctx, testpostgres.URL(t, base.db))
 	if err != nil {

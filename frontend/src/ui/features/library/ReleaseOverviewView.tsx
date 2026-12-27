@@ -21,6 +21,7 @@ import {
   LibraryPrimaryArtistControl,
   type LibraryPrimaryArtistModel,
 } from "./LibraryPrimaryArtistControl";
+import { MetadataSource, type MetadataSourceModel } from "./MetadataSource";
 import { MusicBrainzSourceLink } from "./MusicBrainzSourceLink";
 import {
   ReleaseMetadataEditorOutlet,
@@ -94,6 +95,7 @@ export type ReleaseOverviewMedia = {
 
 type ReleaseOverviewContent = {
   heading: ReleaseOverviewHeading;
+  metadataSource?: MetadataSourceModel;
   /** Optional exact artist destination for quick navigation. */
   artistHref?: string;
   credentials: readonly ReleaseOverviewCredit[];
@@ -469,6 +471,9 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
             </div>
           )}
         </section>
+      )}
+      {props.metadataSource && (
+        <MetadataSource locale={locale} model={props.metadataSource} />
       )}
       {providerRefresh?.albumReview && (
         <AlbumReviewView

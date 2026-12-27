@@ -235,6 +235,13 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 	if err := db.NewRaw(preserved).Scan(ctx, &before); err != nil {
 		t.Fatal(err)
 	}
+	assertPreserved := func(name string) {
+		t.Helper()
+		var after string
+		if err := db.NewRaw(preserved).Scan(ctx, &after); err != nil || after != before {
+			t.Fatalf("%s changed bindings, audio or reconciliation: %v before=%s after=%s", name, err, before, after)
+		}
+	}
 	repo := NewSetupManagerRepository(db)
 	for index, step := range []struct {
 		name, code        string
@@ -270,11 +277,108 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 				t.Fatalf("%s position %s: edition=%+v err=%v, want %q", step.name, position, got, err, want)
 			}
 		}
-		var after string
-		if err := db.NewRaw(preserved).Scan(ctx, &after); err != nil || after != before {
-			t.Fatalf("%s changed bindings, audio or reconciliation: %v before=%s after=%s", step.name, err, before, after)
+		// Check the batch join against the same bindings and policy transitions.
+		if step.name == "pin A" || step.name == "disable both" {
+			source, err := repo.ReadMetadataSource(ctx, releaseID)
+			if err != nil || len(source.Tracks) != 3 || len(source.Album.Choices) != 2 {
+				t.Fatalf("%s: metadata source=%+v err=%v", step.name, source, err)
+			}
+			a, b, c := source.Tracks[0], source.Tracks[1], source.Tracks[2]
+			local, mb := source.Album.Choices[0], source.Album.Choices[1]
+			if a.ID != positionA || b.ID != positionB || c.ID != positionC ||
+				local.Edition.ProviderReleaseID != localRelease || local.Covered != 1 || local.Unavailable ||
+				mb.Edition.ProviderReleaseID != musicbrainzRelease || mb.Covered != 2 || mb.Unavailable ||
+				a.Choices[0].Unavailable || a.Choices[1].Unavailable || !b.Choices[0].Unavailable ||
+				b.Choices[1].Unavailable || !c.Choices[0].Unavailable || !c.Choices[1].Unavailable {
+				t.Fatalf("incorrect pin eligibility: %+v", source)
+			}
+			if step.name == "disable both" {
+				if !source.Album.Disabled || source.Album.Current != nil || a.Current != nil || !local.Saved || !mb.Saved {
+					t.Fatalf("disabled automatic choice: %+v", source)
+				}
+			} else if source.Album.Pinned == nil || *source.Album.Pinned != musicbrainzRelease ||
+				a.Pinned == nil || *a.Pinned != localRelease || a.Current == nil || a.Current.ProviderReleaseID != localRelease ||
+				c.Pinned != nil || c.Current == nil || c.Current.ProviderReleaseID != musicbrainzRelease {
+				t.Fatalf("position override or inheritance: %+v", source)
+			}
 		}
+		assertPreserved(step.name)
 	}
+	// Hold the unconditional writer's binding lock before changing the pin.
+	// The contender starts with a current token, even on the first insert
+	// when there is no metadata_edition row to lock.
+	racePin := func(name string, position, winner, requested uuid.UUID) string {
+		t.Helper()
+		source, err := repo.ReadMetadataSource(ctx, releaseID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if requested == uuid.Nil {
+			pin := source.Album.Pinned
+			if position == positionA {
+				pin = source.Tracks[0].Pinned
+			}
+			if pin == nil || *pin != winner {
+				t.Fatalf("%s: expected existing pin on %s, got %v", name, winner, pin)
+			}
+		}
+		writer, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Rollback()
+		if err := lockAlbumEditionBindings(ctx, writer, releaseID); err != nil {
+			t.Fatal(err)
+		}
+		var pid int
+		if err := writer.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			done <- repo.SetMetadataEditionIfCurrent(ctx, releaseID, position, requested, source.Token)
+		}()
+		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
+		if err := pinMetadataEdition(ctx, writer, releaseID, position, winner); err != nil {
+			t.Fatal(err)
+		}
+		want, err := readMetadataSource(ctx, writer, releaseID)
+		if err != nil || want.Token == source.Token {
+			t.Fatalf("%s: writer did not invalidate token: %v", name, err)
+		}
+		if err := writer.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("%s: waiting write = %v, want conflict", name, err)
+		}
+		if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, position, requested, source.Token); !errors.Is(err, ErrPublicationAdmissionConflict) {
+			t.Fatalf("%s: stale retry = %v, want conflict", name, err)
+		}
+		got, err := repo.ReadMetadataSource(ctx, releaseID)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: conflict changed winner: got %+v, want %+v, err=%v", name, got, want, err)
+		}
+		return got.Token
+	}
+	racePin("first album pin", uuid.Nil, musicbrainzRelease, localRelease)
+	racePin("replace album pin", uuid.Nil, localRelease, musicbrainzRelease)
+	token := racePin("delete renewed album pin", uuid.Nil, localRelease, uuid.Nil)
+	if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, positionA, musicbrainzRelease, token); err != nil {
+		t.Fatalf("pin position with fresh token: %v", err)
+	}
+	token = racePin("delete renewed position pin", positionA, musicbrainzRelease, uuid.Nil)
+	if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, positionA, uuid.Nil, token); err != nil {
+		t.Fatalf("unpin position with fresh token: %v", err)
+	}
+	if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, uuid.Nil); err != nil {
+		t.Fatalf("unconditional album unpin: %v", err)
+	}
+	cleared, err := repo.ReadMetadataSource(ctx, releaseID)
+	if err != nil || cleared.Album.Pinned != nil || len(cleared.Tracks) != 3 || cleared.Tracks[0].Pinned != nil {
+		t.Fatalf("pins after conditional and unconditional deletes: %+v, %v", cleared, err)
+	}
+	assertPreserved("pin races")
 	// A competing first admission owns the unique album key. Roll it
 	// back after a policy change so the waiting insert uses its previous
 	// statement snapshot. Its final optimistic check must reject that row.
@@ -367,6 +471,12 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 	}
 	if err := db.NewRaw(stored, releaseID).Scan(ctx, &automatic); err != nil || !automatic {
 		t.Fatalf("offline unpin lost admitted state: %v %v", automatic, err)
+	}
+	offline, err := repo.ReadMetadataSource(ctx, releaseID)
+	if err != nil || offline.Album.Pinned != nil || offline.Album.Disabled || offline.Album.Current == nil ||
+		offline.Album.Current.ProviderReleaseID != localRelease || len(offline.Tracks) != 3 ||
+		offline.Tracks[1].Current == nil || offline.Tracks[1].Current.ProviderReleaseID != localRelease {
+		t.Fatalf("offline admitted source: %+v err=%v", offline, err)
 	}
 	if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 10, true); err != nil {
 		t.Fatal(err)

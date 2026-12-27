@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DataChange,
@@ -8,6 +8,7 @@ import {
   applyLibraryManualLyrics,
   confirmAlbumReview,
   getGetLibraryReleaseCoverImageUrl,
+  getGetMetadataSourceQueryKey,
   getLibraryPositionMetadata,
   getLibraryPublication,
   getLibraryRelease,
@@ -97,6 +98,7 @@ import {
 } from "./ReleaseMetadataEditor";
 import { useEntityRematch } from "./useEntityRematch";
 import { useLibraryReleaseRematch } from "./useLibraryReleaseRematch";
+import { useMetadataSource } from "./useMetadataSource";
 
 type PositionData = {
   metadata?: LibraryMetadataResponse;
@@ -456,9 +458,11 @@ export function useProductionLibraryReleaseModel(
     [releaseId],
   );
 
+  const queryClient = useQueryClient();
   const refreshReleaseDetail = useCallback(
     async (
       requestScope: typeof scope.current,
+      refreshSource = true,
     ): Promise<LibraryReleaseDetailResponse | undefined> => {
       if (!mounted.current || scope.current !== requestScope) return undefined;
       const generation = ++releaseReadGeneration.current;
@@ -474,9 +478,23 @@ export function useProductionLibraryReleaseModel(
       if (response.status !== 200)
         throw errorMessage(response.data, response.status);
       setRelease(response.data);
+      if (refreshSource)
+        void queryClient.invalidateQueries({
+          queryKey: getGetMetadataSourceQueryKey(requestScope.releaseId),
+        });
       return response.data;
     },
-    [],
+    [queryClient],
+  );
+
+  const sourceScope = scope.current;
+  const metadataSource = useMetadataSource(
+    releaseId,
+    !positionId && loadedReleaseID === releaseId,
+    () => {
+      if (review)
+        void refreshReleaseDetail(sourceScope, false).catch(() => undefined);
+    },
   );
 
   const rematch = useLibraryReleaseRematch({
@@ -1975,6 +1993,7 @@ export function useProductionLibraryReleaseModel(
   const overview: LibraryReleaseOverviewModel = {
     libraryHref: "#/library",
     heading: overviewHeading,
+    metadataSource,
     artistHref: overviewArtistHref,
     credentials: releaseOverviewCredits(release.artists),
     media: overviewMedia.media.map((medium) => ({

@@ -39,6 +39,7 @@ type FirstPublicationPreviewArgs = Parameters<
   typeof useFirstPublicationPreviewModel
 >[0];
 
+const confirmPublication = vi.hoisted(() => vi.fn());
 const coverEditorMockState = vi.hoisted(() => ({
   releaseID: "",
   onSnapshot: undefined as
@@ -60,7 +61,7 @@ vi.mock("./FirstPublicationPreview", () => ({
       useEffect(() => {
         args.onController?.({
           prepare: () => {},
-          confirm: () => {},
+          confirm: confirmPublication,
           selectSource: () => {},
           refresh: () => {},
         });
@@ -1978,6 +1979,153 @@ it("keeps overview positions linked and publication controllers registered witho
   expect(coverEditorControl).toBeVisible();
   expect(firstPreview).toHaveAttribute("data-aggregate-managed", "true");
   expect(secondPreview).toHaveAttribute("data-aggregate-managed", "true");
+});
+
+const sourcePath = `/api/library/releases/${releaseID}/metadata-source`;
+const editionPath = `/api/library/releases/${releaseID}/metadata-edition`;
+const savedEdition = {
+  code: "musicbrainz",
+  provider_release_id: "00000000-0000-4000-8000-000000000001",
+  title: "Stored edition",
+};
+
+function sourceSnapshot(detail: LibraryReleaseDetailResponse, writes = 0) {
+  const choice = { edition: savedEdition, saved: true };
+  return {
+    token: "abcd"[writes]?.repeat(64),
+    album: {
+      disabled: true,
+      choices: [{ ...choice, covered: writes ? 2 : 1, unavailable: false }],
+    },
+    tracks: detail.tracks?.map((track) => {
+      const { id, medium, position, displayed_number, title } = track;
+      // Another user links and pins the second track before our first PUT.
+      const pinned = id === positionID ? writes === 2 : writes > 0;
+      const unavailable = id !== positionID && !writes;
+      return {
+        id,
+        medium,
+        position,
+        displayed_number,
+        title,
+        disabled: !pinned,
+        current: pinned ? savedEdition : undefined,
+        pinned: pinned ? savedEdition.provider_release_id : undefined,
+        choices: [{ ...choice, unavailable, covered: unavailable ? 0 : 1 }],
+      };
+    }),
+  };
+}
+
+function openPinChoice(label: RegExp) {
+  const summary = screen.getByText(label, { selector: "summary" });
+  fireEvent.click(summary);
+  const details = summary.closest("details");
+  if (!details) throw new Error("Missing edition details");
+  return within(details).getByRole("button", { name: "Pin edition" });
+}
+
+it("keeps the track choice across a conflicting album snapshot and retries only on request", async () => {
+  confirmPublication.mockClear();
+  const detail = twoPositionRelease();
+  installReleaseHandlers(detail);
+  const writes = vi.fn();
+  const read = vi.fn(() =>
+    HttpResponse.json(sourceSnapshot(detail, writes.mock.calls.length)),
+  );
+  const publish = vi.fn(() => new HttpResponse(null, { status: 204 }));
+  server.use(
+    http.get(sourcePath, read),
+    http.post("/api/*", publish),
+    http.all(editionPath, async ({ request }) => {
+      const params = new URL(request.url).searchParams;
+      writes(
+        request.method,
+        params.get("position_id"),
+        params.getAll("expected_token"),
+        request.method === "PUT" ? await request.json() : undefined,
+      );
+      return writes.mock.calls.length === 1
+        ? HttpResponse.json({ detail: "Changed" }, { status: 409 })
+        : new HttpResponse(null, { status: 204 });
+    }),
+  );
+  renderScreen(releaseID);
+  expect(
+    await screen.findByText(
+      "No source selected. Linked catalogues are disabled.",
+    ),
+  ).toBeVisible();
+  fireEvent.click(screen.getByText(/Linked editions · 1/));
+  expect(
+    screen.getByText(/Catalogue disabled, saved data · Linked tracks: 1 of 2/),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Add track pin" }));
+  const search = "Title, disc or track number";
+  const tracks = { name: /Unpinned tracks/ };
+  fireEvent.change(screen.getByLabelText(search), {
+    target: { value: "Position" },
+  });
+  const select = screen.getByRole("combobox", tracks);
+  fireEvent.change(select, { target: { value: "position-2" } });
+  expect(openPinChoice(/No exact match for this track/)).toBeDisabled();
+  fireEvent.change(select, { target: { value: positionID } });
+  const pin = openPinChoice(/Stored edition · Catalogue disabled, saved data$/);
+  expect(read).toHaveBeenCalledOnce();
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.click(pin);
+
+  expect(await screen.findByText(/Sources changed/)).toBeVisible();
+  await screen.findByRole("button", {
+    name: "Remove pin · 2.2 · Position Two",
+  });
+  expect(screen.getByLabelText(search)).toHaveValue("Position");
+  expect(screen.getByRole("combobox", tracks)).toHaveValue(positionID);
+  expect(screen.queryByRole("option", { name: /Position Two/ })).toBeNull();
+  expect(pin).toBeVisible();
+  await waitFor(() => expect(pin).toBeEnabled());
+  expect(read).toHaveBeenCalledTimes(2);
+  const body = { provider_release_id: savedEdition.provider_release_id };
+  expect(writes).toHaveBeenCalledExactlyOnceWith(
+    "PUT",
+    positionID,
+    ["a".repeat(64)],
+    body,
+  );
+  fireEvent.click(pin);
+
+  const remove = { name: "Remove pin · 1.1 · Position One" };
+  const button = await screen.findByRole("button", remove);
+  await waitFor(() => expect(button).toBeEnabled());
+  fireEvent.click(button);
+  await waitFor(() => expect(screen.queryByRole("button", remove)).toBeNull());
+  expect(writes.mock.calls).toEqual([
+    ["PUT", positionID, ["a".repeat(64)], body],
+    ["PUT", positionID, ["b".repeat(64)], body],
+    ["DELETE", positionID, ["c".repeat(64)], undefined],
+  ]);
+  expect(read).toHaveBeenCalledTimes(4);
+  expect(confirmPublication).not.toHaveBeenCalled();
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("offers only a metadata source retry when the snapshot has no token", async () => {
+  const detail = twoPositionRelease();
+  installReleaseHandlers(detail);
+  const write = vi.fn(() => new HttpResponse(null, { status: 204 }));
+  server.use(
+    http.get(sourcePath, () =>
+      HttpResponse.json({ ...sourceSnapshot(detail), token: undefined }),
+    ),
+    http.all(editionPath, write),
+  );
+  renderScreen(releaseID);
+  expect(
+    await screen.findByText(/Could not read metadata sources/),
+  ).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Add track pin" })).toBeNull();
+  expect(screen.queryByText("Pin edition")).toBeNull();
+  expect(write).not.toHaveBeenCalled();
 });
 
 it("keeps one release-scoped table selection across edition and position routes", async () => {

@@ -35,7 +35,7 @@ func (fake *catalogConfirmFake) UpdateCatalogPolicies(_ context.Context, expecte
 	return fake.err
 }
 
-func catalogSettingsHandler(t *testing.T, fake *catalogConfirmFake) http.Handler {
+func catalogSettingsHandler(t *testing.T, fake CatalogSettingsRepository) http.Handler {
 	t.Helper()
 	store := apiSettingsStore{}
 	registry := settings.New(store, nil)

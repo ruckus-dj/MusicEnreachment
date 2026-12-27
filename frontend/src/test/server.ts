@@ -48,6 +48,13 @@ const defaultSettings: SetupStateBody = {
 };
 
 const defaultHandlers = [
+  http.get("/api/library/releases/:releaseId/metadata-source", () =>
+    HttpResponse.json({
+      token: "a".repeat(64),
+      album: { disabled: false, choices: [] },
+      tracks: [],
+    }),
+  ),
   http.get("/api/settings/catalogs", () =>
     HttpResponse.json([
       { code: "musicbrainz", priority: 10, enabled: true },

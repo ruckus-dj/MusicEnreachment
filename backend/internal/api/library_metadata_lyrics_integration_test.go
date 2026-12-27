@@ -157,6 +157,7 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 	})
 	metadataPath := path
 	album := "/library/releases/" + releaseID.String() + "/metadata-edition"
+	source := "/library/releases/" + releaseID.String() + "/metadata-source"
 	position := album + "?position_id=" + positionID.String()
 	pin := `{"provider_release_id":"` + editionID.String() + `"}`
 	for _, step := range []struct {
@@ -167,7 +168,9 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 		{"PUT", "/settings/catalogs/local", `{"priority":1,"enabled":false}`, 204, ""},
 		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
 		{"GET", album, "", 200, `"disabled":true`},
+		{"GET", "/library/releases/" + uuid.NewString() + "/metadata-source", "", 404, ""},
 		{"PUT", album, pin, 204, ""},
+		{"GET", source, "", 200, `"pinned":"` + editionID.String() + `"`},
 		// The media settings transaction must leave both catalog_policy and
 		// the album pin in metadata_edition intact.
 		{"PUT", "/settings/media-providers", `{"lyrics":["lrclib"],"lyrics_mode":"synced","covers":["caa","apple_music"],"artist_images":["apple_music","wikimedia"],"refresh_hours":{"lrclib":168,"apple_music":168,"caa":168,"wikimedia":168}}`, 204, ""},
