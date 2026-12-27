@@ -1,0 +1,114 @@
+package service
+
+import (
+	"context"
+	"errors"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+)
+
+// SearchPublishedAlbum only discovers secondary bindings. In particular it
+// cannot apply an incoming decision or replace the published edition.
+func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, args persistence.PublishedSearchArgs, local *MatchingLocalCatalogSnapshotService) error {
+	album, err := fetch.cache.ReadPublishedSearch(ctx, args, fetch.now().UTC())
+	if err != nil {
+		return publishedSearchError(err)
+	}
+	var provider catalog.CatalogProvider
+	switch args.Code {
+	case "local":
+		provider = local.provider
+	case "musicbrainz":
+		if err := fetch.checkPublishedSearchPriority(ctx); err != nil {
+			return publishedSearchError(err)
+		}
+		ctx = musicbrainz.WithBackgroundCheck(ctx, fetch.checkPublishedSearchPriority)
+		source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+		if err != nil {
+			return err
+		}
+		if source.ID != args.SourceID || source.ConfigurationIdentity != args.ConfigurationIdentity {
+			return nil
+		}
+		scope, err := fetch.matchingLocalRecheckProviderScope(ctx, source)
+		if err != nil {
+			return err
+		}
+		provider = fetch.musicBrainzCatalog(scope)
+	default:
+		return catalog.ErrIncomplete
+	}
+	result, err := searchPublishedCatalog(ctx, album, provider)
+	if err != nil {
+		return publishedSearchError(err)
+	}
+	return publishedSearchError(fetch.cache.CompletePublishedSearch(ctx, args, fetch.now().UTC(), album, result))
+}
+
+var errPublishedSearchYield = errors.New("published search yielded to foreground work")
+
+func (fetch *ProviderFetchService) checkPublishedSearchPriority(ctx context.Context) error {
+	busy, err := fetch.cache.RequiredMusicBrainzWorkReady(ctx)
+	if err != nil {
+		return err
+	}
+	if busy {
+		return errPublishedSearchYield
+	}
+	return nil
+}
+
+// A stale delivery must not retry against new inputs. Its reservation expires
+// independently of River, with the previous successful clock intact.
+func publishedSearchError(err error) error {
+	if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrMatchingAlbumReview) || errors.Is(err, errPublishedSearchYield) {
+		return nil
+	}
+	return err
+}
+
+func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbum, provider catalog.CatalogProvider) (persistence.PublishedSearchResult, error) {
+	var result persistence.PublishedSearchResult
+	// CURRENT can outlive every location of its original file.
+	members := persistence.MatchingMembersFromCaptures(album.Captures)
+	if !matchingGroupAudioReady(album.Captures) || len(members) == 0 || len(members) != len(album.Positions) {
+		return result, catalog.ErrIncomplete
+	}
+	candidates, err := provider.Candidates(ctx, members, domain.Default)
+	if err != nil {
+		return result, err
+	}
+	if provider.Code() == "musicbrainz" {
+		if len(candidates.Evidence) == 0 || candidates.NoResult != (len(candidates.Shortlist) == 0) {
+			return result, catalog.ErrIncomplete
+		}
+		result.Evidence = append([]persistence.MatchingProviderLayoutEvidence(nil), candidates.Evidence...)
+		if candidates.CanonicalDependencies != nil {
+			last := &result.Evidence[len(result.Evidence)-1]
+			last.CanonicalDependencies = candidates.CanonicalDependencies
+			last.CanonicalScoringDependencies = candidates.CanonicalScoringDependencies
+		}
+	} else {
+		result.Local = candidates.Local
+	}
+	if len(candidates.Shortlist) != len(candidates.Layouts) {
+		return result, catalog.ErrIncomplete
+	}
+	if candidates.Recovery != nil && candidates.Recovery.Truncated {
+		return result, catalog.ErrIncomplete
+	}
+	for _, receipt := range candidates.AlbumFirst {
+		if receipt.Artist != nil && receipt.Artist.Recovery != nil && receipt.Artist.Recovery.Truncated {
+			return result, catalog.ErrIncomplete
+		}
+	}
+	result.Target, result.Pairs, err = rankPublishedEditions(ctx, album, candidates.Layouts, candidates.Releases)
+	if err == nil && result.Target != uuid.Nil && len(result.Pairs) != len(album.Positions) {
+		result.Target, result.Pairs = uuid.Nil, nil
+	}
+	return result, err
+}

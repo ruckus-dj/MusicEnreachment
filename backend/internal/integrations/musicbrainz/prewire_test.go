@@ -75,3 +75,54 @@ func TestPreWireCheckRunsAfterPublicAdmission(t *testing.T) {
 		t.Fatal("pre-wire denial omitted an observed rate admission")
 	}
 }
+
+func TestBackgroundPreWireChecks(t *testing.T) {
+	busy := errors.New("foreground work pending")
+	denied := errors.New("reservation refused")
+	for _, tc := range []struct {
+		name                string
+		background, request error
+		want                error
+		order               string
+	}{
+		{"busy", busy, denied, busy, "B"},
+		{"denied", nil, denied, denied, "BR"},
+		{"allowed", nil, nil, nil, "BRW"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls string
+			transport := preWireTransport{base: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
+				calls += "W"
+				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+			})}
+			ctx := t.Context()
+			for attempt := range 2 {
+				calls = ""
+				ctx = WithBackgroundCheck(ctx, func(context.Context) error {
+					calls += "B"
+					return tc.background
+				})
+				ctx = WithPreWireCheck(ctx, func(context.Context) error {
+					calls += "R"
+					return tc.request
+				})
+				collector := &responseCollector{}
+				req, err := http.NewRequestWithContext(context.WithValue(ctx, requestCollectorKey{}, collector),
+					http.MethodGet, "https://example.invalid/", nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp, err := transport.RoundTrip(req)
+				if resp != nil {
+					if closeErr := resp.Body.Close(); closeErr != nil {
+						t.Fatal(closeErr)
+					}
+				}
+				if calls != tc.order || !errors.Is(err, tc.want) || !errors.Is(collector.preWireError, tc.want) ||
+					collector.dispatched != (tc.want == nil) || (resp != nil) != collector.dispatched {
+					t.Fatalf("attempt %d: calls %q, err %v, recorded %v, dispatched %t", attempt, calls, err, collector.preWireError, collector.dispatched)
+				}
+			}
+		})
+	}
+}

@@ -34,6 +34,7 @@ var (
 
 type requestCollectorKey struct{}
 type preWireCheckKey struct{}
+type backgroundCheckKey struct{}
 type durableLookupRetryKey struct{}
 type recordingProbeKey struct{}
 type mandatoryArtistSearchDispatchKey struct{}
@@ -80,6 +81,12 @@ func WithPreWireCheck(ctx context.Context, check func(context.Context) error) co
 	return context.WithValue(ctx, preWireCheckKey{}, check)
 }
 
+// WithBackgroundCheck keeps the scheduling check independent of per-request
+// reservations. Replacing a reservation on retry cannot stack callbacks.
+func WithBackgroundCheck(ctx context.Context, check func(context.Context) error) context.Context {
+	return context.WithValue(ctx, backgroundCheckKey{}, check)
+}
+
 type responseCollector struct {
 	kind          requestKind
 	directLookup  bool
@@ -116,10 +123,11 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	// Do not reserve a request-specific attempt for a disabled catalog.
 	requestCheck, _ := ctx.Value(preWireCheckKey{}).(func(context.Context) error)
+	background, _ := ctx.Value(backgroundCheckKey{}).(func(context.Context) error)
 	checks := []func(context.Context) error{t.checkCatalog}
-	if requestCheck != nil {
+	if background != nil || requestCheck != nil {
 		// A reservation can wait on locks while the catalog is disabled.
-		checks = append(checks, requestCheck, t.checkCatalog)
+		checks = append(checks, background, requestCheck, t.checkCatalog)
 	}
 	for _, check := range checks {
 		if check == nil {

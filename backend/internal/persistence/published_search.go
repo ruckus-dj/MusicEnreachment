@@ -1,0 +1,218 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/uptrace/bun"
+)
+
+type PublishedSearchResult struct {
+	Target   uuid.UUID
+	Pairs    []MatchingLayoutDecisionAssignment
+	Local    domain.LocalSelectionEvidence
+	Evidence []MatchingProviderLayoutEvidence
+}
+
+// Provider retrieval and scoring take place outside both transactions.
+func (repository *ProviderCacheRepository) ReadPublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time) (PublishedAlbum, error) {
+	var album PublishedAlbum
+	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := lockPublishedSearch(ctx, tx, args, now); err != nil {
+			return err
+		}
+		var err error
+		album, err = readPublishedCurrent(ctx, tx, args.ReleaseID)
+		return err
+	})
+	return album, err
+}
+
+func (result PublishedSearchResult) validate(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, provider uuid.UUID) error {
+	if args.Code == "local" {
+		if provider != localProviderID || result.Target != uuid.Nil && !slices.Contains(result.Local.ReleaseIDs, result.Target) {
+			return ErrIncomingMatchConflict
+		}
+		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.Local.HeaderDigest, result.Local.ReleaseIDs, result.Local.LayoutDigest)
+	}
+	for _, stage := range result.Evidence {
+		if stage.ProviderID != provider || stage.ProviderSourceID != args.SourceID || stage.ConfigurationIdentity != args.ConfigurationIdentity {
+			return ErrIncomingMatchConflict
+		}
+	}
+	if err := validateMatchingLocalRecheckEvidenceTx(ctx, tx, result.Evidence); err != nil {
+		return err
+	}
+	if result.Target != uuid.Nil {
+		var key string
+		if err := tx.NewRaw(`SELECT provider_key FROM provider_release WHERE id=? AND provider_id=?`, result.Target, provider).Scan(ctx, &key); err != nil {
+			return err
+		}
+		if !slices.Contains(result.Evidence[len(result.Evidence)-1].ReleaseKeys, key) {
+			return ErrIncomingMatchConflict
+		}
+	}
+	return nil
+}
+
+func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time, expected PublishedAlbum, result PublishedSearchResult) error {
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		provider, err := lockPublishedSearch(ctx, tx, args, now)
+		if err != nil {
+			return err
+		}
+		if err := result.validate(ctx, tx, args, provider); err != nil {
+			return err
+		}
+		if result.Target != uuid.Nil {
+			if err := lockAutomaticBinding(ctx, tx, "release", provider, result.Target); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT local_release_id FROM provider_local_release
+			WHERE local_release_id=? OR (provider_id=? AND provider_release_id=?)
+			ORDER BY provider_release_id,provider_id FOR UPDATE`, args.ReleaseID, provider, result.Target); err != nil {
+			return err
+		}
+		if _, err := lockMatchingAlbumCurrent(ctx, tx, args.ReleaseID); err != nil {
+			return err
+		}
+		if err := lockMatchingAlbumAuthority(ctx, tx, []uuid.UUID{args.ReleaseID}); err != nil {
+			return err
+		}
+		// Recheck eligibility after waiting for binding, album and pin writers.
+		if _, err := lockPublishedSearch(ctx, tx, args, now); err != nil {
+			return err
+		}
+		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, expected); err != nil {
+			return err
+		}
+		if result.Target != uuid.Nil {
+			tracks, lost := publishedTargets(expected.Positions, result.Pairs)
+			if len(lost) == 0 && len(tracks) == len(result.Pairs) {
+				if err := insertPublishedBindings(ctx, tx, args, provider, result.Target, tracks); err != nil {
+					return err
+				}
+			}
+		}
+		return writeCurrentMatchingRow(ctx, tx, "finish published catalog search",
+			`UPDATE catalog_search_schedule SET delivery_id=NULL,retry_after=NULL,last_success_at=?
+				WHERE release_id=? AND code=? AND delivery_id=?`, now, args.ReleaseID, args.Code, args.DeliveryID)
+	})
+}
+
+func validatePublishedInputs(ctx context.Context, tx bun.Tx, id uuid.UUID, expected PublishedAlbum) error {
+	for _, query := range []string{
+		`SELECT source_sha256 FROM media_variant WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY source_sha256 FOR UPDATE`,
+		`SELECT id FROM media_metadata_result WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
+		`SELECT id FROM media_fingerprint_result WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
+		`SELECT id FROM media_probe_result WHERE id IN (SELECT p.source_probe_result_id FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, id); err != nil {
+			return err
+		}
+	}
+	current, err := readPublishedCurrent(ctx, tx, id)
+	if err != nil {
+		return err
+	}
+	if current.Threshold != expected.Threshold || !maps.Equal(current.Positions, expected.Positions) || !maps.Equal(current.Generations, expected.Generations) {
+		return ErrIncomingMatchConflict
+	}
+	before, err := matchingLocalRecheckCaptureDigest(expected.Captures)
+	if err != nil {
+		return err
+	}
+	after, err := matchingLocalRecheckCaptureDigest(current.Captures)
+	if err != nil {
+		return err
+	}
+	if before != after {
+		return ErrIncomingMatchConflict
+	}
+	return nil
+}
+
+// One conflict rolls back the release and every position in the caller's
+// transaction. Never remap a track shared with a different position.
+func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, providerID, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID) error {
+	releaseID := args.ReleaseID
+	positions := slices.SortedFunc(maps.Keys(tracks), compareMatchingUUIDs)
+	choices := make(map[uuid.UUID]metadataEdition)
+	for _, id := range append(positions, uuid.Nil) {
+		choice, err := readMetadataEdition(ctx, tx, releaseID, id)
+		if err != nil {
+			return err
+		}
+		if choice.ProviderReleaseID == uuid.Nil {
+			return ErrIncomingMatchConflict
+		}
+		choices[id] = choice
+	}
+	if err := requireCurrentMatchingRelease(ctx, tx, providerID, target); err != nil {
+		return err
+	}
+	if err := insertMatchingBinding(ctx, tx, "release", providerID, target, releaseID, "automatic", DecisionOriginMatching); err != nil {
+		return err
+	}
+	for _, position := range positions {
+		entity := tracks[position]
+		if err := lockAutomaticBinding(ctx, tx, "track", providerID, entity); err != nil {
+			return err
+		}
+		var local uuid.UUID
+		// MusicBrainz stores presence on the accepted source projection.
+		// The shared track row holds its identity even when present is false.
+		err := tx.NewRaw(`SELECT r.track_id FROM release_track r
+			JOIN provider_release_track pt ON pt.provider_id=? AND pt.release_id=? AND pt.id=?
+			WHERE (CASE WHEN ?='local' THEN pt.present ELSE EXISTS (
+				SELECT FROM provider_source_release_track st WHERE st.provider_source_id=?
+				AND st.provider_id=pt.provider_id AND st.release_id=pt.release_id AND st.track_id=pt.id AND st.present
+			) END) AND r.id=? AND r.release_id=? AND NOT EXISTS (
+				SELECT FROM release_track other WHERE other.track_id=r.track_id AND other.id<>r.id)`,
+			providerID, target, entity, args.Code, args.SourceID, position, releaseID).Scan(ctx, &local)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrIncomingMatchConflict
+		}
+		if err != nil {
+			return err
+		}
+		var existing uuid.UUID
+		err = tx.NewRaw(`SELECT provider_track_id FROM provider_local_track
+			WHERE provider_id=? AND local_track_id=? FOR UPDATE`, providerID, local).Scan(ctx, &existing)
+		if err == nil {
+			if existing != entity {
+				return ErrIncomingMatchConflict
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if err := insertMatchingBinding(ctx, tx, "track", providerID, entity, local, "automatic", DecisionOriginMatching); err != nil {
+			return err
+		}
+	}
+	for id, before := range choices {
+		after, err := readMetadataEdition(ctx, tx, releaseID, id)
+		if err != nil {
+			return err
+		}
+		if before != after {
+			return ErrIncomingMatchConflict
+		}
+	}
+	return nil
+}

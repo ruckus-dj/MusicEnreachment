@@ -27,6 +27,21 @@ func (r *PublishedEditionRechecker) RecheckPublishedEditions(ctx context.Context
 // Build the sources once. In particular, never compare a historical pair
 // confidence from CURRENT with a fresh album score from the new list.
 func comparePublishedEditions(ctx context.Context, album persistence.PublishedAlbum) (uuid.UUID, []persistence.MatchingLayoutDecisionAssignment, error) {
+	if album.CurrentKey == "" {
+		return uuid.Nil, nil, catalog.ErrIncomplete
+	}
+	rows := album.Snapshot.Releases
+	reader := catalogdb.SnapshotReader{ProviderCode: "musicbrainz"}
+	releases, err := reader.LoadReleases(album.Snapshot.Source.ProviderID, rows, domain.ReleaseMatching())
+	if err != nil {
+		return uuid.Nil, nil, err
+	}
+	return rankPublishedEditions(ctx, album, rows, releases)
+}
+
+// With no incumbent in this catalog the result is evidence for an additional
+// binding only. The caller still has to verify coverage of every CURRENT.
+func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum, rows []catalogdb.MatchingRelease, releases []domain.Release) (uuid.UUID, []persistence.MatchingLayoutDecisionAssignment, error) {
 	view, err := incomingFilesFromCaptures(album.Captures)
 	if err != nil {
 		return uuid.Nil, nil, err
@@ -47,12 +62,6 @@ func comparePublishedEditions(ctx context.Context, album persistence.PublishedAl
 			return uuid.Nil, nil, catalog.ErrIncomplete
 		}
 	}
-	rows := album.Snapshot.Releases
-	reader := catalogdb.SnapshotReader{ProviderCode: "musicbrainz"}
-	releases, err := reader.LoadReleases(album.Snapshot.Source.ProviderID, rows, domain.ReleaseMatching())
-	if err != nil {
-		return uuid.Nil, nil, err
-	}
 	if len(releases) != len(rows) {
 		return uuid.Nil, nil, catalog.ErrIncomplete
 	}
@@ -60,8 +69,11 @@ func comparePublishedEditions(ctx context.Context, album persistence.PublishedAl
 	var incumbent *matching.TrialResult
 	var challengers matching.TrialRanking
 	for i, row := range rows {
-		if !row.Complete || row.ID == uuid.Nil || len(row.Tracks) == 0 {
+		if !row.Complete || row.ID == uuid.Nil || (len(row.Tracks) == 0 && album.CurrentKey != "") {
 			return uuid.Nil, nil, catalog.ErrIncomplete
+		}
+		if len(row.Tracks) == 0 {
+			continue
 		}
 		card, err := matchingEdition(releases[i], row, acoustic, nil)
 		if err != nil {
@@ -80,11 +92,11 @@ func comparePublishedEditions(ctx context.Context, album persistence.PublishedAl
 			challengers.Consider(result, album.Threshold)
 		}
 	}
-	if incumbent == nil {
+	if album.CurrentKey != "" && incumbent == nil {
 		return uuid.Nil, nil, catalog.ErrIncomplete
 	}
 	best := challengers.Best
-	if best == nil || best.Score.Value <= incumbent.Score.Value {
+	if best == nil || (incumbent != nil && best.Score.Value <= incumbent.Score.Value) {
 		return uuid.Nil, nil, ctx.Err()
 	}
 	// Coverage applies to the actual winner, never to a convenient runner-up.

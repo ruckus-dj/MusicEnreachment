@@ -1,0 +1,104 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+)
+
+type publishedCatalogStub struct {
+	code       string
+	candidates catalog.Candidates
+	err        error
+}
+
+func (p publishedCatalogStub) Code() string { return p.code }
+func (p publishedCatalogStub) Name() string { return p.code }
+func (p publishedCatalogStub) Candidates(_ context.Context, members []domain.CatalogMember, mode domain.CatalogMode) (catalog.Candidates, error) {
+	if len(members) != 2 || members[0].WorkID != uuid.Nil || members[0].CaptureAnalysisID == nil || mode != domain.Default {
+		return catalog.Candidates{}, errors.New("expected original CURRENT analyses without source locations")
+	}
+	if p.err != nil {
+		return catalog.Candidates{}, p.err
+	}
+	return p.candidates.Prepare(p, uuid.New())
+}
+
+func TestPublishedSearchFromCurrent(t *testing.T) {
+	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
+	album := persistence.PublishedAlbum{
+		Positions: map[uuid.UUID]domain.MediaVariantID{uuid.New(): first, uuid.New(): second},
+		Captures: []persistence.IncomingGroupingCapture{
+			matchingLayoutIncomingCapture(first, uuid.Nil, 1),
+			matchingLayoutIncomingCapture(second, uuid.Nil, 2),
+		},
+		Threshold: .7,
+	}
+	for i := range album.Captures {
+		c := &album.Captures[i]
+		c.LocationID, c.WorkID = uuid.Nil, uuid.Nil
+	}
+	ctx := t.Context()
+	card := matchingLayoutIncomingRelease("a", 2, "{}")
+	other := matchingLayoutIncomingRelease("b", 2, "{}")
+	provider := publishedCatalogStub{code: "local", candidates: catalog.Candidates{
+		Shortlist: []string{"a"}, Layouts: []catalogdb.MatchingRelease{card},
+		Local: domain.LocalSelectionEvidence{HeaderDigest: "headers", LayoutDigest: "layout", ReleaseIDs: []uuid.UUID{card.ID}},
+	}}
+	album.Captures[0].Fingerprint = nil
+	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+		t.Fatalf("missing fingerprint = %v", err)
+	}
+	album.Captures[0].Fingerprint = new("fp")
+	result, err := searchPublishedCatalog(ctx, album, provider)
+	if err != nil || result.Target != card.ID || len(result.Pairs) != 2 || result.Local.LayoutDigest != "layout" {
+		t.Fatalf("local result=%+v err=%v", result, err)
+	}
+	empty := matchingLayoutIncomingRelease("empty", 0, "{}")
+	provider.candidates.Shortlist = []string{"empty", "a"}
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{empty, card}
+	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != card.ID {
+		t.Fatalf("empty Local edition hid the winner: %+v %v", result, err)
+	}
+	provider.candidates.Shortlist = []string{"a"}
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{card}
+	provider.code = "musicbrainz"
+	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+		t.Fatalf("accepted no MusicBrainz evidence: %v", err)
+	}
+	source := uuid.New()
+	provider.candidates.Evidence = []domain.MatchingProviderLayoutEvidence{{ProviderSourceID: source}}
+	result, err = searchPublishedCatalog(ctx, album, provider)
+	if err != nil || result.Target != card.ID || len(result.Evidence) != 1 || result.Evidence[0].ProviderSourceID != source {
+		t.Fatalf("MusicBrainz result=%+v err=%v", result, err)
+	}
+	provider.candidates.Recovery = &catalog.Recovery{}
+	provider.candidates.Shortlist = []string{"b", "a"}
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{other, card}
+	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != card.ID {
+		t.Fatalf("stable recovery result=%+v err=%v", result, err)
+	}
+	provider.candidates.Shortlist = []string{"a"}
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{matchingLayoutIncomingRelease("a", 1, "{}")}
+	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Pairs) != 0 {
+		t.Fatalf("partial coverage result=%+v err=%v", result, err)
+	}
+	provider.candidates = catalog.Candidates{NoResult: true, Evidence: provider.candidates.Evidence}
+	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Evidence) == 0 {
+		t.Fatalf("accepted empty search result=%+v err=%v", result, err)
+	}
+	provider.candidates.Recovery = &catalog.Recovery{Truncated: true}
+	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+		t.Fatalf("truncated recovery completed: %v", err)
+	}
+	provider.err = errors.New("catalog unavailable")
+	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, provider.err) {
+		t.Fatalf("lost retrieval failure: %v", err)
+	}
+}

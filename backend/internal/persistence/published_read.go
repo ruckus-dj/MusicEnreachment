@@ -2,6 +2,8 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -12,11 +14,12 @@ import (
 
 // PublishedAlbum holds the common inputs for scoring the incumbent and challengers.
 type PublishedAlbum struct {
-	CurrentKey string
-	Positions  map[uuid.UUID]domain.MediaVariantID
-	Captures   []IncomingGroupingCapture
-	Threshold  float64
-	Snapshot   ProviderMatchingSnapshot
+	CurrentKey  string
+	Positions   map[uuid.UUID]domain.MediaVariantID
+	Generations map[uuid.UUID]uuid.UUID
+	Captures    []IncomingGroupingCapture
+	Threshold   float64
+	Snapshot    ProviderMatchingSnapshot
 }
 
 // Reuse the admitted album choice. A secondary MB binding alone does not
@@ -38,27 +41,61 @@ const publishedMBFrom = `
 // The caller owns list freshness, manual authority, coverage and transaction
 // retries. Missing original evidence invalidates the entire comparison.
 func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid.UUID, configurationIdentity string, delta MusicBrainzEditionDelta) (PublishedAlbum, error) {
-	var rows []struct {
+	var scope struct {
 		Endpoint   string
 		CurrentKey string
+	}
+	table, key := delta.tableAndKey()
+	if err := tx.NewRaw(`SELECT s.endpoint,b.binding_provider_key AS current_key`+publishedMBFrom+publishedMembership+`
+		AND d.release_id=? LIMIT 1`,
+		sourceID, configurationIdentity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, releaseID).Scan(ctx, &scope); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return PublishedAlbum{}, ErrIncomingMatchConflict
+		}
+		return PublishedAlbum{}, fmt.Errorf("read published album membership: %w", err)
+	}
+	album, err := readPublishedCurrent(ctx, tx, releaseID)
+	if err != nil {
+		return PublishedAlbum{}, err
+	}
+	album.CurrentKey = scope.CurrentKey
+	keys := append([]string{album.CurrentKey}, delta.Keys...)
+	slices.Sort(keys)
+	keys = slices.Compact(keys)
+	if err := ensurePublishedRecordings(ctx, tx, sourceID, configurationIdentity, keys); err != nil {
+		return PublishedAlbum{}, err
+	}
+	// M19 proves list readiness with release-only data. Scoring needs the
+	// actual position overrides, embedded credits and accepted recordings.
+	album.Snapshot, err = readCanonicalMatchingProjection(ctx, tx, scope.Endpoint, configurationIdentity, keys, nil, true, false)
+	if err != nil {
+		return PublishedAlbum{}, err
+	}
+	if album.Snapshot.CanonicalDependencies == nil || album.Snapshot.Source.ID != sourceID || len(album.Snapshot.Releases) != len(keys) {
+		return PublishedAlbum{}, ErrIncomingMatchConflict
+	}
+	return album, nil
+}
+
+func readPublishedCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (PublishedAlbum, error) {
+	var rows []struct {
 		PositionID uuid.UUID
 		Generation uuid.UUID
 		Source     domain.MediaVariantID `bun:"source_sha256"`
 	}
-	table, key := delta.tableAndKey()
-	if err := tx.NewRaw(`SELECT s.endpoint,b.binding_provider_key AS current_key,
-		t.position_id,t.generation,t.source_sha256`+publishedMBFrom+publishedMembership+`
-		AND d.release_id=? ORDER BY r.medium,r.position,r.id`,
-		sourceID, configurationIdentity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, releaseID).Scan(ctx, &rows); err != nil {
+	if err := tx.NewRaw(`SELECT t.position_id,t.generation,t.source_sha256
+		FROM release_track r JOIN track_publication t ON t.position_id=r.id
+		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
+		WHERE r.release_id=? ORDER BY r.medium,r.position,r.id`, releaseID).Scan(ctx, &rows); err != nil {
 		return PublishedAlbum{}, fmt.Errorf("read published album positions: %w", err)
 	}
 	if len(rows) == 0 {
 		return PublishedAlbum{}, ErrIncomingMatchConflict
 	}
 	album := PublishedAlbum{
-		CurrentKey: rows[0].CurrentKey,
-		Positions:  make(map[uuid.UUID]domain.MediaVariantID, len(rows)),
-		Captures:   make([]IncomingGroupingCapture, 0, len(rows)),
+		Positions:   make(map[uuid.UUID]domain.MediaVariantID, len(rows)),
+		Generations: make(map[uuid.UUID]uuid.UUID, len(rows)),
+		Captures:    make([]IncomingGroupingCapture, 0, len(rows)),
 	}
 	for _, row := range rows {
 		// The rewrite reader follows CURRENT's original SHA and probe even
@@ -73,6 +110,7 @@ func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid
 			return PublishedAlbum{}, ErrMatchingAlbumReview
 		}
 		album.Positions[row.PositionID] = row.Source
+		album.Generations[row.PositionID] = row.Generation
 		album.Captures = append(album.Captures, *capture)
 	}
 	raw, err := readMatchingLayoutPairThreshold(ctx, tx, true)
@@ -82,21 +120,6 @@ func readPublishedAlbum(ctx context.Context, tx bun.Tx, releaseID, sourceID uuid
 	album.Threshold, err = parseMatchingLayoutPairThreshold(raw)
 	if err != nil {
 		return PublishedAlbum{}, err
-	}
-	keys := append([]string{album.CurrentKey}, delta.Keys...)
-	slices.Sort(keys)
-	keys = slices.Compact(keys)
-	if err := ensurePublishedRecordings(ctx, tx, sourceID, configurationIdentity, keys); err != nil {
-		return PublishedAlbum{}, err
-	}
-	// M19 proves list readiness with release-only data. Scoring needs the
-	// actual position overrides, embedded credits and accepted recordings.
-	album.Snapshot, err = readCanonicalMatchingProjection(ctx, tx, rows[0].Endpoint, configurationIdentity, keys, nil, true, false)
-	if err != nil {
-		return PublishedAlbum{}, err
-	}
-	if album.Snapshot.CanonicalDependencies == nil || album.Snapshot.Source.ID != sourceID || len(album.Snapshot.Releases) != len(keys) {
-		return PublishedAlbum{}, ErrIncomingMatchConflict
 	}
 	return album, nil
 }

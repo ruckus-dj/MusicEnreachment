@@ -1,0 +1,163 @@
+package persistence
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/uptrace/bun"
+)
+
+type PublishedSearchArgs struct {
+	ReleaseID             uuid.UUID `json:"release_id"`
+	DeliveryID            uuid.UUID `json:"delivery_id"`
+	Code                  string    `json:"code"`
+	SourceID              uuid.UUID `json:"source_id"`
+	ConfigurationIdentity string    `json:"configuration_identity"`
+}
+
+func (PublishedSearchArgs) Kind() string { return "published_search_v1" }
+
+func (args PublishedSearchArgs) InsertOpts() river.InsertOpts {
+	queue := MatchingLocalQueue
+	if args.Code == "musicbrainz" {
+		queue = MusicBrainzFetchQueue
+	}
+	return river.InsertOpts{Queue: queue, Priority: 4}
+}
+
+func (args PublishedSearchArgs) sourceFields() (*uuid.UUID, *string) {
+	if args.Code == "local" {
+		return nil, nil
+	}
+	return &args.SourceID, &args.ConfigurationIdentity
+}
+
+func lockPublishedCatalog(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, source *AutomaticFallbackProviderSource) error {
+	if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
+		return err
+	}
+	if args.Code == "local" && args.SourceID == uuid.Nil && args.ConfigurationIdentity == "" {
+		return nil
+	}
+	if args.Code != "musicbrainz" || args.SourceID == uuid.Nil || args.ConfigurationIdentity == "" {
+		return ErrIncomingMatchConflict
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('musicbrainz-config'))`); err != nil {
+		return err
+	}
+	var providerID uuid.UUID
+	var endpoint string
+	err := tx.NewRaw(`SELECT s.provider_id,s.endpoint FROM provider_source s
+		JOIN provider p ON p.id=s.provider_id AND p.code='musicbrainz'
+		JOIN app_setting a ON a.setting_name='musicbrainz_config_identity' AND a.setting_value=s.configuration_identity
+		WHERE s.id=? AND s.configuration_identity=? FOR SHARE OF s`, args.SourceID, args.ConfigurationIdentity).Scan(ctx, &providerID, &endpoint)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIncomingMatchConflict
+	}
+	if err != nil {
+		return err
+	}
+	if source != nil && (source.ProviderID != providerID || source.Endpoint != endpoint) {
+		return ErrIncomingMatchConflict
+	}
+	return nil
+}
+
+// A pin protects the publication choice, not catalog discovery.
+const publishedSearchFrom = `
+	FROM metadata_edition d
+	JOIN provider p ON p.code=?
+	LEFT JOIN catalog_policy policy ON policy.code=p.code
+	JOIN LATERAL (
+		SELECT min(t.validated_at) AS first_at FROM release_track r
+		JOIN track_publication t ON t.position_id=r.id
+		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
+		WHERE r.release_id=d.release_id
+	) pub ON pub.first_at IS NOT NULL
+	`
+
+const publishedSearchEligible = `WHERE d.position_id IS NULL AND COALESCE(policy.enabled,true)
+	AND NOT EXISTS (SELECT FROM provider_local_release b
+		WHERE b.local_release_id=d.release_id AND b.provider_id=p.id)
+	AND NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
+		WHERE a.release_id=d.release_id AND b.provider_id=p.id)`
+
+const publishedSearchDue = publishedSearchFrom + `JOIN catalog_search_schedule s ON s.release_id=d.release_id AND s.code=p.code
+	` + publishedSearchEligible + `
+	AND COALESCE(s.last_success_at,s.first_seen_at)
+		<= ?::timestamptz - COALESCE(policy.search_interval_hours,720)*interval '1 hour'`
+
+func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {
+	args := PublishedSearchArgs{Code: code, DeliveryID: uuid.New()}
+	if code == "musicbrainz" && source != nil {
+		args.SourceID, args.ConfigurationIdentity = source.ID, source.ConfigurationIdentity
+	}
+	if client == nil {
+		return errors.New("published search requires a River client")
+	}
+	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockPublishedCatalog(ctx, tx, args, source); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('catalog-search-schedule'))`); err != nil {
+			return err
+		}
+		// Freeze the first observation even when nothing is due yet. A later
+		// rewrite may update validated_at but cannot restart this clock.
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule(release_id,code,first_seen_at)
+			SELECT d.release_id,p.code,pub.first_at`+publishedSearchFrom+publishedSearchEligible+`
+			AND NOT EXISTS (SELECT FROM catalog_search_schedule s WHERE s.release_id=d.release_id AND s.code=p.code)
+			ORDER BY pub.first_at,d.release_id LIMIT 32 ON CONFLICT (release_id,code) DO NOTHING`, code); err != nil {
+			return err
+		}
+		// Expired reservations move behind albums that were already due.
+		sourceID, identity := args.sourceFields()
+		err := tx.NewRaw(`SELECT d.release_id`+publishedSearchDue+`
+			AND (s.retry_after IS NULL OR s.retry_after<=?)
+			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
+				WHERE busy.release_id IS NOT NULL AND busy.code=p.code
+				AND busy.delivery_id IS NOT NULL AND busy.retry_after>?)
+			ORDER BY COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),d.release_id
+			LIMIT 1 FOR UPDATE OF d,s SKIP LOCKED`, code, now, now, now).Scan(ctx, &args.ReleaseID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
+			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?
+			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), sourceID, identity, args.ReleaseID, code); err != nil {
+			return err
+		}
+		opts := args.InsertOpts()
+		_, err = client.InsertTx(ctx, tx.Tx, args, &opts)
+		return err
+	})
+}
+
+// The caller holds the output admission gate both when reading the album
+// and when committing the result. Only the current delivery can advance it.
+func lockPublishedSearch(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time) (uuid.UUID, error) {
+	if err := lockPublishedCatalog(ctx, tx, args, nil); err != nil {
+		return uuid.Nil, err
+	}
+	var providerID uuid.UUID
+	sourceID, identity := args.sourceFields()
+	err := tx.NewRaw(`SELECT p.id`+publishedSearchDue+`
+		AND d.release_id=? AND s.delivery_id=? AND s.retry_after>?
+		AND s.source_id IS NOT DISTINCT FROM ?
+		AND s.configuration_identity IS NOT DISTINCT FROM ?
+		FOR UPDATE OF s`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity).Scan(ctx, &providerID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return uuid.Nil, ErrIncomingMatchConflict
+	}
+	return providerID, err
+}

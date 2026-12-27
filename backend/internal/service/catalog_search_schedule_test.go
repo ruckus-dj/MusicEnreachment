@@ -76,9 +76,10 @@ func TestScheduledSearchUsesOnlyRequestedCatalog(t *testing.T) {
 }
 
 type scheduleRecorder struct {
-	busy      bool
-	localErr  error
-	local, mb time.Time
+	busy                        bool
+	localErr                    error
+	local, mb                   time.Time
+	publishedLocal, publishedMB time.Time
 }
 
 func (r *scheduleRecorder) RequiredMusicBrainzWorkReady(context.Context) (bool, error) {
@@ -97,6 +98,18 @@ func (r *scheduleRecorder) ScheduleIncomingCatalogSearch(_ context.Context, code
 	return nil
 }
 
+func (r *scheduleRecorder) SchedulePublishedSearch(_ context.Context, _ persistence.RiverInserter, code string, source *persistence.AutomaticFallbackProviderSource, now time.Time) error {
+	if code == "local" && source == nil {
+		r.publishedLocal = now
+		return nil
+	}
+	if code != "musicbrainz" || source == nil || source.ID == uuid.Nil {
+		return errors.New("invalid published search source")
+	}
+	r.publishedMB = now
+	return nil
+}
+
 func TestCatalogScheduleIndependentClocks(t *testing.T) {
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	store := &scheduleRecorder{busy: true}
@@ -108,19 +121,19 @@ func TestCatalogScheduleIndependentClocks(t *testing.T) {
 	}
 	run := func() error {
 		now = now.Add(time.Minute)
-		return scheduleCatalogSearches(t.Context(), now, store, resolve)
+		return scheduleCatalogSearches(t.Context(), now, store, nil, resolve)
 	}
-	if err := run(); err != nil || resolutions != 0 || store.local != now || !store.mb.IsZero() {
+	if err := run(); err != nil || resolutions != 0 || store.local != now || !store.mb.IsZero() || store.publishedLocal != now || !store.publishedMB.IsZero() {
 		t.Fatalf("foreground priority: %+v, %v", store, err)
 	}
 	store.busy = false
 	configErr = ErrMusicBrainzConfigurationMissing
-	if err := run(); err != nil || resolutions != 1 || store.local != now || !store.mb.IsZero() {
+	if err := run(); err != nil || resolutions != 1 || store.local != now || !store.mb.IsZero() || store.publishedLocal != now || !store.publishedMB.IsZero() {
 		t.Fatalf("missing source blocked Local: %+v, %v", store, err)
 	}
 	configErr = nil
 	store.localErr = errors.New("Local unavailable")
-	if err := run(); !errors.Is(err, store.localErr) || store.mb != now || store.local != now {
+	if err := run(); !errors.Is(err, store.localErr) || store.mb != now || store.local != now || store.publishedLocal != now || store.publishedMB != now {
 		t.Fatalf("Local failure blocked MusicBrainz: %+v, %v", store, err)
 	}
 }
