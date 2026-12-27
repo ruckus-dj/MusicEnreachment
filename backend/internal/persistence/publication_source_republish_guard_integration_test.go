@@ -711,6 +711,75 @@ func TestCommitSourceRepublishOptionalResultBridgesPostgreSQL(t *testing.T) {
 		t.Fatalf("commit observed explicit-empty lyrics after interruption = %v, %v", committed, err)
 	}
 	assertManualLyricsReceiptCount(t, ctx, db, recoveredEmpty.guard.ExpectedPositionID, 1)
+
+	// A failed lookup for edited tags keeps the embedded text. Only the prior
+	// CURRENT row can supply its confirmed key across the generation change.
+	retained, repo, edited, observed, _ := prepareSourceRepublishResultFixture(t, db, "source-republish-retained-"+uuid.NewString())
+	const text = "[00:01.00]Saved"
+	duration := 180.0
+	republish := edited.SourceRepublish
+	old := &republish.Current
+	old.Tags = map[string][]string{"TITLE": {"Original"}, "ARTIST": {"Artist"}, "LYRICS": {text}}
+	old.Assets.Lyrics = PublicationLyricsOutcome{State: PublicationAssetEmbedded, Format: "lrc", SHA256: testAssetDigest(text)}
+	oldKey := PublicationLyricsKey(LyricsMatchForTags(old.Tags, duration, edited.Audio.LyricsMatch), "synced")
+	prior := PublicationInitialLyricsProjection{
+		Version: PublicationInitialLyricsVersion, Generation: old.Generation, Source: "lrclib", Authority: "automatic",
+		Outcome: PublicationOptionalLyricsExactRoundTrip, SHA256: old.Assets.Lyrics.SHA256, LookupKey: oldKey,
+	}
+	positionID := retained.guard.ExpectedPositionID
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication SET actual_metadata=?::jsonb, actual_assets=?::jsonb,
+		initial_lyrics=?::jsonb WHERE position_id=?`, string(mustJSON(PublicationCommitMetadata{Version: 1, Tags: old.Tags})),
+		string(mustJSON(old.Assets)), string(mustJSON(prior)), positionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE release_track SET metadata='{}' WHERE id=?`, positionID); err != nil {
+		t.Fatal(err)
+	}
+	republish.LyricsAuthority.Desired = nil
+	edited.DesiredTags = map[string][]string{"TITLE": {"Edited"}, "ARTIST": {"Artist"}}
+	edited.Audio.LyricsMatch = LyricsMatchForTags(edited.DesiredTags, duration, edited.Audio.LyricsMatch)
+	analysis := &PublicationAnalysedMetadata{
+		MetadataResultID: uuid.New(), WinningResultID: uuid.New(), Tags: edited.DesiredTags, DurationSeconds: &duration,
+	}
+	edited.Audio.AnalysedMetadata = analysis
+	republish.LyricsLookup = PublicationRepublishLyricsLookup{
+		Enabled: true, Mode: "synced", MetadataResultID: analysis.MetadataResultID, WinningResultID: analysis.WinningResultID,
+		Artist: "Artist", Track: "Edited", DurationSeconds: &duration,
+	}
+	republish.Lyrics = PublicationRepublishLyrics{
+		State: "value", Origin: "current", Text: text, SHA256: prior.SHA256, WarningCode: "lyrics_lookup_failed",
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE track_publication_attempt SET frozen_inputs=?::jsonb WHERE operation_id=?`,
+		string(mustJSON(edited)), retained.guard.OperationID); err != nil {
+		t.Fatal(err)
+	}
+	tags := cloneProviderTagMap(edited.DesiredTags)
+	tags["LYRICS"] = []string{text}
+	observed.ActualMetadata = mustJSON(PublicationCommitMetadata{Version: 1, Tags: tags})
+	observed.ActualAssets = mustJSON(old.Assets)
+	retainedResult := sourceRepublishResult(edited, observed)
+	retainedResult.SourceRepublishOptionalResult.LyricsOutcome = PublicationSourceRepublishLyricsExactRoundTrip
+	if committed, err := repo.CommitPublicationResult(ctx, retained.guard, retainedResult); err != nil || !committed {
+		t.Fatalf("commit retained lyrics after lookup failure = %v, %v", committed, err)
+	}
+	var installed TrackPublication
+	if err := db.NewSelect().Model(&installed).Where("position_id=?", positionID).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var summary PublicationInitialLyricsProjection
+	if err := json.Unmarshal(installed.InitialLyrics, &summary); err != nil {
+		t.Fatal(err)
+	}
+	newKey := PublicationLyricsKey(edited.Audio.LyricsLookupMetadata(), republish.LyricsLookup.Mode)
+	if summary.Source != "current" || summary.ResolutionWarningCode != "lyrics_lookup_failed" ||
+		summary.LookupKey != oldKey || summary.LookupKey == newKey {
+		t.Fatalf("failed lookup changed confirmed lyrics evidence: %+v", summary)
+	}
+	retry := PublicationInputs{AutomaticLyricsRetry: &PublicationAutomaticLyricsRetryInput{}}
+	if !retry.freezeLyricsRetryCurrent(installed) || retry.AutomaticLyricsRetry.CurrentLookupKey != oldKey ||
+		!sameJSONValue(mustJSON(retry.DesiredTags), mustJSON(edited.DesiredTags)) {
+		t.Fatalf("retry lost the confirmed key or edited tags: %+v, %v", retry.AutomaticLyricsRetry, retry.DesiredTags)
+	}
 }
 
 func setSourceRepublishResumeMode(t *testing.T, db *bun.DB, fixture publicationExecutionFixture, mode string) {

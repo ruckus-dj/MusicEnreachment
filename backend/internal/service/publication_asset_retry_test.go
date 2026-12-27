@@ -504,7 +504,13 @@ func TestPrepareProviderTagLyrics(t *testing.T) {
 	})
 	t.Run("network failure retries then preserves CURRENT without a new key", func(t *testing.T) {
 		fixture := newProviderTagLyricsFixture(t)
-		fixture.repository.capture.MaxAttempts = 3
+		capture := fixture.repository.capture
+		capture.MaxAttempts = 3
+		const text = "[00:01.00]Saved"
+		capture.Input.ProviderTags.Current.Tags = map[string][]string{"LYRICS": {text}}
+		capture.Input.ProviderTags.Current.Assets.Lyrics = persistence.PublicationLyricsOutcome{
+			State: persistence.PublicationAssetEmbedded, Format: "lrc", SHA256: lyricsSHA256(text),
+		}
 		fixture.lookup.err = errors.New("offline")
 		if err := fixture.prepareAssets(); err == nil || fixture.repository.prepared != nil {
 			t.Fatalf("expected retry without handoff, got %+v, %v", fixture.repository.prepared, err)
@@ -513,5 +519,19 @@ func TestPrepareProviderTagLyrics(t *testing.T) {
 		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
 			Source: "none", KeepCurrent: true, WarningCode: "lyrics_lookup_failed",
 		}, 0, 2)
+	})
+	t.Run("plain from any is incompatible with synced after exhaustion", func(t *testing.T) {
+		fixture := newProviderTagLyricsFixture(t)
+		capture := fixture.repository.capture
+		capture.MaxAttempts = 1
+		capture.Current.LyricsLookupKey = persistence.PublicationLyricsKey(capture.Current.LyricsMatch, "any")
+		capture.Input.ProviderTags.Current.Tags = map[string][]string{"LYRICS": {"plain"}}
+		capture.Input.ProviderTags.Current.Assets.Lyrics = persistence.PublicationLyricsOutcome{
+			State: persistence.PublicationAssetEmbedded, Format: "plain", SHA256: lyricsSHA256("plain"),
+		}
+		fixture.lookup.err = errors.New("offline")
+		fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
+			Source: "none", Mode: "synced", WarningCode: "lyrics_lookup_failed",
+		}, 0, 1)
 	})
 }

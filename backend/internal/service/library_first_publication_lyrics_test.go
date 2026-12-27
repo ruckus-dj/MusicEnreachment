@@ -210,6 +210,12 @@ func TestFirstPublicationLyricsPlanReusesOnlyTiedCurrentResult(t *testing.T) {
 		t.Fatalf("result for another key was reused: %#v, %v", otherKey, err)
 	}
 
+	current.InitialLyrics.LookupKey, current.InitialLyrics.Outcome = key, persistence.PublicationOptionalLyricsExactRoundTrip
+	retry, err := planFirstPublicationLyrics(t.Context(), selected, nil, true, "synced", current, "next-generation", nil)
+	if err != nil || retry.State != firstPublicationLyricsStatePending || retry.LookupKey != "" {
+		t.Fatalf("previous success suppressed a retry for edited tags: %+v, %v", retry, err)
+	}
+
 	absent := &persistence.PublicationLyricsLookup{
 		LookupKey: "lookup-key", Lookup: lookup, State: persistence.PublicationLyricsLookupReady, Source: "none",
 	}

@@ -748,6 +748,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		}
 		if sourceRepublish {
 			if sourceLyricsProjection != nil {
+				sourceLyricsProjection.retainSourceRepublishKey(input.SourceRepublish, previous)
 				if !validPublicationInitialLyricsProjection(*sourceLyricsProjection, attempt.CandidateGeneration) {
 					return errors.New("commit publication result: invalid source republish lyrics summary")
 				}

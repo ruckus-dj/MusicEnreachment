@@ -33,17 +33,42 @@ func keepProviderLyrics(current PublicationCurrentWitness, prior PublicationInit
 	return prior.SHA256 != asset.SHA256 || prior.SHA256 != hex.EncodeToString(digest[:])
 }
 
-func (receipt *PublicationPreparedLyrics) validProviderLyrics() bool {
-	return receipt != nil && receipt.Validate() == nil && (receipt.KeepCurrent ||
-		receipt.LookupKey != "" && (receipt.Source == "none" || receipt.Source == "lrclib"))
+// IncompatibleLyrics checks the exact embedded value after authority checks.
+func (current PublicationCurrentWitness) IncompatibleLyrics(mode string) bool {
+	text := current.Tags["LYRICS"]
+	if current.Assets.Lyrics.State != PublicationAssetEmbedded || len(text) != 1 {
+		return false
+	}
+	format := lrclib.LyricsFormat(text[0])
+	return format != "" && (mode == "synced" || mode == "plain") && !lrclib.AllowedFormat(mode, format)
 }
 
-func (current PublicationAssetCurrentInput) acceptsProviderLyrics(receipt *PublicationPreparedLyrics) bool {
-	if !receipt.validProviderLyrics() {
+func (receipt *PublicationPreparedLyrics) validProviderLyrics(witness PublicationCurrentWitness) bool {
+	if receipt == nil || receipt.Validate() != nil {
+		return false
+	}
+	if receipt.KeepCurrent || receipt.LookupKey != "" {
+		return receipt.Source == "none" || receipt.Source == "lrclib"
+	}
+	// Without a definitive answer only a mode conflict permits removal.
+	switch receipt.WarningCode {
+	case "lyrics_lookup_failed", "lyrics_provider_unavailable", "lyrics_settings_unavailable",
+		"lyrics_lookup_metadata_incomplete", "lyrics_lookup_invalid_synced_text":
+		return receipt.Source == "none" && witness.IncompatibleLyrics(receipt.Mode)
+	default:
+		return false
+	}
+}
+
+func (current PublicationAssetCurrentInput) acceptsProviderLyrics(receipt *PublicationPreparedLyrics, witness PublicationCurrentWitness) bool {
+	if !receipt.validProviderLyrics(witness) {
 		return false
 	}
 	if receipt.KeepCurrent {
-		return true
+		return current.KeepLyrics || !witness.IncompatibleLyrics(current.LyricsMode)
+	}
+	if receipt.LookupKey == "" {
+		return !current.KeepLyrics && current.LRCLIBEnabled && receipt.Mode == current.LyricsMode
 	}
 	// A measured duration is tied to the immutable CURRENT generation.
 	return !current.KeepLyrics && receipt.LookupKey != current.LyricsLookupKey &&
@@ -58,7 +83,7 @@ func (input PublicationInputs) ProviderOutput(receipt *PublicationPreparedLyrics
 	if !input.checkProviderLyrics() {
 		return tags, assets, nil
 	}
-	if !receipt.validProviderLyrics() {
+	if !receipt.validProviderLyrics(input.ProviderTags.Current) {
 		return nil, assets, ErrPublicationAdmissionConflict
 	}
 	if receipt.KeepCurrent {

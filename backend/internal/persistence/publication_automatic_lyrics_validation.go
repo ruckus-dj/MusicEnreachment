@@ -26,7 +26,7 @@ func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx
 	if err != nil {
 		return false, err
 	}
-	if input.checkProviderLyrics() && !current.acceptsProviderLyrics(attempt.PreparedLyrics) {
+	if input.checkProviderLyrics() && !current.acceptsProviderLyrics(attempt.PreparedLyrics, input.ProviderTags.Current) {
 		return false, nil
 	}
 	if retry := input.AutomaticLyricsRetry; retry != nil && (!retry.matchesLookup(attempt.PreparedLyrics, current) || retry.unchanged(attempt.PreparedLyrics)) {

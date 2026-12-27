@@ -103,11 +103,14 @@ func (service *PublicationAssetPreparer) prepareProviderTagLyrics(
 	if publicationLyricsLookupRetryable(resolved.WarningCode) && capture.Guard.RiverAttempt < capture.MaxAttempts {
 		return persistence.PublicationPreparedLyrics{}, errors.New("provider tag lyrics lookup failed")
 	}
-	// A skipped or failed request says nothing about the previous text.
+	// A failed lookup cannot confirm absence or override the selected format.
 	if resolved.LookupKey == "" {
 		keep.WarningCode = resolved.WarningCode
 		if keep.WarningCode == "" {
 			keep.WarningCode = "lyrics_lookup_failed"
+		}
+		if capture.Input.ProviderTags.Current.IncompatibleLyrics(current.LyricsMode) {
+			return persistence.PublicationPreparedLyrics{Source: "none", Mode: current.LyricsMode, WarningCode: keep.WarningCode}, nil
 		}
 		return keep, nil
 	}

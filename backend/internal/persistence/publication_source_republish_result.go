@@ -229,6 +229,20 @@ func publicationTagIsLyrics(key string) bool {
 	return strings.EqualFold(strings.TrimSpace(key), "LYRICS")
 }
 
+// A retained value is not a reply for the new tags. Only the previous
+// generation can prove the lookup that supplied these exact bytes.
+func (projection *PublicationInitialLyricsProjection) retainSourceRepublishKey(input *PublicationSourceRepublishInput, previous *TrackPublication) {
+	if projection.Source != "current" || projection.LookupKey != "" || projection.Outcome != PublicationOptionalLyricsExactRoundTrip ||
+		previous == nil || previous.Generation != input.Current.Generation || len(previous.InitialLyrics) == 0 {
+		return
+	}
+	var prior PublicationInitialLyricsProjection
+	if decodeStrictJSON(previous.InitialLyrics, &prior) == nil && validPublicationInitialLyricsProjection(prior, previous.Generation) &&
+		prior.hasProviderText() && prior.SHA256 == projection.SHA256 && !keepProviderLyrics(input.Current, prior, input.LyricsAuthority.Desired) {
+		projection.LookupKey = prior.LookupKey
+	}
+}
+
 func sourceRepublishLyricsProjection(input *PublicationSourceRepublishInput, generation uuid.UUID, actual PublicationLyricsOutcome, outcome PublicationSourceRepublishLyricsOutcome) (*PublicationInitialLyricsProjection, error) {
 	if input == nil || input.Lyrics.LookupKey == "" && input.Lyrics.WarningCode == "" && input.Lyrics.State != "value" {
 		return nil, nil

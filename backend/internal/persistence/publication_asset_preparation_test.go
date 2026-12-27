@@ -138,20 +138,20 @@ func TestProviderLyricsReceipt(t *testing.T) {
 		t.Fatalf("new lyrics = %v, %v, %v", tags, assets, err)
 	}
 	empty := PublicationPreparedLyrics{Source: "none", InputDigest: receipt.InputDigest}
-	if _, _, err := input.ProviderOutput(&empty); err == nil || before.acceptsProviderLyrics(&empty) {
+	if _, _, err := input.ProviderOutput(&empty); err == nil || before.acceptsProviderLyrics(&empty, input.ProviderTags.Current) {
 		t.Fatal("empty receipt authorized removal")
 	}
 	empty.KeepCurrent, empty.WarningCode = true, "lyrics_lookup_metadata_incomplete"
-	if tags, _, err := input.ProviderOutput(&empty); err != nil || !before.acceptsProviderLyrics(&empty) || tags["LYRICS"][0] != "old" {
+	if tags, _, err := input.ProviderOutput(&empty); err != nil || !before.acceptsProviderLyrics(&empty, input.ProviderTags.Current) || tags["LYRICS"][0] != "old" {
 		t.Fatalf("skipped lookup lost CURRENT: %v, %v", tags, err)
 	}
 	absence := PublicationPreparedLyrics{Source: "none", LookupKey: receipt.LookupKey}
-	if tags, _, err := input.ProviderOutput(&absence); err != nil || !before.acceptsProviderLyrics(&absence) || len(tags["LYRICS"]) != 0 {
+	if tags, _, err := input.ProviderOutput(&absence); err != nil || !before.acceptsProviderLyrics(&absence, input.ProviderTags.Current) || len(tags["LYRICS"]) != 0 {
 		t.Fatalf("confirmed absence retained stale lyrics: %v, %v", tags, err)
 	}
 	after := before
 	after.LyricsLookupKey = absence.LookupKey
-	if after.acceptsProviderLyrics(&absence) {
+	if after.acceptsProviderLyrics(&absence, input.ProviderTags.Current) {
 		t.Fatal("same key authorized removal")
 	}
 	after = before
@@ -161,8 +161,34 @@ func TestProviderLyricsReceipt(t *testing.T) {
 	}
 	after = before
 	after.KeepLyrics = true
-	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest || after.acceptsProviderLyrics(&absence) {
+	if PublicationFirstLyricsInputDigest(after) == receipt.InputDigest || after.acceptsProviderLyrics(&absence, input.ProviderTags.Current) {
 		t.Fatal("manual authority did not revoke acquisition")
+	}
+
+	witness := PublicationCurrentWitness{Tags: input.DesiredTags, Assets: PublicationAssetOutcomes{
+		Version: PublicationAssetOutcomesVersion, Cover: PublicationCoverOutcome{State: PublicationAssetAbsent},
+		Lyrics: PublicationLyricsOutcome{State: PublicationAssetEmbedded, Format: "plain", SHA256: testAssetDigest("old")},
+	}}
+	input.ProviderTags.Current = witness
+	failed := PublicationPreparedLyrics{Source: "none", Mode: "synced", WarningCode: "lyrics_lookup_failed"}
+	after = before
+	after.LyricsMode, after.LyricsLookupKey = "synced", receipt.LookupKey
+	if before.acceptsProviderLyrics(&failed, witness) || !after.acceptsProviderLyrics(&failed, witness) ||
+		after.acceptsProviderLyrics(&empty, witness) {
+		t.Fatal("failed lookup ignored the selected mode")
+	}
+	tags, assets, err = input.ProviderOutput(&failed)
+	if err != nil || len(tags["LYRICS"]) != 0 || tags["TITLE"][0] != "New" || assets.Lyrics.State != PublicationAssetAbsent ||
+		input.DesiredTags["LYRICS"][0] != "old" {
+		t.Fatalf("incompatible fallback = %v, %v, %v", tags, assets, err)
+	}
+	after.KeepLyrics = true
+	if after.acceptsProviderLyrics(&failed, witness) || !after.acceptsProviderLyrics(&empty, witness) {
+		t.Fatal("mode conflict overrode protected lyrics")
+	}
+	failed.Mode = "any"
+	if _, _, err := input.ProviderOutput(&failed); err == nil {
+		t.Fatal("failed lookup removed compatible plain lyrics")
 	}
 }
 
@@ -202,12 +228,12 @@ func TestKeepProviderLyrics(t *testing.T) {
 		t.Fatal("failed refresh lost or reassigned the previous answer")
 	}
 	currentInput.LyricsLookupKey = prior.LookupKey
-	if currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: oldKey}) {
+	if currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: oldKey}, current) {
 		t.Fatal("unnecessary replacement at the previous key")
 	}
 	currentInput.LyricsMatch.Title = "New"
 	next := PublicationLyricsKey(currentInput.LyricsMatch, currentInput.LyricsMode)
-	if !currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: next}) {
+	if !currentInput.acceptsProviderLyrics(&PublicationPreparedLyrics{Source: "none", LookupKey: next}, current) {
 		t.Fatal("failed refresh prevented retry at the new key")
 	}
 	prior.SHA256 = testAssetDigest("different")

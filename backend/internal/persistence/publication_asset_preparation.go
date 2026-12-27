@@ -443,7 +443,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
 		}
-		if input.checkProviderLyrics() && !current.acceptsProviderLyrics(&prepared) {
+		if input.checkProviderLyrics() && !current.acceptsProviderLyrics(&prepared, input.ProviderTags.Current) {
 			return ErrPublicationAssetInputsChanged
 		}
 		if retry := input.AutomaticLyricsRetry; retry != nil && !retry.matchesLookup(&prepared, current) {
