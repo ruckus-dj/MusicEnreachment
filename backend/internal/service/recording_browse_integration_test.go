@@ -154,6 +154,7 @@ func TestRecordingBrowseAndLookupPostgreSQL(t *testing.T) {
 	for i, marker := range []string{
 		`{"authority":3,"fetch_order":0}`,
 		`{"authority":"3","fetch_order":7}`,
+		`{"authority":3,"fetch_order":9223372036854775808}`,
 	} {
 		if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity
 			SET field_evidence=jsonb_set(field_evidence, ARRAY[?], ?::jsonb)

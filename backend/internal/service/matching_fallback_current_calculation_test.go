@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -103,6 +104,49 @@ func TestCurrentFallbackSearchScoresStayWithinSelectedEdition(t *testing.T) {
 	if candidate.ReleaseConfidence != edge.ReleaseScore.Confidence ||
 		confidence == nil || *confidence != edge.AssignmentScore.Confidence {
 		t.Fatalf("review scores did not match calculation without search scores: %+v", candidate)
+	}
+
+	// Only the tag lookup finds the edition. The fingerprint has no AcoustID response.
+	capture.Tags = json.RawMessage(`{"TITLE":["ZZZZZZZ"],"MUSICBRAINZ_TRACKID":["` + recordingMBID + `"]}`)
+	captures = []persistence.IncomingGroupingCapture{capture}
+	members := persistence.MatchingMembersFromCaptures(captures)
+	plan, err := mbcatalog.AlbumPlan(members)
+	if err != nil || len(plan.Stages) != 2 || plan.Stages[0].Kind != "recording_id" || plan.Stages[1].Kind != "track" {
+		t.Fatalf("recording and text searches: %+v, %v", plan, err)
+	}
+	pages := map[string]json.RawMessage{
+		`recording-search:0:10:(rid:"` + recordingMBID + `") AND reid:*`: json.RawMessage(`{"count":1,"offset":0,"recordings":[
+			{"id":"` + recordingMBID + `","score":100,"releases":[{"id":"` + releaseMBID + `"}]}]}`),
+		`recording-search:0:10:(recording:"ZZZZZZZ") AND reid:*`: json.RawMessage(`{"count":0,"offset":0,"recordings":[]}`),
+	}
+	var receipts []mbcatalog.AlbumReceipt
+	for _, stage := range plan.Stages {
+		kind, key, _ := mbcatalog.StageKey(stage)
+		ids, err := persistence.FallbackSearchReleaseIDs(kind, pages[key])
+		if err != nil {
+			t.Fatalf("search %q: %v", key, err)
+		}
+		receipts = append(receipts, mbcatalog.AlbumReceipt{Key: key, ReleaseIDs: ids})
+	}
+	keys := mbcatalog.AlbumEvidence(receipts).ReleaseKeys
+	if !slices.Equal(keys, []string{releaseMBID}) {
+		t.Fatalf("recording search returned editions %v", keys)
+	}
+	found := matchingLayoutIncomingRelease(keys[0], 1, "{}")
+	found.Tracks[0].RecordingProviderKey = recordingMBID
+	hits, err := (catalog.Candidates{Shortlist: keys, Layouts: []catalogdb.MatchingRelease{found}}).Prepare(mbcatalog.Catalog{}, uuid.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout, pairs, err := calculateMatchingLayout(t.Context(), captures, hits, matchingScoringOptions{threshold: .7}, true)
+	if err != nil || len(pairs) != 1 || pairs[0].RecordingID != recordingMBID || !slices.Equal(pairs[0].SourceRecordingMBIDs, []string{recordingMBID}) {
+		t.Fatalf("expected the tagged recording in the scoring graph: %+v, %v", pairs, err)
+	}
+	pair := pairs[0]
+	if pair.AssignmentInput.AcoustIDScore != nil || pair.AssignmentScore.TotalWeight != 4 ||
+		pair.AssignmentScore.Confidence != 0 || pair.suggested ||
+		layout.Decision.Status != MatchingLayoutSelectionNone || len(layout.Assignments) != 0 {
+		t.Fatalf("tag hit with a wrong title: layout=%+v pair=%+v", layout, pair)
 	}
 }
 
