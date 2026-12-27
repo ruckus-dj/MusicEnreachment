@@ -581,6 +581,24 @@ func TestPlanIncomingMatchingFallbackArtistQueries(t *testing.T) {
 			t.Fatalf("artist queries for %s = %+v", tags, stages)
 		}
 	}
+
+	tags := map[string][]string{"ALBUM": {"Album"}, "ARTIST": {"Singer"}, "TITLE": {"Title"}, "ISRC": {"XXABC2600001"}}
+	sets := []map[string][]string{tags}
+	plan, artist := policy.PlanFallbackQueries(sets)
+	if artist || len(plan.Stages) != 4 || plan.Stages[0].Kind != "album" ||
+		plan.Stages[1].Kind != "isrc" || plan.Stages[1].Query != `(isrc:"XXABC2600001") AND reid:*` ||
+		plan.Stages[2].Kind != "track" || plan.Stages[3].Kind != "artist_releases" {
+		t.Fatalf("expected all four searches: %+v", plan)
+	}
+	delete(tags, "ALBUM")
+	if next, artist := policy.PlanFallbackQueries(sets); !artist || len(next.Stages) != 0 {
+		t.Fatalf("artist lookup must precede recovery even with ISRC and title: %+v", next)
+	}
+	delete(tags, "ARTIST")
+	delete(tags, "TITLE")
+	if next, artist := policy.PlanFallbackQueries(sets); artist || !slices.Equal(next.Stages, plan.Stages[1:2]) {
+		t.Fatalf("expected only the independent ISRC search: %+v", next)
+	}
 }
 
 func fallbackSnapshot(groupID uuid.UUID, memberID domain.MediaVariantID, tags string) persistence.IncomingMatchingReconcileSnapshot {

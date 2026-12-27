@@ -14,6 +14,7 @@ import (
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
 type reconcileRefreshStub struct{ calls int }
@@ -222,14 +223,23 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 	snapshot := reconcileTestSnapshot(t, map[uuid.UUID]string{groupID: "Original"}, nil)
 	group := snapshot.Groups[0]
 	captures := group.MemberCaptures[group.Group.Members[0]]
+	release := matchingLayoutIncomingRelease("edition", 1, "{}")
+	release.Tracks[0].RecordingArtists = []string{"Corrected"}
+	projection := persistence.ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{release}}
+	original, err := BuildLayoutMatchingInputs(t.Context(), captures, projection, .7)
+	if err != nil || len(original) != 1 || original[0].AssignmentScore.Confidence >= .7 {
+		t.Fatalf("unexpected original pair: %+v, %v", original, err)
+	}
 	captures[0].TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[
 		{"key":"ARTIST","index":0,"original":"Original","replacement":"Corrected"}
 	]}}`)
 	reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests)
 	delivery := IncomingMatchingReconcileDelivery{EventID: uuid.New(), RiverJobID: 17, RiverAttempt: 2, Epoch: 9}
 	for i, want := range []string{`(artist:"Corrected" OR artist:"corrected")`, `(artist:"Original" OR artist:"original")`} {
+		wantScore := 1.0
 		if i == 1 {
 			// Undo persists an empty overlay on the same raw capture.
+			wantScore = original[0].AssignmentScore.Confidence
 			captures[0].TagEncoding = json.RawMessage(`{"version":1,"automatic":{"version":1,"entries":[]},"user_revision":"` + uuid.NewString() + `"}`)
 			requests.requests[0].ReconciledGeneration = 7
 			requests.requests[0].RequestedGeneration = 8
@@ -243,6 +253,11 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 		localQuery, err := mbcatalog.ArtistQuery(persistence.MatchingMembersFromCaptures(captures))
 		if err != nil || len(provider.queries) != i+1 || provider.queries[i] != want || localQuery != want {
 			t.Fatalf("provider queries=%v; Local recheck=%q, %v; want %q", provider.queries, localQuery, err, want)
+		}
+		pairs, err := BuildLayoutMatchingInputs(t.Context(), captures, projection, .7)
+		if err != nil || len(pairs) != 1 || pairs[0].AssignmentScore.TotalWeight != 4 ||
+			pairs[0].AssignmentScore.Confidence != wantScore || pairs[0].suggested != (i == 0) {
+			t.Fatalf("query %s: want artist-only score %v, got %+v, %v", want, wantScore, pairs, err)
 		}
 	}
 	requests.requests[0].RequestedGeneration = 9

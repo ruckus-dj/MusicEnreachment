@@ -223,6 +223,26 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		if _, err := CurrentFallbackTerminalResult(input, result); err == nil {
 			t.Fatal("non-exhausted fallback produced a terminal witness")
 		}
+
+		// Compare two exhausted candidate sets for the same file. A tie can
+		// replace its position without changing the number of assignments.
+		file := capture
+		file.Tags = json.RawMessage(`{"ALBUM":["Album"],"ARTIST":["Artist"],"TITLE":["Track 1"],"TRACKNUMBER":["1"],"ISRC":["XXABC2600001"]}`)
+		input.Target.ScoringCaptures = []persistence.IncomingGroupingCapture{file}
+		input.Stages = append(input.Stages, makeStage(1, "isrc", partial), makeStage(2, "track", full))
+		input.Exhausted = true
+		before, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || len(before.Layout.Assignments) != 1 || before.Layout.Assignments[0].ProviderTrackID != full.Tracks[0].ID {
+			t.Fatalf("before artist release search: %+v, %v", before, err)
+		}
+		peer := matchingLayoutIncomingRelease("another", 1, "{}")
+		input.Stages = append(input.Stages, makeStage(3, "artist_releases", peer))
+		after, err := CalculateCurrentFallbackLayout(t.Context(), input)
+		if err != nil || after.StageIndex != 3 || !after.Layout.Decision.tied || after.Layout.ScoredPairs != 4 ||
+			len(after.Layout.Assignments) != 1 || after.Layout.Assignments[0].FileMemberID != before.Layout.Assignments[0].FileMemberID ||
+			after.Layout.Assignments[0].ProviderTrackID != peer.Tracks[0].ID {
+			t.Fatalf("unexpected replacement after expanding the search: %+v, %v", after, err)
+		}
 	})
 
 	t.Run("later edition wins across the uncapped universe and is scored only once", func(t *testing.T) {
