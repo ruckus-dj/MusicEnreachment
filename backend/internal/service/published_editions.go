@@ -39,8 +39,8 @@ func comparePublishedEditions(ctx context.Context, album persistence.PublishedAl
 	return rankPublishedEditions(ctx, album, rows, releases)
 }
 
-// With no incumbent in this catalog the result is evidence for an additional
-// binding only. The caller still has to verify coverage of every CURRENT.
+// Additional bindings may cover only some CURRENT positions. The caller must
+// verify full CURRENT coverage before replacing the published edition.
 func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum, rows []catalogdb.MatchingRelease, releases []domain.Release) (uuid.UUID, []persistence.MatchingLayoutDecisionAssignment, error) {
 	view, err := incomingFilesFromCaptures(album.Captures)
 	if err != nil {

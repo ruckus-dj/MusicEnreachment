@@ -170,8 +170,12 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 		if err := validatePublishedInputs(ctx, tx, id, album); err != nil {
 			return err
 		}
+		tracks, err := result.bindingTargets(album)
+		if err != nil {
+			return err
+		}
 		var occupied, owner uuid.UUID
-		if tracks := result.completeTargets(album); tracks != nil {
+		if len(tracks) != 0 {
 			owner, err = publishedEditionOwner(ctx, tx, source.ProviderID, result.Target)
 			if err != nil {
 				return err

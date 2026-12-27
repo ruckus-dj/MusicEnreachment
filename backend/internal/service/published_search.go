@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -111,9 +110,6 @@ func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbu
 		}
 	}
 	result.Target, result.Pairs, err = rankPublishedEditions(ctx, album, candidates.Layouts, candidates.Releases)
-	if err == nil && result.Target != uuid.Nil && len(result.Pairs) != len(album.Positions) {
-		result.Target, result.Pairs = uuid.Nil, nil
-	}
 	return result, err
 }
 

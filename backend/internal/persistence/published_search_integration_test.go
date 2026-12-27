@@ -73,20 +73,27 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	publication := func() string {
 		t.Helper()
 		var snapshot string
-		if err := db.NewRaw(`SELECT jsonb_build_array(to_jsonb(p),to_jsonb(a),
+		if err := db.NewRaw(`SELECT jsonb_build_array(
+			jsonb_agg(jsonb_build_array(r,p,a) ORDER BY r.id),
 			(SELECT jsonb_agg(q ORDER BY q.output_epoch,q.position_id) FROM publication_reconciliation_request q),
 			(SELECT jsonb_agg(s ORDER BY s.id) FROM track_source s),
 			(SELECT jsonb_agg(e ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=?))::text
 			FROM track_publication p JOIN position_source_authority a USING (position_id)
-			WHERE p.position_id=? AND p.epoch=?`, f.release, f.position, f.f.guard.Epoch).Scan(ctx, &snapshot); err != nil {
+			JOIN release_track r ON r.id=p.position_id
+			WHERE r.release_id=? AND p.epoch=?`, f.release, f.release, f.f.guard.Epoch).Scan(ctx, &snapshot); err != nil {
 			t.Fatal(err)
 		}
 		return snapshot
 	}
-	var initialJobs int
-	if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &initialJobs); err != nil {
-		t.Fatal(err)
+	jobCount := func() int {
+		t.Helper()
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &count); err != nil {
+			t.Fatal(err)
+		}
+		return count
 	}
+	initialJobs := jobCount()
 	priorSearches := 0
 	schedule := func(now time.Time, want int) {
 		want += priorSearches
@@ -393,14 +400,30 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	// projection must not authorize insertion with stale canonical evidence.
 	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, source.ProviderID, mbTrack)
 	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, mb)
+	// Only the first CURRENT has a match. The SQL write must leave the
+	// other position unbound and preserve both manual source choices.
+	unmatched, localTrack, generation := uuid.New(), uuid.New(), uuid.New()
+	exec(`INSERT INTO local_track(id,title) VALUES (?,'Unmatched')`, localTrack)
+	exec(`INSERT INTO release_track(id,release_id,track_id,medium,position)
+		SELECT ?,release_id,?,medium,position+1 FROM release_track WHERE id=?`, unmatched, localTrack, f.position)
+	exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,
+		position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		SELECT source_sha256,id,?,?,?,'unmatched.flac','{}','{}','{}','{}',1,? FROM fixture_probe`,
+		unmatched, base.guard.Epoch, generation, now)
+	exec(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+		SELECT ?,?,source_sha256,'{"TITLE":["Unmatched"]}','{}',? FROM track_publication WHERE position_id=?`,
+		uuid.New(), uuid.New(), now, unmatched)
+	seedLocalNoopAuthority(t, ctx, db, base.guard.Epoch, unmatched, generation)
+	testpostgres.SeedCatalogRevisions(t, db)
 	now = now.Add(720 * time.Hour)
 	if err := f.cache.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, now); err != nil {
 		t.Fatal(err)
 	}
 	job = latest("musicbrainz")
 	album, err = f.cache.ReadPublishedSearch(ctx, job, now)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(album.Positions) != 2 || album.Generations[unmatched] != generation ||
+		album.Positions[f.position] != proposal.Pairs[0].FileMemberID {
+		t.Fatalf("partial search CURRENT = %v, %v", album.Generations, err)
 	}
 	canonical, err := f.cache.GetCanonicalMusicBrainzMatchingSnapshot(ctx, source.Endpoint, source.ConfigurationIdentity, keys, lookups)
 	if err != nil {
@@ -426,6 +449,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	stage.CanonicalScoringDependencies = deps
 	proposal.Evidence[0] = stage
 	before = publication()
+	jobs := jobCount()
 	releaseRef.ContentRevision++
 	if err := f.cache.CompletePublishedSearch(ctx, job, now, album, proposal); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("stale canonical dependency = %v", err)
@@ -437,9 +461,15 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT t.method='automatic' AND b.method='automatic' FROM provider_local_track t
 		JOIN provider_local_release b ON b.provider_id=t.provider_id AND b.provider_release_id=t.binding_release_id
 		JOIN release_track r ON r.release_id=b.local_release_id AND r.track_id=t.local_track_id
-		WHERE t.provider_id=? AND t.provider_track_id=? AND b.provider_release_id=? AND r.id=?`,
-		source.ProviderID, mbTrack, mb, f.position).Scan(ctx, &linked); err != nil || !linked || publication() != before {
-		t.Fatalf("new MusicBrainz track binding with pinned Local = %v, %v", linked, err)
+		WHERE t.provider_id=? AND t.provider_track_id=? AND b.provider_release_id=? AND r.id=?
+		AND NOT EXISTS (SELECT FROM provider_local_track WHERE local_track_id=?)
+		AND EXISTS (SELECT FROM metadata_edition WHERE release_id=r.release_id AND position_id IS NULL
+			AND pinned AND provider_release_id=?)`,
+		source.ProviderID, mbTrack, mb, f.position, localTrack, local).Scan(ctx, &linked); err != nil || !linked {
+		t.Fatalf("expected only the matched MusicBrainz track binding with pinned Local = %v, %v", linked, err)
+	}
+	if publication() != before || jobCount() != jobs {
+		t.Fatal("partial binding changed CURRENT, pinned Local, source choices or publication work")
 	}
 	checkPublishedArtistLists(t, f, source, now, proposal, publication)
 }

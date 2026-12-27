@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -95,9 +97,22 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 		t.Fatalf("stable recovery result=%+v err=%v", result, err)
 	}
 	provider.candidates.Shortlist = []string{"a"}
-	provider.candidates.Layouts = []catalogdb.MatchingRelease{matchingLayoutIncomingRelease("a", 1, "{}")}
-	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Pairs) != 0 {
-		t.Fatalf("partial coverage result=%+v err=%v", result, err)
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{card}
+	provider.candidates.Recovery = nil
+	for _, code := range []string{"local", "musicbrainz"} {
+		search := publishedCatalogStub{code: code, candidates: provider.candidates}
+		partial := album
+		partial.Captures = slices.Clone(album.Captures)
+		partial.Captures[1].Tags = json.RawMessage(`{"TITLE":["ZZZZZZZ"]}`)
+		result, err := searchPublishedCatalog(ctx, partial, search)
+		if err != nil || result.Target != card.ID || len(result.Pairs) != 1 ||
+			result.Pairs[0].FileMemberID != first || result.Pairs[0].ProviderTrackID != card.Tracks[0].ID {
+			t.Fatalf("%s partial match = %+v, %v", code, result, err)
+		}
+		partial.Captures[0].Tags = json.RawMessage(`{"TITLE":["YYYYYYY"]}`)
+		if result, err := searchPublishedCatalog(ctx, partial, search); err != nil || result.Target != uuid.Nil || len(result.Pairs) != 0 {
+			t.Fatalf("%s no usable pair = %+v, %v", code, result, err)
+		}
 	}
 	provider.candidates = catalog.Candidates{NoResult: true, Evidence: provider.candidates.Evidence}
 	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Evidence) == 0 {

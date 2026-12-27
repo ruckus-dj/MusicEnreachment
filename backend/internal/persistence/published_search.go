@@ -217,20 +217,30 @@ func lockPublishedDestination(ctx context.Context, tx bun.Tx, releaseID, provide
 }
 
 func addPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, provider uuid.UUID, expected PublishedAlbum, result PublishedSearchResult) error {
-	tracks := result.completeTargets(expected)
-	if tracks == nil {
-		return nil
+	tracks, err := result.bindingTargets(expected)
+	if err != nil || len(tracks) == 0 {
+		return err
 	}
 	return insertPublishedBindings(ctx, tx, args, provider, result.Target, tracks)
 }
 
-func (result PublishedSearchResult) completeTargets(expected PublishedAlbum) map[uuid.UUID]uuid.UUID {
+// Secondary bindings may omit CURRENT positions. Each supplied pair must
+// identify exactly one position and a distinct track on the winning release.
+func (result PublishedSearchResult) bindingTargets(expected PublishedAlbum) (map[uuid.UUID]uuid.UUID, error) {
+	if len(result.Pairs) == 0 {
+		return nil, nil
+	}
 	if result.Target == uuid.Nil {
-		return nil
+		return nil, ErrIncomingMatchConflict
 	}
 	tracks, lost := publishedTargets(expected.Positions, result.Pairs)
-	if len(lost) != 0 || len(tracks) != len(result.Pairs) {
-		return nil
+	for _, position := range lost {
+		delete(tracks, position)
 	}
-	return tracks
+	// Each pair contributes at most one surviving position because shared
+	// targets are lost. Equal counts mean every pair matched exactly once.
+	if len(tracks) != len(result.Pairs) {
+		return nil, ErrIncomingMatchConflict
+	}
+	return tracks, nil
 }
