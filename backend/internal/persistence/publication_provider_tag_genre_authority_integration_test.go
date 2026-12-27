@@ -221,6 +221,7 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 	db := fixture.f.db
 	seedProviderTagGenreAuthority(t, ctx, fixture)
 	// B is bound before the accepted recording switches from A to B.
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	accept := func(key string, payload json.RawMessage, graph ProviderGraph) {
 		t.Helper()
 		ticket, err := fixture.cache.BeginRefresh(ctx, fixture.source.ID, key, pendingGraphTestIdentity)
@@ -228,18 +229,23 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 			t.Fatal(err)
 		}
 		if err := fixture.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{
-			Ticket: ticket, FetchedAt: time.Now().UTC(), Payload: payload, Graph: graph,
+			Ticket: ticket, FetchedAt: now, Payload: payload, Graph: graph,
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	key := uuid.NewString()
-	raw := json.RawMessage(`{"id":"` + key + `","name":"B","sort-name":"B","genres":[{"id":"00000000-0000-4000-8000-000000000002","name":"new genre"}]}`)
-	artist := ProviderArtist{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+key)), ProviderKey: key, Name: "B", RawSource: raw}
-	accept("artist-lookup:"+key, raw, ProviderGraph{Artists: []ProviderArtist{artist}, Entities: []ProviderSourceEntity{{
-		Kind: "artist", ProviderKey: key, Name: "B", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
-		FieldEvidence: map[string]catalogdb.FieldEvidence{"genres": {Authority: 3}, "name": {Authority: 3}},
-	}}})
+	artist := ProviderArtist{ID: uuid.NewSHA1(uuid.NameSpaceURL, []byte("musicbrainz:artist:"+key)), ProviderKey: key, Name: "B"}
+	acceptGenre := func(name string) {
+		t.Helper()
+		raw := json.RawMessage(`{"id":"` + key + `","name":"B","sort-name":"B","genres":[{"id":"00000000-0000-4000-8000-000000000002","name":"` + name + `"}]}`)
+		artist.RawSource = raw
+		accept("artist-lookup:"+key, raw, ProviderGraph{Artists: []ProviderArtist{artist}, Entities: []ProviderSourceEntity{{
+			Kind: "artist", ProviderKey: key, Name: "B", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
+			FieldEvidence: map[string]catalogdb.FieldEvidence{"genres": {Authority: 3}, "name": {Authority: 3}},
+		}}})
+	}
+	acceptGenre("new genre")
 	owner := uuid.New()
 	manual := genreArtistMetadata(`{"state":"value","value":[{"id":"00000000-0000-4000-8000-000000000003","source_name":"manual","name":"Manual"}],"authority":"manual","provenance":{"kind":"manual"}}`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO local_artist(id,name,metadata) VALUES (?, 'B', ?::jsonb)`, owner, manual); err != nil {
@@ -263,7 +269,7 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 		return new(1.0), nil
 	})
 	recording := pendingGraphAuthorityGraph(t).Recordings[0]
-	raw = json.RawMessage(`{"id":"` + recording.ProviderKey + `","title":"Recording","artist-credit":[{"name":"B","artist":{"id":"` + key + `","name":"B"}}],"releases":[]}`)
+	raw := json.RawMessage(`{"id":"` + recording.ProviderKey + `","title":"Recording","artist-credit":[{"name":"B","artist":{"id":"` + key + `","name":"B"}}],"releases":[]}`)
 	recording.Title, recording.RawSource = "Recording", raw
 	accept("recording-lookup:"+recording.ProviderKey, raw, ProviderGraph{Recordings: []ProviderRecording{recording}, Entities: []ProviderSourceEntity{{
 		Kind: "recording", ProviderKey: recording.ProviderKey, Name: "Recording", Fields: raw, RawSource: raw, Authority: 3, Complete: true,
@@ -329,6 +335,41 @@ func assertRefreshedRecordingGenreAuthority(t *testing.T, fixture pendingGraphFi
 	}
 	if err := validateProviderGenreAuthorityInput(ctx, fixture, input); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("stale GENRE refresh accepted: %v", err)
+	}
+
+	// With the override removed, only B's genre changes. A second CURRENT
+	// has no dependency on B and must not receive a reconciliation request.
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(`UPDATE local_artist SET metadata=metadata-'local_metadata',metadata_revision=metadata_revision+1 WHERE id=?`, owner)
+	other, otherAlbum := uuid.New(), seedReleaseCoverRelease(t, db, ctx)
+	exec(`INSERT INTO release_medium(release_id,medium) VALUES (?,1)`, otherAlbum)
+	exec(`WITH track AS (INSERT INTO local_track(id) VALUES (gen_random_uuid()) RETURNING id)
+		INSERT INTO release_track(id,release_id,track_id,medium,position) SELECT ?,?,id,1,1 FROM track`,
+		other, otherAlbum)
+	seedBindingReconciliationCurrent(t, fixture.repo, fixture.guard.OutputEpoch, other, uuid.New())
+	const revisions = `SELECT jsonb_object_agg(entity_kind,content_revision) FROM provider_source_entity
+		WHERE provider_source_id=? AND entity_kind IN ('release','recording')`
+	var generation int64
+	var unchanged string
+	if err := db.NewRaw(`SELECT requested_generation,(`+revisions+`)::text FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id=?`, fixture.source.ID, fixture.guard.OutputEpoch, fixture.position).Scan(ctx, &generation, &unchanged); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		now = now.Add(time.Hour)
+		acceptGenre("jazz")
+		var ok bool
+		err := db.NewRaw(`SELECT r.requested_generation=? AND d.provider_delta#>'{after_tags,GENRE}'='["Jazz"]'::jsonb
+			AND (`+revisions+`)=?::jsonb
+			AND NOT EXISTS (SELECT FROM publication_reconciliation_request WHERE output_epoch=r.output_epoch AND position_id=?)
+			AND EXISTS (SELECT FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='artist'
+				AND provider_key=? AND last_successful_check_at=?)
+			FROM publication_reconciliation_request r JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
+			WHERE r.output_epoch=? AND r.position_id=? AND d.scope=?`, generation+1, fixture.source.ID, unchanged, other, fixture.source.ID, key, now,
+			fixture.guard.OutputEpoch, fixture.position, musicbrainzMetadataReconciliationScope).Scan(ctx, &ok)
+		if err != nil || !ok || scored != 1 {
+			t.Fatalf("artist-only refresh at %v: targeted Jazz update=%v comparisons=%d err=%v", now, ok, scored, err)
+		}
 	}
 }
 

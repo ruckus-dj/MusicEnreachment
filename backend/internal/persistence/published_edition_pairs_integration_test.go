@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,9 +59,15 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 		}
 		return args
 	}
+	scored := 0
+	var scoredLength *int64
 	score := func(_ context.Context, catalog string, album PublishedAlbum) (PublishedSearchResult, error) {
+		scored++
 		if catalog != code || len(album.Snapshot.Releases) != 1 || album.Snapshot.Releases[0].ID != result.Target {
 			t.Fatalf("unexpected %s pair candidate: %+v", catalog, album.Snapshot.Releases)
+		}
+		if source != nil {
+			scoredLength = album.Snapshot.Releases[0].Tracks[0].ReleaseLengthMS
 		}
 		return result, nil
 	}
@@ -74,6 +81,31 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 			t.Fatalf("%s edit reused the reserved event or delivery", code)
 		}
 		return fresh
+	}
+	var coverAt time.Time
+	refreshCover := func(title string, front, changeLength bool) {
+		t.Helper()
+		response := boundPublicationProviderRefresh(t, ctx, f, title)
+		if coverAt.IsZero() {
+			coverAt = response.FetchedAt.Truncate(time.Microsecond)
+		}
+		coverAt = coverAt.Add(time.Hour)
+		response.FetchedAt = coverAt
+		entity := &response.Graph.Entities[0]
+		cover := `{"cover-art-archive":{"front":` + strconv.FormatBool(front) + `},`
+		payload := strings.Replace(string(response.Payload), "{", cover, 1)
+		fields := strings.Replace(string(entity.Fields), "{", cover, 1)
+		if changeLength {
+			payload = strings.Replace(payload, `"number":"1"`, `"number":"1","length":234567`, 1)
+			fields = strings.Replace(fields, `"displayed_number":"1"`, `"displayed_number":"1","length":234567`, 1)
+		}
+		response.Payload = json.RawMessage(payload)
+		response.Graph.Releases[0].RawSource = response.Payload
+		entity.Fields, entity.RawSource = json.RawMessage(fields), response.Payload
+		entity.FieldEvidence["cover-art-archive"] = catalogdb.FieldEvidence{Authority: 3}
+		if err := f.cache.ApplySuccessfulResponse(ctx, response); err != nil {
+			t.Fatal(err)
+		}
 	}
 	var job PublishedSearchArgs
 	if source == nil {
@@ -116,11 +148,14 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 			f.release, result.Target).Scan(ctx, &event); err != nil {
 			t.Fatal(err)
 		}
+		refreshCover("Changed secondary edition", true, false)
 		seedPublishedRecording(t, f)
 		job = schedule(true)
 		if job.EditionEvent != event {
 			t.Fatal("Recording readiness did not resume the pending Release event")
 		}
+		// The same reserved delivery must still execute at the new revision.
+		refreshCover("Changed secondary edition", false, false)
 	}
 	before := publication()
 	if source == nil {
@@ -187,6 +222,24 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 	if source != nil {
 		// Start a separate gap after the delayed Recording has already completed the first event.
 		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
+		var releaseRevision int64
+		const releaseRow = ` FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`
+		if err := db.NewRaw(`SELECT content_revision`+releaseRow, source.ID, f.releaseKey).Scan(ctx, &releaseRevision); err != nil {
+			t.Fatal(err)
+		}
+		// With a real gap and ready Recording, neither a cover change nor a
+		// later identical lookup may create another comparison.
+		for range 2 {
+			refreshCover("Changed secondary edition", true, false)
+			schedule(false)
+			var valid bool
+			if err := db.NewRaw(`SELECT content_revision=? AND last_successful_check_at=? AND fields#>>'{cover-art-archive,front}'='true'
+				AND NOT EXISTS (SELECT FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'
+					AND edition_event IS NOT NULL)`+releaseRow,
+				releaseRevision+1, coverAt, f.release, source.ID, f.releaseKey).Scan(ctx, &valid); err != nil || !valid || scored != 1 || publication() != before {
+				t.Fatalf("cover refresh valid=%v checked=%v comparisons=%d: %v", valid, coverAt, scored, err)
+			}
+		}
 		// Position title shadows the Recording. A new duration is effective
 		// even without a Release revision and must reopen this gap.
 		refreshRecording := func(length string) {
@@ -245,14 +298,30 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 		}
 		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
 		refreshBoundPublicationProvider(t, ctx, f, "Reserved secondary edition")
-		old := schedule(true)
-		refreshBoundPublicationProvider(t, ctx, f, "Latest secondary edition")
+		stale := schedule(true)
+		exec(`UPDATE catalog_search_schedule SET edition_revision=edition_revision-1
+			WHERE release_id=? AND code='musicbrainz'`, f.release)
+		refreshCover("Reserved secondary edition", false, false)
+		if err := review(stale); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("cover revived stale revision: %v", err)
+		}
+		schedule(false)
+		// Complete alone does not prove that the media and tracks were accepted together.
+		exec(`UPDATE provider_source_entity SET field_evidence=field_evidence-'media'
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, f.releaseKey)
+		refreshCover("Reserved secondary edition", true, false)
+		old := replacement(stale)
+		refreshCover("Latest secondary edition", false, true)
 		fresh := replacement(old)
 		before = publication()
+		previousCalls := scored
 		if err := review(old); !errors.Is(err, ErrIncomingMatchConflict) {
 			t.Fatalf("superseded MusicBrainz reservation = %v", err)
 		}
 		apply(fresh, before)
+		if scored != previousCalls+1 || scoredLength == nil || *scoredLength != 234567 {
+			t.Fatalf("mixed cover and track change scored %d times, length=%v", scored-previousCalls, scoredLength)
+		}
 		exec(`UPDATE metadata_edition SET pinned=true,admitted=false WHERE release_id=? AND position_id IS NULL`, f.release)
 		exec(`DELETE FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='recording' AND provider_key=?`,
 			source.ID, pendingGraphAuthorityGraph(t).Recordings[0].ProviderKey)

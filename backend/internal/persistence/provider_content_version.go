@@ -10,12 +10,14 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
 
 type providerContentDecision struct {
 	Changed          bool
 	PreviousRevision int64
+	CoverOnlyRelease uuid.UUID
 }
 
 // providerEffectiveName reserves name for the normalized entity name when one
@@ -33,9 +35,11 @@ func providerEffectiveName(entity ProviderSourceEntity, incoming map[string]json
 func inspectProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, entity ProviderSourceEntity) (providerContentDecision, error) {
 	var fields string
 	var revision sql.NullInt64
-	err := tx.NewRaw(`SELECT fields, content_revision FROM provider_source_entity
+	var directTracks bool
+	err := tx.NewRaw(`SELECT fields, content_revision, COALESCE(entity_kind='release' AND `+directReleaseTracksSQL+`,false)
+		FROM provider_source_entity
 		WHERE provider_source_id=? AND entity_kind=? AND provider_key=?`,
-		ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &fields, &revision)
+		ticket.ProviderSourceID, entity.Kind, entity.ProviderKey).Scan(ctx, &fields, &revision, &directTracks)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !revision.Valid) {
 		return providerContentDecision{Changed: true}, nil
 	}
@@ -47,11 +51,25 @@ func inspectProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefre
 	if err != nil {
 		return providerContentDecision{}, fmt.Errorf("inspect provider content: %w", err)
 	}
-	var equal bool
-	if err := tx.NewRaw(`SELECT ?::jsonb = ?::jsonb`, string(current), string(effective)).Scan(ctx, &equal); err != nil {
+	var changed, coverOnly bool
+	if err := tx.NewRaw(`SELECT a<>b, CASE WHEN ? AND a<>b THEN
+		(a-'cover-art-archive')=(b-'cover-art-archive') ELSE false END
+		FROM (VALUES (?::jsonb,?::jsonb)) AS fields(a,b)`,
+		directTracks && entity.Complete, string(current), string(effective)).Scan(ctx, &changed, &coverOnly); err != nil {
 		return providerContentDecision{}, fmt.Errorf("compare provider content: %w", err)
 	}
-	return providerContentDecision{Changed: !equal, PreviousRevision: revision.Int64}, nil
+	decision := providerContentDecision{Changed: changed, PreviousRevision: revision.Int64}
+	if coverOnly {
+		// A full lookup can also repair missing position or credit edges.
+		var releases []catalogdb.MatchingRelease
+		if err := readMatchingReleases(ctx, tx, ticket.ProviderSourceID, ticket.ProviderID, []string{entity.ProviderKey}, &releases); err != nil {
+			return providerContentDecision{}, err
+		}
+		if len(releases) == 1 && canonicalMatchingReleaseComplete(releases[0]) {
+			decision.CoverOnlyRelease = releases[0].ID
+		}
+	}
+	return decision, nil
 }
 
 // providerContentFields constructs the sparse effective projection without
@@ -137,6 +155,18 @@ func recordProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefres
 		(provider_source_id, entity_kind, provider_key, content_revision, changed_at)
 		VALUES (?, ?, ?, ?, ?)`, ticket.ProviderSourceID, entity.Kind, entity.ProviderKey, revision, checkedAt).Exec(ctx); err != nil {
 		return fmt.Errorf("record provider content change: %w", err)
+	}
+	if decision.CoverOnlyRelease != uuid.Nil {
+		// Carry forward only work valid at the previous revision. Keep its
+		// event, delivery and reservation intact even while waiting for Recording.
+		_, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule s SET edition_revision=?
+			FROM provider_local_release b WHERE s.code='musicbrainz' AND s.edition_event IS NOT NULL
+			AND s.edition_source_id=? AND s.edition_configuration=? AND s.edition_revision=?
+			AND s.edition_id=? AND b.provider_id=? AND b.provider_release_id=s.edition_id
+			AND b.local_release_id=s.release_id AND b.method='automatic'`,
+			revision, ticket.ProviderSourceID, ticket.ConfigurationIdentity, decision.PreviousRevision,
+			decision.CoverOnlyRelease, ticket.ProviderID)
+		return err
 	}
 	if entity.Kind == "release" {
 		return requestPublishedEditionPairs(ctx, tx, uuid.Nil, ticket, entity.ProviderKey, revision)

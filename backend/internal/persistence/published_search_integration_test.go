@@ -942,10 +942,19 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 
 	// A ready list alone is not proof of comparison for an occupied catalog.
 	addEdition(key, c.ProviderKey)
+	checkCandidates := func(album PublishedAlbum, incumbent, candidate string) {
+		t.Helper()
+		r := album.Snapshot.Releases
+		if _, ok := album.Positions[f.position]; !ok || album.CurrentKey != incumbent || len(r) != 2 ||
+			!((r[0].ProviderKey == incumbent && r[1].ProviderKey == candidate) || (r[1].ProviderKey == incumbent && r[0].ProviderKey == candidate)) {
+			t.Fatalf("expected only %s and %s for %s, got %+v", incumbent, candidate, f.release, album)
+		}
+	}
 	compareSecondary := func(list string) {
 		t.Helper()
 		delta, err := f.cache.ReadyEditionDelta(ctx, source, now)
-		if err != nil || delta == nil || delta.ListMBID != list {
+		if err != nil || delta == nil || delta.ListMBID != list || !slices.Equal(delta.Keys, []string{c.ProviderKey}) ||
+			len(delta.incumbentInputs) != 1 || delta.incumbentInputs[0].ReleaseID != f.release {
 			t.Fatalf("secondary delta = %+v, %v", delta, err)
 		}
 		if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
@@ -956,8 +965,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 			compared := false
 			err := NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
 				func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
-					if album.CurrentKey != f.releaseKey || len(album.Snapshot.Releases) != 2 {
-						t.Fatalf("secondary comparison = %+v", album)
+					checkCandidates(album, f.releaseKey, c.ProviderKey)
+					if compared {
+						t.Fatal("duplicate secondary comparison")
 					}
 					compared = true
 					return c.ID, nil, nil
@@ -987,16 +997,53 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		}
 	}
 	compareSecondary(key)
-	group := uuid.NewString()
-	exec(`UPDATE provider_source_entity SET fields=fields || jsonb_build_object('release-group',
-		jsonb_build_object('id',?::text,'secondary-types',jsonb_build_array('Compilation'))),
-		field_evidence=field_evidence || '{"release-group":{}}',content_revision=content_revision+1
-		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, group, source.ID, f.releaseKey)
-	exec(`INSERT INTO provider_release_group_list(provider_source_id,configuration_identity,group_mbid,last_job_id,
-		last_verified_at,content_revision,release_mbids,pending_release_mbids)
-		VALUES (?,?,?,1,?,1,jsonb_build_array(?::text,?::text),jsonb_build_array(?::text))`,
-		source.ID, source.ConfigurationIdentity, group, now, f.releaseKey, c.ProviderKey, c.ProviderKey)
+	compilation := func(release string) string {
+		t.Helper()
+		group := uuid.NewString()
+		exec(`UPDATE provider_source_entity SET fields=fields || jsonb_build_object('release-group',
+			jsonb_build_object('id',?::text,'secondary-types',jsonb_build_array('Compilation'))),
+			field_evidence=field_evidence || '{"release-group":{}}',content_revision=content_revision+1
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, group, source.ID, release)
+		return group
+	}
+	group := compilation(f.releaseKey)
+	client := new(libraryProviderRefreshInserter)
+	if err := f.cache.EnqueueDueGroups(ctx, client, source.ID, source.ConfigurationIdentity, now, now.Add(-24*time.Hour)); err != nil || client.jobID == 0 {
+		t.Fatalf("compilation admission = %d, %v", client.jobID, err)
+	}
+	args := MusicBrainzGroupArgs{SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, GroupMBID: group}
+	saveGroup := func(keys ...string) {
+		t.Helper()
+		previous, due, err := f.cache.GroupDue(ctx, args, now.Add(-24*time.Hour))
+		if err != nil || !due || (len(keys) > 1 && !previous.Equal(now.Add(-24*time.Hour))) {
+			t.Fatalf("compilation due = %v, last accepted = %v, %v", due, previous, err)
+		}
+		slices.Sort(keys)
+		if err := f.cache.SaveGroupList(ctx, args, previous, now, keys); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(24 * time.Hour)
+	}
+	// C already belongs to another album. It must arrive after the initial list.
+	saveGroup(f.releaseKey)
+	exec(`UPDATE river_job SET state='completed',finalized_at=? WHERE id=?`, now, client.jobID)
+	// A second published compilation must stay outside the comparison.
+	unrelated, otherAlbum, otherPosition := edition(), uuid.New(), uuid.New()
+	compilation(unrelated.ProviderKey)
+	exec(`INSERT INTO local_release(id,title) VALUES (?,'Other compilation')`, otherAlbum)
+	exec(`INSERT INTO release_medium(release_id,medium) VALUES (?,1)`, otherAlbum)
+	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, unrelated.ID, otherAlbum)
+	exec(`WITH track AS (INSERT INTO local_track(id) VALUES (gen_random_uuid()) RETURNING id)
+		INSERT INTO release_track(id,release_id,track_id,medium,position) SELECT ?,?,id,1,1 FROM track`, otherPosition, otherAlbum)
+	seedBindingReconciliationCurrent(t, f.repo, f.f.guard.Epoch, otherPosition, uuid.New())
+	exec(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted) VALUES (?,?,?,false,true)`,
+		otherAlbum, source.ProviderID, unrelated.ID)
+	saveGroup(f.releaseKey, c.ProviderKey)
 	compareSecondary(group)
+	saveGroup(f.releaseKey, c.ProviderKey)
+	if next, err := f.cache.ReadyEditionDelta(ctx, source, now); err != nil || next != nil {
+		t.Fatalf("unchanged compilation produced another delta: %+v, %v", next, err)
+	}
 
 	// One CURRENT remains. The replacement now covers it and the new
 	// binding is itself the only pending ID. ACK must use the new witness.
@@ -1007,8 +1054,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		t.Helper()
 		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
 			func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+				checkCandidates(album, incumbent, winner.ProviderKey)
 				for _, row := range album.Snapshot.Releases {
-					if row.ID == winner.ID && album.CurrentKey == incumbent {
+					if row.ID == winner.ID {
 						return winner.ID, []MatchingLayoutDecisionAssignment{{
 							FileMemberID: album.Positions[f.position], ProviderTrackID: row.Tracks[0].ID,
 						}}, nil
@@ -1019,12 +1067,11 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	// The last bound compilation card is replaced by A, which carries
 	// no group information. Lose the entire delivery before ACK.
-	exec(`UPDATE provider_release_group_list SET content_revision=content_revision+1,
-		release_mbids=release_mbids || jsonb_build_array(?::text),pending_release_mbids=jsonb_build_array(?::text)
-		WHERE provider_source_id=? AND group_mbid=?`, a.ProviderKey, a.ProviderKey, source.ID, group)
+	saveGroup(f.releaseKey, c.ProviderKey, a.ProviderKey)
 	before = publication()
 	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
-	if err != nil || delta == nil || delta.ListMBID != group {
+	if err != nil || delta == nil || delta.ListMBID != group || !slices.Equal(delta.Keys, []string{a.ProviderKey}) ||
+		len(delta.incumbentInputs) != 1 || delta.incumbentInputs[0].ReleaseID != f.release {
 		t.Fatalf("group replacement delta = %+v, %v", delta, err)
 	}
 	if err := applyWinner(delta, f.releaseKey, a); err != nil || delta.secondary[f.release].CurrentKey != a.ProviderKey {
@@ -1037,6 +1084,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || publication() != before {
 		t.Fatalf("group replay changed CURRENT or failed: %v", err)
 	}
+	exec(`DELETE FROM track_publication WHERE position_id=?`, otherPosition)
 
 	addEdition(artist.ProviderKey, c.ProviderKey)
 	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
