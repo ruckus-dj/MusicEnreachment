@@ -173,9 +173,7 @@ function groupReleaseBody(
     remaining.delete(track.id);
     const title = track.titleOverride.trim() || source.titleOverride;
     const duration =
-      typeof track.durationOverrideMs === "number"
-        ? track.durationOverrideMs
-        : source.durationOverrideMs;
+      track.durationOverrideMs === "" ? null : track.durationOverrideMs;
     if (
       !title ||
       (duration != null && (!Number.isSafeInteger(duration) || duration < 0))

@@ -82,6 +82,43 @@ function EditionTracklist({
 	);
 }
 
+type EditionContinuation = {
+	provider: string;
+	load: (signal: AbortSignal) => Promise<readonly ReleaseCheckHit[]>;
+};
+
+function MoreEditions({
+	locale,
+	page,
+}: {
+	locale: "ru" | "en";
+	page: EditionContinuation;
+}) {
+	const lookup = useLookup<ReleaseCheckHit>();
+	const failed = lookup.result.kind === "error";
+	const load = locale === "ru" ? "Загрузить ещё" : "Load more";
+	const retry = locale === "ru" ? "Повторить загрузку" : "Retry loading";
+	return (
+		<>
+			{failed && (
+				<p role="alert">
+					{page.provider} ·{" "}
+					{locale === "ru"
+						? "Не удалось загрузить следующую страницу."
+						: "Could not load the next page."}
+				</p>
+			)}
+			<Button
+				className={`${secondary} w-fit`}
+				isDisabled={lookup.result.kind === "pending"}
+				onPress={() => void lookup.search(page.load)}
+			>
+				{failed ? retry : load} · {page.provider}
+			</Button>
+		</>
+	);
+}
+
 export type LocalReleaseEditorProps = {
 	locale: "ru" | "en";
 	suggestedArtist: string;
@@ -90,6 +127,8 @@ export type LocalReleaseEditorProps = {
 	groupDraft?: LocalReleaseFormInitialValues;
 	retryGroup?: boolean;
 	failedCatalogs?: readonly string[];
+	checkedHits?: readonly ReleaseCheckHit[];
+	moreEditions?: EditionContinuation;
 	checkInvalid?: boolean;
 	onResetCheck?: () => void;
 	needsEditionCheck?: (draft: LocalReleaseDraft) => boolean;
@@ -261,7 +300,7 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 								<>
 									{hits.length > 0 && (
 										<ul className={rows} aria-label={copy.editionResults}>
-											{hits.map((hit) => (
+											{(props.checkedHits ?? hits).map((hit) => (
 												<li className="grid min-w-0 gap-1 py-3" key={hit.id}>
 													<EditionCard edition={hit} locale={locale} />
 													<EditionTracklist edition={hit} locale={locale} />
@@ -281,6 +320,9 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 												</li>
 											))}
 										</ul>
+									)}
+									{props.moreEditions && (
+										<MoreEditions locale={locale} page={props.moreEditions} />
 									)}
 									{!query && !incomplete && (
 										<Button

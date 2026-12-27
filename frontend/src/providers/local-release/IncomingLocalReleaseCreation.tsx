@@ -8,6 +8,7 @@ import {
 import { useI18n } from "../../app/i18n/host";
 import type { IncomingCreationEditorData } from "../../ui/features/incoming/IncomingCreationOutlet";
 import type { LocalReleaseGenreCatalogModel } from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
+import { musicBrainzSearch } from "../editionSearch";
 import { useManualCatalogs } from "../incoming/manualCatalogs";
 import type {
   createGroupReleaseOwner,
@@ -16,6 +17,7 @@ import type {
 import {
   checkLocalReleaseEditions,
   type EditionCheck,
+  loadMoreEditions,
 } from "./localReleaseLookups";
 import { useProviderGenreCatalog } from "./ProviderCatalogGenreField";
 
@@ -91,6 +93,20 @@ export function useIncomingCreationEditorData({
       artists: [],
       recordings: [],
       failedCatalogs: check?.failedCatalogs,
+      checkedHits: check?.hits,
+      moreEditions: check?.next
+        ? {
+            provider: musicBrainzSearch.name,
+            load: async (signal) => {
+              const result = await loadMoreEditions(check, signal);
+              signal.throwIfAborted();
+              setChecked((current) =>
+                current?.result === check ? { ...current, result } : current,
+              );
+              return result.hits;
+            },
+          }
+        : undefined,
       checkInvalid: !valid,
       onResetCheck: () => setChecked(undefined),
       // A pending command only permits replay of its exact original draft.

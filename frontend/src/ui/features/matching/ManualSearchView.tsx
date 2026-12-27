@@ -310,9 +310,13 @@ export function ManualSearchView({
 			{results ? (
 				<>
 					{results.items.length === 0 ? (
-						<p role="status" className="m-0 text-sm text-[var(--muted)]">
-							{message("noMatches")}
-						</p>
+						!pending &&
+						!errors.length &&
+						results.count === 0 && (
+							<p role="status" className="m-0 text-sm text-[var(--muted)]">
+								{message("noMatches")}
+							</p>
+						)
 					) : (
 						<ul
 							className={`m-0 list-none divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] p-0 ${compact ? "" : "max-h-64 overflow-y-auto"}`}
@@ -419,6 +423,7 @@ export function ManualSearchView({
 										onPress={onNext}
 										isDisabled={
 											disabled ||
+											(errors.length > 0 && results.items.length < pageLimit) ||
 											safeOffset + pageLimit >= results.count ||
 											pending
 										}

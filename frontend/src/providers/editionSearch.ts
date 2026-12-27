@@ -221,12 +221,12 @@ function parseItems(
   const { count, offset: resultOffset, releases: rawItems } = payload;
   if (
     !Array.isArray(rawItems) ||
-    !Number.isInteger(count) ||
+    !Number.isSafeInteger(count) ||
     count < 0 ||
+    (offset > 0 && count <= offset) ||
     !Number.isInteger(resultOffset) ||
     resultOffset !== offset ||
-    rawItems.length > limit ||
-    count < offset + rawItems.length
+    rawItems.length !== Math.min(limit, count - offset)
   )
     throw new ManualPickerMessageError("invalidResults");
   const seen = new Set<string>();
@@ -288,8 +288,7 @@ function parseLocalPage(
     !Number.isInteger(resultOffset) ||
     resultOffset !== offset ||
     !Array.isArray(rawItems) ||
-    rawItems.length > limit ||
-    rawItems.length > Math.max(0, total - offset)
+    rawItems.length !== Math.min(limit, Math.max(0, total - offset))
   )
     throw new ManualPickerMessageError("invalidLocalResults");
   const seen = new Set<string>();

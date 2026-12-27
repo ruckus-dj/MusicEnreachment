@@ -140,7 +140,7 @@ function createGroupRelease({
         track.titleOverride ||
         file.tags.TITLE?.[0]?.trim() ||
         file.name.replace(/\.[^.]+$/, ""),
-      duration_ms: track.durationOverrideMs ?? Math.round(file.duration * 1000),
+      duration_ms: track.durationOverrideMs,
       artistIds: (track.sourceArtists ?? []).flatMap(artistIds),
     });
     catalog = appendDemoLocalRecord(catalog, "recordings", recording);

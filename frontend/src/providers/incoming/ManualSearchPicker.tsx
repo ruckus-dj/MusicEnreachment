@@ -59,6 +59,7 @@ type GroupState = {
   body?: EditionQuery;
   request?: SearchRequest;
   local?: ManualSearchViewResults;
+  localCount?: number;
   localError?: LocalSearchError;
   operationId?: string;
   admitting?: boolean;
@@ -66,6 +67,10 @@ type GroupState = {
   errorKey?: ManualSearchMessageKey;
   errorStatus?: number;
 };
+
+function musicBrainzSlots(limit: number, offset: number, localCount: number) {
+  return Math.max(0, limit - Math.max(0, localCount - offset));
+}
 
 export function useManualSearchPicker({
   groupId,
@@ -176,9 +181,10 @@ export function useManualSearchPicker({
   const localItems = localPage?.items ?? [];
   let results: ManualSearchViewResults | undefined;
   if (localPage || parsed) {
-    const remaining = Math.max(0, pageLimit - localItems.length);
+    const localCount = state.localCount ?? 0;
+    const remaining = musicBrainzSlots(pageLimit, state.offset, localCount);
     results = {
-      count: (localPage?.count ?? 0) + (parsed?.count ?? 0),
+      count: localCount + (parsed?.count ?? 0),
       items: [
         ...localItems,
         ...(parsed
@@ -284,9 +290,10 @@ export function useManualSearchPicker({
   }
 
   async function submit(
-    offset = state.offset,
+    requestedOffset?: number,
     retry?: "local" | "musicbrainz",
   ) {
+    const offset = requestedOffset ?? 0;
     const submittedQuery = query;
     if (
       !scope ||
@@ -298,8 +305,26 @@ export function useManualSearchPicker({
       disabled
     )
       return;
+    // With no Local total, navigation stays MusicBrainz-only until an
+    // explicit retry starts the combined list from the beginning.
+    const navigating =
+      requestIsCurrent && requestedOffset !== undefined && !retry;
+    const keepLocalError =
+      navigating && state.localCount === undefined && Boolean(state.localError);
+    const previousCount = navigating || retry ? state.localCount : undefined;
+    const localOffset =
+      retry === "local" && previousCount === undefined ? 0 : offset;
     const requestGroup = groupId;
     const run = (submitRuns.current[requestGroup] ?? 0) + 1;
+    function stillActive() {
+      const active = currentSearch.current;
+      return (
+        submitRuns.current[requestGroup] === run &&
+        active.groupId === requestGroup &&
+        active.groupRevision === groupRevision &&
+        active.scope === scope
+      );
+    }
     submitRuns.current[requestGroup] = run;
     searchAborts.current[requestGroup]?.abort();
 
@@ -319,6 +344,7 @@ export function useManualSearchPicker({
         request,
         body: retry === "local" ? state.body : undefined,
         operationId: retry === "local" ? state.operationId : undefined,
+        localCount: previousCount,
         local: retry === "musicbrainz" ? state.local : undefined,
         localError: retry === "musicbrainz" ? state.localError : undefined,
         admitting: true,
@@ -328,23 +354,38 @@ export function useManualSearchPicker({
       },
     }));
 
+    let restarted = false;
     let localPage = retry === "musicbrainz" ? state.local : undefined;
-    let localError = retry === "musicbrainz" ? state.localError : undefined;
-    if (localEnabled && retry !== "musicbrainz") {
+    let localError =
+      retry === "musicbrainz" || keepLocalError ? state.localError : undefined;
+    if (localEnabled && retry !== "musicbrainz" && !keepLocalError) {
       const controller = new AbortController();
       searchAborts.current[requestGroup] = controller;
       const timeout = window.setTimeout(() => controller.abort(), 15_000);
       try {
-        localPage = await localSearch.search(
-          {
-            groupId,
-            revision: groupRevision,
-            query: submittedQuery,
-            limit: pageLimit,
-            offset,
-          },
-          controller.signal,
-        );
+        const readLocal = (start: number) =>
+          localSearch.search(
+            {
+              groupId,
+              revision: groupRevision,
+              query: submittedQuery,
+              limit: pageLimit,
+              offset: start,
+            },
+            controller.signal,
+          );
+        localPage = await readLocal(localOffset);
+        if (
+          localOffset > 0 &&
+          previousCount !== undefined &&
+          localPage.count !== previousCount &&
+          stillActive()
+        ) {
+          // A changed Local prefix invalidates every subsequent MB window.
+          restarted = true;
+          localPage = undefined;
+          localPage = await readLocal(0);
+        }
       } catch (reason) {
         if (submitRuns.current[requestGroup] !== run) return;
         localError = controller.signal.aborted
@@ -364,12 +405,7 @@ export function useManualSearchPicker({
       }
     }
     if (submitRuns.current[requestGroup] !== run) return;
-    const active = currentSearch.current;
-    if (
-      active.groupId !== requestGroup ||
-      active.groupRevision !== groupRevision ||
-      active.scope !== scope
-    ) {
+    if (!stillActive()) {
       // A late Local response must not start another catalog or leave a
       // seemingly complete page behind when the user returns to this group.
       setStates((current) => ({
@@ -383,12 +419,19 @@ export function useManualSearchPicker({
       }));
       return;
     }
-    const mbOffset = Math.max(0, offset - (localPage?.count ?? 0));
-    const mbLimit = Math.max(1, pageLimit - (localPage?.items.length ?? 0));
+    const localCount =
+      localPage?.count ?? (restarted ? undefined : previousCount);
+    const pageOffset = restarted ? 0 : localPage?.count ? localOffset : offset;
+    const mbOffset = Math.max(0, pageOffset - (localCount ?? 0));
+    const mbLimit = Math.max(
+      1,
+      musicBrainzSlots(pageLimit, pageOffset, localCount ?? 0),
+    );
     // A recovered Local page may shift the MB window. Reuse an existing page
     // only when it covers the new range. Failed providers retry independently.
     const reuseMB =
       retry === "local" &&
+      !restarted &&
       (!state.operationId ||
         (state.body?.offset === mbOffset &&
           (state.body.limit ?? 0) >= mbLimit));
@@ -397,6 +440,8 @@ export function useManualSearchPicker({
         ...current,
         [requestGroup]: {
           ...(current[requestGroup] ?? state),
+          offset: pageOffset,
+          request: { ...request, offset: pageOffset },
           admitting: false,
           errorKey:
             link && !musicBrainzEnabled
@@ -404,6 +449,7 @@ export function useManualSearchPicker({
               : reuseMB
                 ? state.errorKey
                 : undefined,
+          localCount,
           local: localPage,
           localError,
         },
@@ -434,11 +480,12 @@ export function useManualSearchPicker({
         ...current,
         [requestGroup]: {
           ...(current[requestGroup] ?? state),
-          offset,
+          offset: pageOffset,
           body,
           operationId: undefined,
-          request,
+          request: { ...request, offset: pageOffset },
           admitting: true,
+          localCount,
           local: localPage,
           localError,
           error: undefined,
@@ -557,7 +604,7 @@ export function useManualSearchPicker({
     selectedItem,
     onQueryChange: (query) => changeSearch({ query }),
     onLimitChange: (limit) => changeSearch({ limit }),
-    onSearch: () => void submit(0),
+    onSearch: () => void submit(),
     onSelectItem: (item) => {
       if (
         !results?.items.some(

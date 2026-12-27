@@ -18,6 +18,7 @@ import type { ManualSearchViewItem } from "../../ui/features/matching/manualSear
 import {
   applicableCatalogs,
   catalogName,
+  type EditionQuery,
   isEditionLink,
   localSearch,
   musicBrainzSearch,
@@ -146,7 +147,38 @@ export type EditionCheck = {
   hits: CheckedEdition[];
   failedCatalogs: string[];
   pages: Map<string, CheckedEdition[]>;
+  next?: EditionQuery;
 };
+
+async function readMusicBrainzPage(
+  request: EditionQuery,
+  signal?: AbortSignal,
+) {
+  const id = await musicBrainzSearch.search(request, signal);
+  await awaitSearch(id, signal);
+  const page = await musicBrainzSearch.read(request, id, signal);
+  const offset = request.offset + page.items.length;
+  return {
+    items: page.items.map((item) => checkedEdition(item, "prepare")),
+    next: offset < page.count ? { ...request, offset } : undefined,
+  };
+}
+
+export async function loadMoreEditions(
+  check: EditionCheck,
+  signal: AbortSignal,
+) {
+  if (!check.next) return check;
+  const { items, next } = await readMusicBrainzPage(check.next, signal);
+  signal.throwIfAborted();
+  const pages = new Map(check.pages);
+  const previous = pages.get(musicBrainzSearch.code) ?? [];
+  const ids = new Set(previous.map((item) => item.id));
+  if (items.some((item) => ids.has(item.id)))
+    throw new Error("Repeated edition across search pages");
+  pages.set(musicBrainzSearch.code, [...previous, ...items]);
+  return { ...check, pages, hits: [...pages.values()].flat(), next };
+}
 
 // Only a failed check of the same draft can reuse successful pages.
 export async function checkLocalReleaseEditions(
@@ -167,30 +199,39 @@ export async function checkLocalReleaseEditions(
     title,
     policy.key,
   ]);
-  const request = { groupId, revision: groupRevision, offset: 0, limit };
+  const query = isEditionLink(title) ? title : `${artist} ${title}`.trim();
   const reusable =
     previous?.key === key && previous.failedCatalogs.length
       ? previous.pages
       : undefined;
+  const request = { groupId, revision: groupRevision, query, offset: 0, limit };
+  let next = reusable ? previous?.next : undefined;
   const results = await Promise.allSettled(
     catalogs.map(async (catalog) => {
       const saved = reusable?.get(catalog.code);
       if (saved) return saved;
-      if (catalog === localSearch) {
+      if (catalog === musicBrainzSearch) {
+        const page = await readMusicBrainzPage(request, signal);
+        next = page.next;
+        return page.items;
+      }
+      const hits = new Map<string, CheckedEdition>();
+      let total: number | undefined;
+      do {
+        signal?.throwIfAborted();
         const page = await localSearch.search(
-          { ...request, query: title },
+          { ...request, offset: hits.size },
           signal,
         );
-        return page.items.map((item) => checkedEdition(item, "local"));
-      }
-      const query = {
-        ...request,
-        query: isEditionLink(title) ? title : `${artist} ${title}`.trim(),
-      };
-      const id = await musicBrainzSearch.search(query, signal);
-      await awaitSearch(id, signal);
-      const page = await musicBrainzSearch.read(query, id, signal);
-      return page.items.map((item) => checkedEdition(item, "prepare"));
+        total ??= page.count;
+        if (page.count !== total) throw new Error("Edition count changed");
+        for (const item of page.items) {
+          if (hits.has(item.id))
+            throw new Error("Repeated edition across search pages");
+          hits.set(item.id, checkedEdition(item, "local"));
+        }
+      } while (hits.size < total);
+      return [...hits.values()];
     }),
   );
   signal?.throwIfAborted();
@@ -201,7 +242,7 @@ export async function checkLocalReleaseEditions(
     if (result.status === "fulfilled") pages.set(catalog.code, result.value);
     else failedCatalogs.push(catalog.name);
   });
-  return { key, pages, failedCatalogs, hits: [...pages.values()].flat() };
+  return { key, pages, failedCatalogs, hits: [...pages.values()].flat(), next };
 }
 
 export async function findSavedLocalReleaseRecordings(

@@ -922,12 +922,59 @@ it("retries a direct Local creation after the group disappears and returns to th
   const resume = { name: "Вернуться к черновику" };
   fireEvent.click(await screen.findByRole("button", recheck));
   expect(await screen.findByRole("alert")).toHaveTextContent("Local");
+  expect(screen.queryByText("По этому запросу изданий не найдено.")).toBeNull();
   fireEvent.click(screen.getByRole("button", resume));
+  expect(screen.getAllByLabelText("Исполнитель")[0]).toHaveValue("Duo");
   fireEvent.click(await screen.findByRole("button", create));
   expect(await screen.findByRole("alert")).toHaveTextContent("Local");
   expect(posts).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", recheck));
   await screen.findByText("По этому запросу изданий не найдено.");
+  const first = {
+    id: "first",
+    title: "First edition",
+    artist: "Duo",
+    provider: "MusicBrainz",
+    selection: { kind: "prepare", id: "first" },
+  } as const;
+  const second = {
+    ...first,
+    id: "second",
+    title: "Second edition",
+    selection: { kind: "prepare", id: "second" },
+  } as const;
+  const checked = {
+    key: "Duo",
+    pages: new Map(),
+    failedCatalogs: [],
+    hits: [first],
+  };
+  checkEditions.mockResolvedValueOnce({
+    ...checked,
+    next: {
+      groupId: ids.group,
+      revision: "group-revision",
+      query: "Duo",
+      limit: 1,
+      offset: 1,
+    },
+  });
+  const more = vi
+    .spyOn(localReleaseLookups, "loadMoreEditions")
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ ...checked, hits: [first, second] });
+  fireEvent.click(screen.getByRole("button", recheck));
+  const load = { name: "Загрузить ещё · MusicBrainz" };
+  fireEvent.click(await screen.findByRole("button", load));
+  expect(await screen.findByRole("alert")).toHaveTextContent("MusicBrainz");
+  expect(screen.getByText(first.title)).toBeVisible();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Повторить загрузку · MusicBrainz" }),
+  );
+  expect(await screen.findByText(second.title)).toBeVisible();
+  expect(screen.getByText(first.title)).toBeVisible();
+  expect(screen.queryByRole("button", load)).toBeNull();
+  expect(more).toHaveBeenCalledTimes(2);
   fireEvent.click(screen.getByRole("button", resume));
   await screen.findByRole("button", create);
   expect(screen.getAllByLabelText("Исполнитель")[0]).toHaveValue("Duo");
@@ -988,7 +1035,7 @@ it("retries a direct Local creation after the group disappears and returns to th
   await screen.findByText("Входящих групп пока нет.");
   expect(window.location.hash).toBe(incomingGroupsListHref());
   expect(posts).toStrictEqual([posts[0], posts[0]]);
-  expect(checkEditions).toHaveBeenCalledTimes(3);
+  expect(checkEditions).toHaveBeenCalledTimes(4);
 });
 
 it("does not refetch a closed group's review after returning to the list", async () => {

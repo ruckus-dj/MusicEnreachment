@@ -145,7 +145,39 @@ it("keeps the edited duplicate artist input mounted when its neighbor is cleared
 });
 
 it("replays reordered edits with the original request and revisions after a lost reply", async () => {
-  const prepared = prepareGroupRelease(group, files, 3);
+  const location = files[0].locations?.[0];
+  if (!location) throw new Error("Missing probe location");
+  const prepared = prepareGroupRelease(
+    group,
+    files,
+    3,
+    (rootId, locationId) => ({
+      ...location,
+      root_id: rootId,
+      location_id: locationId,
+      media_variant_id: files[0].variant_id,
+      analysis_state: "analyzed",
+      probe_status: "audio",
+      matching_eligible: true,
+      root: { status: "available", stale: false },
+      staged_artifact: {
+        state: "unknown",
+        requested_steps: null,
+        requested_steps_known: false,
+      },
+      steps: null,
+      result: {
+        analysis_policy_version: 1,
+        applied_operation_id: "probe",
+        container: { duration_ms: 90500 },
+        ffprobe_version: "test",
+        inspected_at: "2026-01-01T00:00:00Z",
+        raw_json: {},
+        streams: null,
+        tags: {},
+      },
+    }),
+  );
   const owner = createGroupReleaseOwner();
   const save = owner.command(prepared);
   const onSave = vi.fn<(draft: LocalReleaseDraft) => void>();
@@ -163,9 +195,11 @@ it("replays reordered edits with the original request and revisions after a lost
       a.sourceArtists[1].key,
       "Solo, Sr.",
     );
+    expect(b.durationOverrideMs).toBe(90500);
+    form.result.current.change(a.id, { durationInput: "0:12" });
     form.result.current.change(b.id, {
       titleOverride: "Sunrise",
-      durationInput: "0:12",
+      durationInput: "",
     });
     form.result.current.move(1, 0);
     form.result.current.setEdition("Night live");
@@ -234,15 +268,16 @@ it("replays reordered edits with the original request and revisions after a lost
         file_member_id: "a",
         title: "Dusk",
         artists: ["Guest, Jr.", "Solo, Sr."],
+        duration_ms: 12000,
       },
       {
         file_member_id: "b",
         title: "Sunrise",
         artists: ["Duo"],
-        duration_ms: 12000,
       },
     ],
   });
+  expect(original.tracks[1]).not.toHaveProperty("duration_ms");
   expect(retry).toStrictEqual(original);
   expect(replay).toStrictEqual(original);
 

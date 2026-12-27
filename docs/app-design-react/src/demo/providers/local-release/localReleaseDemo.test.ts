@@ -82,6 +82,8 @@ it("preserves unrelated publication plans and confirms reordered group sources o
   const tracks = [...(prepared.initial.tracks ?? [])].reverse();
   const firstSource = prepared.sources.get(tracks[0].id);
   tracks[0].titleOverride = "Edited";
+  expect(tracks[0].durationOverrideMs).toBeGreaterThan(0);
+  tracks[0].durationOverrideMs = null;
   const command = groupReleaseCommand(state.inventoryVersion);
   const commit = vi.fn<Parameters<typeof command>[1]>();
   const input = {
@@ -105,6 +107,9 @@ it("preserves unrelated publication plans and confirms reordered group sources o
   expect(command(input, commit)).toBe(id);
   expect(commit).toHaveBeenCalledOnce();
   const [result] = commit.mock.calls[0];
+  expect(result.catalog.items.recordings).toContainEqual(
+    expect.objectContaining({ title: "Edited", duration_ms: null }),
+  );
   expect(result.state.plan).toEqual(plan);
   expect(result.state.receipts[0].positions[0]).toMatchObject({
     title: "Edited",
