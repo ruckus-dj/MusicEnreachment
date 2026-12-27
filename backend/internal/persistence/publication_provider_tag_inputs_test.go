@@ -53,6 +53,27 @@ func TestPublicationProviderTagInputsValidateRoundTripExclusively(t *testing.T) 
 	if decoded.ProviderTags.AudioPayloadSHA256 != input.ProviderTags.AudioPayloadSHA256 {
 		t.Fatal("audio payload digest did not survive round trip")
 	}
+
+	// An exact edition match has an explicit empty patch. Only a no-op
+	// proof can carry it, never a rewrite or an incomplete proof.
+	provider := decoded.ProviderTags
+	proof := MatchingRecheckNoOpProof{
+		PositionID: uuid.New(), ExpectedReleaseID: uuid.New(), ExpectedEpoch: uuid.New(),
+		Current: provider.Current, ProviderSourceID: provider.ProviderSourceID, Endpoint: provider.Endpoint,
+		ConfigurationIdentity: provider.ConfigurationIdentity, AuthorityRevision: provider.AuthorityRevision,
+		Patch: map[string][]string{}, ProtectedKeys: provider.ProtectedKeys,
+	}
+	if err := proof.validate(); err != nil {
+		t.Fatalf("unchanged recheck rejected: %v", err)
+	}
+	provider.Patch, decoded.DesiredTags = proof.Patch, provider.Current.Tags
+	if err := decoded.Validate(); err == nil {
+		t.Fatal("unchanged recheck admitted as rewrite")
+	}
+	proof.Patch = nil
+	if err := proof.validate(); err == nil {
+		t.Fatal("absent recheck patch accepted as no-op")
+	}
 }
 
 func TestPublicationProviderTagInputsRejectInvalidAuthority(t *testing.T) {

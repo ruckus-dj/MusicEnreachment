@@ -203,7 +203,7 @@ func applyCatalogPriority(ctx context.Context, tx bun.Tx, album CatalogPriorityA
 		return ErrPublicationAdmissionConflict
 	}
 	if plan == nil {
-		return reconcileAlbumSelection(ctx, tx, album.ReleaseID, true, source, nil)
+		return reconcileAlbumSelection(ctx, tx, album.ReleaseID, album.Current.Code, true, source, nil)
 	}
 	for _, step := range plan {
 		if err := step.apply(ctx, tx); err != nil {

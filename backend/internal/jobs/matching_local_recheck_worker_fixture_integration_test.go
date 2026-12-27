@@ -249,7 +249,9 @@ func seedLocalRecheckCurrent(t *testing.T, ctx context.Context, fixture analysis
 	if err := os.WriteFile(native, audio, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (metadata.Writer{}).Write(ctx, native, map[string][]string{"TITLE": {"Local before recovery"}}, nil); err != nil {
+	if _, err := (metadata.Writer{}).Write(ctx, native, map[string][]string{
+		"TITLE": {"Local before recovery"}, "CATALOGNUMBER": {"LOCAL-1"}, "X-USER": {"keep"},
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	capture, err := (metadata.Reader{}).Read(ctx, native, metadata.ReadRequest{CoverInspection: true})
@@ -389,7 +391,7 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 
 func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Context, fixture analysisDispatchFixture,
 	coordinator *publication.Coordinator, recheck, association, position uuid.UUID, outputPath, beforeHash string, changeBinding bool,
-) {
+) uuid.UUID {
 	t.Helper()
 	type delivery struct {
 		OperationID uuid.UUID `bun:"operation_id"`
@@ -425,6 +427,10 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 		frozen, err = persistence.DecodePublicationInputs([]byte(task.Frozen))
 		if err != nil || frozen.ProviderTags == nil || frozen.ProviderTags.ReleaseKey == "" {
 			t.Fatalf("read frozen provider authority: input=%+v err=%v", frozen.ProviderTags, err)
+		}
+		if !slices.Equal(frozen.ProviderTags.Current.Tags["CATALOGNUMBER"], []string{"LOCAL-1"}) ||
+			frozen.ProviderTags.Patch["CATALOGNUMBER"] == nil || len(frozen.ProviderTags.Patch["CATALOGNUMBER"]) != 0 {
+			t.Fatalf("missing Local catalog number clear: %+v", frozen.ProviderTags)
 		}
 		replacement, generation, priorKey = rebindMatchingRecheckRelease(t, ctx, fixture, position)
 		if priorKey != frozen.ProviderTags.ReleaseKey {
@@ -493,7 +499,9 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 		t.Fatalf("same-position rewrite did not preserve the audio source, probe and Local association: %v, %v", settled, err)
 	}
 	capture, err := (metadata.Reader{}).Read(ctx, outputPath, metadata.ReadRequest{})
-	if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{"Fixture Track"}) {
+	_, hasCatalogNumber := capture.Tags["CATALOGNUMBER"]
+	if err != nil || !slices.Equal(capture.Tags["TITLE"], []string{"Fixture Track"}) ||
+		hasCatalogNumber || !slices.Equal(capture.Tags["X-USER"], []string{"keep"}) {
 		t.Fatalf("physical same-position tags=%v, %v", capture.Tags, err)
 	}
 	if changeBinding {
@@ -516,4 +524,5 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 			t.Fatalf("newer binding-change reconciliation demand was lost: survives=%v err=%v", survives, err)
 		}
 	}
+	return task.Generation
 }

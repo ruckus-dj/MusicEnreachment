@@ -108,7 +108,7 @@ func (service *LibraryPublications) reconcileProviderTags(
 	if err != nil {
 		return false, err
 	}
-	projection, err := persistence.BuildMusicBrainzRefreshTagProjection(*provider)
+	projection, err := persistence.BuildMusicBrainzReconciliationProjection(*provider, snapshot.Current.Metadata.Tags, delta.CatalogSwitch)
 	if err != nil {
 		return false, err
 	}
@@ -155,7 +155,8 @@ func (service *LibraryPublications) reconcileProviderTags(
 	}
 	projection.Tags = patch
 	refresh := &persistence.PublicationProviderTagRefresh{
-		TargetRelativePath: target, DeltaDigest: delta.Digest(), GenreArtistDigest: genreArtistDigest,
+		CatalogSwitch: delta.CatalogSwitch, TargetRelativePath: target,
+		DeltaDigest: delta.Digest(), GenreArtistDigest: genreArtistDigest,
 		ReleaseKey: delta.ReleaseKey, TrackKey: delta.TrackKey, PathTemplate: pathTemplate,
 	}
 	if target != snapshot.Current.Record.RelativePath {

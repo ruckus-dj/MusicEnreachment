@@ -48,16 +48,21 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 	if err != nil || !slices.Contains(protection.Keys, "TITLE") {
 		t.Fatalf("manual title protection = %+v, %v", protection, err)
 	}
-	projection, err := BuildPublicationProviderCanonicalTagProjection(*snapshot)
+	local := map[string][]string{"TITLE": {"Manual title"}, "X-USER": {"keep"}}
+	accepted, err := BuildMusicBrainzReconciliationProjection(*snapshot, local, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tags, err := publication.ApplyProviderTagPatch(map[string][]string{"TITLE": {"Manual title"}}, projection.Tags, protection.Keys)
+	tags, err := publication.ApplyProviderTagPatch(local, accepted.Tags, protection.Keys)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(tags["TITLE"], []string{"Manual title"}) {
 		t.Fatalf("manual title was not protected: %v", tags)
+	}
+	projection, err := BuildMusicBrainzReconciliationProjection(*snapshot, tags, true)
+	if err != nil {
+		t.Fatal(err)
 	}
 	metadata := PublicationCommitMetadata{Version: 1, Tags: tags}
 	if _, err := f.db.ExecContext(ctx, `UPDATE track_publication SET actual_metadata=?::jsonb WHERE position_id=?`,
@@ -115,7 +120,7 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 	// Even an exact CURRENT witness and exact accepted projection are not a
 	// proof when applying that projection would change an unprotected tag.
 	var unprotected string
-	for key, values := range projection.Tags {
+	for key, values := range accepted.Tags {
 		if !slices.Contains(protection.Keys, key) && len(values) > 0 {
 			unprotected = key
 			break
@@ -131,6 +136,11 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 	changedTags[unprotected] = []string{"not the provider value"}
 	changedProof = proof
 	changedProof.Current.Tags = changedTags
+	changed, err := BuildMusicBrainzReconciliationProjection(*snapshot, changedTags, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changedProof.Patch = changed.Tags
 	drifted = row
 	drifted.ActualMetadata = mustPublicationJSON(PublicationCommitMetadata{Version: 1, Tags: changedTags})
 	if err := validate(changedProof, drifted); !errors.Is(err, ErrPublicationAdmissionConflict) {
@@ -152,7 +162,7 @@ func TestMatchingRecheckNoOpProofCurrentAndProjection(t *testing.T) {
 		t.Fatalf("accepted authority did not change: %+v, %v", refreshed, err)
 	}
 	refreshed.OutputContainer = current.Audio.Facts.Container
-	refreshedProjection, err := BuildPublicationProviderCanonicalTagProjection(*refreshed)
+	refreshedProjection, err := BuildMusicBrainzReconciliationProjection(*refreshed, tags, true)
 	if err != nil || reflect.DeepEqual(refreshedProjection.Tags, projection.Tags) {
 		t.Fatalf("accepted projection did not change: %+v, %v", refreshedProjection, err)
 	}

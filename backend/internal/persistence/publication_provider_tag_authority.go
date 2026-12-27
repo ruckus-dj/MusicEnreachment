@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
 
@@ -27,11 +28,15 @@ func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releas
 		return fmt.Errorf("validate provider-tag authority: read protection: %w", err)
 	}
 	snapshot.OutputContainer = provider.Current.AudioFacts.Container
-	project := BuildPublicationProviderCanonicalTagProjection
-	if provider.Refresh != nil {
-		project = BuildMusicBrainzRefreshTagProjection
+	var projection publication.ProviderCanonicalTagProjection
+	switch {
+	case provider.MatchingRecheckID != nil:
+		projection, err = BuildMusicBrainzReconciliationProjection(*snapshot, provider.Current.Tags, true)
+	case provider.Refresh != nil:
+		projection, err = BuildMusicBrainzReconciliationProjection(*snapshot, provider.Current.Tags, provider.Refresh.CatalogSwitch)
+	default:
+		projection, err = BuildPublicationProviderCanonicalTagProjection(*snapshot)
 	}
-	projection, err := project(*snapshot)
 	if err != nil {
 		return fmt.Errorf("validate provider-tag authority: project accepted fields: %w", err)
 	}
@@ -61,8 +66,7 @@ func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releas
 	if genreArtistDigest != refresh.GenreArtistDigest {
 		return fmt.Errorf("validate provider-tag authority: refreshed genre owners changed: %w", ErrPublicationAdmissionConflict)
 	}
-	// A refresh covers only the keys proved by the accepted change. An empty
-	// list relinquishes the previous value; an omitted key has no authority.
+	// The delta bounds both explicit refresh values and catalog switch clears.
 	for key, values := range provider.Patch {
 		accepted, present := projection.Tags[key]
 		if !present || !slices.Equal(accepted, values) || slices.Contains(protection.Keys, key) ||

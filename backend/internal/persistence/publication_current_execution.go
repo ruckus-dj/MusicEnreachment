@@ -430,7 +430,7 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 			}
 			return ErrPublicationAdmissionConflict
 		}
-		projection, err := BuildMusicBrainzRefreshTagProjection(*snapshot)
+		projection, err := BuildMusicBrainzReconciliationProjection(*snapshot, provider.Current.Tags, delta.CatalogSwitch)
 		if err != nil {
 			return err
 		}
@@ -440,6 +440,7 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 			return err
 		}
 		provider.Notices = projection.Notices
+		refresh.CatalogSwitch = delta.CatalogSwitch
 		refresh.DeltaDigest, refresh.ObservedGeneration = digest, generation
 	}
 	provider.ProtectedKeys = protection.Keys

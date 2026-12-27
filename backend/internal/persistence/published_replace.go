@@ -62,7 +62,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if _, err := tx.ExecContext(ctx, `UPDATE local_release SET matching_review=NULL WHERE id=?`, releaseID); err != nil {
 			return err
 		}
-		return reconcileConfirmedAlbum(ctx, tx, releaseID)
+		return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
 	}
 	tracks, blocked := publishedTargets(album.Positions, pairs)
 	// A compilation may arrive from both the artist and the release group.
@@ -124,7 +124,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			return err
 		}
 		if confirmed {
-			return reconcileConfirmedAlbum(ctx, tx, releaseID)
+			return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
 		}
 	}
 	if confirmed {
@@ -142,7 +142,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			if err := movePublishedEdition(ctx, tx, releaseID, album, target, tracks, &blocked); err != nil {
 				return err
 			}
-			return reconcileConfirmedAlbum(ctx, tx, releaseID)
+			return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
 		})
 		if !errors.Is(err, ErrMatchingAlbumReview) {
 			return err

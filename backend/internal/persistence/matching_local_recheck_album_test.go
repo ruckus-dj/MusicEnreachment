@@ -70,6 +70,9 @@ func TestReviewedLocalOutput(t *testing.T) {
 		t.Fatal("stale revision accepted")
 	}
 	current.Metadata.Tags["BARCODE"] = []string{"old"}
+	current.Metadata.Tags["MUSICBRAINZ_ALBUMID"] = []string{uuid.NewString()}
+	current.Metadata.Tags["X-USER"] = []string{"keep"}
+	first.Tags.Release.CatalogNumbers = []string{"LOCAL-1"}
 	first.Tags.Release.Title = "Changed"
 	first.TemplateTokens["ALBUM_NAME"] = "Changed"
 	first.TemplateTokens["TRACK_NAME"] = "Moved"
@@ -77,7 +80,9 @@ func TestReviewedLocalOutput(t *testing.T) {
 	first.FirstPositionTitle.Desired = &manual
 	changed, desired := project()
 	if changed.Refresh.TargetRelativePath != "Changed/Moved.flac" || !slices.Equal(desired["ALBUM"], []string{"Changed"}) ||
-		!slices.Equal(desired["TITLE"], []string{"Edited"}) || len(desired["BARCODE"]) != 0 {
+		!slices.Equal(desired["TITLE"], []string{"Edited"}) || len(desired["BARCODE"]) != 0 ||
+		desired["MUSICBRAINZ_ALBUMID"] == nil || len(desired["MUSICBRAINZ_ALBUMID"]) != 0 ||
+		!slices.Equal(desired["CATALOGNUMBER"], []string{"LOCAL-1"}) || !slices.Equal(desired["X-USER"], []string{"keep"}) {
 		t.Fatalf("Local rewrite = %+v", changed)
 	}
 	clearTitle := librarymetadata.ManualFieldValue(librarymetadata.StateExplicitEmpty, nil, false)

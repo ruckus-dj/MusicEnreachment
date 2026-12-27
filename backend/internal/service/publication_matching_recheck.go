@@ -102,7 +102,7 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 	if err != nil {
 		return nil, fmt.Errorf("build matching recheck protection: %w", err)
 	}
-	patch, err := persistence.BuildPublicationProviderCanonicalTagProjection(*providerContext)
+	patch, err := persistence.BuildMusicBrainzReconciliationProjection(*providerContext, current.Metadata.Tags, true)
 	if err != nil {
 		return nil, fmt.Errorf("build matching recheck provider patch: %w", err)
 	}
@@ -111,6 +111,13 @@ func (service *LibraryPublications) PrepareMatchingRecheckPublication(
 		return nil, fmt.Errorf("apply matching recheck provider patch: %w", err)
 	}
 	if reflect.DeepEqual(desired, current.Metadata.Tags) {
+		runtimeSettings, err := planningReader.ReadPublicationPlanningSettings(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read matching recheck planning settings: %w", err)
+		}
+		if err := verifyOrdinaryInstallReadback(ctx, runtimeSettings.OutputDirectory, proof.Current.RelativePath, proof.Current.Ownership); err != nil {
+			return nil, fmt.Errorf("verify matching recheck no-op CURRENT: %w", err)
+		}
 		proof.ProviderSourceID = providerContext.Source.ID
 		proof.Endpoint = providerContext.Source.Endpoint
 		proof.ConfigurationIdentity = providerContext.Source.ConfigurationIdentity

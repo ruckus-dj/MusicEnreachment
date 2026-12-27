@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/google/uuid"
@@ -41,6 +42,43 @@ func TestCatalogPreviewAlbum(t *testing.T) {
 			t.Fatalf("%s: unexpected proposal or coverage", tc.reason)
 		}
 	}
+
+	// Discovery may promote only the first catalog, even if the second
+	// is disabled. Preview alone can propose a lower enabled alternative.
+	for _, order := range [][]CatalogPolicy{
+		{{Code: "musicbrainz", Enabled: true}, {Code: "local"}},
+		{{Code: "local", Enabled: true}, {Code: "musicbrainz"}},
+	} {
+		higher, lower := order[0].Code, order[1].Code
+		if !publishedCatalogPreferred(order, lower, higher) || publishedCatalogPreferred(order, higher, higher) {
+			t.Fatalf("unexpected automatic preference for %v", order)
+		}
+		order[0].Enabled, order[1].Enabled = false, true
+		if publishedCatalogPreferred(order, lower, higher) || publishedCatalogPreferred(order, higher, lower) {
+			t.Fatalf("disabled catalog changed automatic preference for %v", order)
+		}
+	}
+	first, second := uuid.New(), uuid.New()
+	positions := []publishedCatalogPosition{{PositionID: first, TrackID: uuid.New()}, {PositionID: second, TrackID: uuid.New()}}
+	tracks := map[uuid.UUID]uuid.UUID{first: positions[0].TrackID}
+	check := func(want ...uuid.UUID) {
+		t.Helper()
+		if lost := uncoveredPublishedPositions(positions, tracks); !slices.Equal(lost, want) {
+			t.Fatalf("uncovered positions = %v, want %v", lost, want)
+		}
+	}
+	check(second) // An old link without a passing pair is insufficient.
+	tracks[second] = uuid.New()
+	check(second) // Occupied by a different track.
+	tracks[second] = positions[1].TrackID
+	check()
+	secondTrack := positions[1].TrackID
+	positions[1].TrackID, tracks[second] = tracks[first], tracks[first]
+	check(first, second)
+	tracks[second] = secondTrack
+	positions[0].Overridden = true
+	positions[1].TrackID = uuid.Nil
+	check(first, second)
 }
 
 func TestCatalogManualTags(t *testing.T) {

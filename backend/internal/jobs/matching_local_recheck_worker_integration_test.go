@@ -888,7 +888,21 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		case localRecheckProviderMissingReceipt, localRecheckProviderManualChange, localRecheckPinAfterAdmission:
 			verifyMatchingRecheckPublicationLostAuthority(t, ctx, fixture, recheckID, position, outputPath, mode, localReleaseID, localEdition.ID)
 		default:
-			verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator, recheckID, associationID, position, outputPath, outputHash, mode == localRecheckProviderBindingChange)
+			generation := verifyMatchingRecheckSamePositionPublication(t, ctx, fixture, coordinator,
+				recheckID, associationID, position, outputPath, outputHash, mode == localRecheckProviderBindingChange)
+			if mode == localRecheckProviderHealthy {
+				prepared, err := publications.PrepareMatchingRecheckPublication(ctx, localReleaseID, position, generation)
+				if err != nil || prepared == nil || prepared.NoOp == nil || prepared.Admission != nil {
+					t.Fatalf("unchanged CURRENT did not yield a no-op proof: %+v, %v", prepared, err)
+				}
+				if err := os.Truncate(outputPath, 1); err != nil {
+					t.Fatal(err)
+				}
+				prepared, err = publications.PrepareMatchingRecheckPublication(ctx, localReleaseID, position, generation)
+				if !errors.Is(err, persistence.ErrPublicationAdmissionConflict) || prepared != nil {
+					t.Fatalf("damaged CURRENT yielded preparation=%+v, err=%v", prepared, err)
+				}
+			}
 		}
 	case "different position":
 		verifyMatchingMoveAdmission(t, ctx, fixture, client, recheckID, position, outputHash, samePath)

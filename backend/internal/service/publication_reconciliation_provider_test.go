@@ -110,6 +110,19 @@ func TestReconciliationProviderPatchUsesOnlyCausalLiveValues(t *testing.T) {
 	if live["TITLE"][0] != "new" {
 		t.Fatal("patch aliases live authority")
 	}
+
+	// Only the confirmed clear survives. A label accepted after confirmation
+	// supersedes its clear, and unrelated CURRENT fields stay out of scope.
+	delta.CatalogSwitch = true
+	delta.BeforeTags = map[string][]string{"CATALOGNUMBER": {"LOCAL-1"}, "LABEL": {"Local label"}}
+	delta.AfterTags = map[string][]string{"CATALOGNUMBER": {}, "LABEL": {}}
+	current["CATALOGNUMBER"], current["LABEL"] = delta.BeforeTags["CATALOGNUMBER"], delta.BeforeTags["LABEL"]
+	live = publication.EditionTagPatch(current, map[string][]string{"LABEL": {"New label"}})
+	patch, desired, err = reconciliationProviderPatch(delta, live, current, nil)
+	if err != nil || !reflect.DeepEqual(patch, map[string][]string{"CATALOGNUMBER": {}}) ||
+		!reflect.DeepEqual(desired["LABEL"], current["LABEL"]) || !reflect.DeepEqual(desired["GENRE"], current["GENRE"]) {
+		t.Fatalf("catalog switch patch = %v, desired = %v, err = %v", patch, desired, err)
+	}
 }
 
 func TestRenderReconciliationPath(t *testing.T) {

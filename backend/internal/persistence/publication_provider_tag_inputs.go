@@ -32,6 +32,7 @@ type PublicationProviderTagInput struct {
 
 // PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
 type PublicationProviderTagRefresh struct {
+	CatalogSwitch      bool              `json:"catalog_switch,omitempty"`
 	LocalEditionID     uuid.UUID         `json:"local_edition_id,omitzero"`
 	GenreArtistDigest  string            `json:"genre_artist_digest,omitempty"`
 	ReleaseKey         string            `json:"release_key,omitempty"`
@@ -63,7 +64,7 @@ func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInpu
 		refresh := input.Refresh
 		if input.ProviderSourceID != uuid.Nil || input.Endpoint != "" || input.ConfigurationIdentity != "" ||
 			input.ReleaseKey != "" || input.TrackKey != "" || refresh.ReleaseKey != "" || refresh.TrackKey != "" ||
-			refresh.GenreArtistDigest != "" || refresh.DeltaDigest != "" {
+			refresh.CatalogSwitch || refresh.GenreArtistDigest != "" || refresh.DeltaDigest != "" {
 			return errors.New("review of Local edition cannot carry MusicBrainz authority")
 		}
 		if strings.TrimSpace(refresh.PathTemplate) == "" || len(refresh.AfterPathTokens) == 0 {

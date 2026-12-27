@@ -347,7 +347,7 @@ func providerTagResultCurrent(current TrackPublication, observation PublicationS
 	if strictMetadata(current.ActualMetadata, &before) != nil || strictMetadata(observation.ActualMetadata, &after) != nil {
 		return false
 	}
-	if input.ProviderTags.Refresh != nil {
+	if input.ProviderTags.Refresh != nil || input.ProviderTags.MatchingRecheckID != nil {
 		// Native readers omit a tag that was explicitly cleared. This is
 		// equivalent to its admitted empty value list, but extra nonempty
 		// values or a nonempty value for a cleared field still fail.

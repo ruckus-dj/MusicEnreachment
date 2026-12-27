@@ -104,7 +104,7 @@ func (proof MatchingRecheckNoOpProof) validate() error {
 		return fmt.Errorf("apply Local recheck publication: invalid no-op CURRENT assets: %w", err)
 	}
 	if proof.ProviderSourceID == uuid.Nil || strings.TrimSpace(proof.Endpoint) == "" || strings.TrimSpace(proof.ConfigurationIdentity) == "" ||
-		!validSHA256(proof.AuthorityRevision) || len(proof.Patch) == 0 || proof.ProtectedKeys == nil {
+		!validSHA256(proof.AuthorityRevision) || proof.Patch == nil || proof.ProtectedKeys == nil {
 		return fmt.Errorf("apply Local recheck publication: no-op authority is incomplete: %w", ErrIncomingMatchConflict)
 	}
 	desired, err := publication.ApplyProviderTagPatch(current.Tags, proof.Patch, proof.ProtectedKeys)
@@ -371,7 +371,7 @@ func validateMatchingRecheckNoOpProofTx(
 	if err != nil {
 		return fmt.Errorf("admit matching recheck publications: build no-op protection: %w", err)
 	}
-	projection, err := BuildPublicationProviderCanonicalTagProjection(*snapshot)
+	projection, err := BuildMusicBrainzReconciliationProjection(*snapshot, proof.Current.Tags, true)
 	if err != nil {
 		return fmt.Errorf("admit matching recheck publications: build no-op projection: %w", err)
 	}

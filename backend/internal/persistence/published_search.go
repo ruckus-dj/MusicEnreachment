@@ -147,10 +147,12 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		return err
 	}
 	fill := args.EditionEvent != uuid.Nil
+	inserted := false
 	if !fill {
 		if err := insertMatchingBinding(ctx, tx, "release", providerID, target, releaseID, "automatic", DecisionOriginMatching); err != nil {
 			return err
 		}
+		inserted = true
 	}
 	for _, position := range positions {
 		entity := tracks[position]
@@ -203,6 +205,7 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		if err := insertMatchingBinding(ctx, tx, "track", providerID, entity, local, "automatic", DecisionOriginMatching); err != nil {
 			return err
 		}
+		inserted = true
 	}
 	for id, before := range choices {
 		after, err := readMetadataEdition(ctx, tx, releaseID, id)
@@ -213,7 +216,10 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 			return ErrIncomingMatchConflict
 		}
 	}
-	return nil
+	if !inserted {
+		return nil
+	}
+	return promotePublishedCatalog(ctx, tx, args, choices[uuid.Nil], target, tracks)
 }
 
 func lockPublishedDestination(ctx context.Context, tx bun.Tx, releaseID, provider, target uuid.UUID) error {

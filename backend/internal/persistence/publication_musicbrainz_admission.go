@@ -66,7 +66,7 @@ func validateMusicBrainzDeltaAdmissionTx(
 	if err != nil {
 		return err
 	}
-	if delta == nil || delta.Digest() != refresh.DeltaDigest ||
+	if delta == nil || delta.CatalogSwitch != refresh.CatalogSwitch || delta.Digest() != refresh.DeltaDigest ||
 		delta.ProviderSourceID != provider.ProviderSourceID || delta.Endpoint != provider.Endpoint ||
 		delta.ConfigurationIdentity != provider.ConfigurationIdentity || delta.ReleaseKey != refresh.ReleaseKey || delta.TrackKey != refresh.TrackKey {
 		return fmt.Errorf("MusicBrainz refresh delta changed: %w", ErrPublicationAdmissionConflict)

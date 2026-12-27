@@ -17,6 +17,7 @@ const musicbrainzMetadataReconciliationScope = "musicbrainz_metadata"
 // PublicationMusicBrainzDelta is the bounded provider authority captured for
 // one current position. Missing keys and explicitly empty tag values differ.
 type PublicationMusicBrainzDelta struct {
+	CatalogSwitch         bool                `json:"catalog_switch,omitempty"`
 	ProviderSourceID      uuid.UUID           `json:"provider_source_id"`
 	Endpoint              string              `json:"endpoint"`
 	ConfigurationIdentity string              `json:"configuration_identity"`

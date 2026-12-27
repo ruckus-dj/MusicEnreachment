@@ -8,6 +8,16 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
 
+// BuildMusicBrainzReconciliationProjection compares a new catalog against
+// CURRENT. A refresh within MusicBrainz only owns explicitly evidenced fields.
+func BuildMusicBrainzReconciliationProjection(ctx PublicationProviderTagContext, current map[string][]string, catalogSwitch bool) (publication.ProviderCanonicalTagProjection, error) {
+	projection, err := BuildMusicBrainzRefreshTagProjection(ctx)
+	if err == nil && catalogSwitch {
+		projection.Tags = publication.EditionTagPatch(current, projection.Tags)
+	}
+	return projection, err
+}
+
 // BuildMusicBrainzRefreshTagProjection adds explicit provider clears to the
 // ordinary canonical projection without changing its local-to-provider policy.
 // Only fields both evidenced and explicitly present as empty are cleared.

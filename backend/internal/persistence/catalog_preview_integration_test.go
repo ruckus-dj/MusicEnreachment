@@ -4,6 +4,7 @@ package persistence
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -116,10 +117,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The edition and dirty scope commit together. CURRENT changes only on publication.
-	checkEdition := func(edition uuid.UUID, scope string) int64 {
+	checkEditionIn := func(db bun.IDB, edition uuid.UUID, scope string) int64 {
 		t.Helper()
 		var requested int64
-		if err := base.db.NewRaw(`SELECT q.requested_generation FROM publication_reconciliation_request q
+		if err := db.NewRaw(`SELECT q.requested_generation FROM publication_reconciliation_request q
 			JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
 			JOIN track_publication p ON p.position_id=q.position_id AND p.epoch=q.output_epoch
 			JOIN metadata_edition e ON e.release_id=? AND e.position_id IS NULL
@@ -132,6 +133,11 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}
 		return requested
 	}
+	checkEdition := func(edition uuid.UUID, scope string) int64 {
+		t.Helper()
+		return checkEditionIn(base.db, edition, scope)
+	}
+
 	requestID := uuid.New()
 	conflict(requestID, token)
 	// An explicit pin only changes the decision, even for published tracks.
@@ -229,6 +235,141 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		back.Proposed == nil || back.Proposed.ProviderReleaseID != local {
 		t.Fatalf("expected automatic MusicBrainz to Local change: %+v", back)
 	}
+	// Exercise the actual binding write, saved choice and dirty scope in the
+	// same snapshot. Roll back so explicit confirmation still sees its token.
+	discover := func(edition uuid.UUID, scope string, additional *TrackPublication) {
+		t.Helper()
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		tx, err := base.db.BeginTx(ctx, nil)
+		must(err)
+		defer func() { must(tx.Rollback()) }()
+		must(AcquireOutputAdmissionGate(ctx, tx))
+		args := PublishedSearchArgs{ReleaseID: f.release, Code: "local"}
+		provider := localProviderID
+		if edition == mb {
+			args.Code, provider = "musicbrainz", f.source.ProviderID
+			args.SourceID, args.ConfigurationIdentity = f.source.ID, f.source.ConfigurationIdentity
+		}
+		must(lockPublishedCatalog(ctx, tx, args, nil))
+		write := func(query string, values ...any) {
+			t.Helper()
+			_, err := tx.ExecContext(ctx, query, values...)
+			must(err)
+		}
+		var track uuid.UUID
+		must(tx.NewRaw(`SELECT provider_track_id FROM provider_local_track WHERE binding_release_id=?`, edition).Scan(ctx, &track))
+		tracks := map[uuid.UUID]uuid.UUID{f.position: track}
+		write(`DELETE FROM provider_local_track WHERE provider_track_id=?`, track)
+		write(`DELETE FROM provider_local_release WHERE provider_release_id=?`, edition)
+		var other uuid.UUID
+		if additional != nil {
+			// A second CURRENT and a distinct Local track on the same edition.
+			localTrack := uuid.New()
+			other = uuid.New()
+			write(`INSERT INTO local_track(id,title) VALUES (?,'Second')`, localTrack)
+			write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
+				SELECT ?,release_id,?,medium,position+1 FROM release_track WHERE id=?`, additional.PositionID, localTrack, f.position)
+			const source = "second published source"
+			second := PublicationAudioInput{
+				MediaVariantID: sha256.Sum256([]byte(source)), SizeBytes: int64(len(source)),
+				ProbeResultID: uuid.New(), AnalysisPolicyVersion: 1, FFProbeVersion: "7.1",
+			}
+			seedPublicationAudioEvidence(t, ctx, tx, &second)
+			current := *additional
+			current.SourceSHA256, current.SourceProbeResultID = second.MediaVariantID[:], &second.ProbeResultID
+			_, err := tx.NewInsert().Model(&current).Exec(ctx)
+			must(err)
+			write(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+				SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE id=?`, other, track)
+			// Read both original variants through the same probe and metadata
+			// joins used by published search before accepting the complete score.
+			write(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
+				SELECT gen_random_uuid(),gen_random_uuid(),source_sha256,jsonb_build_object('TITLE',jsonb_build_array(t.title)),'{}',now()
+				FROM track_publication p JOIN release_track r ON r.id=p.position_id JOIN local_track t ON t.id=r.track_id
+				WHERE r.release_id=?`, f.release)
+		}
+		must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
+		must(lockPublishedDestination(ctx, tx, f.release, provider, edition))
+		before := state(tx)
+		must(insertPublishedBindings(ctx, tx, args, provider, edition, tracks))
+		if additional != nil {
+			var retained bool
+			must(tx.NewRaw(`SELECT EXISTS (SELECT FROM provider_local_track b JOIN release_track r ON r.track_id=b.local_track_id
+				WHERE r.id=? AND b.binding_release_id=? AND b.provider_track_id=?)`, f.position, edition, track).Scan(ctx, &retained))
+			if !retained || state(tx) != before {
+				t.Fatal("partial discovery lost the pair or changed review, edition or publication work")
+			}
+			args.EditionEvent = uuid.New()
+			album, err := readPublishedCurrent(ctx, tx, f.release)
+			must(err)
+			result := PublishedSearchResult{Target: edition, Pairs: []MatchingLayoutDecisionAssignment{
+				{FileMemberID: album.Positions[f.position], ProviderTrackID: track},
+				{FileMemberID: album.Positions[additional.PositionID], ProviderTrackID: other},
+			}}
+			// Route every complete score through bindingTargets, including conflicts.
+			apply := func(ctx context.Context, tx bun.Tx) error {
+				return addPublishedBindings(ctx, tx, args, provider, album, result)
+			}
+			// If another writer filled the gap, the event itself cannot switch.
+			write("SAVEPOINT occupied")
+			write(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`),
+				provider, other, additional.PositionID)
+			must(apply(ctx, tx))
+			if state(tx) != before {
+				t.Fatal("full score without a new binding triggered a switch")
+			}
+			write("ROLLBACK TO SAVEPOINT occupied")
+
+			// A full score cannot replace an occupied pair. Keep the new
+			// second link, flag the first and leave the admitted edition alone.
+			write("SAVEPOINT mismatch")
+			result.Pairs[0].ProviderTrackID = uuid.New()
+			must(apply(ctx, tx))
+			var blocked bool
+			must(tx.NewRaw(`SELECT matching_review->>'reason'='replacement_blocked'
+				AND matching_review->'sources'->>?::text IS NOT NULL
+				AND EXISTS (SELECT FROM metadata_edition WHERE release_id=? AND position_id IS NULL AND provider_release_id=?)
+				AND (SELECT count(*) FROM provider_local_track WHERE binding_release_id=? AND provider_track_id IN (?,?))=2
+				FROM local_release WHERE id=?`, f.position, f.release, mb, edition, track, other, f.release).Scan(ctx, &blocked))
+			if !blocked {
+				t.Fatal("occupied pair conflict did not retain both links and the original choice for review")
+			}
+			write("ROLLBACK TO SAVEPOINT mismatch")
+			result.Pairs[0].ProviderTrackID = track
+
+			// A first publication outside CURRENT still freezes the album.
+			third, audio, operation := uuid.New(), uuid.New(), uuid.New()
+			write(`INSERT INTO local_track(id,title) VALUES (?,'Third')`, audio)
+			write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
+				SELECT ?,release_id,?,medium,position+2 FROM release_track WHERE id=?`, third, audio, f.position)
+			write(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'publish_track_v1','queued','queued',
+				jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))`,
+				operation, third, additional.Epoch)
+			write(`INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
+				VALUES (?,?,?,?,'audio','queued','{}','{}')`, operation, third, additional.Epoch, uuid.New())
+			must(lockPublishedDestination(ctx, tx, f.release, provider, edition))
+			pending := state(tx)
+			err = tx.RunInTx(ctx, nil, apply)
+			if !errors.Is(err, ErrIncomingMatchConflict) || state(tx) != pending {
+				t.Fatalf("first publication did not defer the complete switch: %v", err)
+			}
+			write(`DELETE FROM track_publication_attempt WHERE operation_id=?`, operation)
+			must(apply(ctx, tx))
+			var queued bool
+			must(tx.NewRaw(`SELECT EXISTS (SELECT FROM publication_reconciliation_dirty_scope
+				WHERE output_epoch=? AND position_id=? AND scope=?)`, additional.Epoch, additional.PositionID, scope).Scan(ctx, &queued))
+			if !queued {
+				t.Fatal("completion did not schedule the second CURRENT")
+			}
+		}
+		checkEditionIn(tx, edition, scope)
+	}
+	discover(local, localReviewScope, &sibling)
 	conflict(requestID, reverse)
 	confirm(uuid.New(), reverse)
 	localGeneration := checkEdition(local, localReviewScope)
@@ -267,7 +408,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	releaseEnvelope := setRelease()
 	if err := base.db.NewRaw(`UPDATE track_publication p SET actual_metadata=jsonb_set(actual_metadata,'{tags}',
-		(actual_metadata->'tags') || '{"GENRE":["Old"],"TITLE":["Manual track"],"ITUNESADVISORY":["2"]}'::jsonb
+		(actual_metadata->'tags') || '{"GENRE":["Old"],"TITLE":["Manual track"],"ITUNESADVISORY":["2"],"CATALOGNUMBER":["LOCAL-1"],"X-USER":["keep"]}'::jsonb
 		|| jsonb_build_object('ALBUM',jsonb_build_array(?::text)))
 		WHERE position_id=? RETURNING to_jsonb(p)::text`, title, f.position).Scan(ctx, &current); err != nil {
 		t.Fatal(err)
@@ -296,6 +437,11 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}{{5, mb, musicbrainzMetadataReconciliationScope}, {30, local, localReviewScope}} {
 			if err := repo.SetCatalogPolicy(ctx, "musicbrainz", step.priority, true); err != nil {
 				t.Fatal(err)
+			}
+			// Exercise one automatic switch per direction, with a manual clear
+			// on MusicBrainz and a manual value on Local.
+			if step.edition == mb && len(tc.want) == 0 || step.edition == local && len(tc.want) != 0 {
+				discover(step.edition, step.scope, nil)
 			}
 			album, stale := read()
 			if album.Reason != "change" || album.PinnedPositions != 0 || album.Proposed == nil || album.Proposed.ProviderReleaseID != step.edition {
@@ -470,8 +616,9 @@ func assertCatalogManualTags(t *testing.T, f pendingGraphFixture, generation int
 			delta, err = readPublicationMusicBrainzDeltaTx(ctx, tx, guard)
 			return err
 		})
-		if readErr != nil || delta == nil {
-			t.Fatalf("read saved MusicBrainz delta: %v", readErr)
+		if readErr != nil || delta == nil || !delta.CatalogSwitch || delta.AfterTags["CATALOGNUMBER"] == nil ||
+			len(delta.AfterTags["CATALOGNUMBER"]) != 0 {
+			t.Fatalf("saved catalog switch delta = %+v, error = %v", delta, readErr)
 		}
 		protection, protectionErr := BuildPublicationProviderTagProtection(readProviderGenreAuthorityContext(t, ctx, f))
 		if protectionErr != nil {
@@ -481,6 +628,9 @@ func assertCatalogManualTags(t *testing.T, f pendingGraphFixture, generation int
 	}
 	if err != nil || desired["GENRE"] == nil || !slices.Equal(desired["GENRE"], want) {
 		t.Fatalf("%s desired GENRE = %v, want %v: %v", scope, desired["GENRE"], want, err)
+	}
+	if !slices.Equal(desired["X-USER"], []string{"keep"}) {
+		t.Fatalf("%s changed user tags: %v", scope, desired)
 	}
 	if !slices.Equal(desired["TITLE"], []string{"Manual track"}) || !slices.Equal(desired["ITUNESADVISORY"], []string{"2"}) {
 		t.Fatalf("%s TITLE=%v ITUNESADVISORY=%v", scope, desired["TITLE"], desired["ITUNESADVISORY"])

@@ -30,13 +30,14 @@ func requestProviderRefreshPublicationReconciliation(context.Context, bun.Tx, Pr
 }
 
 type musicBrainzPublicationBefore struct {
-	reviewOnly bool
-	context    *PublicationProviderTagContext
-	base       map[string]string
-	protected  []string
-	tags       map[string][]string
-	pathTokens map[string]string
-	extension  string
+	catalogSwitch bool
+	reviewOnly    bool
+	context       *PublicationProviderTagContext
+	base          map[string]string
+	protected     []string
+	tags          map[string][]string
+	pathTokens    map[string]string
+	extension     string
 }
 
 type musicBrainzAlbumCurrent struct {
@@ -425,13 +426,14 @@ func musicBrainzPathChanged(template, extension string, before, after map[string
 func musicBrainzProjectionDelta(source ProviderSource, template string, before musicBrainzPublicationBefore,
 	after *PublicationProviderTagContext,
 ) (*PublicationMusicBrainzDelta, error) {
-	projection, err := BuildMusicBrainzRefreshTagProjection(*after)
+	projection, err := BuildMusicBrainzReconciliationProjection(*after, before.tags, before.catalogSwitch)
 	if err != nil {
 		return nil, err
 	}
 	afterPath := BuildMusicBrainzPublicationPathTokens(after, before.base, before.protected)
 	delta := PublicationMusicBrainzDelta{
-		ProviderSourceID: source.ID, Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
+		CatalogSwitch: before.catalogSwitch, ProviderSourceID: source.ID,
+		Endpoint: source.Endpoint, ConfigurationIdentity: source.ConfigurationIdentity,
 		ReleaseKey: before.context.Release.ProviderKey, TrackKey: before.context.Position.ID.String(),
 		BeforeTags: map[string][]string{}, AfterTags: map[string][]string{},
 		BeforePathTokens: map[string]string{}, AfterPathTokens: map[string]string{},
@@ -442,7 +444,8 @@ func musicBrainzProjectionDelta(source ProviderSource, template string, before m
 	}
 	for key, value := range projection.Tags {
 		old, present := before.tags[key]
-		if protected[key] || (present && reflect.DeepEqual(old, value)) {
+		if protected[key] || protected["MUSICBRAINZ_PERFORMERID"] && isMusicBrainzPerformerTag(key) ||
+			(present && reflect.DeepEqual(old, value)) {
 			continue
 		}
 		if present {

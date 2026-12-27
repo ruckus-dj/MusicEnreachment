@@ -430,6 +430,35 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err != nil || snapshot == nil || snapshot.LocalReview {
 		t.Fatalf("superseded Local review = %+v, %v", snapshot, err)
 	}
+	// A covered track without a configured projection must roll back the
+	// album pin and review together. A second confirmation before installation
+	// must retain the first switch when it replaces the dirty scope.
+	setTracksPresent(true)
+	if err := repo.SetMetadataEdition(ctx, f.release, uuid.Nil, localEdition); err != nil {
+		t.Fatal(err)
+	}
+	exec := musicBrainzMergeTestExec(t, ctx, base.db)
+	exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags,CATALOGNUMBER}','["LOCAL-1"]')
+		WHERE position_id=?`, f.position)
+	exec(`UPDATE app_setting SET setting_value='https://unconfigured.invalid' WHERE setting_name='musicbrainz_base_url'`)
+	unavailable := record()
+	if err := repo.ConfirmAlbumReview(ctx, f.release, unavailable.Token, edition); !errors.Is(err, ErrPublicationAdmissionConflict) ||
+		readReview().Token != unavailable.Token {
+		t.Fatalf("switch without MusicBrainz projection = %v", err)
+	}
+	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_base_url'`, pendingGraphMusicBrainzWebsite)
+	for _, target := range []uuid.UUID{edition, uuid.Nil} {
+		if err := repo.ConfirmAlbumReview(ctx, f.release, record().Token, target); err != nil {
+			t.Fatal(err)
+		}
+		var retained bool
+		if err := base.db.NewRaw(`SELECT provider_delta->>'catalog_switch'='true'
+			AND provider_delta#>'{after_tags,CATALOGNUMBER}'='[]'::jsonb
+			FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
+			base.guard.Epoch, f.position, musicbrainzMetadataReconciliationScope).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("confirmation %v lost pending catalog switch: %v", target, err)
+		}
+	}
 	// A second affected CURRENT must extend the review, even when both
 	// positions use the same local track and the same audio.
 	prior := record()
@@ -681,7 +710,7 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 	}
 	// With the disc already correct the remaining tag changes must not move the file.
 	setCurrentDisc("1")
-	must(reconcileConfirmedAlbum(ctx, tx, f.release))
+	must(reconcileConfirmedAlbum(ctx, tx, f.release, ""))
 	var samePath bool
 	must(tx.NewRaw(`SELECT provider_delta->'after_path_tokens'='{}'::jsonb
 		FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,

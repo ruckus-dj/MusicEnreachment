@@ -79,7 +79,7 @@ func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx, plans map[uuid.U
 			continue
 		}
 		var plan catalogSelectionPlan
-		err := reconcileAlbumSelection(ctx, tx, row.ReleaseID, true, source, &plan)
+		err := reconcileAlbumSelection(ctx, tx, row.ReleaseID, row.CurrentCode, true, source, &plan)
 		switch {
 		case errors.Is(err, ErrPublicationAdmissionConflict), errors.Is(err, ErrLocalOutputUnconfirmed):
 			rows[i].Fixed = true

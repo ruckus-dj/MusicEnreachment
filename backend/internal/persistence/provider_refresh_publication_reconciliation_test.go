@@ -80,6 +80,48 @@ func TestMusicBrainzProjectionRejectsInvalidPath(t *testing.T) {
 	after := publicationTagProjectionFixture()
 	after.Release.Fields = json.RawMessage(`{"barcode":"12345"}`)
 	after.Release.FieldEvidence["barcode"] = catalogdb.FieldEvidence{}
+	current := map[string][]string{
+		"CATALOGNUMBER": {"LOCAL-1"}, "LABEL": {"Manual"}, "BARCODE": {},
+		"PERFORMER:DRUMS": {"Manual drummer"}, "X-USER": {"keep"}, "LYRICS": {"keep"},
+	}
+	base := map[string]string{"ALBUM_NAME": "Album", "TRACK_NAME": "Song"}
+	before := musicBrainzPublicationBefore{
+		context: &after, extension: "flac", tags: current, base: base, pathTokens: base,
+		protected: []string{"LABEL", "BARCODE", "MUSICBRAINZ_PERFORMERID"},
+	}
+	project := func() *PublicationMusicBrainzDelta {
+		t.Helper()
+		delta, err := musicBrainzProjectionDelta(ProviderSource{}, "{ALBUM_NAME}/{TRACK_NAME}.{EXT}", before, &after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return delta
+	}
+	if delta := project(); delta != nil {
+		t.Fatalf("partial refresh cleared omitted fields or changed manual tags: %+v", delta)
+	}
+	before.catalogSwitch = true
+	delta := project()
+	if delta == nil || !delta.CatalogSwitch || len(delta.AfterTags) != 1 ||
+		!slices.Equal(delta.BeforeTags["CATALOGNUMBER"], []string{"LOCAL-1"}) ||
+		delta.AfterTags["CATALOGNUMBER"] == nil || len(delta.AfterTags["CATALOGNUMBER"]) != 0 {
+		t.Fatalf("Local to MusicBrainz without label-info: %+v", delta)
+	}
+	live, err := BuildMusicBrainzReconciliationProjection(after, current, delta.CatalogSwitch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := currentProviderRefreshPatch(*delta, live.Tags, current, before.protected)
+	desired, err := publication.ApplyProviderTagPatch(current, patch, before.protected)
+	if err != nil || desired["CATALOGNUMBER"] == nil || len(desired["CATALOGNUMBER"]) != 0 ||
+		!slices.Equal(current["CATALOGNUMBER"], []string{"LOCAL-1"}) {
+		t.Fatalf("replanned switch = %v, CURRENT = %v, err = %v", desired, current, err)
+	}
+	before.tags = desired
+	if repeat := project(); repeat != nil {
+		t.Fatalf("repeat rewrites tags: %+v", repeat)
+	}
+
 	valid := map[string]string{"TRACK_NUMBER": "1"}
 	invalid := map[string]string{"TRACK_NUMBER": "A1"}
 	for _, pair := range [][2]map[string]string{{invalid, valid}, {valid, invalid}, {invalid, invalid}} {

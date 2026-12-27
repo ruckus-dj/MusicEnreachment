@@ -305,6 +305,7 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 		if review == nil || review.Token != token {
 			return ErrPublicationAdmissionConflict
 		}
+		var previousCatalog string
 		keepCurrent := edition == uuid.Nil
 		if !keepCurrent {
 			var covered bool
@@ -312,8 +313,11 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 					WHERE pr.id=? AND c.code IN ('local','musicbrainz'))
 				AND total>0 AND total=covered,
 				COALESCE((SELECT pinned AND provider_release_id=? FROM metadata_edition
-					WHERE release_id=? AND position_id IS NULL FOR UPDATE),false)
-				FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID, edition, releaseID).Scan(ctx, &covered, &keepCurrent); err != nil {
+					WHERE release_id=? AND position_id IS NULL FOR UPDATE),false),
+				COALESCE((SELECT c.code FROM metadata_edition e JOIN provider c ON c.id=e.provider_id
+					WHERE e.release_id=? AND e.position_id IS NULL),'')
+				FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID, releaseID, edition, releaseID).
+				Scan(ctx, &covered, &keepCurrent, &previousCatalog); err != nil {
 				return err
 			}
 			if !covered {
@@ -337,7 +341,7 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 				ELSE '{}'::jsonb END)::text END WHERE id=?`, keepCurrent, receipt, receipt, keepCurrent, releaseID); err != nil {
 			return err
 		}
-		return reconcileConfirmedAlbum(ctx, tx, releaseID)
+		return reconcileConfirmedAlbum(ctx, tx, releaseID, previousCatalog)
 	})
 	if isMatchingWriteContention(err) {
 		return ErrPublicationAdmissionConflict
@@ -347,12 +351,12 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 
 // Rebuild from CURRENT and the effective edition after all pins. Never replay
 // an intermediate refresh or carry a previous edition's delta across a switch.
-func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
+func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, previousCatalog string) error {
 	source, _, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
 	}
-	return reconcileAlbumSelection(ctx, tx, releaseID, false, source, nil)
+	return reconcileAlbumSelection(ctx, tx, releaseID, previousCatalog, false, source, nil)
 }
 
 func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, row *TrackPublication, strict bool, choice metadataEdition) (*LibraryFirstPublicationContext, error) {
@@ -379,12 +383,22 @@ func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 
 // A policy switch needs a proven projection for every effective edition.
 // The caller rolls back the entire selection on any error.
-func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, requireProjection bool, source catalogdb.Source, plan *catalogSelectionPlan) error {
-	var current []TrackPublication
-	if err := tx.NewRaw(`SELECT p.position_id,p.epoch,p.actual_audio,p.actual_metadata,p.relative_path
+func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, previousCatalog string, requireProjection bool, source catalogdb.Source, plan *catalogSelectionPlan) error {
+	// A second review can precede installation. Recover the pending switch
+	// before catalogSelectionStep.apply replaces the position's dirty scopes.
+	var current []struct {
+		TrackPublication
+		PositionPin   bool
+		PendingSwitch bool
+	}
+	if err := tx.NewRaw(`SELECT p.position_id,p.epoch,p.actual_audio,p.actual_metadata,p.relative_path,
+		pin.position_id IS NOT NULL AS position_pin,
+		COALESCE(d.provider_delta->>'catalog_switch'='true',false) AS pending_switch
 		FROM track_publication p JOIN release_track r ON r.id=p.position_id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
-		WHERE r.release_id=? ORDER BY p.position_id`, releaseID).Scan(ctx, &current); err != nil {
+		LEFT JOIN metadata_edition pin ON pin.release_id=r.release_id AND pin.position_id=r.id AND pin.pinned
+		LEFT JOIN publication_reconciliation_dirty_scope d ON d.output_epoch=p.epoch AND d.position_id=p.position_id AND d.scope=?
+		WHERE r.release_id=? ORDER BY p.position_id`, musicbrainzMetadataReconciliationScope, releaseID).Scan(ctx, &current); err != nil {
 		return err
 	}
 	if requireProjection && len(current) == 0 {
@@ -403,7 +417,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			return err
 		}
 		if choice.Code == "local" {
-			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection, choice)
+			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row.TrackPublication, requireProjection, choice)
 			if err != nil {
 				if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
 					return ErrLocalOutputUnconfirmed
@@ -426,6 +440,8 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			}
 			continue
 		}
+		catalogSwitch := row.PendingSwitch || previousCatalog == "local" && !row.PositionPin
+		strict := requireProjection || catalogSwitch
 		var provider *PublicationProviderTagContext
 		if choice.Code == "musicbrainz" && source.ID != uuid.Nil {
 			var pending bool
@@ -438,7 +454,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 				provider = nil
 			}
 		}
-		if requireProjection && (provider == nil || provider.Release.ID != choice.ProviderReleaseID) {
+		if strict && (provider == nil || provider.Release.ID != choice.ProviderReleaseID) {
 			return ErrPublicationAdmissionConflict
 		}
 		if provider == nil {
@@ -458,18 +474,24 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if err != nil {
 			return err
 		}
-		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection, choice)
+		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row.TrackPublication, strict, choice)
 		if err != nil {
 			return err
 		}
-		if requireProjection && (first.MetadataReleaseID != choice.ProviderReleaseID || len(first.Blockers) != 0 ||
+		if strict && (first.MetadataReleaseID != choice.ProviderReleaseID || len(first.Blockers) != 0 ||
 			first.providerFacts == nil || first.providerFacts.DiscNumber == nil) {
 			return ErrPublicationAdmissionConflict
 		}
 		base := first.PublicationPathTokens()
-		before := musicBrainzPublicationBefore{context: provider, base: base, tags: metadata.Tags,
-			pathTokens: reviewedPathTokens(base, metadata.Tags, protection.Keys),
-			protected:  protection.Keys, extension: strings.TrimPrefix(path.Ext(row.RelativePath), ".")}
+		before := musicBrainzPublicationBefore{
+			catalogSwitch: catalogSwitch,
+			context:       provider,
+			base:          base,
+			tags:          metadata.Tags,
+			pathTokens:    reviewedPathTokens(base, metadata.Tags, protection.Keys),
+			protected:     protection.Keys,
+			extension:     strings.TrimPrefix(path.Ext(row.RelativePath), "."),
+		}
 		step.delta, err = musicBrainzProjectionDelta(provider.Source, template, before, provider)
 		if err != nil {
 			return err
