@@ -199,9 +199,11 @@ or unrelated tables. Stop the server before manual rollback.
 
 ### Test stand lyrics
 
-Every run on the primary test stand uses explicit `Synced`. For each clean
-run, restore settings with the application stopped. River starts before
-HTTP, so use the settings registry during restoration. Read the policy with
+The application defaults to `Any`, which prefers synchronized lyrics and
+accepts plain text. Every run on the primary test stand uses explicit
+`Synced`. For each clean run, restore settings with the application stopped.
+River starts before HTTP, so use the settings registry during restoration.
+Read the policy with
 `GetMediaPolicy`, change only `LyricsMode` to `"synced"`, save the full
 policy with `SetMediaPolicy` and read it back. Start the application only
 after confirming the mode and unchanged provider lists, order and intervals.
@@ -235,9 +237,8 @@ URL.
 The approved configuration model keeps environment variables limited to startup
 bootstrap: `DATABASE_URL` plus optional `HTTP_BIND_ADDRESS` (an IP address,
 default `0.0.0.0`) and `HTTP_PORT` (an integer from `1` through `65535`, default
-`8080`). All other settings—including the SHA-256 toggle, log level and external
-API keys—belong to the runtime UI and PostgreSQL rather than environment
-variables or config files.
+`8080`). Use the runtime UI for other settings, including the log level and
+external API keys. MeloTrove stores them in PostgreSQL.
 
 Compose persists downloaded tools at `/var/lib/melotrove/tools` in the
 `tools-data` volume. The image contains no bundled audio tools. Setup downloads
@@ -254,8 +255,8 @@ current supported instance platform, requires an absolute writable tools path,
 an absolute **empty** writable output path, an explicit publication format, and FFmpeg and Chromaprint
 versions that were downloaded and verified. Completing Setup is
 irreversible: a later configuration problem is shown as configuration health in
-Settings and does not reopen Setup. Settings also edits runtime, provider,
-logging and SHA-256 configuration and manages verified tool versions through
+Settings and does not reopen Setup. Settings also edits runtime, provider and
+logging configuration and manages verified tool versions through
 explicit download, activation, deletion, and tools-root move operations.
 
 For a self-hosted MusicBrainz server protected by HTTP Basic Auth, enter the
@@ -325,21 +326,18 @@ tree directly, does not follow symlinks and cannot leave the root.
 The scan enumerates and stats files, then admits per-file analysis work for new or
 changed locations; a separate **Analyze** action is not needed for a normal file.
 `in_place` analyzes the read-only source directly. `staged` first makes one
-managed temporary audio copy and analyzes that copy. Analysis has
-three independent steps, each storing its own success, actual version and
-provenance:
+managed temporary audio copy and analyzes that copy.
 
-- **SHA-256** — the optional global SHA-256 setting is a typed runtime setting in
-  PostgreSQL edited through Settings, with no environment variable. When enabled
-  it computes the digest for new and changed files,
-  including files with no audio stream, so an already known digest can reuse an
-  existing analysis instead of analyzing the bytes again. When disabled the step
-  is skipped neutrally and does not block `ffprobe` or `fpcalc`. Enabling it does
-  not backfill unchanged locations that have no digest and starts no mass
-  rehash; an absent digest is stored as `NULL`. Only a current computed digest is
-  used for reuse: a new location with the same digest joins the same media
-  identity, and an out-of-date digest is never reused. The setting is sampled when
-  a scan operation is created, so work already requested keeps its policy.
+MeloTrove computes **SHA-256 first** for every new or changed file, including
+files with no audio stream. A change in size or mtime detaches the location
+from its previous variant. If hashing fails, the location stays unlinked and
+analysis stops for that file. Copies with the same digest share one variant,
+reuse current results and share the work for any missing analysis steps.
+
+After hashing, the following steps can run in parallel.
+
+- **Metadata** — reads source tags, lyrics and embedded artwork for later
+  publication.
 - **`ffprobe`** — one full probe collects all technical data in a single run on a
   regular file whose extension matches one of the thirteen approved audio
   extensions listed in [Deployment and first setup](docs/design/deployment.md);
@@ -362,11 +360,9 @@ provenance:
   application adds no other limit and does not claim the fingerprint covers the
   whole file.
 
-When SHA-256 is enabled it is computed as an independent requested step and its
-digest can be used for analysis reuse; when disabled, it is skipped without
-blocking `ffprobe` or `fpcalc`. A successful fingerprint obtained before the probe
-settles is kept even when the probe fails. The latest successful fingerprint is
-reusable by SHA-256; the `fpcalc` version is provenance, not cache identity.
+A successful fingerprint is kept even if the probe later fails.
+The latest successful fingerprint is reusable by SHA-256. The `fpcalc`
+version records which tool produced the fingerprint.
 Fingerprint is not an identity: it participates in matching only
 for a file whose selected successful current `ffprobe` confirmed exactly one
 audio stream. A file with zero or several audio streams keeps its fingerprint and
@@ -399,8 +395,8 @@ copies are independent of that reset.
 After a successful scan observes changed size or mtime, the stored results no
 longer describe the location and are replaced by new analysis.
 
-**Current implementation:** incoming groups, matching with AcoustID and
-MusicBrainz, the local library, and publication are implemented. Main interface
+MeloTrove uses AcoustID for identification and searches enabled Local and
+MusicBrainz catalogs for matches. Main interface
 parity was accepted under [Plan 13](docs/plans/done/13-main-interface-design-parity.md);
 the [browser report](docs/reports/2026-11-18-plan13-browser-parity.md) records
 what was verified and the limits of that verification.
@@ -408,9 +404,11 @@ Scheduled scans, automatic retry/backoff and a full re-analysis button remain
 outside the current scan slice. Publication source cleanup is a separate,
 explicitly enabled workflow, not a scan or analysis action.
 
-Scan reconciliation updates locations in successfully observed areas and removes
-locations from an unreadable file, root or subtree in the affected scope; roots
-and SHA analyses remain. Editing a root's path marks the existing inventory
+Only a complete, successful scan updates the inventory. If a file, subtree or
+root is unreadable, MeloTrove keeps the previous inventory for the entire root.
+Losing the last path to a variant preserves its analysis, assignments, source
+selection and current publications. A verified copy with the same SHA-256
+restores access to the audio. Editing a root's path marks the existing inventory
 stale: the UI keeps listing files with the path where they were found
 (`inventory_path`) until a successful scan of the new path replaces them. Roots
 can be added or deleted, but not disabled. Deleting a root, after explicit

@@ -55,6 +55,7 @@ Table provider {
   id uuid [pk]
   code varchar(64) [not null, unique, note: 'musicbrainz, spotify, discogs, deezer, apple_music, embedded, manual, local; Local reuses this provider model and adds no tables (see docs/design/local-provider.md)']
   display_name text [not null]
+  catalog_priority integer [note: 'Приоритет каталога метаданных. Отключение прекращает запросы и сохраняет данные без перепубликации.']
   capabilities jsonb [not null, default: '{}']
   enabled boolean [not null, default: true]
 }
@@ -190,7 +191,7 @@ Table artwork_asset {
   id uuid [pk]
   provider_id uuid [not null]
   provider_item_id text [not null, note: 'Стабильный ID provider; при его отсутствии собственный UUID или ключ URL']
-  source_media_variant_id uuid [note: 'Заполняется для embedded artwork; provider_item_id включает media variant и позицию изображения']
+  source_media_variant_id bytea [note: 'Заполняется для embedded artwork; provider_item_id включает media variant и позицию изображения']
   image_data bytea [not null, note: 'Локально закэшированное изображение; PostgreSQL хранит большие значения через TOAST']
   mime_type varchar(128) [not null]
   width integer [not null]
@@ -235,32 +236,27 @@ Table source_root {
   scan_generation bigint [not null, default: 0]
   last_successful_scan_at timestamptz
 
-  Note: 'Отдельного enabled/disable у root нет: status отражает наблюдаемую физическую доступность (unknown/available/unavailable), а не пользовательское включение; root можно только добавить или удалить. Удаление root удаляет его source_location и source-инвентарь, но не физические файлы хоста, локальные entities или текущие publications. track_source сохраняется, пока у variant есть location в другом root; удаление последней location удаляет все track_source-связи variant, в том числе если SHA-256 variant остаётся cache. Если снята выбранная связь, selected очищается и другая связь автоматически не выбирается. Удаление root не запускает fallback/перепубликацию и сохраняет текущую публикацию. Удаление разрешено только после подтверждения точного configured_path и числа locations и при отсутствии активной операции root.'
+  Note: 'Статус отражает доступность корня. Неполный обход сохраняет всё предыдущее поколение путей. При недоступности корня может измениться статус. Удаление корня после подтверждения пути и числа locations требует отсутствия активной операции. Удаляются его пути и staged-копии приложения. Исходники хоста, варианты, анализ, назначения, выбор и публикации сохраняются без автоматической замены и перепубликации.'
 }
 
 Table media_variant {
-  id uuid [pk, note: 'Конкретный технический вариант: FLAC, MP3, AAC, Opus и т.д.']
-  source_sha256 bytea [note: 'NULL, когда глобальное вычисление SHA-256 было выключено; при наличии содержит ровно 32 bytes']
-  container_format varchar(64) [not null]
-  codec_name varchar(64) [not null]
+  source_sha256 bytea [pk, note: 'SHA-256 исходных байтов, 32 байта']
+  size_bytes bigint [not null, note: 'Неотрицательный размер. Конфликт размера при том же хеше исключает привязку пути.']
+  container_format varchar(64)
+  codec_name varchar(64)
   codec_profile varchar(128)
-  lossless boolean [not null]
-  duration_ms bigint [not null]
+  lossless boolean
+  duration_ms bigint
   bit_rate bigint
   sample_rate integer
   sample_format varchar(32)
   bits_per_sample smallint
   channels smallint
   channel_layout varchar(64)
-  audio_stream_count smallint [not null, default: 1]
-  size_bytes bigint [not null]
-  quality_score integer [not null]
-  quality_policy_version integer [not null]
-  analysis_policy_version integer [not null]
-  ffprobe_json jsonb [not null]
-  ffprobe_version varchar(64) [not null]
-  observed_tags jsonb [not null, default: '{}', note: 'Нормализованные uppercase tag names; каждое значение всегда является массивом строк']
-  inspected_at timestamptz [not null]
+  audio_stream_count smallint
+  quality_score integer
+  quality_policy_version integer
+  analysis_policy_version integer
   chromaprint text [note: 'Fingerprint конкретного media variant; похожесть вычисляется при matching']
   chromaprint_hash bigint [note: 'Индексируемый SimHash/поисковый ключ для кандидатов']
   fingerprint_duration_ms bigint
@@ -271,19 +267,31 @@ Table media_variant {
   problem_details jsonb [not null, default: '{}', note: 'Текущие причины и evidence, ключованные именем problem flag']
 
   indexes {
-    source_sha256 [unique]
     chromaprint_hash
     fingerprint_duration_ms
     (quality_score, codec_name)
   }
 
-  Note: 'Для source_sha256 миграция добавляет CHECK octet_length(source_sha256) = 32. Для технических значений добавляются CHECK size_bytes > 0, duration_ms > 0, sample_rate > 0, channels > 0 и проверки остальных необязательных чисел на неотрицательность. Верхнего продуктового лимита длительности/размера нет. Variant с digest не удаляется никогда, в том числе без locations после удаления последнего root-reference, и остаётся переиспользуемым cache, а не историей версий; variant без digest удаляется service layer, когда на него больше не ссылается ни один source_location (track_source links не являются source-ссылками). Удаление root очищает принадлежащие приложению staged-копии удаляемых источников. Для problem_flags миграция добавляет CHECK (problem_flags >= 0). Provider ambiguity и ошибки внешних сервисов сюда не входят.'
+  Note: 'Технические поля отражают доступные результаты анализа. У всех копий с одним SHA-256 общий вариант и не более одного владельца анализа одновременно. Вариант и анализ сохраняются даже без путей. Верхнего лимита длительности и размера нет. problem_flags описывает технические проблемы, без неоднозначности сопоставления и ошибок внешних сервисов.'
+}
+
+Table media_probe_result {
+  id uuid [pk]
+  source_sha256 bytea
+  ffprobe_json jsonb [not null]
+  ffprobe_version varchar(64) [not null]
+  observed_tags jsonb [not null, note: 'Нормализованные uppercase tag names, значения — массивы строк']
+  inspected_at timestamptz [not null]
+
+  indexes {
+    (source_sha256, id) [unique]
+  }
 }
 
 Table source_location {
   id uuid [pk]
   source_root_id uuid [not null]
-  media_variant_id uuid [note: 'NULL, пока новый или изменённый файл ожидает успешного анализа']
+  media_variant_id bytea [note: 'NULL до подтверждения обязательного SHA-256. Смена размера или mtime сразу снимает привязку. Ошибка хеша останавливает анализ.']
   relative_path text [not null, note: 'Точное имя, полученное от filesystem; без безусловного case folding или Unicode normalization']
   size_bytes bigint [not null]
   mtime timestamptz [not null, note: 'Наблюдаемое mtime в UTC с точностью хранения до микросекунды']
@@ -295,7 +303,7 @@ Table source_location {
     media_variant_id
   }
 
-  Note: 'Строка существует только для пути, обнаруженного полностью успешным scan. Неувиденные locations удаляются при фиксации нового поколения; ошибочный или незавершённый scan ничего не удаляет. Удаление source_root удаляет все его locations. Миграция добавляет CHECK size_bytes >= 0. Несколько paths указывают на один variant только при доказанном одинаковом SHA-256.'
+  Note: 'Строка существует только для пути, обнаруженного полностью успешным scan. Неувиденные locations удаляются при фиксации нового поколения; неполный обход не меняет инвентарь. Удаление source_root удаляет все его locations. Миграция добавляет CHECK size_bytes >= 0. Несколько paths указывают на один variant только при доказанном одинаковом SHA-256.'
 }
 
 Table collection_artist {
@@ -406,13 +414,15 @@ Table collection_track {
   extra_tags jsonb [not null, default: '{}']
   metadata_version integer [not null, default: 1]
   publication_version integer [not null, default: 1, note: 'Увеличивается только когда текущий managed artifact действительно надо заменить']
-  selected_lyrics_id uuid
+  selected_lyrics_id uuid [note: 'Ручной текст и явный отказ приоритетнее автоматического выбора. NULL сам по себе не означает отказ.']
+  lyrics_lookup_key text [note: 'Ключ результата LRCLIB для позиции. Пригодность зависит от итоговых TITLE, ARTIST, ALBUM, длительности и режима.']
   enabled boolean [not null, default: true]
   problem_flags bigint [not null, default: 0, note: 'Битовая маска актуальных track-level проблем; значения выпущенных битов не переиспользуются']
   problem_details jsonb [not null, default: '{}']
 
   indexes {
     (collection_release_id, medium_number, track_position) [unique]
+    (id, collection_release_id) [unique]
     collection_recording_id
   }
 
@@ -431,7 +441,7 @@ Table collection_artist_provider_link {
 
   indexes {
     (collection_artist_id, provider_id) [pk]
-    provider_artist_id [unique]
+    (provider_id, provider_artist_id) [unique]
   }
 }
 
@@ -444,7 +454,8 @@ Table collection_release_provider_link {
 
   indexes {
     (collection_release_id, provider_id) [pk]
-    provider_release_id [unique]
+    (provider_id, provider_release_id) [unique]
+    (collection_release_id, provider_id, provider_release_id) [unique]
   }
 }
 
@@ -457,7 +468,7 @@ Table collection_recording_provider_link {
 
   indexes {
     (collection_recording_id, provider_id) [pk]
-    provider_recording_id [unique]
+    (provider_id, provider_recording_id) [unique]
   }
 }
 
@@ -470,14 +481,33 @@ Table collection_track_provider_link {
 
   indexes {
     (collection_track_id, provider_id) [pk]
-    provider_release_track_id [unique]
+    (provider_id, provider_release_track_id) [unique]
   }
+}
+
+Table metadata_edition {
+  collection_release_id uuid [not null]
+  collection_track_id uuid
+  provider_id uuid [not null]
+  provider_release_id uuid [not null]
+  pinned boolean [not null]
+  admitted boolean [not null]
+
+  indexes {
+    (collection_release_id, collection_track_id) [unique, note: 'В PostgreSQL UNIQUE NULLS NOT DISTINCT гарантирует один выбор и для альбома с NULL позиции.']
+  }
+
+  checks {
+    `CASE WHEN collection_track_id IS NULL THEN pinned OR admitted ELSE pinned AND NOT admitted END`
+  }
+
+  Note: 'Ручная правка поля выше фиксации позиции, затем фиксация альбома и автоматический выбор. Подтверждение связи само по себе не фиксирует издание. Выбор сохраняет другие связи и аудио.'
 }
 
 Table track_source {
   id uuid [pk]
   collection_track_id uuid [not null]
-  media_variant_id uuid [not null, note: 'Один локальный media variant может быть назначен нескольким позициям треков в разных или одном релизе']
+  media_variant_id bytea [not null, note: 'Один локальный media variant может быть назначен нескольким позициям треков в разных или одном релизе']
   decision_method match_decision_method [not null]
   decision_origin text [note: 'matching или local_fallback для automatic, NULL для manual']
   segment_kind source_segment_kind [not null, default: 'full_file']
@@ -492,13 +522,13 @@ Table track_source {
     (collection_track_id, selected)
   }
 
-  Note: 'Связь collection_track ↔ media_variant является M:N. Один variant может быть source для tracks разных recordings/MBID. track_source от variant сохраняется, пока у variant есть хотя бы одна source_location; удаление последней location удаляет все его track_source-связи, включая SHA-256 variant, который сам остаётся reusable cache. Удалённая selected-связь очищает выбор без автоматического выбора другой связи. Удаление root не удаляет collection_track и текущие публикации, не запускает fallback/перепубликацию; текущая публикация и её snapshot не изменяются. Существующая automatic quality-improvement policy сохраняется, но автоматическая замена на равное или худшее качество запрещена; ручной downgrade требует явного предупреждения и подтверждения. Очистка source associations не задаёт срок хранения анализа. Анализ с SHA-256 не удаляется никогда, без SHA-256 удаляется при отсутствии ссылающегося source_location (см. media_variant). PostgreSQL migration должна добавить partial unique index UNIQUE(collection_track_id) WHERE selected и CHECK границ CUE/manual segment: start >= 0, end > start; full_file не имеет границ.'
+  Note: 'Связь collection_track ↔ media_variant является M:N. Один variant может быть source для tracks разных recordings/MBID. Потеря последнего пути сохраняет назначения, выбор и текущую публикацию. Возврат того же SHA-256 восстанавливает доступ к байтам. Явное снятие выбранной связи очищает выбор без автоматической замены. Автоматическая замена допускает только улучшение качества, ручное понижение требует предупреждения и подтверждения. PostgreSQL migration должна добавить partial unique index UNIQUE(collection_track_id) WHERE selected и CHECK границ CUE/manual segment: start >= 0, end > start; full_file не имеет границ.'
 }
 
 Table lyrics_document {
   id uuid [pk]
   language varchar(16)
-  kind lyrics_kind [not null]
+  kind lyrics_kind [not null, note: 'Режим Any по умолчанию предпочитает synced у любого провайдера, затем plain. Plain и Synced допускают только свой формат. Отсутствие, instrumental и ошибка — разные результаты поиска, не форматы документа.']
   provider_id uuid [not null]
   provider_key text [not null]
   content text [not null, note: 'Канонический plain text или LRC хранится непосредственно в PostgreSQL']
@@ -539,11 +569,13 @@ Table release_publication {
 Table track_publication {
   collection_track_id uuid [pk]
   collection_release_id uuid [not null]
-  lyrics_id uuid
+  lyrics_id uuid [note: 'Встроенный текст, включая автоматически выбранный plain в Plain и Any']
+  source_sha256 bytea [not null]
+  source_probe_result_id uuid [not null, note: 'Принятое наблюдение исходного варианта сохраняется при смене тегов или пути']
   source_quality_score integer [not null]
   source_quality_policy_version integer [not null]
   matching_confidence double [note: 'Необязательная оценка конкретной опубликованной пары, [0,1]; заменяется вместе с текущей публикацией.']
-  source_media_info jsonb [not null, note: 'Snapshot технических характеристик использованного источника; не FK на удаляемый source']
+  source_media_info jsonb [not null, note: 'Snapshot технических характеристик использованного источника']
   relative_audio_path text [not null]
   output_container varchar(32) [not null]
   output_codec varchar(64) [not null]
@@ -576,6 +608,7 @@ TableGroup provider_cache {
 TableGroup source_inventory {
   source_root
   media_variant
+  media_probe_result
   source_location
 }
 
@@ -590,6 +623,7 @@ TableGroup local_collection {
   collection_release_provider_link
   collection_recording_provider_link
   collection_track_provider_link
+  metadata_edition
   track_source
   lyrics_document
   recording_lyrics
@@ -613,13 +647,13 @@ Ref: provider_release_track.provider_release_id > provider_release.id [delete: c
 Ref: provider_release_track.provider_recording_id > provider_recording.id [delete: restrict]
 
 Ref: artwork_asset.provider_id > provider.id [delete: restrict]
-Ref: artwork_asset.source_media_variant_id > media_variant.id [delete: set null]
+Ref: artwork_asset.source_media_variant_id > media_variant.source_sha256 [delete: set null]
 Ref: release_artwork_candidate.collection_release_id > collection_release.id [delete: cascade]
 Ref: release_artwork_candidate.provider_release_id > provider_release.id [delete: set null]
 Ref: release_artwork_candidate.artwork_asset_id > artwork_asset.id [delete: cascade]
 
 Ref: source_location.source_root_id > source_root.id [delete: cascade]
-Ref: source_location.media_variant_id > media_variant.id [delete: set null]
+Ref: source_location.media_variant_id > media_variant.source_sha256 [delete: restrict]
 
 Ref: collection_release.(selected_artwork_candidate_id, id) > release_artwork_candidate.(id, collection_release_id) [delete: restrict]
 Ref: collection_release_artist.collection_release_id > collection_release.id [delete: cascade]
@@ -639,8 +673,13 @@ Ref: collection_recording_provider_link.(provider_recording_id, provider_id) > p
 Ref: collection_track_provider_link.collection_track_id > collection_track.id [delete: cascade]
 Ref: collection_track_provider_link.(provider_release_track_id, provider_id) > provider_release_track.(id, provider_id) [delete: cascade]
 
+Ref: media_probe_result.source_sha256 > media_variant.source_sha256 [delete: restrict]
+Ref: metadata_edition.(collection_track_id, collection_release_id) > collection_track.(id, collection_release_id) [delete: cascade]
+Ref: metadata_edition.(collection_release_id, provider_id, provider_release_id) > collection_release_provider_link.(collection_release_id, provider_id, provider_release_id) [update: cascade, delete: cascade]
+Ref: track_publication.source_sha256 > media_variant.source_sha256 [delete: restrict]
+Ref: track_publication.(source_sha256, source_probe_result_id) > media_probe_result.(source_sha256, id) [delete: restrict]
 Ref: track_source.collection_track_id > collection_track.id [delete: cascade]
-Ref: track_source.media_variant_id > media_variant.id [delete: cascade]
+Ref: track_source.media_variant_id > media_variant.source_sha256 [delete: restrict]
 Ref: lyrics_document.provider_id > provider.id [delete: restrict]
 Ref: recording_lyrics.collection_recording_id > collection_recording.id [delete: cascade]
 Ref: recording_lyrics.lyrics_document_id > lyrics_document.id [delete: cascade]

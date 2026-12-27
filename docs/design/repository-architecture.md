@@ -39,7 +39,9 @@
 │   │   ├── app/                    # Startup, lifecycle и wiring компонентов
 │   │   ├── api/                    # Huma operations, HTTP middleware и API DTO
 │   │   ├── service/                # Application services и оркестрация операций
-│   │   ├── domain/                 # Контракты записи и исполнителей
+│   │   ├── domain/                 # Источники, варианты, группы и контракты провайдеров
+│   │   ├── catalog/                # Подготовка кандидатов Local и MusicBrainz
+│   │   ├── mediacache/             # Кеш поиска текстов и изображений
 │   │   ├── providers/              # Модели и репозитории Local и MusicBrainz
 │   │   ├── matching/               # Чистые функции сопоставления на контрактах domain
 │   │   ├── persistence/            # Bun models, repositories и транзакции PostgreSQL
@@ -56,10 +58,9 @@
 │   │   ├── api/
 │   │   │   ├── generated/          # Сгенерированные из OpenAPI TypeScript-типы
 │   │   │   └── client/             # Конфигурация и application-обёртки над Orval SDK
-│   │   ├── components/             # Переиспользуемые React Aria компоненты
-│   │   ├── features/               # UI-функции и экраны предметной области
-│   │   ├── routes/                 # Маршруты desktop web-приложения
-│   │   └── styles/                 # Tailwind entry point и глобальные стили
+│   │   ├── app/                    # Точка входа приложения и навигация
+│   │   ├── providers/              # Подключение UI к API приложения
+│   │   └── ui/                     # Переносимые компоненты и экраны
 │   ├── package.json
 │   ├── package-lock.json            # Зафиксированные npm-зависимости
 │   └── vite.config.ts
@@ -86,8 +87,14 @@
   request ID, panic recovery и live/ready handlers.
 - `service` координирует use cases через интерфейсы технических слоёв и не
   зависит от конкретных HTTP-деталей.
-- `domain` определяет контракты чтения записи и исполнителей. `matching`
-  получает уже загруженные данные. Оба пакета независимы от БД, API и очередей.
+- `domain` разделяет путь и версию файла (`SourceFile`), вариант аудио
+  (`MediaVariant` с ключом SHA-256) и входящую группу (`IncomingGroup`).
+  Здесь же определены контракты записей, изданий, текстов и изображений.
+- `catalog/local` и `catalog/musicbrainz` готовят кандидатов для общего
+  расчёта. `matching` работает с уже загруженными данными. Пакеты `domain`
+  и `matching` независимы от БД, API и очередей.
+- `mediacache` хранит результаты поиска по категории, провайдеру и ключу
+  запроса. Загрузка оригинала изображения выполняется отдельно.
 - `persistence` содержит общую инфраструктуру Bun и PostgreSQL. Для чтения
   записей каталога `app` подключает репозитории `providers/local` и
   `providers/musicbrainz`. Они отвечают за свои модели и загрузку связей.
