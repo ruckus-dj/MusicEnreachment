@@ -27,6 +27,9 @@ func requestLocalEditionMatchingTx(ctx context.Context, tx bun.Tx, releaseID, ex
 	if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
 		return fmt.Errorf("lock Local edition catalog policy: %w", err)
 	}
+	if err := requestPublishedLocalChanges(ctx, tx, releaseID); err != nil {
+		return fmt.Errorf("register published Local edition: %w", err)
+	}
 	if err := CheckCatalogEnabled(ctx, tx, "local"); err != nil {
 		if errors.Is(err, ErrCatalogDisabled) {
 			return nil

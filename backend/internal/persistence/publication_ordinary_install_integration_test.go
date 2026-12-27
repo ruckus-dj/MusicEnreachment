@@ -146,6 +146,7 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 		!errors.Is(err, ErrOrdinaryPublicationInstallNotAdmitted) {
 		t.Fatalf("admitted a different predecessor: %v", err)
 	}
+	checkReview := seedPublicationArtistReview(t, f.db, guard.ExpectedPositionID)
 	admitted, err := repository.BeginOrdinaryPublicationInstall(ctx, guard, input, receipt)
 	if err != nil || admitted == nil || admitted.Token == uuid.Nil {
 		t.Fatalf("begin = %#v, %v", admitted, err)
@@ -195,6 +196,7 @@ func TestOrdinaryPublicationInstallSettlesExactReceiptAfterLaterLyricsEdit(t *te
 	if ok, err := repository.FinishOrdinaryPublicationInstall(ctx, successor, admitted.Token); err != nil || !ok {
 		t.Fatalf("exact receipt finish = %v, %v", ok, err)
 	}
+	checkReview(false)
 	var generation uuid.UUID
 	var latestLyricsClaimed, inherited bool
 	err = f.db.NewRaw(`SELECT p.generation, p.source_sha256=? AND p.source_probe_result_id=?, EXISTS (SELECT 1 FROM publication_manual_lyrics_receipt r WHERE r.position_id=p.position_id)

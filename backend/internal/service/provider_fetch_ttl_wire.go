@@ -31,9 +31,14 @@ func (service *ProviderFetchService) checkMusicBrainzTTLBeforeWire(ctx context.C
 		if err != nil {
 			return err
 		}
-		if snapshot != nil {
-			checked = &snapshot.LastVerifiedAt
+		if snapshot == nil {
+			needed, err := service.cache.NeedsInitialDiscography(ctx, source.ID, config.Identity, mbid, service.now())
+			if err != nil || needed {
+				return err
+			}
+			return ErrMusicBrainzMetadataFresh
 		}
+		checked = &snapshot.LastVerifiedAt
 	} else {
 		checked, err = service.cache.MusicBrainzCardCheckedAt(ctx, source.ID, config.Identity, kind, mbid)
 		if err != nil {

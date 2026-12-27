@@ -1679,6 +1679,9 @@ func (repository *SetupManagerRepository) SettleLibraryDeletionPublication(
 		if err := deletePublicationInstallEndpoints(ctx, tx, epoch, guard.OperationID, publicationRemovalEndpointKind); err != nil {
 			return err
 		}
+		if err := (publicationSearchChanges{positionID}).resetReviewedArtists(ctx, tx); err != nil {
+			return err
+		}
 		settled = true
 		return nil
 	})

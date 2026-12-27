@@ -46,20 +46,34 @@ const publishedMembership = `
 					OR (?='artist' AND e.fields->'artist-credit' @> jsonb_build_array(jsonb_build_object('artist',jsonb_build_object('id',?::text))))
 				))))`
 
+type publishedIncumbent struct {
+	ReleaseID uuid.UUID
+	Inputs    string
+}
+
+func (delta MusicBrainzEditionDelta) incumbents(ctx context.Context, tx bun.Tx, source uuid.UUID, identity string, only uuid.UUID) ([]publishedIncumbent, error) {
+	table, key := delta.tableAndKey()
+	var albums []publishedIncumbent
+	err := tx.NewRaw(`SELECT d.release_id,jsonb_build_array(d.provider_release_id,d.pinned,
+		jsonb_agg(jsonb_build_array(t.position_id,t.generation,t.source_sha256) ORDER BY t.position_id))::text AS inputs`+
+		publishedMBFrom+publishedMembership+` AND (? OR d.release_id=?) GROUP BY d.release_id,d.provider_release_id,d.pinned ORDER BY d.release_id`,
+		source, identity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, only == uuid.Nil, only).Scan(ctx, &albums)
+	return albums, err
+}
+
 // Process one album per transaction. A failed later album cannot lose the
 // earlier decision or cause the same review to be issued again on retry.
-func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Context, source uuid.UUID, identity, kind, mbid string, revision int64, keys []string,
+func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Context, source uuid.UUID, identity string, delivery *MusicBrainzEditionDelta,
 	compare func(context.Context, PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error),
 ) error {
-	if (kind != "artist" && kind != "release_group") || revision < 1 || len(keys) == 0 {
+	if delivery == nil || (delivery.Kind != "artist" && delivery.Kind != "release_group") || delivery.Revision < 1 || len(delivery.Keys) == 0 {
 		return ErrIncomingMatchConflict
 	}
-	delta := MusicBrainzEditionDelta{Kind: kind, ListMBID: mbid, Revision: revision, Keys: keys}
-	table, key := delta.tableAndKey()
+	delta := *delivery
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	var albums []uuid.UUID
+	var albums []publishedIncumbent
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
 			return err
@@ -67,12 +81,18 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 		if err := delta.lockPending(ctx, tx, source, identity); err != nil {
 			return err
 		}
-		return tx.NewRaw(`SELECT DISTINCT d.release_id`+publishedMBFrom+publishedMembership+` ORDER BY d.release_id`, source, identity, table, key, mbid, kind, mbid, kind, mbid).Scan(ctx, &albums)
+		var err error
+		albums, err = delta.incumbents(ctx, tx, source, identity, uuid.Nil)
+		return err
 	})
 	if err != nil {
 		return err
 	}
-	return processPublishedAlbums(ctx, albums, func(releaseID uuid.UUID) error {
+	// Do not expose provisional decisions from an aborted transaction.
+	expected := make([]publishedIncumbent, 0, len(albums))
+	err = processPublishedAlbums(ctx, albums, func(current publishedIncumbent) error {
+		releaseID := current.ReleaseID
+		var committed publishedIncumbent
 		var waiting bool
 		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(ctx context.Context, tx bun.Tx) error {
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -126,18 +146,37 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 			if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
 				return err
 			}
-			return replacePublishedEdition(ctx, tx, releaseID, album, target, pairs)
+			if err := replacePublishedEdition(ctx, tx, releaseID, album, target, pairs); err != nil {
+				return err
+			}
+			after, err := delta.incumbents(ctx, tx, source, identity, releaseID)
+			if err != nil {
+				return err
+			}
+			if len(after) != 1 {
+				return ErrIncomingMatchConflict
+			}
+			committed = after[0]
+			return nil
 		})
-		if err == nil && waiting {
+		if err != nil {
+			return err
+		}
+		if waiting {
 			return ErrMatchingRecordingCardsUnavailable
 		}
-		return err
+		expected = append(expected, committed)
+		return nil
 	})
+	if err == nil {
+		delivery.incumbentInputs = expected
+	}
+	return err
 }
 
 // A blocked album leaves the delta pending without starving later albums.
 // Re-read every affected album on retry, including previously completed ones.
-func processPublishedAlbums(ctx context.Context, albums []uuid.UUID, apply func(uuid.UUID) error) error {
+func processPublishedAlbums[T any](ctx context.Context, albums []T, apply func(T) error) error {
 	var failures []error
 	var pending error
 	for _, id := range albums {

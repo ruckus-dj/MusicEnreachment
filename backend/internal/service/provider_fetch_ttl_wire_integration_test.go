@@ -1,3 +1,5 @@
+//go:build integration
+
 package service
 
 import (
@@ -42,7 +44,11 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 	defer server.Close()
 
 	for _, kind := range []string{"release", "artist_discography"} {
-		for _, change := range []string{"ttl", "success", "configuration"} {
+		changes := []string{"ttl", "success", "configuration"}
+		if kind == "artist_discography" {
+			changes = append(changes, "last target removed")
+		}
+		for _, change := range changes {
 			t.Run(kind+"/"+change, func(t *testing.T) {
 				id := uuid.NewString()
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -65,7 +71,38 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if kind == "release" {
+				var removeTarget func(int)
+				if change == "last target removed" {
+					exec := func(query string, args ...any) {
+						t.Helper()
+						if _, err := db.ExecContext(ctx, query, args...); err != nil {
+							t.Fatal(err)
+						}
+					}
+					artist, providerArtist := uuid.New(), uuid.New()
+					exec(`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, artist)
+					exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Artist')`, providerArtist, source.ProviderID, id)
+					exec(testpostgres.ManualBindingSQL("artist", 1), source.ProviderID, providerArtist, artist)
+					positions := []uuid.UUID{uuid.New(), uuid.New()}
+					for _, position := range positions {
+						release, edition, track := uuid.New(), uuid.New(), uuid.New()
+						exec(`INSERT INTO local_release(id,title) VALUES (?,'Album')`, release)
+						exec(`INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,0,?)`, release, artist)
+						exec(`INSERT INTO local_track(id,title) VALUES (?,'Song')`, track)
+						exec(`INSERT INTO release_medium(release_id,medium) VALUES (?,0)`, release)
+						exec(`INSERT INTO release_track(id,release_id,track_id,medium,position) VALUES (?,?,?,0,0)`, position, release, track)
+						exec(`INSERT INTO provider_release(id,provider_id,provider_key,title)
+							SELECT ?,id,?,'Album' FROM provider WHERE code='local'`, edition, edition.String())
+						exec(testpostgres.BindingSQL("release", `SELECT id,?::uuid,?::uuid,'manual',NULL FROM provider WHERE code='local'`), edition, release)
+						exec(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted)
+							SELECT ?,id,?,true,false FROM provider WHERE code='local'`, release, edition)
+						exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,
+							epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+							SELECT source_sha256,id,?,output_epoch,?,?, '{}','{}','{}','{}',1,now()
+							FROM fixture_probe CROSS JOIN publication_namespace_state`, position, uuid.New(), position.String()+".flac")
+					}
+					removeTarget = func(i int) { exec(`DELETE FROM track_publication WHERE position_id=?`, positions[i]) }
+				} else if kind == "release" {
 					if _, err := fetch.LookupRelease(ctx, id); err != nil {
 						t.Fatal(err)
 					}
@@ -125,7 +162,15 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 					case <-time.After(time.Millisecond):
 					}
 				}
+				wantCalls := int32(1)
 				switch change {
+				case "last target removed":
+					wantCalls = 0
+					removeTarget(0)
+					if err := fetch.checkMusicBrainzTTLBeforeWire(ctx, config, source, kind, id); err != nil {
+						t.Fatalf("remaining CURRENT lost its initial traversal: %v", err)
+					}
+					removeTarget(1)
 				case "ttl":
 					err = store.Set(ctx, settings.MusicBrainzMetadataTTLHoursKey, fmt.Sprint(settings.DefaultMusicBrainzMetadataTTLHours+1))
 				case "success":
@@ -147,8 +192,8 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 				} else if !errors.Is(err, ErrMusicBrainzMetadataFresh) {
 					t.Fatalf("fresh pre-wire result: %v", err)
 				}
-				if calls := requests.Load() - before; calls != 1 {
-					t.Fatalf("requests = %d, want initial request only", calls)
+				if calls := requests.Load() - before; calls != wantCalls {
+					t.Fatalf("requests = %d, want %d", calls, wantCalls)
 				}
 			})
 		}

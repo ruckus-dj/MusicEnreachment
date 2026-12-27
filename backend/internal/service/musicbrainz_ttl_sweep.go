@@ -24,12 +24,12 @@ type musicBrainzTTLSweepRepository interface {
 // publishedEditionRechecker returns nil only after durable acceptance for
 // all affected albums, including decisions to retain the current edition.
 type publishedEditionRechecker interface {
-	RecheckPublishedEditions(ctx context.Context, code string, sourceID uuid.UUID, configurationIdentity, listKind, listMBID string, contentRevision int64, candidateKeys []string) error
+	RecheckPublishedEditions(ctx context.Context, code string, sourceID uuid.UUID, configurationIdentity string, delta *persistence.MusicBrainzEditionDelta) error
 }
 
 type editionDeltaStore interface {
 	ReadyEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, time.Time) (*persistence.MusicBrainzEditionDelta, error)
-	AcknowledgeEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, persistence.MusicBrainzEditionDelta) error
+	AcknowledgeEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, persistence.MusicBrainzEditionDelta, persistence.PublishedChangeScorer) error
 }
 
 // MusicBrainzTTLSweep verifies persisted replacement evidence and admits
@@ -103,7 +103,8 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 	if err := sweep.fetch.cache.EnqueueDueGroups(ctx, sweep.river, source.ID, source.ConfigurationIdentity, now, cutoff); err != nil {
 		return err
 	}
-	return sweep.deliverEditionDelta(ctx, sweep.fetch.cache, source, now)
+	initialErr := sweep.fetch.cache.ReviewInitialArtist(ctx, source, now, scorePublishedChanges)
+	return errors.Join(initialErr, sweep.deliverEditionDelta(ctx, sweep.fetch.cache, source, now))
 }
 
 func (sweep *MusicBrainzTTLSweep) deliverEditionDelta(ctx context.Context, store editionDeltaStore, source persistence.AutomaticFallbackProviderSource, now time.Time) error {
@@ -114,8 +115,10 @@ func (sweep *MusicBrainzTTLSweep) deliverEditionDelta(ctx context.Context, store
 	if err != nil || delta == nil {
 		return err
 	}
+	checked := *delta
+	checked.Keys = slices.Clone(delta.Keys)
 	if err := sweep.Rechecker.RecheckPublishedEditions(ctx, "musicbrainz", source.ID, source.ConfigurationIdentity,
-		delta.Kind, delta.ListMBID, delta.Revision, slices.Clone(delta.Keys)); err != nil {
+		&checked); err != nil {
 		// Waiting for evidence or a manual review is normal. Keep the list
 		// pending without backing off the entire periodic sweep in River.
 		if persistence.PublishedEditionPending(err) {
@@ -123,7 +126,15 @@ func (sweep *MusicBrainzTTLSweep) deliverEditionDelta(ctx context.Context, store
 		}
 		return err
 	}
-	return store.AcknowledgeEditionDelta(ctx, source, *delta)
+	if checked.Kind != delta.Kind || checked.ListMBID != delta.ListMBID || checked.Revision != delta.Revision {
+		return persistence.ErrIncomingMatchConflict
+	}
+	checked.Keys = delta.Keys
+	err = store.AcknowledgeEditionDelta(ctx, source, checked, scorePublishedChanges)
+	if persistence.PublishedEditionPending(err) {
+		return nil
+	}
+	return err
 }
 
 func (sweep *MusicBrainzTTLSweep) admit(ctx context.Context, source persistence.AutomaticFallbackProviderSource, candidate persistence.MusicBrainzTTLCandidate, ttl time.Duration, now time.Time) error {

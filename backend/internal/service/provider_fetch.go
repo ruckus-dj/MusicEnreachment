@@ -1239,23 +1239,8 @@ func (service *ProviderFetchService) loadDiscography(ctx context.Context, config
 		_ = service.cache.ReleaseArtistDiscographyClaim(cleanup, claim)
 	}()
 	if ttlRefresh {
-		current, err := service.registry.GetMusicBrainzConfig(ctx)
-		if err != nil {
+		if err := service.checkMusicBrainzTTLBeforeWire(ctx, config, source, "artist_discography", artistID); err != nil {
 			return err
-		}
-		if current.Identity != config.Identity {
-			return errors.New("MusicBrainz configuration changed")
-		}
-		hours, err := service.registry.GetMusicBrainzMetadataTTLHours(ctx)
-		if err != nil {
-			return err
-		}
-		accepted, err := service.cache.ReadArtistDiscography(ctx, key)
-		if err != nil {
-			return err
-		}
-		if accepted == nil || accepted.LastVerifiedAt.After(service.now().Add(-time.Duration(hours)*time.Hour)) {
-			return ErrMusicBrainzMetadataFresh
 		}
 	}
 	total := -1

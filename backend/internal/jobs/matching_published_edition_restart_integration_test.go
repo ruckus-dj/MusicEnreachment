@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -158,9 +159,24 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 		f.setup = repo
 		executor = service.NewPublicationExecutor(repo, f.registry, platform, coordinator, uuid.New(), independentPublicationCommands{}).WithPreparedCandidateInserter(client)
 	}
+	cache := persistence.NewProviderCacheRepository(f.database)
+	source := persistence.AutomaticFallbackProviderSource{ID: key.ProviderSourceID, ConfigurationIdentity: key.ConfigurationIdentity}
+	must(f.database.NewRaw("SELECT provider_id,endpoint FROM provider_source WHERE id=?", source.ID).Scan(ctx, &source.ProviderID, &source.Endpoint))
+	delta := persistence.MusicBrainzEditionDelta{Kind: "artist", ListMBID: key.ArtistMBID, Revision: revision, Keys: []string{candidate}}
+	ack := func() error { return cache.AcknowledgeEditionDelta(ctx, source, delta, nil) }
+	assertPending := func(want bool) {
+		t.Helper()
+		var pending bool
+		must(f.database.NewRaw(`SELECT pending_release_mbids=jsonb_build_array(?::text) FROM provider_artist_discography
+			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND content_revision=?`,
+			candidate, source.ID, source.ConfigurationIdentity, key.ArtistMBID, revision).Scan(ctx, &pending))
+		if pending != want {
+			t.Fatalf("unexpected pending after edition ACK: %v", pending)
+		}
+	}
 	recheck := func() {
 		checker := service.PublishedEditionRechecker{Repository: repo}
-		must(checker.RecheckPublishedEditions(ctx, "musicbrainz", key.ProviderSourceID, key.ConfigurationIdentity, "artist", key.ArtistMBID, revision, []string{candidate}))
+		must(checker.RecheckPublishedEditions(ctx, "musicbrainz", key.ProviderSourceID, key.ConfigurationIdentity, &delta))
 	}
 	install := func(position uuid.UUID) {
 		var op uuid.UUID
@@ -245,6 +261,15 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 	if changed != 2 || read(first, false) != before || read(second, false) != untouched {
 		t.Fatalf("expected two registered replacements and intact CURRENT, got %d", changed)
 	}
+	// ACK must recognize the move committed by this delivery. Restore the
+	// pre-ACK list to exercise the original crash and redelivery scenario.
+	must(ack())
+	assertPending(false)
+	_, err = f.database.ExecContext(ctx, `UPDATE provider_artist_discography SET pending_release_mbids=jsonb_build_array(?::text)
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=? AND content_revision=?`,
+		candidate, source.ID, source.ConfigurationIdentity, key.ArtistMBID, revision)
+	must(err)
+	assertPending(true)
 	must(planner.ApplyPendingPublicationChanges(ctx, epoch, first.PositionID))
 	install(first.PositionID)
 	done := read(first, true)
@@ -269,11 +294,17 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 			epoch, first.PositionID, second.PositionID).Scan(ctx, &generations))
 		return generations
 	}
+	if err := ack(); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		t.Fatalf("ACK accepted independently changed CURRENT: %v", err)
+	}
+	assertPending(true)
 	settled := requests()
 	recheck()
 	if replay := requests(); replay != settled {
 		t.Fatalf("redelivery registered work before drain: %s -> %s", settled, replay)
 	}
+	must(ack())
+	assertPending(false)
 	must(planner.DrainPendingPublicationChanges(ctx))
 	pending, err := repo.ListPendingPublicationUpdates(ctx)
 	must(err)

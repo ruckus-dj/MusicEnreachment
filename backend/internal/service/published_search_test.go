@@ -55,7 +55,17 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
 		t.Fatalf("missing fingerprint = %v", err)
 	}
+	album.Snapshot.Releases = []catalogdb.MatchingRelease{other}
+	if _, err := scorePublishedChanges(ctx, "local", album); !errors.Is(err, persistence.ErrMatchingAlbumReview) {
+		t.Fatalf("changed edition without source evidence = %v", err)
+	}
 	album.Captures[0].Fingerprint = new("fp")
+	for _, code := range []string{"local", "musicbrainz"} {
+		change, err := scorePublishedChanges(ctx, code, album)
+		if err != nil || change.Target != other.ID || len(change.Pairs) != len(album.Positions) {
+			t.Fatalf("%s changed edition = %+v, %v", code, change, err)
+		}
+	}
 	result, err := searchPublishedCatalog(ctx, album, provider)
 	if err != nil || result.Target != card.ID || len(result.Pairs) != 2 || result.Local.LayoutDigest != "layout" {
 		t.Fatalf("local result=%+v err=%v", result, err)

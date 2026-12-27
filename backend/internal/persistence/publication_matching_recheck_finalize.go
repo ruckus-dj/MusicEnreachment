@@ -362,6 +362,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	// Every receipt of the recheck passed the complete-success proof. A proved
 	// receipt retires its exact predecessor publication, owned associations and
 	// output cleanup authority; a protected receipt keeps CURRENT untouched.
+	var searchChanges publicationSearchChanges
 	for _, cleanup := range plan {
 		if cleanup.proof == nil {
 			continue
@@ -372,7 +373,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 		if err := retireMatchingRecheckMovedAssociationTx(ctx, tx, &cleanup.member, cleanup.current); err != nil {
 			return err
 		}
-		if err := removeMatchingRecheckPredecessorCurrentTx(ctx, tx, cleanup.current); err != nil {
+		if err := searchChanges.removeMatchingRecheckPredecessorCurrentTx(ctx, tx, cleanup.current); err != nil {
 			return err
 		}
 		if _, err := repository.AdmitObsoletePublicationOutputCleanupTx(ctx, tx, *cleanup.proof, repository.riverInserter,
@@ -420,7 +421,7 @@ func (repository *SetupManagerRepository) finalizeMatchingRecheckMovedOutputsTx(
 	if err := closeMatchingRecheckAfterPublicationReceiptsTx(ctx, tx, recheckID); err != nil {
 		return err
 	}
-	return nil
+	return searchChanges.resetReviewedArtists(ctx, tx)
 }
 
 // validateMatchingRecheckMovedOutputProof requires the native evidence returned

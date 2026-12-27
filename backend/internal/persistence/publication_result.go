@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -853,9 +854,10 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		}
 		publication.ValidatedAt = time.Now().UTC()
+		var searchChanges publicationSearchChanges
 		if attempt.ExpectedGeneration == nil {
 			if movedPrevious != nil {
-				if err := removeMatchingRecheckPredecessorCurrentTx(ctx, tx, *movedPrevious); err != nil {
+				if err := searchChanges.removeMatchingRecheckPredecessorCurrentTx(ctx, tx, *movedPrevious); err != nil {
 					return err
 				}
 				if err := transferMatchingRecheckFileClaimTx(ctx, tx, *member, *movedPrevious); err != nil {
@@ -895,6 +897,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 		}
 		if err := advancePublicationCurrent(ctx, tx, attempt.PositionID); err != nil {
+			return err
+		}
+		if previous == nil || !bytes.Equal(previous.SourceSHA256, publication.SourceSHA256) {
+			searchChanges = append(searchChanges, attempt.PositionID)
+		}
+		if err := searchChanges.resetReviewedArtists(ctx, tx); err != nil {
 			return err
 		}
 		if previous != nil {

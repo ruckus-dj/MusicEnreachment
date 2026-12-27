@@ -4,17 +4,20 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
 // A delta is the entire unacknowledged set from one accepted list revision.
 type MusicBrainzEditionDelta struct {
-	Kind     string   `bun:"kind"`
-	ListMBID string   `bun:"list_mbid"`
-	Revision int64    `bun:"content_revision"`
-	Keys     []string `bun:"pending_release_mbids"`
+	incumbentInputs []publishedIncumbent
+	Kind            string   `bun:"kind"`
+	ListMBID        string   `bun:"list_mbid"`
+	Revision        int64    `bun:"content_revision"`
+	Keys            []string `bun:"pending_release_mbids"`
 }
 
 const currentEditionListsSQL = compilationGroupsSQL + `,
@@ -54,7 +57,8 @@ func (repository *ProviderCacheRepository) ReadyEditionDelta(ctx context.Context
 		if snapshot.Source.ID != source.ID {
 			return ErrMatchingCanonicalGraphUnavailable
 		}
-		return nil
+		delta.incumbentInputs, err = delta.incumbents(ctx, tx, source.ID, source.ConfigurationIdentity, uuid.Nil)
+		return err
 	})
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {
 		return nil, nil
@@ -77,27 +81,66 @@ func (repository *ProviderCacheRepository) ReadyEditionDelta(ctx context.Context
 
 // A concurrent list refresh or a configuration change leaves the entire
 // newer set pending. A repeated delivery must be safe after a caller crash.
-func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.Context, source AutomaticFallbackProviderSource, delta MusicBrainzEditionDelta) error {
-	table, key := "provider_artist_discography", "artist_mbid"
+func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.Context, source AutomaticFallbackProviderSource, delta MusicBrainzEditionDelta, score PublishedChangeScorer) error {
+	var misses artistMisses
 	switch delta.Kind {
 	case "release_group":
-		table, key = "provider_release_group_list", "group_mbid"
 	case "artist":
+		var err error
+		misses, err = repository.reviewArtistDelta(ctx, source, delta, score)
+		if err != nil {
+			return err
+		}
 	default:
 		return errors.New("unknown MusicBrainz edition list")
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('musicbrainz-config'))`); err != nil {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, currentEditionListsSQL+`
-			UPDATE ? AS target SET pending_release_mbids='[]'::jsonb
-			WHERE provider_source_id=? AND configuration_identity=? AND ?=?
-			AND content_revision=? AND pending_release_mbids=to_jsonb(ARRAY[?]::text[])
-			AND EXISTS (SELECT FROM lists WHERE kind=? AND list_mbid=?)`,
-			source.ID, source.ConfigurationIdentity,
-			bun.Ident(table), source.ID, source.ConfigurationIdentity, bun.Ident(key), delta.ListMBID,
-			delta.Revision, bun.List(delta.Keys), delta.Kind, delta.ListMBID)
-		return err
+		if err := lockMatchingCatalogPolicies(ctx, tx); err != nil {
+			return err
+		}
+		if err := delta.lockPending(ctx, tx, source.ID, source.ConfigurationIdentity); err != nil {
+			if errors.Is(err, ErrIncomingMatchConflict) {
+				return nil
+			}
+			return err
+		}
+		if delta.Kind == "artist" {
+			if err := misses.confirm(ctx, tx, source, delta); err != nil {
+				return err
+			}
+		}
+		if len(delta.incumbentInputs) > 0 {
+			ids := make([]uuid.UUID, len(delta.incumbentInputs))
+			for i, album := range delta.incumbentInputs {
+				ids[i] = album.ReleaseID
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
+				WHERE local_release_id IN (?) ORDER BY provider_release_id,provider_id FOR UPDATE`, bun.List(ids)); err != nil {
+				return err
+			}
+			if err := lockMatchingAlbumRows(ctx, tx, ids); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `SELECT release_id FROM metadata_edition
+				WHERE release_id IN (?) AND position_id IS NULL ORDER BY release_id FOR SHARE`, bun.List(ids)); err != nil {
+				return err
+			}
+		}
+		current, err := delta.incumbents(ctx, tx, source.ID, source.ConfigurationIdentity, uuid.Nil)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(current, delta.incumbentInputs) {
+			return ErrIncomingMatchConflict
+		}
+		table, key := delta.tableAndKey()
+		return writeCurrentMatchingRow(ctx, tx, "acknowledge edition delta",
+			`UPDATE ? SET pending_release_mbids='[]'::jsonb
+			WHERE provider_source_id=? AND configuration_identity=? AND ?=? AND content_revision=?
+			AND pending_release_mbids=to_jsonb(ARRAY[?]::text[])`, table, source.ID, source.ConfigurationIdentity,
+			key, delta.ListMBID, delta.Revision, bun.List(delta.Keys))
 	})
 }

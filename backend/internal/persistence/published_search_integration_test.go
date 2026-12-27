@@ -117,8 +117,12 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	}
 
 	due := start.Add(720 * time.Hour)
-	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND binding_release_id=?`, localProviderID, local)
-	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, localProviderID, local)
+	unbindLocal := func() {
+		t.Helper()
+		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND binding_release_id=?`, localProviderID, local)
+		exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, localProviderID, local)
+	}
+	unbindLocal()
 	schedule(due, 0) // The artist alone still supplies catalog discovery.
 	exec(`DELETE FROM provider_local_artist WHERE provider_id=? AND local_artist_id IN
 		(SELECT artist_id FROM release_artist WHERE release_id=?)`, localProviderID, f.release)
@@ -213,24 +217,109 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if err := f.cache.CompletePublishedSearch(ctx, current, now, album, result); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("replayed delivery = %v", err)
 	}
-	if publication() != before {
-		t.Fatal("additional binding changed CURRENT, publication request, saved choice or assignments")
-	}
 	var linked bool
-	if err := db.NewRaw(`SELECT e.pinned AND e.provider_release_id=? AND p.generation=?
+	checkLocal := func() {
+		t.Helper()
+		if publication() != before {
+			t.Fatal("additional binding changed CURRENT, publication request, saved choice or assignments")
+		}
+		if err := db.NewRaw(`SELECT e.pinned AND e.provider_release_id=? AND p.generation=?
 		AND b.provider_release_id=? AND t.provider_track_id=? AND b.method='automatic' AND t.method='automatic'
-		AND s.delivery_id IS NULL AND s.retry_after IS NULL AND s.last_success_at=?
+		AND s.delivery_id IS NULL AND s.retry_after IS NULL AND s.pending_local_editions='{}'
+		AND s.first_seen_at=? AND s.last_success_at=?
 		FROM metadata_edition e JOIN release_track r ON r.release_id=e.release_id
 		JOIN track_publication p ON p.position_id=r.id AND p.epoch=?
 		JOIN provider_local_release b ON b.local_release_id=e.release_id AND b.provider_id=?
 		JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.provider_id=b.provider_id
 		JOIN catalog_search_schedule s ON s.release_id=e.release_id AND s.code='local'
 		WHERE e.position_id IS NULL AND e.release_id=? AND r.id=?`,
-		mb, f.f.guard.CandidateGeneration, local, track, now, f.f.guard.Epoch, localProviderID, f.release, f.position).
-		Scan(ctx, &linked); err != nil || !linked {
-		t.Fatalf("additional Local bindings with pinned MusicBrainz and original CURRENT = %v, %v", linked, err)
+			mb, f.f.guard.CandidateGeneration, local, track, start, now, f.f.guard.Epoch, localProviderID, f.release, f.position).
+			Scan(ctx, &linked); err != nil || !linked {
+			t.Fatalf("additional Local bindings with pinned MusicBrainz and original CURRENT = %v, %v", linked, err)
+		}
 	}
+	checkLocal()
 	schedule(now.Add(720*time.Hour), 2) // Release binding alone suppresses another search.
+
+	// With only the artist linked, Local edits survive disablement and bypass the full-search interval.
+	unbindLocal()
+	exec(testpostgres.BindingSQL("artist", `SELECT c.provider_id,c.artist_id,a.artist_id,'manual',NULL
+		FROM provider_release_artist_credit c JOIN release_artist a ON a.release_id=? AND a.position=0
+		WHERE c.release_id=? AND c.present`), f.release, local)
+	second := uuid.New()
+	exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Second edition')`,
+		second, localProviderID, second.String())
+	exec(`INSERT INTO provider_release_artist_credit(provider_id,release_id,position,artist_id)
+		SELECT provider_id,?,position,artist_id FROM provider_release_artist_credit WHERE release_id=? AND present`, second, local)
+	if err := f.repo.SetCatalogPolicy(ctx, "local", 1, false); err != nil {
+		t.Fatal(err)
+	}
+	request := func(id uuid.UUID) map[uuid.UUID]uuid.UUID {
+		t.Helper()
+		var pending map[uuid.UUID]uuid.UUID
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := requestLocalEditionMatchingTx(ctx, tx, id, uuid.Nil); err != nil {
+				return err
+			}
+			var raw string
+			if err := tx.NewRaw(`SELECT pending_local_editions::text FROM catalog_search_schedule
+				WHERE release_id=? AND code='local'`, f.release).Scan(ctx, &raw); err != nil {
+				return err
+			}
+			return json.Unmarshal([]byte(raw), &pending)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return pending
+	}
+	firstRevision := request(local)[local]
+	both := request(second)
+	if firstRevision == uuid.Nil || len(both) != 2 || both[local] != firstRevision || both[second] == uuid.Nil {
+		t.Fatalf("pending Local editions = %v, first revision %v", both, firstRevision)
+	}
+	reviewAt := now.Add(time.Hour)
+	schedule(reviewAt, 2)
+	if err := f.repo.SetCatalogPolicy(ctx, "local", 1, true); err != nil {
+		t.Fatal(err)
+	}
+	schedule(reviewAt, 3)
+	changes := latest("local")
+	if !changes.LocalChanges || changes.DeliveryID == current.DeliveryID {
+		t.Fatalf("expected a fresh Local changes delivery: %+v", changes)
+	}
+	// The reservation must pick up a newer revision and recheck artist credits at review time.
+	edited := request(local)
+	if len(edited) != 2 || edited[local] == uuid.Nil || edited[local] == firstRevision || edited[second] != both[second] {
+		t.Fatalf("revised Local editions = %v, previously %v", edited, both)
+	}
+	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, second)
+	calls := 0
+	score := func(_ context.Context, code string, input PublishedAlbum) (PublishedSearchResult, error) {
+		calls++
+		releases := input.Snapshot.Releases
+		if code != "local" || input.Snapshot.Source.ProviderID != localProviderID || len(releases) != 1 || releases[0].ID != local {
+			t.Fatalf("expected only the still credited Local edition, got %s: %+v", code, releases)
+		}
+		if calls == 1 {
+			return PublishedSearchResult{Target: second}, nil
+		}
+		return result, nil
+	}
+	wrong := changes
+	wrong.DeliveryID = current.DeliveryID
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, wrong, reviewAt, score); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
+		t.Fatalf("stale Local token = %v, score calls = %d", err, calls)
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, score); !errors.Is(err, ErrIncomingMatchConflict) || calls != 1 {
+		t.Fatalf("stale Local target = %v, score calls = %d", err, calls)
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, score); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, score); !errors.Is(err, ErrIncomingMatchConflict) || calls != 2 {
+		t.Fatalf("Local replay = %v, score calls = %d", err, calls)
+	}
+	checkLocal()
 
 	// Reverse the catalogs, retaining the existing manual track correspondence.
 	if err := f.repo.SetMetadataEdition(ctx, f.release, uuid.Nil, local); err != nil {
@@ -341,5 +430,272 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		WHERE t.provider_id=? AND t.provider_track_id=? AND b.provider_release_id=? AND r.id=?`,
 		source.ProviderID, mbTrack, mb, f.position).Scan(ctx, &linked); err != nil || !linked || publication() != before {
 		t.Fatalf("new MusicBrainz track binding with pinned Local = %v, %v", linked, err)
+	}
+	checkPublishedArtistLists(t, f, source, now, proposal, publication)
+}
+
+// Reuse the accepted projection and pinned Local from the interval test.
+// No new provider request, search job or publication is required here.
+func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source AutomaticFallbackProviderSource, now time.Time, proposal PublishedSearchResult, publication func() string) {
+	t.Helper()
+	ctx, db := t.Context(), f.f.db
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND binding_release_id=?`, source.ProviderID, proposal.Target)
+	exec(`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_id=?`, f.release, source.ProviderID)
+	graph := pendingGraphAuthorityGraph(t)
+	artist := graph.Artists[0]
+	exec(testpostgres.BindingSQL("artist", `SELECT ?,?,artist_id,'manual',NULL FROM release_artist WHERE release_id=? AND position=0`),
+		source.ProviderID, artist.ID, f.release)
+	before := publication()
+	needs := func(want bool) {
+		t.Helper()
+		got, err := f.cache.NeedsInitialDiscography(ctx, source.ID, source.ConfigurationIdentity, artist.ProviderKey, now)
+		if err != nil || got != want {
+			t.Fatalf("initial discography needed = %v, %v, want %v", got, err, want)
+		}
+	}
+	needs(true)
+	due, err := f.repo.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity, 24*time.Hour, now, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, item := range due {
+		if item.Kind == "artist_discography" && item.MBID == artist.ProviderKey {
+			found++
+		}
+	}
+	if found != 1 {
+		t.Fatalf("missing list admitted %d times", found)
+	}
+	cacheKey := "artist-discography:" + artist.ProviderKey
+	op := &Operation{ID: uuid.New(), Kind: "provider_artist_release_browse", State: "queued", Stage: "queued",
+		ProviderSourceID: &source.ID, ProviderConfigurationIdentity: &source.ConfigurationIdentity, ProviderCacheKey: &cacheKey,
+		InputSnapshot: json.RawMessage(`{"schema_version":1,"ttl_refresh":true,"discography":true,"limit":100,"mbid":"` + artist.ProviderKey + `"}`)}
+	enqueue := new(libraryProviderRefreshInserter)
+	for _, want := range []string{MusicBrainzTTLAdmitted, MusicBrainzTTLReused} {
+		admission, err := f.repo.AdmitMusicBrainzTTL(ctx, op, enqueue, libraryProviderRefreshArgs{OperationID: op.ID}, 24*time.Hour, now, 4)
+		if err != nil || admission.Status != want || admission.Operation == nil || admission.Operation.ID != op.ID {
+			t.Fatalf("initial list admission = %+v, %v, want %s", admission, err, want)
+		}
+	}
+	seedList := func(key, release string) {
+		t.Helper()
+		exec(`INSERT INTO provider_artist_discography
+			(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+			VALUES (?,?,?,?,1,?,jsonb_build_array(?::text),jsonb_build_array(jsonb_build_object('release_id',?::text)),1,?)`,
+			source.ID, source.ProviderID, source.ConfigurationIdentity, key, now, release, release, now)
+	}
+	seedList(artist.ProviderKey, f.releaseKey)
+	needs(false)
+	calls := 0
+	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
+		calls++
+		if code != "musicbrainz" || album.CurrentKey != "" || album.Snapshot.CanonicalDependencies == nil ||
+			len(album.Snapshot.Releases) != 1 || album.Snapshot.Releases[0].ID != proposal.Target {
+			t.Fatal("expected only the accepted MusicBrainz candidate")
+		}
+		if calls == 1 {
+			return PublishedSearchResult{}, nil
+		}
+		return proposal, nil
+	}
+	initial := func(wantCalls, wantArtists int) {
+		t.Helper()
+		if err := f.cache.ReviewInitialArtist(ctx, source, now, score); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := db.NewRaw(`SELECT cardinality(reviewed_artist_keys) FROM catalog_search_schedule
+			WHERE release_id=? AND code='musicbrainz'`, f.release).Scan(ctx, &n); err != nil || n != wantArtists || calls != wantCalls {
+			t.Fatalf("artists=%d, calls=%d, err=%v", n, calls, err)
+		}
+	}
+	initial(0, 0) // Release alone cannot substitute for the Recording.
+	exec(`INSERT INTO provider_source_entity(provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,authority,fetch_order,complete,content_revision,last_successful_check_at)
+		SELECT provider_source_id,provider_id,'recording',fields#>>'{normalized_tracks,0,recording_provider_key}','Track',
+		'{"title":"Track","artist-credit":[]}','{"__direct_recording_lookup":{"authority":3,"fetch_order":2}}',3,2,true,1,now()
+		FROM provider_source_entity WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, f.releaseKey)
+	initial(1, 1)
+	initial(1, 1)
+
+	bindGuest := func(key string, position int) {
+		t.Helper()
+		guest, local := uuid.New(), uuid.New()
+		exec(`INSERT INTO provider_artist(id,provider_id,provider_key,name) VALUES (?,?,?,'Guest')`, guest, source.ProviderID, key)
+		exec(`INSERT INTO local_artist(id,name) VALUES (?,'Guest')`, local)
+		exec(`INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,?,?)`, f.release, position, local)
+		exec(testpostgres.ManualBindingSQL("artist", 1), source.ProviderID, guest, local)
+	}
+	addEdition := func(key, release string) {
+		t.Helper()
+		exec(`UPDATE provider_artist_discography SET release_count=release_count+1,
+			release_hints=release_hints || jsonb_build_array(jsonb_build_object('release_id',?::text)),
+			release_mbids=release_mbids || jsonb_build_array(?::text),
+			pending_release_mbids=jsonb_build_array(?::text),content_revision=content_revision+1
+			WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`,
+			release, release, release, source.ID, source.ConfigurationIdentity, key)
+	}
+
+	// A second artist joins after its empty list has already been accepted.
+	key := uuid.NewString()
+	exec(`INSERT INTO provider_artist_discography
+		(provider_source_id,provider_id,configuration_identity,artist_mbid,release_count,completed_at,release_mbids,release_hints,content_revision,last_verified_at)
+		VALUES (?,?,?,?,0,?,'[]','[]',1,?)`, source.ID, source.ProviderID, source.ConfigurationIdentity, key, now, now)
+	bindGuest(key, 1)
+	initial(1, 2)
+
+	// Share the accepted Recording across editions with distinct release tracks.
+	edition := func() ProviderRelease {
+		t.Helper()
+		g := publicationProviderGraphForKeys(uuid.NewString(), artist.ProviderKey, graph.Tracks[0].RecordingProviderKey, uuid.NewString())
+		g.Artists[0] = ProviderArtist{ID: artist.ID, ProviderKey: artist.ProviderKey}
+		g.Entities = g.Entities[:1]
+		e := &g.Entities[0]
+		fields, _ := matchingRawObject(e.Fields)
+		raw, _ := matchingRawObject(e.RawSource)
+		fields["id"], fields["media"] = raw["id"], raw["media"]
+		ticket, err := f.cache.BeginRefresh(ctx, source.ID, "release-lookup:"+e.ProviderKey, source.ConfigurationIdentity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Fields, err = json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.FieldEvidence["media"], e.FieldEvidence["normalized_artist_credits"] = e.FieldEvidence["normalized_tracks"], e.FieldEvidence["artist-credit"]
+		if err := f.cache.ApplySuccessfulResponse(ctx, ProviderSuccessfulResponse{Ticket: ticket, FetchedAt: now, Payload: e.RawSource, Graph: g}); err != nil {
+			t.Fatal(err)
+		}
+		return g.Releases[0]
+	}
+
+	// The binding arrives with B already pending. A wins the full comparison
+	// without covering the album. Comparing B alone would create a binding.
+	late, a := uuid.NewString(), edition()
+	seedList(late, a.ProviderKey)
+	addEdition(late, f.releaseKey)
+	bindGuest(late, 2)
+	initial(1, 2)
+	full, single := 0, 0
+	var c ProviderRelease
+	compare := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		r := album.Snapshot.Releases
+		switch {
+		case len(r) == 2 && ((r[0].ID == a.ID && r[1].ID == proposal.Target) || (r[1].ID == a.ID && r[0].ID == proposal.Target)):
+			full++
+			return PublishedSearchResult{Target: a.ID}, nil
+		case len(r) == 1 && r[0].ID == proposal.Target:
+			t.Error("scored B separately from A")
+			return proposal, nil
+		case len(r) == 1 && r[0].ID == c.ID:
+			single++
+			return PublishedSearchResult{Target: c.ID, Pairs: []MatchingLayoutDecisionAssignment{{
+				FileMemberID: album.Positions[f.position], ProviderTrackID: r[0].Tracks[0].ID,
+			}}}, nil
+		default:
+			t.Fatalf("unexpected late artist candidates: %+v", r)
+			return PublishedSearchResult{}, nil
+		}
+	}
+	ack := func(revision int64, pending string) error {
+		t.Helper()
+		delta, err := f.cache.ReadyEditionDelta(ctx, source, now)
+		if err != nil || delta == nil || delta.ListMBID != late || delta.Revision != revision || len(delta.Keys) != 1 || delta.Keys[0] != pending {
+			t.Fatalf("late artist delta = %+v, %v", delta, err)
+		}
+		return f.cache.AcknowledgeEditionDelta(ctx, source, *delta, compare)
+	}
+	checkLate := func(reviewed bool, wantFull, wantSingle int) {
+		t.Helper()
+		var ok bool
+		err := db.NewRaw(`SELECT (?::text=ANY(s.reviewed_artist_keys))=?
+			AND d.pending_release_mbids=CASE WHEN ? THEN '[]'::jsonb ELSE jsonb_build_array(?::text) END
+			AND NOT EXISTS (SELECT FROM provider_local_release WHERE local_release_id=s.release_id AND provider_id=d.provider_id)
+			FROM provider_artist_discography d JOIN catalog_search_schedule s ON s.source_id=d.provider_source_id
+				AND s.configuration_identity=d.configuration_identity
+			WHERE d.provider_source_id=? AND d.configuration_identity=? AND d.artist_mbid=? AND s.release_id=? AND s.code='musicbrainz'`,
+			late, reviewed, reviewed, f.releaseKey, source.ID, source.ConfigurationIdentity, late, f.release).Scan(ctx, &ok)
+		if err != nil || !ok || full != wantFull || single != wantSingle || publication() != before {
+			t.Fatalf("late artist reviewed=%v: state=%v full=%d single=%d err=%v", reviewed, ok, full, single, err)
+		}
+	}
+	// Fail the final write after rememberArtist, so its mark must roll back too.
+	exec(`ALTER TABLE provider_artist_discography ADD CONSTRAINT block_ack CHECK (artist_mbid<>? OR pending_release_mbids<>'[]')`, late)
+	assertTrackEditionSQLState(t, ack(2, f.releaseKey), "23514")
+	exec(`ALTER TABLE provider_artist_discography DROP CONSTRAINT block_ack`)
+	checkLate(false, 1, 0)
+	if err := ack(2, f.releaseKey); err != nil {
+		t.Fatal(err)
+	}
+	checkLate(true, 2, 0)
+	initial(1, 3)
+	c = edition()
+	// A proven owner is a settled exclusion, not a transient lock conflict.
+	owner := uuid.New()
+	exec(`INSERT INTO local_release(id,title) VALUES (?,'Other album')`, owner)
+	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, c.ID, owner)
+	addEdition(late, c.ProviderKey)
+	occupiedDelta, err := f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || occupiedDelta == nil || occupiedDelta.ListMBID != late {
+		t.Fatalf("occupied edition delta = %+v, %v", occupiedDelta, err)
+	}
+	misses, err := f.cache.reviewArtistDelta(ctx, source, *occupiedDelta, compare)
+	if err != nil || len(misses) != 1 {
+		t.Fatalf("occupied edition misses = %+v, %v", misses, err)
+	}
+	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, c.ID)
+	err = db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return misses.confirm(ctx, tx, source, *occupiedDelta)
+	})
+	if !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("accepted expired ownership: %v", err)
+	}
+	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, c.ID, owner)
+	if err := ack(3, c.ProviderKey); err != nil {
+		t.Fatal(err)
+	}
+	checkLate(true, 2, 2)
+
+	addEdition(key, f.releaseKey)
+	initial(1, 3)
+	delta, err := f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.ListMBID != key || len(delta.incumbentInputs) != 0 {
+		t.Fatalf("artist delta = %+v, %v", delta, err)
+	}
+	exec(`UPDATE provider_artist_discography SET content_revision=3
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`, source.ID, source.ConfigurationIdentity, key)
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil || calls != 1 {
+		t.Fatalf("obsolete artist revision = %v, calls=%d", err, calls)
+	}
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.Revision != 3 {
+		t.Fatalf("lost current artist delta = %+v, %v", delta, err)
+	}
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil {
+		t.Fatal(err)
+	}
+	var linked bool
+	if err := db.NewRaw(`SELECT pending_release_mbids='[]' AND EXISTS (SELECT FROM provider_local_release
+		WHERE provider_release_id=? AND local_release_id=?) FROM provider_artist_discography
+		WHERE provider_source_id=? AND configuration_identity=? AND artist_mbid=?`,
+		proposal.Target, f.release, source.ID, source.ConfigurationIdentity, key).Scan(ctx, &linked); err != nil || !linked || calls != 2 || publication() != before {
+		t.Fatalf("artist addition changed CURRENT or missed ACK: linked=%v calls=%d err=%v", linked, calls, err)
+	}
+
+	// An incumbent can change without leaving the same artist list.
+	exec(`UPDATE metadata_edition SET provider_id=?,provider_release_id=?,pinned=false,admitted=true
+		WHERE release_id=? AND position_id IS NULL`, source.ProviderID, proposal.Target, f.release)
+	addEdition(artist.ProviderKey, a.ProviderKey)
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || len(delta.incumbentInputs) != 1 {
+		t.Fatalf("expected one incumbent: %+v, %v", delta, err)
+	}
+	exec(`UPDATE metadata_edition SET pinned=true WHERE release_id=? AND position_id IS NULL`, f.release)
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("ACK accepted changed incumbent: %v", err)
+	}
+	if next, err := f.cache.ReadyEditionDelta(ctx, source, now); err != nil || next == nil || next.ListMBID != artist.ProviderKey {
+		t.Fatalf("incumbent change lost pending list: %+v, %v", next, err)
 	}
 }

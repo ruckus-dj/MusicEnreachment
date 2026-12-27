@@ -76,20 +76,7 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		if err := result.validate(ctx, tx, args, provider); err != nil {
 			return err
 		}
-		if result.Target != uuid.Nil {
-			if err := lockAutomaticBinding(ctx, tx, "release", provider, result.Target); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.ExecContext(ctx, `SELECT local_release_id FROM provider_local_release
-			WHERE local_release_id=? OR (provider_id=? AND provider_release_id=?)
-			ORDER BY provider_release_id,provider_id FOR UPDATE`, args.ReleaseID, provider, result.Target); err != nil {
-			return err
-		}
-		if _, err := lockMatchingAlbumCurrent(ctx, tx, args.ReleaseID); err != nil {
-			return err
-		}
-		if err := lockMatchingAlbumAuthority(ctx, tx, []uuid.UUID{args.ReleaseID}); err != nil {
+		if err := lockPublishedDestination(ctx, tx, args.ReleaseID, provider, result.Target); err != nil {
 			return err
 		}
 		// Recheck eligibility after waiting for binding, album and pin writers.
@@ -99,17 +86,12 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, expected); err != nil {
 			return err
 		}
-		if result.Target != uuid.Nil {
-			tracks, lost := publishedTargets(expected.Positions, result.Pairs)
-			if len(lost) == 0 && len(tracks) == len(result.Pairs) {
-				if err := insertPublishedBindings(ctx, tx, args, provider, result.Target, tracks); err != nil {
-					return err
-				}
-			}
+		if err := addPublishedBindings(ctx, tx, args, provider, expected, result); err != nil {
+			return err
 		}
 		return writeCurrentMatchingRow(ctx, tx, "finish published catalog search",
 			`UPDATE catalog_search_schedule SET delivery_id=NULL,retry_after=NULL,last_success_at=?
-				WHERE release_id=? AND code=? AND delivery_id=?`, now, args.ReleaseID, args.Code, args.DeliveryID)
+				WHERE release_id=? AND code=? AND delivery_id=? AND pending_local_editions='{}'::jsonb`, now, args.ReleaseID, args.Code, args.DeliveryID)
 	})
 }
 
@@ -215,4 +197,40 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		}
 	}
 	return nil
+}
+
+func lockPublishedDestination(ctx context.Context, tx bun.Tx, releaseID, provider, target uuid.UUID) error {
+	if target != uuid.Nil {
+		if err := lockAutomaticBinding(ctx, tx, "release", provider, target); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT local_release_id FROM provider_local_release
+		WHERE local_release_id=? OR (provider_id=? AND provider_release_id=?)
+		ORDER BY provider_release_id,provider_id FOR UPDATE`, releaseID, provider, target); err != nil {
+		return err
+	}
+	if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
+		return err
+	}
+	return lockMatchingAlbumAuthority(ctx, tx, []uuid.UUID{releaseID})
+}
+
+func addPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, provider uuid.UUID, expected PublishedAlbum, result PublishedSearchResult) error {
+	tracks := result.completeTargets(expected)
+	if tracks == nil {
+		return nil
+	}
+	return insertPublishedBindings(ctx, tx, args, provider, result.Target, tracks)
+}
+
+func (result PublishedSearchResult) completeTargets(expected PublishedAlbum) map[uuid.UUID]uuid.UUID {
+	if result.Target == uuid.Nil {
+		return nil
+	}
+	tracks, lost := publishedTargets(expected.Positions, result.Pairs)
+	if len(lost) != 0 || len(tracks) != len(result.Pairs) {
+		return nil
+	}
+	return tracks
 }

@@ -194,7 +194,7 @@ func TestMusicBrainzGroupAdmissionPostgreSQL(t *testing.T) {
 	}
 	ack := func(delta MusicBrainzEditionDelta) {
 		t.Helper()
-		if err := cache.AcknowledgeEditionDelta(ctx, current, delta); err != nil {
+		if err := cache.AcknowledgeEditionDelta(ctx, current, delta, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -211,7 +211,7 @@ func TestMusicBrainzGroupAdmissionPostgreSQL(t *testing.T) {
 	delta := ready(2)
 	// A disabled catalog must not masquerade as an empty successful scan.
 	discover := func() error {
-		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta.Kind, delta.ListMBID, delta.Revision, delta.Keys,
+		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, &delta,
 			func(context.Context, PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
 				return uuid.Nil, nil, errors.New("unexpected published album")
 			})

@@ -429,10 +429,13 @@ func TestLibraryDeletionPreservesSharedNamespaceAndPublicationScopePostgreSQL(t 
 		t.Fatalf("orphan cleanup/preservation: track mappings=%d recording mappings=%d orphan sources=%d retained source=%d media variants=%d provider track/recording entities=%d/%d", orphanTrackMappings, orphanRecordingMappings, orphanSources, retainedSource, retainedMediaVariant, retainedProviderRows, retainedProviderRecording)
 	}
 
+	checkReview := seedPublicationArtistReview(t, db, foreignPosition)
 	publicationGuard := admitAndClaim("publication", foreignRelease, foreignPosition, false)
+	checkReview(false)
 	if settled, err := repository.SettleLibraryDeletionPublication(ctx, publicationGuard, foreignPosition, func(context.Context, json.RawMessage) error { return nil }); err != nil || !settled {
 		t.Fatalf("settle publication-only deletion: settled=%t err=%v", settled, err)
 	}
+	checkReview(true)
 	if finalized, err := repository.FinalizeLibraryDeletion(ctx, publicationGuard); err != nil || !finalized {
 		t.Fatalf("finalize publication-only deletion: finalized=%t err=%v", finalized, err)
 	}

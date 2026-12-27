@@ -27,17 +27,17 @@ func (f *editionDeltaFixture) ReadyEditionDelta(context.Context, persistence.Aut
 	return f.delta, f.readErr
 }
 
-func (f *editionDeltaFixture) RecheckPublishedEditions(ctx context.Context, code string, id uuid.UUID, identity, kind, list string, revision int64, keys []string) error {
+func (f *editionDeltaFixture) RecheckPublishedEditions(ctx context.Context, code string, id uuid.UUID, identity string, delta *persistence.MusicBrainzEditionDelta) error {
 	f.calls++
 	if ctx != f.t.Context() || code != "musicbrainz" || id != f.source.ID || identity != f.source.ConfigurationIdentity ||
-		kind != f.delta.Kind || list != f.delta.ListMBID || revision != f.delta.Revision || !slices.Equal(keys, []string{"first", "second"}) {
+		delta.Kind != f.delta.Kind || delta.ListMBID != f.delta.ListMBID || delta.Revision != f.delta.Revision || !slices.Equal(delta.Keys, []string{"first", "second"}) {
 		return errors.New("wrong edition recheck context or candidates")
 	}
-	keys[0] = "changed by consumer"
+	delta.Keys[0] = "changed by consumer"
 	return f.reject
 }
 
-func (f *editionDeltaFixture) AcknowledgeEditionDelta(_ context.Context, source persistence.AutomaticFallbackProviderSource, delta persistence.MusicBrainzEditionDelta) error {
+func (f *editionDeltaFixture) AcknowledgeEditionDelta(_ context.Context, source persistence.AutomaticFallbackProviderSource, delta persistence.MusicBrainzEditionDelta, _ persistence.PublishedChangeScorer) error {
 	f.acks++
 	if f.calls != 3 || source != f.source || delta.Kind != f.delta.Kind || delta.ListMBID != f.delta.ListMBID ||
 		delta.Revision != f.delta.Revision || !slices.Equal(delta.Keys, []string{"first", "second"}) {

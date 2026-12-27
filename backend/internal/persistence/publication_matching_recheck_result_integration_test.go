@@ -262,6 +262,26 @@ func seedMatchingRecheckLegacySamePathResult(t *testing.T, f publicationExecutio
 	}
 }
 
+func seedPublicationArtistReview(t *testing.T, db *bun.DB, position uuid.UUID) func(bool) {
+	t.Helper()
+	artist := uuid.NewString()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO catalog_search_schedule(release_id,code,reviewed_artist_keys)
+		SELECT release_id,code,ARRAY[?] FROM release_track CROSS JOIN (VALUES ('musicbrainz'),('local')) provider(code)
+		WHERE id=?`, artist, position); err != nil {
+		t.Fatal(err)
+	}
+	return func(reset bool) {
+		t.Helper()
+		var ok bool
+		if err := db.NewRaw(`SELECT count(*)=2 AND bool_and(reviewed_artist_keys=
+			CASE WHEN code='musicbrainz' AND ? THEN ARRAY[]::text[] ELSE ARRAY[?] END)
+			FROM catalog_search_schedule WHERE release_id=(SELECT release_id FROM release_track WHERE id=?)`,
+			reset, artist, position).Scan(t.Context(), &ok); err != nil || !ok {
+			t.Fatalf("position %s expected MusicBrainz review reset=%v, Local unchanged: %v", position, reset, err)
+		}
+	}
+}
+
 func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
@@ -271,6 +291,8 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	seedMatchingRecheckReceipt(t, f, recheck, old, claimID, true)
 	association := source.TrackSourceID
 	position := old.PositionID
+	checkOld := seedPublicationArtistReview(t, f.db, position)
+	checkNew := seedPublicationArtistReview(t, f.db, f.guard.ExpectedPositionID)
 	repository := NewSetupManagerRepository(f.db)
 	// A changed same-path target cannot settle without a recorded candidate,
 	// even when all other authority and publication observations are valid.
@@ -342,6 +364,8 @@ func TestCommitMatchingRecheckSamePathMovesCurrentPostgreSQL(t *testing.T) {
 	if err := <-installed; err != nil || calls != 1 {
 		t.Fatalf("commit matching MOVE calls=%d err=%v", calls, err)
 	}
+	checkOld(true)
+	checkNew(true)
 	var correct bool
 	err := f.db.NewRaw(`SELECT
 		EXISTS(SELECT 1 FROM track_publication p JOIN publication_namespace_claim c ON c.owner_position_id=p.position_id
@@ -588,10 +612,13 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	failing := &sourceRepublishFailAfterRiverInsert{RiverInserter: openPublicationRiver(t, first.db)}
+	checkOld := seedPublicationArtistReview(t, first.db, firstOld.PositionID)
+	checkNew := seedPublicationArtistReview(t, first.db, second.guard.ExpectedPositionID)
 	repository.SetRiverInserter(failing)
 	if committed, err := repository.CommitPublicationResult(ctx, second.guard, secondResult); err == nil || committed {
 		t.Fatalf("failed enqueue committed receipt: committed=%v err=%v", committed, err)
 	}
+	checkNew(false)
 	var receiptCommitted bool
 	if err := first.db.NewRaw(`SELECT committed_at IS NOT NULL FROM matching_local_recheck_publication WHERE operation_id=?`, second.guard.OperationID).Scan(ctx, &receiptCommitted); err != nil || receiptCommitted || countFinalizeJobs() != 0 {
 		t.Fatalf("failed enqueue did not roll back receipt and job: committed=%v err=%v", receiptCommitted, err)
@@ -607,6 +634,8 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 		t.Fatal("replaying the first position changed its receipt or finalized an incomplete album")
 	}
 	settleLegacy(second, secondResult)
+	checkNew(true)
+	checkOld(false)
 	if countFinalizeJobs() != 1 {
 		t.Fatal("complete receipt set did not enqueue exact finalization")
 	}
@@ -739,6 +768,7 @@ func TestFinalizeMatchingRecheckMovedOutputsPostgreSQL(t *testing.T) {
 	if len(endpoints) != 4 {
 		t.Fatalf("finalization did not fence the full receipt set: %+v", endpoints)
 	}
+	checkOld(true)
 	var settled bool
 	err = first.db.NewRaw(`SELECT NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM track_publication WHERE position_id IN (?,?))

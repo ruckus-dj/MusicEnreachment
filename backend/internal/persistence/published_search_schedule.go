@@ -12,6 +12,7 @@ import (
 )
 
 type PublishedSearchArgs struct {
+	LocalChanges          bool      `json:"local_changes,omitempty"`
 	ReleaseID             uuid.UUID `json:"release_id"`
 	DeliveryID            uuid.UUID `json:"delivery_id"`
 	Code                  string    `json:"code"`
@@ -86,8 +87,7 @@ const publishedSearchEligible = `WHERE d.position_id IS NULL AND COALESCE(policy
 	AND NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
 		WHERE a.release_id=d.release_id AND b.provider_id=p.id)`
 
-const publishedSearchDue = publishedSearchFrom + `JOIN catalog_search_schedule s ON s.release_id=d.release_id AND s.code=p.code
-	` + publishedSearchEligible + `
+const publishedSearchDue = publishedSearchEligible + `
 	AND COALESCE(s.last_success_at,s.first_seen_at)
 		<= ?::timestamptz - COALESCE(policy.search_interval_hours,720)*interval '1 hour'`
 
@@ -119,13 +119,18 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		}
 		// Expired reservations move behind albums that were already due.
 		sourceID, identity := args.sourceFields()
-		err := tx.NewRaw(`SELECT d.release_id`+publishedSearchDue+`
+		err := tx.NewRaw(`SELECT s.release_id,s.pending_local_editions<>'{}'::jsonb
+			FROM catalog_search_schedule s JOIN provider p ON p.code=s.code LEFT JOIN catalog_policy policy ON policy.code=p.code
+			WHERE s.release_id IS NOT NULL AND s.code=? AND (
+				(p.code='local' AND s.pending_local_editions<>'{}'::jsonb AND COALESCE(policy.enabled,true))
+				OR (s.pending_local_editions='{}'::jsonb AND EXISTS (SELECT 1`+publishedSearchFrom+publishedSearchDue+`
+					AND d.release_id=s.release_id)))
 			AND (s.retry_after IS NULL OR s.retry_after<=?)
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
 				WHERE busy.release_id IS NOT NULL AND busy.code=p.code
 				AND busy.delivery_id IS NOT NULL AND busy.retry_after>?)
-			ORDER BY COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),d.release_id
-			LIMIT 1 FOR UPDATE OF d,s SKIP LOCKED`, code, now, now, now).Scan(ctx, &args.ReleaseID)
+			ORDER BY COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),s.release_id
+			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, code, code, now, now, now).Scan(ctx, &args.ReleaseID, &args.LocalChanges)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -133,7 +138,7 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 			return err
 		}
 		if err := writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
-			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?
+			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,source_id=?,configuration_identity=?,reviewed_artist_keys=ARRAY[]::text[]
 			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), sourceID, identity, args.ReleaseID, code); err != nil {
 			return err
 		}
@@ -144,18 +149,21 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 }
 
 // The caller holds the output admission gate both when reading the album
-// and when committing the result. Only the current delivery can advance it.
+// and when committing the result. The final UPDATE takes the schedule lock
+// after CURRENT and compares the delivery again, like publication settlement.
 func lockPublishedSearch(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, now time.Time) (uuid.UUID, error) {
 	if err := lockPublishedCatalog(ctx, tx, args, nil); err != nil {
 		return uuid.Nil, err
 	}
 	var providerID uuid.UUID
 	sourceID, identity := args.sourceFields()
-	err := tx.NewRaw(`SELECT p.id`+publishedSearchDue+`
+	err := tx.NewRaw(`SELECT p.id`+publishedSearchFrom+`
+		JOIN catalog_search_schedule s ON s.release_id=d.release_id AND s.code=p.code
+		`+publishedSearchDue+`
+		AND s.pending_local_editions='{}'::jsonb
 		AND d.release_id=? AND s.delivery_id=? AND s.retry_after>?
 		AND s.source_id IS NOT DISTINCT FROM ?
-		AND s.configuration_identity IS NOT DISTINCT FROM ?
-		FOR UPDATE OF s`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity).Scan(ctx, &providerID)
+		AND s.configuration_identity IS NOT DISTINCT FROM ?`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity).Scan(ctx, &providerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}

@@ -33,7 +33,43 @@ const (
 	musicBrainzTTLFailurePause = time.Hour
 )
 
-// AdmitMusicBrainzTTL atomically checks freshness and admits one saved entity.
+// A published artist can need a first traversal even with a fresh artist card.
+// A completed traversal, including an empty one, belongs to the regular TTL.
+const initialDiscographySQL = `
+	SELECT DISTINCT t.artist_mbid
+	FROM (` + publishedArtistTargetsSQL + `) t
+	JOIN provider_source s ON s.provider_id=t.provider_id
+	JOIN provider p ON p.id=s.provider_id AND p.code='musicbrainz'
+	JOIN app_setting cfg ON cfg.setting_name='musicbrainz_config_identity' AND cfg.setting_value=s.configuration_identity
+	WHERE s.id=? AND s.configuration_identity=?
+		AND NOT EXISTS (SELECT FROM catalog_policy WHERE code=p.code AND NOT enabled)
+		AND NOT EXISTS (SELECT FROM musicbrainz_accepted_alias a
+			WHERE a.provider_id=p.id AND a.entity_kind='artist' AND a.old_mbid::text=t.artist_mbid)
+		AND NOT EXISTS (SELECT FROM provider_artist_discography d
+			WHERE d.provider_source_id=s.id AND d.configuration_identity=s.configuration_identity
+				AND d.artist_mbid::text=t.artist_mbid)`
+
+// NeedsInitialDiscography rechecks the published target before provider I/O.
+// The caller's own active delivery must not exclude it.
+func (repository *ProviderCacheRepository) NeedsInitialDiscography(ctx context.Context, source uuid.UUID, identity, mbid string, now time.Time) (bool, error) {
+	return needsInitialDiscography(ctx, repository.db, source, identity, mbid, now)
+}
+
+func needsInitialDiscography(ctx context.Context, db bun.IDB, source uuid.UUID, identity, mbid string, now time.Time) (bool, error) {
+	var needed bool
+	err := db.NewRaw(`SELECT EXISTS (SELECT FROM (`+initialDiscographySQL+`) target
+		WHERE target.artist_mbid=? AND NOT EXISTS (
+			SELECT FROM provider_musicbrainz_ttl_cooldown
+			WHERE provider_source_id=? AND configuration_identity=? AND operation_kind='provider_artist_release_browse'
+				AND provider_cache_key='artist-discography:' || target.artist_mbid AND cooldown_until>?
+		))`, source, identity, mbid, source, identity, now).Scan(ctx, &needed)
+	if err != nil {
+		return false, fmt.Errorf("check initial MusicBrainz discography: %w", err)
+	}
+	return needed, nil
+}
+
+// AdmitMusicBrainzTTL atomically checks freshness and admits one eligible entity.
 // Lock order matches ordinary operation admission: output gate, configuration,
 // release binding, and finally the per-key admission lock. No provider entity
 // row lock is held while a worker is doing provider I/O.
@@ -184,7 +220,13 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 				result.Status = MusicBrainzTTLFresh
 				return nil
 			}
-			if pending && kind != "artist_discography" {
+			if kind == "artist_discography" {
+				pending, err = needsInitialDiscography(ctx, tx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, mbid, now)
+				if err != nil {
+					return err
+				}
+			}
+			if pending {
 				if err := repository.createOperationAndEnqueueTx(ctx, tx, operation, client, args, &river.InsertOpts{Priority: priority}); err != nil {
 					return err
 				}
@@ -286,7 +328,7 @@ func musicBrainzPendingTargetState(ctx context.Context, tx bun.Tx, sourceID uuid
 	return pending, aliased, nil
 }
 
-// MusicBrainzTTLCandidate identifies a due provider object or pending replacement.
+// MusicBrainzTTLCandidate identifies a due object, pending replacement or first traversal.
 type MusicBrainzTTLCandidate struct {
 	Kind      string    `bun:"kind"`
 	MBID      string    `bun:"mbid"`
@@ -314,7 +356,7 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 	err := repository.db.NewRaw(`WITH candidates AS (
 		SELECT e.entity_kind AS kind, e.provider_key AS mbid, GREATEST(e.last_successful_check_at, i.observed_at) AS checked_at,
 			'provider_' || e.entity_kind || '_lookup' AS operation_kind,
-			e.entity_kind || '-lookup:' || e.provider_key AS cache_key
+			e.entity_kind || '-lookup:' || e.provider_key AS cache_key, false AS initial
 		FROM provider_source_entity e
 		LEFT JOIN musicbrainz_lookup_issue i ON i.provider_source_id=e.provider_source_id AND i.configuration_identity=?
 			AND i.entity_kind=e.entity_kind AND i.mbid::text=e.provider_key AND i.status='replacement_pending'
@@ -325,14 +367,14 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 				AND previous.provider_id=e.provider_id AND previous.provider_key=e.provider_key))
 		UNION ALL
 		SELECT 'artist_discography', artist_mbid::text, last_verified_at,
-			'provider_artist_release_browse', 'artist-discography:' || artist_mbid::text
+			'provider_artist_release_browse', 'artist-discography:' || artist_mbid::text, false
 		FROM provider_artist_discography
 		WHERE provider_source_id=? AND configuration_identity=? AND content_revision IS NOT NULL AND last_verified_at IS NOT NULL
 		UNION ALL
 		SELECT i.entity_kind, i.replacement_mbid::text,
 			LEAST(min(i.observed_at), ?) - (? * interval '1 microsecond'),
 			'provider_' || i.entity_kind || '_lookup',
-			i.entity_kind || '-lookup:' || i.replacement_mbid::text
+			i.entity_kind || '-lookup:' || i.replacement_mbid::text, false
 		FROM musicbrainz_lookup_issue i
 		JOIN provider_source source ON source.id=i.provider_source_id AND source.configuration_identity=i.configuration_identity
 		WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.status='replacement_pending'
@@ -356,13 +398,17 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 					AND e.last_successful_check_at <= ?
 			)
 		GROUP BY i.entity_kind, i.replacement_mbid
+		UNION ALL
+		SELECT 'artist_discography', artist_mbid, ?::timestamptz,
+			'provider_artist_release_browse', 'artist-discography:' || artist_mbid, true
+		FROM (`+initialDiscographySQL+`) target
 	), active_browse AS (
 		SELECT DISTINCT 'recording-lookup:' || jsonb_array_elements_text(args->'recording_ids') AS cache_key
 		FROM river_job
 		WHERE kind=? AND queue=? AND args->>'source_id'=? AND args->>'configuration_identity'=?
 			AND args->>'ttl'='true' AND state IN ('available','pending','running','retryable','scheduled')
 	), eligible AS (
-	SELECT c.kind, c.mbid, c.checked_at, cd.cooldown_until
+	SELECT c.kind, c.mbid, c.checked_at, c.initial, cd.cooldown_until
 	FROM candidates c
 	LEFT JOIN provider_musicbrainz_ttl_cooldown cd ON cd.provider_source_id=?
 		AND cd.configuration_identity=? AND cd.operation_kind=c.operation_kind AND cd.provider_cache_key=c.cache_key
@@ -379,13 +425,15 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 				AND a.old_mbid::text=c.mbid
 		)
 	), ordered AS (
-	SELECT kind, mbid, checked_at,
+	SELECT kind, mbid, checked_at, initial,
 		CASE WHEN kind IN ('artist', 'artist_discography') THEN 'artist' ELSE kind END AS cycle_kind,
 		GREATEST(checked_at, COALESCE(cooldown_until - (? * interval '1 microsecond'), checked_at)) AS eligible_at
 	FROM eligible
 	)
 	SELECT kind, mbid, checked_at FROM ordered
-	ORDER BY min(eligible_at) OVER (PARTITION BY cycle_kind, mbid), cycle_kind, mbid, kind
+	-- Every fifth minute let one missing list compete ahead of ordinary
+	-- expirations, still within the same outstanding-work limit.
+	ORDER BY (initial AND ? AND row_number() OVER (PARTITION BY initial ORDER BY mbid)=1) DESC, initial, min(eligible_at) OVER (PARTITION BY initial, cycle_kind, mbid), cycle_kind, mbid, kind
 	-- Reserve each browse target once, including during handoff to a direct lookup.
 	LIMIT GREATEST(0, ? - (SELECT count(*) FROM active_browse) - (
 		SELECT count(*) FROM operation active
@@ -398,9 +446,10 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 			SELECT 1 FROM active_browse b WHERE b.cache_key=active.provider_cache_key))
 	))`,
 		configurationIdentity, sourceID, sourceID, configurationIdentity, now, ttl.Microseconds(), sourceID, configurationIdentity, now.Add(-ttl),
+		now.Add(-ttl), sourceID, configurationIdentity,
 		(MusicBrainzCatalogEntityArgs{}).Kind(), MusicBrainzFetchQueue, sourceID.String(), configurationIdentity,
 		sourceID, configurationIdentity, now.Add(-ttl), sourceID, configurationIdentity,
-		now, sourceID, ttl.Microseconds(), limit, sourceID, configurationIdentity).Scan(ctx, &candidates)
+		now, sourceID, ttl.Microseconds(), now.Unix()/60%5 == 0, limit, sourceID, configurationIdentity).Scan(ctx, &candidates)
 	if err != nil {
 		return nil, fmt.Errorf("list due MusicBrainz TTL candidates: %w", err)
 	}

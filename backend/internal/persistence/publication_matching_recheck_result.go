@@ -42,10 +42,32 @@ func (member publicationMatchingRecheckMember) exactArgs() []any {
 		member.SamePath, string(member.PredecessorSnapshot), member.CommittedAt, member.CandidatePayloadSHA256}
 }
 
+// Collect changed positions until all CURRENT writes in this transaction are
+// complete. Opposite moves must then update schedules in the same release order.
+type publicationSearchChanges []uuid.UUID
+
+func (positions publicationSearchChanges) resetReviewedArtists(ctx context.Context, tx bun.Tx) error {
+	if len(positions) == 0 {
+		return nil
+	}
+	var releases []uuid.UUID
+	if err := tx.NewRaw(`SELECT DISTINCT release_id FROM release_track
+		WHERE id IN (?) ORDER BY release_id`, bun.List(positions)).Scan(ctx, &releases); err != nil {
+		return fmt.Errorf("read changed publication releases: %w", err)
+	}
+	for _, release := range releases {
+		if _, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule SET reviewed_artist_keys=DEFAULT
+			WHERE release_id=? AND code='musicbrainz' AND cardinality(reviewed_artist_keys)>0`, release); err != nil {
+			return fmt.Errorf("reset reviewed MusicBrainz artists: %w", err)
+		}
+	}
+	return nil
+}
+
 // removeMatchingRecheckPredecessorCurrentTx removes only the generation named
 // by the publishing recheck. Selection and assignment retirement is a
 // separate operation: the publication projection is not source authority.
-func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, current TrackPublication) error {
+func (positions *publicationSearchChanges) removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, current TrackPublication) error {
 	result, err := tx.NewRaw(`DELETE FROM track_publication WHERE position_id=? AND epoch=? AND generation=?
 		AND relative_path=? AND ownership=?::jsonb
 		AND NOT EXISTS (SELECT 1 FROM track_publication_attempt a WHERE a.position_id=track_publication.position_id)
@@ -66,7 +88,11 @@ func removeMatchingRecheckPredecessorCurrentTx(ctx context.Context, tx bun.Tx, c
 		current.PositionID, current.Epoch, current.Generation).Exec(ctx); err != nil {
 		return fmt.Errorf("retire matching predecessor source authority: %w", err)
 	}
-	return advancePublicationCurrent(ctx, tx, current.PositionID)
+	if err := advancePublicationCurrent(ctx, tx, current.PositionID); err != nil {
+		return err
+	}
+	*positions = append(*positions, current.PositionID)
+	return nil
 }
 
 // transferMatchingRecheckFileClaimTx does not touch directory scope claims.

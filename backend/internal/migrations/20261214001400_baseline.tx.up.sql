@@ -8240,6 +8240,8 @@ CREATE TABLE public.catalog_policy (
 -- A scheduled search is independent of metadata TTL and of publication priority.
 -- Ownership follows the target, including deletion during regrouping.
 CREATE TABLE public.catalog_search_schedule (
+    reviewed_artist_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
+    pending_local_editions jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(pending_local_editions)='object'),
     code text NOT NULL CHECK (code IN ('musicbrainz','local')),
     group_id uuid REFERENCES public.incoming_group(id) ON DELETE CASCADE,
     release_id uuid REFERENCES public.local_release(id) ON DELETE CASCADE,

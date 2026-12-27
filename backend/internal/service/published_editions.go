@@ -16,12 +16,12 @@ type PublishedEditionRechecker struct {
 }
 
 func (r *PublishedEditionRechecker) RecheckPublishedEditions(ctx context.Context, code string, sourceID uuid.UUID,
-	configurationIdentity, listKind, listMBID string, contentRevision int64, candidateKeys []string,
+	configurationIdentity string, delta *persistence.MusicBrainzEditionDelta,
 ) error {
 	if code != "musicbrainz" || r == nil || r.Repository == nil {
 		return catalog.ErrIncomplete
 	}
-	return r.Repository.ApplyPublishedEditions(ctx, sourceID, configurationIdentity, listKind, listMBID, contentRevision, candidateKeys, comparePublishedEditions)
+	return r.Repository.ApplyPublishedEditions(ctx, sourceID, configurationIdentity, delta, comparePublishedEditions)
 }
 
 // Build the sources once. In particular, never compare a historical pair
