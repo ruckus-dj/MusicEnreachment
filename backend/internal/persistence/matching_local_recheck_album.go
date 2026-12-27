@@ -23,19 +23,26 @@ const matchingAlbumCurrentSQL = `SELECT EXISTS (
 // Freeze the set of positions and their CURRENT rows. The foreign keys
 // require a key-share lock on the parent for new rows.
 func lockMatchingAlbumCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (bool, error) {
-	for _, query := range []string{
-		`SELECT id FROM local_release WHERE id=? FOR UPDATE`,
-		`SELECT id FROM release_track WHERE release_id=? ORDER BY id FOR UPDATE`,
-		`SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
-			WHERE r.release_id=? ORDER BY p.position_id FOR SHARE OF p`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, releaseID); err != nil {
-			return false, fmt.Errorf("lock matching album: %w", err)
-		}
+	if err := lockMatchingAlbumRows(ctx, tx, []uuid.UUID{releaseID}); err != nil {
+		return false, err
 	}
 	var published bool
 	err := tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &published)
 	return published, err
+}
+
+func lockMatchingAlbumRows(ctx context.Context, tx bun.Tx, ids []uuid.UUID) error {
+	for _, query := range []string{
+		`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`,
+		`SELECT id FROM release_track WHERE release_id IN (?) ORDER BY release_id,id FOR UPDATE`,
+		`SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
+			WHERE r.release_id IN (?) ORDER BY r.release_id,p.position_id FOR SHARE OF p`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(ids)); err != nil {
+			return fmt.Errorf("lock matching album: %w", err)
+		}
+	}
+	return nil
 }
 
 func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, target *MatchingLocalRecheckTarget, lock bool) error {
@@ -142,7 +149,7 @@ func lockMatchingCatalogPolicies(ctx context.Context, tx bun.Tx) error {
 	return err
 }
 
-func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
+func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
 	// Protect absent pins through their binding FK, and existing automatic
 	// choices against a concurrent ON CONFLICT update to a manual pin.
 	for _, query := range []string{
@@ -157,6 +164,13 @@ func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.U
 		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
 			return fmt.Errorf("lock album replacement authority: %w", err)
 		}
+	}
+	return nil
+}
+
+func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
+	if err := lockMatchingAlbumAuthority(ctx, tx, albums); err != nil {
+		return err
 	}
 	var manual bool
 	if err := tx.NewRaw(`SELECT EXISTS (

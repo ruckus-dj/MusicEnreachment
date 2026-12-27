@@ -19,6 +19,7 @@ DECLARE
     owned_tables text[] := ARRAY[
         'app_setting', 'artist_discography_checkpoint', 'artist_search_revision',
         'automatic_publication_outcome', 'catalog_edge_revision', 'catalog_policy', 'catalog_search_schedule', 'metadata_edition', 'cover_art_archive_image',
+        'catalog_priority_receipt',
         'cover_art_archive_release', 'cover_art_archive_resume', 'cover_art_original_request_budget',
         'cover_art_original_request_progress', 'cover_art_original_request_used_token', 'genre_catalog',
         'incoming_group', 'incoming_group_matching_authority', 'incoming_group_member',

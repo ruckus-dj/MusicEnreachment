@@ -45,61 +45,76 @@ ORDER BY album.id`
 func (repository *SetupManagerRepository) PreviewCatalogPriorities(ctx context.Context) (CatalogPriorityPreview, error) {
 	var preview CatalogPriorityPreview
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
-		policies, err := readCatalogPolicies(ctx, tx)
-		if err != nil {
-			return err
-		}
-		source, available, err := CatalogMusicBrainzSource(ctx, tx)
-		if err != nil {
-			return err
-		}
-		album := bun.Ident("album.id")
-		var rows []catalogPreviewRow
-		if err := tx.NewRaw(catalogPreviewSQL, localProviderID, album, album, uuid.Nil, false, album, source.ID,
-			bun.Ident("best.provider_release_id"), album).Scan(ctx, &rows); err != nil {
-			return err
-		}
-
-		// Ordered rows include the private CURRENT revision, never returned as album data.
-		hash := sha256.New()
-		encoder := json.NewEncoder(hash)
-		if err := encoder.Encode([]any{policies, source.ID, rows}); err != nil {
-			return err
-		}
-		if available {
-			// Bound the amount of release and credit data held in memory at once.
-			for batch := range slices.Chunk(rows, 100) {
-				ids := make([]uuid.UUID, len(batch))
-				for i := range batch {
-					ids[i] = batch[i].ReleaseID
-				}
-				revisions, err := albumProjectionRevisions(ctx, tx, source, ids)
-				if err != nil {
-					return err
-				}
-				if err := encoder.Encode(revisions); err != nil {
-					return err
-				}
-			}
-		}
-		preview.Token = hex.EncodeToString(hash.Sum(nil))
-		preview.Albums = make([]CatalogPriorityAlbum, len(rows))
-		for i, row := range rows {
-			if row.AcceptedTitle != "" {
-				title := domain.ReleaseTitle(row.AcceptedTitle, row.Disambiguation)
-				if row.CurrentCode == "musicbrainz" {
-					row.CurrentTitle = title
-				}
-				if row.CandidateCode == "musicbrainz" {
-					row.CandidateTitle = title
-				}
-			}
-			preview.Albums[i] = row.album()
-		}
-		return nil
+		var err error
+		preview, err = readCatalogPriorityPreview(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return CatalogPriorityPreview{}, fmt.Errorf("preview catalog priorities: %w", err)
 	}
 	return preview, nil
+}
+
+func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx) (CatalogPriorityPreview, error) {
+	var preview CatalogPriorityPreview
+	policies, err := readCatalogPolicies(ctx, tx)
+	if err != nil {
+		return CatalogPriorityPreview{}, err
+	}
+	source, available, err := CatalogMusicBrainzSource(ctx, tx)
+	if err != nil {
+		return CatalogPriorityPreview{}, err
+	}
+	rows, err := readCatalogPriorityRows(ctx, tx, source.ID)
+	if err != nil {
+		return CatalogPriorityPreview{}, err
+	}
+
+	// Ordered rows include the private CURRENT revision, never returned as album data.
+	hash := sha256.New()
+	encoder := json.NewEncoder(hash)
+	if err := encoder.Encode([]any{policies, source.ID, rows}); err != nil {
+		return CatalogPriorityPreview{}, err
+	}
+	if available {
+		// Bound the amount of release and credit data held in memory at once.
+		for batch := range slices.Chunk(rows, 100) {
+			ids := make([]uuid.UUID, len(batch))
+			for i := range batch {
+				ids[i] = batch[i].ReleaseID
+			}
+			revisions, err := albumProjectionRevisions(ctx, tx, source, ids)
+			if err != nil {
+				return CatalogPriorityPreview{}, err
+			}
+			if err := encoder.Encode(revisions); err != nil {
+				return CatalogPriorityPreview{}, err
+			}
+		}
+	}
+	preview.Token = hex.EncodeToString(hash.Sum(nil))
+	preview.Albums = make([]CatalogPriorityAlbum, len(rows))
+	for i, row := range rows {
+		if row.AcceptedTitle != "" {
+			title := domain.ReleaseTitle(row.AcceptedTitle, row.Disambiguation)
+			if row.CurrentCode == "musicbrainz" {
+				row.CurrentTitle = title
+			}
+			if row.CandidateCode == "musicbrainz" {
+				row.CandidateTitle = title
+			}
+		}
+		preview.Albums[i] = row.album()
+	}
+	return preview, nil
+}
+
+func readCatalogPriorityRows(ctx context.Context, tx bun.Tx, sourceID uuid.UUID) ([]catalogPreviewRow, error) {
+	album := bun.Ident("album.id")
+	var rows []catalogPreviewRow
+	if err := tx.NewRaw(catalogPreviewSQL, localProviderID, album, album, uuid.Nil, false, album, sourceID,
+		bun.Ident("best.provider_release_id"), album).Scan(ctx, &rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }

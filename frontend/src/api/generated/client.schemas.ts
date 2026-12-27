@@ -134,6 +134,14 @@ export interface CatalogBody {
   releases: ReleaseResponse[] | null;
 }
 
+export interface CatalogConfirmInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  request_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
 export type CatalogPolicyCode = typeof CatalogPolicyCode[keyof typeof CatalogPolicyCode];
 
 
@@ -184,6 +192,12 @@ export interface CatalogPriorityAlbum {
   proposed?: BoundMetadataEdition;
   reason: CatalogPriorityAlbumReason;
   release_id: string;
+}
+
+export interface CatalogPriorityConfirmation {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  applied: number;
 }
 
 export interface CatalogPriorityPreview {

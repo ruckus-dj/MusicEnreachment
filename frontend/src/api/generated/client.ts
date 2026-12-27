@@ -31,8 +31,10 @@ import type {
   BrowseDirectoriesBody,
   BrowseServerDirectoriesParams,
   CatalogBody,
+  CatalogConfirmInputBody,
   CatalogPolicy,
   CatalogPolicyUpdate,
+  CatalogPriorityConfirmation,
   CatalogPriorityPreview,
   CheckMusicBrainzBody,
   CheckPathsBody,
@@ -14284,6 +14286,140 @@ export function useGetCatalogPolicies<TData = Awaited<ReturnType<typeof getCatal
 
 
 
+
+export type confirmCatalogPrioritiesResponse200 = {
+  data: CatalogPriorityConfirmation
+  status: 200
+}
+
+export type confirmCatalogPrioritiesResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmCatalogPrioritiesResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmCatalogPrioritiesResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmCatalogPrioritiesResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmCatalogPrioritiesResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmCatalogPrioritiesResponseSuccess = (confirmCatalogPrioritiesResponse200) & {
+  headers: Headers;
+};
+export type confirmCatalogPrioritiesResponseError = (confirmCatalogPrioritiesResponse400 | confirmCatalogPrioritiesResponse409 | confirmCatalogPrioritiesResponse422 | confirmCatalogPrioritiesResponse500 | confirmCatalogPrioritiesResponse503) & {
+  headers: Headers;
+};
+
+export type confirmCatalogPrioritiesResponse = (confirmCatalogPrioritiesResponseSuccess | confirmCatalogPrioritiesResponseError)
+
+export const getConfirmCatalogPrioritiesUrl = () => {
+
+
+
+
+  return `/api/settings/catalogs/confirm`
+}
+
+/**
+ * @summary Apply previewed catalog priorities to published albums
+ */
+export const confirmCatalogPriorities = async (catalogConfirmInputBody: NonReadonly<CatalogConfirmInputBody>, options?: RequestInit): Promise<confirmCatalogPrioritiesResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmCatalogPrioritiesUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogConfirmInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmCatalogPrioritiesResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmCatalogPrioritiesResponse
+}
+
+
+
+
+
+export const getConfirmCatalogPrioritiesMutationKey = () => ['confirmCatalogPriorities'] as const;
+
+export const getConfirmCatalogPrioritiesMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogPriorities>>, TError,ConfirmCatalogPrioritiesMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogPriorities>>, TError,ConfirmCatalogPrioritiesMutationVariables, TContext> => {
+
+const mutationKey = getConfirmCatalogPrioritiesMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmCatalogPriorities>>, ConfirmCatalogPrioritiesMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  confirmCatalogPriorities(data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmCatalogPrioritiesMutationResult = NonNullable<Awaited<ReturnType<typeof confirmCatalogPriorities>>>
+    export type ConfirmCatalogPrioritiesMutationBody = NonReadonly<CatalogConfirmInputBody>
+    export type ConfirmCatalogPrioritiesMutationError = ErrorModel
+    export type ConfirmCatalogPrioritiesMutationVariables = {data: NonReadonly<CatalogConfirmInputBody>}
+
+    /**
+ * @summary Apply previewed catalog priorities to published albums
+ */
+export const useConfirmCatalogPriorities = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogPriorities>>, TError,ConfirmCatalogPrioritiesMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmCatalogPriorities>>,
+        TError,
+        ConfirmCatalogPrioritiesMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmCatalogPrioritiesMutationOptions(options), queryClient);
+    }
 
 export type previewCatalogPrioritiesResponse200 = {
   data: CatalogPriorityPreview

@@ -14,6 +14,7 @@ import (
 type CatalogSettingsRepository interface {
 	ReadCatalogPolicies(context.Context) ([]persistence.CatalogPolicy, error)
 	PreviewCatalogPriorities(context.Context) (persistence.CatalogPriorityPreview, error)
+	ConfirmCatalogPriorities(context.Context, uuid.UUID, string) (persistence.CatalogPriorityConfirmation, error)
 	SetCatalogPolicy(context.Context, string, int, bool) error
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
 	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
@@ -25,6 +26,17 @@ type catalogPoliciesOutput struct{ Body []persistence.CatalogPolicy }
 type catalogPreviewOutput struct {
 	CacheControl string `header:"Cache-Control"`
 	Body         persistence.CatalogPriorityPreview
+}
+
+type catalogConfirmInput struct {
+	Body struct {
+		RequestID uuid.UUID `json:"request_id"`
+		Token     string    `json:"token" pattern:"^[0-9a-f]{64}$"`
+	}
+}
+
+type catalogConfirmOutput struct {
+	Body persistence.CatalogPriorityConfirmation
 }
 
 type catalogPolicyInput struct {
@@ -115,6 +127,30 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 			return nil, huma.Error500InternalServerError("failed to preview catalog priorities")
 		}
 		return &catalogPreviewOutput{CacheControl: "no-store", Body: preview}, nil
+	})
+	huma.Register(api, huma.Operation{
+		OperationID: "confirm-catalog-priorities", Method: http.MethodPost, Path: policies + "/confirm",
+		Summary: "Apply previewed catalog priorities to published albums", Tags: []string{"Settings"},
+		Errors: []int{http.StatusBadRequest, http.StatusConflict, http.StatusServiceUnavailable},
+	}, func(ctx context.Context, input *catalogConfirmInput) (*catalogConfirmOutput, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		if input.Body.RequestID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid request ID")
+		}
+		result, err := store.ConfirmCatalogPriorities(ctx, input.Body.RequestID, input.Body.Token)
+		switch {
+		case errors.Is(err, persistence.ErrCatalogPriorityBusy):
+			return nil, huma.Error503ServiceUnavailable("catalog_priority_busy")
+		case errors.Is(err, persistence.ErrLocalOutputUnconfirmed):
+			return nil, huma.Error409Conflict("local_output_unconfirmed")
+		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
+			return nil, huma.Error409Conflict("catalog priority confirmation conflict")
+		case err != nil:
+			return nil, huma.Error500InternalServerError("failed to confirm catalog priorities")
+		}
+		return &catalogConfirmOutput{Body: result}, nil
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "update-catalog-policy", Method: http.MethodPut, Path: policies + "/{code}",

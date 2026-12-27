@@ -52,6 +52,12 @@ func (repository *SetupManagerRepository) SetMetadataEdition(ctx context.Context
             AND (?::uuid=?::uuid OR EXISTS (SELECT 1 FROM release_track WHERE id=? AND release_id=local_release.id))`, releaseID, positionID, uuid.Nil, positionID).Scan(ctx, &owner); err != nil {
 			return err
 		}
+		// A pin update otherwise locks metadata_edition before checking the
+		// binding FK. Use the same binding order as bulk selection, including
+		// the automatic choice that an unpin can restore.
+		if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
+			return err
+		}
 		if providerReleaseID == uuid.Nil {
 			// The first admission marks an existing album pin in the same
 			// transaction as the attempt. DELETE sees that mark even if it

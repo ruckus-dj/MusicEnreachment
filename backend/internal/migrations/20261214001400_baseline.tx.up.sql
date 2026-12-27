@@ -8283,6 +8283,12 @@ CREATE TABLE public.metadata_edition (
         ON UPDATE CASCADE ON DELETE CASCADE
 );
 
+CREATE TABLE public.catalog_priority_receipt (
+    request_id uuid PRIMARY KEY,
+    token text NOT NULL CHECK (token ~ '^[0-9a-f]{64}$'),
+    applied integer NOT NULL CHECK (applied > 0)
+);
+
 INSERT INTO public.provider (id, code) VALUES ('00000000-0000-4000-8000-000000000001', 'local');
 
 -- One replay marker per inventory. It survives operation history cleanup.

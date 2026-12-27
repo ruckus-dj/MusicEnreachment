@@ -161,18 +161,84 @@ func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*Albu
 }
 
 func albumProjectionRevisions(ctx context.Context, tx bun.Tx, source catalogdb.Source, albums []uuid.UUID) (*string, error) {
+	keys, err := readAlbumCardKeys(ctx, tx, source, albums)
+	if err != nil || keys.empty() {
+		return nil, err
+	}
+	var revisions string
+	err = tx.NewRaw(`SELECT COALESCE(jsonb_agg(jsonb_build_array(entity_kind,provider_key,content_revision)
+ ORDER BY entity_kind,provider_key)::text,'') FROM provider_source_entity WHERE provider_source_id=?
+ AND ((entity_kind='artist' AND provider_key IN (?)) OR (entity_kind='recording' AND provider_key IN (?)))`,
+		source.ID, bun.List(keys.artists), bun.List(keys.recordings)).Scan(ctx, &revisions)
+	return &revisions, err
+}
+
+type albumCardKeys struct {
+	releases, artists, recordings []string
+}
+
+func (keys albumCardKeys) empty() bool {
+	return len(keys.releases)+len(keys.recordings)+len(keys.artists) == 0
+}
+
+// Local tracks may use an external recording unrelated to the bound MB
+// release. Local recordings and album credits can also name MB artists.
+func addLocalAlbumCards(ctx context.Context, tx bun.Tx, source catalogdb.Source, albums []uuid.UUID, artists, recordings map[string]bool) error {
+	var cards []MatchingProjectionEntity
+	err := tx.NewRaw(`WITH editions AS (
+		SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) AND provider_id=?
+	), tracks AS (
+		SELECT r.provider_id,r.provider_key,r.metadata FROM provider_release_track t
+		JOIN provider_recording r ON r.id=t.recording_id
+		WHERE t.provider_id=? AND t.release_id IN (SELECT provider_release_id FROM editions) AND t.present
+	), credits AS (
+		SELECT artist_id FROM provider_release_artist_credit
+		WHERE provider_id=? AND release_id IN (SELECT provider_release_id FROM editions) AND present
+		UNION SELECT (c.item->>'artist_id')::uuid FROM tracks t
+		CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(t.metadata->'credits')='array'
+			THEN t.metadata->'credits' ELSE '[]'::jsonb END) c(item) WHERE t.provider_id=?
+	)
+	SELECT 'artist' AS kind,a.provider_key,NULL::jsonb AS fields FROM provider_artist a
+		WHERE a.provider_id=? AND a.id IN (SELECT artist_id FROM credits)
+	UNION ALL SELECT 'recording',t.provider_key,e.fields FROM (SELECT DISTINCT provider_key FROM tracks WHERE provider_id=?) t
+		LEFT JOIN provider_source_entity e ON e.provider_source_id=? AND e.entity_kind='recording' AND e.provider_key=t.provider_key`,
+		bun.List(albums), localProviderID, localProviderID, localProviderID, localProviderID,
+		source.ProviderID, source.ProviderID, source.ID).Scan(ctx, &cards)
+	if err != nil {
+		return err
+	}
+	for _, card := range cards {
+		if card.Kind == "artist" {
+			artists[card.ProviderKey] = true
+			continue
+		}
+		recordings[card.ProviderKey] = true
+		for _, key := range matchingRecordingArtistKeys(card.Fields) {
+			artists[key] = true
+		}
+	}
+	return nil
+}
+
+func readAlbumCardKeys(ctx context.Context, tx bun.Tx, source catalogdb.Source, albums []uuid.UUID) (albumCardKeys, error) {
 	var keys []string
 	if err := tx.NewRaw(`SELECT pr.provider_key FROM provider_release pr WHERE pr.provider_id=? AND pr.id IN (
 		SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?)
 		UNION SELECT (matching_review->'proposal'->>'provider_release_id')::uuid FROM local_release WHERE id IN (?)
-	) ORDER BY pr.provider_key`, source.ProviderID, bun.List(albums), bun.List(albums)).Scan(ctx, &keys); err != nil || len(keys) == 0 {
-		return nil, err
+	) ORDER BY pr.provider_key`, source.ProviderID, bun.List(albums), bun.List(albums)).Scan(ctx, &keys); err != nil {
+		return albumCardKeys{}, err
+	}
+	artists, recordings := map[string]bool{}, map[string]bool{}
+	if err := addLocalAlbumCards(ctx, tx, source, albums, artists, recordings); err != nil {
+		return albumCardKeys{}, err
+	}
+	if len(keys) == 0 {
+		return albumCardKeys{artists: mapKeys(artists), recordings: mapKeys(recordings)}, nil
 	}
 	snapshot, err := readMatchingProjectionRows(ctx, tx, source.Endpoint, source.ConfigurationIdentity, keys, nil, false, nil)
 	if err != nil {
-		return nil, err
+		return albumCardKeys{}, err
 	}
-	artists, recordings := map[string]bool{}, map[string]bool{}
 	byRecording := make(map[string][]MatchingProjectionEntity)
 	for _, entity := range snapshot.ProjectionEntities {
 		if entity.Kind == "recording" {
@@ -193,12 +259,7 @@ func albumProjectionRevisions(ctx context.Context, tx bun.Tx, source catalogdb.S
 			}
 		}
 	}
-	var revisions string
-	err = tx.NewRaw(`SELECT COALESCE(jsonb_agg(jsonb_build_array(entity_kind,provider_key,content_revision)
- ORDER BY entity_kind,provider_key)::text,'') FROM provider_source_entity WHERE provider_source_id=?
- AND ((entity_kind='artist' AND provider_key IN (?)) OR (entity_kind='recording' AND provider_key IN (?)))`,
-		source.ID, bun.List(mapKeys(artists)), bun.List(mapKeys(recordings))).Scan(ctx, &revisions)
-	return &revisions, err
+	return albumCardKeys{releases: keys, artists: mapKeys(artists), recordings: mapKeys(recordings)}, nil
 }
 
 // Acquire the pin's foreign key locks before local_release, in the same
@@ -286,6 +347,38 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 // Rebuild from CURRENT and the effective edition after all pins. Never replay
 // an intermediate refresh or carry a previous edition's delta across a switch.
 func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
+	source, _, err := CatalogMusicBrainzSource(ctx, tx)
+	if err != nil {
+		return err
+	}
+	return reconcileAlbumSelection(ctx, tx, releaseID, false, source)
+}
+
+func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, row *TrackPublication, strict bool) (*LibraryFirstPublicationContext, error) {
+	if !strict {
+		var first *LibraryFirstPublicationContext
+		err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, row.PositionID, &first)
+		return first, err
+	}
+	// As in checkLocalReviewAuthority, use CURRENT tags and path inputs only.
+	// Reading the entire namespace per position would scale quadratically.
+	var library *LibraryPublicationContext
+	if err := readLibraryPublicationContextTx(ctx, tx, releaseID, row.PositionID, &library); err != nil {
+		return nil, err
+	}
+	if library.ActiveEpoch != row.Epoch || library.Current == nil || library.Current.Record.Epoch != row.Epoch {
+		return nil, ErrPublicationAdmissionConflict
+	}
+	first := &LibraryFirstPublicationContext{Library: library, TemplateTokens: make(map[string]string)}
+	if err := readFirstPublicationTagsTx(ctx, tx, first, &firstPublicationPosition{}); err != nil {
+		return nil, err
+	}
+	return first, nil
+}
+
+// A policy switch needs a proven projection for every effective edition.
+// The caller rolls back the entire selection on any error.
+func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, requireProjection bool, source catalogdb.Source) error {
 	var current []TrackPublication
 	if err := tx.NewRaw(`SELECT p.position_id,p.epoch,p.actual_audio,p.actual_metadata,p.relative_path
 		FROM track_publication p JOIN release_track r ON r.id=p.position_id
@@ -293,9 +386,8 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		WHERE r.release_id=? ORDER BY p.position_id`, releaseID).Scan(ctx, &current); err != nil {
 		return err
 	}
-	source, available, err := CatalogMusicBrainzSource(ctx, tx)
-	if err != nil {
-		return err
+	if requireProjection && len(current) == 0 {
+		return ErrPublicationAdmissionConflict
 	}
 	var template string
 	if err := tx.NewRaw(`SELECT COALESCE((SELECT setting_value FROM app_setting WHERE setting_name=?),?)`,
@@ -312,12 +404,15 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			return err
 		}
 		if choice.Code == "local" {
-			var first *LibraryFirstPublicationContext
-			if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, row.PositionID, &first); err != nil {
+			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection)
+			if err != nil {
 				if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
 					return ErrLocalOutputUnconfirmed
 				}
 				return err
+			}
+			if requireProjection && first.MetadataReleaseID != choice.ProviderReleaseID {
+				return ErrLocalOutputUnconfirmed
 			}
 			if _, _, err := LocalReviewTagInput(first, template); err != nil {
 				return err
@@ -328,7 +423,7 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			continue
 		}
 		var provider *PublicationProviderTagContext
-		if choice.Code == "musicbrainz" && available {
+		if choice.Code == "musicbrainz" && source.ID != uuid.Nil {
 			var pending bool
 			err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, row.PositionID,
 				source.Endpoint, source.ConfigurationIdentity, &provider, &pending)
@@ -338,6 +433,9 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			if pending || err != nil {
 				provider = nil
 			}
+		}
+		if requireProjection && (provider == nil || provider.Release.ID != choice.ProviderReleaseID) {
+			return ErrPublicationAdmissionConflict
 		}
 		if provider == nil {
 			if err := requestPublicationReconciliationWith(ctx, tx, row.Epoch, []uuid.UUID{row.PositionID}, []string{"album_review"}); err != nil {
@@ -355,9 +453,13 @@ func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if err != nil {
 			return err
 		}
-		var first *LibraryFirstPublicationContext
-		if err := readLibraryFirstPublicationContextTx(ctx, tx, releaseID, row.PositionID, &first); err != nil {
+		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row, requireProjection)
+		if err != nil {
 			return err
+		}
+		if requireProjection && (first.MetadataReleaseID != choice.ProviderReleaseID || len(first.Blockers) != 0 ||
+			first.providerFacts == nil || first.providerFacts.DiscNumber == nil) {
+			return ErrPublicationAdmissionConflict
 		}
 		base := first.PublicationPathTokens()
 		before := musicBrainzPublicationBefore{context: provider, base: base, tags: metadata.Tags,
