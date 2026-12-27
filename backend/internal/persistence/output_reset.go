@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
+	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 )
 
@@ -59,7 +60,10 @@ type OutputSemanticsRefreshRequest struct {
 	Refresh                 func(context.Context) (map[string]string, error)
 }
 
-type OutputResetSession struct{ conn *sql.Conn }
+type OutputResetSession struct {
+	conn   *sql.Conn
+	pinned bun.Conn
+}
 
 type outputResetOutcomes struct {
 	RemovedCandidateOperationIDs []uuid.UUID     `json:"removed_candidate_operation_ids"`
@@ -626,10 +630,11 @@ func (session *OutputResetSession) recordOutputResetDirectory(ctx context.Contex
 func (session *OutputResetSession) commitReset(ctx context.Context, token uuid.UUID, expectedToolsRoot string, runtimeValues map[string]string) (OutputResetJournal, outputResetOutcomes, error) {
 	var journal OutputResetJournal
 	outcomes := outputResetOutcomes{RemovedCandidateOperationIDs: []uuid.UUID{}}
-	tx, err := session.conn.BeginTx(ctx, nil)
+	pinned, err := session.pinned.BeginTx(ctx, nil)
 	if err != nil {
 		return journal, outcomes, fmt.Errorf("begin output reset transaction: %w", err)
 	}
+	tx := pinned.Tx
 	rollback := func(err error) (OutputResetJournal, outputResetOutcomes, error) {
 		_ = tx.Rollback()
 		return journal, outcomes, err
@@ -640,7 +645,7 @@ func (session *OutputResetSession) commitReset(ctx context.Context, token uuid.U
 	if journal.State != "preparing" {
 		return rollback(fmt.Errorf("output reset journal is not preparing"))
 	}
-	if err := resetDomainState(ctx, tx, token, journal.OldRoot, journal.NewRoot, expectedToolsRoot, runtimeValues, &outcomes); err != nil {
+	if err := resetDomainState(ctx, pinned, token, journal.OldRoot, journal.NewRoot, expectedToolsRoot, runtimeValues, &outcomes); err != nil {
 		return rollback(err)
 	}
 	encoded, err := json.Marshal(outcomes)
@@ -659,7 +664,8 @@ func (session *OutputResetSession) commitReset(ctx context.Context, token uuid.U
 	return journal, outcomes, nil
 }
 
-func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot, newRoot, expectedToolsRoot string, runtimeValues map[string]string, outcomes *outputResetOutcomes) error {
+func resetDomainState(ctx context.Context, pinned bun.Tx, token uuid.UUID, oldRoot, newRoot, expectedToolsRoot string, runtimeValues map[string]string, outcomes *outputResetOutcomes) error {
+	tx := pinned.Tx
 	// Recheck blockers under the exclusive session gate, before taking domain locks.
 	if err := checkResetAllowed(ctx, tx, oldRoot, newRoot, expectedToolsRoot, runtimeValues); err != nil {
 		return fmt.Errorf("recheck output reset admission: %w", err)
@@ -683,6 +689,9 @@ func resetDomainState(ctx context.Context, tx *sql.Tx, token uuid.UUID, oldRoot,
 	var oldOutputEpoch uuid.UUID
 	if err := tx.QueryRowContext(ctx, `SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(&oldOutputEpoch); err != nil {
 		return fmt.Errorf("read current publication output epoch: %w", err)
+	}
+	if err := releaseQueuedLocalFirstSelections(ctx, pinned, oldOutputEpoch); err != nil {
+		return fmt.Errorf("release untouched Local selections: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `WITH removed AS (
 		DELETE FROM matching_local_recheck recheck

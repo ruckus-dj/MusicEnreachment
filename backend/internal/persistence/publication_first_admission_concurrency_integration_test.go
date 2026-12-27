@@ -101,10 +101,6 @@ func testPausedFirstAdmission(t *testing.T, scenario string) {
 		{`INSERT INTO operation(id,kind,state,stage,input_snapshot,finished_at) VALUES (?,'scan_source','succeeded','succeeded','{}'::jsonb,now())`, []any{scanID}},
 		{`INSERT INTO media_variant(source_sha256,size_bytes,sha256_calculated_at,sha256_algorithm) VALUES (?,?,now(),'SHA-256')`, []any{variantID, 42}},
 		{`INSERT INTO media_probe_result(source_sha256,id,size_bytes,analysis_policy_version,ffprobe_version,ffprobe_json,observed_tags,inspected_at,applied_operation_id,audio_stream_count) VALUES (?,?,42,1,'ffprobe 1','{"format":{"format_name":"flac"},"streams":[{"index":0,"codec_type":"audio","codec_name":"flac","channels":2}]}','{}'::jsonb,?,?,1)`, []any{variantID, probeID, now, scanID}},
-		{`INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id) VALUES (?,?, 'track.flac',42,?,1,'audio',?)`, []any{locationID, rootID, now, variantID}},
-		{`INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id) VALUES (?,?,?,?,?,'track.flac',42,?,?,?)`, []any{workID, locationID, rootID, rootPath, rootPath, now, scanID, locationID}},
-		{`INSERT INTO source_work_variant_identity(work_id,media_variant_id) VALUES (?,?)`, []any{workID, variantID}},
-		{`INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin) VALUES (?,'probe','succeeded',?,'executed')`, []any{workID, probeID}},
 		{`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method,metadata) VALUES (?,?,?,true,true,'manual','{}'::jsonb)`, []any{uuid.New(), trackID, variantID}},
 	}
 	for _, row := range seed {
@@ -112,6 +108,23 @@ func testPausedFirstAdmission(t *testing.T, scenario string) {
 			t.Fatal(err)
 		}
 	}
+	addCopy := func(location, work uuid.UUID, path string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `WITH location AS (
+			INSERT INTO source_location(id,source_root_id,relative_path,size_bytes,mtime,last_seen_scan_generation,probe_status,media_variant_id)
+			VALUES (?,?,?,42,?,1,'audio',?) RETURNING *
+		), work AS (
+			INSERT INTO source_analysis_work(id,location_id,source_root_id,configured_path,inventory_path,relative_path,size_bytes,mtime,origin_scan_operation_id,current_location_id)
+			SELECT ?,id,source_root_id,?,?,relative_path,size_bytes,mtime,?,id FROM location RETURNING id
+		), linked AS (
+			INSERT INTO source_work_variant_identity(work_id,media_variant_id) SELECT id,? FROM work
+		) INSERT INTO source_analysis_step(work_id,step,state,success_probe_result_id,success_reuse_origin)
+			SELECT id,'probe','succeeded',?,'executed' FROM work`, location, rootID, path, now, variantID,
+			work, rootPath, rootPath, scanID, variantID, probeID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addCopy(locationID, workID, "track.flac")
 	providerID, providerSourceID := uuid.New(), uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,'first-admission-concurrency')`, providerID); err != nil {
 		t.Fatal(err)
@@ -273,6 +286,93 @@ func testPausedFirstAdmission(t *testing.T, scenario string) {
 	var linked bool
 	if err := db.NewRaw(`SELECT EXISTS(SELECT FROM track_source WHERE id=? AND track_id=? AND media_variant_id=?)`, newAssociationID, trackID, newVariantID).Scan(ctx, &linked); err != nil || !linked {
 		t.Fatalf("concurrent association lost: %v", err)
+	}
+	if scenario != "commit" {
+		return
+	}
+	// A borrowing position explicitly confirms the same association through
+	// another copy. Only the original FIRST's selection marker is synthetic.
+	copyLocation, copyWork, borrower := uuid.New(), uuid.New(), uuid.New()
+	addCopy(copyLocation, copyWork, "copy.flac")
+	var selected uuid.UUID
+	var revision, lifecycle int64
+	var version string
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := trackSourceWrite(tx, `UPDATE track_source SET decision_method='automatic',decision_origin='local_fallback'
+			WHERE track_id=? AND selected`, trackID).Exec(ctx); err != nil {
+			return err
+		}
+		if err := advancePublicationSourceLifecycle(ctx, tx, []uuid.UUID{locationID}, []uuid.UUID{workID}); err != nil {
+			return err
+		}
+		return tx.NewRaw(`UPDATE track_publication_attempt a SET current_first_scope=jsonb_build_object(
+			'association_id',s.id,'local_selection',jsonb_build_object('track_revision',m.revision,
+				'source_version',s.xmin::text,'hold_id',h.hold_uuid,'owner_revision',o.revision))
+			FROM track_source s JOIN manual_track_revision m ON m.track_id=s.track_id
+			JOIN publication_source_hold h ON h.media_variant_id=s.media_variant_id
+			JOIN publication_source_lifecycle w ON w.identity_kind='work' AND w.identity_id=h.work_id
+			JOIN publication_owner_revision o ON o.position_id=?
+			WHERE a.operation_id=? AND h.operation_id=a.operation_id AND s.track_id=? AND s.selected
+			RETURNING s.id,m.revision,s.xmin::text,w.revision`, positionID, operationID, trackID).
+			Scan(ctx, &selected, &revision, &version, &lifecycle)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO release_track(id,release_id,track_id,recording_id,position)
+		SELECT ?,release_id,track_id,recording_id,2 FROM release_track WHERE id=?`, borrower, positionID); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := repo.ReadLibraryFirstPublicationContext(ctx, releaseID, borrower)
+	if err != nil || snapshot == nil {
+		t.Fatalf("read borrower: %v", err)
+	}
+	first.PositionID, first.CandidateGeneration = borrower, uuid.New()
+	first.SourceSelection = &FirstPublicationSourceSelection{AssociationID: selected, Associations: snapshot.SourceAssociations}
+	copySource := *first.Source
+	copySource.LocationID, copySource.WorkID, copySource.RelativePath, copySource.HoldUUID = copyLocation, copyWork, "copy.flac", uuid.New()
+	first.Source = &copySource
+	input.Audio.LocationID, input.Audio.WorkID, input.Audio.RelativePath = copyLocation, copyWork, "copy.flac"
+	input.SourceAuthorityMode = "manual"
+	first.FrozenInputs = mustJSON(input)
+	first.PrepareFirst = func(context.Context, FirstPublicationAdmissionSnapshot, PublicationAdmission) ([]PublicationNamespaceNode, error) {
+		return []PublicationNamespaceNode{{CanonicalKey: "copy.flac", RelativePath: "copy.flac", NodeKind: "file"}}, nil
+	}
+	for pass := range 2 {
+		manualID, err := repo.AdmitFirstPublicationFromPreview(ctx, first, &publicationAdmissionInserter{})
+		if err != nil {
+			t.Fatalf("manual FIRST pass %d: %v", pass, err)
+		}
+		var unchanged bool
+		if err := db.NewRaw(`SELECT s.selected AND s.xmin::text=? AND m.revision=? AND w.revision=?
+			AND a.current_first_scope#>>'{local_selection,source_version}'=s.xmin::text
+			FROM track_source s JOIN manual_track_revision m ON m.track_id=s.track_id
+			JOIN publication_source_lifecycle w ON w.identity_kind='work' AND w.identity_id=?
+			JOIN track_publication_attempt a ON a.operation_id=? WHERE s.id=?`,
+			version, revision, lifecycle+1, workID, operationID, selected).Scan(ctx, &unchanged); err != nil || !unchanged {
+			t.Fatalf("manual FIRST pass %d must retire only the original work witness once: %v", pass, err)
+		}
+		if pass == 0 {
+			if _, err := repo.AdmitFirstPublicationFromPreview(ctx, first, &publicationAdmissionInserter{}); !errors.Is(err, ErrPublicationAdmissionConflict) {
+				t.Fatalf("expected occupied borrowing slot: %v", err)
+			}
+			// Free just the borrowing slot and path. Keep the original proof
+			// so an identical successful command must recognize its consumption.
+			if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				attempt := TrackPublicationAttempt{OperationID: manualID, Epoch: epoch, PositionID: borrower, CandidateGeneration: first.CandidateGeneration}
+				if err := releasePublicationStartNamespace(ctx, tx, &attempt); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM publication_source_hold WHERE operation_id=?`, manualID); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `WITH released AS (
+					DELETE FROM track_publication_attempt WHERE operation_id=? RETURNING position_id
+				) `+advanceReleasedOwnersSQL, manualID)
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

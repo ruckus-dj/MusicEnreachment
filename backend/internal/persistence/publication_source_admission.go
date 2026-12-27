@@ -260,7 +260,11 @@ func insertPublicationSourceHold(ctx context.Context, tx bun.Tx, hold Publicatio
 		match += ` AND association.id=? AND association.compatible IS TRUE`
 		args = append(args, republish.Association.ID)
 	}
-	if err := advancePublicationSourceLifecycle(ctx, tx, []uuid.UUID{frozen.LocationID}, []uuid.UUID{frozen.WorkID}); err != nil {
+	if first := request.firstAdmission; first != nil && first.sourceSelection != nil && input.SourceAuthorityMode == "manual" {
+		if err := advanceManualFirstLifecycle(ctx, tx, hold.Epoch, first.sourceSelection.AssociationID, frozen); err != nil {
+			return err
+		}
+	} else if err := advancePublicationSourceLifecycle(ctx, tx, []uuid.UUID{frozen.LocationID}, []uuid.UUID{frozen.WorkID}); err != nil {
 		return err
 	}
 	var associationID uuid.UUID

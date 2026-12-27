@@ -49,10 +49,11 @@ func WithExclusiveOutputAdmissionSession(ctx context.Context, db *bun.DB, callba
 	if callback == nil {
 		return fmt.Errorf("output reset callback is required")
 	}
-	conn, err := db.DB.Conn(ctx)
+	pinned, err := db.Conn(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire output reset connection: %w", err)
 	}
+	conn := pinned.Conn
 	workLocked, outputLocked := false, false
 	defer func() {
 		if outputLocked {
@@ -91,5 +92,5 @@ func WithExclusiveOutputAdmissionSession(ctx context.Context, db *bun.DB, callba
 		return fmt.Errorf("acquire exclusive output admission gate: %w", err)
 	}
 	outputLocked = true
-	return callback(&OutputResetSession{conn: conn})
+	return callback(&OutputResetSession{conn: conn, pinned: pinned})
 }

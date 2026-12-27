@@ -17,6 +17,7 @@ import (
 // CurrentFirstPublicationScope retains the exact dispatch grant independently
 // of the album job's lifetime. Only the admitted position can be returned.
 type CurrentFirstPublicationScope struct {
+	LocalSelection    *localFirstSelection              `json:"local_selection,omitempty"`
 	Version           int                               `json:"version"`
 	Album             PublicationAutoAlbumRequest       `json:"album"`
 	ExplicitReleaseID uuid.UUID                         `json:"explicit_release_id,omitempty"`

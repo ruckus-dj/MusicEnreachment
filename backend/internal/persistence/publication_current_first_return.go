@@ -32,6 +32,11 @@ func returnCurrentFirstStartTx(ctx context.Context, tx bun.Tx, delivery *publica
 	hold *PublicationSourceHold, toolHold uuid.UUID, client RiverInserter, manualTakeover bool,
 ) error {
 	attempt := &delivery.Attempt
+	if !manualTakeover && hold != nil {
+		if err := releaseLocalFirstSelection(ctx, tx, attempt, hold); err != nil {
+			return err
+		}
+	}
 	if err := finishPublicationStart(ctx, tx, delivery, hold, toolHold, "failed", CurrentFirstPublicationReturnedStage,
 		"Current inputs changed before preparation. No publication was installed."); err != nil {
 		return err

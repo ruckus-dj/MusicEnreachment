@@ -411,6 +411,16 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	var sourceSelectionChanged bool
 	first := request.firstAdmission
 	currentAlbum := first != nil && first.automaticAlbumPosition != nil && first.automaticAlbumPosition.CurrentData
+	var localLayout *publicationAutoAlbumLocalLayout
+	var localSource *publicationAutoAlbumLocalSource
+	if currentAlbum && first.selectCurrentAlbumSource && input.SourceAuthorityMode == "automatic" {
+		localLayout, localSource = localFirstSelectionCandidate(first.automaticAlbum, request.PositionID, first.sourceSelection.AssociationID, *request.Source)
+	}
+	if localLayout != nil {
+		if err := lockLocalFirstSelection(ctx, tx, *request.Source, first.automaticAlbum.ApplyOperationID); err != nil {
+			return uuid.Nil, localFirstAdmissionError(err)
+		}
+	}
 	if request.validatedProviderTags {
 		if request.ExpectedReleaseID == uuid.Nil || request.ExpectedGeneration == nil || input.ProviderTags == nil {
 			return uuid.Nil, fmt.Errorf("admit provider tag publication: missing current identity: %w", ErrPublicationAdmissionConflict)
@@ -694,6 +704,13 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		attempt.CurrentFirstScope = &CurrentFirstPublicationScope{
 			Version: 1, Album: *hook.automaticAlbum, PositionID: request.PositionID,
 			AssociationID: hook.sourceSelection.AssociationID, Namespace: *hook.automaticAlbumPosition.Namespace,
+		}
+		if localLayout != nil {
+			selection, err := observeLocalFirstSelection(ctx, tx, attempt, *request.Source, ownerRevision+1, localLayout, localSource)
+			if err != nil {
+				return uuid.Nil, localFirstAdmissionError(err)
+			}
+			attempt.CurrentFirstScope.LocalSelection = selection
 		}
 	} else if hook != nil && hook.confirmedOutputRoot != "" {
 		if hook.sourceSelection == nil || hook.sourceSelection.AssociationID == uuid.Nil {
