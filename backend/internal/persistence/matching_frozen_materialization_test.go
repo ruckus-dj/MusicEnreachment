@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -136,12 +137,14 @@ func TestAcceptedProjectionToMaterializationRejectsInvalidIdentityAndMissingData
 			}
 		})
 	}
-	duplicateID := valid.ProviderTrackID
 	second := valid
 	second.Medium = 1
-	second.ProviderTrackID = duplicateID
-	if _, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{valid, second}); err == nil {
-		t.Fatal("same edge ID at different coordinates must be rejected")
+	partial, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{valid, second})
+	if !errors.Is(err, errInvalidFrozenMaterialization) || err.Error() != errInvalidFrozenMaterialization.Error()+": provider track ID has conflicting coordinates" {
+		t.Fatalf("unexpected error for conflicting second assignment: %v", err)
+	}
+	if !reflect.DeepEqual(partial, FrozenMaterialization{}) {
+		t.Fatalf("second assignment failed but returned a partial materialization: %+v", partial)
 	}
 	if _, err := acceptedProjectionToMaterialization(snapshot, "absent", nil); err == nil {
 		t.Fatal("missing selected release must be rejected")
@@ -154,6 +157,19 @@ func TestAcceptedProjectionToMaterializationRejectsInvalidIdentityAndMissingData
 	reused, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{valid, valid})
 	if err != nil || len(reused.Tracks) != 1 {
 		t.Fatalf("reusing the same accepted assignment should materialize once: %#v, %v", reused, err)
+	}
+
+	// A malformed array invalidates even a decodable prefix. Invalid credits
+	// on a successfully matched position must still fail materialization.
+	snapshot.Releases[0].Fields = json.RawMessage(`{"normalized_tracks":[
+		{"recording_provider_key":"recording-a","title":"partial"},{"position":"bad"}]}`)
+	got, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{valid})
+	if err != nil || len(got.Tracks) != 1 || got.Tracks[0].Title != "" {
+		t.Fatalf("malformed normalized array supplied a position: %+v, %v", got, err)
+	}
+	snapshot.Releases[0].Fields = json.RawMessage(`{"normalized_tracks":[{"recording_provider_key":"recording-a","artist-credit":42}]}`)
+	if _, err := acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{valid}); !errors.Is(err, errInvalidFrozenMaterialization) {
+		t.Fatalf("invalid position credits: %v", err)
 	}
 }
 
@@ -251,6 +267,24 @@ func TestAcceptedProjectionToMaterializationUsesNormalizedPositionData(t *testin
 	if len(track.Credits) != 1 || track.Credits[0].Name != "First artist" || track.CreditSource == nil ||
 		track.CreditSource.Field != "normalized_tracks" || track.CreditSource.Authority != 3 || !track.TrackCreditOverride {
 		t.Fatalf("embedded credits not recovered as position data: %+v", track)
+	}
+
+	// Rebuild the same release with different position data. EqualFold matches
+	// the Kelvin sign with K, and the first matching row owns the override.
+	snapshot.Releases[0].Fields = json.RawMessage(`{"normalized_tracks":[
+		{"recording_provider_key":"other","title":"wrong recording"},
+		{"recording_provider_key":"K","title":"first","artist-credit":[]},
+		{"recording_provider_key":"K","title":"later"},
+		{"medium":1,"recording_provider_key":"K","title":"second disc","artist-credit":null}]}`)
+	for i := range 2 {
+		row := &snapshot.Releases[0].Tracks[i]
+		row.Medium, row.Position, row.RecordingProviderKey = i, 0, "K"
+		assignments[i].Medium, assignments[i].Position, assignments[i].RecordingKey = i, 0, "K"
+	}
+	got, err = acceptedProjectionToMaterialization(snapshot, "release-a", []FrozenTrackAssignment{assignments[1], assignments[0]})
+	if err != nil || len(got.Tracks) != 2 || got.Tracks[0].Title != "second disc" || got.Tracks[0].TrackCreditOverride ||
+		got.Tracks[1].Title != "first" || !got.Tracks[1].TrackCreditOverride {
+		t.Fatalf("position order or first matching override changed: %+v, %v", got.Tracks, err)
 	}
 }
 

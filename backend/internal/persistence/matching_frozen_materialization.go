@@ -153,6 +153,7 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		trackByCoordinate[key] = track
 	}
 	seenIDs := make(map[uuid.UUID]string, len(assignments))
+	var normalized frozenTrackIndex
 	for _, assignment := range assignments {
 		if assignment.ProviderTrackID == uuid.Nil || assignment.ProviderReleaseID == uuid.Nil || assignment.Medium < 0 || assignment.Position < 0 || !strings.EqualFold(assignment.ReleaseKey, selected.ProviderKey) || assignment.ProviderReleaseID != selected.ID {
 			return FrozenMaterialization{}, fmt.Errorf("%w: foreign or missing track assignment", errInvalidFrozenMaterialization)
@@ -183,7 +184,10 @@ func acceptedProjectionToMaterialization(snapshot ProviderMatchingSnapshot, sele
 		if err != nil {
 			return FrozenMaterialization{}, fmt.Errorf("%w: decode recording fields: %v", errInvalidFrozenMaterialization, err)
 		}
-		normalizedTrack, normalizedPresent := acceptedNormalizedTrackRecord(releaseFields["normalized_tracks"], track.Medium, track.Position, assignment.RecordingKey)
+		if normalized.byPosition == nil {
+			normalized = indexFrozenTracks(releaseFields["normalized_tracks"])
+		}
+		normalizedTrack, normalizedPresent := normalized.lookup(track.Medium, track.Position, assignment.RecordingKey)
 		recordingEntity, _ := findProjectionEntity(snapshot.ProjectionEntities, "recording", assignment.RecordingKey)
 		storedRecording := recordingEntity != nil && storedRecordingMarker(recordingEntity.FieldEvidence)
 		if !storedRecording {
@@ -389,26 +393,52 @@ func applyFrozenArtistName(entities []MatchingProjectionEntity, credit *FrozenAr
 }
 
 type frozenNormalizedTrackRecord struct {
-	Title        string
-	ArtistCredit *json.RawMessage
-	Recording    json.RawMessage
+	Medium               int              `json:"medium"`
+	Position             int              `json:"position"`
+	RecordingProviderKey string           `json:"recording_provider_key"`
+	Title                string           `json:"title"`
+	ArtistCredit         *json.RawMessage `json:"artist-credit"`
+	Recording            json.RawMessage  `json:"recording"`
+}
+
+func decodeFrozenTracks(raw json.RawMessage) []frozenNormalizedTrackRecord {
+	var tracks []frozenNormalizedTrackRecord
+	if json.Unmarshal(raw, &tracks) != nil {
+		return nil
+	}
+	return tracks
+}
+
+type frozenTrackIndex struct {
+	tracks     []frozenNormalizedTrackRecord
+	byPosition map[[2]int][]int
+}
+
+func indexFrozenTracks(raw json.RawMessage) frozenTrackIndex {
+	tracks := decodeFrozenTracks(raw)
+	byPosition := make(map[[2]int][]int, len(tracks))
+	// Keep source order so the first matching recording wins at a duplicated coordinate.
+	for i, track := range tracks {
+		key := [2]int{track.Medium, track.Position}
+		byPosition[key] = append(byPosition[key], i)
+	}
+	return frozenTrackIndex{tracks: tracks, byPosition: byPosition}
+}
+
+func (index frozenTrackIndex) lookup(medium, position int, recordingKey string) (frozenNormalizedTrackRecord, bool) {
+	for _, i := range index.byPosition[[2]int{medium, position}] {
+		track := index.tracks[i]
+		if strings.EqualFold(track.RecordingProviderKey, recordingKey) {
+			return track, true
+		}
+	}
+	return frozenNormalizedTrackRecord{}, false
 }
 
 func acceptedNormalizedTrackRecord(raw json.RawMessage, medium, position int, recordingKey string) (frozenNormalizedTrackRecord, bool) {
-	var tracks []struct {
-		Medium               int              `json:"medium"`
-		Position             int              `json:"position"`
-		RecordingProviderKey string           `json:"recording_provider_key"`
-		Title                string           `json:"title"`
-		ArtistCredit         *json.RawMessage `json:"artist-credit"`
-		Recording            json.RawMessage  `json:"recording"`
-	}
-	if json.Unmarshal(raw, &tracks) != nil {
-		return frozenNormalizedTrackRecord{}, false
-	}
-	for _, track := range tracks {
+	for _, track := range decodeFrozenTracks(raw) {
 		if track.Medium == medium && track.Position == position && strings.EqualFold(track.RecordingProviderKey, recordingKey) {
-			return frozenNormalizedTrackRecord{Title: track.Title, ArtistCredit: track.ArtistCredit, Recording: track.Recording}, true
+			return track, true
 		}
 	}
 	return frozenNormalizedTrackRecord{}, false
