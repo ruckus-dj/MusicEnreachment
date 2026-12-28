@@ -388,20 +388,24 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		}
 
 		target.Published = true
-		repo := &localContinuationRepository{target: target, applyErr: persistence.ErrMatchingAlbumReview}
 		input.MusicBrainz.Evidence = []persistence.MatchingProviderLayoutEvidence{{ProviderSourceID: uuid.New()}}
-		service := NewMatchingLocalRecheckService(repo, nil)
-		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil {
-			t.Fatal(err)
-		}
-		if repo.applied == nil || repo.candidate == nil || *repo.candidate.ProviderReleaseID != split.ID ||
-			!slices.Equal(repo.candidate.Assignments, result.MusicBrainz.Assignments) {
-			t.Fatalf("lost partial review candidate: %+v", repo.candidate)
-		}
-		addEdition("tied-partial", "One", "Two")
-		repo.applied, repo.retained, repo.candidate = nil, false, nil
-		if err := service.settle(t.Context(), &repo.target, input.MusicBrainz); err != nil || repo.applied == nil || !repo.retained || repo.candidate != nil {
-			t.Fatalf("tied partial recovery must retain without a review binding: %+v, %v", repo.candidate, err)
+		for _, tied := range []bool{false, true} {
+			if tied {
+				addEdition("tied-partial", "One", "Two")
+				ranked, err := RecheckMatchingLayout(t.Context(), input)
+				if err != nil || !ranked.MusicBrainz.Decision.tied {
+					t.Fatalf("expected tied partial editions: %+v, %v", ranked, err)
+				}
+			}
+			repo := &localContinuationRepository{target: target, applyErr: persistence.ErrMatchingAlbumReview}
+			if err := NewMatchingLocalRecheckService(repo, nil).settle(t.Context(), &repo.target, input.MusicBrainz); err != nil {
+				t.Fatal(err)
+			}
+			if repo.applied == nil || !repo.retained || repo.postponed || repo.candidate == nil ||
+				repo.candidate.ProviderReleaseID == nil || *repo.candidate.ProviderReleaseID != split.ID ||
+				!slices.Equal(repo.candidate.Assignments, result.MusicBrainz.Assignments) {
+				t.Fatalf("lost partial winner or its pairs (tied=%t): %+v", tied, repo.candidate)
+			}
 		}
 	})
 }

@@ -344,9 +344,7 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		err = service.apply(ctx, *target, retrieval.Evidence, decision)
 		if errors.Is(err, persistence.ErrMatchingAlbumReview) {
 			review := *target
-			if !result.MusicBrainz.Decision.tied {
-				review.ReviewCandidate = &decision
-			}
+			review.ReviewCandidate = &decision
 			reason := "replacement_blocked"
 			if len(decision.Assignments) < len(target.Assignments) {
 				reason = "assignment_unconfirmed"

@@ -1765,6 +1765,9 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 		if err := apply(decision); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			return fmt.Errorf("stale plan after third CURRENT: %v", err)
 		}
+		if err := repo.probePartialReview(ctx, target, evidence, decision); err != nil {
+			return err
+		}
 		// Restore coverage and isolate a manual choice made after preflight.
 		var revision uuid.UUID
 		if err := repo.db.NewRaw(`WITH restored AS (
@@ -1916,6 +1919,96 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 		return err
 	}
 	return repo.applyErr
+}
+
+// A tie is resolved before persistence. Exercise the winner's two real SQL
+// bindings while all three CURRENTs exist. Abort at the final DELETE so the
+// original delivery can still exercise the manual fence and successful move.
+func (repo *generationRaceRecheckRepository) probePartialReview(ctx context.Context, target persistence.MatchingLocalRecheckTarget,
+	evidence []persistence.MatchingProviderLayoutEvidence, winner persistence.MatchingLayoutDecision,
+) error {
+	review, err := repo.ReadDueMatchingLocalRecheck(ctx, target.ID)
+	if err != nil || review == nil || !review.Published || winner.ProviderReleaseID == nil || len(winner.Assignments) != 2 || len(evidence) == 0 {
+		return fmt.Errorf("read three CURRENTs for partial review: %v", err)
+	}
+	review.HandoffID, review.ReviewCandidate = target.HandoffID, &winner
+	provider := evidence[len(evidence)-1].ProviderID
+	// The fixture seeds CURRENT directly, skipping FIRST's album selection.
+	edition := uuid.New()
+	if _, err := repo.db.ExecContext(ctx, `INSERT INTO metadata_edition(decision_id,release_id,provider_id,provider_release_id,pinned,admitted)
+		SELECT ?,local_release_id,provider_id,provider_release_id,false,true FROM provider_local_release
+		WHERE provider_release_id=? ON CONFLICT DO NOTHING`, edition, review.Local.ID); err != nil {
+		return err
+	}
+	const state = `SELECT jsonb_build_object(
+		'current',(SELECT sha256(convert_to(jsonb_agg(p ORDER BY position_id)::text,'UTF8')) FROM track_publication p),
+		'sources',(SELECT sha256(convert_to(jsonb_agg(s ORDER BY id)::text,'UTF8')) FROM track_source s),
+		'edition',(SELECT jsonb_agg(e ORDER BY decision_id) FROM metadata_edition e),
+		'local',(SELECT jsonb_agg(b ORDER BY local_track_id) FROM provider_local_track b JOIN provider c ON c.id=b.provider_id WHERE c.code='local'),
+		'work',(SELECT count(*) FROM matching_local_recheck_publication),
+		'attempts',(SELECT count(*) FROM track_publication_attempt),
+		'tracks',jsonb_agg(links ORDER BY provider_track_id))::text FROM (`
+	const end = `) links HAVING count(*)=2 AND count(DISTINCT local_track_id)=2
+		AND (SELECT count(*) FROM track_publication p JOIN release_track r ON r.id=p.position_id
+			JOIN track_source s ON s.track_id=r.track_id AND s.media_variant_id=p.source_sha256)=3`
+	if _, err := repo.db.ExecContext(ctx, `CREATE FUNCTION inspect_partial_review() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF NOT EXISTS (SELECT FROM provider_local_release b JOIN local_release a ON a.id=b.local_release_id
+				WHERE b.local_release_id=(OLD.incumbent_snapshot->>'local_release_id')::uuid
+				AND b.provider_id=? AND b.provider_release_id=? AND b.method='automatic'
+				AND a.matching_review#>>'{proposal,provider_release_id}'=b.provider_release_id::text) THEN
+				RAISE EXCEPTION 'missing review winner';
+			END IF;
+			RAISE EXCEPTION 'inspect partial review' USING DETAIL = COALESCE((`+state+`
+				SELECT provider_track_id,local_track_id,method,decision_origin FROM provider_local_track WHERE provider_id=?`+end+`),'unexpected pair or source count');
+		END $$`, provider, *winner.ProviderReleaseID, provider); err != nil {
+		return err
+	}
+	if _, err := repo.db.ExecContext(ctx, `CREATE TRIGGER inspect_partial_review BEFORE DELETE ON matching_local_recheck
+		FOR EACH ROW EXECUTE FUNCTION inspect_partial_review()`); err != nil {
+		return err
+	}
+	first, second := winner.Assignments[0], winner.Assignments[1]
+	for _, occupied := range []string{"", "manual", "automatic"} {
+		if occupied != "" {
+			if _, err := repo.db.ExecContext(ctx, testpostgres.BindingSQL("track",
+				`SELECT ?::uuid,?::uuid,track_id,?,CASE WHEN ?='automatic' THEN 'matching' END FROM release_track WHERE id=?`),
+				provider, first.ProviderTrackID, occupied, occupied, repo.unpublished); err != nil {
+				return err
+			}
+		}
+		var want string
+		if err := repo.db.NewRaw(state+`
+			SELECT pair.provider_track_id,r.track_id AS local_track_id,COALESCE(pair.taken,'automatic') AS method,
+				CASE WHEN pair.taken IS NULL THEN 'local_fallback' WHEN pair.taken='automatic' THEN 'matching' END AS decision_origin
+			FROM (VALUES (?::uuid,?::text,NULLIF(?,'')),(?::uuid,?::text,NULL)) pair(provider_track_id,sha,taken)
+			JOIN track_publication p ON encode(p.source_sha256,'hex')=pair.sha
+			JOIN release_track r ON r.id=CASE WHEN pair.taken IS NOT NULL THEN ?::uuid ELSE p.position_id END`+end,
+			first.ProviderTrackID, first.FileMemberID.String(), occupied, second.ProviderTrackID, second.FileMemberID.String(), repo.unpublished).Scan(ctx, &want); err != nil {
+			return err
+		}
+		err := repo.RetainMatchingLocalAssignment(ctx, *review, evidence, "assignment_unconfirmed")
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Message != "inspect partial review" {
+			return fmt.Errorf("partial review did not reach rollback (occupied=%q): %v", occupied, err)
+		}
+		if pg.Detail != want {
+			return fmt.Errorf("partial review changed CURRENT, sources or winner bindings (occupied=%q): got %s, want %s", occupied, pg.Detail, want)
+		}
+		if occupied != "" {
+			if _, err := repo.db.ExecContext(ctx, `DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=? AND method=?`,
+				provider, first.ProviderTrackID, occupied); err != nil {
+				return err
+			}
+		}
+	}
+	for _, query := range []string{"DROP TRIGGER inspect_partial_review ON matching_local_recheck", "DROP FUNCTION inspect_partial_review()"} {
+		if _, err := repo.db.ExecContext(ctx, query); err != nil {
+			return err
+		}
+	}
+	_, err = repo.db.ExecContext(ctx, `DELETE FROM metadata_edition WHERE decision_id=?`, edition)
+	return err
 }
 
 func (repo *generationRaceRecheckRepository) snapshot(ctx context.Context) (string, error) {
