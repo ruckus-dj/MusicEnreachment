@@ -82,13 +82,18 @@ const publishedSearchFrom = `
 	) pub ON pub.first_at IS NOT NULL
 	`
 
-const missingPublishedEdition = `WHERE d.position_id IS NULL AND COALESCE(policy.enabled,true)
-	AND NOT EXISTS (SELECT FROM provider_local_release b
+const publishedSearchScope = `WHERE d.position_id IS NULL AND COALESCE(policy.enabled,true)`
+
+const noPublishedBinding = `NOT EXISTS (SELECT FROM provider_local_release b
 		WHERE b.local_release_id=d.release_id AND b.provider_id=p.id)`
 
-const publishedSearchEligible = missingPublishedEdition + `
-	AND NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
+const noManualPublishedBinding = `NOT EXISTS (SELECT FROM provider_local_release link
+		WHERE link.local_release_id=d.release_id AND link.provider_id=p.id AND link.method='manual')`
+
+const publishedArtistLinked = `EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
 		WHERE a.release_id=d.release_id AND b.provider_id=p.id)`
+
+const publishedSearchEligible = publishedSearchScope + ` AND ` + noPublishedBinding + ` AND NOT ` + publishedArtistLinked
 
 const publishedSearchDue = publishedSearchEligible + `
 	AND COALESCE(s.last_success_at,s.first_seen_at)
@@ -115,9 +120,9 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		// Freeze the first observation even when nothing is due yet. A later
 		// rewrite may update validated_at but cannot restart this clock.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule(release_id,code,first_seen_at)
-			SELECT d.release_id,p.code,pub.first_at`+publishedSearchFrom+missingPublishedEdition+`
-			AND (p.code='local' OR NOT EXISTS (SELECT FROM release_artist a JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
-				WHERE a.release_id=d.release_id AND b.provider_id=p.id))
+			SELECT d.release_id,p.code,pub.first_at`+publishedSearchFrom+publishedSearchScope+`
+			AND ((`+noPublishedBinding+` AND NOT `+publishedArtistLinked+`)
+				OR (p.code='local' AND `+publishedSecondaryOrMissing+` AND `+noManualPublishedBinding+` AND `+publishedArtistLinked+`))
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule s WHERE s.release_id=d.release_id AND s.code=p.code)
 			ORDER BY pub.first_at,d.release_id LIMIT 32 ON CONFLICT (release_id,code) DO NOTHING`, code); err != nil {
 			return err
@@ -134,7 +139,7 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 					AND NOT `+missingPublishedRecordingsSQL+`)))) pairs ON true
 			CROSS JOIN LATERAL (SELECT p.code='local' AND COALESCE(policy.enabled,true) AND
 				(s.pending_local_editions<>'{}'::jsonb OR EXISTS (
-					SELECT 1`+publishedLocalArtistsFrom+missingArtistEdition+`
+					SELECT 1`+publishedLocalArtistsFrom+` AND `+noManualPublishedBinding+`
 					AND d.release_id=s.release_id AND NOT (b.provider_artist_id::text=ANY(s.reviewed_artist_keys))
 				)) AS due) changes
 			WHERE s.release_id IS NOT NULL AND s.code=? AND (

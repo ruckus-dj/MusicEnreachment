@@ -13,7 +13,8 @@ import (
 
 type secondaryWitness struct {
 	PublishedAlbum
-	change secondaryReplacement
+	change        secondaryReplacement
+	initialArtist bool
 }
 
 // A delta is the entire unacknowledged set from one accepted list revision.
@@ -148,6 +149,13 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 		}
 		if !slices.Equal(current, delta.incumbentInputs) {
 			return ErrIncomingMatchConflict
+		}
+		for _, album := range current {
+			if delta.secondary[album.ReleaseID].initialArtist {
+				if err := rememberArtist(ctx, tx, source, album.ReleaseID, delta.ListMBID); err != nil {
+					return err
+				}
+			}
 		}
 		table, key := delta.tableAndKey()
 		return writeCurrentMatchingRow(ctx, tx, "acknowledge edition delta",

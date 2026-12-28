@@ -11,6 +11,9 @@ import (
 	"github.com/uptrace/bun"
 )
 
+const publishedSecondaryOrMissing = `NOT EXISTS (SELECT FROM provider_local_release live WHERE live.local_release_id=d.release_id
+		AND live.provider_id=p.id AND live.provider_release_id=d.provider_release_id)`
+
 // Only real album credits and bindings qualify. A search hit or a partially
 // matched incoming group is not an artist relationship.
 const publishedArtistFrom = `
@@ -19,15 +22,10 @@ const publishedArtistFrom = `
 	JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
 	JOIN provider p ON p.id=b.provider_id
 	WHERE d.position_id IS NULL
-	AND NOT EXISTS (SELECT FROM provider_local_release live WHERE live.local_release_id=d.release_id
-		AND live.provider_id=p.id AND live.provider_release_id=d.provider_release_id)
+	AND ` + publishedSecondaryOrMissing + `
 	AND EXISTS (SELECT FROM release_track r JOIN track_publication t ON t.position_id=r.id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
 		WHERE r.release_id=d.release_id)`
-
-const missingArtistEdition = `
-	AND NOT EXISTS (SELECT FROM provider_local_release link
-		WHERE link.local_release_id=d.release_id AND link.provider_id=p.id)`
 
 const publishedArtistTargetsSQL = `SELECT DISTINCT d.release_id,b.binding_provider_key AS artist_mbid,p.id AS provider_id` +
 	publishedArtistFrom + ` AND p.code='musicbrainz'
@@ -103,6 +101,7 @@ func resetPublishedArtist(ctx context.Context, tx bun.Tx, provider, artist, loca
 type publishedLocalBatch struct {
 	Pending, Reviewed, Artists, Bindings string
 	Incumbent                            uuid.UUID
+	Manual                               bool
 	IDs                                  []uuid.UUID `bun:"ids,type:jsonb"`
 }
 
@@ -117,23 +116,24 @@ func readPublishedLocalBatch(ctx context.Context, tx bun.Tx, args PublishedSearc
 	}
 	err := tx.NewRaw(`WITH work AS (
 		SELECT pending_local_editions AS pending,reviewed_artist_keys AS reviewed,
-			(SELECT provider_release_id FROM provider_local_release link
-				WHERE link.local_release_id=s.release_id AND link.provider_id=?) AS incumbent
-		FROM catalog_search_schedule s WHERE release_id=? AND code='local' AND delivery_id=? AND retry_after>?
+			link.provider_release_id AS incumbent,COALESCE(link.method='manual',false) AS manual
+		FROM catalog_search_schedule s LEFT JOIN provider_local_release link
+			ON link.local_release_id=s.release_id AND link.provider_id=?
+		WHERE s.release_id=? AND code='local' AND delivery_id=? AND retry_after>?
 		AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
 	), artists AS (
 		SELECT b.provider_artist_id AS id,b.local_artist_id,b.created_at`+publishedLocalArtistsFrom+`
 		AND d.release_id=?`+guard+`
 	), candidates AS (
 		SELECT c.release_id FROM artists a JOIN provider_release_artist_credit c ON c.artist_id=a.id
-		CROSS JOIN work w WHERE w.incumbent IS NULL AND c.provider_id=? AND c.present AND NOT (a.id::text=ANY(w.reviewed))
+		CROSS JOIN work w WHERE c.provider_id=? AND c.present AND NOT w.manual AND NOT (a.id::text=ANY(w.reviewed))
 		UNION
 		SELECT c.release_id FROM work w CROSS JOIN LATERAL jsonb_object_keys(w.pending) k(id)
 		JOIN provider_release_artist_credit c ON c.release_id=k.id::uuid
 		JOIN artists a ON a.id=c.artist_id WHERE c.provider_id=? AND c.present
 	)
-	SELECT incumbent,pending::text AS pending,reviewed::text AS reviewed,
-		ARRAY(SELECT DISTINCT id::text FROM artists ORDER BY 1)::text AS artists,
+	SELECT incumbent,manual,pending::text AS pending,reviewed::text AS reviewed,
+		CASE WHEN manual THEN reviewed ELSE ARRAY(SELECT DISTINCT id::text FROM artists ORDER BY 1) END::text AS artists,
 		(SELECT COALESCE(jsonb_agg(jsonb_build_array(id,local_artist_id,created_at) ORDER BY id,local_artist_id),'[]') FROM artists)::text AS bindings,
 		to_jsonb(ARRAY(SELECT release_id FROM candidates c WHERE NOT EXISTS (
 			SELECT FROM provider_local_release b WHERE b.provider_id=? AND b.provider_release_id=c.release_id
@@ -227,7 +227,7 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 		if err != nil {
 			return err
 		}
-		if current.Pending != batch.Pending || current.Reviewed != batch.Reviewed ||
+		if current.Pending != batch.Pending || current.Reviewed != batch.Reviewed || current.Manual != batch.Manual ||
 			current.Bindings != batch.Bindings || current.Incumbent != batch.Incumbent || !slices.Equal(batch.IDs, current.IDs) {
 			return ErrIncomingMatchConflict
 		}

@@ -35,9 +35,11 @@ func TestComparePublishedEditions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", step, err)
 		}
-		local, err := scorePublishedChanges(t.Context(), "local", input)
-		if err != nil || local.Target != id || !slices.Equal(local.Pairs, got) {
-			t.Fatalf("%s: Local secondary ranking = %+v, %v", step, local, err)
+		for _, code := range []string{"local", "musicbrainz"} {
+			result, err := scorePublishedChanges(t.Context(), code, input)
+			if err != nil || result.Target != id || !slices.Equal(result.Pairs, got) {
+				t.Fatalf("%s: %s secondary ranking = %+v, %v", step, code, result, err)
+			}
 		}
 		if id != want || len(got) != len(assignments) {
 			t.Fatalf("%s: got %s %v, want %s %v", step, id, got, want, assignments)

@@ -137,7 +137,30 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 			if err := delta.lockPending(ctx, tx, source, identity); err != nil {
 				return err
 			}
-			album, err := readPublishedAlbum(ctx, tx, current, source, identity, delta)
+			// A late artist binding needs the entire discography in this
+			// comparison. The original pending set remains the ACK fence.
+			comparison := delta
+			var initial bool
+			if current.Secondary && delta.Kind == "artist" {
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1`+artistReviewFrom+`
+					AND target.release_id=? AND target.artist_mbid=? AND NOT `+reviewedArtistSQL+`)`,
+					source, identity, releaseID, delta.ListMBID).Scan(ctx, &initial); err != nil {
+					return err
+				}
+				if initial {
+					scope := AutomaticFallbackProviderSource{ID: source, ConfigurationIdentity: identity}
+					keys, err := initialArtistKeys(ctx, tx, scope, delta)
+					if err == ErrMatchingRecordingCardsUnavailable {
+						waiting = true
+						return nil
+					}
+					if err != nil {
+						return err
+					}
+					comparison.Keys = keys
+				}
+			}
+			album, err := readPublishedAlbum(ctx, tx, current, source, identity, comparison)
 			if err == ErrMatchingRecordingCardsUnavailable {
 				// Commit enrichment intents, but keep the list pending.
 				waiting = true
@@ -190,7 +213,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 				}
 				album.CurrentKey = committed.CurrentKey
 				album.Snapshot = ProviderMatchingSnapshot{CanonicalDependencies: album.Snapshot.CanonicalDependencies}
-				secondary[releaseID] = secondaryWitness{PublishedAlbum: album, change: change}
+				secondary[releaseID] = secondaryWitness{PublishedAlbum: album, change: change, initialArtist: initial}
 				return nil
 			}
 			destinations := publishedDestinations{albums: []uuid.UUID{releaseID}, editions: []uuid.UUID{target}}

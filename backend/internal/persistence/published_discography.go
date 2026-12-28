@@ -11,12 +11,15 @@ import (
 	"github.com/uptrace/bun"
 )
 
-const artistReviewFrom = ` FROM (` + publishedArtistTargetsSQL + missingArtistEdition + `) target
+const artistReviewFrom = ` FROM (` + publishedArtistTargetsSQL + `) target
 	JOIN provider_artist_discography list ON list.provider_id=target.provider_id
 		AND list.artist_mbid::text=target.artist_mbid
+	LEFT JOIN provider_local_release incumbent ON incumbent.local_release_id=target.release_id
+		AND incumbent.provider_id=target.provider_id
 	LEFT JOIN catalog_search_schedule schedule ON schedule.code='musicbrainz'
 		AND schedule.release_id=target.release_id
 	WHERE list.provider_source_id=? AND list.configuration_identity=?
+	AND (incumbent.provider_release_id IS NULL OR incumbent.method='automatic')
 	AND list.content_revision>0 AND list.last_verified_at IS NOT NULL`
 
 const reviewedArtistSQL = `COALESCE(schedule.source_id=list.provider_source_id
@@ -26,19 +29,20 @@ const reviewedArtistSQL = `COALESCE(schedule.source_id=list.provider_source_id
 // The first comparison belongs to the album/artist pair, not the list. An
 // artist binding can appear long after another album populated the cache.
 func (repository *ProviderCacheRepository) ReviewInitialArtist(ctx context.Context, source AutomaticFallbackProviderSource, now time.Time, score PublishedChangeScorer) error {
-	var album uuid.UUID
+	var target artistTarget
 	var delta MusicBrainzEditionDelta
-	err := repository.db.NewRaw(`SELECT target.release_id,target.artist_mbid,list.content_revision`+artistReviewFrom+`
+	err := repository.db.NewRaw(`SELECT target.release_id,target.artist_mbid,list.content_revision,
+		COALESCE(incumbent.binding_provider_key,'')`+artistReviewFrom+`
 		AND list.pending_release_mbids='[]' AND NOT `+reviewedArtistSQL+`
 		ORDER BY hashtextextended(target.release_id::text || target.artist_mbid, ?) LIMIT 1`,
-		source.ID, source.ConfigurationIdentity, now.Unix()/60).Scan(ctx, &album, &delta.ListMBID, &delta.Revision)
+		source.ID, source.ConfigurationIdentity, now.Unix()/60).Scan(ctx, &target.ReleaseID, &delta.ListMBID, &delta.Revision, &target.CurrentKey)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	_, err = repository.reviewArtistAlbum(ctx, source, artistTarget{ReleaseID: album}, delta, score)
+	_, err = repository.reviewArtistAlbum(ctx, source, target, delta, score)
 	if PublishedEditionPending(err) {
 		return nil
 	}
@@ -82,8 +86,9 @@ func initialArtistKeys(ctx context.Context, tx bun.Tx, source AutomaticFallbackP
 }
 
 type artistTarget struct {
-	ReleaseID uuid.UUID
-	Reviewed  bool
+	ReleaseID  uuid.UUID
+	Reviewed   bool
+	CurrentKey string
 }
 
 // Positive bindings are durable per album. A negative decision remains
@@ -110,14 +115,12 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 			var ok bool
 			err := tx.NewRaw(`SELECT EXISTS (SELECT 1`+artistReviewFrom+`
 				AND target.release_id=? AND target.artist_mbid=? AND list.content_revision=?
+				AND COALESCE(incumbent.binding_provider_key,'')=?
 				AND `+reviewedArtistSQL+`=? AND (list.pending_release_mbids='[]')=?)`,
-				source.ID, source.ConfigurationIdentity, id, delta.ListMBID, delta.Revision, target.Reviewed, len(delta.Keys) == 0).Scan(ctx, &ok)
+				source.ID, source.ConfigurationIdentity, id, delta.ListMBID, delta.Revision, target.CurrentKey, target.Reviewed, len(delta.Keys) == 0).Scan(ctx, &ok)
 			if err == nil && !ok {
 				return ErrIncomingMatchConflict
 			}
-			return err
-		}
-		if err := eligible(); err != nil {
 			return err
 		}
 		keys := delta.Keys
@@ -129,6 +132,22 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 		}
 		if !target.Reviewed {
 			keys, err = initialArtistKeys(ctx, tx, source, delta)
+		}
+		// A competing review can commit its mark while we wait for the list.
+		// Read eligibility in a fresh statement after acquiring the row lock.
+		if err != nil && err != ErrMatchingRecordingCardsUnavailable {
+			return err
+		}
+		if eligibilityErr := eligible(); eligibilityErr != nil {
+			return eligibilityErr
+		}
+		if target.CurrentKey != "" && len(keys) != 0 {
+			keys = append(keys, target.CurrentKey)
+			slices.Sort(keys)
+			keys = slices.Compact(keys)
+			if len(keys) == 1 {
+				keys = nil
+			}
 		}
 		if err == nil && len(keys) != 0 {
 			err = ensurePublishedRecordings(ctx, tx, source.ID, source.ConfigurationIdentity, keys)
@@ -145,6 +164,7 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 			return err
 		}
 		var result PublishedSearchResult
+		album.CurrentKey = target.CurrentKey
 		if len(keys) > 0 {
 			album.Snapshot, err = readCanonicalMatchingProjection(ctx, tx, source.Endpoint, source.ConfigurationIdentity, keys, nil, true, false)
 			if err != nil {
@@ -161,7 +181,17 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 				return err
 			}
 		}
-		if err := lockPublishedDestination(ctx, tx, id, source.ProviderID, result.Target); err != nil {
+		var change secondaryReplacement
+		if target.CurrentKey != "" && len(keys) != 0 {
+			change, err = result.replacement(album)
+			if err != nil {
+				return err
+			}
+			err = change.lock(ctx, tx, id, source.ProviderID)
+		} else {
+			err = lockPublishedDestination(ctx, tx, id, source.ProviderID, result.Target)
+		}
+		if err != nil {
 			return err
 		}
 		if err := eligible(); err != nil {
@@ -169,6 +199,12 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 		}
 		if err := validatePublishedInputs(ctx, tx, id, album); err != nil {
 			return err
+		}
+		if target.CurrentKey != "" {
+			if err := change.apply(ctx, tx, args, source.ProviderID, album.Snapshot); err != nil {
+				return err
+			}
+			return rememberArtist(ctx, tx, source, id, delta.ListMBID)
 		}
 		tracks, err := result.bindingTargets(album)
 		if err != nil {
@@ -181,7 +217,10 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 				return err
 			}
 			if owner == uuid.Nil || owner == id {
-				return insertPublishedBindings(ctx, tx, args, source.ProviderID, result.Target, tracks)
+				if err := insertPublishedBindings(ctx, tx, args, source.ProviderID, result.Target, tracks); err != nil || target.Reviewed {
+					return err
+				}
+				return rememberArtist(ctx, tx, source, id, delta.ListMBID)
 			}
 			occupied = result.Target
 		}
@@ -216,7 +255,9 @@ func rememberArtist(ctx context.Context, tx bun.Tx, source AutomaticFallbackProv
 		SELECT target.release_id,'musicbrainz',?,?,ARRAY[?]::text[],(`+firstPublishedAtSQL+`)
 		FROM (SELECT ?::uuid AS release_id) target WHERE true
 		ON CONFLICT (release_id,code) DO UPDATE SET source_id=excluded.source_id,
-		configuration_identity=excluded.configuration_identity,delivery_id=NULL,retry_after=NULL,
+		configuration_identity=excluded.configuration_identity,
+		delivery_id=CASE WHEN s.edition_reserved THEN s.delivery_id END,
+		retry_after=CASE WHEN s.edition_reserved THEN s.retry_after END,
 		reviewed_artist_keys=CASE WHEN s.source_id=excluded.source_id AND s.configuration_identity=excluded.configuration_identity
 			THEN array_append(array_remove(s.reviewed_artist_keys,?::text),?::text)
 			ELSE excluded.reviewed_artist_keys END`, source.ID, source.ConfigurationIdentity, mbid, id, mbid, mbid)
@@ -226,6 +267,7 @@ func rememberArtist(ctx context.Context, tx bun.Tx, source AutomaticFallbackProv
 func artistTargets(ctx context.Context, db bun.IDB, source AutomaticFallbackProviderSource, delta MusicBrainzEditionDelta) ([]artistTarget, error) {
 	var targets []artistTarget
 	err := db.NewRaw(`SELECT target.release_id,`+reviewedArtistSQL+` AS reviewed`+artistReviewFrom+`
+		AND incumbent.provider_release_id IS NULL
 		AND target.artist_mbid=? AND list.content_revision=? ORDER BY target.release_id`,
 		source.ID, source.ConfigurationIdentity, delta.ListMBID, delta.Revision).Scan(ctx, &targets)
 	return targets, err

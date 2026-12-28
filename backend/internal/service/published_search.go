@@ -122,11 +122,11 @@ func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbu
 // widen it through catalog search or compare it against another catalog's edition.
 func scorePublishedChanges(ctx context.Context, code string, album persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
 	var result persistence.PublishedSearchResult
-	if (album.CurrentKey != "" && code != "local") || !matchingGroupAudioReady(album.Captures) {
+	if (album.CurrentKey != "" && code != "local" && code != "musicbrainz") || !matchingGroupAudioReady(album.Captures) {
 		return result, persistence.ErrMatchingAlbumReview
 	}
 	rows := album.Snapshot.Releases
-	if album.CurrentKey != "" {
+	if album.CurrentKey != "" && code == "local" {
 		// Local saves may precede the first track. Keep the incumbent mandatory.
 		rows = slices.DeleteFunc(slices.Clone(rows), func(row catalogdb.MatchingRelease) bool {
 			return row.ProviderKey != album.CurrentKey && len(row.Tracks) == 0

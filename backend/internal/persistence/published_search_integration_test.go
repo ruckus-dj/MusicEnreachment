@@ -139,7 +139,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	unbindLocal()
 	initialPublication := publication()
 	checkInitialLocalArtists(t, f, local, start, schedule, latest)
-	priorSearches = 3
+	priorSearches = 5
 	if publication() != initialPublication {
 		t.Fatal("Local artist discovery changed the pinned edition, source or CURRENT")
 	}
@@ -1020,6 +1020,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 			t.Fatalf("expected only %s and %s for %s, got %+v", incumbent, candidate, f.release, album)
 		}
 	}
+	pendingGuest := uuid.NewString()
 	compareSecondary := func(list string) {
 		t.Helper()
 		delta, err := f.cache.ReadyEditionDelta(ctx, source, now)
@@ -1035,7 +1036,18 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 			compared := false
 			err := NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
 				func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
-					checkCandidates(album, f.releaseKey, c.ProviderKey)
+					if list == pendingGuest {
+						var ids []uuid.UUID
+						for _, row := range album.Snapshot.Releases {
+							ids = append(ids, row.ID)
+						}
+						if album.CurrentKey != f.releaseKey || len(ids) != 3 || !slices.Contains(ids, proposal.Target) ||
+							!slices.Contains(ids, a.ID) || !slices.Contains(ids, c.ID) {
+							t.Fatalf("first secondary comparison missed the full list: %v", ids)
+						}
+					} else {
+						checkCandidates(album, f.releaseKey, c.ProviderKey)
+					}
 					if compared {
 						t.Fatal("duplicate secondary comparison")
 					}
@@ -1053,7 +1065,8 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		// Neither change alters the CURRENT generation or list revision.
 		if delta.Kind == "artist" {
 			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.81')
-				ON CONFLICT (setting_name) DO UPDATE SET setting_value=excluded.setting_value`)
+				ON CONFLICT (setting_name) DO UPDATE SET setting_value=CASE WHEN app_setting.setting_value='0.81'
+					THEN '0.82' ELSE excluded.setting_value END`)
 		} else {
 			exec(`UPDATE media_metadata_result SET observed_tags='{"TITLE":["New analysis"]}'
 				WHERE source_sha256=(SELECT source_sha256 FROM track_publication WHERE position_id=?)`, f.position)
@@ -1067,6 +1080,47 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		}
 	}
 	compareSecondary(key)
+	seedList(pendingGuest, a.ProviderKey)
+	addEdition(pendingGuest, c.ProviderKey)
+	bindGuest(pendingGuest, 3)
+	compareSecondary(pendingGuest)
+	initial(2, 4)
+
+	// ACK of the incumbent alone must leave the older cached edition for
+	// the initial review. Manual ownership defers that review without a mark.
+	cachedGuest := uuid.NewString()
+	seedList(cachedGuest, a.ProviderKey)
+	addEdition(cachedGuest, f.releaseKey)
+	bindGuest(cachedGuest, 4)
+	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
+	if err != nil || delta == nil || delta.ListMBID != cachedGuest || len(delta.incumbentInputs) != 0 {
+		t.Fatalf("incumbent-only delta = %+v, %v", delta, err)
+	}
+	if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE provider_local_release SET method='manual',decision_origin=NULL WHERE provider_release_id=?`, proposal.Target)
+	initial(2, 4)
+	exec(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, proposal.Target)
+	compared := false
+	if err := f.cache.ReviewInitialArtist(ctx, source, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		checkCandidates(album, f.releaseKey, a.ProviderKey)
+		compared = true
+		return PublishedSearchResult{Target: a.ID}, nil
+	}); err != nil || !compared {
+		t.Fatalf("cached secondary compared=%v, err=%v", compared, err)
+	}
+	initial(2, 5)
+
+	// A successful first insertion must not trigger a second review as secondary.
+	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND binding_release_id=?`, source.ProviderID, proposal.Target)
+	exec(`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_id=?`, f.release, source.ProviderID)
+	firstGuest := uuid.NewString()
+	seedList(firstGuest, f.releaseKey)
+	bindGuest(firstGuest, 5)
+	initial(3, 6)
+	initial(3, 6)
+
 	compilation := func(release string) string {
 		t.Helper()
 		group := uuid.NewString()
@@ -1302,13 +1356,20 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 		calls++
 		rows := album.Snapshot.Releases
 		var ids []uuid.UUID
+		var current uuid.UUID
 		for _, row := range rows {
 			ids = append(ids, row.ID)
+			if row.ProviderKey == album.CurrentKey {
+				current = row.ID
+			}
 		}
 		if code != "local" || (calls == 1 && !slices.Equal(ids, []uuid.UUID{edition})) ||
 			(calls == 2 && (len(ids) != 2 || !slices.Contains(ids, edition) || !slices.Contains(ids, added))) ||
 			(calls == 3 && !slices.Equal(ids, []uuid.UUID{added})) ||
-			(calls > 3 && (len(ids) != 2 || !slices.Contains(ids, hidden) || !slices.Contains(ids, added))) {
+			(calls >= 4 && calls <= 6 && (!slices.Contains(ids, hidden) || !slices.Contains(ids, added))) ||
+			((calls == 4 || calls == 5) && len(ids) != 2) ||
+			(calls == 6 && (len(ids) != 3 || current != edition)) ||
+			(calls == 7 && (len(ids) != 2 || current != edition || !slices.Contains(ids, added))) {
 			t.Fatalf("Local comparison %d received %v", calls, ids)
 		}
 		if calls == 1 {
@@ -1405,6 +1466,35 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 	if calls != 5 {
 		t.Fatalf("unexpected Local comparisons: %d", calls)
 	}
+	// A secondary binding may already exist before the first schedule row.
+	exec(testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic','matching')`), localProviderID, edition, f.release)
+	exec(`DELETE FROM catalog_search_schedule WHERE release_id=? AND code='local'`, f.release)
+	must(bind(true, nil))
+	schedule(now, 4)
+	must(f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score))
+	state(2, false)
+	schedule(now.Add(time.Hour), 4)
+	if calls != 6 {
+		t.Fatalf("unexpected Local secondary comparisons: %d", calls)
+	}
+	// A manual incumbent still receives pending changes, but a reattached
+	// guest must neither widen that batch nor be marked reviewed by it.
+	exec(`UPDATE provider_local_release SET method='manual',decision_origin=NULL WHERE provider_release_id=?`, edition)
+	must(bind(true, nil))
+	state(1, false)
+	schedule(now, 4)
+	must(db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return requestPublishedLocalChanges(ctx, tx, added)
+	}))
+	state(1, true)
+	schedule(now, 5)
+	must(f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score))
+	if calls != 7 {
+		t.Fatalf("manual Local pending comparisons: %d", calls)
+	}
+	state(1, false)
+	schedule(now, 5)
+	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, localProviderID, edition)
 	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, added)
 	exec(`DELETE FROM release_artist WHERE release_id=? AND artist_id=?`, f.release, libraryGuest)
 }
