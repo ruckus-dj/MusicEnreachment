@@ -106,7 +106,10 @@ func excludeUnsettledScans(ctx context.Context, tx bun.Tx, ids []uuid.UUID) ([]u
 // Failed dismissals and obsolete non-successful runs leave no positive receipt.
 func operationHistoryDeleteSQL(write string) string {
 	return `WITH operation_write AS (` + write + `
-		RETURNING id, kind, state, stage, created_at, updated_at, finished_at
+		RETURNING id, kind, state, stage, created_at, updated_at, finished_at,
+			provider_explicit_refresh, provider_source_id, provider_configuration_identity, provider_cache_key,
+			provider_result_kind, provider_result_epoch, provider_execution_epoch, provider_result_generation, provider_result_digest,
+			CASE WHEN kind='provider_release_lookup' AND provider_explicit_refresh THEN input_snapshot END AS input_snapshot
 	), cleanup_history AS (
 		DELETE FROM source_analysis_artifact_cleanup_item item USING operation_write op
 		WHERE item.operation_id=op.id AND item.state IN ('succeeded','failed')
@@ -121,6 +124,16 @@ func operationHistoryDeleteSQL(write string) string {
 		INSERT INTO operation_completion_receipt (operation_id, kind, stage, created_at, updated_at, finished_at)
 		SELECT id, kind, stage, created_at, updated_at, finished_at
 		FROM operation_write WHERE state='succeeded'
+		RETURNING operation_id
+	), refresh_receipts AS (
+		INSERT INTO catalog_match_refresh_receipt (operation_id, request_id, release_id, lookup_operation_id,
+			token_digest, edition_id, mbid, authority, owner_revision, output_epoch, provider_source_id,
+			provider_configuration_identity, response_saved, ack_generation, ack_digest)
+		SELECT op.id, ` + catalogRefreshEvidenceSQL + `
+		FROM operation_write op JOIN receipts ON receipts.operation_id=op.id
+		WHERE op.kind='provider_release_lookup' AND op.provider_explicit_refresh
+			AND op.input_snapshot->>'catalog_match_refresh' IS NOT NULL
+			AND op.provider_cache_key='release-lookup:'||(op.input_snapshot->>'mbid')
 	)
 	SELECT ` + operationChangeNotifySQL + ` FROM operation_write`
 }

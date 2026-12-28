@@ -300,7 +300,8 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 		ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: cacheKey, Generation: generation, FetchOrder: fetchOrder, ConfigurationIdentity: identity}
 		ticket.recordingIdentity = recording
 		if refresh != nil {
-			current, err := readCatalogRefreshTarget(ctx, tx, refresh.intent.ReleaseID, refresh.intent.LookupOperationID)
+			current, err := readCatalogRefreshTarget(ctx, tx, refresh.intent.ReleaseID, refresh.intent.LookupOperationID,
+				catalogRefreshQuestion{admittedMBID: mbid})
 			if err != nil {
 				return err
 			}

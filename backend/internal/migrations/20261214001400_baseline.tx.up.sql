@@ -8459,6 +8459,28 @@ CREATE TABLE public.recording_identity_receipt (
 
 CREATE INDEX recording_identity_retired ON public.recording_identity_receipt (provider_id, old_provider_entity_id);
 
+-- Replay evidence only. No live catalog row or lookup is retained by this receipt.
+CREATE TABLE public.catalog_match_refresh_receipt (
+    operation_id uuid PRIMARY KEY REFERENCES public.operation_completion_receipt(operation_id) ON DELETE CASCADE,
+    request_id uuid NOT NULL UNIQUE,
+    release_id uuid NOT NULL,
+    lookup_operation_id uuid NOT NULL,
+    token_digest bytea NOT NULL CHECK (octet_length(token_digest) = 32),
+    edition_id uuid NOT NULL,
+    mbid uuid NOT NULL,
+    authority text NOT NULL CHECK (authority IN ('standard', 'accepted')),
+    owner_revision bigint NOT NULL,
+    output_epoch uuid NOT NULL,
+    provider_source_id uuid NOT NULL,
+    provider_configuration_identity text NOT NULL,
+    response_saved boolean NOT NULL,
+    ack_generation bigint,
+    ack_digest bytea,
+    CHECK ((ack_generation IS NULL AND ack_digest IS NULL) OR
+        (response_saved AND ack_generation IS NOT NULL AND ack_generation > 0
+         AND ack_digest IS NOT NULL AND octet_length(ack_digest) = 32))
+);
+
 CREATE TABLE public.catalog_match_receipt (
     request_id uuid PRIMARY KEY,
     release_id uuid NOT NULL,

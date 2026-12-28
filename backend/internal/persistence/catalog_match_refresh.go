@@ -51,15 +51,20 @@ func (repository *LibraryRepository) CatalogMatchRefreshAction(ctx context.Conte
 	var target catalogRefreshTarget
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		target, err = readCatalogRefreshTarget(ctx, tx, release, lookup)
+		target, err = readCatalogRefreshTarget(ctx, tx, release, lookup, catalogRefreshQuestion{})
 		return err
 	})
 	return target.CatalogMatchRefreshAction, err
 }
 
-// The rejected lookup identifies the question only. Authority comes from a
-// live edge or a current album decision / pin with a retained position pair.
-func readCatalogRefreshTarget(ctx context.Context, tx bun.Tx, release, lookup uuid.UUID) (catalogRefreshTarget, error) {
+// Only a delivery checked against the running operation may supply admittedMBID.
+// Admission itself must still pin the rejected lookup through enqueue.
+type catalogRefreshQuestion struct {
+	admittedMBID string
+	lockLookup   bool
+}
+
+func readCatalogRefreshTarget(ctx context.Context, tx bun.Tx, release, lookup uuid.UUID, question catalogRefreshQuestion) (catalogRefreshTarget, error) {
 	var t catalogRefreshTarget
 	source, err := catalogMatchSource(ctx, tx, release)
 	if err != nil {
@@ -69,15 +74,26 @@ func readCatalogRefreshTarget(ctx context.Context, tx bun.Tx, release, lookup uu
 	var live uuid.UUID
 	var alias, accepted, foreign, cooling, proven bool
 	var witness string
-	err = tx.NewRaw(`WITH target AS (
-		SELECT r.id,r.provider_id,r.binding_provider_key,op.input_snapshot->>'mbid' AS provider_key,
-			?::uuid AS album,op.provider_source_id AS source,op.provider_cache_key AS cache_key
-		FROM operation op LEFT JOIN provider_release r ON r.provider_id=? AND r.provider_key=op.input_snapshot->>'mbid'
+	query := `SELECT op.input_snapshot->>'mbid' AS provider_key FROM operation op
 		WHERE op.id=? AND op.kind='provider_release_lookup' AND op.state='succeeded' AND op.stage=?
 			AND NOT op.provider_explicit_refresh AND op.provider_result_epoch IS DISTINCT FROM op.provider_execution_epoch
 			AND op.input_snapshot->>'catalog_match_release_id'=? AND op.input_snapshot->>'rematch_candidate' IS NULL
 			AND op.provider_cache_key='release-lookup:'||(op.input_snapshot->>'mbid')
-			AND op.provider_source_id=? AND op.provider_configuration_identity=?
+			AND op.provider_source_id=? AND op.provider_configuration_identity=?`
+	args := []any{lookup, CatalogMatchRefreshRequiredStage, release.String(), source.ID, source.ConfigurationIdentity}
+	if question.lockLookup {
+		query += " FOR SHARE"
+	} else if question.admittedMBID != "" {
+		query = `SELECT ?::text AS provider_key`
+		args = []any{question.admittedMBID}
+	}
+	// Both paths recompute authority and the entire live witness.
+	args = append(args, release, source.ID, source.ProviderID, source.ConfigurationIdentity,
+		appsettings.MusicBrainzMetadataTTLHoursKey, appsettings.DefaultMusicBrainzMetadataTTLHours, release, release)
+	err = tx.NewRaw(`WITH question AS (`+query+`), target AS (
+		SELECT r.id,r.provider_id,r.binding_provider_key,q.provider_key,
+			?::uuid AS album,?::uuid AS source,'release-lookup:'||q.provider_key AS cache_key
+		FROM question q LEFT JOIN provider_release r ON r.provider_id=? AND r.provider_key=q.provider_key
 	)
 	SELECT t.id,t.provider_key,b.local_release_id,
 		t.binding_provider_key IS DISTINCT FROM t.provider_key OR t.provider_key<>t.provider_key::uuid::text
@@ -107,9 +123,7 @@ func readCatalogRefreshTarget(ctx context.Context, tx bun.Tx, release, lookup uu
 	LEFT JOIN musicbrainz_evidence_revision v ON v.provider_source_id=t.source AND v.entity_kind='release' AND v.provider_key=t.provider_key
 	LEFT JOIN provider_source_entity e ON e.provider_source_id=t.source AND e.entity_kind='release' AND e.provider_key=t.provider_key
 	LEFT JOIN provider_response_cache c ON c.provider_source_id=t.source AND c.cache_key=t.cache_key`,
-		release, source.ProviderID, lookup, CatalogMatchRefreshRequiredStage, release.String(), source.ID, source.ConfigurationIdentity,
-		source.ConfigurationIdentity, appsettings.MusicBrainzMetadataTTLHoursKey, appsettings.DefaultMusicBrainzMetadataTTLHours,
-		release, release).Scan(ctx, &t.EditionID, &t.MBID, &live, &alias, &accepted, &foreign, &cooling, &proven, &t.revision, &t.ownerRevision, &t.outputEpoch, &witness)
+		args...).Scan(ctx, &t.EditionID, &t.MBID, &live, &alias, &accepted, &foreign, &cooling, &proven, &t.revision, &t.ownerRevision, &t.outputEpoch, &witness)
 	if errors.Is(err, sql.ErrNoRows) {
 		return t, ErrCatalogMatchStale
 	}
@@ -265,8 +279,8 @@ func (intent CatalogMatchRefreshIntent) matches(t catalogRefreshTarget) bool {
 			intent.OutputEpoch == t.outputEpoch && t.ownerRevision > 0 && t.outputEpoch != uuid.Nil)
 }
 
-func (intent CatalogMatchRefreshIntent) validate(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, token string) (catalogRefreshTarget, error) {
-	t, err := readCatalogRefreshTarget(ctx, tx, intent.ReleaseID, intent.LookupOperationID)
+func (intent CatalogMatchRefreshIntent) validate(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, token string, question catalogRefreshQuestion) (catalogRefreshTarget, error) {
+	t, err := readCatalogRefreshTarget(ctx, tx, intent.ReleaseID, intent.LookupOperationID, question)
 	if err != nil {
 		if errors.Is(err, ErrCatalogDisabled) || errors.Is(err, ErrLibraryReleaseNotFound) || errors.Is(err, ErrCatalogMatchBlocked) {
 			return t, ErrCatalogMatchStale
@@ -314,12 +328,21 @@ func (repository *SetupManagerRepository) AdmitCatalogMatchRefresh(ctx context.C
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		var removed bool
-		if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM operation_completion_receipt WHERE operation_id=?)`, operation).Scan(ctx, &removed); err != nil {
-			return err
+		// Cleanup publishes both receipts in the same commit that removes
+		// the operation. Read live first so a concurrent delete leaves no gap.
+		var matches bool
+		err = tx.NewRaw(`SELECT (c.kind='provider_release_lookup' AND r.release_id=? AND r.request_id=?
+			AND r.lookup_operation_id=? AND r.token_digest=sha256(convert_to(?, 'UTF8'))) IS TRUE
+			FROM operation_completion_receipt c LEFT JOIN catalog_match_refresh_receipt r USING (operation_id)
+			WHERE c.operation_id=?`, release, request.RequestID, request.LookupOperationID, request.RefreshToken, operation).Scan(ctx, &matches)
+		if err == nil {
+			if !matches {
+				return ErrCatalogMatchRequest
+			}
+			return nil
 		}
-		if removed {
-			return ErrCatalogMatchRequest
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
@@ -330,7 +353,7 @@ func (repository *SetupManagerRepository) AdmitCatalogMatchRefresh(ctx context.C
 		if err := lockCatalogRefresh(ctx, tx); err != nil {
 			return err
 		}
-		t, err := readCatalogRefreshTarget(ctx, tx, release, request.LookupOperationID)
+		t, err := readCatalogRefreshTarget(ctx, tx, release, request.LookupOperationID, catalogRefreshQuestion{})
 		if errors.Is(err, ErrCatalogDisabled) || errors.Is(err, ErrLibraryReleaseNotFound) || errors.Is(err, ErrCatalogMatchBlocked) {
 			return ErrCatalogMatchStale
 		}
@@ -372,7 +395,7 @@ func (repository *SetupManagerRepository) AdmitCatalogMatchRefresh(ctx context.C
 			return err
 		}
 		ticket := ProviderRefreshTicket{ProviderSourceID: t.source.ID, ProviderID: t.source.ProviderID, ConfigurationIdentity: t.source.ConfigurationIdentity, CacheKey: key}
-		if _, err := intent.validate(ctx, tx, ticket, request.RefreshToken); err != nil {
+		if _, err := intent.validate(ctx, tx, ticket, request.RefreshToken, catalogRefreshQuestion{lockLookup: true}); err != nil {
 			return err
 		}
 		input, err := json.Marshal(catalogRefreshInput{1, t.MBID.String(), &intent})
@@ -390,6 +413,25 @@ func (repository *SetupManagerRepository) AdmitCatalogMatchRefresh(ctx context.C
 		return repository.db.RunInTx(ctx, nil, admit)
 	})
 }
+
+// Keep the response flag even for an earlier execution, but only a response
+// from this execution can supply the generation and digest checked at read time.
+const catalogRefreshEvidenceSQL = `
+	(op.input_snapshot#>>'{catalog_match_refresh,request_id}')::uuid AS request_id,
+	(op.input_snapshot#>>'{catalog_match_refresh,release_id}')::uuid AS release_id,
+	(op.input_snapshot#>>'{catalog_match_refresh,lookup_operation_id}')::uuid AS lookup_operation_id,
+	sha256(convert_to(op.input_snapshot#>>'{catalog_match_refresh,refresh_token}','UTF8')) AS token_digest,
+	(op.input_snapshot#>>'{catalog_match_refresh,edition_id}')::uuid AS edition_id,
+	(op.input_snapshot->>'mbid')::uuid AS mbid,
+	op.input_snapshot#>>'{catalog_match_refresh,authority}' AS authority,
+	(op.input_snapshot#>>'{catalog_match_refresh,owner_revision}')::bigint AS owner_revision,
+	(op.input_snapshot#>>'{catalog_match_refresh,output_epoch}')::uuid AS output_epoch,
+	op.provider_source_id,op.provider_configuration_identity,
+	op.provider_result_kind IS NOT DISTINCT FROM 'response' AS response_saved,
+	CASE WHEN op.provider_result_kind='response' AND op.provider_result_epoch=op.provider_execution_epoch
+		THEN op.provider_result_generation END AS ack_generation,
+	CASE WHEN op.provider_result_kind='response' AND op.provider_result_epoch=op.provider_execution_epoch
+		THEN op.provider_result_digest END AS ack_digest`
 
 type CatalogMatchRefreshStatus struct {
 	OperationID       uuid.UUID `json:"operation_id"`
@@ -410,30 +452,36 @@ func (repository *LibraryRepository) CatalogMatchRefreshStatus(ctx context.Conte
 		var identity string
 		var saved, live bool
 		var authority string
-		err := tx.NewRaw(`SELECT op.state,op.stage,op.input_snapshot->>'mbid',
-			op.input_snapshot#>>'{catalog_match_refresh,edition_id}',op.input_snapshot#>>'{catalog_match_refresh,lookup_operation_id}',
-			op.provider_source_id,op.provider_configuration_identity,
-			COALESCE(op.input_snapshot#>>'{catalog_match_refresh,authority}',''),
+		err := tx.NewRaw(`WITH evidence AS (
+			SELECT op.state,op.stage,op.provider_cache_key,`+catalogRefreshEvidenceSQL+`
+			FROM operation op WHERE op.id=? AND op.kind='provider_release_lookup' AND op.provider_explicit_refresh
+				AND op.input_snapshot->>'catalog_match_refresh' IS NOT NULL
+			UNION ALL
+			SELECT 'succeeded',c.stage,'release-lookup:'||r.mbid::text,r.request_id,r.release_id,r.lookup_operation_id,
+				r.token_digest,r.edition_id,r.mbid,r.authority,r.owner_revision,r.output_epoch,r.provider_source_id,
+				r.provider_configuration_identity,r.response_saved,r.ack_generation,r.ack_digest
+			FROM operation_completion_receipt c JOIN catalog_match_refresh_receipt r USING (operation_id)
+			WHERE c.operation_id=? AND c.kind='provider_release_lookup'
+				AND NOT EXISTS (SELECT FROM operation WHERE id=c.operation_id)
+		)
+		SELECT op.state,op.stage,op.mbid,op.edition_id,op.lookup_operation_id,
+			op.provider_source_id,op.provider_configuration_identity,COALESCE(op.authority,''),
 			EXISTS (SELECT FROM provider_local_release b
 				JOIN provider_release r ON r.provider_id=b.provider_id AND r.id=b.provider_release_id
 				JOIN provider_source src ON src.provider_id=r.provider_id AND src.id=op.provider_source_id
 				JOIN catalog_edge_revision e ON e.scope='provider_release' AND e.owner_id=r.id
 				JOIN publication_namespace_state n ON n.singleton
-				WHERE b.local_release_id=? AND r.id=(op.input_snapshot#>>'{catalog_match_refresh,edition_id}')::uuid
-					AND r.provider_key=op.input_snapshot->>'mbid' AND r.binding_provider_key=r.provider_key
+				WHERE b.local_release_id=op.release_id AND r.id=op.edition_id
+					AND r.provider_key=op.mbid::text AND r.binding_provider_key=r.provider_key
 					AND op.provider_cache_key='release-lookup:'||r.provider_key
-					AND e.revision::text=op.input_snapshot#>>'{catalog_match_refresh,owner_revision}'
-					AND n.output_epoch::text=op.input_snapshot#>>'{catalog_match_refresh,output_epoch}'
+					AND e.revision=op.owner_revision AND n.output_epoch=op.output_epoch
 					AND NOT EXISTS (SELECT FROM musicbrainz_accepted_alias a WHERE a.provider_id=r.provider_id
 						AND a.entity_kind='release' AND a.old_provider_key=r.provider_key)),
-			op.provider_result_kind IS NOT DISTINCT FROM 'response',
-			(op.provider_result_kind='response' AND op.provider_result_epoch=op.provider_execution_epoch
-				AND op.provider_result_generation=c.accepted_generation
-				AND op.provider_result_digest=sha256(convert_to(c.payload::text,'UTF8'))) IS TRUE
-			FROM operation op LEFT JOIN provider_response_cache c ON c.provider_source_id=op.provider_source_id AND c.cache_key=op.provider_cache_key
-			WHERE op.id=? AND op.kind='provider_release_lookup' AND op.provider_explicit_refresh
-				AND op.input_snapshot#>>'{catalog_match_refresh,release_id}'=?
-				AND op.input_snapshot#>>'{catalog_match_refresh,request_id}'=?`, release, operation, release.String(), request.String()).
+			op.response_saved,
+			(op.response_saved AND op.ack_generation=c.accepted_generation
+				AND op.ack_digest=sha256(convert_to(c.payload::text,'UTF8'))) IS TRUE
+			FROM evidence op LEFT JOIN provider_response_cache c ON c.provider_source_id=op.provider_source_id AND c.cache_key=op.provider_cache_key
+			WHERE op.release_id=? AND op.request_id=?`, operation, operation, release, request).
 			Scan(ctx, &s.State, &s.Stage, &s.MBID, &s.EditionID, &s.LookupOperationID, &source, &identity, &authority, &live, &s.ResponseSaved, &saved)
 		if err != nil {
 			return err
@@ -559,7 +607,7 @@ func (o providerDeliveryObservation) checkCatalogRefresh(ctx context.Context, tx
 	if err != nil {
 		return catalogRefreshTarget{}, err
 	}
-	target, err := r.intent.validate(ctx, tx, ticket, r.token)
+	target, err := r.intent.validate(ctx, tx, ticket, r.token, catalogRefreshQuestion{admittedMBID: input.MBID})
 	if err != nil || r.intent.Authority != "standard" || ticket.Generation == 0 {
 		return target, err
 	}

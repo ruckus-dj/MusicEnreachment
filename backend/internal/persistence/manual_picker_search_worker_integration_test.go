@@ -754,6 +754,16 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 		}
 		return persistence.CatalogMatchRefreshRequest{RequestID: uuid.New(), LookupOperationID: id, RefreshToken: a.RefreshToken}
 	}
+	cleanup := func(id uuid.UUID) {
+		t.Helper()
+		before := state()
+		if err := repository.DeleteSucceededBefore(ctx, time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repository.GetOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) || state() != before {
+			t.Fatalf("cleanup retained operation %s or changed accepted state: %v", id, err)
+		}
+	}
 	refresh := func(r persistence.CatalogMatchRefreshRequest, authority string, saved bool) {
 		t.Helper()
 		calls := lookups.Load()
@@ -774,6 +784,17 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 			op.ProviderConfigurationIdentity == nil || *op.ProviderConfigurationIdentity != config.Identity ||
 			authority == "standard" && (proof.Refresh.OutputEpoch != binding.OutputEpoch || proof.Refresh.OwnerRevision <= 0) {
 			t.Fatalf("durable refresh proof: %s %v", op.InputSnapshot, err)
+		}
+		// The standard cases still share a live lookup. Each accepted
+		// command has its own lookup that can expire before delivery.
+		if authority == "accepted" {
+			cleanup(r.LookupOperationID)
+			fresh := r
+			fresh.RequestID = uuid.New()
+			if denied, err := match.RefreshCatalogMatch(ctx, album, fresh); !errors.Is(err, persistence.ErrCatalogMatchStale) ||
+				denied.OperationID != nil {
+				t.Fatalf("admitted cleaned lookup: %+v %v", denied, err)
+			}
 		}
 		if saved {
 			if err := deliver(jobs.NewProviderFetchWorker(fetch, interrupted), op, 1); !errors.Is(err, interrupt) {
@@ -821,6 +842,47 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 			status.Result != "preview_required" || status.ResponseSaved != saved || status.State != "succeeded" ||
 			saved && lookups.Load() != calls+1 || !saved && lookups.Load() != calls {
 			t.Fatalf("refresh recovery: %+v %v, calls %d -> %d", status, err, calls, lookups.Load())
+		}
+		if authority != "accepted" {
+			return
+		}
+		cleanup(id)
+		before, calls := state(), lookups.Load()
+		var jobsBefore, jobsAfter int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsBefore); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := match.CatalogMatchRefreshStatus(ctx, album, r.RequestID); err != nil || got != status {
+			t.Fatalf("cleaned refresh status: %+v want %+v %v", got, status, err)
+		}
+		if replay, err := match.RefreshCatalogMatch(ctx, album, r); err != nil || !reflect.DeepEqual(replay, start) {
+			t.Fatalf("cleaned refresh replay: %+v want %+v %v", replay, start, err)
+		}
+		if _, err := match.CatalogMatchRefreshStatus(ctx, foreign, r.RequestID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("foreign refresh status: %v", err)
+		}
+		for _, change := range []struct {
+			release uuid.UUID
+			lookup  uuid.UUID
+			token   string
+		}{
+			{foreign, r.LookupOperationID, r.RefreshToken},
+			{album, uuid.New(), r.RefreshToken},
+			{album, r.LookupOperationID, fmt.Sprintf("%064x", 0)},
+		} {
+			other := r
+			other.LookupOperationID, other.RefreshToken = change.lookup, change.token
+			if denied, err := match.RefreshCatalogMatch(ctx, change.release, other); !errors.Is(err, persistence.ErrCatalogMatchRequest) ||
+				denied.OperationID != nil {
+				t.Fatalf("changed refresh intent for release %s, lookup %s: %+v %v", change.release, change.lookup, denied, err)
+			}
+		}
+		if err := db.NewRaw(`SELECT count(*) FROM river_job`).Scan(ctx, &jobsAfter); err != nil || jobsAfter != jobsBefore ||
+			lookups.Load() != calls || state() != before {
+			t.Fatalf("refresh replay repeated work: jobs %d -> %d, calls %d -> %d, err=%v", jobsBefore, jobsAfter, calls, lookups.Load(), err)
+		}
+		if _, err := repository.GetOperation(ctx, id); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("refresh replay recreated operation: %v", err)
 		}
 	}
 	expire()
@@ -1116,9 +1178,17 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if _, err := match.RefreshCatalogMatch(ctx, album, switchOwner); !errors.Is(err, persistence.ErrCatalogMatchStale) {
 		t.Fatalf("standard consent transferred to accepted: %v", err)
 	}
-	if status, err := match.CatalogMatchRefreshStatus(ctx, album, lastLive.RequestID); err != nil ||
-		status.Result != "stale" || !status.ResponseSaved {
-		t.Fatalf("lost live owner after ACK: %+v %v", status, err)
+	lastStatus, err := match.CatalogMatchRefreshStatus(ctx, album, lastLive.RequestID)
+	if err != nil || lastStatus.Result != "stale" || !lastStatus.ResponseSaved {
+		t.Fatalf("lost live owner after ACK: %+v %v", lastStatus, err)
+	}
+	cleanup(lastStatus.OperationID)
+	if got, err := match.CatalogMatchRefreshStatus(ctx, album, lastLive.RequestID); err != nil || got != lastStatus {
+		t.Fatalf("cleaned standard ACK after owner loss: %+v want %+v %v", got, lastStatus, err)
+	}
+	if replay, err := match.RefreshCatalogMatch(ctx, album, lastLive); err != nil ||
+		replay.OperationID == nil || *replay.OperationID != lastStatus.OperationID {
+		t.Fatalf("cleaned standard replay: %+v %v", replay, err)
 	}
 	var retired bool
 	if err := db.NewRaw(`SELECT EXISTS (SELECT FROM musicbrainz_manual_release_receipt h
@@ -1235,8 +1305,16 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 			WHERE release_id=? AND provider_release_id=? AND position_id IS NULL`, pos, aTrack, album, internal)
 	}
 	const dropPair = `DELETE FROM metadata_edition_track WHERE release_id=? AND position_id=?`
+	if status, err := match.CatalogMatchRefreshStatus(ctx, album, request.RequestID); err != nil ||
+		status.Result != "incomplete" || !status.ResponseSaved {
+		t.Fatalf("expired cleaned ACK before map loss: %+v %v", status, err)
+	}
 	write(dropPair, album, pos)
 	calls, lost := lookups.Load(), state()
+	if status, err := match.CatalogMatchRefreshStatus(ctx, album, request.RequestID); err != nil ||
+		status.Result != "stale" || !status.ResponseSaved {
+		t.Fatalf("cleaned ACK retained authority after map loss: %+v %v", status, err)
+	}
 	if err := deliver(worker, queued(repository.GetOperation(ctx, *started.OperationID)), 1); err != nil {
 		t.Fatal(err)
 	}
@@ -1245,6 +1323,9 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 		t.Fatalf("lost map reached provider: %+v %v", status, err)
 	}
 	restorePair()
+	// Keep the lookup used by the final no_accepted_map assertions outside both cleanup windows.
+	write(`UPDATE operation SET finished_at=now()+interval '2 hours', updated_at=now()+interval '2 hours'
+		WHERE id=?`, revert.LookupOperationID)
 	// Hold the HTTP reply until a separate transaction has revoked the
 	// authority observed at reservation. Check both acceptance paths.
 	loseMap := func(title string) {
@@ -1254,6 +1335,7 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 		if err != nil || start.OperationID == nil {
 			t.Fatalf("admit %s: %+v %v", title, start, err)
 		}
+		cleanup(r.LookupOperationID)
 		calls := lookups.Load()
 		lost := make(chan string, 1)
 		beforeReply <- func() {
