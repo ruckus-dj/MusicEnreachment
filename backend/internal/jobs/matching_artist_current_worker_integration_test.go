@@ -1523,6 +1523,25 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				publishedPosition).Scan(ctx, &current, &requested); err != nil {
 				t.Fatal(err)
 			}
+			// Local changes can share one pending current wake across groups before River dispatch.
+			searchWork := func() string {
+				t.Helper()
+				var snapshot string
+				if err := database.NewRaw(`SELECT jsonb_build_array(
+					(SELECT jsonb_build_array(requested_generation,pending_local_editions)
+						FROM incoming_matching_generation WHERE group_id=?),
+					(SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'),
+					(SELECT jsonb_agg(s ORDER BY s.group_id,s.release_id,s.code)
+						FROM catalog_search_schedule s WHERE s.group_id=? OR s.release_id=?),
+					(SELECT jsonb_agg(id ORDER BY id) FROM river_job WHERE kind IN (?,?,?,?,?)))::text`,
+					group.ID, group.ID, preview.Albums[0].ReleaseID, (persistence.PublishedSearchArgs{}).Kind(),
+					persistence.IncomingMatchingReconcileJobKind, (persistence.MatchingEvaluationWakeArgs{}).Kind(),
+					(persistence.CurrentArtistCalculationJobArgs{}).Kind(), (service.ProviderFetchOperationArgs{}).Kind()).Scan(ctx, &snapshot); err != nil {
+					t.Fatal(err)
+				}
+				return snapshot
+			}
+			beforeConfirm := searchWork()
 			if result, err := repository.ConfirmCatalogPriorities(ctx, uuid.New(), preview.Token); err != nil || result.Applied != 1 {
 				t.Fatalf("confirm late Local edition: %+v, %v", result, err)
 			}
@@ -1550,6 +1569,12 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			input, desired, err := persistence.LocalReviewTagInput(first, runtime.PublicationPathTemplate)
 			if err != nil || len(input.Patch) == 0 || !slices.Equal(desired["ALBUM"], []string{"Local Album"}) {
 				t.Fatalf("expected Local review to change the MB album: %v, %v", desired["ALBUM"], err)
+			}
+			if after := searchWork(); after != beforeConfirm {
+				t.Fatalf("priority confirmation changed search work: %s → %s", beforeConfirm, after)
+			}
+			if got := providerRequests.Load(); got != beforeApplyRequests {
+				t.Fatalf("priority confirmation fetched from the provider: %d → %d", beforeApplyRequests, got)
 			}
 			return
 		}
