@@ -67,4 +67,24 @@ func TestCatalogThresholdAndManualPreview(t *testing.T) {
 	if err != nil || len(stage.Assignments) != 1 || len(edges) != 4 || stage.Decision.Score >= 1 {
 		t.Fatalf("manual preview: %+v, %v", stage, err)
 	}
+
+	// Both tracks match, but the album title and album artist disagree.
+	for i := range captures {
+		captures[i].Tags = json.RawMessage(fmt.Sprintf(
+			`{"TITLE":["Track %d"],"TRACKNUMBER":["%d"],"ARTIST":["Artist"],"ALBUM":["ZZZZ"],"ALBUMARTIST":["ZZZZ"]}`, i+1, i+1,
+		))
+	}
+	stage, edges, err = calculateMatchingLayout(t.Context(), captures, candidates, matchingScoringOptions{threshold: .7}, true)
+	if err != nil || stage.Decision.Status != MatchingLayoutSelectionNone || stage.ProviderReleaseID != nil || len(stage.Assignments) != 0 {
+		t.Fatalf("edition below .7: %+v, %v", stage, err)
+	}
+	qualified := 0
+	for _, edge := range edges {
+		if edge.suggested && edge.AssignmentScore.Confidence >= .7 && edge.ReleaseScore.Confidence < .7 {
+			qualified++
+		}
+	}
+	if qualified != 2 {
+		t.Fatalf("expected two qualifying pairs below the edition threshold: %+v", edges)
+	}
 }

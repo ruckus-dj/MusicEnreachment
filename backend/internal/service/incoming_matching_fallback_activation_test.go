@@ -10,7 +10,10 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+const fourStageTags = `{"ALBUM":["Album"],"ISRC":["XXABC2600001"],"TITLE":["Track"],"ARTIST":["Singer"]}`
+
 type fallbackActivationProvider struct {
+	resolved int
 	prepared []string
 	plan     persistence.AutomaticFallbackProviderSource
 }
@@ -35,6 +38,7 @@ func (provider *fallbackActivationProvider) PrepareOperation(_ context.Context, 
 }
 
 func (provider *fallbackActivationProvider) ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error) {
+	provider.resolved++
 	return provider.plan, nil
 }
 

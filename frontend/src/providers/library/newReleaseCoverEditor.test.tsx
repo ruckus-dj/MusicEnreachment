@@ -1025,6 +1025,9 @@ it("uses the refreshed publication epoch after an authority conflict", async () 
     />,
   );
   await openEditor();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Apply" })).toBeEnabled(),
+  );
   fireEvent.click(screen.getByRole("button", { name: "Apply" }));
 
   expect(

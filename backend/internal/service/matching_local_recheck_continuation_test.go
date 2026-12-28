@@ -550,6 +550,7 @@ func TestLegacyArtistlessSettlementPostponesExactTarget(t *testing.T) {
 type coldDiscography struct {
 	mbcatalog.Reader
 	mbcatalog.Transport
+	searches                   []string
 	source                     persistence.ProviderSource
 	artist, release, recording string
 	calls                      int
@@ -562,7 +563,8 @@ func (c *coldDiscography) SearchArtists(context.Context, *mbcatalog.Scope, strin
 	return musicbrainz.SearchResult{Raw: []byte(fmt.Sprintf(`{"artists":[{"id":%q}]}`, c.artist))}, nil
 }
 
-func (c *coldDiscography) Search(_ context.Context, _ *mbcatalog.Scope, kind, _ string, _, _ int) (musicbrainz.SearchResult, error) {
+func (c *coldDiscography) Search(_ context.Context, _ *mbcatalog.Scope, kind, query string, _, _ int) (musicbrainz.SearchResult, error) {
+	c.searches = append(c.searches, kind+":"+query)
 	if kind == "provider_recording_search" {
 		return musicbrainz.SearchResult{Raw: []byte(`{"recordings":[],"count":0,"offset":0}`)}, nil
 	}

@@ -318,6 +318,46 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		}
 	})
 
+	t.Run("catalog policy gates the entire fallback plan on an existing group", func(t *testing.T) {
+		groupID := uuid.New()
+		snapshot := fallbackActivationSnapshot(groupID, memberID, fourStageTags)
+		for _, enabled := range []bool{true, false} {
+			request := persistence.IncomingMatchingCurrentRequest{GroupID: groupID, RequestedGeneration: 8, ReconciledGeneration: 7}
+			requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{request}}
+			store := &reconcileOutageFallbackStub{
+				requests: requests, mbDisabled: !enabled,
+				target: persistence.MatchingLayoutTarget{Evidence: []byte(`{"schema_version":1}`), Threshold: 0.8},
+			}
+			provider := &fallbackActivationProvider{plan: fallbackActivationSource()}
+			admission := &fallbackActivationAdmission{}
+			reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests).
+				WithLocalFallback(store, reconcileLocalLayoutStub{layout: selected})
+			if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+				t.Fatal(err)
+			}
+			if store.saveCalls != 1 || store.resolutions != 1 || admission.artist != 0 {
+				t.Fatalf("enabled=%t saves=%d resolutions=%d artist=%d", enabled, store.saveCalls, store.resolutions, admission.artist)
+			}
+			if !enabled {
+				if provider.resolved != 0 || len(provider.prepared) != 0 || len(admission.fallbacks) != 0 {
+					t.Fatalf("disabled MusicBrainz: resolved=%d prepared=%v admissions=%d", provider.resolved, provider.prepared, len(admission.fallbacks))
+				}
+				continue
+			}
+			// Only the first operation is prepared here. River continues the admitted plan.
+			if provider.resolved != 1 || len(provider.prepared) != 1 || len(admission.fallbacks) != 1 {
+				t.Fatalf("resolved=%d prepared=%v admissions=%d", provider.resolved, provider.prepared, len(admission.fallbacks))
+			}
+			run := admission.fallbacks[0]
+			stages := run.Plan.Stages
+			if run.GroupID != groupID || run.RequestGeneration != 8 || run.Provider.Operation == nil ||
+				len(stages) != 4 || stages[0].Kind != "album" || stages[1].Kind != "isrc" ||
+				stages[2].Kind != "track" || stages[3].Kind != "artist_releases" || provider.prepared[0] != "release_search:"+stages[0].Query {
+				t.Fatalf("unexpected fallback admission: %+v", run)
+			}
+		}
+	})
+
 	t.Run("overlapping events resolve Local once when MusicBrainz is disabled", func(t *testing.T) {
 		store := &reconcileOutageFallbackStub{
 			mbDisabled: true,
