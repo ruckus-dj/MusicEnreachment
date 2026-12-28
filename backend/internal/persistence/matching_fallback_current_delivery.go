@@ -138,8 +138,8 @@ func observeCurrentFallbackDeliveryOwner(
 }
 
 // DispatchCurrentFallbackCalculationForDelivery consumes an acquisition
-// delivery and registers one scoring job atomically, only when current facts
-// are ready. Neither child status nor receipt provenance authorizes dispatch.
+// delivery and registers one scoring job atomically for an exhausted plan.
+// Neither child status nor receipt provenance authorizes dispatch.
 func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForDelivery(
 	ctx context.Context, client RiverInserter, runID uuid.UUID, delivery CurrentFallbackCalculationDelivery, ready CurrentFallbackCalculationStart,
 ) (bool, error) {
@@ -176,7 +176,7 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if inputErr != nil {
 			return inputErr
 		}
-		if !currentFallbackInputsEqual(ready.CurrentFallbackCalculationInput, live) {
+		if !live.Exhausted || !currentFallbackInputsEqual(ready.CurrentFallbackCalculationInput, live) {
 			return ErrCurrentFallbackCalculationInputsChanged
 		}
 		if fallbackWindowClosed(owner.operation) {

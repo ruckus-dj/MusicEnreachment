@@ -136,6 +136,8 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	}
 	var changed bool
 	switch {
+	case err == nil && !observed.Exhausted:
+		changed, err = acquisition.advanceCurrentFallbackSearch(ctx, repository, runID, *delivery, observed)
 	case err == nil:
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
 	case missing.Browse:
@@ -160,6 +162,23 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	return true, changed, err
 }
 
+func (acquisition *MatchingAcquisitionService) advanceCurrentFallbackSearch(ctx context.Context, repository currentFallbackRuntimeRepository,
+	runID uuid.UUID, delivery persistence.CurrentFallbackCalculationDelivery, start persistence.CurrentFallbackCalculationStart,
+) (bool, error) {
+	if start.NextStage == nil {
+		return false, fmt.Errorf("current fallback has no next stage")
+	}
+	var child persistence.MatchingProviderRequest
+	if start.NextStage.Kind != policy.ArtistCatalogStage {
+		operation, err := mbcatalog.PrepareStage(ctx, acquisition.providers, *start.NextStage)
+		if err != nil {
+			return false, err
+		}
+		child = persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
+	}
+	return repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, delivery, start, child)
+}
+
 func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ctx context.Context, publisher CurrentFallbackPublisher, runID uuid.UUID, jobID int64, attempt int) (bool, error) {
 	repository, ok := acquisition.repository.(currentFallbackRuntimeRepository)
 	if !ok {
@@ -173,23 +192,14 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if err != nil {
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
+	// A calculation already queued before direct wake advancement can
+	// still own a nonterminal stage.
 	if !start.Exhausted {
 		if !time.Now().Before(delivery.Deadline) {
 			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order,
 				persistence.CurrentFallbackProviderFailure{RetryWindowExpired: true})
 		}
-		if start.NextStage == nil {
-			return false, fmt.Errorf("current fallback calculation has no next stage")
-		}
-		var child persistence.MatchingProviderRequest
-		if start.NextStage.Kind != policy.ArtistCatalogStage {
-			operation, err := mbcatalog.PrepareStage(ctx, acquisition.providers, *start.NextStage)
-			if err != nil {
-				return false, err
-			}
-			child = persistence.MatchingProviderRequest{Operation: operation, Args: ProviderFetchOperationArgs{OperationID: operation.ID}}
-		}
-		changed, err := repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, *delivery, start, child)
+		changed, err := acquisition.advanceCurrentFallbackSearch(ctx, repository, runID, *delivery, start)
 		if err != nil {
 			return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 		}

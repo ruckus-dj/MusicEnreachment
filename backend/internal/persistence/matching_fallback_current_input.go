@@ -153,7 +153,9 @@ func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.
 		if err != nil {
 			return err
 		}
-		if scoring {
+		// A ready nonterminal wake advances under its own order. Terminal
+		// scoring still takes its order when the calculation actually starts.
+		if scoring || !start.Exhausted {
 			if start.Exhausted && route.StartedAt != nil && time.Since(*route.StartedAt) >= matchingRecordingHydrationTimeout {
 				if err := validateFallbackReadyAtDeadline(ctx, tx, runID, route.StartedAt.Add(matchingRecordingHydrationTimeout), start.CurrentFallbackCalculationInput); err != nil {
 					return err

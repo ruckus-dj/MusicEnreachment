@@ -92,7 +92,7 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 			return err
 		}
 		route, err := readCurrentFallbackCalculationRoute(ctx, tx, runID)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && (route.Revision != start.Revision || route.Phase != MatchingAcquisitionCurrentFallbackCalculation) {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {

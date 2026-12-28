@@ -410,17 +410,18 @@ func seedCurrentFallbackRetirement(t *testing.T) currentFallbackRetirementFixtur
 		exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, *search.RiverJobID)
 		wakeID := currentFallbackRunningJob(t, f)
 		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wakeID, 1); err != nil || !handled || !changed {
-			t.Fatalf("dispatch current fallback calculation for stage %d: handled=%v changed=%v err=%v", index, handled, changed, err)
+			t.Fatalf("advance fallback stage %d: handled=%v changed=%v err=%v", index, handled, changed, err)
 		}
-		scoreID := currentFallbackRunningJob(t, f)
-		if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
-			JobRow: &rivertype.JobRow{ID: scoreID, Attempt: 1},
-			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
-		}); err != nil {
-			t.Fatalf("finish current fallback stage %d: %v", index, err)
-		}
-		exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id IN (?,?)`, wakeID, scoreID)
+		exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, wakeID)
 	}
+	scoreID := currentFallbackRunningJob(t, f)
+	if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+		JobRow: &rivertype.JobRow{ID: scoreID, Attempt: 1},
+		Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+	}); err != nil {
+		t.Fatalf("finish exhausted fallback: %v", err)
+	}
+	exec(`UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, scoreID)
 	var childID uuid.UUID
 	if err := db.NewRaw(`SELECT request.apply_operation_id FROM matching_apply_request request
 		JOIN incoming_match_evaluation evaluation ON evaluation.group_id=request.group_id
