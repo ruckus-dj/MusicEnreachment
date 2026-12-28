@@ -25,6 +25,7 @@ type CurrentFallbackCalculationDelivery struct {
 	Revision   int64
 	Claim      MatchingDeliveryClaim
 	RetryFresh bool
+	Deadline   time.Time
 }
 
 const currentFallbackRetryFreshStage = "retry:current_fallback_prerequisites"
@@ -87,6 +88,9 @@ func (repository *SetupManagerRepository) claimCurrentFallbackDelivery(ctx conte
 		}
 		delivery = &CurrentFallbackCalculationDelivery{Attempt: observed.attempt, Claim: claim, JobID: jobID, Revision: route.Revision,
 			RetryFresh: !scoring && observed.stage == currentFallbackRetryFreshStage}
+		if observed.startedAt != nil {
+			delivery.Deadline = observed.startedAt.Add(matchingRecordingHydrationTimeout)
+		}
 		return nil
 	})
 	if errors.Is(err, errMatchingClaimLost) {
@@ -166,7 +170,7 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if err != nil {
 			return err
 		}
-		if !generation.Owned {
+		if !generation.Owned || generation.Superseded {
 			return ErrIncomingMatchConflict
 		}
 		if inputErr != nil {
@@ -175,16 +179,12 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if !currentFallbackInputsEqual(ready.CurrentFallbackCalculationInput, live) {
 			return ErrCurrentFallbackCalculationInputsChanged
 		}
-		var selection currentFallbackSelection
-		if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
-			return fmt.Errorf("dispatch current fallback calculation: decode selection: %w", err)
+		if fallbackWindowClosed(owner.operation) {
+			return CurrentFallbackProviderFailure{RetryWindowExpired: true}
 		}
-		next := currentArtistTransition{
-			state: "queued", stage: MatchingAcquisitionCurrentFallbackCalculation,
-			job: CurrentFallbackCalculationJobArgs{OperationID: runID},
-			advanceCursor: func(ctx context.Context, tx bun.Tx) error {
-				return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackCalculation, selection, nil)
-			},
+		next, err := currentFallbackScoringTransition(runID, route)
+		if err != nil {
+			return err
 		}
 		err = owner.transition(ctx, tx, client, next, time.Now().UTC())
 		changed = err == nil
@@ -207,4 +207,19 @@ func currentFallbackInputsEqual(a, b CurrentFallbackCalculationInput) bool {
 		}
 	}
 	return true
+}
+
+func currentFallbackScoringTransition(runID uuid.UUID, route currentFallbackCalculationRoute) (currentArtistTransition, error) {
+	var selection currentFallbackSelection
+	if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
+		return currentArtistTransition{}, fmt.Errorf("dispatch current fallback calculation: decode selection: %w", err)
+	}
+	next := currentArtistTransition{
+		state: "queued", stage: MatchingAcquisitionCurrentFallbackCalculation,
+		job: CurrentFallbackCalculationJobArgs{OperationID: runID},
+		advanceCursor: func(ctx context.Context, tx bun.Tx) error {
+			return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackCalculation, selection, nil)
+		},
+	}
+	return next, nil
 }

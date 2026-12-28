@@ -18,6 +18,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/uptrace/bun"
@@ -178,14 +179,19 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 }
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
-	runCurrentFallbackRecording(t, false)
+	for _, scenario := range []string{"complete", "last recording", "incomplete search", "manual decision",
+		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
+		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
+	}
 }
 
 func TestCurrentFallbackRecordingOutageAfterAck(t *testing.T) {
-	runCurrentFallbackRecording(t, true)
+	for _, scenario := range []string{"recording outage", "late release success"} {
+		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
+	}
 }
 
-func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
+func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	t.Parallel()
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
@@ -208,7 +214,6 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 		t.Fatal("fixture requires another query after the first full edition")
 	}
 	releaseID, trackID, recordingID := uuid.NewString(), uuid.NewString(), uuid.NewString()
-	acceptFallbackFixtureSearch(t, f, cache, 0, releaseID, recordingID)
 	wake := func() {
 		t.Helper()
 		if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, currentFallbackRunningJob(t, f), 1); err != nil || !handled || !changed {
@@ -221,6 +226,17 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 		if err := f.db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args=jsonb_build_object('operation_id',?::text)`,
 			(persistence.CurrentFallbackCalculationJobArgs{}).Kind(), f.runID.String()).Scan(ctx, &count); err != nil || count != want {
 			t.Fatalf("scoring job count=%d, want %d: %v", count, want, err)
+		}
+	}
+	operations := service.NewOperationsWithRiver(f.repository, client)
+	scorer := jobs.NewCurrentFallbackCalculationWorker(acquisition, f.repository, operations)
+	score := func(jobID int64) {
+		t.Helper()
+		if err := scorer.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
+			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1},
+			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 	saveCard := func(key string, raw json.RawMessage, graph persistence.ProviderGraph, delivery *persistence.ProviderDeliveryFence) {
@@ -241,8 +257,38 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 			t.Fatal(err)
 		}
 	}
+	if scenario != "complete" && scenario != "startup superseded" {
+		// Model ACK 1 without a catalog apply so an outage could request Local.
+		if _, err := f.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=1,reconciled_generation=1
+			WHERE group_id=? AND catalog_apply_receipt IS NULL`, f.admission.GroupID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.NewRaw(`UPDATE matching_run_target SET reconciliation_generation=1 WHERE run_id=?`, f.runID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadlineCase := scenario != "complete" && scenario != "recording outage"
+	expiry := scenario == "late release success"
+	unrelated := scenario == "unrelated late recording"
+	stage := 0
+	if deadlineCase && !expiry && scenario != "incomplete search" {
+		// Reach the last mandatory query through real empty-stage calculations.
+		for stage < len(plan.Stages)-1 {
+			acceptFallbackFixtureSearch(t, f, cache, stage, "", "")
+			wake()
+			score(currentFallbackRunningJob(t, f))
+			stage++
+		}
+	}
+	search := acceptFallbackFixtureSearch(t, f, cache, stage, releaseID, recordingID)
+	if deadlineCase {
+		if _, err := f.db.NewRaw(`UPDATE operation SET created_at=created_at-interval '29 minutes',
+			started_at=now()-interval '29 minutes' WHERE id=?`, f.runID).Exec(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
 	wake()
-	countScorers(0)
+	countScorers(stage)
 	release := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fixture Album","artist-credit":[],"media":[{"position":1,
 		"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"number":"1","title":"Fallback Track",
 		"recording":{"id":%q,"title":"Fallback Track"}}]}]}`, releaseID, trackID, recordingID))
@@ -251,30 +297,344 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 		t.Fatal(err)
 	}
 	releaseKey := "release-lookup:" + releaseID
-	var hydrationID uuid.UUID
-	if err := f.db.NewRaw(`SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=? AND cache_key=?`,
-		f.runID, releaseKey).Scan(ctx, &hydrationID); err != nil {
+	claimLookup := func(key string) (*persistence.Operation, persistence.ProviderDeliveryFence) {
+		t.Helper()
+		var id uuid.UUID
+		if err := f.db.NewRaw(`SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=? AND cache_key=?`,
+			f.runID, key).Scan(ctx, &id); err != nil {
+			t.Fatal(err)
+		}
+		op, err := f.repository.GetOperation(ctx, id)
+		if err != nil || op == nil || op.RiverJobID == nil {
+			t.Fatalf("read lookup: %+v, %v", op, err)
+		}
+		epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, id, op.Attempt, *op.RiverJobID)
+		if err != nil || !claimed {
+			t.Fatalf("claim lookup: %t, %v", claimed, err)
+		}
+		if err := operations.RunningForProviderDelivery(ctx, op, epoch, "fetching_provider"); err != nil {
+			t.Fatal(err)
+		}
+		return op, persistence.ProviderDeliveryFence{OperationID: id, Attempt: op.Attempt, RiverJobID: *op.RiverJobID, ExecutionEpoch: epoch}
+	}
+	hydration, hydrationFence := claimLookup(releaseKey)
+	recordingKey := "recording-lookup:" + recordingID
+	card := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fallback Track","artist-credit":[],"releases":[]}`, recordingID))
+	recordingGraph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: card}})
+	if err != nil {
 		t.Fatal(err)
 	}
-	hydration, err := f.repository.GetOperation(ctx, hydrationID)
-	if err != nil || hydration == nil || hydration.RiverJobID == nil {
-		t.Fatalf("read release hydration: operation=%+v err=%v", hydration, err)
+	if deadlineCase {
+		key, raw := releaseKey, release
+		if !expiry {
+			saveCard(releaseKey, release, graph, &hydrationFence)
+		}
+		if !expiry && !unrelated {
+			wake()
+			hydration, hydrationFence = claimLookup(recordingKey)
+			key, raw, graph = recordingKey, card, recordingGraph
+		}
+		// Shift the actual admissions, search receipts and current release version
+		// together. Keep the active lookup lease and any later card on real time.
+		advance := func(minutes int) {
+			t.Helper()
+			shift := fmt.Sprintf("%d minutes", minutes)
+			if _, err := f.db.NewRaw(`UPDATE operation SET created_at=created_at-?::interval,
+				started_at=CASE WHEN id=? AND NOT ? THEN started_at ELSE started_at-?::interval END
+				WHERE id=? OR id IN (SELECT request_id FROM matching_provider_dependency WHERE parent_run_id=?);
+				UPDATE matching_fallback_search_receipt SET accepted_at=accepted_at-?::interval WHERE run_id=?;
+				UPDATE provider_source_entity_change c SET changed_at=c.changed_at-?::interval
+				FROM provider_source_entity e WHERE e.provider_source_id=? AND e.entity_kind='release' AND e.provider_key=?
+				AND (c.provider_source_id,c.entity_kind,c.provider_key,c.content_revision)=
+					(e.provider_source_id,e.entity_kind,e.provider_key,e.content_revision)`,
+				shift, hydration.ID, unrelated, shift, f.runID, f.runID, shift, f.runID,
+				shift, f.sourceID, releaseID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		advance(2)
+		var first int64
+		var deadline time.Time
+		if err := f.db.NewRaw(`SELECT parent.river_job_id,child.created_at+interval '10 minutes'
+			FROM operation parent JOIN operation child ON child.id=? WHERE parent.id=? AND parent.stage='waiting_provider'`,
+			hydration.ID, f.runID).Scan(ctx, &first, &deadline); err != nil {
+			t.Fatal(err)
+		}
+		worker := jobs.NewMatchingEvaluationWorker(f.repository, &service.MatchingEvaluationService{}, operations).WithAcquisition(acquisition)
+		deliver := func(jobID int64) time.Time {
+			t.Helper()
+			stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: 1}
+			if err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now()
+				WHERE id=? AND kind='matching_evaluation_v1' AND queue=? AND args->>'operation_id'=? RETURNING attempted_at`,
+				jobID, persistence.MatchingLocalQueue, f.runID.String()).Scan(ctx, &stamp.AttemptedAt); err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.Work(deliverydiagnostic.WithExecutionStamp(ctx, stamp), &river.Job[service.MatchingEvaluationOperationArgs]{
+				JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: persistence.MatchingLocalQueue, AttemptedAt: &stamp.AttemptedAt},
+				Args:   service.MatchingEvaluationOperationArgs{OperationID: f.runID},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			return stamp.AttemptedAt
+		}
+		// A provider settlement can take over the parked delivery. Only the
+		// replacement registration may remain open, at the original cutoff.
+		wantRequests := stage + 2 // Searches through this stage and one release.
+		if !expiry && !unrelated {
+			wantRequests++ // The direct recording lookup.
+		}
+		assertRequests := func() {
+			t.Helper()
+			var exact bool
+			if err := f.db.NewRaw(`SELECT (SELECT count(*) FROM matching_provider_dependency WHERE parent_run_id=?)=?
+				AND (SELECT count(*) FROM matching_fallback_request_registration WHERE run_id=?)=?
+				AND (SELECT count(*) FROM operation WHERE provider_source_id=? AND kind LIKE 'provider_%')=?
+				AND (SELECT count(*) FROM river_job WHERE kind='provider_fetch_v1')=?`,
+				f.runID, wantRequests, f.runID, stage+1, f.sourceID, wantRequests, wantRequests).Scan(ctx, &exact); err != nil || !exact {
+				t.Fatalf("expected only the %d admitted provider requests: %v", wantRequests, err)
+			}
+		}
+		candidates := persistence.NewIncomingMatchCandidateRepository(f.db)
+		inventory := persistence.NewSourceInventoryRepository(f.db)
+		assertNoFallback := func() {
+			t.Helper()
+			if outage, err := candidates.CurrentMatchingMusicBrainzOutageFallback(ctx, f.admission.GroupID, 2); err != nil || outage != uuid.Nil {
+				t.Fatalf("unexpected Local authorization: %s, %v", outage, err)
+			}
+			if pending, err := inventory.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 0 {
+				t.Fatalf("unexpected reconciliation before retry: %+v, %v", pending, err)
+			}
+		}
+		if unrelated || scenario == "late recording after failure" {
+			// A separate writer fills the last gap after cutoff. The parent's
+			// recording lookup was either never admitted or already failed.
+			if !unrelated {
+				stamp := deliverydiagnostic.ExecutionStamp{JobID: hydrationFence.RiverJobID, Attempt: 3}
+				if err := f.db.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now()
+					WHERE id=? RETURNING attempted_at`, stamp.Attempt, stamp.JobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+					t.Fatal(err)
+				}
+				if err := operations.FailForProviderDelivery(deliverydiagnostic.WithExecutionStamp(ctx, stamp),
+					hydration, hydrationFence.ExecutionEpoch, persistence.MusicBrainzUnavailableStage,
+					"Provider is unavailable.", deliverydiagnostic.NewOutcome("provider_unavailable", 0)); err != nil {
+					t.Fatal(err)
+				}
+				var failed bool
+				if err := f.db.NewRaw(`SELECT terminal_outcome='failed' AND settled_at IS NOT NULL
+					FROM matching_provider_dependency WHERE parent_run_id=? AND request_id=?`,
+					f.runID, hydration.ID).Scan(ctx, &failed); err != nil || !failed {
+					t.Fatalf("recording failure not settled: %t, %v", failed, err)
+				}
+			}
+			saveCard(recordingKey, card, recordingGraph, nil)
+			ready, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+			if err != nil || !ready.Exhausted {
+				t.Fatalf("expected complete snapshot: %+v, %v", ready, err)
+			}
+			at := deliver(first)
+			assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, first, at, "retry_window_expired")
+			countScorers(stage)
+			assertRequests()
+			assertNoFallback()
+			return
+		}
+		accepted, err := f.repository.GetOperation(ctx, search.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		settleSearch := func(ctx context.Context) error {
+			return operations.SucceedForProviderDelivery(ctx, accepted, accepted.ProviderExecutionEpoch, "provider_response_saved")
+		}
+		park := func(jobID int64) int64 {
+			t.Helper()
+			race := scenario == "incomplete search" && jobID == first
+			if race {
+				// Stage zero ranks once per snapshot. Settle on a second connection
+				// after observing the wake generation, before the run CAS.
+				bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+				defer cancel()
+				handled, claim, err := f.repository.ClaimCurrentFallbackWake(bounded, f.runID, currentFallbackRunningJob(t, f), 1)
+				if err != nil || !handled || claim == nil {
+					t.Fatalf("claim racing wake: %t %+v %v", handled, claim, err)
+				}
+				reads := 0
+				changed, err := f.repository.FinishCurrentFallbackWake(bounded, client, f.runID, *claim,
+					func(captures []persistence.IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
+						reads++
+						if reads == 1 {
+							if err := settleSearch(bounded); err != nil {
+								return nil, err
+							}
+						}
+						return service.RankCurrentFallbackReleases(captures, releases)
+					})
+				if err != nil || !changed || reads != 2 {
+					t.Fatalf("wake generation recheck: changed=%t reads=%d err=%v", changed, reads, err)
+				}
+			} else {
+				deliver(jobID)
+			}
+			var timer int64
+			if err := f.db.NewRaw(`SELECT max(j.id) FROM matching_delivery d JOIN river_job j ON j.id=d.river_job_id
+				JOIN matching_run r ON r.id=d.run_id JOIN operation op ON op.id=r.operation_id
+				WHERE d.run_id=? AND d.operation_attempt=1 AND d.consumed_at IS NULL
+					AND (NOT ? OR j.state='scheduled')
+				HAVING count(*)=1 AND bool_and(r.state='waiting_provider' AND r.current_river_job_id=j.id
+					AND op.river_job_id=j.id AND j.state='scheduled' AND j.scheduled_at=? AND j.id<>?)`,
+				f.runID, race, deadline, jobID).Scan(ctx, &timer); err != nil {
+				t.Fatalf("expected one timer at %v: %v", deadline, err)
+			}
+			countScorers(stage)
+			assertRequests()
+			return timer
+		}
+		timer := park(first)
+		if scenario != "incomplete search" {
+			if err := settleSearch(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var competing int64
+		if err := f.db.NewRaw(`SELECT max(river_job_id) FROM matching_delivery WHERE run_id=? AND operation_attempt=1
+			AND consumed_at IS NULL AND river_job_id<>? HAVING count(*)=1`, f.runID, timer).Scan(ctx, &competing); err != nil {
+			t.Fatal(err)
+		}
+		timeout := park(competing)
+		if timeout == timer {
+			t.Fatal("competing wake did not replace the parked registration")
+		}
+		assertNoFallback()
+		var at time.Time
+		if expiry {
+			// Advance the fixture by nine minutes without aging the delivery lease.
+			advance(9)
+			if _, err := f.db.NewRaw(`UPDATE river_job SET scheduled_at=scheduled_at-interval '9 minutes' WHERE id=?`,
+				timeout).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			at = deliver(timeout)
+			assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, timeout, at, "retry_window_expired")
+			assertNoFallback()
+			assertRequests()
+		}
+		var running bool
+		if err := f.db.NewRaw(`SELECT child.state='running' AND child.attempt=? AND child.river_job_id=?
+			AND child.provider_execution_epoch=? AND child.provider_delivery_claimed_at IS NOT NULL
+			AND dep.terminal_outcome IS NULL AND dep.settled_at IS NULL
+			FROM matching_provider_dependency dep JOIN operation child ON child.id=dep.request_id
+			WHERE dep.parent_run_id=? AND dep.request_id=?`, hydrationFence.Attempt, hydrationFence.RiverJobID,
+			hydrationFence.ExecutionEpoch, f.runID, hydration.ID).Scan(ctx, &running); err != nil || !running {
+			t.Fatalf("%s still pending before settlement: %t, %v", key, running, err)
+		}
+		saveCard(key, raw, graph, &hydrationFence)
+		var previous int64
+		if err := f.db.NewRaw(`SELECT max(id) FROM matching_delivery WHERE run_id=? AND operation_attempt=1
+			HAVING bool_and((consumed_at IS NULL)=(NOT ? AND river_job_id=?))`, f.runID, expiry, timeout).Scan(ctx, &previous); err != nil {
+			t.Fatalf("unexpected open wake before settlement: %v", err)
+		}
+		if err := operations.SucceedForProviderDelivery(ctx, hydration, hydrationFence.ExecutionEpoch, "provider_response_saved"); err != nil {
+			t.Fatal(err)
+		}
+		var late int64
+		if err := f.db.NewRaw(`SELECT max(d.river_job_id) FROM matching_delivery d
+			JOIN matching_provider_dependency dep ON dep.parent_run_id=d.run_id AND dep.request_id=?
+			WHERE d.run_id=? AND d.operation_attempt=1 AND d.id>? AND dep.terminal_outcome='succeeded'
+			HAVING count(*)=1 AND bool_and(d.consumed_at IS NULL AND d.claimed_execution_epoch IS NULL)`,
+			hydration.ID, f.runID, previous).Scan(ctx, &late); err != nil {
+			t.Fatalf("%s settlement wake: %v", key, err)
+		}
+		lateAt := deliver(late)
+		assertRequests()
+		if scenario == "incomplete search" {
+			assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, late, lateAt, "retry_window_expired")
+			countScorers(0)
+			assertNoFallback()
+			return
+		}
+		if !expiry {
+			countScorers(len(plan.Stages))
+			switch scenario {
+			case "manual decision":
+				_, err = f.db.NewRaw(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`,
+					f.admission.GroupID).Exec(ctx)
+			case "new generation", "startup superseded":
+				err = f.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{f.admission.GroupID})
+				})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			deliver(timeout) // The displaced timer cannot take over scoring.
+			job := currentFallbackRunningJob(t, f)
+			score(job)
+			done := readQuiescedMatchingGraph(t, f)
+			if done.OperationState != "succeeded" || done.RunState != "succeeded" {
+				t.Fatalf("terminal calculation: %+v", done)
+			}
+			score(job)
+			countScorers(len(plan.Stages))
+			assertRequests()
+			if replay := readQuiescedMatchingGraph(t, f); replay.ExecutionEpoch != done.ExecutionEpoch ||
+				replay.Evaluations != done.Evaluations || replay.ApplyRequests != done.ApplyRequests {
+				t.Fatalf("replayed scoring delivery changed result: before=%+v after=%+v", done, replay)
+			}
+			if scenario != "last recording" {
+				if done.Evaluations != 0 || done.ApplyRequests != 0 || done.OperationStage != "stale" {
+					t.Fatalf("superseded calculation published: %+v", done)
+				}
+				if scenario == "startup superseded" {
+					var pending bool
+					if err := f.db.NewRaw(`SELECT t.reconciliation_generation IS NULL AND g.requested_generation=1
+						AND g.reconciled_generation=0 FROM matching_run_target t
+						JOIN incoming_matching_generation g ON g.group_id=t.group_id WHERE t.run_id=?`,
+						f.runID).Scan(ctx, &pending); err != nil || !pending {
+						t.Fatalf("startup run must leave the first request pending: %t, %v", pending, err)
+					}
+				}
+				return
+			}
+			var complete bool
+			if err := f.db.NewRaw(`SELECT current_fallback_input->>'completion'='exhausted'
+				AND jsonb_array_length(current_fallback_input->'scored_stages')=?
+				AND EXISTS (SELECT 1 FROM matching_provider_dependency WHERE parent_run_id=? AND request_id=?
+					AND current_calculation_recording_used)
+				FROM incoming_match_evaluation WHERE target_run_id=?`, len(plan.Stages), f.runID, hydration.ID, f.runID).
+				Scan(ctx, &complete); err != nil || !complete || done.Evaluations != 1 || done.ApplyRequests > 1 {
+				t.Fatalf("expected one complete evaluation using the final recording: %+v, %v", done, err)
+			}
+			return
+		}
+		var untouched bool
+		if err := f.db.NewRaw(`SELECT claimed_execution_epoch IS NULL AND claimed_attempted_at IS NULL AND consumed_at IS NULL
+			FROM matching_delivery WHERE run_id=? AND operation_attempt=1 AND river_job_id=?`,
+			f.runID, late).Scan(ctx, &untouched); err != nil || !untouched {
+			t.Fatalf("late wake %d untouched: %t, %v", late, untouched, err)
+		}
+		assertMatchingTerminalDiagnostic(t, ctx, f.db, f.runID, timeout, at, "retry_window_expired")
+		countScorers(0)
+		assertNoFallback()
+		retry, err := f.repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, f.runID, client,
+			persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil)
+		if err != nil || retry == nil || retry.Attempt != 2 || retry.RiverJobID == nil {
+			t.Fatalf("explicit fallback retry: %+v, %v", retry, err)
+		}
+		deliver(*retry.RiverJobID)
+		assertRequests()
+		pending, err := inventory.ReadPendingCurrentRequests(ctx)
+		if err != nil || len(pending) != 1 || pending[0].GroupID != f.admission.GroupID ||
+			pending[0].RequestedGeneration != 2 || pending[0].ReconciledGeneration != 1 || pending[0].LocalOnly || pending[0].ResumeLocal {
+			t.Fatalf("expected fresh reconciliation after retry: %+v, %v", pending, err)
+		}
+		return
 	}
-	epoch, claimed, err := f.repository.ClaimProviderOperationDelivery(ctx, hydration.ID, hydration.Attempt, *hydration.RiverJobID)
-	if err != nil || !claimed {
-		t.Fatalf("claim release hydration: claimed=%t err=%v", claimed, err)
-	}
-	if _, err := f.db.NewRaw(`UPDATE operation SET state='running',stage='fetching_provider',started_at=now() WHERE id=?`, hydrationID).Exec(ctx); err != nil {
-		t.Fatal(err)
-	}
-	hydrationFence := persistence.ProviderDeliveryFence{OperationID: hydrationID, Attempt: hydration.Attempt, RiverJobID: *hydration.RiverJobID, ExecutionEpoch: epoch}
 	saveCard(releaseKey, release, graph, &hydrationFence)
 	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
 		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
 	}
-	if recordingOutage {
+	if scenario == "recording outage" {
 		wake() // Admit D through the current stage's recording manifest.
-		failCurrentFallbackRecording(t, f, service.NewOperationsWithRiver(f.repository, client), recordingID)
+		failCurrentFallbackRecording(t, f, operations, recordingID)
 		wake()
 		countScorers(0)
 		groupID := f.admission.GroupID
@@ -397,12 +757,7 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 		WHERE parent_run_id=? AND cache_key=?`, f.runID, "recording-lookup:"+recordingID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	card := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fallback Track","artist-credit":[],"releases":[]}`, recordingID))
-	graph, err = service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: card}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	saveCard("recording-lookup:"+recordingID, card, graph, nil)
+	saveCard(recordingKey, card, recordingGraph, nil)
 	request, err := provider.PrepareOperation(ctx, "recording_lookup", recordingID, 0, 0, false)
 	if err != nil {
 		t.Fatal(err)
@@ -416,19 +771,13 @@ func runCurrentFallbackRecording(t *testing.T, recordingOutage bool) {
 	}
 	wake()
 	countScorers(1)
-	worker := jobs.NewCurrentFallbackCalculationWorker(acquisition, f.repository, service.NewOperations(f.repository))
 	for index := range plan.Stages {
 		if index > 0 {
 			acceptFallbackFixtureSearch(t, f, cache, index, "", "")
 			wake()
 			countScorers(index + 1)
 		}
-		if err := worker.Work(ctx, &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
-			JobRow: &rivertype.JobRow{ID: currentFallbackRunningJob(t, f), Attempt: 1},
-			Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
-		}); err != nil {
-			t.Fatalf("finish stage %d: %v", index, err)
-		}
+		score(currentFallbackRunningJob(t, f))
 		if index+1 < len(plan.Stages) {
 			var published bool
 			if err := f.db.NewRaw(`SELECT EXISTS(SELECT 1 FROM incoming_match_evaluation WHERE target_run_id=?)`,
@@ -474,14 +823,6 @@ func readFallbackFixturePlan(t *testing.T, f fallbackSQLRun) policy.TypedFallbac
 
 func failCurrentFallbackRecording(t *testing.T, f fallbackSQLRun, operations *service.Operations, recordingID string) {
 	t.Helper()
-	// The startup fixture has no reconciliation generation. Model ACK without a catalog apply.
-	if _, err := f.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=1,reconciled_generation=1
-		WHERE group_id=? AND catalog_apply_receipt IS NULL`, f.admission.GroupID).Exec(f.ctx); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.db.NewRaw(`UPDATE matching_run_target SET reconciliation_generation=1 WHERE run_id=?`, f.runID).Exec(f.ctx); err != nil {
-		t.Fatal(err)
-	}
 	var id uuid.UUID
 	if err := f.db.NewRaw(`SELECT d.request_id FROM matching_provider_dependency d
 		JOIN matching_acquisition a ON a.run_id=d.parent_run_id

@@ -1,6 +1,10 @@
 package persistence
 
-import "github.com/riverqueue/river"
+import (
+	"time"
+
+	"github.com/riverqueue/river"
+)
 
 const MusicBrainzFetchQueue = "provider-musicbrainz"
 const MusicBrainzTTLBackgroundJobKind = "musicbrainz_ttl_fetch_v1"
@@ -24,3 +28,5 @@ func MusicBrainzFetchOpts(endpoint string, options *river.InsertOpts) *river.Ins
 
 // MusicBrainzLookupAttemptLimit bounds transient failures on a direct lookup.
 const MusicBrainzLookupAttemptLimit = 3
+
+const MusicBrainzLookupRetryWindow = 10 * time.Minute

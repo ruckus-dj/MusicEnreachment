@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -14,6 +15,7 @@ import (
 )
 
 type currentFallbackRuntimeRepository interface {
+	FinishCurrentFallbackWake(context.Context, persistence.RiverInserter, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, persistence.CurrentFallbackRanker) (bool, error)
 	ClaimCurrentFallbackWake(context.Context, uuid.UUID, int64, int) (bool, *persistence.CurrentFallbackCalculationDelivery, error)
 	ClaimCurrentFallbackCalculationDelivery(context.Context, uuid.UUID, int64, int) (*persistence.CurrentFallbackCalculationDelivery, error)
 	ReadCurrentFallbackReadiness(context.Context, uuid.UUID, persistence.CurrentFallbackRanker) (persistence.CurrentFallbackCalculationStart, error)
@@ -45,12 +47,20 @@ func (acquisition *MatchingAcquisitionService) FetchFallbackArtistCatalog(ctx co
 	if err != nil || input == nil {
 		return err
 	}
+	if !time.Now().Before(input.Deadline) {
+		return nil
+	}
+	bounded, cancel := context.WithDeadline(ctx, input.Deadline)
+	defer cancel()
 	scope, err := fetch.matchingLocalRecheckProviderScope(ctx, input.Source)
 	if err != nil {
 		return err
 	}
-	receipt, err := fetch.musicBrainzCatalog(scope).DiscoverArtistCatalog(ctx, input.Members, input.Stage.Query)
+	receipt, err := fetch.musicBrainzCatalog(scope).DiscoverArtistCatalog(bounded, input.Members, input.Stage.Query)
 	if err != nil {
+		if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
+			return nil
+		}
 		if ctx.Err() == nil && musicbrainz.UnavailableReason(err) != "" {
 			if saveErr := repository.RecordFallbackArtistOutage(ctx, job); saveErr != nil {
 				return errors.Join(err, saveErr)
@@ -83,6 +93,16 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		changed, err := repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, persistence.ErrCurrentFallbackScopeChanged)
 		return true, changed, err
 	}
+	finish := func() (bool, bool, error) {
+		changed, err := repository.FinishCurrentFallbackWake(ctx, acquisition.river, runID, *delivery, RankCurrentFallbackReleases)
+		if err != nil {
+			changed, err = repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, err)
+		}
+		return true, changed, err
+	}
+	if !time.Now().Before(delivery.Deadline) {
+		return finish()
+	}
 	observed, err := repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	var missing persistence.CurrentFallbackInputMissing
 	// The final cursor revisits earlier stages. A complete browse can expose
@@ -103,13 +123,16 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, missing.Unqueued)
 		if err != nil {
 			if errors.Is(err, ErrMatchingAcquisitionRecordingCardsUnavailable) {
-				err = persistence.CurrentFallbackProviderFailure{Recording: true}
+				err = persistence.CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: true}
 			} else if errors.Is(err, mbcatalog.ErrSourceChanged) {
 				err = persistence.ErrCurrentFallbackScopeChanged
 			}
 			break
 		}
 		observed, err = repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
+	}
+	if !time.Now().Before(delivery.Deadline) {
+		return finish()
 	}
 	var changed bool
 	switch {
@@ -129,6 +152,9 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, children)
 	}
 	if err != nil {
+		if !time.Now().Before(delivery.Deadline) {
+			return finish()
+		}
 		changed, err = acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, observed.Order, err)
 	}
 	return true, changed, err
@@ -148,6 +174,10 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
 	if !start.Exhausted {
+		if !time.Now().Before(delivery.Deadline) {
+			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order,
+				persistence.CurrentFallbackProviderFailure{RetryWindowExpired: true})
+		}
 		if start.NextStage == nil {
 			return false, fmt.Errorf("current fallback calculation has no next stage")
 		}
@@ -188,18 +218,29 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	return changed, nil
 }
 
+func currentFallbackProviderFacts(provider persistence.CurrentFallbackProviderFailure) deliverydiagnostic.Facts {
+	reason := "provider_result_missing"
+	if provider.RetryWindowExpired {
+		reason = "retry_window_expired"
+	}
+	return deliverydiagnostic.Facts{
+		Reason: reason, Role: deliverydiagnostic.RoleProviderResponse,
+		RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs,
+	}
+}
+
 func (acquisition *MatchingAcquisitionService) handleCurrentFallbackFailure(ctx context.Context, repository currentFallbackRuntimeRepository,
 	runID uuid.UUID, delivery persistence.CurrentFallbackCalculationDelivery, order int64, cause error,
 ) (bool, error) {
 	var provider persistence.CurrentFallbackProviderFailure
 	if errors.As(cause, &provider) {
+		if provider.RetryWindowExpired {
+			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, delivery, order, cause)
+		}
 		if provider.RequestID != uuid.Nil {
 			return repository.FailMatchingDeliveryForProviderDependency(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim, provider.RequestID, provider.Recording)
 		}
-		facts := deliverydiagnostic.Facts{
-			Reason: "retry_window_expired", Role: deliverydiagnostic.RoleProviderResponse,
-			RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs,
-		}
+		facts := currentFallbackProviderFacts(provider)
 		if provider.Recording {
 			return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, delivery.JobID, delivery.Claim,
 				"Required MusicBrainz recording cards did not become available in time; retry matching or review the incoming group.", facts)

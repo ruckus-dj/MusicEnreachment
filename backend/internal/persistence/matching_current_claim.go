@@ -168,5 +168,8 @@ func (o *currentClaimObservation) claim(ctx context.Context, tx bun.Tx, phase st
 		}
 		claim.RecordingDeadline = o.startedAt.Add(matchingRecordingHydrationTimeout)
 	}
+	if o.startedAt == nil {
+		o.startedAt = &now
+	}
 	return claim, nil
 }

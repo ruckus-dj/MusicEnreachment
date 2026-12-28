@@ -26,9 +26,10 @@ type FallbackArtistDelivery struct {
 }
 
 type FallbackArtistInput struct {
-	Source  AutomaticFallbackProviderSource
-	Members []MatchingAcquisitionCapturedMember
-	Stage   policy.TypedFallbackQueryStage
+	Deadline time.Time
+	Source   AutomaticFallbackProviderSource
+	Members  []MatchingAcquisitionCapturedMember
+	Stage    policy.TypedFallbackQueryStage
 }
 
 // River can reuse an attempt number after rescue. Record only the exact
@@ -99,7 +100,7 @@ func (repository *SetupManagerRepository) FallbackArtistCatalog(ctx context.Cont
 			return nil
 		}
 		generation, err := lockCurrentFallbackGeneration(ctx, tx, job.RunID, route.GroupID)
-		if err != nil || !generation.Owned {
+		if err != nil || !generation.Owned || generation.Superseded {
 			return err
 		}
 		var claimed int64
@@ -107,9 +108,10 @@ func (repository *SetupManagerRepository) FallbackArtistCatalog(ctx context.Cont
 			JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision
 				AND p.input->>'artist_job_id'=j.id::text AND p.input->>'artist_target'=? AND p.input->>'stage_index'=?::text
 			JOIN matching_run r ON r.id=a.run_id AND r.quiesced_at IS NULL
+			JOIN operation parent ON parent.id=r.operation_id AND parent.attempt=? AND parent.state IN ('queued','running')
 			WHERE j.id=? AND j.kind=? AND j.queue=? AND j.state='running' AND j.attempt=? AND j.attempted_at=?
 			AND j.args=jsonb_build_object('run_id',a.run_id::text) FOR UPDATE OF j,a`,
-			job.RunID, route.Phase, selection.ArtistTarget, index, job.JobID, job.Kind(), MusicBrainzFetchQueue, job.Attempt, job.AttemptedAt).Scan(ctx, &claimed)
+			job.RunID, route.Phase, selection.ArtistTarget, index, selection.ArtistOperationAttempt, job.JobID, job.Kind(), MusicBrainzFetchQueue, job.Attempt, job.AttemptedAt).Scan(ctx, &claimed)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -120,8 +122,18 @@ func (repository *SetupManagerRepository) FallbackArtistCatalog(ctx context.Cont
 		if err != nil || saved != nil {
 			return err
 		}
+		// Artist discovery has no independent lookup budget. Fence both
+		// the initial dispatch and acceptance of its stage fact.
+		if route.StartedAt == nil {
+			return nil
+		}
+		deadline := route.StartedAt.Add(matchingRecordingHydrationTimeout)
+		if !time.Now().Before(deadline) {
+			return nil
+		}
 		if result == nil {
-			input = &FallbackArtistInput{Source: AutomaticFallbackProviderSource(*intent.FallbackProviderSource), Members: MatchingMembersFromCaptures(target.Captures), Stage: stage}
+			input = &FallbackArtistInput{Deadline: deadline,
+				Source: AutomaticFallbackProviderSource(*intent.FallbackProviderSource), Members: MatchingMembersFromCaptures(target.Captures), Stage: stage}
 			return nil
 		}
 		if result.Stage != stage || result.validate() != nil {
@@ -133,6 +145,9 @@ func (repository *SetupManagerRepository) FallbackArtistCatalog(ctx context.Cont
 				return ErrMatchingCanonicalDependenciesStale
 			}
 			return err
+		}
+		if !time.Now().Before(deadline) {
+			return nil
 		}
 		return insertMatchingFallbackStageFact(ctx, tx, job.RunID, index, *result)
 	})

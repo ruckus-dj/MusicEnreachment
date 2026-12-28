@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
@@ -67,6 +68,7 @@ func currentFallbackRanker(rank CurrentFallbackRanker) currentFallbackStageRanke
 }
 
 type currentFallbackCalculationRoute struct {
+	StartedAt  *time.Time      `bun:"started_at"`
 	GroupID    uuid.UUID       `bun:"group_id"`
 	Phase      string          `bun:"phase"`
 	Revision   int64           `bun:"revision"`
@@ -76,6 +78,7 @@ type currentFallbackCalculationRoute struct {
 
 type currentFallbackSelection struct {
 	StageIndex             *int   `json:"stage_index"`
+	FinalRecheck           int    `json:"final_recheck,omitempty"`
 	ArtistJobID            int64  `json:"artist_job_id,omitempty"`
 	ArtistOperationAttempt int    `json:"artist_operation_attempt,omitempty"`
 	ArtistTarget           string `json:"artist_target,omitempty"`
@@ -98,9 +101,10 @@ func (route currentFallbackCalculationRoute) selection(plan policy.TypedFallback
 
 func readCurrentFallbackCalculationRoute(ctx context.Context, tx bun.Tx, runID uuid.UUID) (currentFallbackCalculationRoute, error) {
 	var route currentFallbackCalculationRoute
-	err := tx.NewRaw(`SELECT target.group_id,phase.phase,phase.revision,phase.input,acquisition.intent
+	err := tx.NewRaw(`SELECT parent.started_at,target.group_id,phase.phase,phase.revision,phase.input,acquisition.intent
 		FROM matching_acquisition acquisition
 		JOIN matching_run run ON run.id=acquisition.run_id
+		JOIN operation parent ON parent.id=run.operation_id
 		JOIN matching_acquisition_phase phase ON phase.run_id=run.id AND phase.revision=acquisition.revision AND phase.phase=acquisition.current_phase
 		JOIN matching_run_target target ON target.run_id=run.id
 		WHERE run.id=? AND run.operation_id=run.id AND run.quiesced_at IS NULL
@@ -150,6 +154,11 @@ func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.
 			return err
 		}
 		if scoring {
+			if start.Exhausted && route.StartedAt != nil && time.Since(*route.StartedAt) >= matchingRecordingHydrationTimeout {
+				if err := validateFallbackReadyAtDeadline(ctx, tx, runID, route.StartedAt.Add(matchingRecordingHydrationTimeout), start.CurrentFallbackCalculationInput); err != nil {
+					return err
+				}
+			}
 			if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
 				return fmt.Errorf("allocate current fallback calculation order: %w", err)
 			}

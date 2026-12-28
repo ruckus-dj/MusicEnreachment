@@ -132,6 +132,11 @@ func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(
 			return err
 		}
 		next := parkCurrentFallbackDelivery(candidate.RunID, now)
+		if fallbackWindowClosed(owner.operation) {
+			// Recover the observation immediately. It reinstalls the exact
+			// child cutoff if the missing delivery was a deadline wake.
+			next = parkCurrentFallbackUntil(candidate.RunID, now)
+		}
 		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation {
 			next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
 				return appendCurrentFallbackPhase(ctx, tx, candidate.RunID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil)

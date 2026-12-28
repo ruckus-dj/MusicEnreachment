@@ -700,7 +700,11 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		if operation.StartedAt != nil {
 			started = *operation.StartedAt
 		}
-		lookupDeadline = started.Add(musicBrainzLookupRetryWindow)
+		// This deadline is per durable attempt, not per River delivery. StartedAt is
+		// retained across retries except when a disabled catalog pauses the job.
+		// Queue waits between deliveries, admission and HTTP share this outer bound.
+		// The transport still gives each admitted request at most 60 seconds.
+		lookupDeadline = started.Add(persistence.MusicBrainzLookupRetryWindow)
 		if !operations.now().Before(lookupDeadline) {
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
@@ -1045,11 +1049,6 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 	return operations.FailForProviderDelivery(ctx, operation, epoch, stage, safe, outcome)
 }
 
-// This deadline is per durable attempt, not per River delivery. StartedAt is
-// retained across retries except when a disabled catalog pauses the job.
-// Queue waits between deliveries, admission and HTTP share this outer bound.
-// The transport still gives each admitted request at most 60 seconds.
-const musicBrainzLookupRetryWindow = 10 * time.Minute
 const musicBrainzLookupAdmissionTimeoutMessage = "The MusicBrainz lookup timed out waiting for provider capacity."
 
 var (

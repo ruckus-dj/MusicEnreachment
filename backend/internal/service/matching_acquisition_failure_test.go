@@ -36,6 +36,17 @@ func TestMatchingAcquisitionFencesFailedProviderDependency(t *testing.T) {
 		t.Fatalf("failed dependency performed provider work: phases=%d children=%d parked=%d prepared=%d, want none",
 			len(repository.phases), len(repository.children), len(repository.parked), len(provider.prepared))
 	}
+
+	for _, recording := range []bool{false, true} {
+		missing := persistence.CurrentFallbackProviderFailure{Recording: recording}
+		if got := currentFallbackProviderFacts(missing).Reason; got != "provider_result_missing" {
+			t.Fatalf("missing fallback result (recording=%t): reason=%q", recording, got)
+		}
+		missing.RetryWindowExpired = true
+		if got := currentFallbackProviderFacts(missing).Reason; got != "retry_window_expired" {
+			t.Fatalf("expired fallback window (recording=%t): reason=%q", recording, got)
+		}
+	}
 }
 
 func TestMatchingAcquisitionRejectsMalformedDiscography(t *testing.T) {

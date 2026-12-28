@@ -108,6 +108,13 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		if err != nil || operation == nil {
 			return err
 		}
+		generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, live.Target.GroupID)
+		if err != nil {
+			return err
+		}
+		if !generation.Owned || generation.Superseded || generation.PendingUnbound {
+			return ErrIncomingMatchConflict
+		}
 		if inputUnavailable {
 			return fmt.Errorf("%w: %w", ErrCurrentFallbackCalculationInputsChanged, inputErr)
 		}
