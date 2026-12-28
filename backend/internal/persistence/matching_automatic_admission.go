@@ -154,11 +154,14 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		if admission.RequestGeneration > 0 {
 			var requested int64
 			err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &requested)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIncomingMatchConflict
+			}
+			if err != nil {
 				return fmt.Errorf("automatic artist matching admission: read request generation: %w", err)
 			}
-			if err != nil || requested != admission.RequestGeneration {
-				return ErrIncomingMatchConflict
+			if requested != admission.RequestGeneration {
+				return ErrIncomingMatchingAdmissionInputsChanged
 			}
 		}
 		var group struct {
@@ -185,7 +188,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
 		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
-			return ErrIncomingMatchConflict
+			return ErrIncomingMatchingAdmissionInputsChanged
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)
 		if err != nil {
@@ -210,7 +213,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		}
 		_, artist := policy.PlanIdentifiedQueries(tagSets, metadataCapture)
 		if expected := policy.PlanArtistQuery(tagSets); !artist || expected == "" || expected != request.Query {
-			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w", ErrIncomingMatchConflict)
+			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w", ErrIncomingMatchingAdmissionInputsChanged)
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadataCapture)
 		if err != nil {

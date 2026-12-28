@@ -137,11 +137,14 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		if admission.RequestGeneration > 0 {
 			var requested int64
 			err := tx.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=? FOR UPDATE`, admission.GroupID).Scan(ctx, &requested)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrIncomingMatchConflict
+			}
+			if err != nil {
 				return fmt.Errorf("automatic fallback matching admission: read request generation: %w", err)
 			}
-			if err != nil || requested != admission.RequestGeneration {
-				return ErrIncomingMatchConflict
+			if requested != admission.RequestGeneration {
+				return ErrIncomingMatchingAdmissionInputsChanged
 			}
 		}
 		var group struct {
@@ -168,7 +171,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
 		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
-			return ErrIncomingMatchConflict
+			return ErrIncomingMatchingAdmissionInputsChanged
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)
 		if err != nil {
@@ -195,7 +198,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return fmt.Errorf("automatic fallback matching captured plan is invalid: %w", err)
 		}
 		if artistBearing || !bytes.Equal(planBytes, expectedBytes) {
-			return fmt.Errorf("automatic fallback matching plan differs from captured metadata: %w", ErrIncomingMatchConflict)
+			return fmt.Errorf("automatic fallback matching plan differs from captured metadata: %w", ErrIncomingMatchingAdmissionInputsChanged)
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadata)
 		if err != nil {

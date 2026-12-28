@@ -9,9 +9,11 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -56,6 +58,7 @@ type reconcileAdmissionStub struct {
 	seen       map[uuid.UUID]bool
 	groups     []uuid.UUID
 	failOnCall int
+	conflict   error
 }
 
 type reconcileCurrentRequestsStub struct {
@@ -108,6 +111,9 @@ func (stub *reconcileAdmissionStub) AdmitAutomaticArtistMatchingRun(_ context.Co
 		return persistence.AutomaticArtistMatchingAdmissionResult{}, fmt.Errorf("admission fields not fenced or canonical")
 	}
 	stub.groups = append(stub.groups, admission.GroupID)
+	if stub.conflict != nil {
+		return persistence.AutomaticArtistMatchingAdmissionResult{}, stub.conflict
+	}
 	if stub.failOnCall > 0 && len(stub.groups) == stub.failOnCall {
 		return persistence.AutomaticArtistMatchingAdmissionResult{}, errors.New("simulated transaction failure")
 	}
@@ -142,6 +148,45 @@ func TestIncomingMatchingCurrentReconciliationPlansAllGroupsAndReplaysAdmissions
 		quiesced[firstID] != 2 || quiesced[secondID] != 2 || len(quiesced) != 2 ||
 		!admission.seen[firstID] || !admission.seen[secondID] {
 		t.Fatalf("refresh=%d queries=%v admitted=%v acknowledged=%v quiesced=%v", refresh.calls, provider.queries, admission.groups, requests.acked, requests.quiesced)
+	}
+
+	// Hold either group in turn. Only the last conflict controls the dirty
+	// recheck, while neither group alone explains the whole delivery.
+	admission.conflict = persistence.ErrIncomingMatchingGroupingDirty
+	for _, busy := range []uuid.UUID{firstID, secondID} {
+		service.searching.Store(busy, struct{}{})
+		err := service.ReconcileCurrent(t.Context(), delivery)
+		service.searching.Delete(busy)
+		busyLast := busy.String() == max(firstID.String(), secondID.String())
+		if !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || !errors.Is(err, persistence.ErrIncomingMatchConflict) ||
+			errors.Is(err, ErrIncomingMatchingSearchBusy) != busyLast || errors.Is(err, admission.conflict) == busyLast ||
+			IncomingMatchingConflictReason(err) != "reason_unknown" {
+			t.Fatalf("busy last=%t, conflict=%v, reason=%q", busyLast, err, IncomingMatchingConflictReason(err))
+		}
+	}
+	err := service.ReconcileCurrent(t.Context(), delivery)
+	if !errors.Is(err, admission.conflict) || IncomingMatchingConflictReason(err) != "inputs_changed" {
+		t.Fatalf("same category conflicts = %v, reason=%q", err, IncomingMatchingConflictReason(err))
+	}
+
+	dbErr := &pgconn.PgError{Code: "40001"}
+	admission.conflict = errors.Join(persistence.ErrIncomingMatchConflict, dbErr)
+	for _, busy := range []uuid.UUID{firstID, secondID} {
+		service.searching.Store(busy, struct{}{})
+		err := service.ReconcileCurrent(t.Context(), delivery)
+		service.searching.Delete(busy)
+		busyLast := busy.String() == max(firstID.String(), secondID.String())
+		if !errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || !errors.Is(err, persistence.ErrIncomingMatchConflict) ||
+			errors.Is(err, ErrIncomingMatchingSearchBusy) != busyLast || errors.Is(err, dbErr) == busyLast {
+			t.Fatalf("busy last=%t, wrong controlling conflict: %v", busyLast, err)
+		}
+		if busyLast {
+			if facts := deliverydiagnostic.FactsOf(err); facts.SQLState != dbErr.Code || facts.Reason != "database_contention" {
+				t.Fatalf("lost earlier database conflict: %+v", facts)
+			}
+		} else if state := deliverydiagnostic.SQLStateOf(err); state != dbErr.Code {
+			t.Fatalf("last conflict SQLSTATE = %q", state)
+		}
 	}
 }
 

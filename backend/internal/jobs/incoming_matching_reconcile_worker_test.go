@@ -1,13 +1,17 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -137,10 +141,18 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 		conflict   error
 		released   bool
 		releaseErr error
+		reason     string
 	}{
-		{name: "grouping conflict", conflict: persistence.ErrIncomingGroupingConflict, released: true},
-		{name: "match conflict", conflict: persistence.ErrIncomingMatchConflict, released: true},
-		{name: "proven grouping invalidation", conflict: persistence.ErrIncomingMatchingGroupingDirty, released: true},
+		{name: "grouping conflict", conflict: persistence.ErrIncomingGroupingConflict, released: true, reason: "reason_unknown"},
+		{name: "match conflict", conflict: persistence.ErrIncomingMatchConflict, released: true, reason: "reason_unknown"},
+		{name: "grouping invalidated", conflict: persistence.ErrIncomingGroupingInvalidated, released: true, reason: "inputs_changed"},
+		{name: "dirty grouping", conflict: persistence.ErrIncomingMatchingGroupingDirty, released: true, reason: "inputs_changed"},
+		{name: "admission changed", conflict: persistence.ErrIncomingMatchingAdmissionInputsChanged, released: true, reason: "inputs_changed"},
+		{name: "search busy", conflict: errors.Join(service.ErrIncomingMatchingReconciliationDeferred, service.ErrIncomingMatchingSearchBusy), released: true, reason: "resource_busy"},
+		{name: "secondary catalog busy", conflict: persistence.ErrSecondaryCatalogBusy, released: true, reason: "resource_busy"},
+		{name: "SQL priority", conflict: errors.Join(persistence.ErrIncomingMatchConflict, &pgconn.PgError{Code: "40001"}), released: true, reason: "database_contention"},
+		{name: "SQL before busy", conflict: deliverydiagnostic.WithFacts(service.ErrIncomingMatchingSearchBusy,
+			deliverydiagnostic.Facts{Reason: "database_contention", SQLState: "40001"}), released: true, reason: "database_contention"},
 		{name: "claim lost", conflict: persistence.ErrIncomingGroupingConflict},
 		{name: "release failed", conflict: persistence.ErrIncomingMatchConflict, releaseErr: releaseErr},
 	} {
@@ -166,9 +178,33 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 					t.Fatalf("stale claim returned %v, want no-op", safeErr)
 				}
 			default:
-				if !errors.As(safeErr, &snooze) || snooze.Duration != 6*time.Second ||
-					facts.Reason != "inputs_changed" || facts.Impact != deliverydiagnostic.ImpactDeferred {
-					t.Fatalf("Work error = %v, facts = %+v; want short inputs_changed snooze", safeErr, facts)
+				impact := deliverydiagnostic.ImpactDeferred
+				if test.reason == "database_contention" && facts.SQLState != "40001" {
+					t.Fatalf("lost SQLSTATE: %+v", facts)
+				}
+				if test.reason == "resource_busy" {
+					impact = deliverydiagnostic.ImpactWaiting
+				}
+				delay := 6 * time.Second
+				if test.conflict == persistence.ErrSecondaryCatalogBusy {
+					delay = time.Second
+				}
+				if !errors.As(safeErr, &snooze) || snooze.Duration != delay ||
+					facts.Reason != test.reason || facts.Impact != impact {
+					t.Fatalf("Work error = %v, facts = %+v; want short %s snooze", safeErr, facts, test.reason)
+				}
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&logs, nil))
+				job := reconcileWorkerTestJob(eventID, jobID, attempt)
+				stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: attempt, AttemptedAt: time.Unix(100, 1)}
+				job.AttemptedAt = &stamp.AttemptedAt
+				logged := diagnoseDelivery(logger, nil)(t.Context(), job.JobRow, func(context.Context) error { return err })
+				if !errors.As(logged, &snooze) || snooze.Duration != delay {
+					t.Fatalf("middleware changed snooze: %v", logged)
+				}
+				if !strings.Contains(logs.String(), `"diagnostic_ref":"`+stamp.Reference()+`"`) ||
+					!strings.Contains(logs.String(), `"reason":"`+test.reason+`"`) || strings.Contains(logs.String(), "reconcile current:") {
+					t.Fatalf("unexpected execution log: %s", logs.String())
 				}
 			}
 		})

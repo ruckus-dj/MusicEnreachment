@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -27,6 +28,30 @@ type incomingMatchingGroupingPreparation interface {
 // ErrIncomingMatchingDeliverySettled means that no worker completion or claim
 // release is required: grouping coalesced the wake, or its delivery fence moved.
 var ErrIncomingMatchingDeliverySettled = errors.New("incoming matching delivery already settled")
+
+// Keep only the last conflict in the error chain. Earlier groups must not
+// affect the dirty-grouping recheck or the worker's retry decision.
+type mixedMatchingConflicts struct{ error }
+
+func (e mixedMatchingConflicts) Unwrap() error { return e.error }
+
+func IncomingMatchingConflictReason(err error) string {
+	var mixed mixedMatchingConflicts
+	switch {
+	case errors.As(err, &mixed):
+		return "reason_unknown"
+	case errors.Is(err, ErrIncomingMatchingSearchBusy), errors.Is(err, persistence.ErrSecondaryCatalogBusy):
+		return "resource_busy"
+	case errors.Is(err, persistence.ErrIncomingGroupingInvalidated),
+		errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty),
+		errors.Is(err, persistence.ErrIncomingMatchingAdmissionInputsChanged):
+		return "inputs_changed"
+	case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
+		return "reason_unknown"
+	default:
+		return ""
+	}
+}
 
 type incomingMatchingPipelineObserver interface {
 	ObserveScanPipelineMatchingBlock(context.Context, uuid.UUID, int64) error
@@ -162,6 +187,8 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	}
 	deferred := false
 	var conflict error
+	var conflictSQLState string
+	var mixed bool
 	for _, request := range requests {
 		groupID := request.GroupID
 		group, exists := groups[groupID]
@@ -277,6 +304,12 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			// A competing delivery can finish immediately. Keep processing
 			// other groups and preserve the worker's short conflict retry.
+			if conflict != nil && IncomingMatchingConflictReason(conflict) != IncomingMatchingConflictReason(err) {
+				mixed = true
+			}
+			if state := deliverydiagnostic.SQLStateOf(err); state != "" {
+				conflictSQLState = state
+			}
 			conflict = err
 			continue
 		}
@@ -305,6 +338,17 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		}
 	}
 	if conflict != nil {
+		if mixed {
+			conflict = mixedMatchingConflicts{conflict}
+		}
+		// Retain the diagnostic without adding earlier errors to the retry decision.
+		if conflictSQLState != "" && deliverydiagnostic.SQLStateOf(conflict) == "" {
+			reason := "database_error"
+			if deliverydiagnostic.IsContentionSQLState(conflictSQLState) {
+				reason = "database_contention"
+			}
+			conflict = deliverydiagnostic.WithFacts(conflict, deliverydiagnostic.Facts{Reason: reason, SQLState: conflictSQLState})
+		}
 		return errors.Join(ErrIncomingMatchingReconciliationDeferred, conflict)
 	}
 	if deferred {

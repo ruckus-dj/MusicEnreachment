@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -65,11 +65,7 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 			return nil // Coalescence completed the fence, or a takeover owns it.
 		case errors.Is(err, persistence.ErrSecondaryCatalogBusy):
 			delay = time.Second
-		case errors.Is(err, persistence.ErrIncomingGroupingInvalidated), errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty):
-			slog.DebugContext(ctx, "retry incoming matching reconciliation", "stage", "matching", "reason", "grouping_invalidated")
-			delay = incomingMatchingInputsChangedSnooze
 		case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
-			slog.DebugContext(ctx, "retry incoming matching reconciliation", "stage", "matching", "reason", "unclassified_conflict")
 			delay = incomingMatchingInputsChangedSnooze
 		case errors.Is(err, service.ErrIncomingMatchingReconciliationDeferred):
 			delay = time.Minute
@@ -83,6 +79,12 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 		}
 		if !released {
 			return nil // A takeover already owns the work; do not snooze it.
+		}
+		// Middleware logs the selected reason with this execution's diagnostic_ref.
+		// Preserve infrastructure failures (including SQLSTATE) ahead of domain conflicts.
+		if reason := service.IncomingMatchingConflictReason(err); reason != "" &&
+			classifyDeliveryCause(err) == "" && deliverydiagnostic.FactsOf(err).Reason == "" {
+			err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{Reason: reason})
 		}
 		return snoozeDelivery(delay, err)
 	}

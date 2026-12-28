@@ -34,6 +34,8 @@ const (
 	IncomingMatchingGroupingStale     IncomingMatchingGroupingDisposition = "stale"
 )
 
+var ErrIncomingMatchingAdmissionInputsChanged = fmt.Errorf("automatic matching admission inputs changed: %w", ErrIncomingMatchConflict)
+
 // ErrIncomingMatchingGroupingDirty identifies the admission's explicit dirty
 // marker check, as distinct from revision, generation and other match fences.
 var ErrIncomingMatchingGroupingDirty = fmt.Errorf("matching grouping is dirty: %w", ErrIncomingMatchConflict)

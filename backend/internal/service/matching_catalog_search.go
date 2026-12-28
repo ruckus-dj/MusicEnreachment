@@ -12,6 +12,8 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+var ErrIncomingMatchingSearchBusy = fmt.Errorf("incoming catalog search in progress: %w", persistence.ErrIncomingMatchConflict)
+
 // A missing result or two nil fields mean the search is still pending.
 // Only a terminal failure allows moving on without a decision.
 type catalogSearchResult struct {
@@ -101,7 +103,7 @@ func (service *IncomingMatchingReconciliation) searchCurrentCatalogs(ctx context
 	// Separate River events can observe the same pending group. Only the
 	// active delivery should identify files and start work for this group.
 	if _, busy := service.searching.LoadOrStore(groupID, struct{}{}); busy {
-		return persistence.ErrIncomingMatchConflict
+		return ErrIncomingMatchingSearchBusy
 	}
 	defer service.searching.Delete(groupID)
 
