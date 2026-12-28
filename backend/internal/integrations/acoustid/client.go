@@ -10,11 +10,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -248,6 +252,106 @@ type formResponse struct {
 	body       []byte
 }
 
+type failureKey struct{}
+
+type failureTrace struct {
+	mu      sync.Mutex
+	step    int
+	phase   string
+	gotConn int
+	writes  int
+	reused  bool
+	attrs   []any
+}
+
+// WithFailureDiagnostics collects only safe WARN fields for one lookup.
+// Read them after Lookup returns. Trace callbacks may outlive the request.
+func WithFailureDiagnostics(ctx context.Context) (context.Context, func() []any) {
+	trace := &failureTrace{phase: "request"}
+	return context.WithValue(ctx, failureKey{}, trace), func() []any { return trace.attrs }
+}
+
+func (t *failureTrace) hooks() *httptrace.ClientTrace {
+	// Parallel dials can report earlier steps after a connection was selected.
+	advance := func(step int, phase string) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if step > t.step {
+			t.step, t.phase = step, phase
+		}
+	}
+	return &httptrace.ClientTrace{
+		DNSStart:          func(httptrace.DNSStartInfo) { advance(1, "dns") },
+		ConnectStart:      func(string, string) { advance(2, "connect") },
+		TLSHandshakeStart: func() { advance(3, "tls") },
+		GotConn: func(info httptrace.GotConnInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.gotConn++
+			t.reused = info.Reused
+			if t.step < 4 {
+				t.step, t.phase = 4, "write_request"
+			}
+		},
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.writes++
+			if info.Err == nil {
+				t.step, t.phase = 5, "response_headers"
+			}
+		},
+	}
+}
+
+func (t *failureTrace) record(phase, cause string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// A replay makes the connection and request phase ambiguous, but a
+	// failure observed while reading the returned body still has a known phase.
+	replay := t.gotConn > 1 || t.writes > 1
+	if phase == "" {
+		phase = t.phase
+		if replay {
+			phase = "request"
+		}
+	}
+	t.attrs = []any{"failure_phase", phase, "failure_cause", cause}
+	if !replay && t.gotConn == 1 {
+		t.attrs = append(t.attrs, "connection_reused", t.reused)
+	}
+}
+
+func failureCause(err error) string {
+	var dns *net.DNSError
+	var timeout net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "cancelled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection_reset"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.Is(err, syscall.EPIPE):
+		return "broken_pipe"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "unexpected_eof"
+	case errors.Is(err, io.EOF):
+		return "eof"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	default:
+		return "other"
+	}
+}
+
 // postForm sends one bounded form POST without following redirects and returns
 // the status, media type, and response body. Callers map statuses and payloads
 // to safe sentinel errors; upstream text never leaves this method.
@@ -301,13 +405,21 @@ func (c *Client) postForm(ctx context.Context, form url.Values) (formResponse, e
 		transportClient.Timeout = RequestTimeout
 	}
 	transportClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	trace, _ := ctx.Value(failureKey{}).(*failureTrace)
+	if trace != nil {
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace.hooks()))
+	}
 	response, err := transportClient.Do(req)
 	if err != nil {
+		// The public limiter can fail before the observed HTTP transport runs.
+		if trace != nil && provideractivity.FailedStage(ctx) == provideractivity.StageHTTPRequest {
+			trace.record("", failureCause(err))
+		}
 		return formResponse{}, safeRequestFailure(ctx, err, ErrRequest)
 	}
 	defer func() { _ = response.Body.Close() }()
 	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(response.Header.Get("Content-Type"), ";", 2)[0]))
-	data, err := readResponse(response)
+	data, err := readResponse(response, trace)
 	if err != nil {
 		if response.StatusCode != http.StatusOK {
 			return formResponse{}, httpStatusError{status: response.StatusCode}
@@ -420,20 +532,27 @@ func validEndpoint(endpoint string) bool {
 	return err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != "" && parsed.User == nil && parsed.RawQuery == "" && parsed.Fragment == ""
 }
 
-func readResponse(response *http.Response) ([]byte, error) {
+func readResponse(response *http.Response, trace *failureTrace) ([]byte, error) {
 	var source io.Reader = response.Body
 	if strings.EqualFold(strings.TrimSpace(response.Header.Get("Content-Encoding")), "gzip") {
 		reader, err := gzip.NewReader(response.Body)
 		if err != nil {
+			trace.record("gzip_header", failureCause(err))
 			return nil, err
 		}
 		defer func() { _ = reader.Close() }()
 		source = reader
 	} else if encoding := response.Header.Get("Content-Encoding"); encoding != "" && !strings.EqualFold(encoding, "identity") {
+		trace.record("body_read", "unsupported_encoding")
 		return nil, errors.New("unsupported content encoding")
 	}
 	data, err := io.ReadAll(io.LimitReader(source, MaxResponseSize+1))
 	if err != nil || len(data) > MaxResponseSize {
+		if err != nil {
+			trace.record("body_read", failureCause(err))
+		} else {
+			trace.record("body_read", "too_large")
+		}
 		return nil, errors.New("response unavailable")
 	}
 	return data, nil

@@ -5,13 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"reflect"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
@@ -51,6 +56,93 @@ func TestFailureDiagnosticAttributesDeadlineToObservedPhase(t *testing.T) {
 			code, _, safe := FailureDiagnostic(safeRequestFailure(ctx, errors.New("secret-token"), ErrRequest))
 			if code != tt.code || strings.Contains(safe, "secret-token") {
 				t.Fatalf("deadline diagnostic = %q, %q", code, safe)
+			}
+		})
+	}
+
+	const private = "private.test/" + applicationKey + "/" + fingerprint + "/" + recordingID
+	for _, tt := range []struct {
+		name  string
+		err   error
+		want  error
+		attrs []any
+	}{
+		{"queue", context.DeadlineExceeded, errSlotDeadline, nil},
+		{"before connection", syscall.ECONNREFUSED, ErrRequest, []any{"failure_phase", "request", "failure_cause", "connection_refused"}},
+		{"dns", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "dns", "failure_cause", "deadline"}},
+		{"connect", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "connect", "failure_cause", "deadline"}},
+		{"tls", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "tls", "failure_cause", "deadline"}},
+		{"write", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "write_request", "failure_cause", "deadline", "connection_reused", false}},
+		{"headers", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "response_headers", "failure_cause", "deadline", "connection_reused", false}},
+		{"reused", syscall.ECONNRESET, ErrRequest, []any{"failure_phase", "response_headers", "failure_cause", "connection_reset", "connection_reused", true}},
+		{"two connections", syscall.ECONNRESET, ErrRequest, []any{"failure_phase", "request", "failure_cause", "connection_reset"}},
+		{"two writes", context.DeadlineExceeded, errHTTPDeadline, []any{"failure_phase", "request", "failure_cause", "deadline"}},
+		{"replayed body", io.ErrUnexpectedEOF, ErrResponse, []any{"failure_phase", "body_read", "failure_cause", "unexpected_eof"}},
+		{"body", io.ErrUnexpectedEOF, ErrResponse, []any{"failure_phase", "body_read", "failure_cause", "unexpected_eof", "connection_reused", false}},
+		{"body deadline", context.DeadlineExceeded, ErrResponse, []any{"failure_phase", "body_read", "failure_cause", "deadline", "connection_reused", false}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			delivery := provideractivity.JobDelivery(42, 1, time.Now())
+			provideractivity.MarkStageForDelivery(delivery, "")
+			defer provideractivity.ClearDelivery(delivery)
+			ctx, attrs := WithFailureDiagnostics(provideractivity.WithDelivery(t.Context(), delivery))
+			var trace *httptrace.ClientTrace
+			base := acoustidTransportRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				defer func() { _ = req.Body.Close() }()
+				err := fmt.Errorf("%s: %w", private, tt.err)
+				if tt.name == "queue" {
+					provideractivity.ObserveWait(req.Context(), provideractivity.StageWaitingHTTPSlot)(err)
+					return nil, err
+				}
+				if tt.name == "before connection" {
+					return nil, err
+				}
+				trace = httptrace.ContextClientTrace(req.Context())
+				trace.DNSStart(httptrace.DNSStartInfo{Host: private})
+				if tt.name == "dns" {
+					return nil, err
+				}
+				trace.ConnectStart("tcp", private)
+				if tt.name == "connect" {
+					return nil, err
+				}
+				trace.TLSHandshakeStart()
+				if tt.name == "tls" {
+					trace.ConnectStart("tcp", private)
+					return nil, err
+				}
+				if tt.name == "write" {
+					trace.GotConn(httptrace.GotConnInfo{})
+					trace.WroteRequest(httptrace.WroteRequestInfo{Err: err})
+					return nil, err
+				}
+				var callbacks sync.WaitGroup
+				callbacks.Go(func() { trace.GotConn(httptrace.GotConnInfo{Reused: tt.name == "reused"}) })
+				callbacks.Go(func() { trace.WroteRequest(httptrace.WroteRequestInfo{}) })
+				callbacks.Go(func() { trace.DNSStart(httptrace.DNSStartInfo{Host: private}) })
+				if tt.name == "two connections" || tt.name == "replayed body" {
+					callbacks.Go(func() { trace.GotConn(httptrace.GotConnInfo{Reused: true}) })
+				}
+				if tt.name == "two writes" || tt.name == "replayed body" {
+					callbacks.Go(func() { trace.WroteRequest(httptrace.WroteRequestInfo{Err: err}) })
+				}
+				callbacks.Wait()
+				if tt.want == ErrResponse {
+					return acoustidTransportResponse(req, http.StatusOK, http.Header{"X-Private": {private}}, io.NopCloser(iotest.ErrReader(err))), nil
+				}
+				return nil, err
+			})
+			var transport http.RoundTripper = base
+			if tt.name != "queue" {
+				transport = provideractivity.ObserveTransport(base)
+			}
+			_, err := newPublicLookupClient("https://"+private, transport).Lookup(ctx, applicationKey, fingerprint, 1)
+			if trace != nil {
+				trace.GotConn(httptrace.GotConnInfo{Reused: tt.name != "reused"})
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: errors.New(private)})
+			}
+			if err != tt.want || !reflect.DeepEqual(attrs(), tt.attrs) {
+				t.Fatalf("lookup error and WARN fields = %v, %v", err, attrs())
 			}
 		})
 	}

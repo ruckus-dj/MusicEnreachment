@@ -55,7 +55,7 @@ func newAcoustIDOperation(operationID uuid.UUID, capture persistence.AcoustIDLoo
 
 func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch, jobID int64) error {
 	started := time.Now()
-	fail := func(code, safe string, status int, cause error) error {
+	fail := func(code, safe string, status int, cause error, details ...any) error {
 		observedStage := providerObservedStage(ctx)
 		outcome := providerOutcomeAtStage(providerOutcomeWithCause(code, status, cause), observedStage)
 		attrs := []any{"operation_id", operation.ID, "job_id", jobID, "execution_epoch", epoch,
@@ -69,7 +69,7 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 		if outcome.HTTPStatus != 0 {
 			attrs = append(attrs, "http_status", outcome.HTTPStatus)
 		}
-		slog.WarnContext(ctx, "AcoustID lookup failed", attrs...)
+		slog.WarnContext(ctx, "AcoustID lookup failed", append(attrs, details...)...)
 		stage := "provider_fetch_failed"
 		if code == "source_changed" {
 			stage = code
@@ -119,10 +119,11 @@ func (service *ProviderFetchService) executeAcoustIDOperation(ctx context.Contex
 		return fail("refresh_reservation_failed", "The AcoustID result could not be reserved.", 0, err)
 	}
 	started = time.Now()
-	result, err := service.factory.LookupAcoustIDUnderRevision(ctx, input.Revision, input.Fingerprint, duration)
+	lookupCtx, failureAttrs := acoustid.WithFailureDiagnostics(ctx)
+	result, err := service.factory.LookupAcoustIDUnderRevision(lookupCtx, input.Revision, input.Fingerprint, duration)
 	if err != nil {
 		code, status, safe := acoustid.FailureDiagnostic(err)
-		return fail(code, safe, status, err)
+		return fail(code, safe, status, err, failureAttrs()...)
 	}
 	if !result.Available {
 		return fail("configuration_unavailable", "The current AcoustID configuration is unavailable.", 0, nil)
