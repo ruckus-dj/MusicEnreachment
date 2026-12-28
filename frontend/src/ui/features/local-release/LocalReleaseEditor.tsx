@@ -106,6 +106,7 @@ function EditionTracklist({
 }
 
 type EditionContinuation = {
+	key: string;
 	provider: string;
 	load: (signal: AbortSignal) => Promise<readonly ReleaseCheckHit[]>;
 };
@@ -151,7 +152,7 @@ export type LocalReleaseEditorProps = {
 	retryGroup?: boolean;
 	failedCatalogs?: readonly string[];
 	checkedHits?: readonly ReleaseCheckHit[];
-	moreEditions?: EditionContinuation;
+	moreEditions?: readonly EditionContinuation[];
 	checkInvalid?: boolean;
 	onResetCheck?: () => void;
 	needsEditionCheck?: (draft: LocalReleaseDraft) => boolean;
@@ -345,9 +346,9 @@ export function LocalReleaseEditor(props: LocalReleaseEditorProps) {
 											))}
 										</ul>
 									)}
-									{props.moreEditions && (
-										<MoreEditions locale={locale} page={props.moreEditions} />
-									)}
+									{props.moreEditions?.map((page) => (
+										<MoreEditions key={page.key} locale={locale} page={page} />
+									))}
 									{!query && !incomplete && (
 										<Button
 											className={`${primary} w-fit`}

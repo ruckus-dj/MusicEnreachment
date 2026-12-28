@@ -939,38 +939,88 @@ it("retries a direct Local creation after the group disappears and returns to th
     title: "Second edition",
     selection: { kind: "prepare", id: "second" },
   } as const;
-  const checked = {
+  const localFirst = {
+    ...first,
+    provider: "Local",
+    id: "local-first",
+    title: "Local first",
+    selection: { kind: "local", id: "first" },
+  } as const;
+  const localSecond = {
+    ...localFirst,
+    id: "local-second",
+    title: "Local second",
+    selection: { kind: "local", id: "second" },
+  } as const;
+  const checked: localReleaseLookups.EditionCheck = {
     key: "Duo",
-    pages: new Map(),
+    pages: new Map<string, localReleaseLookups.EditionCheck["hits"]>([
+      ["local", [localFirst]],
+      ["musicbrainz", [first]],
+    ]),
     failedCatalogs: [],
-    hits: [first],
+    hits: [localFirst, first],
+  };
+  const cursor = {
+    key: checked.key,
+    groupId: ids.group,
+    revision: "group-revision",
+    query: "Duo",
+    limit: 1,
+    offset: 1,
+    total: 2,
   };
   checkEditions.mockResolvedValueOnce({
     ...checked,
-    next: {
-      groupId: ids.group,
-      revision: "group-revision",
-      query: "Duo",
-      limit: 1,
-      offset: 1,
-    },
+    next: cursor,
+    localNext: { ...cursor },
+  });
+  let finishLocal!: () => void;
+  const pendingLocal = new Promise<void>((resolve) => {
+    finishLocal = resolve;
   });
   const more = vi
     .spyOn(localReleaseLookups, "loadMoreEditions")
     .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValueOnce({ ...checked, hits: [first, second] });
+    .mockImplementationOnce(async (check) => {
+      await pendingLocal;
+      return {
+        ...check,
+        localNext: undefined,
+        pages: new Map(check.pages).set("local", [localFirst, localSecond]),
+        hits: [localFirst, localSecond, first],
+      };
+    })
+    .mockResolvedValueOnce({
+      ...checked,
+      pages: new Map(checked.pages).set("musicbrainz", [first, second]),
+      hits: [localFirst, first, second],
+    });
   fireEvent.click(screen.getByRole("button", recheck));
   const load = { name: "Загрузить ещё · MusicBrainz" };
   fireEvent.click(await screen.findByRole("button", load));
   expect(await screen.findByRole("alert")).toHaveTextContent("MusicBrainz");
   expect(screen.getByText(first.title)).toBeVisible();
+  const loadLocal = { name: "Загрузить ещё · Local" };
+  fireEvent.click(screen.getByRole("button", loadLocal));
+  expect(screen.getByText(localFirst.title)).toBeVisible();
   fireEvent.click(
     screen.getByRole("button", { name: "Повторить загрузку · MusicBrainz" }),
   );
   expect(await screen.findByText(second.title)).toBeVisible();
+  expect(screen.queryByText(localSecond.title)).toBeNull();
+  finishLocal();
+  expect(await screen.findByText(localSecond.title)).toBeVisible();
+  expect(screen.getByText(second.title)).toBeVisible();
+  expect(screen.getByText(localFirst.title)).toBeVisible();
   expect(screen.getByText(first.title)).toBeVisible();
   expect(screen.queryByRole("button", load)).toBeNull();
-  expect(more).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("button", loadLocal)).toBeNull();
+  expect(more.mock.calls.map(([, , slot]) => slot)).toEqual([
+    "next",
+    "localNext",
+    "next",
+  ]);
   fireEvent.click(screen.getByRole("button", resume));
   await screen.findByRole("button", create);
   expect(screen.getAllByLabelText("Исполнитель")[0]).toHaveValue("Duo");

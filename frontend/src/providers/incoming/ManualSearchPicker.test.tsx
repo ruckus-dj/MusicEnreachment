@@ -1309,13 +1309,19 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
       });
     }),
   );
-  const interrupted = await checkLocalReleaseEditions(...args, both);
-  expect(interrupted.failedCatalogs).toEqual(["Local"]);
-  expect(interrupted.hits).toHaveLength(1);
-  incomplete = false;
-  let complete = interrupted;
+  let complete = await checkLocalReleaseEditions(...args, both);
+  expect(complete.failedCatalogs).toEqual([]);
+  expect(complete.hits).toHaveLength(26);
+  expect(complete.localNext).toMatchObject({ offset: 25, total: 26 });
+  await expect(
+    loadMoreEditions(
+      { ...complete, key: "another draft" },
+      new AbortController().signal,
+      "localNext",
+    ),
+  ).rejects.toThrow("Stale edition cursor");
   const onUseRelease = vi.fn();
-  render(
+  const editor = () => (
     <LocalReleaseEditor
       locale="en"
       incomingLabel="Group"
@@ -1324,18 +1330,27 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
       groupDraft={{}}
       artists={[]}
       recordings={[]}
-      checkRelease={async (artist, title, signal) => {
-        complete = await checkLocalReleaseEditions(
-          args[0],
-          args[1],
-          artist,
-          title,
-          both,
-          signal,
-          interrupted,
-        );
-        return complete.hits;
-      }}
+      checkRelease={async () => complete.hits}
+      checkedHits={complete.hits}
+      moreEditions={
+        complete.localNext
+          ? [
+              {
+                key: "local",
+                provider: "Local",
+                load: async (signal) => {
+                  complete = await loadMoreEditions(
+                    complete,
+                    signal,
+                    "localNext",
+                  );
+                  view.rerender(editor());
+                  return complete.hits;
+                },
+              },
+            ]
+          : []
+      }
       findRecordings={vi.fn()}
       findArtists={vi.fn()}
       saveRecording={vi.fn()}
@@ -1344,12 +1359,27 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
       onUseRelease={onUseRelease}
       onSave={vi.fn()}
       onCancel={vi.fn()}
-    />,
+    />
   );
+  const view = render(editor());
   fireEvent.click(screen.getByRole("button", { name: "Check editions" }));
   const list = await screen.findByRole("list", { name: "Existing editions" });
-  expect(offsets).toEqual([0, 25, 0, 25]);
-  expect(queries).toEqual(Array(4).fill("Artist Anthology"));
+  expect(offsets).toEqual([0]);
+  expect(within(list).getAllByText("Anthology")).toHaveLength(25);
+  expect(within(list).queryByText("Artist: Artist")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Load more · Local" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Local");
+  expect(offsets).toEqual([0, 25]);
+  expect(complete.failedCatalogs).toEqual([]);
+  expect(within(list).getAllByText("Anthology")).toHaveLength(25);
+  incomplete = false;
+  fireEvent.click(
+    screen.getByRole("button", { name: "Retry loading · Local" }),
+  );
+  await within(list).findByText("Artist: Artist");
+  expect(offsets).toEqual([0, 25, 25]);
+  expect(queries).toEqual(Array(3).fill("Artist Anthology"));
+  expect(complete.localNext).toBeUndefined();
   expect(complete.failedCatalogs).toEqual([]);
   expect(complete.hits.slice(0, 26).map((hit) => hit.artist)).toEqual(
     cards.map((card) => card.edition.artist_credit),

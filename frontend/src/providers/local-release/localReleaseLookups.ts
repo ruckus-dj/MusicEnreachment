@@ -15,7 +15,10 @@ import type {
   LocalReleaseArtist,
   LocalReleaseRecording,
 } from "../../ui/features/local-release/localReleaseFormModel";
-import type { ManualSearchViewItem } from "../../ui/features/matching/manualSearchContract";
+import type {
+  ManualSearchViewItem,
+  ManualSearchViewResults,
+} from "../../ui/features/matching/manualSearchContract";
 import {
   applicableCatalogs,
   catalogName,
@@ -175,37 +178,74 @@ export type EditionCheck = {
   hits: CheckedEdition[];
   failedCatalogs: string[];
   pages: Map<string, CheckedEdition[]>;
-  next?: EditionQuery;
+  next?: EditionCursor;
+  localNext?: EditionCursor;
 };
 
-async function readMusicBrainzPage(
+type EditionCursor = EditionQuery & { key: string; total: number };
+type CursorSlot = "localNext" | "next";
+
+async function readEditionPage(
+  code: string,
   request: EditionQuery,
+  key: string,
   signal?: AbortSignal,
+  previous: CheckedEdition[] = [],
+  total?: number,
 ) {
-  const id = await musicBrainzSearch.search(request, signal);
-  await awaitSearch(id, signal);
-  const page = await musicBrainzSearch.read(request, id, signal);
+  signal?.throwIfAborted();
+  const local = code === localSearch.code;
+  let page: ManualSearchViewResults;
+  if (local) page = await localSearch.search(request, signal);
+  else {
+    const id = await musicBrainzSearch.search(request, signal);
+    await awaitSearch(id, signal);
+    page = await musicBrainzSearch.read(request, id, signal);
+  }
+  signal?.throwIfAborted();
   const offset = request.offset + page.items.length;
+  if (
+    (total !== undefined && total !== page.count) ||
+    offset > page.count ||
+    (!page.items.length && (request.offset > 0 || page.count > 0))
+  )
+    throw new Error("Invalid edition count or progress");
+  const items = page.items.map((item) =>
+    checkedEdition(item, local ? "local" : "prepare"),
+  );
+  const ids = new Set(previous.map((item) => item.id));
+  if (items.some((item) => ids.has(item.id)))
+    throw new Error("Repeated edition across search pages");
   return {
-    items: page.items.map((item) => checkedEdition(item, "prepare")),
-    next: offset < page.count ? { ...request, offset } : undefined,
+    items: [...previous, ...items],
+    next:
+      offset < page.count
+        ? { ...request, key, total: page.count, offset }
+        : undefined,
   };
 }
 
 export async function loadMoreEditions(
   check: EditionCheck,
   signal: AbortSignal,
+  slot: CursorSlot = "next",
 ) {
-  if (!check.next) return check;
-  const { items, next } = await readMusicBrainzPage(check.next, signal);
-  signal.throwIfAborted();
+  const cursor = check[slot];
+  const code = slot === "localNext" ? localSearch.code : musicBrainzSearch.code;
+  const previous = check.pages.get(code);
+  if (!cursor || cursor.key !== check.key || previous?.length !== cursor.offset)
+    throw new Error("Stale edition cursor");
+  const { items, next } = await readEditionPage(
+    code,
+    cursor,
+    check.key,
+    signal,
+    previous,
+    cursor.total,
+  );
   const pages = new Map(check.pages);
-  const previous = pages.get(musicBrainzSearch.code) ?? [];
-  const ids = new Set(previous.map((item) => item.id));
-  if (items.some((item) => ids.has(item.id)))
-    throw new Error("Repeated edition across search pages");
-  pages.set(musicBrainzSearch.code, [...previous, ...items]);
-  return { ...check, pages, hits: [...pages.values()].flat(), next };
+  pages.set(code, items);
+  return { ...check, pages, hits: [...pages.values()].flat(), [slot]: next };
 }
 
 // Only a failed check of the same draft can reuse successful pages.
@@ -230,36 +270,19 @@ export async function checkLocalReleaseEditions(
   const query = isEditionLink(title) ? title : `${artist} ${title}`.trim();
   const reusable =
     previous?.key === key && previous.failedCatalogs.length
-      ? previous.pages
+      ? previous
       : undefined;
   const request = { groupId, revision: groupRevision, query, offset: 0, limit };
-  let next = reusable ? previous?.next : undefined;
+  const cursors: Pick<EditionCheck, CursorSlot> = {};
   const results = await Promise.allSettled(
     catalogs.map(async (catalog) => {
-      const saved = reusable?.get(catalog.code);
-      if (saved) return saved;
-      if (catalog === musicBrainzSearch) {
-        const page = await readMusicBrainzPage(request, signal);
-        next = page.next;
-        return page.items;
-      }
-      const hits = new Map<string, CheckedEdition>();
-      let total: number | undefined;
-      do {
-        signal?.throwIfAborted();
-        const page = await localSearch.search(
-          { ...request, offset: hits.size },
-          signal,
-        );
-        total ??= page.count;
-        if (page.count !== total) throw new Error("Edition count changed");
-        for (const item of page.items) {
-          if (hits.has(item.id))
-            throw new Error("Repeated edition across search pages");
-          hits.set(item.id, checkedEdition(item, "local"));
-        }
-      } while (hits.size < total);
-      return [...hits.values()];
+      const slot = catalog === localSearch ? "localNext" : "next";
+      const saved = reusable?.pages.get(catalog.code);
+      const page = saved
+        ? { items: saved, next: reusable?.[slot] }
+        : await readEditionPage(catalog.code, request, key, signal);
+      if (page.next) cursors[slot] = page.next;
+      return page.items;
     }),
   );
   signal?.throwIfAborted();
@@ -270,7 +293,13 @@ export async function checkLocalReleaseEditions(
     if (result.status === "fulfilled") pages.set(catalog.code, result.value);
     else failedCatalogs.push(catalog.name);
   });
-  return { key, pages, failedCatalogs, hits: [...pages.values()].flat(), next };
+  return {
+    key,
+    pages,
+    failedCatalogs,
+    hits: [...pages.values()].flat(),
+    ...cursors,
+  };
 }
 
 export async function findSavedLocalReleaseRecordings(

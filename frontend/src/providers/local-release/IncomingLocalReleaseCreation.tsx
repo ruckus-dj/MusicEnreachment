@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import {
   createIncomingGroupLocalRelease,
   getGetIncomingGroupMatchingQueryKey,
@@ -8,7 +8,7 @@ import {
 import { useI18n } from "../../app/i18n/host";
 import type { IncomingCreationEditorData } from "../../ui/features/incoming/IncomingCreationOutlet";
 import type { LocalReleaseGenreCatalogModel } from "../../ui/features/local-release/LocalReleaseGenreCatalogOutlet";
-import { musicBrainzSearch } from "../editionSearch";
+import { localSearch, musicBrainzSearch } from "../editionSearch";
 import { useManualCatalogs } from "../incoming/manualCatalogs";
 import type {
   createGroupReleaseOwner,
@@ -71,15 +71,26 @@ export function useIncomingCreationEditorData({
   const { groupId, groupRevision, suggested } = session.prepared;
   const policies = useManualCatalogs();
   const revision = current?.groupRevision ?? groupRevision;
+  const group = JSON.stringify([current?.groupId ?? groupId, revision]);
+  const active = useRef<{ group: string; policy?: string } | null>(null);
+  useLayoutEffect(() => {
+    const request = active.current;
+    if (
+      request &&
+      (request.group !== group ||
+        (request.policy !== undefined && request.policy !== policies.key))
+    )
+      active.current = null;
+  }, [group, policies.key]);
   const [checked, setChecked] = useState<{
+    group: string;
     policy: string;
-    revision: string;
     artist: string;
     title: string;
     result: EditionCheck;
   }>();
   const valid =
-    checked && checked.policy === policies.key && checked.revision === revision;
+    checked && checked.group === group && checked.policy === policies.key;
   if (checked && !valid) setChecked(undefined);
   const check = valid ? checked.result : undefined;
 
@@ -94,21 +105,45 @@ export function useIncomingCreationEditorData({
       recordings: [],
       failedCatalogs: check?.failedCatalogs,
       checkedHits: check?.hits,
-      moreEditions: check?.next
-        ? {
-            provider: musicBrainzSearch.name,
-            load: async (signal) => {
-              const result = await loadMoreEditions(check, signal);
+      moreEditions: (["localNext", "next"] as const).flatMap((slot) => {
+        const cursor = check?.[slot];
+        if (!check || !cursor) return [];
+        const catalog = slot === "localNext" ? localSearch : musicBrainzSearch;
+        return [
+          {
+            key: JSON.stringify([check.key, catalog.code, cursor.offset]),
+            provider: catalog.name,
+            load: async (signal: AbortSignal) => {
+              const result = await loadMoreEditions(check, signal, slot);
               signal.throwIfAborted();
-              setChecked((current) =>
-                current?.result === check ? { ...current, result } : current,
-              );
-              return result.hits;
+              const items = result.pages.get(catalog.code);
+              if (!items || result.key !== check.key)
+                throw new Error("Missing edition page");
+              setChecked((latest) => {
+                if (!latest || latest.result[slot] !== cursor) return latest;
+                // The other catalog may have advanced during this request.
+                const pages = new Map(latest.result.pages);
+                pages.set(catalog.code, items);
+                return {
+                  ...latest,
+                  result: {
+                    ...latest.result,
+                    pages,
+                    hits: [...pages.values()].flat(),
+                    [slot]: result[slot],
+                  },
+                };
+              });
+              return items;
             },
-          }
-        : undefined,
+          },
+        ];
+      }),
       checkInvalid: !valid,
-      onResetCheck: () => setChecked(undefined),
+      onResetCheck: () => {
+        active.current = null;
+        setChecked(undefined);
+      },
       // A pending command only permits replay of its exact original draft.
       needsEditionCheck: (draft) =>
         !owner.recover(groupId) &&
@@ -118,8 +153,12 @@ export function useIncomingCreationEditorData({
           checked.artist !== draft.groupArtist ||
           checked.title !== draft.release_group_title),
       checkRelease: async (artist, title, signal) => {
+        const request: { group: string; policy?: string } = { group };
+        active.current = request;
         const policy = await policies.refresh();
         signal?.throwIfAborted();
+        if (request !== active.current) throw new Error("Group changed");
+        request.policy = policy.key;
         const result = await checkLocalReleaseEditions(
           groupId,
           revision,
@@ -130,7 +169,8 @@ export function useIncomingCreationEditorData({
           check,
         );
         signal?.throwIfAborted();
-        setChecked({ policy: policy.key, revision, artist, title, result });
+        if (request !== active.current) throw new Error("Stale edition check");
+        setChecked({ group, policy: policy.key, artist, title, result });
         return result.hits;
       },
       findRecordings: catalogUnavailable,
