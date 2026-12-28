@@ -2133,6 +2133,12 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
   }
 
   function saveLrclib(enabled: boolean) {
+    if (
+      order.busy ||
+      isEffectivelyBusy() ||
+      lrclib.capture().revision !== lrclib.revision
+    )
+      return;
     lrclib.update(enabled);
     const savedDraft = lrclib.capture();
     void mutate(
@@ -4064,7 +4070,25 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                               })
                             : [],
                         },
-                  order,
+                  order: {
+                    ...order,
+                    groups: [
+                      ...order.groups,
+                      {
+                        category: "lyrics",
+                        providers: [
+                          {
+                            name: "LRCLIB",
+                            enabled:
+                              lrclib.value ?? state.settings.lrclib_enabled,
+                            dirty: lrclib.dirty,
+                            toggle: saveLrclib,
+                            move: () => {},
+                          },
+                        ],
+                      },
+                    ],
+                  },
                   acoustID: {
                     hasKey: state.settings.has_acoustid_application_key,
                   },
@@ -4112,10 +4136,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                       },
                     },
                   },
-                  lrclib: {
-                    enabled: lrclib.value ?? state.settings.lrclib_enabled,
-                    dirty: lrclib.dirty,
-                  },
                   errors: {
                     musicBrainzMetadataInterval:
                       musicBrainz.value !== undefined &&
@@ -4159,7 +4179,6 @@ export function useProductionSettingsModel(): SettingsScreenViewProps {
                       musicBrainz.update({ ...currentValue, metadataInterval });
                   },
                   onSaveAndCheckMusicBrainz: () => void checkMusicBrainz(),
-                  onLrclibEnabledChange: saveLrclib,
                 },
               },
               genres: {

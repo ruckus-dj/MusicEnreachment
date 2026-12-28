@@ -186,6 +186,27 @@ func TestApplyFirstPublicationProviderFactsPreservesManualValuesAndExplicitClear
 		t.Fatalf("provider catalog list overrode a manual value: %#v", result.Tags.Release.CatalogNumbers)
 	}
 
+	for _, path := range []*string{nil, new("future.flac")} {
+		projection := identityProjection(result, map[string][]string{"RELEASEDATE": {"2001"}}, path)
+		if !projection.valid(path != nil) || projection.RelativePath != path ||
+			!reflect.DeepEqual(projection.Tags["RELEASETYPE"], []string{}) ||
+			!reflect.DeepEqual(projection.Tags["RELEASEDATE"], []string{"2001"}) {
+			t.Fatalf("identity projection lost clear or manual value: %+v", projection)
+		}
+		if path == nil && projection.valid(true) {
+			t.Fatal("published projection without a path")
+		}
+		projection.RelativePath = new("../other.flac")
+		if projection.valid(true) {
+			t.Fatal("projection escaped output root")
+		}
+		projection.RelativePath = path
+		projection.Tags["RELEASETYPE"] = nil
+		if projection.valid(path != nil) {
+			t.Fatal("null tag values treated as explicit clears")
+		}
+	}
+
 	template, err := publication.ParseTemplate(`{TRACK_NUMBER:02 | "unknown"}.{EXT}`)
 	if err != nil {
 		t.Fatal(err)

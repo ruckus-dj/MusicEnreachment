@@ -1,34 +1,12 @@
 package persistence
 
 import (
-	"context"
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/lrclib"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
-	"github.com/uptrace/bun"
 )
-
-func (position firstPublicationPosition) readLyricsMatch(ctx context.Context, tx bun.Tx, snapshot *LibraryFirstPublicationContext) (lrclib.Metadata, error) {
-	facts := snapshot.providerFacts
-	// A Local edition may still have an exact MusicBrainz duration.
-	if snapshot.MetadataEdition != "musicbrainz" {
-		releaseID := snapshot.Library.ReleaseID
-		accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
-		if err != nil {
-			return lrclib.Metadata{}, err
-		}
-		if accepted != nil {
-			facts, err = newFirstPublicationProviderFacts().readMusicBrainzPosition(ctx, tx, accepted,
-				releaseID, position.PositionID, position.Medium, position.Ordinal, position.RecordingID)
-			if err != nil {
-				return lrclib.Metadata{}, err
-			}
-		}
-	}
-	return snapshot.lyricsMatch(facts), nil
-}
 
 func (snapshot *LibraryFirstPublicationContext) lyricsMatch(facts *firstPublicationProviderFacts) lrclib.Metadata {
 	projection, err := publication.ProjectTags(WithFirstPublicationTitle(snapshot).Tags)

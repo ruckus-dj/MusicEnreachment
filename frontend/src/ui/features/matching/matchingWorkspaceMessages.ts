@@ -3,6 +3,16 @@ import type { Locale } from "../../i18n/types";
 
 const matchingMessages = createNamespace({
   en: {
+    weakPair: "Score {score}% · Threshold {threshold}%",
+    manualPair: "Manual assignment below threshold · {score}%",
+    unconfirmed: "Match unverified",
+    changed: "Source file changed",
+    changedDetail:
+      "The file at this path has changed. Check the new version before confirming.",
+    unconfirmedDetail:
+      "The latest automatic check could not verify the previous assignment.",
+    rejected:
+      "Could not save these links. Review the positions and create a new preview.",
     assignSelected: "Add selected file",
     assign: "Add",
     chooseFile: "Choose a file first",
@@ -143,6 +153,16 @@ const matchingMessages = createNamespace({
     fingerprintNotProof: "Not treated as proven matching evidence",
   },
   ru: {
+    weakPair: "{score}% ниже порога {threshold}%",
+    manualPair: "Ручное назначение ниже порога · {score}%",
+    unconfirmed: "Нет подтверждения",
+    changed: "Файл изменился",
+    changedDetail:
+      "По прежнему пути обнаружена новая версия файла. Проверьте её перед подтверждением.",
+    unconfirmedDetail:
+      "Повторное сопоставление не подтвердило прежнее назначение.",
+    rejected:
+      "Не удалось сохранить связи. Проверьте позиции и откройте предпросмотр заново.",
     assignSelected: "Добавить выбранный файл",
     assign: "Добавить",
     chooseFile: "Сначала выберите файл",

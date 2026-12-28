@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/uptrace/bun"
 )
@@ -264,7 +266,12 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 	if err != nil {
 		return fmt.Errorf("encode musicbrainz manual release rematch intent: %w", err)
 	}
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+	// A committed receipt can be replayed even during reset. Check again
+	// inside the snapshot in case another confirmation won while we waited.
+	if replayed, err := readMusicBrainzManualReleaseReplay(ctx, repository.db, requestID, previewDigest, intent); err != nil || replayed {
+		return err
+	}
+	err = repository.runUnpublishedRematch(ctx, func(ctx context.Context, tx bun.Tx) error {
 		replayed, err := readMusicBrainzManualReleaseReplay(ctx, tx, requestID, previewDigest, intent)
 		if err != nil || replayed {
 			return err
@@ -293,6 +300,9 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		}); err != nil {
 			return err
 		}
+		if err := guardUnpublishedRematch(ctx, tx, state); err != nil {
+			return err
+		}
 		before, err := readMusicBrainzManualReleaseBindingPositions(ctx, tx, input, state)
 		if err != nil {
 			return err
@@ -316,15 +326,81 @@ func (repository *LibraryRepository) confirmMusicBrainzManualRelease(
 		if err := requestPublicationBindingChanges(ctx, tx, append(before, after...), nil); err != nil {
 			return err
 		}
-		if err := proof.confirm(ctx, tx, state.Tracks); err != nil {
+		if err := proof.confirm(ctx, tx, nil); err != nil {
 			return err
 		}
 		return notifyMusicBrainzLookupIssueChange(ctx, tx, input.Source.ProviderID, "release", input.TargetMBID.String())
 	})
-	if errors.Is(err, errMusicBrainzMergeStale) || isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) || isMatchingWriteContention(err) {
+	if errors.Is(err, errMusicBrainzMergeStale) || isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) ||
+		isMatchingWriteContention(err) || deliverydiagnostic.SQLStateOf(err) == "55P03" {
 		return errors.Join(errMusicBrainzManualReleaseConflict, err)
 	}
 	return err
+}
+
+// Even SELECT pg_advisory_xact_lock_shared takes its snapshot before it
+// waits. Hold the output gate on the same connection before starting RR so
+// the epoch and reset journal reflect any reset that won the race.
+func (repository *LibraryRepository) runUnpublishedRematch(ctx context.Context, confirm func(context.Context, bun.Tx) error) (resultErr error) {
+	db, pooled := repository.db.(*bun.DB)
+	if !pooled {
+		// A savepoint cannot replace an outer transaction's snapshot. Only
+		// READ COMMITTED gets a fresh view after AcquireOutputAdmissionGate.
+		return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			var isolation string
+			if err := tx.NewRaw("SHOW transaction_isolation").Scan(ctx, &isolation); err != nil {
+				return err
+			}
+			if isolation != "read committed" {
+				return ErrLibraryReleaseRematchConflict
+			}
+			return confirm(ctx, tx)
+		})
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := conn.Close(); err != nil && resultErr == nil {
+			resultErr = err
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock_shared(?, ?)", toolsCoordinationNamespace, outputAdmissionGateKey); err != nil {
+		// Cancellation may have lost the reply after the server took the lock.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		return err
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var unlocked bool
+		err := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock_shared(?, ?)", toolsCoordinationNamespace, outputAdmissionGateKey).Scan(&unlocked)
+		if err != nil || !unlocked {
+			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			resultErr = errors.Join(resultErr, errors.New("failed to release rematch output gate"), err)
+		}
+	}()
+	return conn.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, confirm)
+}
+
+func guardUnpublishedRematch(ctx context.Context, tx bun.Tx, state musicBrainzManualReleaseState) error {
+	// Losing the last CURRENT must not reopen the legacy writer on a
+	// release already reviewed through catalog match, even for Local.
+	// After observing the layout revision, check cardinality too: a caller
+	// in READ COMMITTED could have gained a position since planning. Each
+	// planned position is checked individually by the conditional moves.
+	var blocked bool
+	if err := tx.NewRaw(`SELECT (`+matchingAlbumCurrentSQL+`) OR
+		EXISTS (SELECT FROM catalog_match_receipt WHERE release_id=?) OR
+		(SELECT count(*) FROM release_track WHERE release_id=?)<>?`,
+		state.LocalID, state.LocalID, state.LocalID, len(state.Tracks)).Scan(ctx, &blocked); err != nil {
+		return err
+	}
+	if blocked {
+		return ErrLibraryReleaseRematchConflict
+	}
+	return nil
 }
 
 func readMusicBrainzManualReleaseBindingPositions(ctx context.Context, tx bun.Tx,
@@ -354,7 +430,7 @@ func readMusicBrainzManualReleaseBindingPositions(ctx context.Context, tx bun.Tx
 	return append(positions, tracks...), nil
 }
 
-func readMusicBrainzManualReleaseReplay(ctx context.Context, tx bun.Tx, id uuid.UUID, digest string, intent []byte) (bool, error) {
+func readMusicBrainzManualReleaseReplay(ctx context.Context, tx bun.IDB, id uuid.UUID, digest string, intent []byte) (bool, error) {
 	var same bool
 	err := tx.NewRaw(`SELECT (preview_digest=? AND intent=?::jsonb)
 		FROM musicbrainz_manual_release_receipt WHERE request_id=?`, digest, string(intent), id).Scan(ctx, &same)
@@ -409,11 +485,13 @@ func readMusicBrainzManualReleaseState(ctx context.Context, tx bun.Tx, input mus
 			AND c.accepted_generation IS NOT NULL AND c.accepted_payload_sha256 IS NOT NULL
 			AND c.accepted_configuration_identity=? AND lower(c.payload->>'id')=p.provider_key AND e.raw_source=c.payload
 			AND NOT EXISTS (SELECT 1 FROM provider_local_release bound WHERE bound.provider_id=p.provider_id AND bound.provider_release_id=p.id)
+			AND NOT EXISTS (SELECT FROM metadata_edition owner WHERE owner.provider_id=p.provider_id
+				AND owner.provider_release_id=p.id AND owner.release_id<>?)
 			AND NOT EXISTS (SELECT 1 FROM musicbrainz_accepted_alias a WHERE a.provider_id=p.provider_id AND a.entity_kind='release' AND a.old_mbid=?::uuid)
 			AND NOT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue issue
 				WHERE issue.provider_source_id=e.provider_source_id AND issue.configuration_identity=c.accepted_configuration_identity
 					AND issue.entity_kind='release' AND issue.mbid=?::uuid)`,
-		source.ID, source.ProviderID, input.TargetMBID.String(), input.FreshAfter, source.ConfigurationIdentity,
+		source.ID, source.ProviderID, input.TargetMBID.String(), input.FreshAfter, source.ConfigurationIdentity, input.LocalID,
 		input.TargetMBID, input.TargetMBID).Scan(ctx, &state.TargetProviderID, &state.TargetRevision, &state.TargetGeneration, &state.TargetSHA256)
 	if errors.Is(err, sql.ErrNoRows) {
 		return state, errMusicBrainzManualReleaseConflict
@@ -452,26 +530,13 @@ func musicBrainzManualReleaseDigest(state musicBrainzManualReleaseState) (string
 // caller must compare the freshly planned digest, then persist an immutable
 // request receipt in this transaction. It does not update local music data.
 func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, providerID uuid.UUID, state musicBrainzManualReleaseState) error {
-	for _, track := range state.Tracks {
-		if track.OldTrackID == nil {
-			return errMusicBrainzManualReleaseConflict
-		}
-		moved, err := moveMusicBrainzReleaseTrackBinding(ctx, tx, providerID, musicBrainzReleaseTrackBindingMove{
-			ReleaseID: state.LocalID, PositionID: track.PositionID, LocalTrackID: track.LocalTrackID,
-			OldTrackID: *track.OldTrackID, TargetTrackID: track.TargetTrackID, Medium: track.Medium,
-			Position: track.Position, LocalRecordingID: track.LocalRecordingID, LocalRecordingKey: track.LocalRecordingKey,
-		}, true)
-		if err != nil {
-			return err
-		}
-		if !moved {
-			return errMusicBrainzManualReleaseConflict
-		}
-	}
+	// Claim the live release by conditional DML before touching the fences
+	// or tracks. A pin that already held the edge can commit first.
 	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", providerID, state.TargetProviderID); err != nil {
 		return err
 	}
-	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", ", method='manual', decision_origin=NULL",
+	var batch metadataEdgeBatch
+	n, err := batch.writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", ", method='manual', decision_origin=NULL",
 		`provider_id=? AND provider_release_id=? AND local_release_id=?`),
 		state.TargetProviderID, providerID, state.OldProviderID, state.LocalID)
 	if err != nil {
@@ -480,22 +545,70 @@ func applyMusicBrainzManualReleaseBindings(ctx context.Context, tx bun.Tx, provi
 	if n != 1 {
 		return errMusicBrainzManualReleaseConflict
 	}
+	// Take the release edge before track revisions, as in catalog match.
+	// Even a zero-change receipt needs CURRENT. A first publication advances
+	// a track revision (including an observed absence), and proof.confirm
+	// fences positions added or moved since the snapshot.
+	if err := claimManualTrackRevisions(ctx, tx, state.Tracks); err != nil {
+		return err
+	}
+	tracks := append([]musicBrainzManualReleaseTrackPlan(nil), state.Tracks...)
+	sort.Slice(tracks, func(i, j int) bool {
+		return compareMatchingUUIDs(tracks[i].TargetTrackID, tracks[j].TargetTrackID) < 0
+	})
+	for _, track := range tracks {
+		if track.OldTrackID == nil {
+			return errMusicBrainzManualReleaseConflict
+		}
+		moved, err := moveMusicBrainzReleaseTrackBinding(ctx, tx, providerID, musicBrainzReleaseTrackBindingMove{
+			ReleaseID: state.LocalID, PositionID: track.PositionID, LocalTrackID: track.LocalTrackID,
+			OldTrackID: *track.OldTrackID, TargetTrackID: track.TargetTrackID, Medium: track.Medium,
+			Position: track.Position, LocalRecordingID: track.LocalRecordingID, LocalRecordingKey: track.LocalRecordingKey,
+		}, true, &batch)
+		if err != nil {
+			return err
+		}
+		if !moved {
+			return errMusicBrainzManualReleaseConflict
+		}
+	}
+	// The optimistic writer holds binding revisions. A parent of a
+	// fence or snapshot pair can already be waiting for those revisions.
+	if err := withMetadataCAS(ctx, tx, func() error {
+		// A concurrent pin must invalidate this repeatable-read snapshot
+		// even without an incumbent decision.
+		if err := batch.flush(ctx, tx, metadataEditionScope{
+			Albums:   []uuid.UUID{state.LocalID},
+			Editions: []uuid.UUID{state.OldProviderID, state.TargetProviderID},
+		}); err != nil {
+			return err
+		}
+		// Only the confirmed, unpinned incumbent follows this explicit rematch.
+		_, err := writeMetadataEdition(ctx, tx, `UPDATE metadata_edition SET provider_release_id=?,decision_id=gen_random_uuid()
+			WHERE release_id=? AND position_id IS NULL AND NOT pinned AND provider_id=? AND provider_release_id=?`,
+			state.TargetProviderID, state.LocalID, providerID, state.OldProviderID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}); err != nil {
+		return err
+	}
 	return notifyProviderLocalBindings(ctx, tx, "release", state.LocalID)
 }
 
 // Candidate, preview and confirm read the same inputs in their respective
 // repeatable-read snapshots. Missing scoring evidence never grants compatibility.
 func (state *musicBrainzManualReleaseState) readRematchInputs(ctx context.Context, tx bun.Tx, input musicBrainzManualReleaseInput) error {
-	// metadata_edition follows the binding via ON UPDATE CASCADE. A pin on
-	// that binding cannot be silently transferred to a different edition.
-	var pinned bool
-	if err := tx.NewRaw(`SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY d.position_id),'[]'::jsonb),
-		COALESCE(bool_or(d.pinned AND d.provider_id=? AND d.provider_release_id=?),false)
-		FROM metadata_edition d WHERE d.release_id=?`, input.Source.ProviderID, state.OldProviderID, input.LocalID).
-		Scan(ctx, &state.Editions, &pinned); err != nil {
+	var protected bool
+	if err := tx.NewRaw(`SELECT (`+matchingEditionWitnessSQL+`), EXISTS (
+		SELECT FROM metadata_edition d WHERE d.release_id=? AND d.provider_id=? AND d.provider_release_id=?
+			AND (d.pinned OR NOT (`+acceptedEditionBoundSQL+`) OR `+matchingEditionGuardSQL+`))
+		FROM (VALUES (?::uuid)) d(release_id)`, input.LocalID, input.Source.ProviderID, state.OldProviderID, input.LocalID).
+		Scan(ctx, &state.Editions, &protected); err != nil {
 		return fmt.Errorf("read rematch editions: %w", err)
 	}
-	if pinned {
+	if protected {
 		return ErrLibraryReleaseRematchConflict
 	}
 	album, err := readPublishedInputs(ctx, tx, input.LocalID, false)

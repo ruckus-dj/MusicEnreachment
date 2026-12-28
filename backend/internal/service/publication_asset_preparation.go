@@ -70,6 +70,11 @@ func (service *PublicationAssetPreparer) PreparePublicationAssets(ctx context.Co
 			Mode: capture.Current.LyricsMode, Source: acquisition.Source, Lyrics: acquisition.Lyrics,
 			SHA256: acquisition.SHA256, WarningCode: acquisition.WarningCode, LookupKey: acquisition.LookupKey,
 		}
+	case input.ProviderTags != nil && input.ProviderTags.Refresh != nil && input.ProviderTags.Refresh.MetadataRequestID != uuid.Nil:
+		if capture.ApprovedLyrics == nil {
+			return persistence.ErrPublicationAdmissionConflict
+		}
+		result = *capture.ApprovedLyrics
 	case input.ProviderTags != nil && input.ProviderTags.CheckLyrics:
 		result, err = service.prepareProviderTagLyrics(ctx, capture)
 		if err != nil {

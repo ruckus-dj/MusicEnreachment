@@ -74,10 +74,7 @@ import {
   releaseOverviewCredits,
   releaseOverviewMedia,
 } from "./LibraryReleaseFacts";
-import {
-  entityRematchOldMBID,
-  rematchOldMBID,
-} from "./libraryReleaseRematchIdentity";
+import { rematchOldMBID } from "./libraryReleaseRematchIdentity";
 import { libraryArtistRouteHref } from "./libraryRoute";
 import {
   musicBrainzIssueText,
@@ -96,9 +93,10 @@ import {
   useReleaseMetadataEditorModel,
   useScopedLibraryMetadataEditorModel,
 } from "./ReleaseMetadataEditor";
-import { useEntityRematch } from "./useEntityRematch";
+import { useCatalogMatch } from "./useCatalogMatch";
 import { useLibraryReleaseRematch } from "./useLibraryReleaseRematch";
-import { useMetadataSource } from "./useMetadataSource";
+import { type SourceOutcome, useMetadataSource } from "./useMetadataSource";
+import { useRecordingIdentity } from "./useRecordingIdentity";
 
 type PositionData = {
   metadata?: LibraryMetadataResponse;
@@ -203,10 +201,26 @@ export function useProductionLibraryReleaseModel(
   const publicationPreview = useReleasePublicationPreviewState(releaseId);
   const [release, setRelease] = useState<LibraryReleaseDetailResponse>();
   const [loadedReleaseID, setLoadedReleaseID] = useState("");
+  type ReviewRead = {
+    scope: typeof scope.current;
+    status: "pending" | "loading" | "rejected" | "error" | "ready";
+  };
+  const [reviewRead, setReviewRead] = useState<ReviewRead>();
+  const activeRead = useRef<ReviewRead | undefined>(undefined);
+  const changeRead = useCallback((next: ReviewRead | undefined) => {
+    activeRead.current = next;
+    setReviewRead(next);
+  }, []);
+  const read = reviewRead?.scope === scope.current ? reviewRead : undefined;
   const review =
-    !positionId && loadedReleaseID === releaseId
+    (!read || read.status === "ready") &&
+    !positionId &&
+    loadedReleaseID === releaseId &&
+    release?.id === releaseId
       ? release?.matching_review
       : undefined;
+  const currentReview = useRef({ review, positionId });
+  currentReview.current = { review, positionId };
   const editions = useQuery({
     queryKey: ["album-review", releaseId, review?.token],
     enabled: Boolean(review),
@@ -218,27 +232,17 @@ export function useProductionLibraryReleaseModel(
       });
       if (response.status !== 200)
         throw errorMessage(response.data, response.status);
-      const bound = (response.data.editions ?? []).filter(
-        ({ code, provider_release_id }) =>
-          code === "local" ||
-          code === "musicbrainz" ||
-          provider_release_id === response.data.selected_provider_release_id,
-      );
-      return bound.map(({ provider_release_id: id, code, title }) => {
-        const duplicate = bound.some(
-          (other) =>
-            other.provider_release_id !== id &&
-            other.code === code &&
-            other.title === title,
-        );
-        return {
+      return (response.data.editions ?? [])
+        .filter(
+          (item) =>
+            item.provider_release_id ===
+            response.data.selected_provider_release_id,
+        )
+        .map(({ provider_release_id: id, code, title }) => ({
           id,
-          label: duplicate
-            ? `${code} · ${title} · ${id}`
-            : `${code} · ${title}`,
-          current: id === response.data.selected_provider_release_id,
-        };
-      });
+          label: `${code} · ${title}`,
+          current: true,
+        }));
     },
   });
   const [positions, setPositions] = useState<Record<string, PositionData>>({});
@@ -466,76 +470,185 @@ export function useProductionLibraryReleaseModel(
     ): Promise<LibraryReleaseDetailResponse | undefined> => {
       if (!mounted.current || scope.current !== requestScope) return undefined;
       const generation = ++releaseReadGeneration.current;
-      const response = await getLibraryRelease(requestScope.releaseId, {
-        cache: "no-store",
-      });
-      if (
-        !mounted.current ||
-        scope.current !== requestScope ||
-        releaseReadGeneration.current !== generation
-      )
-        return undefined;
-      if (response.status !== 200)
-        throw errorMessage(response.data, response.status);
-      setRelease(response.data);
-      if (refreshSource)
-        void queryClient.invalidateQueries({
-          queryKey: getGetMetadataSourceQueryKey(requestScope.releaseId),
+      const current = () =>
+        mounted.current &&
+        scope.current === requestScope &&
+        releaseReadGeneration.current === generation;
+      // A newer detail request can take over the read after a receipt.
+      const readingReview = () =>
+        activeRead.current?.scope === requestScope &&
+        (activeRead.current.status === "loading" ||
+          activeRead.current.status === "rejected");
+      try {
+        const response = await getLibraryRelease(requestScope.releaseId, {
+          cache: "no-store",
         });
-      return response.data;
+        if (!current()) return undefined;
+        if (response.status !== 200)
+          throw errorMessage(response.data, response.status);
+        if (response.data.id !== requestScope.releaseId)
+          throw new Error("Release identity mismatch");
+        setRelease(response.data);
+        setLoadedReleaseID(requestScope.releaseId);
+        setError("");
+        if (readingReview()) {
+          // Even an unchanged token can have a different selected edition.
+          const token = response.data.matching_review?.token;
+          if (token)
+            void queryClient.invalidateQueries({
+              queryKey: ["album-review", requestScope.releaseId, token],
+              refetchType: "none",
+            });
+          changeRead(
+            activeRead.current?.status === "rejected"
+              ? undefined
+              : { scope: requestScope, status: "ready" },
+          );
+        }
+        if (refreshSource)
+          void queryClient.invalidateQueries({
+            queryKey: getGetMetadataSourceQueryKey(requestScope.releaseId),
+          });
+        return response.data;
+      } catch (reason) {
+        if (!current()) return undefined;
+        setError(libraryReleaseError(reason, "releaseLoadFailed"));
+        if (readingReview())
+          changeRead({ scope: requestScope, status: "error" });
+        throw reason;
+      }
     },
-    [queryClient],
+    [changeRead, queryClient],
   );
 
   const sourceScope = scope.current;
+  function canReview() {
+    return (
+      mounted.current &&
+      scope.current === sourceScope &&
+      !currentReview.current.positionId &&
+      currentReview.current.review?.token === review?.token &&
+      (activeRead.current?.scope === sourceScope
+        ? activeRead.current
+        : undefined) === read
+    );
+  }
+
+  async function refreshReview() {
+    if (!canReview()) throw new Error("Release refresh superseded");
+    // Standalone review owns its own retry. Only a source receipt needs
+    // the separate loading / waiting / clear status.
+    const afterSave =
+      metadataSource &&
+      "receipt" in metadataSource &&
+      metadataSource.receipt?.status === "saved";
+    if (afterSave) changeRead({ scope: sourceScope, status: "loading" });
+    else
+      await queryClient.invalidateQueries({
+        queryKey: ["album-review", releaseId],
+        refetchType: "none",
+      });
+    if (!afterSave && !canReview())
+      throw new Error("Release refresh superseded");
+    const detail = await refreshReleaseDetail(sourceScope);
+    if (!detail) throw new Error("Release refresh superseded");
+    if (!afterSave && detail.matching_review?.token === review?.token)
+      await editions.refetch();
+  }
+
+  function readAfterSource(status: SourceOutcome) {
+    if (scope.current !== sourceScope) return;
+    // A refusal may have removed the pending request while a track was open.
+    if (
+      status === "idle" &&
+      (activeRead.current?.scope !== sourceScope ||
+        activeRead.current.status !== "pending")
+    )
+      return;
+    if (status === "pending") {
+      changeRead({ scope: sourceScope, status });
+      return;
+    }
+    changeRead({
+      scope: sourceScope,
+      status: status === "saved" ? "loading" : "rejected",
+    });
+    // The source hook refreshes its own snapshot. Only read the release here.
+    void refreshReleaseDetail(sourceScope, false).catch(() => undefined);
+  }
+
   const metadataSource = useMetadataSource(
     releaseId,
-    !positionId && loadedReleaseID === releaseId,
-    () => {
-      if (review)
-        void refreshReleaseDetail(sourceScope, false).catch(() => undefined);
-    },
+    !positionId && loadedReleaseID === releaseId && release?.id === releaseId,
+    readAfterSource,
+    read?.status === "error"
+      ? {
+          status: "error",
+          retry: () => {
+            if (canReview()) readAfterSource("saved");
+          },
+        }
+      : read?.status === "ready"
+        ? { status: review ? "waiting" : "clear" }
+        : read?.status === "loading"
+          ? { status: "loading" }
+          : undefined,
   );
 
-  const rematch = useLibraryReleaseRematch({
+  const currentRelease =
+    loadedReleaseID === releaseId && release?.id === releaseId
+      ? release
+      : undefined;
+  const published = currentRelease?.tracks?.some(
+    (track) => track.publication?.generation,
+  );
+  async function refreshAfterRematch(refreshSource = true) {
+    if (!mounted.current || scope.current !== sourceScope) return;
+    setGenreContextGeneration((generation) => generation + 1);
+    const detail = await refreshReleaseDetail(sourceScope, refreshSource);
+    if (!detail || !mounted.current || scope.current !== sourceScope) return;
+    await Promise.all(
+      (detail.tracks ?? []).map((track) => refreshPosition(track.id)),
+    );
+  }
+  const unpublishedRematch = useLibraryReleaseRematch({
     releaseId,
+    positionId,
     oldMBID:
-      loadedReleaseID === releaseId
-        ? rematchOldMBID(release?.provider_links, release?.musicbrainz_issue)
+      currentRelease && !published
+        ? rematchOldMBID(
+            currentRelease.provider_links,
+            currentRelease.musicbrainz_issue,
+          )
         : undefined,
     website: musicBrainzBaseURL,
     locale,
-    positions: release?.tracks ?? [],
-    onConfirmed: async () => {
+    positions: currentRelease?.tracks ?? [],
+    onConfirmed: refreshAfterRematch,
+  });
+  const catalog = useCatalogMatch({
+    release: published ? currentRelease : undefined,
+    positionId,
+    locale,
+    onConfirmed: () => refreshAfterRematch(false),
+  });
+  const recording = useRecordingIdentity({
+    release: currentRelease,
+    positionId,
+    locale,
+    invalidateCatalogPreview: catalog.invalidateCatalogPreview,
+    refresh: async (recordingId) => {
       const requestScope = scope.current;
       setGenreContextGeneration((generation) => generation + 1);
       const detail = await refreshReleaseDetail(requestScope);
       if (!detail || !mounted.current || scope.current !== requestScope) return;
       await Promise.all(
-        (detail.tracks ?? []).map((track) => refreshPosition(track.id)),
+        (detail.tracks ?? [])
+          .filter((track) => track.recording_id === recordingId)
+          .map((track) => refreshPosition(track.id)),
       );
     },
   });
-  const recordingTrack =
-    loadedReleaseID === releaseId
-      ? release?.tracks?.find((track) => track.id === positionId)
-      : undefined;
-  const recordingRematch = useEntityRematch(
-    "recording",
-    recordingTrack?.recording_id ?? undefined,
-    entityRematchOldMBID(
-      recordingTrack?.recording_provider_links,
-      recordingTrack?.recording_musicbrainz_issue,
-    ),
-    locale,
-    async () => {
-      const requestScope = scope.current;
-      await refreshReleaseDetail(requestScope);
-      if (recordingTrack && mounted.current && scope.current === requestScope)
-        await refreshPosition(recordingTrack.id);
-    },
-    `${releaseId}:${positionId ?? ""}`,
-  );
 
   useDataChangeSubscription(async (changes: readonly DataChange[]) => {
     if (!mounted.current) return;
@@ -698,15 +811,11 @@ export function useProductionLibraryReleaseModel(
     setLoadedReleaseID("");
     setPositions({});
     setError("");
-    void getLibraryRelease(releaseId, { cache: "no-store" })
-      .then(async (response) => {
-        if (response.status !== 200)
-          throw errorMessage(response.data, response.status);
-        if (!active) return;
-        setRelease(response.data);
-        setLoadedReleaseID(releaseId);
+    void refreshReleaseDetail(scope.current, false)
+      .then(async (detail) => {
+        if (!active || !detail) return;
         await Promise.all(
-          (response.data.tracks ?? []).map((track) =>
+          (detail.tracks ?? []).map((track) =>
             refreshPosition(track.id).catch((reason: unknown) => {
               if (active && scope.current.releaseId === releaseId)
                 setPositions((current) => ({
@@ -724,10 +833,7 @@ export function useProductionLibraryReleaseModel(
           ),
         );
       })
-      .catch((reason: unknown) => {
-        if (active && scope.current.releaseId === releaseId)
-          setError(libraryReleaseError(reason, "releaseLoadFailed"));
-      });
+      .catch(() => undefined);
     return () => {
       active = false;
       for (const monitor of monitors.current.values()) monitor.stop();
@@ -735,7 +841,7 @@ export function useProductionLibraryReleaseModel(
       finishedOperations.current.clear();
       positionReadGenerations.current.clear();
     };
-  }, [releaseId, refreshPosition]);
+  }, [releaseId, refreshPosition, refreshReleaseDetail]);
 
   const musicBrainzRefreshScope = musicBrainzRefresh.scope;
   const musicBrainzRefreshOperationID =
@@ -1722,7 +1828,7 @@ export function useProductionLibraryReleaseModel(
     }
   }
 
-  if (error)
+  if (error && loadedReleaseID !== releaseId)
     return {
       locale,
       outcome,
@@ -1785,9 +1891,10 @@ export function useProductionLibraryReleaseModel(
           editions: editions.data,
           loadFailed: editions.isError,
           onConfirm: async (editionId) => {
+            if (editionId !== undefined || !canReview() || !review.token)
+              return "conflict";
             const response = await confirmAlbumReview(releaseId, {
               token: review.token,
-              ...(editionId ? { provider_release_id: editionId } : {}),
             });
             if (response.status === 409) {
               return response.data?.detail === "local_output_unconfirmed"
@@ -1798,16 +1905,15 @@ export function useProductionLibraryReleaseModel(
               throw errorMessage(response.data, response.status);
             return "confirmed";
           },
-          onRefresh: async () => {
-            const detail = await refreshReleaseDetail(releaseRenderScope);
-            if (!detail) throw new Error("Release refresh superseded");
-            if (detail.matching_review?.token === review.token) {
-              await editions.refetch({ throwOnError: true });
-            }
-          },
+          onRefresh: refreshReview,
         }
       : undefined,
-    rematch,
+    rematch: catalog.model
+      ? { ...catalog.model, recording }
+      : unpublishedRematch,
+    identity: selectedTrack?.recording_id
+      ? recording(selectedTrack.recording_id)
+      : undefined,
     issue:
       issue?.status === "not_found"
         ? text("musicBrainzNotFound")
@@ -2344,8 +2450,6 @@ export function useProductionLibraryReleaseModel(
               "recording",
               track.recording_musicbrainz_issue,
             ),
-            recordingRematch:
-              track.id === recordingTrack?.id ? recordingRematch : undefined,
             queueBackHref,
             metadataFacts: showWorkspace ? metadataFacts : undefined,
             heading: showWorkspace

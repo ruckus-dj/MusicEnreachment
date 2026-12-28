@@ -210,6 +210,10 @@ func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSo
 		return nil, nil
 	}
 	admitted := snapshot.admitted
+	source := snapshot.library.Context.metadataSource()
+	if source != admitted.MetadataSource {
+		return nil, nil
+	}
 	authority := admitted.SourceRepublish
 	plan, err := (*guard.PlanSourceRepublish)(ctx, snapshot.library, admitted, snapshot.target, func(key string) (*PublicationLyricsLookup, error) {
 		if key == "" {
@@ -226,6 +230,10 @@ func planCurrentSourceRepublishSnapshot(ctx context.Context, snapshot *currentSo
 	if err != nil || plan == nil {
 		return nil, err
 	}
+	if plan.Inputs.MetadataSource != (PublicationMetadataSource{}) && plan.Inputs.MetadataSource != source {
+		return nil, nil
+	}
+	plan.Inputs.MetadataSource = source
 	if !validSourceRepublishPreparation(plan.Inputs) ||
 		!reflect.DeepEqual(plan.Inputs.SourceRepublish.Current, authority.Current) ||
 		plan.Inputs.SourceRepublish.Mode != authority.Mode || plan.Inputs.SourceRepublish.Association != authority.Association ||

@@ -54,7 +54,8 @@ func checkLocalReviewAuthority(ctx context.Context, tx bun.Tx, release, position
 	if err != nil {
 		return err
 	}
-	if choice.Code != "local" || choice.ProviderReleaseID != refresh.LocalEditionID {
+	if choice.Code != "local" || choice.ProviderTrackID == uuid.Nil || choice.ProviderReleaseID != refresh.LocalEditionID ||
+		!provider.MetadataSource.matches(choice) {
 		return ErrPublicationAdmissionConflict
 	}
 	query = `SELECT setting_value FROM app_setting WHERE setting_name=?`
@@ -83,7 +84,7 @@ func checkLocalReviewAuthority(ctx context.Context, tx bun.Tx, release, position
 	}
 	// CURRENT needs only the effective tags and path, without source discovery.
 	first := &LibraryFirstPublicationContext{Library: library, TemplateTokens: make(map[string]string)}
-	if err := readFirstPublicationTagsTx(ctx, tx, first, &firstPublicationPosition{}); err != nil {
+	if err := readFirstPublicationTagsForEdition(ctx, tx, first, &firstPublicationPosition{}, choice); err != nil {
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, sql.ErrNoRows) {
 			return ErrPublicationAdmissionConflict
 		}
@@ -119,6 +120,10 @@ func lockLocalReviewInputs(ctx context.Context, tx bun.Tx, release, position uui
 	if _, err := tx.ExecContext(ctx, `SELECT position_id FROM metadata_edition
 		WHERE release_id=? AND (position_id IS NULL OR position_id=?) ORDER BY position_id FOR SHARE`, release, position); err != nil {
 		return fmt.Errorf("lock Local review edition: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT decision_id FROM metadata_edition_track
+		WHERE release_id=? AND position_id=? ORDER BY decision_id FOR SHARE`, release, position); err != nil {
+		return fmt.Errorf("lock Local review pair: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT t.id FROM release_track p JOIN local_track t ON t.id=p.track_id
 		WHERE p.id=? AND p.release_id=? FOR SHARE OF t`, position, release); err != nil {

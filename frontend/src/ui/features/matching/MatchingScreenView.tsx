@@ -182,6 +182,18 @@ export type MatchingScreenViewWorkspace = {
     index: number;
     total: number;
   };
+  pairReview?: {
+    reason?: string;
+    explanation?: string;
+    threshold: number;
+    pairs: readonly {
+      sourceId: string;
+      trackId: string;
+      file: string;
+      position: string;
+      score: number;
+    }[];
+  };
   selectedEdition?: { title: string; detail: string };
   compilation?: boolean;
   prepareReleaseId?: string;
@@ -483,7 +495,11 @@ function Desk({ model }: { model: MatchingScreenViewWorkspace }) {
       aria-labelledby={heading.id}
       className={`${pageSectionClass} flex h-full min-h-[360px] flex-col gap-2 overflow-clip`}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented)
+        if (
+          event.key === "Escape" &&
+          !event.defaultPrevented &&
+          !(event.target instanceof Element && event.target.closest("dialog"))
+        )
           model.onEscape?.();
       }}
     >

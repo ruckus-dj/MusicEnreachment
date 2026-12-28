@@ -114,6 +114,19 @@ func (accepted *acceptedProviderReleaseFields) title() string {
 }
 
 func readAcceptedProviderReleaseFields(ctx context.Context, tx bun.Tx, ownerID uuid.UUID) (*acceptedProviderReleaseFields, error) {
+	var editionID uuid.UUID
+	err := tx.NewRaw(`SELECT b.provider_release_id FROM provider_local_release b
+		JOIN provider p ON p.id=b.provider_id WHERE p.code='musicbrainz' AND b.local_release_id=?`, ownerID).Scan(ctx, &editionID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return readMusicBrainzEditionFields(ctx, tx, editionID)
+}
+
+func readMusicBrainzEditionFields(ctx context.Context, tx bun.Tx, editionID uuid.UUID) (*acceptedProviderReleaseFields, error) {
 	source, found, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil || !found {
 		return nil, err
@@ -124,10 +137,9 @@ func readAcceptedProviderReleaseFields(ctx context.Context, tx bun.Tx, ownerID u
 		Evidence    json.RawMessage `bun:"evidence"`
 	}
 	err = tx.NewRaw(`SELECT projection.provider_key,entity.fields,entity.field_evidence AS evidence
-		FROM provider_local_release binding
-		JOIN provider_release projection ON projection.id=binding.provider_release_id AND projection.provider_id=binding.provider_id
-		JOIN provider_source_entity entity ON entity.provider_id=binding.provider_id AND entity.provider_source_id=? AND entity.entity_kind='release' AND entity.provider_key=projection.provider_key
-		WHERE binding.provider_id=? AND binding.local_release_id=?`, source.ID, source.ProviderID, ownerID).Scan(ctx, &row)
+		FROM provider_release projection
+		JOIN provider_source_entity entity ON entity.provider_id=projection.provider_id AND entity.provider_source_id=? AND entity.entity_kind='release' AND entity.provider_key=projection.provider_key
+		WHERE projection.provider_id=? AND projection.id=?`, source.ID, source.ProviderID, editionID).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

@@ -174,6 +174,9 @@ func (request *PublicationAdmission) prepareAdmission(client RiverInserter) (Pub
 	if err != nil {
 		return PublicationInputs{}, fmt.Errorf("admit publication: %w", err)
 	}
+	if input.MetadataSource != (PublicationMetadataSource{}) {
+		return PublicationInputs{}, fmt.Errorf("admit publication: audio metadata source requires a planning snapshot: %w", ErrPublicationAdmissionConflict)
+	}
 	if input.Audio != nil && input.Audio.MatchingRecheckID != nil {
 		return PublicationInputs{}, fmt.Errorf("admit publication: matching move requires internal admission: %w", ErrPublicationAdmissionConflict)
 	}
@@ -263,7 +266,7 @@ func (repository *SetupManagerRepository) admitPreparedPublication(ctx context.C
 		request.audioUpgradeAdmission = snapshot
 	}
 	if request.firstAdmission != nil || request.sourceRepublishAdmission != nil {
-		manifest, err := repository.planAudioAdmission(ctx, &request, input)
+		manifest, err := repository.planAudioAdmission(ctx, &request, &input)
 		if err != nil {
 			return uuid.Nil, err
 		}
@@ -627,6 +630,9 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		}
 		if input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 			input.ProviderTags.Refresh.ObservedGeneration = guard.ObservedGeneration
+			if err := checkMetadataGuard(ctx, tx, epoch, position, releaseID, input, false); err != nil {
+				return uuid.Nil, err
+			}
 			if input.ProviderTags.localReview() {
 				if err := checkLocalReviewAuthority(ctx, tx, releaseID, position, epoch, input, true); err != nil {
 					return uuid.Nil, err
@@ -657,7 +663,7 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	}
 	snapshot, _ := json.Marshal(map[string]any{"version": 1, "position_id": request.PositionID.String(), "output_epoch": epoch.String(), "intent_kind": request.IntentKind})
 	frozenInputs := append(json.RawMessage(nil), request.FrozenInputs...)
-	if request.manualLyrics != nil || request.validatedAutomaticLyricsRetry || request.validatedManualCover ||
+	if first != nil || request.sourceRepublishAdmission != nil || request.manualLyrics != nil || request.validatedAutomaticLyricsRetry || request.validatedManualCover ||
 		input.ProviderTags != nil && input.ProviderTags.Refresh != nil {
 		frozenInputs, err = json.Marshal(input)
 		if err != nil {
@@ -812,7 +818,12 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 	// Recheck after the attempt and its dependencies are written. A stale
 	// edition rolls back the entire admission including the River job.
 	if request.firstAdmission != nil {
-		if err := admitMetadataEdition(ctx, tx, request.ExpectedReleaseID, request.PositionID, request.firstAdmission.metadataReleaseID); err != nil {
+		if err := admitMetadataEdition(ctx, tx, request.ExpectedReleaseID, request.PositionID, input.MetadataSource.EditionID, input.MetadataSource.ProviderTrackID); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	if first != nil || request.sourceRepublishAdmission != nil || request.validatedProviderTags && input.ProviderTags.MetadataSource.complete() {
+		if err := input.metadataSource().checkSelection(ctx, tx, request.ExpectedReleaseID, request.PositionID); err != nil {
 			return uuid.Nil, err
 		}
 	}

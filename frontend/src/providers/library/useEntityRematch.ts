@@ -76,7 +76,7 @@ type State = {
 const initial = (): State => ({ input: "", busy: false });
 
 export function useEntityRematch(
-  kind: "artist" | "recording",
+  kind: "artist",
   localId: string | undefined,
   oldMBID: string | undefined,
   locale: Locale,
@@ -99,14 +99,17 @@ export function useEntityRematch(
       busy: false,
     };
   }
-  const [stored, setStored] = useState({ key, value: initial() });
-  const state = stored.key === key ? stored.value : initial();
+  const screen = scope.current;
+  const [stored, setStored] = useState({ screen, value: initial() });
+  const state = stored.screen === screen ? stored.value : initial();
   useEffect(() => {
     if (scope.current.controller.signal.aborted)
       scope.current.controller = new AbortController();
     return () => scope.current.controller.abort();
   }, []);
-  const update = (value: State) => setStored({ key, value });
+  const update = (value: State) => setStored({ screen, value });
+  const current = () =>
+    scope.current === screen && !screen.controller.signal.aborted;
   const error =
     locale === "ru"
       ? "Не удалось проверить или заменить связь. Проверьте MBID и повторите попытку."
@@ -114,14 +117,15 @@ export function useEntityRematch(
   async function run(
     work: (signal: AbortSignal, valid: () => boolean) => Promise<void>,
   ) {
-    const active = scope.current;
-    if (active.busy) return;
+    const active = screen;
+    if (active.busy || !current()) return;
     active.busy = true;
     const version = active.version;
+    const controller = active.controller;
     const valid = () =>
       scope.current === active &&
       active.version === version &&
-      !active.controller.signal.aborted;
+      !controller.signal.aborted;
     update({ ...state, busy: true, error: undefined });
     try {
       await work(active.controller.signal, valid);
@@ -132,7 +136,7 @@ export function useEntityRematch(
       active.busy = false;
     }
   }
-  if (!localId || !oldMBID) return undefined;
+  if (kind !== "artist" || !localId || !oldMBID) return undefined;
   return {
     kind,
     locale,
@@ -143,20 +147,23 @@ export function useEntityRematch(
       ? { label: state.candidate.label, mbid: state.candidate.target_mbid }
       : undefined,
     onChange(input) {
-      scope.current.version++;
+      if (!current()) return;
+      screen.version++;
       update({ ...initial(), input });
     },
     onDismiss() {
-      scope.current.version++;
+      if (!current()) return;
+      screen.version++;
       update(initial());
     },
     onLoad() {
+      if (!current() || screen.busy) return;
       const target = state.input.trim().toLowerCase();
       if (!isUuid(target) || target === oldMBID.toLowerCase()) {
         update({ ...state, candidate: undefined, error });
         return;
       }
-      scope.current.version++;
+      screen.version++;
       void run(async (signal, valid) => {
         const selection = { old_mbid: oldMBID, target_mbid: target };
         const start = await startLibraryMusicBrainzRematchLookup(

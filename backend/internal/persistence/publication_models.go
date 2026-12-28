@@ -24,6 +24,9 @@ type TrackPublication struct {
 	PositionID           uuid.UUID       `bun:"position_id,pk,type:uuid"`
 	Epoch                uuid.UUID       `bun:"epoch,type:uuid"`
 	Generation           uuid.UUID       `bun:"generation,type:uuid"`
+	MetadataProviderID   uuid.UUID       `bun:"metadata_provider_id,type:uuid,nullzero" json:",omitzero"`
+	MetadataReleaseID    uuid.UUID       `bun:"metadata_release_id,type:uuid,nullzero" json:",omitzero"`
+	MetadataTrackID      uuid.UUID       `bun:"metadata_track_id,type:uuid,nullzero" json:",omitzero"`
 	SourceSHA256         []byte          `bun:"source_sha256,notnull"`
 	SourceFilename       string          `bun:"source_filename,nullzero" json:"-"`
 	SourceProbeResultID  *uuid.UUID      `bun:"source_probe_result_id,type:uuid,notnull"`

@@ -19,6 +19,7 @@ import {
 import { demoReleasePrimaryArtistId } from "../library/libraryPrimaryArtistDemo";
 import { replaceAudioMeasurements } from "../library/metadata/audioMeasurements";
 import { retainUnspecifiedContributorTags } from "../library/metadata/scopedContributors";
+import { initializeIdentity, manualMB } from "../library/sourceMaps";
 import { sameTagValues } from "../library/tagEquality";
 import type { UiNotice } from "../notices/uiNotice";
 import { compareDemoAudioUpgrade } from "../publication/audioUpgradeQuality";
@@ -488,7 +489,7 @@ function planRows(
     );
     const releaseForTags =
       plan.mode === "local" ? (existing ?? plan.target) : plan.target;
-    const projected =
+    const projected: OriginalTrack =
       plan.mode === "local"
         ? {
             ...(track ?? targetTrack),
@@ -496,6 +497,7 @@ function planRows(
               provider?.track.recordingId || track?.recordingId || null,
           }
         : { ...targetTrack, sourceId: file?.id ?? null };
+    if (track && manualMB(track)) projected.recordingId = track.recordingId;
     const nextTags = desiredTags(
       releaseForTags,
       projected,
@@ -711,6 +713,9 @@ export function applyPlan(
     ).length;
   });
   if (!release && !hasApplicableRow) return 0;
+  const newOwners = !release
+    ? releases.flatMap((item) => item.tracks)
+    : undefined;
   if (!release) {
     release = {
       ...structuredClone(plan.target),
@@ -802,9 +807,11 @@ export function applyPlan(
     if (!automatic) {
       track.sourceId = selectedSourceId(row.assignment);
       track.providerTrackId = row.assignment.providerTrackId;
-      if (row.provider) track.recordingId = row.provider.track.recordingId;
+      if (row.provider && !manualMB(track))
+        track.recordingId = row.provider.track.recordingId;
     }
     const published = track.published;
+    if (automatic === "first" && !published) track.sourceId ??= row.file.id;
     if (automatic === "audio" && row.previous) {
       const replacementTags = replaceAudioMeasurements(
         row.previous.tags,
@@ -846,6 +853,13 @@ export function applyPlan(
       published.sourceId !== row.file.id ||
       published.codec !== demoOutputCodec(row.file.codec, destination.format);
     track.published = {
+      ...(published
+        ? {
+            sourceReference: published.sourceReference,
+            initialSnapshot: published.initialSnapshot,
+            originUnknown: published.originUnknown,
+          }
+        : { initialSnapshot: { output_epoch: 1, generation: 1 } }),
       tags: structuredClone(row.nextTags),
       coverHash: track.coverHash ?? null,
       lyrics: track.lyrics ?? null,
@@ -870,6 +884,9 @@ export function applyPlan(
       lyrics: track.lyrics ?? null,
     };
     changed++;
+  }
+  if (newOwners) {
+    for (const track of release.tracks) initializeIdentity(track, newOwners);
   }
   return changed;
 }
@@ -990,6 +1007,8 @@ function saveAutomaticLinks(
       return null;
   }
   if (imported) {
+    const owners = releases.flatMap((item) => item.tracks);
+    for (const track of release.tracks) initializeIdentity(track, owners);
     releases.push(release);
     plan.localReleaseId = String(release.id);
   }

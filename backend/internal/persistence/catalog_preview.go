@@ -32,6 +32,7 @@ type catalogPreviewRow struct {
 	CurrentTitle    string
 	CandidateCode   string
 	CandidateTitle  string
+	MapChanged      bool
 	Manual          bool
 	Fixed           bool
 	Review          bool
@@ -61,7 +62,7 @@ func (row catalogPreviewRow) album() CatalogPriorityAlbum {
 		album.Reason = "fixed"
 	case row.CandidateID == uuid.Nil || row.CurrentID == uuid.Nil || row.Total <= 0:
 		album.Reason = "unavailable"
-	case row.CandidateID == row.CurrentID:
+	case row.CandidateID == row.CurrentID && !row.MapChanged:
 		album.Reason = "same"
 	default:
 		album.Reason = "change"

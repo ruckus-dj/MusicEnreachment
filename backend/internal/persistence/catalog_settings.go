@@ -92,6 +92,9 @@ type metadataEditionSnapshot struct {
 	MetadataEditionSettings
 	Admitted     bool
 	AlbumVersion string
+	DecisionID   uuid.UUID
+	Current      *BoundMetadataEdition
+	EdgeVersion  string
 }
 
 // ReadMetadataEditionSettings reports the same decision as first publication.
@@ -113,10 +116,12 @@ func (result *metadataEditionSnapshot) read(ctx context.Context, tx bun.Tx, rele
 		AlbumPin, PositionPin *uuid.UUID
 		Admitted              bool
 		AlbumVersion          string
+		EdgeVersion           string
 	}
 	if err := tx.NewRaw(`SELECT CASE WHEN a.pinned THEN a.provider_release_id END AS album_pin,
 		t.provider_release_id AS position_pin,COALESCE(a.admitted,false) AS admitted,
-		COALESCE(a.xmin::text,'') AS album_version
+		COALESCE(a.xmin::text,'') AS album_version,
+		(SELECT `+metadataGraphVersionSQL+` FROM local_release owner WHERE owner.id=r.id) AS edge_version
 		FROM local_release r
 		LEFT JOIN metadata_edition a ON a.release_id=r.id AND a.position_id IS NULL
 		LEFT JOIN metadata_edition t ON t.release_id=r.id AND t.position_id=? AND t.pinned
@@ -130,6 +135,7 @@ func (result *metadataEditionSnapshot) read(ctx context.Context, tx bun.Tx, rele
 		return err
 	}
 	result.Disabled = choice.Disabled
+	result.DecisionID, result.EdgeVersion = choice.DecisionID, pins.EdgeVersion
 	if choice.ProviderReleaseID != uuid.Nil {
 		result.Selected = &choice.ProviderReleaseID
 	}
@@ -138,18 +144,33 @@ func (result *metadataEditionSnapshot) read(ctx context.Context, tx bun.Tx, rele
 	}
 	for i := range result.Editions {
 		edition := &result.Editions[i]
-		if edition.Code != "musicbrainz" {
-			continue
-		}
-		accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
-		if err != nil {
+		if err := edition.readTitle(ctx, tx); err != nil {
 			return err
 		}
-		if accepted != nil {
-			if title := accepted.title(); title != "" {
-				edition.Title = title
-			}
+		if edition.ProviderReleaseID == choice.ProviderReleaseID {
+			result.Current = edition
 		}
+	}
+	if result.Selected != nil && result.Current == nil {
+		result.Current = &BoundMetadataEdition{Code: choice.Code, ProviderReleaseID: *result.Selected}
+		if err := tx.NewRaw(`SELECT title FROM provider_release WHERE id=?`, *result.Selected).Scan(ctx, &result.Current.Title); err != nil {
+			return err
+		}
+		return result.Current.readTitle(ctx, tx)
+	}
+	return nil
+}
+
+func (edition *BoundMetadataEdition) readTitle(ctx context.Context, tx bun.Tx) error {
+	if edition.Code != "musicbrainz" {
+		return nil
+	}
+	accepted, err := readMusicBrainzEditionFields(ctx, tx, edition.ProviderReleaseID)
+	if err != nil {
+		return err
+	}
+	if accepted != nil && accepted.title() != "" {
+		edition.Title = accepted.title()
 	}
 	return nil
 }

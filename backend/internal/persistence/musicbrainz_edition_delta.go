@@ -123,49 +123,22 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 			if err := misses.confirm(ctx, tx, source, delta); err != nil {
 				return err
 			}
+		} else if err := delta.lockDestinations(ctx, tx, source.ProviderID, publishedDestinations{}); err != nil {
+			return err
 		}
-		if len(delta.incumbentInputs) > 0 {
-			ids := make([]uuid.UUID, len(delta.incumbentInputs))
-			for i, album := range delta.incumbentInputs {
-				ids[i] = album.ReleaseID
-				if witness, ok := delta.secondary[album.ReleaseID]; ok || album.Secondary {
-					deps := witness.Snapshot.CanonicalDependencies
-					if deps == nil {
-						return ErrIncomingMatchConflict
-					}
-					if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
-						return err
-					}
-					if err := witness.change.lock(ctx, tx, album.ReleaseID, source.ProviderID); err != nil {
-						return err
-					}
+		for _, album := range delta.incumbentInputs {
+			if witness, ok := delta.secondary[album.ReleaseID]; ok {
+				if err := validatePublishedInputs(ctx, tx, album.ReleaseID, witness.PublishedAlbum); err != nil {
+					return err
 				}
-			}
-			if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
-				WHERE local_release_id IN (?) ORDER BY provider_release_id,provider_id FOR UPDATE`, bun.List(ids)); err != nil {
-				return err
-			}
-			if err := lockMatchingAlbumRows(ctx, tx, ids); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `SELECT release_id FROM metadata_edition
-				WHERE release_id IN (?) AND position_id IS NULL ORDER BY release_id FOR SHARE`, bun.List(ids)); err != nil {
-				return err
-			}
-			for _, album := range delta.incumbentInputs {
-				if witness, ok := delta.secondary[album.ReleaseID]; ok {
-					if err := validatePublishedInputs(ctx, tx, album.ReleaseID, witness.PublishedAlbum); err != nil {
-						return err
-					}
-					// A formerly occupied destination or protected edge may
-					// have become available since the comparison.
-					_, allowed, err := witness.change.allowed(ctx, tx, album.ReleaseID, source.ProviderID, witness.Snapshot)
-					if err != nil {
-						return err
-					}
-					if allowed {
-						return ErrIncomingMatchConflict
-					}
+				// A formerly occupied destination or protected edge may
+				// have become available since the comparison.
+				_, allowed, err := witness.change.allowed(ctx, tx, album.ReleaseID, source.ProviderID, witness.Snapshot)
+				if err != nil {
+					return err
+				}
+				if allowed {
+					return ErrIncomingMatchConflict
 				}
 			}
 		}
@@ -183,4 +156,22 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 			AND pending_release_mbids=to_jsonb(ARRAY[?]::text[])`, table, source.ID, source.ConfigurationIdentity,
 			key, delta.ListMBID, delta.Revision, bun.List(delta.Keys))
 	})
+}
+
+func (delta MusicBrainzEditionDelta) lockDestinations(ctx context.Context, tx bun.Tx, provider uuid.UUID, destinations publishedDestinations) error {
+	for _, album := range delta.incumbentInputs {
+		if witness, ok := delta.secondary[album.ReleaseID]; ok || album.Secondary {
+			deps := witness.Snapshot.CanonicalDependencies
+			if deps == nil {
+				return ErrIncomingMatchConflict
+			}
+			if err := validateMatchingCanonicalDependenciesTx(ctx, tx, *deps); err != nil {
+				return err
+			}
+			destinations.replace(album.ReleaseID, witness.change)
+		} else {
+			destinations.albums = append(destinations.albums, album.ReleaseID)
+		}
+	}
+	return destinations.lock(ctx, tx, provider)
 }

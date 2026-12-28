@@ -81,6 +81,8 @@ func deleteLocalCatalogOwners(ctx context.Context, tx bun.Tx, owner string, stat
 }
 
 type catalogEdgeMutation struct {
+	metadata       string
+	batch          *metadataEdgeBatch
 	returning      string
 	keys           string
 	libraryTargets string
@@ -89,6 +91,8 @@ type catalogEdgeMutation struct {
 // Each keys query produces a set per changed row. Distinct old/new keys avoid
 // a double increment when only one component of an edge changed.
 var releasePositionMutation = catalogEdgeMutation{
+	metadata: `SELECT CASE WHEN old_release IS NULL THEN 'insert_position' ELSE 'move_position' END,id,0,0,false
+		FROM changed WHERE new_release IS NOT NULL AND (old_release,old_track) IS DISTINCT FROM (new_release,new_track)`,
 	returning: `COALESCE(new.id,old.id) AS id, false AS provision,
 		old.release_id AS old_release, new.release_id AS new_release,
 		old.track_id AS old_track, new.track_id AS new_track,
@@ -139,14 +143,24 @@ var providerSourceTrackMutation = catalogEdgeMutation{
 }
 
 func bindingEdgeMutation(kind string) catalogEdgeMutation {
-	var providerColumn, localColumn, reverseScope string
+	var providerColumn, localColumn, reverseScope, metadata, extra string
 	switch kind {
 	case "release":
 		providerColumn, localColumn = "provider_release_id", "local_release_id"
+		metadata = `SELECT k.kind,k.id,0,0,false FROM changed
+			CROSS JOIN LATERAL (VALUES ('edition_owner',old_provider),('edition_owner',new_provider),
+				('album_owner',old_local),('album_owner',new_local)) k(kind,id)
+			WHERE binding_changed AND k.id IS NOT NULL`
 	case "recording":
 		providerColumn, localColumn, reverseScope = "provider_recording_id", "local_recording_id", "recording_binding"
 	case "track":
 		providerColumn, localColumn, reverseScope = "provider_track_id", "local_track_id", "track_binding"
+		extra = `,old.binding_release_id AS old_edition,new.binding_release_id AS new_edition`
+		metadata = `SELECT k.kind,k.id,0,0,false FROM changed
+			CROSS JOIN LATERAL (VALUES ('edition_owner',old_edition),('edition_owner',new_edition),
+				('track_owner',old_local),('track_owner',new_local),
+				(CASE WHEN old_provider IS NULL THEN 'insert_binding' ELSE 'move_binding' END,new_provider)) k(kind,id)
+			WHERE (binding_changed OR old_edition IS DISTINCT FROM new_edition) AND k.id IS NOT NULL`
 	default:
 		panic("unknown catalog binding edge")
 	}
@@ -155,16 +169,21 @@ func bindingEdgeMutation(kind string) catalogEdgeMutation {
 		values += fmt.Sprintf(`,('%s',old_local),('%s',new_local)`, reverseScope, reverseScope)
 	}
 	return catalogEdgeMutation{
+		metadata: metadata,
 		returning: fmt.Sprintf(`COALESCE(new.%[1]s,old.%[1]s) AS id, false AS provision,
 			old.%[1]s AS old_provider, new.%[1]s AS new_provider,
 			old.%[2]s AS old_local, new.%[2]s AS new_local,
 			(old.provider_id,old.%[1]s,old.%[2]s) IS DISTINCT FROM (new.provider_id,new.%[1]s,new.%[2]s) AS binding_changed`,
-			providerColumn, localColumn),
+			providerColumn, localColumn) + extra,
 		keys: `SELECT DISTINCT scope,owner_id FROM (VALUES ` + values + `) AS k(scope,owner_id) WHERE binding_changed`,
 	}
 }
 
 func writeCatalogBinding(ctx context.Context, tx bun.Tx, kind, statement string, args ...any) (int64, error) {
+	return (*metadataEdgeBatch)(nil).writeCatalogBinding(ctx, tx, kind, statement, args...)
+}
+
+func (batch *metadataEdgeBatch) writeCatalogBinding(ctx context.Context, tx bun.Tx, kind, statement string, args ...any) (int64, error) {
 	if kind == "artist" {
 		result, err := tx.ExecContext(ctx, statement, args...)
 		if err != nil {
@@ -172,7 +191,9 @@ func writeCatalogBinding(ctx context.Context, tx bun.Tx, kind, statement string,
 		}
 		return result.RowsAffected()
 	}
-	ids, err := writeCatalogEdges(ctx, tx, bindingEdgeMutation(kind), statement, args...)
+	mutation := bindingEdgeMutation(kind)
+	mutation.batch = batch
+	ids, err := writeCatalogEdges(ctx, tx, mutation, statement, args...)
 	return int64(len(ids)), err
 }
 
@@ -191,8 +212,11 @@ type catalogEdgeWrite struct {
 func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutation, statement string, args ...any) ([]uuid.UUID, error) {
 	var changes []catalogEdgeWrite
 	var libraryTargets string
+	if mutation.metadata != "" {
+		libraryTargets = ` UNION ALL ` + mutation.metadata
+	}
 	if mutation.libraryTargets != "" {
-		libraryTargets = ` UNION ALL ` + mutation.libraryTargets
+		libraryTargets += ` UNION ALL ` + mutation.libraryTargets
 	}
 	err := tx.NewRaw(`WITH changed AS (`+statement+` RETURNING `+mutation.returning+`),
 		keys AS (
@@ -207,6 +231,11 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 	if err != nil {
 		return nil, err
 	}
+	batch := mutation.batch
+	if batch == nil {
+		batch = &metadataEdgeBatch{}
+	}
+	var positions, moved []uuid.UUID
 	var ids, inserted []uuid.UUID
 	var scopes []string
 	var edgeIDs, trackIDs []uuid.UUID
@@ -220,6 +249,20 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 			if change.Provision {
 				inserted = append(inserted, change.OwnerID)
 			}
+		case "insert_position":
+			positions = append(positions, change.OwnerID)
+		case "move_position":
+			moved = append(moved, change.OwnerID)
+		case "album_owner":
+			batch.albums = append(batch.albums, change.OwnerID)
+		case "edition_owner":
+			batch.editions = append(batch.editions, change.OwnerID)
+		case "track_owner":
+			batch.tracks = append(batch.tracks, change.OwnerID)
+		case "insert_binding":
+			batch.inserted = append(batch.inserted, change.OwnerID)
+		case "move_binding":
+			batch.moved = append(batch.moved, change.OwnerID)
 		case "track_edition":
 			trackIDs, trackRevisions, deltas = append(trackIDs, change.OwnerID), append(trackRevisions, change.Revision), append(deltas, change.Delta)
 		case "release", "recording", "track":
@@ -262,6 +305,15 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 			return nil, fmt.Errorf("advance written track editions: %w", err)
 		}
 		if err := checkCatalogWriteRevisions(result, len(trackIDs), "track edition"); err != nil {
+			return nil, err
+		}
+	}
+	if len(positions)+len(moved) != 0 {
+		if err := syncMetadataPositions(ctx, tx, positions, moved); err != nil {
+			return nil, err
+		}
+	} else if mutation.batch == nil && mutation.metadata != "" {
+		if err := batch.flush(ctx, tx, metadataEditionScope{}); err != nil {
 			return nil, err
 		}
 	}

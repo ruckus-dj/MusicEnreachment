@@ -101,6 +101,7 @@ import {
 } from "./providers/library/libraryDeletionModel";
 import { demoReleasePrimaryArtistId } from "./providers/library/libraryPrimaryArtistDemo";
 import { demoMusicBrainzBaseURL } from "./providers/library/musicBrainzLinks";
+import { usePublishedMatching } from "./providers/library/publishedMatching";
 import {
   demoArtistSelection,
   demoCatalogSelection,
@@ -174,6 +175,7 @@ import {
 } from "./providers/settings/backgroundLoadDemoStorage";
 import {
   enabledCatalogs,
+  enabledLyricsProviders,
   savedThreshold,
   useDemoPriorities,
 } from "./providers/settings/providerOrder";
@@ -243,10 +245,6 @@ function useDemoMeloTroveState(
 ): MeloTroveModel {
   const { locale } = useI18n();
   const demoCopy = demoMeloTroveMessages[locale];
-  const releaseProviderRefresh = useDemoLibraryProviderRefresh(
-    providerRefresh,
-    locale,
-  );
   const [localProvider, setLocalProvider] = useState(
     createLocalCatalogDemoState,
   );
@@ -392,6 +390,58 @@ function useDemoMeloTroveState(
     settings.preferences?.catalogRevision,
     artists,
     musicBrainzBaseURL,
+    (updated) => {
+      if (releasesRef.current !== releases) return false;
+      setReleases(
+        releases.map((item) => (item.id === updated.id ? updated : item)),
+      );
+      return true;
+    },
+    Boolean(
+      settings.publicationTemplate &&
+        settings.publicationTemplate !== defaultPublicationTemplate,
+    ) ||
+      publicationDestination.outputDirectory !==
+        fixturePublicationDestination.outputDirectory ||
+      publicationDestination.format !== fixturePublicationDestination.format,
+    () => releases === releasesRef.current,
+    settings.preferences?.mode,
+    enabledLyricsProviders(settings),
+    settings,
+    localProvider.items,
+  );
+  const releaseProviderRefresh = useDemoLibraryProviderRefresh(
+    providerRefresh,
+    locale,
+    releases,
+    catalogs,
+    settings.preferences?.catalogRevision ?? 0,
+    priorities.protection,
+  );
+  const matchingForAlbum = usePublishedMatching(
+    releases,
+    catalogs,
+    savedThreshold(settings),
+    settings.preferences?.catalogRevision ?? 0,
+    locale,
+    (before, next) => {
+      if (before !== releasesRef.current) return false;
+      setReleases(next);
+      return true;
+    },
+    {
+      ...priorities.protection,
+      musicBrainzBaseURL,
+      publicationCatalog: () => publicationCatalog,
+      publicationActive: (releaseId, positionId) =>
+        publicationJobsRef.current.some(
+          (job) =>
+            job.releaseId === releaseId &&
+            job.positionId === positionId &&
+            publicationPending(job.id),
+        ),
+    },
+    releaseProviderRefresh,
   );
   const publicationEditions = incomingPublicationEditions(releases, artists);
   const derivedIncomingCount =
@@ -533,6 +583,8 @@ function useDemoMeloTroveState(
     setPublicationJobs(next);
   };
   const publicationCatalog: DemoPublicationCatalog = {
+    publicationSource: priorities.publicationSource,
+    publicationHeld: priorities.publicationHeld,
     releases,
     files,
     artists,
@@ -560,6 +612,7 @@ function useDemoMeloTroveState(
     const accepted: PublicationJob[] = [];
     for (const job of jobs) {
       if (
+        priorities.publicationHeld(job.releaseId, job.positionId) ||
         next.some(
           (item) =>
             item.releaseId === job.releaseId &&
@@ -730,6 +783,16 @@ function useDemoMeloTroveState(
         (item) => item.id === job.id,
       );
       if (!queued) return false;
+      if (priorities.publicationHeld(queued.releaseId, queued.positionId)) {
+        if (queued.kind === "receipt")
+          recordReceiptPublicationResult(queued.id, {
+            applied: false,
+            releaseId: queued.releaseId,
+            positionId: queued.positionId,
+            notice: "matchingReceipt.apply.blocked",
+          });
+        return false;
+      }
       if (queued.kind === "contextual") {
         const result = settleContextualPublication(
           {
@@ -1077,12 +1140,18 @@ function useDemoMeloTroveState(
       DemoPositionPublicationSource
     >();
     for (const item of release.tracks) {
-      if (isBlockedPosition(item)) continue;
+      if (
+        isBlockedPosition(item) ||
+        priorities.publicationHeld(release.id, item.id)
+      )
+        continue;
       const last = lastPositionPublication(item.id);
       if (last && publicationPending(last.id)) continue;
       contextualPublications.set(
         item.id,
         demoPositionPublicationSource(`${release.id}:${item.id}`, {
+          publicationSource: priorities.publicationSource,
+          publicationHeld: priorities.publicationHeld,
           destination: publicationDestination,
           release,
           positionId: item.id,
@@ -1194,7 +1263,11 @@ function useDemoMeloTroveState(
           overview,
           position,
           contextualPublications,
-          providerRefresh: releaseProviderRefresh(release.id),
+          providerRefresh: {
+            action: releaseProviderRefresh(release.id)?.action,
+            ...matchingForAlbum(release),
+            albumReview: priorities.albumReview(release),
+          },
           musicBrainzBaseURL,
           selection,
         });
@@ -1334,7 +1407,7 @@ function useDemoMeloTroveState(
                 setReleases(result.library);
                 setArtists([...artists, ...additions]);
                 setIncoming(result.state);
-                priorities.pinLocal(result.releaseId);
+                priorities.pinLocal(result.releaseId, result.library);
               },
             ),
         };

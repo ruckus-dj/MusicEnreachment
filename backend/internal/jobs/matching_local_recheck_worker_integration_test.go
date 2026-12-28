@@ -5,10 +5,12 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,6 +28,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
@@ -247,7 +250,9 @@ func addLocalFallbackRemainder(t *testing.T, ctx context.Context, fixture analys
 }
 
 func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario string, mode localRecheckProviderMode, failureDelay time.Duration, afterFallback func(context.Context, analysisDispatchFixture, *persistence.ProviderCacheRepository, uuid.UUID)) {
-	t.Helper()
+	if mode != localRecheckPinnedLocal {
+		t.Helper()
+	}
 	var fixture analysisDispatchFixture
 	samePath := mode == localRecheckProviderSamePathRestart
 	restartMove := mode == localRecheckProviderMoveRestart || samePath
@@ -1001,6 +1006,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			recheckID, fixture.work.ID, position).Scan(ctx, &settled); err != nil || !settled {
 			t.Fatalf("pinned recheck did not finish without publication: settled=%t err=%v", settled, err)
 		}
+		verifyPinnedMetadataMove(t, ctx, fixture, publications, coordinator, localReleaseID, position, releaseMBID, outputPath, current, file)
 	case localRecheckProviderGenerationRace, localRecheckProviderDestinationRace:
 		driveMatchingLocalRecheckHandoff(t, ctx, fixture, runner, recheckID)
 		if !racingCandidates.called || !errors.Is(racingCandidates.applyErr, persistence.ErrPublicationAdmissionConflict) {
@@ -1284,6 +1290,389 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 }
 
+// Exercise the durable handoffs on both sides of a native collision. The
+// first install must return the candidate before a new decision can move it.
+func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispatchFixture, publications *service.LibraryPublications,
+	coordinator *publication.Coordinator, release, position uuid.UUID, mbid, original, current string, before []byte,
+) {
+	must := func(stage string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("pinned metadata move for position %s: %s: %v", position, stage, err)
+		}
+	}
+	// CURRENT has no MUSICBRAINZ_ALBUMID, even though both bindings exist.
+	must("configure publication", f.settings.SetMany(ctx, map[string]string{
+		settings.PublicationPathTemplateKey: `{ALBUM_MBID_PART | "local"}.{EXT}`,
+		settings.PublicationFormatKey:       "source",
+		settings.LRCLIBEnabledKey:           "false",
+	}))
+	initial, err := (metadata.Reader{}).Read(ctx, original, metadata.ReadRequest{})
+	must("read Local metadata", err)
+	if len(initial.Tags["MUSICBRAINZ_ALBUMID"]) != 0 || filepath.Base(original) != "local.flac" {
+		t.Fatalf("unexpected Local path inputs: %s %v", original, initial.Tags)
+	}
+	intent := persistence.MetadataSourceIntent{ReleaseID: release, PositionID: position}
+	var epoch uuid.UUID
+	if err := f.database.NewRaw(`SELECT b.provider_release_id,p.epoch FROM provider_local_release b
+		JOIN provider c ON c.id=b.provider_id AND c.code='musicbrainz'
+		JOIN release_track r ON r.release_id=b.local_release_id JOIN track_publication p ON p.position_id=r.id
+		WHERE b.local_release_id=? AND r.id=?`, release, position).Scan(ctx, &intent.ProviderReleaseID, &epoch); err != nil {
+		t.Fatalf("read MusicBrainz binding and CURRENT epoch for release %s position %s: %v", release, position, err)
+	}
+	f.setup.SetMetadataSourcePlanner(service.PlanMetadataSourcePath)
+	// The matching client's worker list does not include obsolete output cleanup.
+	client := newMatchingHandoffInserter(t, f.database)
+	f.setup.SetRiverInserter(client)
+	platform := tools.Platform{GOOS: f.platform.Platform.GOOS, GOARCH: f.platform.Platform.GOARCH}
+	preparer := service.NewPublicationAssetPreparer(f.setup, client, service.NewPublicationLyricsResolver(f.registry, matchingRecheckNoLyrics{}),
+		f.registry, platform, matchingRecheckHashCommands{})
+	bootID := uuid.New()
+	executor := service.NewPublicationExecutor(f.setup, f.registry, platform, coordinator, bootID, matchingRecheckHashCommands{}).
+		WithPreparedCandidateInserter(client)
+	root := filepath.Dir(original)
+	base := mbid[:8] + ".flac"
+	suffix := mbid[:8] + " [" + position.String()[:8] + "].flac"
+	foreign := filepath.Join(root, base)
+	read := func(name string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(name)
+		must("read "+name, err)
+		return data
+	}
+	readReview := func() string {
+		t.Helper()
+		detail, err := persistence.NewLibraryRepository(f.database).ReadReleaseDetail(ctx, release)
+		must("read album review", err)
+		review := detail.MatchingReview
+		if review == nil || review.Reason != "replacement_blocked" || review.Token == "" ||
+			!slices.Equal(review.PositionIDs, []uuid.UUID{position}) {
+			t.Fatalf("expected active replacement review for %s: %+v", position, review)
+		}
+		return review.Token
+	}
+	openReview := func() {
+		t.Helper()
+		// Isolate the album fence from any new matching or reconciliation work.
+		_, err := f.database.ExecContext(ctx, `UPDATE local_release a SET matching_review=jsonb_build_object(
+			'id',?::uuid,'reason','replacement_blocked','epoch',p.epoch,
+			'sources',jsonb_build_object(p.position_id::text,encode(p.source_sha256,'hex')))
+			FROM track_publication p JOIN release_track r ON r.id=p.position_id
+			WHERE a.id=? AND r.release_id=a.id AND p.position_id=? AND p.epoch=? AND a.matching_review IS NULL`,
+			uuid.New(), release, position, epoch)
+		must("open late album review", err)
+		readReview()
+	}
+	readScope := func() string {
+		t.Helper()
+		var scope string
+		must("read guarded delta", f.database.NewRaw(`SELECT to_jsonb(d)::text FROM publication_reconciliation_dirty_scope d
+			WHERE output_epoch=? AND position_id=? AND scope='musicbrainz_metadata' AND provider_delta IS NOT NULL`,
+			epoch, position).Scan(ctx, &scope))
+		return scope
+	}
+	checkSameFile := func(name string, previous os.FileInfo) {
+		t.Helper()
+		info, err := os.Stat(name)
+		must("stat "+name, err)
+		if !os.SameFile(previous, info) || !previous.ModTime().Equal(info.ModTime()) {
+			t.Fatalf("unexpected replacement or rewrite of %s", name)
+		}
+	}
+	checkUninstalled := func(stage string, collision bool) {
+		t.Helper()
+		var got string
+		var settled bool
+		must(stage, f.database.NewRaw(`SELECT to_jsonb(p)::text,
+			NOT EXISTS (SELECT 1 FROM track_publication_attempt WHERE position_id=p.position_id)
+			AND NOT EXISTS (SELECT 1 FROM publication_prepared_install_permit WHERE position_id=p.position_id)
+			AND NOT EXISTS (SELECT 1 FROM publication_ordinary_install_permit WHERE position_id=p.position_id)
+			AND NOT EXISTS (SELECT 1 FROM obsolete_publication_output_cleanup WHERE position_id=p.position_id AND generation=p.generation)
+			FROM track_publication p WHERE p.position_id=?`, position).Scan(ctx, &got, &settled))
+		if !settled || got != current || !bytes.Equal(read(original), before) {
+			t.Fatalf("%s: settled=%t CURRENT=%s", stage, settled, got)
+		}
+		entries, err := os.ReadDir(root)
+		must(stage, err)
+		for _, entry := range entries {
+			if strings.HasSuffix(entry.Name(), ".flac") && entry.Name() != filepath.Base(original) && !(collision && entry.Name() == base) {
+				t.Fatalf("%s: unapproved installation: %s", stage, entry.Name())
+			}
+		}
+	}
+	move := func(target string) (persistence.MetadataSourceFileDiff, *persistence.Operation, uuid.UUID) {
+		preview, err := f.setup.PreviewMetadataSource(ctx, intent)
+		must("preview "+target, err)
+		if preview.ActiveReview != (target == base) || len(preview.Blockers) != 0 || len(preview.FileDiff) != 1 {
+			t.Fatalf("preview for %s: %+v", target, preview)
+		}
+		diff := preview.FileDiff[0]
+		if !diff.OriginUnknown || diff.PositionID != position || diff.BeforePath != filepath.Base(original) || diff.AfterPath != target ||
+			diff.Lyrics.State != "disabled" || !slices.Equal(diff.Tags["TITLE"].After, []string{"Fixture Track"}) ||
+			!slices.Equal(diff.Tags["CATALOGNUMBER"].Before, []string{"LOCAL-1"}) || len(diff.Tags["CATALOGNUMBER"].After) != 0 {
+			t.Fatalf("unexpected move to %s: %+v", target, diff)
+		}
+		requestID := uuid.New()
+		confirmed, err := f.setup.ConfirmMetadataSource(ctx, requestID, intent, preview.Token, true)
+		must("confirm "+target, err)
+		if confirmed.Queued != 1 || confirmed.RequestID != requestID || confirmed.Token != preview.Token ||
+			confirmed.ReleaseID != release || !slices.ContainsFunc(confirmed.Source.Tracks, func(track persistence.MetadataSourceTrack) bool {
+			return track.ID == position && track.Pinned != nil && *track.Pinned == intent.ProviderReleaseID &&
+				track.Current != nil && track.Current.ProviderReleaseID == intent.ProviderReleaseID
+		}) {
+			t.Fatalf("unexpected confirmation for %s: %+v", target, confirmed)
+		}
+		readPending := func() *persistence.PendingPublicationUpdate {
+			t.Helper()
+			pending, err := f.setup.ReadPendingPublicationUpdate(ctx, epoch, position)
+			must("read pending update for "+target, err)
+			if pending == nil {
+				t.Fatalf("missing pending move to %s epoch %s position %s", target, epoch, position)
+			}
+			return pending
+		}
+		readApproval := func(active bool) persistence.MetadataSourceGuard {
+			t.Helper()
+			var approval persistence.MetadataSourceGuard
+			must("read pin and guard for "+target, f.database.NewRaw(`SELECT g.* FROM metadata_source_guard g
+				JOIN metadata_edition e ON e.position_id=g.position_id AND e.pinned AND e.provider_release_id=g.edition_id
+				JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=g.position_id
+					AND m.provider_id=g.provider_id AND m.provider_track_id=g.provider_track_id
+				JOIN local_release a ON a.id=e.release_id
+				WHERE a.id=? AND (a.matching_review IS NOT NULL)=? AND g.position_id=? AND g.output_epoch=?
+				AND g.generation=? AND g.scope='musicbrainz_metadata' AND g.edition_id=? AND g.request_id=? AND g.target_path=?`,
+				release, active, position, epoch, diff.Generation, intent.ProviderReleaseID, requestID, target).Scan(ctx, &approval))
+			return approval
+		}
+		guard := readPending()
+		approval := readApproval(target == base)
+		if target == base {
+			// A metadata pin does not resolve the assignment review. The first
+			// reconciliation may acknowledge its generation without installing.
+			readReview()
+			checkUninstalled("after pin", false)
+			must("reconcile during album review", publications.ReconcilePublication(ctx, *guard))
+			checkUninstalled("after blocked reconciliation", false)
+			if readApproval(true) != approval {
+				t.Fatalf("blocked reconciliation changed approval for %s", requestID)
+			}
+			token := readReview()
+			must("keep current assignment", f.setup.ConfirmAlbumReview(ctx, release, token, uuid.Nil))
+			next := readPending()
+			if next.ObservedGeneration <= guard.ObservedGeneration || readApproval(false) != approval {
+				t.Fatalf("review did not restore request %s: before=%+v after=%+v", requestID, *guard, *next)
+			}
+			guard = next
+		}
+		var op, candidate uuid.UUID
+		start := func(queue string) int64 {
+			t.Helper()
+			var id int64
+			if err := f.database.NewRaw(`SELECT j.id FROM operation o JOIN river_job j ON j.id=o.river_job_id
+				JOIN track_publication_attempt a ON a.operation_id=o.id
+				WHERE o.id=? AND j.queue=? AND (a.prepared_candidate IS NOT NULL)=?`,
+				op, queue, queue == publication.Queue).Scan(ctx, &id); err != nil {
+				var route string
+				readErr := f.database.NewRaw(`SELECT json_build_object('state',o.state,'stage',o.stage,
+					'safe_error',o.safe_error,'job',o.river_job_id,'kind',j.kind,'queue',j.queue,
+					'phase',a.phase,'prepared',a.prepared_candidate IS NOT NULL)::text
+					FROM operation o LEFT JOIN river_job j ON j.id=o.river_job_id
+					LEFT JOIN track_publication_attempt a ON a.operation_id=o.id WHERE o.id=?`, op).Scan(ctx, &route)
+				t.Fatalf("move to %s operation %s: expected queue=%s prepared=%t: %v (route=%s readErr=%v)",
+					target, op, queue, queue == publication.Queue, err, route, readErr)
+			}
+			setMatchingRiverJobRunning(t, ctx, f.database, id)
+			return id
+		}
+		prepare := func(pending *persistence.PendingPublicationUpdate) int64 {
+			t.Helper()
+			must("reconcile move to "+target, publications.ReconcilePublication(ctx, *pending))
+			must("read admitted move to "+target, f.database.NewRaw(`SELECT operation_id,candidate_generation
+				FROM track_publication_attempt WHERE position_id=? AND frozen_inputs#>>'{provider_tags,refresh,metadata_request_id}'=?
+				AND frozen_inputs#>'{provider_tags,metadata_source}'=jsonb_build_object(
+					'provider_id',?::uuid,'edition_id',?::uuid,'provider_track_id',?::uuid)`,
+				position, requestID.String(), approval.ProviderID, approval.EditionID, approval.ProviderTrackID).Scan(ctx, &op, &candidate))
+			must("prepare assets for "+target, preparer.PreparePublicationAssets(ctx, op, start(publication.AssetsQueue), 1))
+			must("prepare candidate for "+target, executor.ExecutePublicationPreparationDelivery(ctx, op, start(publication.PreparationQueue), 1))
+			return start(publication.Queue)
+		}
+		install := prepare(guard)
+		if target == base {
+			scope := readScope()
+			localFile, err := os.Stat(original)
+			must("stat CURRENT before late review", err)
+			openReview()
+			if readApproval(true) != approval || readScope() != scope {
+				t.Fatalf("opening review changed guard or delta for %s", requestID)
+			}
+			if _, err := os.Lstat(foreign); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected free destination before late review refusal: %v", err)
+			}
+			must("return staged candidate during review", executor.ExecutePublicationDelivery(ctx, op, install, 1))
+			checkUninstalled("after late review", false)
+			checkSameFile(original, localFile)
+			refused := f.readOperation(t, ctx, op)
+			if refused.State != "failed" || refused.Stage != persistence.CurrentFirstPublicationReturnedStage ||
+				readApproval(true) != approval || readScope() != scope {
+				t.Fatalf("late review changed request %s or failed to return candidate: %s/%s", requestID, refused.State, refused.Stage)
+			}
+			must("resolve late review", f.setup.ConfirmAlbumReview(ctx, release, readReview(), uuid.Nil))
+			install = prepare(readPending())
+			if op == refused.ID || readApproval(false) != approval {
+				t.Fatalf("expected new admission for unchanged request %s", requestID)
+			}
+			file, err := os.OpenFile(foreign, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			must("create "+foreign, err)
+			_, err = file.WriteString("foreign")
+			must("write "+foreign, errors.Join(err, file.Close()))
+			must("install "+target, executor.ExecutePublicationDelivery(ctx, op, install, 1))
+			if readApproval(false) != approval {
+				t.Fatalf("collision changed approval for %s", requestID)
+			}
+		} else {
+			// Roll back only settlement. The rename and its committed Begin permit survive.
+			_, err := f.database.ExecContext(ctx, `CREATE FUNCTION reject_pinned_move() RETURNS trigger LANGUAGE plpgsql
+				AS $$ BEGIN RAISE EXCEPTION 'interrupted pinned move'; END $$`)
+			must("create settlement fault", err)
+			_, err = f.database.ExecContext(ctx, `CREATE TRIGGER reject_pinned_move BEFORE UPDATE OF generation ON track_publication
+				FOR EACH ROW EXECUTE FUNCTION reject_pinned_move()`)
+			must("interrupt CURRENT replacement", err)
+			installErr := executor.ExecutePublicationDelivery(ctx, op, install, 1)
+			_, err = f.database.ExecContext(ctx, `DROP TRIGGER reject_pinned_move ON track_publication`)
+			must("remove settlement trigger", err)
+			_, err = f.database.ExecContext(ctx, `DROP FUNCTION reject_pinned_move()`)
+			must("remove settlement fault", err)
+			if !errors.Is(installErr, persistence.ErrPreparedPublicationInstallPending) || !strings.Contains(installErr.Error(), "interrupted pinned move") {
+				t.Fatalf("expected interrupted settlement after rename: %v", installErr)
+			}
+			path := filepath.Join(root, target)
+			moved, err := os.Stat(path)
+			must("stat renamed candidate", err)
+			var got string
+			must("read retained permit and CURRENT", f.database.NewRaw(`SELECT to_jsonb(p)::text FROM track_publication p
+				JOIN publication_prepared_install_permit i USING (position_id,epoch)
+				WHERE p.position_id=? AND i.operation_id=? AND i.candidate_generation=? AND i.native_authorized
+				AND i.river_job_id=? AND i.river_attempt=1 AND i.boot_uuid=?`, position, op, candidate, install, bootID).Scan(ctx, &got))
+			if got != current || !bytes.Equal(read(original), before) {
+				t.Fatal("interrupted settlement changed CURRENT")
+			}
+			openReview()
+			var attempt int
+			must("redeliver install", f.database.NewRaw(`UPDATE river_job SET attempt=2
+				WHERE id=? AND queue=? AND state='running' AND attempt=1 RETURNING attempt`, install, publication.Queue).Scan(ctx, &attempt))
+			restarted := service.NewPublicationExecutor(f.setup, f.registry, platform, publication.NewCoordinator(), uuid.New(), matchingRecheckHashCommands{}).
+				WithPreparedCandidateInserter(client)
+			must("recover renamed candidate during review", restarted.ExecutePublicationDelivery(ctx, op, install, attempt))
+			checkSameFile(path, moved)
+			readReview()
+		}
+		return diff, f.readOperation(t, ctx, op), candidate
+	}
+
+	_, refused, _ := move(base)
+	checkUninstalled("after collision", true)
+	if refused.State != "failed" || refused.Stage != persistence.CurrentFirstPublicationReturnedStage ||
+		string(read(foreign)) != "foreign" {
+		t.Fatalf("late collision: operation=%s/%s", refused.State, refused.Stage)
+	}
+
+	diff, completed, candidate := move(suffix)
+	var settled bool
+	var generation uuid.UUID
+	must("read CURRENT generation after installing "+suffix, f.database.NewRaw(`SELECT generation,
+		NOT EXISTS (SELECT 1 FROM track_publication_attempt WHERE position_id=p.position_id)
+		AND NOT EXISTS (SELECT 1 FROM publication_prepared_install_permit WHERE position_id=p.position_id)
+		FROM track_publication p WHERE p.position_id=? AND epoch=?`, position, epoch).Scan(ctx, &generation, &settled))
+	if completed.State != "succeeded" || !settled || generation != candidate || generation == diff.Generation {
+		t.Fatalf("approved move to %s: operation=%s/%s settled=%t CURRENT=%s candidate=%s", suffix, completed.State, completed.Stage, settled, generation, candidate)
+	}
+	var cleanup uuid.UUID
+	var job int64
+	if err := f.database.NewRaw(`SELECT o.id,j.id FROM obsolete_publication_output_cleanup c
+		JOIN operation o ON o.id=c.operation_id JOIN river_job j ON j.id=o.river_job_id
+		WHERE c.position_id=? AND c.generation=? AND j.kind=? AND j.queue=? AND j.args->>'operation_id'=o.id::text`,
+		position, diff.Generation, persistence.ObsoletePublicationOutputCleanupJobKind, persistence.MaintenanceQueue).Scan(ctx, &cleanup, &job); err != nil {
+		t.Fatalf("read obsolete output cleanup on %s for position %s generation %s: %v", persistence.MaintenanceQueue, position, diff.Generation, err)
+	}
+	setMatchingRiverJobRunning(t, ctx, f.database, job)
+	worker := NewObsoletePublicationOutputCleanupWorker(service.NewObsoletePublicationOutputCleanupRunner(f.setup, f.registry, coordinator, nil))
+	must("run cleanup "+cleanup.String(), worker.Work(ctx, &river.Job[persistence.ObsoletePublicationOutputCleanupJobArgs]{
+		JobRow: &rivertype.JobRow{ID: job, Attempt: 1}, Args: persistence.ObsoletePublicationOutputCleanupJobArgs{OperationID: cleanup},
+	}))
+	must("read cleanup operation and reservation "+cleanup.String(), f.database.NewRaw(`SELECT state='succeeded'
+		AND NOT EXISTS (SELECT 1 FROM publication_namespace_reservation WHERE position_id=? AND generation=?)
+		FROM operation WHERE id=?`, position, diff.Generation, cleanup).Scan(ctx, &settled))
+	if !settled {
+		t.Fatalf("cleanup %s did not finish and release generation %s", cleanup, diff.Generation)
+	}
+	if _, err := os.Lstat(original); !errors.Is(err, os.ErrNotExist) || string(read(foreign)) != "foreign" {
+		t.Fatalf("expected only the obsolete Local file to be removed: %v", err)
+	}
+	want := maps.Clone(initial.Tags)
+	for key, change := range diff.Tags {
+		if !slices.Equal(want[key], change.Before) {
+			t.Fatalf("%s before=%q, preview=%q", key, want[key], change.Before)
+		}
+		if len(change.After) == 0 {
+			delete(want, key)
+		} else {
+			want[key] = change.After
+		}
+	}
+	installed := filepath.Join(root, diff.AfterPath)
+	actual, err := (metadata.Reader{}).Read(ctx, installed, metadata.ReadRequest{})
+	must("read installed metadata", err)
+	for key, value := range map[string]string{
+		"X-USER":                     "keep",
+		"MUSICBRAINZ_ALBUMID":        mbid,
+		"MUSICBRAINZ_RELEASETRACKID": "55555555-5555-4555-8555-555555555555",
+		"MUSICBRAINZ_TRACKID":        "66666666-6666-4666-8666-666666666666",
+	} {
+		if !slices.Equal(actual.Tags[key], []string{value}) {
+			t.Fatalf("installed %s=%q, want %q", key, actual.Tags[key], value)
+		}
+	}
+	data := read(installed)
+	tags, err := json.Marshal(want)
+	must("encode expected tags", err)
+	var matches bool
+	must("read CURRENT and pin after cleanup", f.database.NewRaw(`SELECT relative_path=? AND generation=? AND actual_metadata->'tags'=?::jsonb
+		AND ownership->'identity'->>'sha256'=? AND EXISTS (SELECT 1 FROM metadata_edition e
+			JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=e.position_id
+			WHERE e.position_id=p.position_id AND e.release_id=? AND e.pinned AND e.provider_release_id=?
+			AND (p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id)=(m.provider_id,m.provider_release_id,m.provider_track_id))
+		FROM track_publication p WHERE position_id=? AND epoch=?`,
+		diff.AfterPath, candidate, string(tags), fmt.Sprintf("%x", sha256.Sum256(data)), release, intent.ProviderReleaseID, position, epoch).Scan(ctx, &matches))
+	if !matches || !maps.EqualFunc(actual.Tags, want, slices.Equal[[]string]) {
+		t.Fatalf("installed %s: CURRENT matches=%t tags=%v want=%v", installed, matches, actual.Tags, want)
+	}
+	if !bytes.Equal(localRecheckFLACFrames(t, before), localRecheckFLACFrames(t, data)) {
+		t.Fatal("metadata move changed encoded FLAC audio")
+	}
+}
+
+// matchingRecheckHashCommands returns a constant payload hash.
+func localRecheckFLACFrames(t *testing.T, data []byte) []byte {
+	t.Helper()
+	if !bytes.HasPrefix(data, []byte("fLaC")) {
+		t.Fatal("missing FLAC signature")
+	}
+	data = data[4:]
+	for len(data) >= 4 {
+		last := data[0]&0x80 != 0
+		size := int(data[1])<<16 | int(data[2])<<8 | int(data[3])
+		if size >= len(data)-4 {
+			t.Fatal("truncated FLAC metadata or missing audio")
+		}
+		data = data[4+size:]
+		if last {
+			return data
+		}
+	}
+	t.Fatal("truncated FLAC block header")
+	return nil
+}
+
 // The request is committed after the service's preflight and before the real
 // repository starts its transaction. No scheduling or timing race is required.
 type generationRaceRecheckRepository struct {
@@ -1319,8 +1708,19 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 		}
 		lost := decision
 		lost.Assignments = lost.Assignments[:1]
+		before, err := repo.snapshot(ctx)
+		if err != nil {
+			return err
+		}
 		if err := apply(lost); !errors.Is(err, persistence.ErrMatchingAlbumReview) {
 			return fmt.Errorf("missing CURRENT must block the whole transition: %v", err)
+		}
+		after, err := repo.snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		if before != after {
+			return fmt.Errorf("missing CURRENT changed durable publication or matching state:\nbefore %s\nafter  %s", before, after)
 		}
 		// An unresolved first attempt on the omitted position must protect
 		// both CURRENTs, the Local grant and the complete source veto.
@@ -1506,39 +1906,50 @@ func (repo *generationRaceRecheckRepository) ApplyMatchingLocalRecheck(
 			return err
 		}
 	}
-	snapshot := func() (string, error) {
-		var value string
-		err := repo.db.NewRaw(`SELECT jsonb_build_object(
-			'sources', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM track_source t),
-			'rechecks', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM matching_local_recheck t),
-			'holds', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_source t),
-			'positions', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM release_track t),
-			'release_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_release t),
-			'track_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_track t),
-			'recording_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_recording t),
-			'artist_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_artist t),
-			'grants', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_automatic_album t),
-			'current', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication t),
-			'attempts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication_attempt t),
-			'receipts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_apply_receipt t),
-			'recheck_publications', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_publication t),
-			'requests', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_request t),
-			'dirty_scopes', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_dirty_scope t),
-			'publication_jobs', (SELECT coalesce(jsonb_agg(t.id ORDER BY t.id), '[]'::jsonb) FROM river_job t WHERE t.kind LIKE 'publication%'),
-			'operations', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM operation t)
-		)::text`).Scan(ctx, &value)
-		return value, err
-	}
-	repo.before, err = snapshot()
+	repo.before, err = repo.snapshot(ctx)
 	if err != nil {
 		return err
 	}
 	repo.applyErr = repo.IncomingMatchCandidateRepository.ApplyMatchingLocalRecheck(ctx, target, evidence, decision, plan, client)
-	repo.after, err = snapshot()
+	repo.after, err = repo.snapshot(ctx)
 	if err != nil {
 		return err
 	}
 	return repo.applyErr
+}
+
+func (repo *generationRaceRecheckRepository) snapshot(ctx context.Context) (string, error) {
+	var value string
+	err := repo.db.NewRaw(`SELECT jsonb_build_object(
+		'sources', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM track_source t),
+		'rechecks', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM matching_local_recheck t),
+		'holds', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_source t),
+		'positions', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM release_track t),
+		'metadata_edition_track', (SELECT jsonb_agg(t ORDER BY t.decision_id,t.position_id) FROM metadata_edition_track t),
+		'metadata_edition', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM metadata_edition t),
+		'position_source_authority', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM position_source_authority t),
+		'release_medium', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM release_medium t),
+		'release_artist', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM release_artist t),
+		'track_artist', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_artist t),
+		'recording_artist', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM recording_artist t),
+		'publication_automatic_album_position', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_automatic_album_position t),
+		'incoming_matching_generation', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM incoming_matching_generation t),
+		'incoming_group_matching_authority', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM incoming_group_matching_authority t),
+		'release_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_release t),
+		'track_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_track t),
+		'recording_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_recording t),
+		'artist_bindings', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM provider_local_artist t),
+		'grants', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_automatic_album t),
+		'current', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication t),
+		'attempts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM track_publication_attempt t),
+		'receipts', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_apply_receipt t),
+		'recheck_publications', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM matching_local_recheck_publication t),
+		'requests', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_request t),
+		'dirty_scopes', (SELECT coalesce(jsonb_agg(to_jsonb(t)::text ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM publication_reconciliation_dirty_scope t),
+		'publication_jobs', (SELECT coalesce(jsonb_agg(t.id ORDER BY t.id), '[]'::jsonb) FROM river_job t WHERE t.kind LIKE 'publication%'),
+		'operations', (SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY t.id), '[]'::jsonb) FROM operation t)
+	)::text`).Scan(ctx, &value)
+	return value, err
 }
 
 type abortLocalRecheckSettlement struct {
@@ -2317,7 +2728,7 @@ func verifyQueuedLocalFirstSelection(
 	t.Helper()
 	// Each rollback restores the original admission, including PostgreSQL row
 	// versions. The control proves that the same queued delivery can release it.
-	probe := func(name, change string, args ...any) {
+	runProbe := func(name string, change func(bun.Tx)) {
 		t.Helper()
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -2328,24 +2739,32 @@ func verifyQueuedLocalFirstSelection(
 				t.Fatalf("%s: rollback: %v", name, err)
 			}
 		}()
-		if change != "" {
-			result, err := tx.ExecContext(ctx, change, args...)
-			if err != nil {
-				t.Fatalf("%s: %v", name, err)
-			}
-			if n, err := result.RowsAffected(); err != nil || n != 1 {
-				t.Fatalf("%s: changed %d rows, want one: %v", name, n, err)
-			}
+		if change != nil {
+			change(tx)
 		}
 		if err := persistence.ReleaseQueuedLocalFirstSelectionsForTest(ctx, tx, album.OutputEpoch); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		var selected bool
-		if err := tx.NewRaw(`SELECT selected FROM track_source WHERE id=?`, source).Scan(ctx, &selected); err != nil || selected != (change != "") {
+		if err := tx.NewRaw(`SELECT selected FROM track_source WHERE id=?`, source).Scan(ctx, &selected); err != nil || selected != (change != nil) {
 			t.Fatalf("%s: selected=%t: %v", name, selected, err)
 		}
 	}
-	probe("untouched FIRST", "")
+	changeOne := func(tx bun.Tx, name, query string, args ...any) {
+		t.Helper()
+		result, err := tx.ExecContext(ctx, query, args...)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("%s: changed %d rows, want one: %v", name, n, err)
+		}
+	}
+	probe := func(name, query string, args ...any) {
+		t.Helper()
+		runProbe(name, func(tx bun.Tx) { changeOne(tx, name, query, args...) })
+	}
+	runProbe("untouched FIRST", nil)
 	probe("no selection proof", `UPDATE track_publication_attempt SET current_first_scope=current_first_scope-'local_selection'
 		WHERE operation_id=?`, operation)
 	probe("same source selected again", `UPDATE track_source SET selected=true WHERE id=? AND selected`, source)
@@ -2360,8 +2779,48 @@ func verifyQueuedLocalFirstSelection(
 	probe("already selected at fallback", `UPDATE matching_local_recheck
 		SET incumbent_snapshot=jsonb_set(incumbent_snapshot,'{sources,0,track_source_selected}','true')
 		WHERE id=? AND incumbent_snapshot#>>'{sources,0,track_source_id}'=?`, recheck, source.String())
-	probe("shared track", `INSERT INTO release_track(release_id,medium,position,track_id)
-		SELECT release_id,medium,position+1,track_id FROM release_track WHERE id=?`, position)
+	runProbe("shared track", func(tx bun.Tx) {
+		sibling := uuid.New()
+		evidence := func(shared bool) string {
+			t.Helper()
+			var state string
+			if err := tx.NewRaw(`SELECT jsonb_build_array(e,p,a,o.revision,m.revision,s.selected,s.xmin::text,
+				(SELECT jsonb_agg(t ORDER BY t.position_id) FROM metadata_edition_track t WHERE t.decision_id=e.decision_id))::text
+				FROM track_publication_attempt a JOIN release_track p ON p.id=a.position_id
+				JOIN metadata_edition e ON e.release_id=p.release_id AND e.position_id IS NULL AND e.admitted
+				JOIN metadata_edition_track pair ON pair.decision_id=e.decision_id AND pair.position_id=p.id
+				JOIN publication_owner_revision o ON o.position_id=p.id
+				JOIN manual_track_revision m ON m.track_id=p.track_id
+				JOIN track_source s ON s.track_id=p.track_id AND s.id=? AND s.selected
+				WHERE a.operation_id=? AND p.id=?
+				AND a.current_first_scope#>>'{local_selection,owner_revision}'=o.revision::text
+				AND a.current_first_scope#>>'{local_selection,track_revision}'=m.revision::text
+				AND a.current_first_scope#>>'{local_selection,source_version}'=s.xmin::text
+				AND (EXISTS (SELECT FROM release_track WHERE id=? AND release_id=p.release_id AND track_id=p.track_id))=?
+				AND NOT EXISTS (SELECT FROM metadata_edition_track WHERE position_id=?)
+				AND NOT EXISTS (SELECT FROM metadata_edition_fresh WHERE position_id=?)`,
+				source, operation, position, sibling, shared, sibling, sibling).Scan(ctx, &state); err != nil {
+				t.Fatalf("read FIRST evidence and edition with shared=%t: %v", shared, err)
+			}
+			return state
+		}
+		before := evidence(false)
+		// Share the track only after the new position has its own freshness marker.
+		changeOne(tx, "insert sibling", `WITH unbound AS (INSERT INTO local_track(id) VALUES (gen_random_uuid()) RETURNING id)
+			INSERT INTO release_track(id,release_id,medium,position,track_id)
+			SELECT ?,p.release_id,p.medium,p.position+1,u.id FROM release_track p CROSS JOIN unbound u WHERE p.id=?`, sibling, position)
+		if err := persistence.SyncMetadataPositionsForTest(ctx, tx, []uuid.UUID{sibling}, nil); err != nil {
+			t.Fatal(err)
+		}
+		changeOne(tx, "share track", `UPDATE release_track SET track_id=(SELECT track_id FROM release_track WHERE id=?)
+			WHERE id=? AND EXISTS (SELECT FROM metadata_edition_fresh WHERE position_id=?)`, position, sibling, sibling)
+		if err := persistence.SyncMetadataPositionsForTest(ctx, tx, nil, []uuid.UUID{sibling}); err != nil {
+			t.Fatal(err)
+		}
+		if evidence(true) != before {
+			t.Fatal("sharing the track changed the accepted edition or original FIRST evidence")
+		}
+	})
 	const foreignHold = `INSERT INTO operation_source_work_hold(operation_id,work_id)
 		SELECT o.id,h.work_id FROM publication_source_hold h JOIN operation o ON o.id<>h.operation_id
 		WHERE h.operation_id=? ORDER BY o.id LIMIT 1`

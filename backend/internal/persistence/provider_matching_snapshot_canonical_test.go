@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -38,6 +39,48 @@ func TestCanonicalMatchingReleaseComplete(t *testing.T) {
 }
 
 func TestMatchingDirectRecordingEvidence(t *testing.T) {
+	id := matchingReleaseWithEmbeddedRecording().Tracks[0].RecordingProviderKey
+	const fields = `"title":"Direct","length":null,"artist-credit":[],"genres":[],"relations":[],"isrcs":["A","B"]`
+	stored := []byte(`{` + fields + `,"releases":[]}`)
+	browse := `{"id":"` + id + `",` + fields + `}`
+	lookup := strings.TrimSuffix(browse, "}") + `,"releases":[]}`
+	direct := catalogdb.FieldEvidence{Authority: 3, FetchOrder: 7}
+	page := direct
+	page.Browse = &catalogdb.RecordingBrowseEvidence{ReleaseID: "20000000-0000-4000-8000-000000000001", Count: 1}
+	proof := map[string]catalogdb.FieldEvidence{}
+	for _, key := range []string{"name", "title", "length", "artist-credit", "genres", "relations", "isrcs", "releases"} {
+		proof[key] = direct
+	}
+	check := func(name, raw string, accepted, want bool) {
+		t.Helper()
+		evidence, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := identityRecordingFields(id, "Direct", stored, evidence, []byte(raw), accepted); ok != want {
+			t.Errorf("%s: usable=%v, want %v", name, ok, want)
+		}
+	}
+	check("embedded", browse, false, false)
+	check("search", strings.Replace(browse, "{", `{"score":100,`, 1), false, false)
+	proof[DirectRecordingLookupEvidence] = direct
+	check("lookup", lookup, true, true)
+	check("no accepted lookup for configuration", lookup, false, false)
+	check("missing releases", browse, true, false)
+	check("other MBID", strings.Replace(lookup, id, page.Browse.ReleaseID, 1), true, false)
+	check("mismatched value", strings.Replace(lookup, "Direct", "Other", 1), true, false)
+	proof[RecordingBrowseEvidence] = page
+	check("ambiguous origin", lookup, true, false)
+	delete(proof, DirectRecordingLookupEvidence)
+	check("browse retains earlier releases", browse, false, true)
+	check("normalized ISRC order", strings.Replace(browse, `"A","B"`, `"B","A"`, 1), false, true)
+	check("incomplete browse", strings.Replace(browse, `"length":null,`, "", 1), false, false)
+	page.Browse.Index = 1
+	check("outside page", browse, false, false)
+	page.Browse.Index = 0
+	delete(proof, "genres")
+	check("unproven field", browse, false, false)
+
 	fresh := ProviderSourceEntity{Kind: "recording", FieldEvidence: map[string]catalogdb.FieldEvidence{
 		DirectRecordingLookupEvidence: {Authority: 3},
 	}}

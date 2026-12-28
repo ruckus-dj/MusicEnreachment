@@ -63,7 +63,7 @@ type LibraryFirstPublicationContext struct {
 	ArtistDisambiguationDigest        string                        `json:"artist_disambiguation_digest"`
 	EffectiveCover                    EffectiveReleaseCoverSummary
 	EffectiveCoverInput               PublicationAttemptCoverInput `json:"-"`
-	ArtworkEditionMBID                uuid.UUID                    `json:"-"` // Exact provider binding, not an output tag.
+	ArtworkEditionMBID                uuid.UUID                    `json:"-"` // MusicBrainz edition used for artwork planning.
 	Blockers                          []string
 	DefaultSourceBlockers             []string
 	ReleasePrimaryCredits             []librarymetadata.ArtistCredit
@@ -76,7 +76,9 @@ type LibraryFirstPublicationContext struct {
 	ProviderReleaseIdentifierBaseline *ProviderReleaseIdentifierBaseline `json:"provider_release_identifier_baseline,omitempty"`
 	GenreArtistDigest                 string                             `json:"genre_artist_digest,omitempty"`
 	NamespaceClaims                   []PublicationNamespaceClaim        `json:"-"`
+	MetadataProviderID                uuid.UUID                          `json:"metadata_provider_id,omitzero"`
 	MetadataReleaseID                 uuid.UUID                          `json:"metadata_release_id,omitzero"`
+	MetadataTrackID                   uuid.UUID                          `json:"metadata_track_id,omitzero"`
 	MetadataEdition                   string                             `json:"metadata_edition,omitempty"`
 	providerFacts                     *firstPublicationProviderFacts
 }
@@ -165,10 +167,7 @@ func readLibraryFirstPublicationContextTx(ctx context.Context, tx bun.Tx, releas
 	if err := readFirstPublicationSources(ctx, tx, position.TrackID, &result.Sources, &result.SourceAssociations, &result.DefaultSourceBlockers, &result.UnusableAutomaticSourceWorkIDs); err != nil {
 		return err
 	}
-	lyricsMatch, err := position.readLyricsMatch(ctx, tx, result)
-	if err != nil {
-		return err
-	}
+	lyricsMatch := result.lyricsMatch(result.providerFacts)
 	for i := range result.Sources {
 		result.Sources[i].Input.LyricsMatch = lyricsMatch
 	}
@@ -204,12 +203,21 @@ func readFirstPublicationTagsForEdition(ctx context.Context, tx bun.Tx, result *
 		Title           string          `bun:"title"`
 		Metadata        json.RawMessage `bun:"metadata,type:jsonb"`
 		Revision        int64           `bun:"metadata_revision"`
+		ProviderID      uuid.UUID       `bun:"provider_id,type:uuid"`
 		ArtworkMBID     *uuid.UUID      `bun:"artwork_mbid,type:uuid"`
 	}
-	if err := tx.NewRaw(`SELECT id,primary_artist_id,title,metadata,metadata_revision,
-		(`+releaseMusicBrainzEditionQuery+`local_release.id) AS artwork_mbid FROM local_release WHERE id=?`, releaseID).Scan(ctx, &release); err != nil {
+	if err := tx.NewRaw(`SELECT l.id,l.primary_artist_id,l.title,l.metadata,l.metadata_revision,p.id AS provider_id,
+		CASE WHEN p.code='musicbrainz' THEN lower(r.provider_key)
+			ELSE (`+releaseMusicBrainzEditionQuery+`l.id) END AS artwork_mbid
+		FROM local_release l LEFT JOIN provider_release r ON r.id=?
+		LEFT JOIN provider p ON p.id=r.provider_id AND p.code=?
+		WHERE l.id=?`, choice.ProviderReleaseID, choice.Code, releaseID).Scan(ctx, &release); err != nil {
 		return fmt.Errorf("read first publication release metadata: %w", err)
 	}
+	if choice.Code != "" && (release.ProviderID == uuid.Nil || choice.ProviderID != uuid.Nil && choice.ProviderID != release.ProviderID) {
+		return ErrPublicationAdmissionConflict
+	}
+	choice.ProviderID = release.ProviderID
 	if release.ArtworkMBID != nil {
 		result.ArtworkEditionMBID = *release.ArtworkMBID
 	}
@@ -360,7 +368,7 @@ func readFirstPublicationTagsForEdition(ctx context.Context, tx bun.Tx, result *
 	} else {
 		title := resolveEditionPositionTitle(result.Metadata, manualTitle, facts.TrackTitle != "", track.Title, facts.RecordingTitle)
 		// ProjectTags requires a title before it applies the desired fields.
-		if facts.LocalExternalRecording && strings.TrimSpace(title.Baseline) == "" && title.Desired != nil &&
+		if (facts.LocalExternalRecording || facts.localRecordingConflict()) && strings.TrimSpace(title.Baseline) == "" && title.Desired != nil &&
 			title.Desired.State == librarymetadata.StateValue && title.Desired.Authority == librarymetadata.AuthorityManual {
 			title.Baseline = firstPublicationStringValue(title.Desired.Value)
 			result.TemplateTokens["TRACK_NAME"] = title.Baseline
@@ -375,33 +383,39 @@ func readFirstPublicationTagsForEdition(ctx context.Context, tx bun.Tx, result *
 	}
 	applyFirstPublicationProviderFacts(result)
 	applyFirstPublicationPathTokens(result)
-	if err := resolveFirstPublicationGenres(ctx, tx, result, releaseID, positionID); err != nil {
+	if err := resolveFirstPublicationGenres(ctx, tx, result, releaseID, positionID, choice); err != nil {
 		return err
 	}
 	result.Metadata = rawMetadata
 	return nil
 }
 
-func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext, choice metadataEdition) error {
+// Local coordinates need not match the provider coordinates of an explicitly paired track.
+func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, _, _ int, recordingID *uuid.UUID, result *LibraryFirstPublicationContext, choice metadataEdition) error {
 	var err error
-	if choice.Disabled && result.Library.Current == nil {
+	if choice.Disabled && (result.Library == nil || result.Library.Current == nil) {
 		result.Blockers = append(result.Blockers, "no enabled catalog has a matching edition")
 	}
 	edition := choice.Code
+	result.MetadataProviderID = choice.ProviderID
 	result.MetadataReleaseID = choice.ProviderReleaseID
+	result.MetadataTrackID = choice.ProviderTrackID
+	if positionID != uuid.Nil && edition != "" && choice.ProviderTrackID == uuid.Nil {
+		result.Blockers = append(result.Blockers, "selected metadata edition does not cover this position")
+	}
 	result.MetadataEdition = edition
 	result.providerFacts = newFirstPublicationProviderFacts()
 	switch edition {
 	case "":
 		return nil
 	case "local":
-		result.providerFacts, err = readFirstPublicationLocalProviderFacts(ctx, tx, releaseID, positionID)
+		result.providerFacts, err = readFirstPublicationLocalProviderFacts(ctx, tx, releaseID, positionID, choice)
 		return err
 	case "musicbrainz":
 	default:
 		return fmt.Errorf("unsupported metadata edition %q", edition)
 	}
-	accepted, err := readAcceptedProviderReleaseFields(ctx, tx, releaseID)
+	accepted, err := readMusicBrainzEditionFields(ctx, tx, choice.ProviderReleaseID)
 	if err != nil {
 		return err
 	}
@@ -410,7 +424,7 @@ func readFirstPublicationProviderRelease(ctx context.Context, tx bun.Tx, release
 		if err != nil {
 			return fmt.Errorf("read first publication release identifiers: %w", err)
 		}
-		musicBrainzFacts, err := readFirstPublicationMusicBrainzProviderFacts(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
+		musicBrainzFacts, err := readFirstPublicationMusicBrainzProviderFacts(ctx, tx, accepted, releaseID, positionID, choice, recordingID)
 		if err != nil {
 			return err
 		}
@@ -599,14 +613,14 @@ func resolveFirstPublicationOptionalFields(result *LibraryFirstPublicationContex
 	return nil
 }
 
-func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, releaseID, positionID uuid.UUID) error {
+func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *LibraryFirstPublicationContext, releaseID, positionID uuid.UUID, candidate ...metadataEdition) error {
 	found, err := resolveFirstPublicationLocalGenres(result)
 	if err != nil || found {
 		return err
 	}
 	var localProvider *firstPublicationLinkedProviderGenres
 	if result.MetadataEdition == "local" {
-		localProvider, err = readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID)
+		localProvider, err = readFirstPublicationLocalProviderGenres(ctx, tx, releaseID, positionID, result.providerFacts, candidate...)
 	}
 	if err != nil {
 		return fmt.Errorf("read first publication Local provider genres: %w", err)
@@ -664,7 +678,7 @@ func resolveFirstPublicationGenres(ctx context.Context, tx bun.Tx, result *Libra
 	}
 	var provider *PublicationProviderTagContext
 	if result.MetadataEdition == "musicbrainz" {
-		provider, err = readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID)
+		provider, err = readFirstPublicationProviderGenres(ctx, tx, releaseID, positionID, candidate...)
 		if provider != nil {
 			result.GenreArtists = provider.GenreArtists
 			for _, artist := range result.GenreArtists {
@@ -729,15 +743,17 @@ func firstPublicationGenreArtistDigest(artists []FirstPublicationGenreArtist) (s
 	return hex.EncodeToString(digest[:]), nil
 }
 
-func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID) (*firstPublicationLinkedProviderGenres, error) {
+func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, facts *firstPublicationProviderFacts, candidate ...metadataEdition) (*firstPublicationLinkedProviderGenres, error) {
+	choice, err := publicationEdition(ctx, tx, releaseID, positionID, candidate)
+	if err != nil || choice.Code != "local" || choice.ProviderTrackID == uuid.Nil {
+		return nil, err
+	}
 	var release struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Metadata json.RawMessage `bun:"metadata,type:jsonb"`
 	}
-	err := tx.NewRaw(`SELECT provider_release.id,provider_release.metadata
-		FROM provider_local_release binding
-		JOIN provider_release ON provider_release.id=binding.provider_release_id AND provider_release.provider_id=binding.provider_id
-		WHERE binding.provider_id=? AND binding.local_release_id=?`, localProviderID, releaseID).Scan(ctx, &release)
+	err = tx.NewRaw(`SELECT id,metadata FROM provider_release
+		WHERE provider_id=? AND id=?`, localProviderID, choice.ProviderReleaseID).Scan(ctx, &release)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -757,17 +773,14 @@ func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, rel
 		Metadata    json.RawMessage `bun:"metadata,type:jsonb"`
 	}
 	query := `SELECT recording.id,recording.provider_id,recording.provider_key,recording.metadata
-		FROM provider_local_track track_binding
-		JOIN provider_release_track provider_track ON provider_track.id=track_binding.provider_track_id
-			AND provider_track.provider_id=track_binding.provider_id AND provider_track.release_id=? AND provider_track.present
-		JOIN release_track local_track ON local_track.track_id=track_binding.local_track_id AND local_track.id=? AND local_track.release_id=?
-		JOIN provider_recording recording ON recording.id=provider_track.recording_id
-		WHERE track_binding.provider_id=? AND track_binding.local_track_id=local_track.track_id`
-	err = tx.NewRaw(query, release.ID, positionID, releaseID, localProviderID).Scan(ctx, &recording)
+		FROM provider_release_track t JOIN provider_recording recording ON recording.id=t.recording_id
+		WHERE t.provider_id=? AND t.release_id=? AND t.id=? AND t.present`
+	err = tx.NewRaw(query, localProviderID, release.ID, choice.ProviderTrackID).Scan(ctx, &recording)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("read linked Local recording: %w", err)
 	}
-	if err == nil {
+	// Reconciliation also reads the raw dependencies without projecting tags.
+	if err == nil && (facts == nil || !facts.localRecordingConflict()) {
 		result.Recording, result.Artists, err = readFirstPublicationLinkedProviderRecordingGenres(ctx, tx, recording)
 		if err != nil {
 			return nil, err
@@ -775,9 +788,10 @@ func readFirstPublicationLocalProviderGenres(ctx context.Context, tx bun.Tx, rel
 	}
 	encoded, err := json.Marshal(struct {
 		ReleaseID uuid.UUID
+		TrackID   uuid.UUID
 		Genres    []librarymetadata.GenreReference
 		Recording any
-	}{release.ID, result.Release, struct {
+	}{release.ID, choice.ProviderTrackID, result.Release, struct {
 		ID          uuid.UUID
 		ProviderID  uuid.UUID
 		ProviderKey string
@@ -1174,7 +1188,7 @@ func setFirstPublicationGenres(result *LibraryFirstPublicationContext, genres []
 	return nil
 }
 
-func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID) (*PublicationProviderTagContext, error) {
+func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, candidate ...metadataEdition) (*PublicationProviderTagContext, error) {
 	if releaseID == uuid.Nil || positionID == uuid.Nil {
 		return nil, nil
 	}
@@ -1191,7 +1205,7 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 	}
 	var result *PublicationProviderTagContext
 	// The caller already resolved the effective edition, including a proposed priority switch.
-	if err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result, nil); err != nil {
+	if err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result, nil, candidate...); err != nil {
 		if (errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, errPublicationProjectionChanged)) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

@@ -391,6 +391,37 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
 			errors.New("prepared publication is missing from staging without an install permit; inspect the retained target")))
 	}
+	guardedMetadata := refresh && input.ProviderTags.Refresh.MetadataRequestID != uuid.Nil
+	guardedMove := guardedMetadata && !samePath
+	guardedMB := guardedMetadata && input.ProviderTags.Refresh.LocalEditionID == uuid.Nil
+	freshMBMove := guardedMB && guardedMove && !alreadyMoved
+	isParentCollision := func(err error) bool {
+		return freshMBMove && (errors.Is(err, fs.ErrExist) || errors.Is(err, sourcefs.ErrLink) || errors.Is(err, sourcefs.ErrNotDirectory))
+	}
+	returnCandidate := func(cause error, reviewBlocked bool) error {
+		retirer, ok := store.(interface {
+			ReturnMetadataSourceCandidate(context.Context, persistence.PublicationDeliveryGuard, string, bool) error
+		})
+		if !ok || requiresRecovery {
+			return cause
+		}
+		private, digest, err := observePublicationCandidate(ctx, work.dir, receipt.FileName, true)
+		if err != nil || !matchesPreparedPublicationStamp(private, recorded) || digest != recorded.SHA256 {
+			return errors.Join(cause, err, persistence.ErrPublicationAdmissionConflict)
+		}
+		if err := retirer.ReturnMetadataSourceCandidate(ctx, guard, receipt.InputsDigest, reviewBlocked); err != nil {
+			return errors.Join(cause, err)
+		}
+		releaseWriter()
+		if err := work.releaseInstallLease(); err != nil {
+			return err
+		}
+		reportCompletedPublicationCleanup(ctx, "clean refused metadata move", guard, work.sweepSettledPublication(ctx, store, receipt.FileName, recorded))
+		return nil
+	}
+	var parent sourcefs.OutputDirectory
+	var chain []recoveryDirectory
+	missingParent := false
 	if !alreadyMoved {
 		if pending != uuid.Nil {
 			if err := executor.verifyPreparedPublicationRoot(ctx, root, outputPath); err != nil {
@@ -482,25 +513,35 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 				return err
 			}
 		}
-		createdParent, err := openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
+		// A fresh MusicBrainz move may still be refused by album review at Begin.
+		createdParent, err := walkPublicationTargetParent(ctx, root, manifest.RelativePath, nodes, !freshMBMove)
 		if err != nil {
+			if guardedMove {
+				return returnCandidate(err, false)
+			}
 			return err
 		}
-		if createdParent != root {
+		missingParent = createdParent == nil
+		if !missingParent && createdParent != root {
 			if err := createdParent.Close(); err != nil {
 				return err
 			}
 		}
 	}
-	parent, chain, err := openExistingPublicationParent(ctx, root, manifest.RelativePath)
-	if err != nil {
-		if alreadyMoved && errors.Is(err, fs.ErrNotExist) {
-			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
-				errors.New("prepared publication is missing from staging and the reserved target")))
+	if !missingParent {
+		parent, chain, err = openExistingPublicationParent(ctx, root, manifest.RelativePath)
+		if err != nil {
+			if isParentCollision(err) {
+				return returnCandidate(err, false)
+			}
+			if alreadyMoved && errors.Is(err, fs.ErrNotExist) {
+				return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
+					errors.New("prepared publication is missing from staging and the reserved target")))
+			}
+			return err
 		}
-		return err
+		defer closeOutputChain(chain)
 	}
-	defer closeOutputChain(chain)
 	targetName := path.Base(manifest.RelativePath)
 	candidateParent, candidateName := work.dir, receipt.FileName
 	if alreadyMoved {
@@ -525,7 +566,7 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 	}
 	var mutation sourcefs.OutputMutation
 	var replacer sourcefs.OutputAtomicReplace
-	if !alreadyMoved {
+	if !alreadyMoved && !missingParent {
 		// Do not preflight a rename for read-only recovery.
 		if samePath {
 			replacer, ok = parent.(sourcefs.OutputAtomicReplace)
@@ -566,20 +607,54 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 			}
 		}
 	}
-	if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
-		return err
+	if !missingParent {
+		if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
+			return err
+		}
 	}
 	committed, err := store.InstallPreparedPublicationCandidate(ctx, guard, result, func(ctx context.Context) (nativeErr error) {
-		// Only the primitive's explicit refusal is proof that this permit was
-		// unused. Readback and flush errors must never be treated as refusals.
-		primitiveFailed := false
+		// Only a known parent collision before rename or an explicit native
+		// refusal can release this permit. Never infer refusal from a flush
+		// or readback error.
+		allowRefusal := false
 		defer func() {
-			if !primitiveFailed && filedecision.KindOf(nativeErr) == filedecision.RefusedBeforeMutation {
+			if !allowRefusal && filedecision.KindOf(nativeErr) == filedecision.RefusedBeforeMutation {
 				nativeErr = filedecision.WithKind(nativeErr, filedecision.RecoveryRequired)
 			}
 		}()
-		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+		parentFailure := func(err error) error {
+			if isParentCollision(err) {
+				allowRefusal = true
+				return filedecision.WithKind(err, filedecision.RefusedBeforeMutation)
+			}
 			return err
+		}
+		if missingParent {
+			created, err := openPublicationTargetParent(ctx, root, manifest.RelativePath, nodes)
+			if err != nil {
+				return parentFailure(err)
+			}
+			if created != root {
+				if err := created.Close(); err != nil {
+					return err
+				}
+			}
+			parent, chain, err = openExistingPublicationParent(ctx, root, manifest.RelativePath)
+			if err != nil {
+				return parentFailure(err)
+			}
+			defer closeOutputChain(chain)
+			mutation, ok = parent.(sourcefs.OutputMutation)
+			if !ok {
+				allowRefusal = true
+				return filedecision.WithKind(errors.New("native publication installation is unavailable"), filedecision.RefusedBeforeMutation)
+			}
+			if err := syncPublicationPinnedAncestors(ctx, chain); err != nil {
+				return err
+			}
+		}
+		if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+			return parentFailure(err)
 		}
 		if err := work.verify(ctx); err != nil {
 			return err
@@ -632,11 +707,11 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		}
 		if samePath {
 			if err := replacer.AtomicReplaceExisting(ctx, work.dir, receipt.FileName, info, targetName, oldInfo); err != nil {
-				primitiveFailed = true
+				allowRefusal = true
 				return publicationNativeInstallFailure("replace current publication with prepared candidate", err, false)
 			}
 		} else if err := mutation.RenameNoReplace(ctx, work.dir, receipt.FileName, parent, targetName); err != nil {
-			primitiveFailed = true
+			allowRefusal = true
 			return publicationNativeInstallFailure("install prepared publication without replacing the target", err, errors.Is(err, fs.ErrExist))
 		}
 		requiresRecovery = true
@@ -656,6 +731,11 @@ func (executor *PublicationExecutor) installFirstPublicationCandidate(
 		return executor.verifyPreparedPublicationReadback(nativeCtx, root, outputPath, manifest.RelativePath, recorded)
 	})
 	if err != nil || !committed {
+		reviewBlocked := guardedMB && errors.Is(err, persistence.ErrMetadataSourceAlbumReview)
+		moveRefused := guardedMove && (errors.Is(err, persistence.ErrPublicationAdmissionConflict) || filedecision.KindOf(err) == filedecision.RefusedBeforeMutation)
+		if (reviewBlocked || moveRefused) && !requiresRecovery && !errors.Is(err, persistence.ErrPreparedPublicationInstallPending) {
+			return returnCandidate(err, reviewBlocked)
+		}
 		if err == nil && alreadyMoved {
 			return river.JobCancel(errors.Join(persistence.ErrPreparedPublicationInstallPending,
 				errors.New("publication recovery authority changed; inspect the reserved target before starting another publication")))
@@ -871,7 +951,7 @@ func verifyPublicationCandidateDigest(ctx context.Context, dir sourcefs.OutputDi
 // syncPublicationPinnedAncestors flushes the pinned destination ancestors that a
 // rename into the destination parent cannot change (chain indexes len-2 down to
 // 0). The destination parent itself gains the candidate entry and must still be
-// flushed after the rename. Call this before requesting the install permit.
+// flushed after the rename. Call this as soon as the chain is pinned, before rename.
 func syncPublicationPinnedAncestors(ctx context.Context, chain []recoveryDirectory) error {
 	for i := len(chain) - 2; i >= 0; i-- {
 		if err := syncPublicationDirectories(ctx, chain[i].dir); err != nil {

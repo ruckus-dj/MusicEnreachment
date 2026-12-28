@@ -68,12 +68,16 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 	var eligible bool
 	err := tx.NewRaw(`SELECT
 			(SELECT count(*) FROM provider_local_track WHERE provider_id=? AND binding_release_id=?)=?
+			AND EXISTS (SELECT FROM metadata_edition d WHERE d.release_id=? AND d.position_id IS NULL
+				AND d.provider_id=? AND d.provider_release_id=? AND NOT d.pinned AND (`+acceptedEditionBoundSQL+`))
+			AND NOT EXISTS (SELECT FROM metadata_edition WHERE provider_id=? AND provider_release_id=?)
 			AND NOT EXISTS (SELECT 1 FROM provider_local_release WHERE provider_id=? AND provider_release_id=?)
 			AND NOT EXISTS (SELECT 1 FROM provider_local_track WHERE provider_id=? AND binding_release_id=?)
 		FROM provider_local_release
 		WHERE provider_id=? AND local_release_id=? AND provider_release_id=?
-			AND binding_provider_key=? AND method='automatic' FOR UPDATE`,
-		providerID, old, len(tracks), providerID, target, providerID, target,
+			AND binding_provider_key=? AND method='automatic' FOR UPDATE NOWAIT`,
+		providerID, old, len(tracks), releaseID, providerID, old, providerID, target,
+		providerID, target, providerID, target,
 		providerID, releaseID, old, album.CurrentKey).Scan(ctx, &eligible)
 	if errors.Is(err, sql.ErrNoRows) || err == nil && !eligible {
 		return ErrMatchingAlbumReview
@@ -103,7 +107,7 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 		JOIN provider_recording r ON r.provider_id=s.provider_id AND r.id=s.recording_id
 		WHERE p.release_id=? AND b.method='automatic' AND c.method='automatic'
 			AND NOT EXISTS (SELECT 1 FROM release_track other WHERE other.track_id=p.track_id AND other.id<>p.id)
-		ORDER BY p.id FOR UPDATE OF owner,b,c`,
+		ORDER BY p.id FOR UPDATE OF owner,b,c NOWAIT`,
 		bun.List(positions), bun.List(targets), providerID, old, source.ID, target, releaseID).Scan(ctx, &moves)
 	if err != nil {
 		return fmt.Errorf("lock published track bindings: %w", err)
@@ -132,7 +136,7 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 		if canonical != id {
 			return ErrMatchingAlbumReview
 		}
-		if err := lockAutomaticBinding(ctx, tx, "recording", providerID, id); err != nil {
+		if err := tryAutomaticBinding(ctx, tx, "recording", providerID, id); err != nil {
 			return err
 		}
 		local, _, err := ensureAutomaticLocalRecording(ctx, tx, providerID, id, recordings[id], DecisionOriginMatching, bindings)
@@ -141,7 +145,22 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 		}
 		owners[id] = local
 	}
-	for _, move := range moves {
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", providerID, target); err != nil {
+		return err
+	}
+	var batch metadataEdgeBatch
+	n, err := batch.writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", "",
+		`provider_id=? AND provider_release_id=? AND local_release_id=? AND method='automatic'`),
+		target, providerID, old, releaseID)
+	if err != nil {
+		return fmt.Errorf("move published release binding: %w", err)
+	}
+	if n != 1 {
+		return ErrMatchingAlbumReview
+	}
+	for _, move := range slices.SortedFunc(slices.Values(moves), func(a, b publishedPositionMove) int {
+		return compareMatchingUUIDs(tracks[a.PositionID], tracks[b.PositionID])
+	}) {
 		local := owners[move.RecordingID]
 		if local != move.OldRecordingID {
 			changed, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `UPDATE release_track
@@ -158,7 +177,7 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 			ReleaseID: releaseID, PositionID: move.PositionID, LocalTrackID: move.LocalTrackID,
 			OldTrackID: move.OldTrackID, TargetTrackID: tracks[move.PositionID],
 			Medium: move.Medium, Position: move.Position, LocalRecordingID: &local, LocalRecordingKey: move.RecordingKey,
-		}, false)
+		}, false, &batch)
 		if err != nil {
 			return err
 		}
@@ -170,18 +189,20 @@ func applyPublishedEditionMove(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 	if err := renumberPublishedPositions(ctx, tx, releaseID, moves, tracks, destinations); err != nil {
 		return err
 	}
-	// metadata_edition follows the binding via ON UPDATE CASCADE.
-	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", providerID, target); err != nil {
+	if err := batch.flush(ctx, tx, metadataEditionScope{
+		Albums:   []uuid.UUID{releaseID},
+		Editions: []uuid.UUID{old, target},
+	}); err != nil {
 		return err
 	}
-	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", "",
-		`provider_id=? AND provider_release_id=? AND local_release_id=? AND method='automatic'`),
-		target, providerID, old, releaseID)
-	if err != nil {
-		return fmt.Errorf("move published release binding: %w", err)
-	}
-	if n != 1 {
+	_, err = writeMetadataEdition(ctx, tx, `UPDATE metadata_edition SET provider_release_id=?,decision_id=gen_random_uuid()
+		WHERE release_id=? AND position_id IS NULL AND provider_id=? AND provider_release_id=? AND NOT pinned`,
+		target, releaseID, providerID, old)
+	if errors.Is(err, sql.ErrNoRows) {
 		return ErrMatchingAlbumReview
+	}
+	if err != nil {
+		return err
 	}
 	// Automatic moves cannot use the deferred album_review fallback.
 	// Resolve every new edge before notifying other consumers or committing.
@@ -260,7 +281,7 @@ func preservesPublishedMetadata(ctx context.Context, tx bun.Tx, move publishedPo
 		}
 		return false, err
 	}
-	if first.MetadataEdition != "musicbrainz" || first.MetadataReleaseID != projection.Release.ID {
+	if first.MetadataEdition != "musicbrainz" || first.metadataSource() != projection.MetadataSource() {
 		return false, nil
 	}
 	current := library.Current

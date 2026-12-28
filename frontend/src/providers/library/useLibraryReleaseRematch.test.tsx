@@ -121,7 +121,9 @@ it("prefills only suggested matches and confirms a weak compatible track after m
 });
 
 it("keeps explicit clears and manual picks only for the same candidate", async () => {
-  const { result } = renderHook(() => useLibraryReleaseRematch(input));
+  const { result, rerender } = renderHook((positionId?: string) =>
+    useLibraryReleaseRematch({ ...input, positionId }),
+  );
   const selections = () =>
     result.current?.positions?.map((row) => row.selectedTargetId ?? "");
   async function load(count: number) {
@@ -145,6 +147,13 @@ it("keeps explicit clears and manual picks only for the same candidate", async (
   act(() => result.current?.onCandidateChange(next));
   await load(3);
   expect(selections()).toEqual(["track", ""]);
+  const oldScreen = result.current;
+  rerender("position");
+  rerender(undefined);
+  act(() => oldScreen?.onLoad());
+  expect(api.start).toHaveBeenCalledTimes(3);
+  expect(result.current?.candidate).toBe("");
+  expect(result.current?.positions).toBeNull();
 });
 
 it("does not apply an obsolete candidate response or expose unverified choices", async () => {

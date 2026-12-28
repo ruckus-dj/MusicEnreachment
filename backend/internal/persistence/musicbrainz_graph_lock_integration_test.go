@@ -142,9 +142,12 @@ func TestMatchingBindingCannotReviveConcurrentManualRetirement(t *testing.T) {
 	defer ticker.Stop()
 	for {
 		var blocked bool
-		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
-			WHERE datname=current_database() AND strpos(query,'INSERT INTO provider_local_artist') > 0
-				AND ?=ANY(pg_blocking_pids(pid)))`, pid).Scan(ctx, &blocked); err != nil {
+		// The binding CTE can push INSERT past pg_stat_activity's query limit.
+		// Identify the writer by its target table lock and the actual blocker.
+		if err := db.NewRaw(`SELECT EXISTS (SELECT 1 FROM pg_locks
+			WHERE locktype='relation' AND relation='provider_local_artist'::regclass
+				AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+				AND mode='RowExclusiveLock' AND granted AND ?=ANY(pg_blocking_pids(pid)))`, pid).Scan(ctx, &blocked); err != nil {
 			t.Fatal(err)
 		}
 		if blocked {

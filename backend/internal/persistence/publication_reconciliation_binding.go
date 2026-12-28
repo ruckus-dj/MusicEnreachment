@@ -126,7 +126,7 @@ func readPublicationBindingChangeFacts(
 	if err != nil {
 		return nil, err
 	}
-	facts.LocalGenres, err = readFirstPublicationLocalProviderGenres(ctx, tx, selector.ReleaseID, positionID)
+	facts.LocalGenres, err = readFirstPublicationLocalProviderGenres(ctx, tx, selector.ReleaseID, positionID, nil, selector.Edition)
 	if err != nil {
 		return nil, err
 	}
@@ -176,17 +176,13 @@ func readPublicationBindingProviderArtistKeys(
 	var release catalogdb.MatchingRelease
 	var track catalogdb.MatchingReleaseTrack
 	recordings := make([]MatchingProjectionEntity, 0, 2)
-	var releaseKey, trackKey string
-	err = tx.NewRaw(`SELECT release.provider_key,COALESCE(track_binding.provider_track_id::text,'')
-		FROM provider_local_release release_binding
-		JOIN provider_release release ON (release.provider_id,release.id)=(release_binding.provider_id,release_binding.provider_release_id)
-		LEFT JOIN provider_local_track track_binding ON track_binding.provider_id=release_binding.provider_id AND track_binding.local_track_id=?
-		WHERE release_binding.provider_id=? AND release_binding.local_release_id=?`,
-		selector.TrackID, source.ProviderID, selector.ReleaseID).Scan(ctx, &releaseKey, &trackKey)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return uuid.Nil, nil, err
-	}
-	if releaseKey != "" {
+	if selector.Edition.ProviderID == source.ProviderID && selector.Edition.ProviderTrackID != uuid.Nil {
+		var releaseKey string
+		if err := tx.NewRaw(`SELECT provider_key FROM provider_release WHERE provider_id=? AND id=?`,
+			source.ProviderID, selector.Edition.ProviderReleaseID).Scan(ctx, &releaseKey); err != nil {
+			return uuid.Nil, nil, err
+		}
+		trackKey := selector.Edition.ProviderTrackID.String()
 		projection, err := readPublicationProviderProjection(ctx, tx, selectedSource, releaseKey, trackKey)
 		if err != nil {
 			return uuid.Nil, nil, err

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -30,10 +32,8 @@ func retainMatchingAlbumCandidate(ctx context.Context, tx bun.Tx, target *Matchi
 		WHERE id=?`, evidence.ProviderSourceID, release, string(assignments), album); err != nil || !automatic {
 		return err
 	}
-	// Without a saved album choice a new binding could win by policy alone.
-	if _, err := tx.ExecContext(ctx, `SELECT release_id FROM metadata_edition WHERE release_id=? FOR UPDATE`, album); err != nil {
-		return err
-	}
+	// The caller locked the destination and decisions before recording
+	// the proposal. Recheck the protected winner under those locks.
 	var safe bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM metadata_edition
 		WHERE release_id=? AND position_id IS NULL AND provider_release_id=?)`,
@@ -46,6 +46,11 @@ func retainMatchingAlbumCandidate(ctx context.Context, tx bun.Tx, target *Matchi
 		return err
 	}
 	tracks := matchingReviewTracks(incumbent.Sources, candidate.Assignments)
+	for _, id := range slices.SortedFunc(maps.Keys(tracks), compareMatchingUUIDs) {
+		if err := tryAutomaticBinding(ctx, tx, "track", provider, id); err != nil {
+			return err
+		}
+	}
 	for _, edition := range snapshot.Releases {
 		if edition.ID != release {
 			continue
@@ -102,16 +107,13 @@ func matchingReviewTracks(sources []matchingLocalRecheckSnapshotSource, assignme
 // Roll back the individual insert even when retirement is detected after it.
 func bindMatchingReviewEntity(ctx context.Context, tx bun.Tx, kind string, provider, entity, local uuid.UUID) (bool, error) {
 	err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := lockAutomaticBinding(ctx, tx, kind, provider, entity); err != nil {
-			return err
-		}
 		if kind == "release" {
 			if err := requireCurrentMatchingRelease(ctx, tx, provider, entity); err != nil {
 				return err
 			}
 			var existing bool
 			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_local_release
-				WHERE provider_id=? AND provider_release_id=? AND local_release_id=? AND method='automatic' FOR UPDATE)`,
+				WHERE provider_id=? AND provider_release_id=? AND local_release_id=? AND method='automatic' FOR UPDATE NOWAIT)`,
 				provider, entity, local).Scan(ctx, &existing); err != nil || existing {
 				return err
 			}
@@ -125,5 +127,5 @@ func bindMatchingReviewEntity(ctx context.Context, tx bun.Tx, kind string, provi
 		pgErr.ConstraintName == "provider_local_"+kind+"_provider_id_local_"+kind+"_id_key" {
 		return false, nil
 	}
-	return err == nil, err
+	return err == nil, matchingDestinationError(err)
 }

@@ -130,6 +130,7 @@ export function MatchingBoardTrack({
             matchingBoardClass.focusRing,
           )}
           aria-pressed={selected}
+          data-position-select=""
           aria-label={copy.inspectPosition(label)}
           title={label}
           onClick={onSelect}

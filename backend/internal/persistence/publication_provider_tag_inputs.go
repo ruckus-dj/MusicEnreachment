@@ -14,6 +14,7 @@ import (
 // PublicationProviderTagInput freezes provider authority for a source-free
 // CURRENT metadata rewrite.
 type PublicationProviderTagInput struct {
+	MetadataSource        PublicationMetadataSource      `json:"metadata_source,omitzero"`
 	CheckLyrics           bool                           `json:"check_lyrics,omitempty"`
 	Current               PublicationCurrentWitness      `json:"current"`
 	Refresh               *PublicationProviderTagRefresh `json:"refresh,omitempty"`
@@ -32,6 +33,7 @@ type PublicationProviderTagInput struct {
 
 // PublicationProviderTagRefresh identifies a reconciliation-driven rewrite.
 type PublicationProviderTagRefresh struct {
+	MetadataRequestID  uuid.UUID         `json:"metadata_request_id,omitzero"`
 	CatalogSwitch      bool              `json:"catalog_switch,omitempty"`
 	LocalEditionID     uuid.UUID         `json:"local_edition_id,omitzero"`
 	GenreArtistDigest  string            `json:"genre_artist_digest,omitempty"`
@@ -47,6 +49,9 @@ type PublicationProviderTagRefresh struct {
 }
 
 func (input PublicationProviderTagInput) Validate(rewrite PublicationRewriteInput, desiredTags map[string][]string) error {
+	if input.MetadataSource != (PublicationMetadataSource{}) && !input.MetadataSource.complete() {
+		return errors.New("incomplete provider metadata source")
+	}
 	if input.MatchingRecheckID != nil && (*input.MatchingRecheckID == uuid.Nil || input.Refresh != nil) {
 		return errors.New("invalid matching recheck provider tag contract")
 	}

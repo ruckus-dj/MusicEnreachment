@@ -15,9 +15,10 @@ import (
 )
 
 type providerContentDecision struct {
-	Changed          bool
-	PreviousRevision int64
-	CoverOnlyRelease uuid.UUID
+	Changed            bool
+	PreviousRevision   int64
+	CoverOnlyRelease   uuid.UUID
+	catalogMatchLookup bool
 }
 
 // providerEffectiveName reserves name for the normalized entity name when one
@@ -159,17 +160,26 @@ func recordProviderContent(ctx context.Context, tx bun.Tx, ticket ProviderRefres
 	if decision.CoverOnlyRelease != uuid.Nil {
 		// Carry forward only work valid at the previous revision. Keep its
 		// event, delivery and reservation intact even while waiting for Recording.
-		_, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule s SET edition_revision=?
+		result, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule s SET edition_revision=?
 			FROM provider_local_release b WHERE s.code='musicbrainz' AND s.edition_event IS NOT NULL
 			AND s.edition_source_id=? AND s.edition_configuration=? AND s.edition_revision=?
 			AND s.edition_id=? AND b.provider_id=? AND b.provider_release_id=s.edition_id
 			AND b.local_release_id=s.release_id AND b.method='automatic'`,
 			revision, ticket.ProviderSourceID, ticket.ConfigurationIdentity, decision.PreviousRevision,
 			decision.CoverOnlyRelease, ticket.ProviderID)
+		if err == nil && decision.catalogMatchLookup {
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 0 {
+				return ErrCatalogMatchRefreshRequired
+			}
+		}
 		return err
 	}
 	if entity.Kind == "release" {
-		return requestPublishedEditionPairs(ctx, tx, uuid.Nil, ticket, entity.ProviderKey, revision)
+		return schedulePublishedEditionPairs(ctx, tx, uuid.Nil, ticket, entity.ProviderKey, revision, decision.catalogMatchLookup)
 	}
 	return nil
 }

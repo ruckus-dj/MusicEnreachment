@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path"
 	"reflect"
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 )
@@ -44,6 +46,7 @@ func (service *LibraryPublications) reconcileProviderTags(
 		return false, err
 	}
 	defer unlock()
+	approval := facts.MetadataGuard
 	if facts.LocalReview {
 		first, err := repository.ReadLibraryFirstPublicationContext(ctx, releaseID, guard.PositionID)
 		if err != nil {
@@ -67,6 +70,15 @@ func (service *LibraryPublications) reconcileProviderTags(
 			return false, err
 		}
 		provider.Refresh.TargetRelativePath = reconciliationNamespaceFile(nodes)
+		if approval != nil {
+			provider.CheckLyrics = true
+			provider.Current.Assets = first.Library.Current.Assets
+			provider.Refresh.MetadataRequestID = approval.RequestID
+			provider.Current.Generation, provider.Current.Tags = first.Library.Current.Record.Generation, first.Library.Current.Metadata.Tags
+			if !approval.Matches(guard.OutputEpoch, guard.PositionID, &provider, desired) {
+				return false, persistence.ErrPublicationAdmissionConflict
+			}
+		}
 		if provider.Refresh.TargetRelativePath == current {
 			if len(provider.Patch) == 0 {
 				return false, nil
@@ -120,7 +132,7 @@ func (service *LibraryPublications) reconcileProviderTags(
 	var namespace []persistence.PublicationNamespaceNode
 	var namespacePlan *persistence.PublicationNamespacePlan
 	pathTemplate := ""
-	if !reflect.DeepEqual(delta.BeforePathTokens, delta.AfterPathTokens) {
+	if approval != nil || !reflect.DeepEqual(delta.BeforePathTokens, delta.AfterPathTokens) {
 		settings, err := planningReader.ReadPublicationPlanningSettings(ctx)
 		if err != nil {
 			return false, err
@@ -129,10 +141,29 @@ func (service *LibraryPublications) reconcileProviderTags(
 		if err != nil {
 			return false, err
 		}
-		if first == nil {
+		if first == nil || approval != nil && (first.Library == nil || first.Library.Current == nil ||
+			first.Library.Current.Record.Generation != snapshot.Current.Record.Generation) {
 			return false, persistence.ErrPublicationAdmissionConflict
 		}
-		if settings.PublicationPathTemplate == delta.PathTemplate {
+		if approval != nil {
+			tokens := persistence.BuildMusicBrainzPublicationPathTokens(provider, first.PublicationPathTokens(), protection.Keys)
+			components, err := publication.RenderPathFromTokens(settings.PublicationPathTemplate, strings.TrimPrefix(path.Ext(target), "."), tokens)
+			if err != nil {
+				return false, err
+			}
+			namespace, err = planReviewedLocalPath(ctx, first, settings.OutputDirectory, &persistence.PublicationProviderTagRefresh{
+				PathTemplate: settings.PublicationPathTemplate, AfterPathTokens: tokens, TargetRelativePath: strings.Join(components, "/"),
+			})
+			if err != nil {
+				return false, err
+			}
+			target = reconciliationNamespaceFile(namespace)
+			if target == snapshot.Current.Record.RelativePath {
+				namespace = nil
+			} else {
+				namespacePlan = persistence.CapturePublicationNamespacePlan(namespace, first.NamespaceClaims)
+			}
+		} else if settings.PublicationPathTemplate == delta.PathTemplate {
 			liveTokens := persistence.BuildMusicBrainzPublicationPathTokens(provider, first.PublicationPathTokens(), protection.Keys)
 			target, namespace, err = planReconciliationProviderPath(ctx, first, settings.OutputDirectory, settings.PublicationPathTemplate, snapshot, delta, liveTokens)
 			if err != nil {
@@ -146,7 +177,7 @@ func (service *LibraryPublications) reconcileProviderTags(
 			pathTemplate = settings.PublicationPathTemplate
 		}
 	}
-	if reflect.DeepEqual(desired, snapshot.Current.Metadata.Tags) && target == snapshot.Current.Record.RelativePath {
+	if approval == nil && reflect.DeepEqual(desired, snapshot.Current.Metadata.Tags) && target == snapshot.Current.Record.RelativePath {
 		return false, nil
 	}
 	genreArtistDigest, err := provider.RefreshGenreArtistDigest(patch)
@@ -162,8 +193,18 @@ func (service *LibraryPublications) reconcileProviderTags(
 	if target != snapshot.Current.Record.RelativePath {
 		refresh.AfterPathTokens = delta.AfterPathTokens
 	}
-	return service.admitReconciledTags(ctx, repository, planningReader, snapshot, guard,
-		musicBrainzRewriteInput(provider, projection, protection, refresh), desired, namespace, namespacePlan)
+	input := musicBrainzRewriteInput(provider, projection, protection, refresh)
+	if approval != nil {
+		input.AuthorityRevision = provider.ProjectionDigest
+		input.CheckLyrics = true
+		input.Current.Assets = snapshot.Current.Assets
+		refresh.MetadataRequestID = approval.RequestID
+		input.Current.Generation, input.Current.Tags = snapshot.Current.Record.Generation, snapshot.Current.Metadata.Tags
+		if !approval.Matches(guard.OutputEpoch, guard.PositionID, &input, desired) {
+			return false, persistence.ErrPublicationAdmissionConflict
+		}
+	}
+	return service.admitReconciledTags(ctx, repository, planningReader, snapshot, guard, input, desired, namespace, namespacePlan)
 }
 
 func (service *LibraryPublications) admitReconciledTags(ctx context.Context, repository reconciliationProviderRepository,
@@ -192,7 +233,96 @@ func (service *LibraryPublications) admitReconciledTags(ctx context.Context, rep
 	return true, nil
 }
 
+// PlanMetadataSourcePath verifies the exact owned bytes behind actual_metadata.
+// Neither preview nor confirm may create scratch entries in the output tree.
+func PlanMetadataSourcePath(ctx context.Context, output persistence.MetadataSourceOutput, first *persistence.LibraryFirstPublicationContext,
+	refresh *persistence.PublicationProviderTagRefresh,
+) (_ []persistence.PublicationNamespaceNode, resultErr error) {
+	if first == nil || first.Library == nil || first.Library.Current == nil || refresh == nil || output.Root == "" {
+		return nil, persistence.ErrPublicationAdmissionConflict
+	}
+	current := first.Library.Current
+	root, err := sourcefs.NewOutputOpener().OpenRoot(ctx, output.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { resultErr = errors.Join(resultErr, root.Close()) }()
+	parent, chain, err := openExistingPublicationParent(ctx, root, current.Record.RelativePath)
+	if err != nil {
+		return nil, err
+	}
+	defer closeOutputChain(chain)
+	if occupied, err := publicationNamespaceDiskOccupied(ctx, parent, path.Base(current.Record.RelativePath), true); err != nil || occupied {
+		return nil, errors.Join(err, persistence.ErrPublicationAdmissionConflict)
+	}
+	if err := verifySimplePublicationCandidateProof(ctx, parent, path.Base(current.Record.RelativePath), current.Ownership.Identity); err != nil {
+		return nil, err
+	}
+	nodes, err := planReviewedPath(ctx, first, output.Root, refresh, &output)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyPublicationParentChain(ctx, root, chain); err != nil {
+		return nil, err
+	}
+	return nodes, root.Verify(ctx)
+}
+
+// No scratch probes. A hit and a miss prove different names. Two exact
+// directory entries also prove distinction. Neither configured root rules nor
+// Unicode folding prove equivalence for absent siblings in an arbitrary child.
+func readOnlyNamespaceComparator(openParent func(string) (sourcefs.OutputDirectory, error)) publication.NativeComponentComparator {
+	return func(ctx context.Context, relative, a, b string) (bool, error) {
+		if !safeNamespaceProbeComponent(a) || !safeNamespaceProbeComponent(b) || len(a) > 255 || len(b) > 255 {
+			return false, sourcefs.ErrInvalidPath
+		}
+		parent, err := openParent(relative)
+		// Probe representability at the closest pinned ancestor. Its lookup
+		// cannot establish equivalence of distinct names in a future child.
+		for errors.Is(err, fs.ErrNotExist) && a == b && relative != "" {
+			relative = path.Dir(relative)
+			if relative == "." {
+				relative = ""
+			}
+			parent, err = openParent(relative)
+		}
+		if err != nil {
+			return false, err
+		}
+		left, err := sourcefs.NativeComponentOccupied(ctx, parent, a)
+		if err != nil || a == b {
+			return a == b, err
+		}
+		right, err := sourcefs.NativeComponentOccupied(ctx, parent, b)
+		if err != nil || left != right {
+			return false, err
+		}
+		if reader, ok := parent.(sourcefs.OutputDirectoryReader); ok && left {
+			entries, err := reader.ReadDir(ctx)
+			if err != nil {
+				return false, err
+			}
+			var foundA, foundB bool
+			for _, entry := range entries {
+				foundA = foundA || entry.Name == a
+				foundB = foundB || entry.Name == b
+			}
+			if foundA && foundB {
+				return false, nil
+			}
+		}
+		return false, persistence.ErrPublicationAdmissionConflict
+	}
+}
+
 func planReviewedLocalPath(ctx context.Context, first *persistence.LibraryFirstPublicationContext, root string, refresh *persistence.PublicationProviderTagRefresh) ([]persistence.PublicationNamespaceNode, error) {
+	return planReviewedPath(ctx, first, root, refresh, nil)
+}
+
+func planReviewedPath(ctx context.Context, first *persistence.LibraryFirstPublicationContext, root string, refresh *persistence.PublicationProviderTagRefresh, preview *persistence.MetadataSourceOutput) ([]persistence.PublicationNamespaceNode, error) {
+	if refresh == nil || first == nil || first.Library == nil || first.Library.Current == nil {
+		return nil, persistence.ErrPublicationAdmissionConflict
+	}
 	snapshot := first.Library
 	current := snapshot.Current.Record.RelativePath
 	claim := currentPublicationNamespaceClaim(snapshot, current)
@@ -204,7 +334,7 @@ func planReviewedLocalPath(ctx context.Context, first *persistence.LibraryFirstP
 	if err != nil {
 		return nil, err
 	}
-	return planPublicationNamespaceWithCurrentExemption(ctx, root, snapshot.PositionID, candidates, first.NamespaceClaims, false, true, current, &claim, nil)
+	return planNativePublicationPath(ctx, root, snapshot.PositionID, candidates, first.NamespaceClaims, false, true, current, &claim, nil, preview)
 }
 
 func planReconciliationProviderPath(

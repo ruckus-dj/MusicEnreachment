@@ -39,7 +39,7 @@ var ErrPublicationAssetInputsChanged = errors.New("publication asset inputs chan
 // Source "none" settles absence; another source carries exact text
 // and the digest of those exact bytes.
 type PublicationPreparedLyrics struct {
-	// Only explicit retries measure CURRENT instead of using catalog duration.
+	// Explicit retries and metadata previews can measure CURRENT.
 	MeasuredDuration float64 `json:"measured_duration,omitempty"`
 
 	KeepCurrent bool   `json:"keep_current,omitempty"`
@@ -97,14 +97,16 @@ func (prepared PublicationPreparedLyrics) Validate() error {
 // PublicationAssetPreparation is the read-only preflight capture for one
 // running asset job. It never retains database locks or transport state.
 type PublicationAssetPreparation struct {
-	MaxAttempts int
-	Input       PublicationInputs
-	Guard       PublicationDeliveryGuard
-	Current     PublicationAssetCurrentInput
+	ApprovedLyrics *PublicationPreparedLyrics
+	MaxAttempts    int
+	Input          PublicationInputs
+	Guard          PublicationDeliveryGuard
+	Current        PublicationAssetCurrentInput
 }
 
 type PublicationAssetCurrentInput struct {
 	priorLyrics     json.RawMessage
+	metadataPair    MetadataSourceKey
 	KeepLyrics      bool
 	LyricsLookupKey string
 	LyricsRevision  int64
@@ -120,10 +122,11 @@ type PublicationAssetCurrentInput struct {
 func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) string {
 	audio := PublicationAudioInput{AnalysedMetadata: current.Metadata, LyricsMatch: current.LyricsMatch}
 	input := struct {
-		Prior     json.RawMessage `json:",omitempty"`
-		Keep      bool            `json:",omitempty"`
-		Key       string          `json:",omitempty"`
-		Revision  int64           `json:",omitempty"`
+		Pair      MetadataSourceKey `json:",omitzero"`
+		Prior     json.RawMessage   `json:",omitempty"`
+		Keep      bool              `json:",omitempty"`
+		Key       string            `json:",omitempty"`
+		Revision  int64             `json:",omitempty"`
 		Initial   *PublicationInitialLyricsInput
 		Lookup    lrclib.Metadata
 		Enabled   bool
@@ -131,7 +134,7 @@ func PublicationFirstLyricsInputDigest(current PublicationAssetCurrentInput) str
 		Embedded  string
 		Ambiguous bool
 	}{
-		Prior: current.priorLyrics, Keep: current.KeepLyrics, Key: current.LyricsLookupKey, Revision: current.LyricsRevision,
+		Pair: current.metadataPair, Prior: current.priorLyrics, Keep: current.KeepLyrics, Key: current.LyricsLookupKey, Revision: current.LyricsRevision,
 		Lookup:  audio.LyricsLookupMetadata(),
 		Enabled: current.LRCLIBEnabled,
 		Mode:    current.LyricsMode,
@@ -213,8 +216,12 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 	if err != nil {
 		return nil, fmt.Errorf("read publication asset inputs: %w", err)
 	}
+	approved, err := approvedMetadataLyrics(ctx, tx, attempt, input, current)
+	if err != nil {
+		return nil, err
+	}
 	return &PublicationAssetPreparation{
-		Input: input, Current: current, MaxAttempts: maxAttempts,
+		Input: input, Current: current, MaxAttempts: maxAttempts, ApprovedLyrics: approved,
 		Guard: PublicationDeliveryGuard{
 			OperationID: operationID, ApplicationAttempt: operation.Attempt,
 			RiverJobID: jobID, RiverAttempt: riverAttempt, RiverAttemptedAt: expectedAttemptedAt,
@@ -225,6 +232,12 @@ func readPublicationAssetPreparation(ctx context.Context, tx bun.Tx, operationID
 }
 
 func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs) (PublicationAssetCurrentInput, error) {
+	return readAssetInputForEdition(ctx, tx, attempt, input, nil)
+}
+
+// Preview projects a proposed edition before the pin is written. All authority,
+// mode and prior-result checks are shared with the actual asset delivery.
+func readAssetInputForEdition(ctx context.Context, tx bun.Tx, attempt *TrackPublicationAttempt, input PublicationInputs, choice *metadataEdition) (PublicationAssetCurrentInput, error) {
 	var current PublicationAssetCurrentInput
 	var raw []byte
 	var revision int64
@@ -252,6 +265,17 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		return current, ErrPublicationAssetPreparationConflict
 	}
 	if input.checkProviderLyrics() {
+		if choice == nil {
+			selected, err := readMetadataEdition(ctx, tx, releaseID, attempt.PositionID)
+			if err != nil {
+				return current, err
+			}
+			choice = &selected
+		}
+		if choice.ProviderTrackID == uuid.Nil || input.ProviderTags.MetadataSource.complete() && !input.ProviderTags.MetadataSource.matches(*choice) {
+			return current, ErrPublicationAssetPreparationConflict
+		}
+		current.metadataPair = MetadataSourceKey{Provider: choice.Code, ProviderReleaseID: choice.ProviderReleaseID, ProviderTrackID: choice.ProviderTrackID}
 		current.LyricsRevision = revision
 		var prior []byte
 		if err := tx.NewRaw(`SELECT initial_lyrics FROM track_publication WHERE position_id=? AND epoch=? AND generation=?`, attempt.PositionID, attempt.Epoch, input.Rewrite.CurrentGeneration).Scan(ctx, &prior); err != nil {
@@ -307,7 +331,12 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 			TemplateTokens: make(map[string]string),
 		}
 		var position firstPublicationPosition
-		if err := readFirstPublicationTagsTx(ctx, tx, snapshot, &position); err != nil {
+		if choice == nil {
+			err = readFirstPublicationTagsTx(ctx, tx, snapshot, &position)
+		} else {
+			err = readFirstPublicationTagsForEdition(ctx, tx, snapshot, &position, *choice)
+		}
+		if err != nil {
 			// A recovered CURRENT can lack a binding for the original credits.
 			// Use its ARTIST verbatim when there is no reliable split.
 			if input.AutomaticLyricsRetry != nil && errors.Is(err, ErrIncomingMatchConflict) {
@@ -319,10 +348,7 @@ func readPublicationAssetCurrentInput(ctx context.Context, tx bun.Tx, attempt *T
 		if input.AutomaticLyricsRetry != nil {
 			current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, 0, lyricsArtistVariants(snapshot.Tags.Position.Artist))
 		} else {
-			current.LyricsMatch, err = position.readLyricsMatch(ctx, tx, snapshot)
-			if err != nil {
-				return current, err
-			}
+			current.LyricsMatch = snapshot.lyricsMatch(snapshot.providerFacts)
 		}
 		if input.checkProviderLyrics() {
 			current.LyricsMatch = LyricsMatchForTags(input.DesiredTags, current.LyricsMatch.Duration, lyricsArtistVariants(snapshot.Tags.Position.Artist))
@@ -442,6 +468,13 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 		current, err := readPublicationAssetCurrentInput(ctx, tx, attempt, input)
 		if err != nil {
 			return fmt.Errorf("commit publication asset preparation: reread current lyrics inputs: %w", err)
+		}
+		approved, err := approvedMetadataLyrics(ctx, tx, attempt, input, current)
+		if err != nil {
+			return err
+		}
+		if approved != nil && prepared != *approved {
+			return ErrPublicationAssetPreparationConflict
 		}
 		if input.checkProviderLyrics() && !current.acceptsProviderLyrics(&prepared, input.ProviderTags.Current) {
 			return ErrPublicationAssetInputsChanged

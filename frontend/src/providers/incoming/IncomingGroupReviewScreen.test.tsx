@@ -480,10 +480,7 @@ it.each([
   ).not.toBeInTheDocument();
   expect(
     editionSearch(locale).getByRole("textbox", {
-      name:
-        locale === "ru"
-          ? "Поиск в Local и MusicBrainz"
-          : "Search Local and MusicBrainz",
+      name: locale === "ru" ? "Поиск по каталогам" : "Search catalogs",
     }),
   ).toHaveValue("Исходник");
   fireEvent.click(
@@ -550,10 +547,9 @@ it("retries catalog settings and excludes disabled MusicBrainz from group search
   expect(
     within(catalog).queryByRole("option", { name: "MusicBrainz" }),
   ).toBeNull();
-  fireEvent.change(
-    pane.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
-    { target: { value: "Anthology" } },
-  );
+  fireEvent.change(pane.getByRole("textbox", { name: "Search catalogs" }), {
+    target: { value: "Anthology" },
+  });
   fireEvent.click(pane.getByRole("button", { name: "Search" }));
   await pane.findByText("No matches found.");
   expect(local).toHaveBeenCalledExactlyOnceWith("Anthology");
@@ -738,7 +734,7 @@ it("opens one group matching route from the list and keeps the draft when return
     screen.getByRole("region", { name: "Сведения о файле" }),
   );
   const search = editionSearch().getByRole("textbox", {
-    name: "Поиск в Local и MusicBrainz",
+    name: "Поиск по каталогам",
   });
   expect(firstFile).toHaveAttribute("aria-pressed", "true");
   expect(search).toHaveValue("Readable artist Исходник");

@@ -39,7 +39,9 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		*operation.ProviderCacheKey,
 	)
 	var intent struct {
-		RematchCandidate bool `json:"rematch_candidate"`
+		RematchCandidate bool                     `json:"rematch_candidate"`
+		MBID             string                   `json:"mbid"`
+		Identity         *RecordingIdentityIntent `json:"recording_identity"`
 	}
 	if len(strings.TrimSpace(string(operation.InputSnapshot))) != 0 {
 		if err := json.Unmarshal(operation.InputSnapshot, &intent); err != nil {
@@ -53,8 +55,12 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 	if operation.RematchAdmission != nil && operation.Kind != "provider_release_lookup" {
 		return nil, errors.New("invalid release rematch operation")
 	}
+	if i := intent.Identity; i != nil && (operation.Kind != "provider_recording_lookup" || intent.RematchCandidate ||
+		operation.ProviderExplicitRefresh || *operation.ProviderCacheKey != i.lookupKey() || intent.MBID != i.TargetID.String()) {
+		return nil, ErrRecordingIdentityInvalid
+	}
 	if scope := operation.EntityRematchAdmission; scope != nil {
-		if (scope.Kind != "artist" && scope.Kind != "recording") || operation.Kind != "provider_"+scope.Kind+"_lookup" ||
+		if scope.Kind != "artist" || operation.Kind != "provider_artist_lookup" ||
 			scope.LocalID == uuid.Nil || scope.OldMBID == uuid.Nil {
 			return nil, errors.New("invalid entity rematch operation")
 		}
@@ -126,8 +132,14 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", key); err != nil {
 			return fmt.Errorf("lock active provider operation key: %w", err)
 		}
+		if independentReleaseAcquisition(operation) {
+			if err := guardStandardRefresh(ctx, tx, operation); err != nil {
+				return err
+			}
+		}
 		existing := new(Operation)
 		query := tx.NewSelect().Model(existing).
+			Where("input_snapshot->'catalog_match_refresh' IS NULL").
 			Where("kind = ?", operation.Kind).
 			Where("provider_source_id = ?", *operation.ProviderSourceID).
 			Where("provider_configuration_identity = ?", *operation.ProviderConfigurationIdentity).
@@ -137,6 +149,14 @@ func (repository *SetupManagerRepository) StartOrReuseActiveProviderOperation(
 				AND job.kind IN ('provider_fetch_v1', ?)
 				AND job.args->>'operation_id' = operation.id::text
 				AND job.state IN ('available', 'pending', 'running', 'retryable', 'scheduled'))`, MusicBrainzTTLBackgroundJobKind)
+		if i := intent.Identity; i != nil {
+			if err := i.lookupDue(ctx, tx, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity); err != nil {
+				return err
+			}
+			query = query.Where("input_snapshot=?::jsonb", string(operation.InputSnapshot))
+		} else {
+			query = query.Where("input_snapshot->'recording_identity' IS NULL")
+		}
 		if intent.RematchCandidate {
 			// Ordinary lookups may reuse raw or stale cache and cannot satisfy
 			// the stronger candidate acquisition contract.

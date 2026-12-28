@@ -104,6 +104,7 @@ type libraryDeletionDependencies struct {
 	RecordingCredits        []json.RawMessage `json:"recording_credits"`
 	MediumIDs               []uuid.UUID       `json:"medium_ids"`
 	ReleaseCredits          []json.RawMessage `json:"release_credits"`
+	MetadataEditions        json.RawMessage   `json:"metadata_editions,omitempty"`
 	ProviderLinks           []json.RawMessage `json:"provider_links"`
 	CoverRevision           *int64            `json:"cover_revision,omitempty"`
 }
@@ -542,6 +543,11 @@ func readLibraryDeletionPreview(ctx context.Context, tx bun.IDB, kind string, re
 			}
 			dependency.ReleaseCredits = append(dependency.ReleaseCredits, raw)
 		}
+		var metadataEditions string
+		if err := tx.NewRaw(`SELECT (`+matchingEditionWitnessSQL+`)::text FROM (VALUES (?::uuid)) d(release_id)`, releaseID).Scan(ctx, &metadataEditions); err != nil {
+			return preview, fmt.Errorf("preview library deletion: read metadata editions: %w", err)
+		}
+		dependency.MetadataEditions = json.RawMessage(metadataEditions)
 		providerLinks := make([]libraryDeletionProviderLink, 0)
 		if err := tx.NewRaw(`SELECT provider_id,provider_release_id FROM provider_local_release WHERE local_release_id=? ORDER BY provider_id,provider_release_id`, releaseID).Scan(ctx, &providerLinks); err != nil {
 			return preview, fmt.Errorf("preview library deletion: read provider release links: %w", err)
@@ -671,7 +677,7 @@ func readLibraryDeletionOrphanIdentities(ctx context.Context, tx bun.IDB, depend
 	return nil
 }
 
-// Lock releases, the selected artist, tracks and recordings before positions,
+// Lock release bindings, releases, the artist and shared recordings before positions,
 // then guard the other child rows. In particular, two different releases
 // sharing a recording must contend on the recording before either locks any of
 // its positions (including survivors outside the deletion). Each set is ordered
@@ -718,6 +724,12 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 		}
 		return nil
 	}
+	if len(targetReleases) > 0 {
+		if err := lock("release bindings", `SELECT provider_release_id FROM provider_local_release
+			WHERE local_release_id IN (?) ORDER BY provider_release_id,provider_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+	}
 	if len(releases) > 0 {
 		query := `SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`
 		if scope.Kind == "publication" {
@@ -729,11 +741,6 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 	}
 	if artistScope {
 		if err := lock("artist", `SELECT id FROM local_artist WHERE id=? FOR UPDATE`, scope.ArtistID); err != nil {
-			return err
-		}
-	}
-	if len(trackIDs) > 0 {
-		if err := lock("tracks", `SELECT id FROM local_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(trackIDs)); err != nil {
 			return err
 		}
 	}
@@ -761,7 +768,14 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 		add(`primary_artist_id=?`, scope.ArtistID)
 	}
 	if len(positions) > 0 {
-		if err := lock("positions", `SELECT id FROM release_track WHERE `+strings.Join(positions, ` OR `)+` ORDER BY id FOR UPDATE`, args...); err != nil {
+		// FIRST can own a position while inserting a fence referencing
+		// the album we hold. Do not wait back on that position.
+		if err := lock("positions", `SELECT id FROM release_track WHERE `+strings.Join(positions, ` OR `)+` ORDER BY id FOR UPDATE NOWAIT`, args...); err != nil {
+			return err
+		}
+	}
+	if len(trackIDs) > 0 {
+		if err := lock("tracks", `SELECT id FROM local_track WHERE id IN (?) ORDER BY id FOR UPDATE`, bun.List(trackIDs)); err != nil {
 			return err
 		}
 	}
@@ -769,9 +783,6 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 	// and detachments of existing children also change the dependency proof.
 	if len(targetReleases) > 0 {
 		if err := lock("release media", `SELECT id FROM release_medium WHERE release_id IN (?) ORDER BY id FOR UPDATE`, bun.List(targetReleases)); err != nil {
-			return err
-		}
-		if err := lock("release bindings", `SELECT local_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_id,provider_release_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
 			return err
 		}
 		if err := lock("release covers", `SELECT release_id FROM release_publication_cover WHERE release_id IN (?) ORDER BY release_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
@@ -809,7 +820,7 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 		}
 	}
 	if len(dependency.OrphanTrackIDs) > 0 {
-		if err := lock("track bindings", `SELECT provider_track_id FROM provider_local_track WHERE local_track_id IN (?) ORDER BY provider_id,provider_track_id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)); err != nil {
+		if err := lock("track bindings", `SELECT provider_track_id FROM provider_local_track WHERE local_track_id IN (?) ORDER BY provider_track_id,provider_id FOR UPDATE NOWAIT`, bun.List(dependency.OrphanTrackIDs)); err != nil {
 			return err
 		}
 		if err := lock("track sources", `SELECT id FROM track_source WHERE track_id IN (?) ORDER BY id FOR UPDATE`, bun.List(dependency.OrphanTrackIDs)); err != nil {
@@ -818,6 +829,27 @@ func lockLibraryDeletionCatalog(ctx context.Context, tx bun.Tx, scope LibraryDel
 	}
 	if len(dependency.OrphanRecordingIDs) > 0 {
 		if err := lock("recording bindings", `SELECT provider_recording_id FROM provider_local_recording WHERE local_recording_id IN (?) ORDER BY provider_id,provider_recording_id FOR UPDATE`, bun.List(dependency.OrphanRecordingIDs)); err != nil {
+			return err
+		}
+	}
+	if len(targetReleases) > 0 {
+		// Deleting positions and albums cascades to the corresponding
+		// decisions. Invalidate detached owners before any parent disappears.
+		metadata, err := albumMetadataScope(ctx, tx, targetReleases, nil)
+		if err != nil {
+			return err
+		}
+		if err := lockMetadataEditionScope(ctx, tx, metadata); err != nil {
+			return err
+		}
+		if err := lock("metadata editions", `SELECT decision_id FROM metadata_edition WHERE release_id IN (?) ORDER BY decision_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+		if err := lock("metadata pairs", `SELECT position_id FROM metadata_edition_track WHERE release_id IN (?) ORDER BY decision_id,position_id FOR UPDATE`, bun.List(targetReleases)); err != nil {
+			return err
+		}
+		if err := lock("metadata freshness", `SELECT f.position_id FROM metadata_edition_fresh f JOIN metadata_edition e USING (decision_id)
+			WHERE e.release_id IN (?) ORDER BY f.position_id FOR UPDATE OF f`, bun.List(targetReleases)); err != nil {
 			return err
 		}
 	}

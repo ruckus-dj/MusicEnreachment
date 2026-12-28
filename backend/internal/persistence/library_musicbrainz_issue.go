@@ -17,14 +17,14 @@ const libraryMusicBrainzConflictReason = `CASE
 		AND previous.provider_id=source.provider_id AND previous.provider_key=issue.replacement_mbid::text)
 	THEN 'target_manually_retired'
 	WHEN issue.entity_kind IN ('artist','recording') AND EXISTS (
-		SELECT 1 FROM musicbrainz_manual_entity_receipt r
-		WHERE r.provider_id=source.provider_id AND r.entity_kind=issue.entity_kind
-		AND (r.entity_kind='artist' AND EXISTS (
-			SELECT 1 FROM provider_artist a WHERE a.provider_id=r.provider_id
-			AND a.id=r.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)
-		OR r.entity_kind='recording' AND EXISTS (
-			SELECT 1 FROM provider_recording a WHERE a.provider_id=r.provider_id
-			AND a.id=r.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)))
+		SELECT 1 ` + musicBrainzRetiredEntityFrom + `
+		AND receipt.provider_id=source.provider_id AND receipt.entity_kind=issue.entity_kind
+		AND (receipt.entity_kind='artist' AND EXISTS (
+			SELECT 1 FROM provider_artist a WHERE a.provider_id=receipt.provider_id
+			AND a.id=receipt.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)
+		OR receipt.entity_kind='recording' AND EXISTS (
+			SELECT 1 FROM provider_recording a WHERE a.provider_id=receipt.provider_id
+			AND a.id=receipt.old_provider_entity_id AND a.provider_key=issue.replacement_mbid::text)))
 	THEN 'target_manually_retired'
 	WHEN target.status='not_found' THEN 'replacement_target_not_found'
 	WHEN target.status='replacement_pending' OR target_alias.old_mbid IS NOT NULL THEN 'target_is_alias_or_cycle'

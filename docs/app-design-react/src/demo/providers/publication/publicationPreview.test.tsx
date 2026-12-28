@@ -22,10 +22,12 @@ import {
   originalFiles,
   originalReleases,
 } from "../library/catalogData";
+import { freezeMap, sourceReference } from "../library/sourceMaps";
 import { demoPositionPublicationSource } from "./ContextPublicationPreview";
 import {
   type ContextualPublicationPreparation,
   commitContextualPublication,
+  prepareContextualPublication,
   settleContextualPublication,
 } from "./contextualPublicationJob";
 import {
@@ -521,6 +523,82 @@ it("matches demo position controls for unchanged, forced and changed retained pr
   expect(onQueue).toHaveBeenCalledTimes(1);
   expect(baselineTrack.published).toEqual(currentBeforeAdmission);
   const [forcedJob] = onQueue.mock.calls[0];
+  const accepted = freezeMap(
+    "MusicBrainz",
+    baselineRelease.providerId!,
+    {
+      [baselineTrack.id]: baselineTrack.providerTrackId!,
+      [otherTrack.id]: otherTrack.providerTrackId ?? null,
+    },
+    baselineRelease.year,
+  );
+  const reference = sourceReference(accepted, baselineTrack, 1);
+  const tracked = {
+    releases: baseline,
+    destination: baselineDestination,
+    files: originalFiles,
+    providers: providerReleases,
+    artists: originalArtists,
+    inventoryVersion: state.inventoryVersion,
+    publicationSource: () => reference,
+  };
+  const contextual = prepareContextualPublication(tracked, forcedJob.plan);
+  if (!contextual) throw new Error("Missing contextual source");
+  const installed = settleContextualPublication(tracked, contextual);
+  expect(installed?.published?.sourceReference).toMatchObject({
+    pair: "p-signals-t1",
+    generation: 1,
+    epoch: 1,
+    map: accepted,
+  });
+  expect(installed?.published?.sourceReference?.map).toBe(accepted);
+  expect(installed?.recordingId).toBe(baselineTrack.recordingId);
+  expect(
+    settleContextualPublication(
+      {
+        ...tracked,
+        publicationHeld: () => true,
+      },
+      contextual,
+    ),
+  ).toBeNull();
+  expect(
+    settleContextualPublication(
+      {
+        ...tracked,
+        publicationSource: () =>
+          sourceReference({ ...accepted, epoch: 2 }, baselineTrack, 2),
+      },
+      contextual,
+    ),
+  ).toBeNull();
+  const changedMap = freezeMap(
+    accepted.provider,
+    accepted.edition,
+    {
+      ...accepted.positions,
+      [otherTrack.id]: "other-pair",
+    },
+    accepted.year,
+  );
+  expect(
+    settleContextualPublication(
+      {
+        ...tracked,
+        publicationSource: () => sourceReference(changedMap, baselineTrack, 1),
+      },
+      contextual,
+    ),
+  ).toBeNull();
+  expect(
+    prepareContextualPublication(
+      {
+        ...tracked,
+        publicationSource: () => ({ ...reference, pair: "wrong-pair" }),
+      },
+      forcedJob.plan,
+    ),
+  ).toBeNull();
   const settled = settleFixture(baseline, baselineDestination, forcedJob);
   expect(settleFixture(stale, baselineDestination, forcedJob)).toBeNull();
   if (!settled) throw new Error("Forced publication did not settle");

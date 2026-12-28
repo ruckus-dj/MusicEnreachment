@@ -117,9 +117,11 @@ type LibrarySourceLocationDetail struct {
 }
 
 type LibraryRepository struct {
-	db              bun.IDB
-	artistPhotoJobs RiverInserter
-	firstCoverWakes RiverInserter
+	db                bun.IDB
+	catalogMatchPath  MetadataSourcePlanner
+	catalogMatchLocal func(bun.Tx) *LocalProviderRepository
+	artistPhotoJobs   RiverInserter
+	firstCoverWakes   RiverInserter
 }
 
 func NewLibraryRepository(db *bun.DB) *LibraryRepository {

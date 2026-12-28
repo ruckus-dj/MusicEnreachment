@@ -361,13 +361,13 @@ func previewMatchingLocalTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, i
 	var localReleaseID uuid.UUID
 	localReleaseQuery := `SELECT local_release_id FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`
 	if locking {
-		localReleaseQuery += ` FOR UPDATE`
+		localReleaseQuery += ` FOR UPDATE NOWAIT`
 	}
 	err = tx.NewRaw(localReleaseQuery, localProviderID, intent.ProviderReleaseID).Scan(ctx, &localReleaseID)
 	if err == nil {
 		result.LocalReleaseID = &localReleaseID
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return result, err
+		return result, matchingDestinationError(err)
 	}
 	used := map[domain.MediaVariantID]bool{}
 	memberSet := make(map[domain.MediaVariantID]bool, len(memberIDs))
@@ -505,8 +505,8 @@ func materializeMatchingLocalRelease(ctx context.Context, tx bun.Tx, preview Mat
 	if err != nil {
 		return uuid.Nil, err
 	}
-	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR UPDATE`, release).Scan(ctx, &release); err != nil {
-		return uuid.Nil, err
+	if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{release}); err != nil {
+		return uuid.Nil, matchingDestinationError(err)
 	}
 	if releaseCreated || authority.method == "manual" {
 		if err := materializeMatchingLocalProviderCredits(ctx, tx, release, "release_artist", preview.LocalCatalog.Artists, authority); err != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -199,12 +200,14 @@ func rebindMatchingRecheckRelease(t *testing.T, ctx context.Context, fixture ana
 			replacement, provider, uuid.NewString()).Exec(ctx); err != nil {
 			return err
 		}
-		result, err := tx.NewRaw(testpostgres.MoveBindingSQL("release", "", `provider_id=? AND local_release_id=? AND provider_release_id=?`),
-			replacement, provider, local, old).Exec(ctx)
-		if err != nil {
+		if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
 			return err
 		}
-		if n, err := result.RowsAffected(); err != nil || n != 1 {
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "release", provider, replacement); err != nil {
+			return err
+		}
+		move := bindingidentity.MoveProvisionedSQL("release", "", `provider_id=? AND local_release_id=? AND provider_release_id=?`)
+		if n, err := persistence.WriteCatalogBindingForTest(ctx, tx, "release", move, replacement, provider, local, old); err != nil || n != 1 {
 			return fmt.Errorf("rebind release binding: rows=%d err=%v", n, err)
 		}
 		if err := fixture.setup.RequestPublicationReconciliationWith(ctx, tx, epoch, []uuid.UUID{position}, []string{"binding_change"}); err != nil {
@@ -293,7 +296,9 @@ func verifyMatchingMoveRestart(t *testing.T, ctx context.Context, fixture analys
 		t.Fatalf("predecessor file missing before finalizer: %v", err)
 	}
 	var relative string
-	if err := db.NewRaw(`SELECT relative_path FROM track_publication WHERE position_id=? AND generation=?`, position, candidate).Scan(ctx, &relative); err != nil {
+	if err := db.NewRaw(`SELECT relative_path FROM track_publication WHERE position_id=? AND generation=?
+		AND (metadata_provider_id,metadata_release_id,metadata_track_id)=(?,?,?) AND metadata_release_id<>?`,
+		position, candidate, frozen.MetadataSource.ProviderID, frozen.MetadataSource.EditionID, frozen.MetadataSource.ProviderTrackID, replacement).Scan(ctx, &relative); err != nil {
 		t.Fatalf("exact destination CURRENT missing: %v", err)
 	}
 	root, ok, err := fixture.registry.GetOutputDirectory(ctx)

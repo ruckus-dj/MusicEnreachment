@@ -16,6 +16,7 @@ type catalogSelectionPlan []catalogSelectionStep
 
 type catalogSelectionStep struct {
 	epoch, position uuid.UUID
+	choice          metadataEdition
 	scope           string
 	delta           *PublicationMusicBrainzDelta
 }

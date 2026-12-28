@@ -23,9 +23,11 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 // Add a second track to the incumbent before it has a second CURRENT.
@@ -81,18 +83,31 @@ func preparePublishedEditionCards(t *testing.T, ctx context.Context, f analysisD
    RETURNING provider_id,content_revision`, candidate, candidate, candidate, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, current).Scan(ctx, &provider, &revision); err != nil {
 		t.Fatal(err)
 	}
-	for _, binding := range []struct {
-		kind          string
-		remote, local uuid.UUID
-	}{
-		{"recording", old.Tracks[1].RecordingID, second.RecordingID},
-		{"track", old.Tracks[1].ID, second.TrackID},
-	} {
-		if _, err := f.database.ExecContext(ctx, testpostgres.BindingSQL(binding.kind, `VALUES (?,?,?,'automatic','matching')`), provider, binding.remote, binding.local); err != nil {
-			t.Fatal(err)
-		}
-	}
 	testpostgres.SeedCatalogRevisions(t, f.database)
+	// The first assignment consumes freshness and extends the incumbent snapshot.
+	if err := f.database.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := persistence.SyncMetadataPositionsForTest(ctx, tx, []uuid.UUID{second.PositionID}, nil); err != nil {
+			return err
+		}
+		for _, binding := range []struct {
+			kind          string
+			remote, local uuid.UUID
+		}{
+			{"recording", old.Tracks[1].RecordingID, second.RecordingID},
+			{"track", old.Tracks[1].ID, second.TrackID},
+		} {
+			if err := bindingidentity.ProvisionEntity(ctx, tx, binding.kind, provider, binding.remote); err != nil {
+				return err
+			}
+			query := bindingidentity.InsertProvisionedSQL(binding.kind, `VALUES (?,?,?,'automatic','matching')`, "")
+			if _, err := persistence.WriteCatalogBindingForTest(ctx, tx, binding.kind, query, provider, binding.remote, binding.local); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	return positions, candidate, revision
 }
 
@@ -192,6 +207,7 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 	type output struct {
 		generation uuid.UUID
 		hash       string
+		origin     string
 		receipts   int
 		last       int64
 	}
@@ -199,13 +215,14 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 		var o output
 		var relative string
 		must(f.database.NewRaw(`SELECT p.generation,p.relative_path,p.ownership->'identity'->>'sha256',
+     jsonb_build_array(p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id)::text,
      (SELECT count(*) FROM publication_result_receipt r WHERE r.position_id=p.position_id AND r.output_epoch=p.epoch),
      COALESCE((SELECT receipt_order FROM publication_result_receipt r WHERE r.position_id=p.position_id AND r.output_epoch=p.epoch AND r.generation=p.generation),0)
      FROM track_publication p JOIN position_source_authority a ON a.position_id=p.position_id
        AND a.publication_epoch=p.epoch AND a.publication_generation=p.generation AND a.media_variant_id=p.source_sha256
      WHERE p.position_id=? AND p.epoch=? AND p.source_sha256=decode(?,'hex') AND p.source_probe_result_id=?
        AND a.mode='automatic' AND a.source_location_id=?`,
-			p.PositionID, epoch, p.SHA256, p.ProbeID, p.LocationID).Scan(ctx, &o.generation, &relative, &o.hash, &o.receipts, &o.last))
+			p.PositionID, epoch, p.SHA256, p.ProbeID, p.LocationID).Scan(ctx, &o.generation, &relative, &o.hash, &o.origin, &o.receipts, &o.last))
 		path := filepath.Join(root, filepath.FromSlash(relative))
 		data, err := os.ReadFile(path)
 		must(err)
@@ -256,6 +273,7 @@ func checkPublishedEditionRestart(t *testing.T, ctx context.Context, f analysisD
 	must(f.database.NewRaw(`SELECT count(*) FROM release_track r
    JOIN metadata_edition e ON e.release_id=r.release_id AND e.position_id IS NULL AND e.admitted AND NOT e.pinned
    JOIN provider_local_track b ON b.local_track_id=r.track_id AND b.provider_id=e.provider_id AND b.binding_release_id=e.provider_release_id
+   JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=r.id AND m.provider_track_id=b.provider_track_id
    JOIN publication_reconciliation_dirty_scope d ON d.position_id=r.id AND d.output_epoch=?
    WHERE r.release_id=? AND d.provider_delta->>'release_key'=? AND b.method='automatic'`, epoch, first.ReleaseID, candidate).Scan(ctx, &changed))
 	if changed != 2 || read(first, false) != before || read(second, false) != untouched {

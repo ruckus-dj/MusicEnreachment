@@ -140,6 +140,8 @@ type ProviderCachedResponse struct {
 }
 
 type ProviderRefreshTicket struct {
+	catalogRefresh        *catalogRefreshReservation
+	recordingIdentity     *recordingIdentityReservation
 	ProviderSourceID      uuid.UUID
 	ProviderID            uuid.UUID
 	CacheKey              string
@@ -149,6 +151,7 @@ type ProviderRefreshTicket struct {
 }
 
 type ProviderSuccessfulResponse struct {
+	CatalogMatchLookup          bool
 	RecordingProbe              *RecordingProbe
 	Browse                      *RecordingBrowseObservation
 	Ticket                      ProviderRefreshTicket

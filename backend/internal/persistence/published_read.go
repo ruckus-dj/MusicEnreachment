@@ -14,19 +14,19 @@ import (
 
 // PublishedAlbum holds the common inputs for scoring the incumbent and challengers.
 type PublishedAlbum struct {
-	CurrentKey  string
-	Positions   map[uuid.UUID]domain.MediaVariantID
-	Generations map[uuid.UUID]uuid.UUID
-	Captures    []IncomingGroupingCapture
-	Threshold   float64
-	Snapshot    ProviderMatchingSnapshot
+	editionInputs string
+	CurrentKey    string
+	Positions     map[uuid.UUID]domain.MediaVariantID
+	Generations   map[uuid.UUID]uuid.UUID
+	Captures      []IncomingGroupingCapture
+	Threshold     float64
+	Snapshot      ProviderMatchingSnapshot
 }
 
 // Compare within MusicBrainz even when Local supplies CURRENT.
 const publishedMBFrom = `
 	FROM metadata_edition d
 	JOIN provider_local_release b ON b.local_release_id=d.release_id
-		AND (b.provider_id<>d.provider_id OR b.provider_release_id=d.provider_release_id)
 	JOIN provider p ON p.id=b.provider_id AND p.code='musicbrainz'
 	JOIN provider_source s ON s.provider_id=p.id AND s.id=? AND s.configuration_identity=?
 	JOIN app_setting a ON a.setting_name='musicbrainz_config_identity'
@@ -43,7 +43,7 @@ func readPublishedAlbum(ctx context.Context, tx bun.Tx, current publishedIncumbe
 	var endpoint string
 	table, key := delta.tableAndKey()
 	if err := tx.NewRaw(`SELECT s.endpoint`+publishedMBFrom+delta.membership()+`
-		AND d.release_id=? AND (d.provider_id<>b.provider_id)=? AND b.binding_provider_key=? LIMIT 1`,
+		AND d.release_id=? AND (`+publishedSecondarySQL+`)=? AND b.binding_provider_key=? LIMIT 1`,
 		sourceID, configurationIdentity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, current.ReleaseID, current.Secondary, current.CurrentKey).Scan(ctx, &endpoint); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return PublishedAlbum{}, ErrIncomingMatchConflict
@@ -98,6 +98,11 @@ func readPublishedInputs(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, au
 		Positions:   make(map[uuid.UUID]domain.MediaVariantID, len(rows)),
 		Generations: make(map[uuid.UUID]uuid.UUID, len(rows)),
 		Captures:    make([]IncomingGroupingCapture, 0, len(rows)),
+	}
+	if automatic {
+		if err := tx.NewRaw(`SELECT (`+matchingEditionWitnessSQL+`)::text FROM (VALUES (?::uuid)) d(release_id)`, releaseID).Scan(ctx, &album.editionInputs); err != nil {
+			return PublishedAlbum{}, err
+		}
 	}
 	for _, row := range rows {
 		// The rewrite reader follows CURRENT's original SHA and probe even

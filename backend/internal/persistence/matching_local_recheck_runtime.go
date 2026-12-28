@@ -392,9 +392,31 @@ func (repository *IncomingMatchCandidateRepository) RetainMatchingLocalAssignmen
 		} else if err := lockMatchingLocalRecheckEvidence(ctx, tx, provider); err != nil {
 			return err
 		}
+		// A retained proposal can still fill missing bindings. Claim both
+		// endpoints before the target reader freezes the incumbent album.
+		var reviewAlbum uuid.UUID
+		if candidate := expected.ReviewCandidate; candidate != nil && expected.Published && reviewReason != "" {
+			if len(provider) == 0 || candidate.ProviderReleaseID == nil {
+				return ErrIncomingMatchConflict
+			}
+			before, err := readMatchingLocalRecheckRetirement(ctx, tx, expected.ID, expected.Next, true)
+			if err != nil {
+				return err
+			}
+			if before == nil || before.LocalReleaseID == uuid.Nil {
+				return ErrIncomingMatchConflict
+			}
+			reviewAlbum = before.LocalReleaseID
+			if err := lockPublishedDestination(ctx, tx, reviewAlbum, provider[len(provider)-1].ProviderID, *candidate.ProviderReleaseID); err != nil {
+				return err
+			}
+		}
 		target, incumbent, err := lockMatchingLocalRecheckTarget(ctx, tx, expected)
 		if err != nil {
 			return err
+		}
+		if reviewAlbum != uuid.Nil && incumbent.LocalReleaseID != reviewAlbum {
+			return ErrIncomingMatchConflict
 		}
 		if err := guardLocalRecheckAttempts(ctx, tx, incumbent.LocalReleaseID, uuid.Nil); err != nil {
 			return err

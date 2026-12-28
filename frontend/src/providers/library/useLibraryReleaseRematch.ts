@@ -74,6 +74,7 @@ function waitForOperation(id: string, signal: AbortSignal): Promise<void> {
 
 type Options = {
   releaseId: string;
+  positionId?: string;
   oldMBID?: string;
   website: string;
   locale: Locale;
@@ -87,23 +88,25 @@ type Options = {
 
 export function useLibraryReleaseRematch({
   releaseId,
+  positionId,
   oldMBID,
   website,
   locale,
   positions: localPositions,
   onConfirmed,
 }: Options): ReleaseRematchModel | undefined {
-  const key = JSON.stringify([releaseId, oldMBID ?? "", website]);
+  const key = JSON.stringify([releaseId, positionId, oldMBID ?? "", website]);
   const scope = useRef({ key, version: 0, controller: new AbortController() });
   if (scope.current.key !== key) {
     scope.current.controller.abort();
     scope.current = { key, version: 0, controller: new AbortController() };
   }
-  const [stored, setStored] = useState<{ key: string; value: State }>({
-    key,
+  const screen = scope.current;
+  const [stored, setStored] = useState({
+    screen,
     value: initial(),
   });
-  const state = stored.key === key ? stored.value : initial();
+  const state = stored.screen === screen ? stored.value : initial();
   const busy = useRef(false);
   const confirmation = useRef<{ digest: string; id: string } | undefined>(
     undefined,
@@ -112,6 +115,7 @@ export function useLibraryReleaseRematch({
   if (busyKey.current !== key) {
     busyKey.current = key;
     busy.current = false;
+    confirmation.current = undefined;
   }
   useEffect(() => {
     if (scope.current.controller.signal.aborted)
@@ -121,10 +125,10 @@ export function useLibraryReleaseRematch({
     };
   }, []);
   function update(value: State) {
-    setStored({ key, value });
+    if (scope.current === screen) setStored({ screen, value });
   }
   function invalidate() {
-    scope.current.version++;
+    screen.version++;
   }
   const failure =
     locale === "ru"
@@ -153,7 +157,12 @@ export function useLibraryReleaseRematch({
     work: (signal: AbortSignal, valid: () => boolean) => Promise<void>,
     base = state,
   ) {
-    if (busy.current) return;
+    if (
+      busy.current ||
+      scope.current !== screen ||
+      screen.controller.signal.aborted
+    )
+      return;
     busy.current = true;
     const active = scope.current;
     const version = active.version;
@@ -292,6 +301,7 @@ export function useLibraryReleaseRematch({
       invalidate();
       update({
         ...state,
+        error: undefined,
         digest: undefined,
         edits: { ...state.edits, [positionId]: targetId },
         positions:

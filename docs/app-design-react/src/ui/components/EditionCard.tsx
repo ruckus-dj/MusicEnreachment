@@ -13,11 +13,7 @@ export type EditionInfo = {
   disambiguation?: string;
 };
 
-export function editionLabel(info: EditionInfo) {
-  return [info.provider, info.artist, info.title].filter(Boolean).join(" · ");
-}
-
-export function editionDetails(info: EditionInfo) {
+function editionDetails(info: EditionInfo) {
   return [info.year, info.country, info.catalog].filter(Boolean).join(" · ");
 }
 

@@ -22,6 +22,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -117,16 +118,24 @@ func bindRecheckPositionToMusicBrainz(t *testing.T, ctx context.Context, db *bun
 			Scan(ctx, &localRelease, &localTrack, &localRecording); err != nil {
 			return err
 		}
+		if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+			return err
+		}
 		for _, binding := range []struct {
-			query string
+			kind  string
 			id    uuid.UUID
 			local uuid.UUID
 		}{
-			{testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic',?)`), release, localRelease},
-			{testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic',?)`), track, localTrack},
-			{testpostgres.BindingSQL("recording", `VALUES (?,?,?,'automatic',?)`), recording, localRecording},
+			{"release", release, localRelease},
+			{"track", track, localTrack},
+			{"recording", recording, localRecording},
 		} {
-			if _, err := tx.NewRaw(binding.query, provider, binding.id, binding.local, persistence.DecisionOriginLocalFallback).Exec(ctx); err != nil {
+			if err := bindingidentity.ProvisionEntity(ctx, tx, binding.kind, provider, binding.id); err != nil {
+				return err
+			}
+			query := bindingidentity.InsertProvisionedSQL(binding.kind, `VALUES (?,?,?,'automatic',?)`, "")
+			if _, err := persistence.WriteCatalogBindingForTest(ctx, tx, binding.kind, query,
+				provider, binding.id, binding.local, persistence.DecisionOriginLocalFallback); err != nil {
 				return err
 			}
 		}
@@ -359,6 +368,10 @@ func verifyMatchingMoveAdmission(t *testing.T, ctx context.Context, fixture anal
 		JOIN provider c ON c.id=e.provider_id AND c.code='musicbrainz'
 		JOIN provider_local_track t ON t.provider_id=e.provider_id AND t.local_track_id=dest.track_id
 			AND t.binding_release_id=e.provider_release_id
+		JOIN metadata_edition_track pair ON pair.decision_id=e.decision_id AND pair.position_id=dest.id
+			AND pair.provider_track_id=t.provider_track_id
+			AND a.frozen_inputs->'metadata_source'=jsonb_build_object('provider_id',e.provider_id,
+				'edition_id',e.provider_release_id,'provider_track_id',pair.provider_track_id)
 		JOIN matching_local_recheck_source s ON s.recheck_id=r.id AND s.work_id=h.work_id AND s.source_location_id=h.source_location_id
 			AND s.media_variant_id=h.media_variant_id
 		JOIN operation_tool_read_hold tool ON tool.operation_id=m.operation_id
@@ -421,13 +434,12 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 	var generation int64
 	var replacement uuid.UUID
 	var priorKey string
-	var frozen persistence.PublicationInputs
+	frozen, err := persistence.DecodePublicationInputs([]byte(task.Frozen))
+	if err != nil || frozen.ProviderTags == nil || frozen.ProviderTags.ReleaseKey == "" {
+		t.Fatalf("read frozen provider authority: input=%+v err=%v", frozen.ProviderTags, err)
+	}
+	source := frozen.ProviderTags.MetadataSource
 	if changeBinding {
-		var err error
-		frozen, err = persistence.DecodePublicationInputs([]byte(task.Frozen))
-		if err != nil || frozen.ProviderTags == nil || frozen.ProviderTags.ReleaseKey == "" {
-			t.Fatalf("read frozen provider authority: input=%+v err=%v", frozen.ProviderTags, err)
-		}
 		if !slices.Equal(frozen.ProviderTags.Current.Tags["CATALOGNUMBER"], []string{"LOCAL-1"}) ||
 			frozen.ProviderTags.Patch["CATALOGNUMBER"] == nil || len(frozen.ProviderTags.Patch["CATALOGNUMBER"]) != 0 {
 			t.Fatalf("missing Local catalog number clear: %+v", frozen.ProviderTags)
@@ -489,13 +501,15 @@ func verifyMatchingRecheckSamePositionPublication(t *testing.T, ctx context.Cont
 	var settled bool
 	if err := fixture.database.NewRaw(`SELECT EXISTS(SELECT 1 FROM track_publication WHERE position_id=? AND generation=?
 		AND ownership->'identity'->>'sha256'<>?
+		AND (metadata_provider_id,metadata_release_id,metadata_track_id)=(?,?,?)
 		AND (source_sha256,source_probe_result_id)=(SELECT probe.source_sha256,probe.id
 			FROM source_analysis_step step JOIN media_probe_result probe ON probe.id=step.success_probe_result_id
 			WHERE step.work_id=? AND step.step='probe'))
 		AND EXISTS(SELECT 1 FROM track_source WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM matching_local_recheck WHERE id=?)
 		AND NOT EXISTS(SELECT 1 FROM track_publication_attempt WHERE operation_id=?)`,
-		position, task.Generation, beforeHash, fixture.work.ID, association, recheck, task.OperationID).Scan(ctx, &settled); err != nil || !settled {
+		position, task.Generation, beforeHash, source.ProviderID, source.EditionID, source.ProviderTrackID,
+		fixture.work.ID, association, recheck, task.OperationID).Scan(ctx, &settled); err != nil || !settled {
 		t.Fatalf("same-position rewrite did not preserve the audio source, probe and Local association: %v, %v", settled, err)
 	}
 	capture, err := (metadata.Reader{}).Read(ctx, outputPath, metadata.ReadRequest{})

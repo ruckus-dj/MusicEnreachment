@@ -411,6 +411,7 @@ export type TrackProviderRefreshModel = {
   albumReview?: AlbumReviewModel;
   issue?: string;
   rematch?: ReleaseRematchModel;
+  identity?: EntityRematchModel;
   action?: {
     label: string;
     disabled: boolean;
@@ -427,11 +428,13 @@ export function TrackProviderRefreshView({
   genreError,
   issue,
   rematch,
+  identity,
 }: TrackProviderRefreshModel) {
   return (
     <>
       {issue && <p className="my-2 text-sm wrap-anywhere">{issue}</p>}
-      {issue && rematch && <ReleaseRematchView {...rematch} />}
+      {rematch && <ReleaseRematchView {...rematch} />}
+      {identity && <EntityRematchView {...identity} />}
       {action && (
         <div className="space-y-2">
           <button
@@ -1172,14 +1175,17 @@ export function TrackScreenView({
           </a>
         </p>
       )}
-      {active && providerRefresh && (
-        <TrackProviderRefreshView {...providerRefresh} />
+      {active && (providerRefresh || (recordingIssue && recordingRematch)) && (
+        <TrackProviderRefreshView
+          {...providerRefresh}
+          identity={
+            providerRefresh?.identity ??
+            (recordingIssue ? recordingRematch : undefined)
+          }
+        />
       )}
       {active && recordingIssue && (
-        <>
-          <TrackProviderRefreshView issue={recordingIssue} />
-          {recordingRematch && <EntityRematchView {...recordingRematch} />}
-        </>
+        <TrackProviderRefreshView issue={recordingIssue} />
       )}
       <article
         aria-labelledby={active ? libraryPositionTitleId : undefined}

@@ -224,13 +224,12 @@ func guardLocalCreationAlbums(ctx context.Context, tx bun.Tx, preview MatchingLo
 	ORDER BY release_id`, bun.List(variants)).Scan(ctx, &albums); err != nil {
 		return err
 	}
-	for _, album := range albums {
-		published, err := lockMatchingAlbumCurrent(ctx, tx, album)
-		if err != nil {
+	if len(albums) != 0 {
+		if err := lockMatchingAlbumRows(ctx, tx, albums); err != nil {
 			return err
 		}
-		if published {
-			return ErrMatchingAlbumReview
+		if err := rejectPublishedAlbums(ctx, tx, albums); err != nil {
+			return err
 		}
 	}
 	for _, source := range preview.Sources {

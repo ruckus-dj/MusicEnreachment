@@ -10,6 +10,7 @@ import {
   releaseBasicsFields,
   releaseDetailFields,
 } from "../../../ui/features/library/metadata/releaseMetadataEditorMessages";
+import type { LyricsMode } from "../../../ui/features/settings/ProviderOrder";
 import type { Locale } from "../../../ui/i18n/types";
 import { applyDemoLocalMatchingBindings } from "../../fixtures/localMatchingBindings";
 import original from "../../fixtures/original-fixtures.json";
@@ -60,13 +61,21 @@ const musicBrainzUUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface OriginalTrack {
+  libraryRecordingId?: string;
+  /** Accepted edition date, independent of explicit release edits. */
+  editionDate?: string;
   primaryArtistId?: string | null;
   id: string;
   title: string;
   position: number;
   duration: number | null;
+  recordingDuration?: number;
   artistId: string | null;
   recordingId?: string | null;
+  libraryTrackId?: string;
+  manualRecordingBindings?: Partial<
+    Record<"recordingId" | "localRecordingId", string>
+  >;
   providerTrackId?: string | null;
   /** Native links supplied independently by the exact recording/position owner. */
   recordingProviderLinks?: readonly MetadataProviderLink[];
@@ -86,6 +95,17 @@ export interface OriginalTrack {
   sourceId: string | null;
   sourceIds?: string[];
   published: null | {
+    initialSnapshot?: { output_epoch: number; generation: number };
+    sourceReference?: import("./sourceMaps").SourceReference;
+    measuredDuration?: number;
+    automaticLyrics?: {
+      key?: string;
+      format?: "plain" | "synced";
+      text: string | null;
+    };
+    originUnknown?: boolean;
+    /** Complete inventory with proven user-owned fields for synthetic CURRENT. */
+    protectedTags?: string[];
     tags: Record<string, string[]>;
     codec: string;
     container: string;
@@ -139,6 +159,15 @@ export type ScopedScalarIntent =
 export type ScopedScalarIntentMap = Partial<Record<string, ScopedScalarIntent>>;
 
 export interface OriginalRelease {
+  acceptedAlbumMap?: import("./sourceMaps").SourceMap;
+  catalogueMatches?: Record<
+    string,
+    {
+      edition: string;
+      positions: Record<string, string>;
+      assignments?: Readonly<Record<string, "automatic" | "manual">>;
+    }
+  >;
   primaryArtistId?: string | null;
   id: string;
   releaseGroupId?: string;
@@ -215,16 +244,96 @@ export function trackNumberLabel(
   return formatLibraryPositionNumber(trackNumberFacts(release, track));
 }
 
+export function lyricsLookupKey(
+  tags: Record<string, string[]>,
+  duration: number | undefined,
+  mode: LyricsMode,
+) {
+  return JSON.stringify([
+    tags.TITLE ?? [],
+    tags.ARTIST ?? [],
+    tags.ALBUM ?? [],
+    duration,
+    mode,
+  ]);
+}
+
 // Sample an available confidence separately from the canonical fixture.
 const demoMatchingConfidence: Partial<Record<string, number>> = {
   "north-t1": 0.94,
 };
+// Synthetic library keys belong to the fixture, independent of later provider edits.
+const libraryRecords = new Map<string, string>();
+function fixtureLibraryId(track: OriginalTrack) {
+  const key = recordingIdentity(track);
+  if (!key) return;
+  if (!libraryRecords.has(key))
+    libraryRecords.set(
+      key,
+      "63798e11-7425-481b-91e3-" +
+        (libraryRecords.size + 1).toString(16).padStart(12, "0"),
+    );
+  return libraryRecords.get(key);
+}
 export const originalReleases: OriginalRelease[] =
   applyDemoLocalMatchingBindings(
     original.releases.map((release) => ({
       ...release,
-      tracks: release.tracks.map((track) => {
+      tracks: release.tracks.map((input) => {
+        const track = {
+          ...input,
+          // Known edition pair. The existing output still has no source proof.
+          ...(input.id === "north-japan-local-t1"
+            ? { providerTrackId: "p-japan-t1" }
+            : {}),
+          libraryRecordingId: fixtureLibraryId(input),
+          libraryTrackId: "track/" + input.id,
+          published: input.published && {
+            ...input.published,
+            initialSnapshot: { output_epoch: 1, generation: 1 },
+          },
+        };
         const matchingConfidence = demoMatchingConfidence[track.id];
+        if (track.published && track.id === "north-t3") {
+          const text = "Lanterns drift beyond the northern quay.";
+          return {
+            ...track,
+            lyrics: text,
+            metadataBaseline: {
+              ...track.published.tags,
+              LYRICS: [text],
+            },
+            metadataBaselineExtras: {
+              coverHash: track.published.coverHash,
+              lyrics: text,
+            },
+            published: {
+              ...track.published,
+              lyrics: text,
+              automaticLyrics: {
+                key: lyricsLookupKey(
+                  track.published.tags,
+                  track.duration ?? undefined,
+                  "any",
+                ),
+                format: "plain" as const,
+                text,
+              },
+              originUnknown: true,
+              protectedTags: ["COMMENT", "DATE"],
+              tags: {
+                ...track.published.tags,
+                RELEASESTATUS: ["Promotion"],
+                LYRICS: [text],
+              },
+            },
+          };
+        }
+        if (track.published && track.id === "north-t4")
+          return {
+            ...track,
+            published: { ...track.published, originUnknown: true },
+          };
         if (!track.published || matchingConfidence === undefined) return track;
         return {
           ...track,
@@ -611,8 +720,13 @@ export function acceptedReleaseIdentifier(
 }
 
 /** Effective publication values: typed intent first, otherwise the base value. */
-function effectiveReleaseBasics(release: OriginalRelease): MetadataValues {
+function effectiveReleaseBasics(
+  release: OriginalRelease,
+  track?: OriginalTrack,
+): MetadataValues {
   const base = releaseBasicsBaseValues(release);
+  if (track?.editionDate !== undefined)
+    base.releasedate = track.editionDate ? [track.editionDate] : [];
   const result: MetadataValues = {};
   for (const { key, metadataKey } of releaseBasicsFields) {
     if (key === "title") continue;
@@ -626,8 +740,18 @@ function effectiveReleaseBasics(release: OriginalRelease): MetadataValues {
 }
 
 /** Publication output paths use the effective year, not the provider row year. */
-export function effectiveReleaseYear(release: OriginalRelease): string {
-  return effectiveReleaseBasics(release).releasedate?.[0]?.slice(0, 4) ?? "";
+export function effectiveReleaseDate(
+  release: OriginalRelease,
+  track?: OriginalTrack,
+) {
+  return effectiveReleaseBasics(release, track).releasedate ?? [];
+}
+
+export function effectiveReleaseYear(
+  release: OriginalRelease,
+  track?: OriginalTrack,
+): string {
+  return effectiveReleaseDate(release, track)[0]?.slice(0, 4) ?? "";
 }
 
 function explicitGenreValues(
@@ -700,7 +824,8 @@ export function desiredTags(
         : release.title
           ? [release.title]
           : [],
-    DATE: [],
+    DATE:
+      track.editionDate === undefined ? [] : (track.published?.tags.DATE ?? []),
     TRACKNUMBER: [numbering.track],
     DISCNUMBER: [numbering.disc],
     GENRE: publicationGenreFallback(release, track, artists),
@@ -825,7 +950,7 @@ export function desiredTags(
   for (const { metadataKey } of releaseBasicsFields)
     delete explicitReleaseValues[metadataKey];
   const releaseTags = {
-    ...projectMetadataValues(effectiveReleaseBasics(release)).tags,
+    ...projectMetadataValues(effectiveReleaseBasics(release, track)).tags,
     ...projectMetadataValues(explicitReleaseValues).tags,
     ...releaseScalarOverrideTags(release),
   };
@@ -1028,6 +1153,8 @@ export function effectivePublicationTags(
     }
     return tags;
   }
+  if (track.published.automaticLyrics && !Object.hasOwn(tags, "LYRICS"))
+    tags.LYRICS = track.published.tags.LYRICS ?? [];
   retainUnspecifiedContributorTags(
     tags,
     track.published.tags,
@@ -1119,15 +1246,13 @@ export function publicationMetadataIssueMessages(
   ];
 }
 
-export function metadataChanged(
+export function managedPublicationTagKeys(
   release: OriginalRelease,
   track: OriginalTrack,
-  artists: CatalogArtist[] = originalArtists,
-): boolean {
-  if (!track.published) return false;
-  const tags = effectivePublicationTags(release, track, artists);
-  const baseline = track.metadataBaseline ?? track.published.tags;
-  const managed = new Set([
+  tags: Record<string, string[]>,
+  baseline: Record<string, string[]>,
+) {
+  return new Set([
     "TITLE",
     "ARTIST",
     "ARTISTSORT",
@@ -1162,6 +1287,17 @@ export function metadataChanged(
         : {}),
     }),
   ]);
+}
+
+export function metadataChanged(
+  release: OriginalRelease,
+  track: OriginalTrack,
+  artists: CatalogArtist[] = originalArtists,
+): boolean {
+  if (!track.published) return false;
+  const tags = effectivePublicationTags(release, track, artists);
+  const baseline = track.metadataBaseline ?? track.published.tags;
+  const managed = managedPublicationTagKeys(release, track, tags, baseline);
   return (
     [...managed].some(
       (key) =>

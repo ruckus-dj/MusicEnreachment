@@ -18,8 +18,9 @@ DO $baseline_rollback$
 DECLARE
     owned_tables text[] := ARRAY[
         'app_setting', 'artist_discography_checkpoint', 'artist_search_revision',
-        'automatic_publication_outcome', 'catalog_edge_revision', 'catalog_policy', 'catalog_search_schedule', 'metadata_edition', 'cover_art_archive_image',
-        'catalog_priority_receipt',
+        'automatic_publication_outcome', 'catalog_edge_revision', 'catalog_policy', 'catalog_search_schedule', 'metadata_edition', 'metadata_edition_track',
+        'metadata_edition_fresh', 'metadata_edition_fence', 'metadata_edition_claim', 'cover_art_archive_image',
+        'catalog_priority_receipt', 'catalog_match_receipt', 'recording_identity_receipt', 'metadata_source_receipt', 'metadata_source_guard',
         'cover_art_archive_release', 'cover_art_archive_resume', 'cover_art_original_request_budget',
         'cover_art_original_request_progress', 'cover_art_original_request_used_token', 'genre_catalog',
         'incoming_group', 'incoming_group_matching_authority', 'incoming_group_member',
@@ -191,7 +192,7 @@ BEGIN
         END IF;
     END IF;
 
-    DROP VIEW public.incoming_group_member_media, public.incoming_group_location_execution RESTRICT;
+    DROP VIEW public.bound_metadata_pair, public.incoming_group_member_media, public.incoming_group_location_execution RESTRICT;
 
     -- Drop the owned graph as one unit so intra-application foreign keys do
     -- not require dismantling. RESTRICT still protects external dependencies.

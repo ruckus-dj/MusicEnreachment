@@ -37,6 +37,9 @@ type musicBrainzMergeContext struct {
 	TargetProviderEntityID uuid.UUID
 	OldOwnerID             uuid.UUID
 	TargetOwnerID          uuid.UUID
+	oldRecordingVersion    string
+	targetRecordingVersion string
+	releaseBatch           *metadataEdgeBatch
 }
 
 type musicBrainzMergeMove func(context.Context, bun.Tx, musicBrainzMergeContext) (string, error)
@@ -152,6 +155,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		var before []uuid.UUID
 		var predecessors []string
 		var compatibilityScope musicBrainzMergeCompatibilityScope
+		var recordingCapture *musicBrainzMergeContext
 		validate := func() error {
 			if err := compatibilityScope.advance(ctx, tx); err != nil {
 				return err
@@ -161,7 +165,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			}
 			return evidence.advance(ctx, tx)
 		}
-		var recordingCapture *musicBrainzMergeContext
+		var metadata []mergedMetadataDecision
 		if valid {
 			conflict = "target_is_alias_or_cycle"
 		} else {
@@ -175,8 +179,8 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			}
 			if input.Kind != "release" {
 				var retired bool
-				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt
-					WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id IN (?,?))`,
+				if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 `+musicBrainzRetiredEntityFrom+`
+					AND receipt.provider_id=? AND receipt.entity_kind=? AND receipt.old_provider_entity_id IN (?,?))`,
 					source.ProviderID, input.Kind, merge.OldProviderEntityID, merge.TargetProviderEntityID).Scan(ctx, &retired); err != nil {
 					return fmt.Errorf("check manually retired MusicBrainz entity: %w", err)
 				}
@@ -195,6 +199,14 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 			if merge.OldOwnerID != uuid.Nil && merge.TargetOwnerID != uuid.Nil && merge.OldOwnerID != merge.TargetOwnerID {
 				conflict = "distinct_local_" + input.Kind + "_owners"
 			} else {
+				snapshot, err := readMergedMetadata(ctx, tx, merge)
+				if err != nil {
+					return err
+				}
+				metadata, conflict, err = planMergedMetadata(ctx, tx, merge, snapshot)
+				if err != nil {
+					return err
+				}
 				before, err = readMusicBrainzMergeBindingPositions(ctx, tx, merge)
 				if err != nil {
 					return err
@@ -202,15 +214,24 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 				if _, err := tx.ExecContext(ctx, `SAVEPOINT musicbrainz_merge_move`); err != nil {
 					return err
 				}
-				conflict, err = move(ctx, tx, merge)
-				if err != nil {
-					return err
+				var batch metadataEdgeBatch
+				merge.releaseBatch = &batch
+				if conflict == "" {
+					conflict, err = move(ctx, tx, merge)
+					if err != nil {
+						return err
+					}
 				}
 				if conflict != "" {
 					if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT musicbrainz_merge_move`); err != nil {
 						return err
 					}
-				} else if merge.OldOwnerID != uuid.Nil {
+					batch = metadataEdgeBatch{}
+				}
+				if err := snapshot.flush(ctx, tx, merge); err != nil {
+					return err
+				}
+				if conflict == "" && merge.OldOwnerID != uuid.Nil {
 					switch merge.Kind {
 					case "artist":
 						err = enqueueRematchedArtistPhotoTx(ctx, tx, repository.libraryArtwork, merge.OldOwnerID, merge.TargetMBID)
@@ -224,6 +245,13 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 				if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT musicbrainz_merge_move`); err != nil {
 					return err
 				}
+			}
+		}
+		// Finish binding CAS after any savepoint rollback, before taking
+		// issue, alias or publication resources that a binding move may need.
+		if recordingCapture != nil {
+			if err := recordingCapture.validateUnmovedRecordings(ctx, tx, conflict != ""); err != nil {
+				return err
 			}
 		}
 		if conflict != "" {
@@ -283,6 +311,15 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if n, err := inserted.RowsAffected(); err != nil || n != 1 {
 			return errors.Join(err, errMusicBrainzMergeStale)
 		}
+		if len(metadata) != 0 {
+			// Restoring pairs can need position FK locks after the edition
+			// fence. Bound that wait against a concurrent position deletion.
+			if err := withMetadataCAS(ctx, tx, func() error {
+				return applyMergedMetadata(ctx, tx, metadata, merged.TargetProviderEntityID)
+			}); err != nil {
+				return fmt.Errorf("transfer accepted MusicBrainz edition: %w", err)
+			}
+		}
 		result, err := tx.ExecContext(ctx, `DELETE FROM musicbrainz_lookup_issue
 			WHERE provider_source_id=? AND configuration_identity=? AND entity_kind=? AND mbid=? AND fetch_order=?
 				AND status='replacement_pending' AND replacement_mbid=?`,
@@ -303,7 +340,7 @@ func (repository *ProviderCacheRepository) acceptMusicBrainzMerge(ctx context.Co
 		if err := notifyMusicBrainzLookupIssueChange(ctx, tx, source.ProviderID, input.Kind, input.TargetMBID); err != nil {
 			return err
 		}
-		// Leave the CAS until the end: a loser rolls back the move, aliases,
+		// Leave revision CAS until the end: a loser rolls back the move, aliases,
 		// issue removal, and transactional publication and notification effects.
 		return validate()
 	})
@@ -321,7 +358,8 @@ func readMusicBrainzMergePredecessors(ctx context.Context, tx bun.Tx, merge musi
 		OldMBID, TargetMBID string
 	}
 	if err := tx.NewRaw(`SELECT old_mbid::text AS old_mbid,target_mbid::text AS target_mbid
-		FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND target_mbid IN (?::uuid,?::uuid)`,
+		FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind=? AND target_mbid IN (?::uuid,?::uuid)
+		ORDER BY old_mbid::uuid`,
 		merge.ProviderID, merge.Kind, merge.OldMBID, merge.TargetMBID).Scan(ctx, &inbound); err != nil {
 		return nil, fmt.Errorf("read inbound MusicBrainz aliases: %w", err)
 	}
@@ -379,17 +417,26 @@ func readMusicBrainzMergeBindings(ctx context.Context, tx bun.Tx, input musicBra
 	case "release":
 		query = `SELECT p.id,b.local_release_id FROM provider_release p LEFT JOIN provider_local_release b ON b.provider_id=p.provider_id AND b.provider_release_id=p.id WHERE p.provider_id=? AND p.provider_key=?`
 	case "recording":
-		query = `SELECT p.id,b.local_recording_id FROM provider_recording p LEFT JOIN provider_local_recording b ON b.provider_id=p.provider_id AND b.provider_recording_id=p.id WHERE p.provider_id=? AND p.provider_key=?`
+		// Method-only promotions do not advance catalog edges. Capture the
+		// tuple version for the move or final CAS in this transaction.
+		query = `SELECT p.id,b.local_recording_id,COALESCE(b.xmin::text,'') FROM provider_recording p
+			LEFT JOIN provider_local_recording b ON b.provider_id=p.provider_id AND b.provider_recording_id=p.id
+			WHERE p.provider_id=? AND p.provider_key=?`
 	default:
 		return result, errors.New("unsupported merge kind")
 	}
-	for _, item := range []struct {
+	versions := []*string{&result.oldRecordingVersion, &result.targetRecordingVersion}
+	for i, item := range []struct {
 		key   string
 		id    *uuid.UUID
 		owner *uuid.UUID
 	}{{input.OldMBID, &result.OldProviderEntityID, &result.OldOwnerID}, {input.TargetMBID, &result.TargetProviderEntityID, &result.TargetOwnerID}} {
 		var id, owner uuid.NullUUID
-		err := tx.NewRaw(query, input.Source.ProviderID, item.key).Scan(ctx, &id, &owner)
+		dest := []any{&id, &owner}
+		if input.Kind == "recording" {
+			dest = append(dest, versions[i])
+		}
+		err := tx.NewRaw(query, input.Source.ProviderID, item.key).Scan(ctx, dest...)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return result, err
 		}

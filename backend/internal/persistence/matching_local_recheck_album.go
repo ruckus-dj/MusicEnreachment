@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
@@ -32,27 +33,64 @@ func lockMatchingAlbumCurrent(ctx context.Context, tx bun.Tx, releaseID uuid.UUI
 }
 
 func lockMatchingAlbumRows(ctx context.Context, tx bun.Tx, ids []uuid.UUID) error {
-	for _, query := range []string{
-		`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`,
-		`SELECT id FROM release_track WHERE release_id IN (?) ORDER BY release_id,id FOR UPDATE`,
-		`SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
-			WHERE r.release_id IN (?) ORDER BY r.release_id,p.position_id FOR SHARE OF p`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, bun.List(ids)); err != nil {
+	return lockMatchingAlbumRowsWithWait(ctx, tx, ids, "", nil)
+}
+
+func lockMatchingAlbumRowsNowait(ctx context.Context, tx bun.Tx, ids []uuid.UUID) error {
+	return lockMatchingAlbumRowsWithWait(ctx, tx, ids, " NOWAIT", ErrIncomingMatchConflict)
+}
+
+func lockMatchingAlbumRowsWithWait(ctx context.Context, tx bun.Tx, ids []uuid.UUID, wait string, missing error) error {
+	return lockMatchingAlbumRowsForPlan(ctx, tx, ids, wait, missing, uuid.Nil)
+}
+
+func lockMatchingAlbumRowsForPlan(ctx context.Context, tx bun.Tx, ids []uuid.UUID, wait string, missing error, movingFrom uuid.UUID) error {
+	// A writer must lock every requested parent before inserting fences.
+	// Discovery callers without a fence handle disappearance on re-read.
+	var locked []uuid.UUID
+	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`+wait,
+		bun.List(ids)).Scan(ctx, &locked); err != nil {
+		return fmt.Errorf("lock matching album: %w", err)
+	}
+	if missing != nil && len(locked) != len(ids) {
+		requested := make(map[uuid.UUID]struct{}, len(ids))
+		for _, id := range ids {
+			requested[id] = struct{}{}
+		}
+		if len(locked) != len(requested) {
+			return missing
+		}
+	}
+	positions := `SELECT id FROM release_track WHERE release_id IN (?)`
+	args := []any{bun.List(ids)}
+	if movingFrom != uuid.Nil {
+		// Keep predecessor keys stable but allow ordinary writes during planning.
+		// Upgrade every other position now. The final album guard upgrades the
+		// predecessors too, before the CURRENT, authority and slot proofs repeat.
+		if _, err := tx.ExecContext(ctx, positions+` ORDER BY id FOR KEY SHARE`+wait, bun.List(ids)); err != nil {
 			return fmt.Errorf("lock matching album: %w", err)
 		}
+		positions += ` AND (release_id<>? OR NOT EXISTS (
+			SELECT FROM track_publication p WHERE p.position_id=release_track.id))`
+		args = append(args, movingFrom)
+	}
+	if _, err := tx.ExecContext(ctx, positions+` ORDER BY id FOR UPDATE`+wait, args...); err != nil {
+		return fmt.Errorf("lock matching album: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
+		WHERE r.release_id IN (?) ORDER BY p.position_id FOR SHARE OF p`+wait, bun.List(ids)); err != nil {
+		return fmt.Errorf("lock matching album: %w", err)
 	}
 	return nil
 }
 
 func readMatchingAlbumPolicy(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, target *MatchingLocalRecheckTarget, lock bool) error {
-	var err error
 	if lock {
-		target.Published, err = lockMatchingAlbumCurrent(ctx, tx, releaseID)
-	} else {
-		err = tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &target.Published)
+		if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{releaseID}); err != nil {
+			return matchingDestinationError(err)
+		}
 	}
-	if err != nil {
+	if err := tx.NewRaw(matchingAlbumCurrentSQL, releaseID).Scan(ctx, &target.Published); err != nil {
 		return err
 	}
 	if target.Published {
@@ -119,9 +157,21 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 	albums := []uuid.UUID{incumbent.LocalReleaseID}
 	if id := observation.DestinationLocalReleaseID; id != uuid.Nil && id != incumbent.LocalReleaseID {
 		albums = append(albums, id)
+	}
+	if decision.ProviderReleaseID == nil {
+		return ErrIncomingMatchConflict
+	}
+	var movingFrom uuid.UUID
+	if recheckID == uuid.Nil && published && observation.DestinationLocalReleaseID != incumbent.LocalReleaseID {
+		movingFrom = incumbent.LocalReleaseID
+	}
+	if err := lockMatchingAlbumRowsForPlan(ctx, tx, albums, " NOWAIT", ErrIncomingMatchConflict, movingFrom); err != nil {
+		return matchingDestinationError(err)
+	}
+	if id := observation.DestinationLocalReleaseID; id != uuid.Nil && id != incumbent.LocalReleaseID {
 		// A second published album is outside the incumbent coverage proof.
-		published, err := lockMatchingAlbumCurrent(ctx, tx, id)
-		if err != nil {
+		var published bool
+		if err := tx.NewRaw(matchingAlbumCurrentSQL, id).Scan(ctx, &published); err != nil {
 			return err
 		}
 		if err := guardLocalRecheckAttempts(ctx, tx, id, recheckID); err != nil {
@@ -131,8 +181,8 @@ func guardMatchingAlbumReplacement(ctx context.Context, tx bun.Tx, incumbent mat
 			return ErrMatchingAlbumReview
 		}
 	}
-	if err := guardMatchingAlbumAuthority(ctx, tx, albums); err != nil {
-		return err
+	if err := guardMatchingAlbumAuthority(ctx, tx, albums, *decision.ProviderReleaseID); err != nil {
+		return matchingDestinationError(err)
 	}
 	// An unpublished owner has no CURRENT projection to carry its manual
 	// edits through a move or a return to the incoming review queue.
@@ -177,17 +227,51 @@ func lockMatchingCatalogPolicies(ctx context.Context, tx bun.Tx) error {
 	return err
 }
 
-func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
-	// Protect absent pins through their binding FK, and existing automatic
-	// choices against a concurrent ON CONFLICT update to a manual pin.
+func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID, extraEditions ...uuid.UUID) error {
+	// Some callers already own CURRENT. Never wait backwards for a binding.
+	if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id IN (?) OR provider_release_id=ANY(ARRAY[?]::uuid[])
+		ORDER BY provider_release_id,provider_id FOR UPDATE NOWAIT`, bun.List(albums), bun.List(extraEditions)); err != nil {
+		return err
+	}
+	scope, err := albumMetadataScope(ctx, tx, albums, extraEditions)
+	if err != nil {
+		return err
+	}
+	// Newly inserted fences also check their parents. Include assigned
+	// tracks without positions before taking any track binding.
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_release WHERE id=ANY(ARRAY[?]::uuid[])
+		ORDER BY id FOR KEY SHARE NOWAIT`, bun.List(scope.Editions)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_track WHERE id IN (
+		SELECT track_id FROM release_track WHERE release_id IN (?)
+		UNION SELECT local_track_id FROM provider_local_track WHERE binding_release_id=ANY(ARRAY[?]::uuid[])
+	) ORDER BY id FOR UPDATE NOWAIT`, bun.List(albums), bun.List(scope.Editions)); err != nil {
+		return err
+	}
 	for _, query := range []string{
-		`SELECT id FROM local_track WHERE id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR UPDATE`,
-		`SELECT id FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
-		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE`,
-		`SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) ORDER BY provider_release_id FOR UPDATE`,
-		`SELECT release_id FROM metadata_edition WHERE release_id IN (?) ORDER BY release_id,position_id FOR UPDATE`,
+		`SELECT id FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`,
+		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
+			return fmt.Errorf("lock album replacement authority: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT provider_track_id FROM provider_local_track
+		WHERE local_track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?))
+			OR binding_release_id=ANY(ARRAY[?]::uuid[]) ORDER BY provider_track_id,provider_id FOR UPDATE NOWAIT`,
+		bun.List(albums), bun.List(scope.Editions)); err != nil {
+		return err
+	}
+	if err := lockMetadataEditionScope(ctx, tx, scope); err != nil {
+		return err
+	}
+	for _, query := range []string{
+		`SELECT decision_id FROM metadata_edition WHERE release_id IN (?) ORDER BY decision_id FOR UPDATE`,
+		`SELECT position_id FROM metadata_edition_track WHERE release_id IN (?) ORDER BY decision_id,position_id FOR UPDATE`,
 		`SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
-			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a`,
+			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a NOWAIT`,
 	} {
 		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
 			return fmt.Errorf("lock album replacement authority: %w", err)
@@ -196,13 +280,13 @@ func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UU
 	return nil
 }
 
-func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID) error {
-	if err := lockMatchingAlbumAuthority(ctx, tx, albums); err != nil {
+func guardMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UUID, extraEditions ...uuid.UUID) error {
+	if err := lockMatchingAlbumAuthority(ctx, tx, albums, extraEditions...); err != nil {
 		return err
 	}
 	var manual bool
 	if err := tx.NewRaw(`SELECT EXISTS (
-		SELECT 1 FROM metadata_edition WHERE release_id IN (?) AND pinned
+		SELECT 1 FROM metadata_edition d WHERE d.release_id IN (?) AND (d.pinned OR `+matchingEditionGuardSQL+` OR NOT (`+acceptedEditionBoundSQL+`))
 		UNION ALL `+matchingManualSourcesSQL+`
 	)`, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &manual); err != nil {
 		return err
@@ -256,17 +340,18 @@ func validateMatchingAlbumCoverage(current []matchingAlbumCurrent, sources []mat
 }
 
 func selectMatchingAlbumEdition(ctx context.Context, tx bun.Tx, releaseID, providerReleaseID uuid.UUID, published bool) error {
-	result, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition AS e(release_id,provider_id,provider_release_id,pinned,admitted)
+	_, err := writeMetadataEdition(ctx, tx, `INSERT INTO metadata_edition AS e(release_id,provider_id,provider_release_id,pinned,admitted)
 		SELECT b.local_release_id,b.provider_id,b.provider_release_id,false,?
 		FROM provider_local_release b JOIN provider p ON p.id=b.provider_id AND p.code='musicbrainz'
 		WHERE b.local_release_id=? AND b.provider_release_id=?
 		ON CONFLICT (release_id,position_id) DO UPDATE SET provider_id=excluded.provider_id,
-			provider_release_id=excluded.provider_release_id,admitted=excluded.admitted WHERE NOT e.pinned`, published, releaseID, providerReleaseID)
+			provider_release_id=excluded.provider_release_id,decision_id=excluded.decision_id,
+			admitted=e.admitted OR excluded.admitted WHERE NOT e.pinned`, published, releaseID, providerReleaseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrIncomingMatchConflict
+	}
 	if err != nil {
 		return fmt.Errorf("select replacement album edition: %w", err)
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return ErrIncomingMatchConflict
 	}
 	return nil
 }

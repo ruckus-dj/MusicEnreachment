@@ -2376,11 +2376,13 @@ CREATE TABLE public.publication_lyrics_lookup (
     release_id uuid NOT NULL,
     position_id uuid NOT NULL,
     current_generation uuid NOT NULL,
-    source_authority_revision uuid NOT NULL,
-    association_id uuid NOT NULL,
-    canonical_source_sha256 bytea NOT NULL,
-    lookup jsonb NOT NULL,
-    source_tags jsonb NOT NULL,
+    source_authority_revision uuid,
+    association_id uuid,
+    canonical_source_sha256 bytea,
+    lookup jsonb,
+    source_tags jsonb,
+    metadata_intent jsonb,
+    metadata_result jsonb,
     state text NOT NULL,
     operation_id uuid,
     source text DEFAULT ''::text NOT NULL,
@@ -2390,6 +2392,36 @@ CREATE TABLE public.publication_lyrics_lookup (
     safe_error text DEFAULT ''::text NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT publication_lyrics_lookup_intent CHECK (
+        (metadata_intent IS NULL AND metadata_result IS NULL AND lookup_key NOT LIKE 'metadata:%'
+         AND source_authority_revision IS NOT NULL AND association_id IS NOT NULL
+         AND canonical_source_sha256 IS NOT NULL AND lookup IS NOT NULL AND source_tags IS NOT NULL)
+        OR
+        (metadata_intent IS NOT NULL AND jsonb_typeof(metadata_intent)='object'
+         AND metadata_intent->>'release_id' IS NOT DISTINCT FROM release_id::text
+         AND COALESCE(metadata_intent->>'position_id','') IN (position_id::text,'00000000-0000-0000-0000-000000000000')
+         AND COALESCE(metadata_intent->>'provider_release_id','') ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+         AND metadata_intent - ARRAY['release_id','position_id','provider_release_id'] = '{}'::jsonb
+         AND lookup_key ~ '^metadata:[0-9a-f]{64}$'
+         AND source_authority_revision IS NULL AND association_id IS NULL
+         AND canonical_source_sha256 IS NULL AND lookup IS NULL AND source_tags IS NULL
+         AND source='' AND lyrics='' AND sha256=''
+         AND (state='ready')=(metadata_result IS NOT NULL)
+         AND (metadata_result IS NULL OR (jsonb_typeof(metadata_result)='object'
+              AND NOT (metadata_result ? 'input_digest')
+              AND ((metadata_result @> '{"source":"none","lyrics":"","sha256":""}'
+                    AND COALESCE(metadata_result->>'warning_code','invalid') IN ('','lyrics_instrumental'))
+                   OR (metadata_result @> '{"source":"lrclib","warning_code":""}'
+                       AND COALESCE(metadata_result->>'lyrics','')<>''
+                       AND COALESCE(metadata_result->>'sha256','') ~ '^[0-9a-f]{64}$'))
+              AND ((COALESCE(metadata_result->>'lookup_key','') ~ '^[0-9a-f]{64}$'
+                    AND NOT (metadata_result ? 'keep_current'))
+                   OR (metadata_result @> '{"keep_current":true,"source":"none","lyrics":"","sha256":"","warning_code":""}'
+                       AND NOT (metadata_result ? 'lookup_key')
+                       AND COALESCE((metadata_result->>'measured_duration')::numeric,0)>0))))
+         AND ((state='failed' AND warning_code<>'' AND safe_error<>'')
+              OR (state<>'failed' AND warning_code='' AND safe_error='')))
+    ),
     CONSTRAINT publication_lyrics_lookup_owner CHECK ((state='ready') = (operation_id IS NULL)),
     CONSTRAINT publication_lyrics_lookup_lookup_check CHECK ((jsonb_typeof(lookup) = 'object'::text)),
     CONSTRAINT publication_lyrics_lookup_source_tags_check CHECK ((jsonb_typeof(source_tags) = 'object'::text)),
@@ -3546,6 +3578,13 @@ CREATE TABLE public.track_publication (
     initial_lyrics jsonb,
     cover_embedding jsonb,
     matching_confidence double precision,
+    metadata_provider_id uuid,
+    metadata_release_id uuid,
+    metadata_track_id uuid,
+    CONSTRAINT track_publication_metadata_source_check CHECK (
+        num_nonnulls(metadata_provider_id, metadata_release_id, metadata_track_id) IN (0, 3)
+        AND '00000000-0000-0000-0000-000000000000'::uuid NOT IN (metadata_provider_id, metadata_release_id, metadata_track_id)
+    ),
     CONSTRAINT track_publication_actual_assets_object_check CHECK ((jsonb_typeof(actual_assets) = 'object'::text)),
     CONSTRAINT track_publication_actual_audio_object_check CHECK ((jsonb_typeof(actual_audio) = 'object'::text)),
     CONSTRAINT track_publication_actual_metadata_object_check CHECK ((jsonb_typeof(actual_metadata) = 'object'::text)),
@@ -6212,6 +6251,9 @@ CREATE UNIQUE INDEX publication_install_endpoint_unique ON public.publication_in
 -- Name: publication_lyrics_lookup_operation_id_key; Type: INDEX; Schema: public; Owner: -
 --
 
+CREATE UNIQUE INDEX publication_lyrics_lookup_metadata_position ON public.publication_lyrics_lookup (position_id)
+    WHERE metadata_intent IS NOT NULL;
+
 CREATE UNIQUE INDEX publication_lyrics_lookup_operation_id_key ON public.publication_lyrics_lookup USING btree (operation_id);
 
 
@@ -8283,24 +8325,147 @@ CREATE INDEX catalog_search_schedule_delivery ON public.catalog_search_schedule 
 CREATE INDEX catalog_search_schedule_run ON public.catalog_search_schedule (run_id)
     WHERE run_id IS NOT NULL;
 
--- A saved edition always names a real binding of this album. A position
--- inherits the album unless the owner explicitly chooses another edition.
-ALTER TABLE public.provider_local_release
-    ADD UNIQUE (local_release_id, provider_id, provider_release_id);
-
+-- A decision owns its snapshot independently of subsequent catalog edits.
 CREATE TABLE public.metadata_edition (
-    release_id uuid NOT NULL,
+    release_id uuid NOT NULL REFERENCES public.local_release(id) ON DELETE CASCADE,
     position_id uuid,
     provider_id uuid NOT NULL,
     provider_release_id uuid NOT NULL,
     pinned boolean NOT NULL,
     admitted boolean NOT NULL,
+    decision_id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     CHECK (position_id IS NULL OR (pinned AND NOT admitted)),
     UNIQUE NULLS NOT DISTINCT (release_id, position_id),
+    UNIQUE (decision_id, release_id, provider_id, provider_release_id),
+    position_scoped boolean GENERATED ALWAYS AS (position_id IS NOT NULL) STORED,
+    UNIQUE (decision_id, position_scoped),
+    UNIQUE (decision_id, position_id),
     FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE CASCADE,
-    FOREIGN KEY (release_id, provider_id, provider_release_id)
-        REFERENCES public.provider_local_release(local_release_id, provider_id, provider_release_id)
-        ON UPDATE CASCADE ON DELETE CASCADE
+    FOREIGN KEY (provider_id, provider_release_id) REFERENCES public.provider_release(provider_id, id)
+);
+CREATE INDEX metadata_edition_source ON public.metadata_edition(provider_id, provider_release_id);
+
+CREATE TABLE public.metadata_edition_track (
+    decision_id uuid NOT NULL,
+    release_id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    provider_release_id uuid NOT NULL,
+    position_id uuid NOT NULL,
+    provider_track_id uuid NOT NULL,
+    scope_position_id uuid,
+    position_scoped boolean GENERATED ALWAYS AS (scope_position_id IS NOT NULL) STORED,
+    CHECK (scope_position_id IS NULL OR scope_position_id=position_id),
+    FOREIGN KEY (decision_id, position_scoped)
+        REFERENCES public.metadata_edition(decision_id, position_scoped) ON DELETE CASCADE,
+    FOREIGN KEY (decision_id, scope_position_id)
+        REFERENCES public.metadata_edition(decision_id, position_id) ON DELETE CASCADE,
+    PRIMARY KEY (decision_id, position_id),
+    UNIQUE (decision_id, provider_track_id),
+    FOREIGN KEY (decision_id, release_id, provider_id, provider_release_id)
+        REFERENCES public.metadata_edition(decision_id, release_id, provider_id, provider_release_id) ON DELETE CASCADE,
+    FOREIGN KEY (position_id, release_id) REFERENCES public.release_track(id, release_id) ON DELETE CASCADE,
+    FOREIGN KEY (provider_id, provider_track_id, provider_release_id)
+        REFERENCES public.provider_release_track(provider_id, id, release_id)
+);
+CREATE INDEX metadata_edition_track_source ON public.metadata_edition_track(provider_id, provider_track_id);
+CREATE INDEX metadata_edition_track_position ON public.metadata_edition_track(position_id);
+-- Album gaps have no row. A position pin must always have its own pair.
+ALTER TABLE public.metadata_edition ADD FOREIGN KEY (decision_id, position_id)
+    REFERENCES public.metadata_edition_track(decision_id, position_id) DEFERRABLE INITIALLY DEFERRED;
+
+-- A missing pair is never evidence of freshness. Only a position created
+-- after this decision may await its first binding, at most until admission.
+CREATE TABLE public.metadata_edition_fresh (
+    position_id uuid PRIMARY KEY REFERENCES public.release_track(id) ON DELETE CASCADE,
+    decision_id uuid NOT NULL REFERENCES public.metadata_edition(decision_id) ON DELETE CASCADE
+);
+CREATE INDEX metadata_edition_fresh_decision ON public.metadata_edition_fresh(decision_id);
+
+CREATE VIEW public.bound_metadata_pair AS
+    SELECT r.release_id, r.id AS position_id, b.provider_id, b.provider_release_id, t.provider_track_id
+    FROM public.release_track r
+    JOIN public.provider_local_release b ON b.local_release_id=r.release_id
+    JOIN public.provider_local_track t ON t.local_track_id=r.track_id AND t.provider_id=b.provider_id
+        AND t.binding_release_id=b.provider_release_id;
+
+-- Serialize absent edges as well as existing ones. A conflicting write also
+-- invalidates a stale REPEATABLE READ snapshot without changing catalog xmin.
+CREATE TABLE public.metadata_edition_fence (
+    album uuid UNIQUE REFERENCES public.local_release(id) ON DELETE CASCADE,
+    track uuid UNIQUE REFERENCES public.local_track(id) ON DELETE CASCADE,
+    edition uuid UNIQUE REFERENCES public.provider_release(id) ON DELETE CASCADE,
+    -- FIRST inserts and deletes this key in one transaction. Arbitration
+    -- must not acquire an album FK lock before the binding CAS.
+    first_album uuid UNIQUE,
+    CHECK (num_nonnulls(album, track, edition, first_album)=1)
+);
+
+-- Refreshed under the edition fence from accepted decisions and their
+-- live release and position owners. Multiple pins on one album agree.
+CREATE TABLE public.metadata_edition_claim (
+    edition uuid NOT NULL,
+    album uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    decision_id uuid NOT NULL,
+    CONSTRAINT metadata_edition_owner PRIMARY KEY (edition),
+    FOREIGN KEY (decision_id, album, provider_id, edition)
+        REFERENCES public.metadata_edition(decision_id, release_id, provider_id, provider_release_id) ON DELETE CASCADE
+);
+
+-- A decision follows the outgoing CURRENT, independently of queue churn.
+CREATE TABLE public.metadata_source_guard (
+    position_id uuid PRIMARY KEY REFERENCES public.track_publication(position_id) ON DELETE CASCADE,
+    output_epoch uuid NOT NULL,
+    generation uuid NOT NULL,
+    scope text NOT NULL CHECK (scope IN ('local_album_review', 'musicbrainz_metadata')),
+    request_id uuid NOT NULL,
+    provider_id uuid NOT NULL,
+    edition_id uuid NOT NULL,
+    provider_track_id uuid NOT NULL,
+    CHECK ('00000000-0000-0000-0000-000000000000'::uuid NOT IN (provider_id, edition_id, provider_track_id)),
+    plan_digest text NOT NULL CHECK (plan_digest ~ '^[0-9a-f]{64}$'),
+    lyrics jsonb NOT NULL CHECK (jsonb_typeof(lyrics)='object'
+        AND COALESCE(lyrics->>'source','') IN ('none','lrclib')
+        AND COALESCE(lyrics->>'input_digest','') ~ '^[0-9a-f]{64}$'),
+    target_path text NOT NULL CHECK (target_path <> '')
+);
+
+CREATE TABLE public.metadata_source_receipt (
+    request_id uuid PRIMARY KEY,
+    release_id uuid NOT NULL,
+    intent_digest text NOT NULL CHECK (intent_digest ~ '^[0-9a-f]{64}$'),
+    token text NOT NULL CHECK (token ~ '^[0-9a-f]{64}$'),
+    result jsonb NOT NULL CHECK (jsonb_typeof(result) = 'object')
+);
+
+-- Retain the answer across later edits, album deletion and output resets.
+-- Replay survives removal of a release, source or registry card. Keep the
+-- internal registry IDs separately from the public IDs (MBIDs for MusicBrainz).
+CREATE TABLE public.recording_identity_receipt (
+    request_id uuid PRIMARY KEY,
+    intent_digest text NOT NULL CHECK (intent_digest ~ '^[0-9a-f]{64}$'),
+    token text NOT NULL CHECK (token ~ '^[0-9a-f]{64}$'),
+    release_id uuid NOT NULL,
+    recording_id uuid NOT NULL,
+    provider text NOT NULL CHECK (provider IN ('local', 'musicbrainz')),
+    provider_id uuid NOT NULL,
+    current_id uuid NOT NULL,
+    target_id uuid NOT NULL CHECK (target_id <> current_id),
+    old_provider_entity_id uuid NOT NULL,
+    target_provider_entity_id uuid NOT NULL CHECK (target_provider_entity_id <> old_provider_entity_id),
+    affected_releases integer NOT NULL CHECK (affected_releases > 0),
+    affected_positions integer NOT NULL CHECK (affected_positions >= affected_releases)
+);
+
+CREATE INDEX recording_identity_retired ON public.recording_identity_receipt (provider_id, old_provider_entity_id);
+
+CREATE TABLE public.catalog_match_receipt (
+    request_id uuid PRIMARY KEY,
+    release_id uuid NOT NULL,
+    intent_digest text NOT NULL CHECK (intent_digest ~ '^[0-9a-f]{64}$'),
+    token text NOT NULL CHECK (token ~ '^[0-9a-f]{64}$'),
+    changed integer NOT NULL CHECK (changed >= 0),
+    new_manual integer NOT NULL CHECK (new_manual >= 0)
 );
 
 CREATE TABLE public.catalog_priority_receipt (

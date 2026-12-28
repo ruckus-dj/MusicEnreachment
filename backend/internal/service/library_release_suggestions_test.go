@@ -37,15 +37,37 @@ func TestRematchSuggestions(t *testing.T) {
 			t.Fatalf("%s: got %v, want %v", step, got, want)
 		}
 	}
+	// Catalog match retains scores for explicit corrections, including pairs
+	// that the assignment cannot suggest automatically.
+	catalogScores := func(wantScore, wantSuggestion bool) {
+		t.Helper()
+		for _, provider := range []string{"local", "musicbrainz"} {
+			scores, err := scoreCatalogMatch(t.Context(), provider, *album)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for id := range album.Positions {
+				i := slices.IndexFunc(scores, func(s persistence.CatalogMatchScore) bool {
+					return s.PositionID == id && s.ProviderTrackID == track
+				})
+				if i < 0 || (scores[i].Score == album.Threshold) != wantScore || scores[i].Suggested != wantSuggestion {
+					t.Fatalf("%s position %s at threshold %g: %+v", provider, id, album.Threshold, scores)
+				}
+			}
+		}
+	}
 	expect("exact threshold without album cutoff", pair)
+	catalogScores(true, true)
 	album.Captures[0].AcoustIDScores = map[string]float64{row.Tracks[1].RecordingProviderKey: 0}
 	expect("another recording has no weight", pair)
 	album.Captures[0].AcoustIDScores[row.Tracks[0].RecordingProviderKey] = 0
 	expect("zero on this pair has weight")
+	catalogScores(false, false)
 	album.Captures[0].AcoustIDScores[row.Tracks[0].RecordingProviderKey] = 1
 	expect("fresh acoustic evidence", pair)
 	album.Positions[other] = file
 	expect("duplicate file")
+	catalogScores(true, false)
 	delete(album.Positions, other)
 	candidate.Positions = append(candidate.Positions, persistence.LibraryReleaseRematchPosition{PositionID: other, CompatibleTargetTrackID: &track})
 	expect("duplicate target")

@@ -167,6 +167,9 @@ func (service *LibraryPublications) PreparePublicationLyricsDelivery(ctx context
 	if lookup == nil {
 		return nil
 	}
+	if lookup.MetadataIntent != nil {
+		return service.prepareMetadataLyrics(ctx, lookup, jobID, riverAttempt)
+	}
 	metadata, sourceTags, err := service.currentPublicationLyricsPreviewInput(ctx, lookup)
 	if errors.Is(err, persistence.ErrPublicationAdmissionConflict) || errors.Is(err, persistence.ErrPublicationPositionNotFound) {
 		return service.FailPublicationLyrics(ctx, operationID, jobID, riverAttempt, "lyrics_input_changed", deliverydiagnostic.Facts{})

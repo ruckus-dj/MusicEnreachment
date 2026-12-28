@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/uptrace/bun"
 )
 
@@ -46,7 +47,8 @@ func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublication
 	cover := input.ManualCover != nil || audio != nil && input.AudioUpgrade == nil
 	lyrics := input.checkProviderLyrics() || input.InitialLyrics != nil || input.ManualLyrics != nil || input.AutomaticLyricsRetry != nil || input.SourceRepublish != nil
 	var witness string
-	err := tx.NewRaw(`SELECT jsonb_build_array(
+	var release uuid.UUID
+	err := tx.NewRaw(`SELECT p.release_id,jsonb_build_array(
 		p.release_id,p.track_id,
 		CASE WHEN ? THEN p.metadata_revision END,
 		CASE WHEN ? THEN (SELECT selected_generation FROM release_publication_cover WHERE release_id=p.release_id) END,
@@ -67,9 +69,15 @@ func readInstallInputs(ctx context.Context, tx bun.Tx, attempt *TrackPublication
 			WHERE h.operation_id=?
 		) END
 	)::text FROM release_track p WHERE p.id=?`,
-		lyrics, cover, audio != nil, audio != nil, attempt.OperationID, attempt.PositionID).Scan(ctx, &witness)
+		lyrics, cover, audio != nil, audio != nil, attempt.OperationID, attempt.PositionID).Scan(ctx, &release, &witness)
 	if err != nil {
 		return "", fmt.Errorf("read publication installation inputs: %w", err)
+	}
+	if source := input.metadataSource(); source != (PublicationMetadataSource{}) || input.SourceRepublish != nil ||
+		attempt.CurrentFirstScope != nil || audio != nil && audio.MatchingRecheckID != nil {
+		if err := source.checkSelection(ctx, tx, release, attempt.PositionID); err != nil {
+			return "", err
+		}
 	}
 	return witness, nil
 }

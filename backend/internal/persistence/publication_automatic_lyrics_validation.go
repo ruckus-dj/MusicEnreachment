@@ -29,6 +29,13 @@ func validateAutomaticLyricsRetryCurrentAuthority(ctx context.Context, tx bun.Tx
 	if input.checkProviderLyrics() && !current.acceptsProviderLyrics(attempt.PreparedLyrics, input.ProviderTags.Current) {
 		return false, nil
 	}
+	approved, err := approvedMetadataLyrics(ctx, tx, attempt, input, current)
+	if errors.Is(err, ErrPublicationAssetPreparationConflict) {
+		return false, nil
+	}
+	if err != nil || approved != nil && (attempt.PreparedLyrics == nil || *approved != *attempt.PreparedLyrics) {
+		return false, err
+	}
 	if retry := input.AutomaticLyricsRetry; retry != nil && (!retry.matchesLookup(attempt.PreparedLyrics, current) || retry.unchanged(attempt.PreparedLyrics)) {
 		return false, nil
 	}

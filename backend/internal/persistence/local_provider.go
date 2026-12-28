@@ -74,12 +74,12 @@ type LocalProviderList struct {
 }
 
 type LocalProviderRepository struct {
-	db       *bun.DB
+	db       bun.IDB
 	editable catalogdb.EditableCatalog
 	readers  map[string]catalogdb.RecordingReader
 }
 
-func NewLocalProviderRepository(db *bun.DB, editable catalogdb.EditableCatalog, external ...catalogdb.RecordingReader) *LocalProviderRepository {
+func NewLocalProviderRepository(db bun.IDB, editable catalogdb.EditableCatalog, external ...catalogdb.RecordingReader) *LocalProviderRepository {
 	readers := map[string]catalogdb.RecordingReader{editable.Code(): editable}
 	for _, reader := range external {
 		code := reader.Code()

@@ -188,6 +188,7 @@ func admitMatchingRecheckMoveTx(
 		}
 	}
 	claims := append([]PublicationNamespaceClaim(nil), contextSnapshot.NamespaceClaims...)
+	source := contextSnapshot.metadataSource()
 	request, err := prepare(ctx, MatchingRecheckMoveSnapshot{
 		Context: contextSnapshot, Settings: options, Installations: installations, Predecessor: previous, PredecessorClaim: claim,
 		SourceAssociationID: associationID, MediaVariantID: move.source.MediaVariantID, LocationID: move.source.SourceLocationID,
@@ -245,6 +246,7 @@ func admitMatchingRecheckMoveTx(
 		return err
 	}
 	input.Audio.MatchingRecheckID = &recheckID
+	input.MetadataSource = source
 	request.FrozenInputs, err = json.Marshal(input)
 	if err != nil {
 		return fmt.Errorf("encode matching move frozen inputs: %w", err)
@@ -269,7 +271,10 @@ func admitMatchingRecheckMoveTx(
 	if err := recordScanPipelineRecheckPublication(ctx, tx, recheckID, operationID); err != nil {
 		return err
 	}
-	if err := admitMetadataEdition(ctx, tx, releaseID, move.destination, contextSnapshot.MetadataReleaseID); err != nil {
+	if err := admitMetadataEdition(ctx, tx, releaseID, move.destination, source.EditionID, source.ProviderTrackID); err != nil {
+		return err
+	}
+	if err := source.checkSelection(ctx, tx, releaseID, move.destination); err != nil {
 		return err
 	}
 	// The selection and manual fields may have changed between the two
@@ -345,7 +350,7 @@ func validateFreshMatchingRecheckMove(ctx context.Context, tx bun.Tx, attempt *T
 		return err
 	}
 	if !matchingRecheckMoveContract(attempt, frozen, member) || !matchingRecheckMoveContract(attempt, input, member) ||
-		input.Format != frozen.Format ||
+		input.Format != frozen.Format || input.MetadataSource != frozen.MetadataSource ||
 		!sameJSONValue(mustPublicationJSON(input.Audio), mustPublicationJSON(frozen.Audio)) ||
 		!sameJSONValue(mustPublicationJSON(input.DesiredTags), mustPublicationJSON(frozen.DesiredTags)) ||
 		(input.InitialLyrics == nil) != (frozen.InitialLyrics == nil) {

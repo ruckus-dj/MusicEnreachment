@@ -125,6 +125,7 @@ type SetupManagerRepository struct {
 	publicationScorer PublicationMatchingScorer
 	localAlbumScorer  PublicationLayoutMatchingScorer
 	secondaryScorer   PublishedChangeScorer
+	metadataPlanner   MetadataSourcePlanner
 }
 
 const existingSourceAnalysisArtifactCleanupOperationKind = SourceAnalysisArtifactCleanupOperationKind
@@ -296,6 +297,11 @@ func (repository *SetupManagerRepository) createOperationAndEnqueueTx(ctx contex
 	if operation != nil && operation.MusicBrainzReleaseBinding != nil {
 		if err := repository.ValidateMusicBrainzReleaseBindingTx(ctx, tx, *operation.MusicBrainzReleaseBinding); err != nil {
 			return fmt.Errorf("enqueue MusicBrainz release refresh: %w", err)
+		}
+	}
+	if independentReleaseAcquisition(operation) {
+		if err := lockMusicBrainzAcquisition(ctx, tx, operation); err != nil {
+			return err
 		}
 	}
 	result, err := client.InsertTx(ctx, tx.Tx, args, options)
@@ -853,11 +859,16 @@ func (repository *SetupManagerRepository) GetOperationForUpdate(ctx context.Cont
 // ClaimProviderOperationDelivery allows one active provider execution per
 // durable attempt. The short fixed lease lets River redelivery recover after a
 // process crash without introducing a provider-cache freshness policy.
+// Catalog match redelivery must finish its committed response on the old
+// epoch, including when the ACK races the worker's initial operation read.
 func (repository *SetupManagerRepository) ClaimProviderOperationDelivery(ctx context.Context, id uuid.UUID, attempt int, riverJobID int64) (int64, bool, error) {
 	var epoch int64
 	err := repository.db.NewRaw(operationWriteReturningSQL(`UPDATE operation SET provider_delivery_claimed_at = now(), provider_execution_epoch = provider_execution_epoch + 1, updated_at = now()
 		WHERE id = ? AND kind IN ('provider_release_lookup', 'provider_recording_lookup', 'provider_release_search', 'provider_recording_search', 'provider_artist_search', 'provider_artist_lookup', 'provider_artist_release_browse', 'provider_acoustid_lookup', 'matching_apply_v1')
 		AND state IN ('queued', 'running') AND attempt = ? AND river_job_id = ?
+		AND NOT (kind='provider_release_lookup' AND provider_result_kind IS NOT DISTINCT FROM 'response'
+			AND provider_result_epoch IS NOT DISTINCT FROM provider_execution_epoch
+			AND (input_snapshot->>'catalog_match_refresh' IS NOT NULL OR input_snapshot->>'catalog_match_release_id' IS NOT NULL))
 		AND (provider_delivery_claimed_at IS NULL OR provider_delivery_claimed_at < now() - interval '5 minutes')`, "provider_execution_epoch, id", "provider_execution_epoch"), id, attempt, riverJobID).Scan(ctx, &epoch)
 	if err == sql.ErrNoRows {
 		return 0, false, nil
@@ -1068,6 +1079,13 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			Column("state", "stage", "bytes_completed", "bytes_total", "safe_error", "attempt", "started_at", "finished_at", "updated_at")
 		if ordinary {
 			returned := new(Operation)
+			if operation.Stage == CatalogMatchRefreshRequiredStage {
+				// A refused lookup has no accepted response in this execution.
+				// Do not label another delivery's result as a rollback.
+				update = update.Where(`state='running' AND kind='provider_release_lookup'
+					AND NOT provider_explicit_refresh AND input_snapshot->>'catalog_match_release_id' IS NOT NULL
+					AND provider_result_epoch IS DISTINCT FROM provider_execution_epoch`)
+			}
 			err := scanOperationUpdate(ctx, tx, update.Where("id = ? AND kind = ? AND NOT mandatory_artist_search", observed.ID, observed.Kind).
 				Where("attempt = ? AND river_job_id = ? AND provider_execution_epoch = ?", attempt, riverJobID, epoch).
 				Where("state = ? AND stage = ? AND started_at IS NOT DISTINCT FROM ?", observed.State, observed.Stage, observed.StartedAt).
@@ -1106,7 +1124,7 @@ func (repository *SetupManagerRepository) transitionProviderOperationForDelivery
 			}
 		}
 		if operation.State == "succeeded" || operation.State == "failed" {
-			if operation.State == "succeeded" && operation.Kind == "provider_release_lookup" {
+			if operation.State == "succeeded" && operation.Kind == "provider_release_lookup" && operation.Stage != CatalogMatchRefreshRequiredStage {
 				if err := sealManualProviderLookup(ctx, tx, operation); err != nil {
 					return err
 				}
@@ -1223,7 +1241,8 @@ func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client R
 				)`
 		args = append(args, operation.ProviderSourceID, operation.ProviderConfigurationIdentity, operation.ProviderCacheKey, operation.ProviderCacheKey)
 	}
-	if operation.State == "succeeded" && (operation.Kind == "provider_recording_lookup" || operation.Kind == "provider_release_lookup") {
+	if operation.State == "succeeded" && operation.Stage != CatalogMatchRefreshRequiredStage &&
+		(operation.Kind == "provider_recording_lookup" || operation.Kind == "provider_release_lookup") {
 		// An unrelated lookup can repair a selected card after acquisition.
 		// Match its logical identity against the selected current layout, not
 		// a recording ID or projection revision saved when computation parked.
@@ -1675,12 +1694,11 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		} else if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("retry operation: lock output admission gate: %w", err)
 		}
-		if IsMusicBrainzTTLOperation(captured) {
+		if IsMusicBrainzTTLOperation(captured) || independentReleaseAcquisition(captured) {
 			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 				return fmt.Errorf("retry MusicBrainz TTL: lock configuration: %w", err)
 			}
-			key := fmt.Sprintf("%s:%s:%s:%s", captured.Kind, *captured.ProviderSourceID, *captured.ProviderConfigurationIdentity, *captured.ProviderCacheKey)
-			if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", key); err != nil {
+			if err := lockMusicBrainzAcquisition(ctx, tx, captured); err != nil {
 				return fmt.Errorf("retry MusicBrainz TTL: lock key: %w", err)
 			}
 		}
@@ -1732,8 +1750,19 @@ func (repository *SetupManagerRepository) RetryOperationAndEnqueue(ctx context.C
 		if locked.MandatoryArtistSearch {
 			return ErrMandatoryArtistSearchParentRetry
 		}
+		if locked.Kind == "provider_release_lookup" && locked.ProviderExplicitRefresh {
+			var input catalogRefreshInput
+			if json.Unmarshal(locked.InputSnapshot, &input) == nil && input.Refresh != nil {
+				return ErrCatalogMatchStale
+			}
+		}
 		if locked.State != "failed" {
 			return fmt.Errorf("only failed operations can be retried")
+		}
+		if independentReleaseAcquisition(captured) && (!independentReleaseAcquisition(locked) ||
+			*locked.ProviderSourceID != *captured.ProviderSourceID || *locked.ProviderCacheKey != *captured.ProviderCacheKey ||
+			*locked.ProviderConfigurationIdentity != *captured.ProviderConfigurationIdentity) {
+			return errors.New("retry MusicBrainz release: operation target changed")
 		}
 		if IsMusicBrainzTTLOperation(captured) {
 			if !IsMusicBrainzTTLOperation(locked) || *locked.ProviderSourceID != *captured.ProviderSourceID ||

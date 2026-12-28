@@ -31,7 +31,7 @@ func hasLocalReviewScope(ctx context.Context, tx bun.Tx, positionID, epoch uuid.
 func LocalReviewTagInput(first *LibraryFirstPublicationContext, template string) (PublicationProviderTagInput, map[string][]string, error) {
 	var input PublicationProviderTagInput
 	if first == nil || first.Library == nil || first.Library.Current == nil || first.MetadataEdition != "local" ||
-		first.MetadataReleaseID == uuid.Nil || first.FirstPositionTitle == nil || len(first.Blockers) != 0 ||
+		first.MetadataReleaseID == uuid.Nil || first.MetadataTrackID == uuid.Nil || first.FirstPositionTitle == nil || len(first.Blockers) != 0 ||
 		first.providerFacts == nil || first.providerFacts.TrackNumber == nil {
 		return input, nil, ErrLocalOutputUnconfirmed
 	}
@@ -59,13 +59,21 @@ func LocalReviewTagInput(first *LibraryFirstPublicationContext, template string)
 	if current.SourceAuthority != nil {
 		revision = current.SourceAuthority.Revision
 	}
-	data, err := json.Marshal([]any{first.MetadataReleaseID, first.Metadata.Release.Revision, first.Metadata.Position.Revision,
+	facts := first.providerFacts
+	var pair CatalogMatchRecording
+	if facts.PairRecording != nil {
+		pair = *facts.PairRecording
+	}
+	data, err := json.Marshal([]any{first.MetadataProviderID, first.MetadataReleaseID, first.MetadataTrackID,
+		facts.LocalRecordingID, facts.BoundRecordingID, facts.RecordingBound, pair.Namespace, pair.ID,
+		first.Metadata.Release.Revision, first.Metadata.Position.Revision,
 		first.Metadata.Track.Revision, first.Metadata.Recording.Revision, first.ArtistMetadataRevisions, first.GenreArtistDigest,
 		revision, template, tokens, desired, projection.Notices})
 	if err != nil {
 		return input, nil, err
 	}
 	digest := sha256.Sum256(data)
+	input.MetadataSource = first.metadataSource()
 	input.AuthorityRevision = hex.EncodeToString(digest[:])
 	input.Refresh = &PublicationProviderTagRefresh{LocalEditionID: first.MetadataReleaseID, PathTemplate: template, AfterPathTokens: tokens, TargetRelativePath: strings.Join(components, "/")}
 	input.Patch = patch

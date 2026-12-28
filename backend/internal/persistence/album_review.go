@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -51,21 +52,38 @@ func recordAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, reas
 	return err
 }
 
+// Hash pending work even for positions without CURRENT.
+const metadataWorkVersionSQL = `encode(sha256(convert_to(jsonb_build_array(
+	(SELECT jsonb_agg(g ORDER BY g.position_id) FROM metadata_source_guard g
+		JOIN release_track r ON r.id=g.position_id WHERE r.release_id=owner.id),
+	(SELECT jsonb_agg(d ORDER BY d.position_id,d.output_epoch,d.scope) FROM publication_reconciliation_dirty_scope d
+		JOIN release_track r ON r.id=d.position_id WHERE r.release_id=owner.id),
+	(SELECT jsonb_agg(q ORDER BY q.position_id,q.output_epoch) FROM publication_reconciliation_request q
+		JOIN release_track r ON r.id=q.position_id WHERE r.release_id=owner.id),
+	(SELECT jsonb_agg(t ORDER BY t.position_id,t.operation_id) FROM track_publication_attempt t
+		JOIN release_track r ON r.id=t.position_id WHERE r.release_id=owner.id),
+	(SELECT jsonb_agg(i ORDER BY i.position_id,i.token) FROM publication_prepared_install_permit i
+		JOIN release_track r ON r.id=i.position_id WHERE r.release_id=owner.id)
+	)::text,'UTF8')),'hex')`
+
 // The review screen and catalog preview share the same CURRENT snapshot.
 const albumSnapshotTokenSQL = `encode(sha256(convert_to(jsonb_build_array(a.matching_review,a.metadata_revision,
+			(SELECT jsonb_agg(to_jsonb(policy) ORDER BY policy.code) FROM (` + catalogPoliciesSQL + `) policy),
 			CASE WHEN a.matching_review#>>'{proposal,decision_key}' IS NOT NULL THEN
-				jsonb_build_array((SELECT jsonb_agg(to_jsonb(policy) ORDER BY policy.code) FROM (` + catalogPoliciesSQL + `) policy),
-					(SELECT setting_value FROM app_setting WHERE setting_name='` + appsettings.MatchingPairThresholdKey + `'),
+				jsonb_build_array((SELECT setting_value FROM app_setting WHERE setting_name='` + appsettings.MatchingPairThresholdKey + `'),
 					jsonb_agg(p.source_probe_result_id ORDER BY p.position_id)) END,
-			jsonb_agg(jsonb_build_array(p.position_id,p.generation,p.source_sha256,r.track_id,r.medium,r.position,auth.revision,
+			jsonb_agg(jsonb_build_array(p.position_id,p.generation,p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id,
+				p.source_sha256,r.track_id,r.medium,r.position,auth.revision,
 				r.metadata_revision,track.metadata_revision,r.recording_id,recording.metadata_revision)
 				ORDER BY p.position_id),
-			(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=a.id),
+			(SELECT ` + metadataGraphVersionSQL + ` FROM local_release owner WHERE owner.id=a.id),
+			(SELECT ` + metadataWorkVersionSQL + ` FROM local_release owner WHERE owner.id=a.id),
 			(SELECT jsonb_agg(jsonb_build_array(b.provider_release_id,pt.id,t.local_track_id,pt.present,
 					pt.medium,pt.position,pt.recording_id,CASE WHEN b.provider_id=? THEN jsonb_build_array(
 						pr.title,pr.metadata,pt.metadata,rec.title,rec.metadata) END,s.id,st.present,st.medium,st.position,st.recording_id,entity.content_revision)
 					ORDER BY b.provider_release_id,pt.id,s.id)
 				FROM (SELECT provider_id,provider_release_id FROM provider_local_release WHERE local_release_id=a.id
+					UNION SELECT provider_id,provider_release_id FROM metadata_edition WHERE release_id=a.id
 					UNION SELECT provider_id,id FROM provider_release
 						WHERE id=(a.matching_review->'proposal'->>'provider_release_id')::uuid) b
 				JOIN provider_release pr ON pr.id=b.provider_release_id
@@ -87,23 +105,37 @@ const albumSnapshotFromSQL = `
 		LEFT JOIN position_source_authority auth ON auth.position_id=r.id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch`
 
-// A position pin outranks the album. Count distinct live targets so two
-// CURRENT positions cannot collapse onto one provider track.
-const albumCoverageSQL = `SELECT count(*) AS total,count(DISTINCT t.provider_track_id) AS covered,count(e.position_id) AS pinned_positions
-	FROM release_track r JOIN track_publication p ON p.position_id=r.id
-	JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+// Compare every position, including hidden pairs. Coverage and file work
+// concern CURRENT only. A pin contributes its saved track, never a live edge.
+const albumCoverageSQL = `WITH pairs AS (
+	SELECT r.id,p.position_id IS NOT NULL AS published,e.position_id IS NOT NULL AS pinned,
+		m.provider_track_id IS DISTINCT FROM b.provider_track_id AS changed,
+		b.provider_track_id AS candidate_track,
+		CASE WHEN e.position_id IS NULL THEN b.provider_track_id ELSE pin.provider_track_id END AS provider_track_id,
+		COALESCE(e.provider_release_id,target.edition) AS edition
+	FROM (VALUES (?::uuid,?::uuid)) target(edition,album)
+	JOIN release_track r ON r.release_id=target.album
+	JOIN publication_namespace_state n ON n.singleton
+	LEFT JOIN track_publication p ON p.position_id=r.id AND p.epoch=n.output_epoch
 	LEFT JOIN metadata_edition e ON e.release_id=r.release_id AND e.position_id=r.id AND e.pinned
-	LEFT JOIN provider_local_track t ON t.local_track_id=r.track_id
-		AND t.binding_release_id=COALESCE(e.provider_release_id,?::uuid)
-		AND EXISTS (SELECT 1 FROM provider c WHERE c.id=t.provider_id AND (
-			(c.code='local' AND EXISTS (SELECT 1 FROM provider_release_track pt WHERE pt.id=t.provider_track_id
-				AND pt.release_id=t.binding_release_id AND pt.present))
-			OR (c.code='musicbrainz' AND EXISTS (SELECT 1 FROM provider_source_release_track pt
-				JOIN provider_source s ON s.id=pt.provider_source_id
+	LEFT JOIN metadata_edition_track pin ON pin.decision_id=e.decision_id AND pin.position_id=r.id
+	LEFT JOIN metadata_edition saved ON saved.release_id=r.release_id AND saved.position_id IS NULL
+	LEFT JOIN metadata_edition_track m ON m.decision_id=saved.decision_id AND m.position_id=r.id
+	LEFT JOIN bound_metadata_pair b ON b.position_id=r.id AND b.provider_release_id=target.edition
+)
+SELECT count(*) FILTER (WHERE published) AS total,
+	count(*) FILTER (WHERE published AND pinned) AS pinned_positions,
+	COALESCE(bool_or(changed),false) AS map_changed,
+	count(candidate_track)<>count(DISTINCT candidate_track) AS duplicate_track,
+	jsonb_agg(id ORDER BY id) FILTER (WHERE published AND NOT pinned AND NOT changed) AS unchanged,
+	count(DISTINCT provider_track_id) FILTER (WHERE published AND EXISTS (
+		SELECT FROM provider_release_track pt JOIN provider c ON c.id=pt.provider_id
+		WHERE pt.id=pairs.provider_track_id AND pt.release_id=pairs.edition AND (
+			(c.code='local' AND pt.present) OR (c.code='musicbrainz' AND EXISTS (
+				SELECT FROM provider_source_release_track st JOIN provider_source s ON s.id=st.provider_source_id
 				JOIN app_setting cfg ON cfg.setting_name='musicbrainz_config_identity' AND cfg.setting_value=s.configuration_identity
-				WHERE pt.track_id=t.provider_track_id AND pt.release_id=t.binding_release_id AND pt.present))
-		))
-	WHERE r.release_id=?`
+				WHERE st.track_id=pt.id AND st.release_id=pt.release_id AND st.present)))
+	)) AS covered FROM pairs`
 
 func readAlbumReview(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) (*AlbumReview, error) {
 	var review AlbumReview
@@ -188,6 +220,7 @@ func addLocalAlbumCards(ctx context.Context, tx bun.Tx, source catalogdb.Source,
 	var cards []MatchingProjectionEntity
 	err := tx.NewRaw(`WITH editions AS (
 		SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?) AND provider_id=?
+		UNION SELECT provider_release_id FROM metadata_edition WHERE release_id IN (?) AND provider_id=?
 	), tracks AS (
 		SELECT r.provider_id,r.provider_key,r.metadata FROM provider_release_track t
 		JOIN provider_recording r ON r.id=t.recording_id
@@ -203,7 +236,7 @@ func addLocalAlbumCards(ctx context.Context, tx bun.Tx, source catalogdb.Source,
 		WHERE a.provider_id=? AND a.id IN (SELECT artist_id FROM credits)
 	UNION ALL SELECT 'recording',t.provider_key,e.fields FROM (SELECT DISTINCT provider_key FROM tracks WHERE provider_id=?) t
 		LEFT JOIN provider_source_entity e ON e.provider_source_id=? AND e.entity_kind='recording' AND e.provider_key=t.provider_key`,
-		bun.List(albums), localProviderID, localProviderID, localProviderID, localProviderID,
+		bun.List(albums), localProviderID, bun.List(albums), localProviderID, localProviderID, localProviderID, localProviderID,
 		source.ProviderID, source.ProviderID, source.ID).Scan(ctx, &cards)
 	if err != nil {
 		return err
@@ -225,8 +258,9 @@ func readAlbumCardKeys(ctx context.Context, tx bun.Tx, source catalogdb.Source, 
 	var keys []string
 	if err := tx.NewRaw(`SELECT pr.provider_key FROM provider_release pr WHERE pr.provider_id=? AND pr.id IN (
 		SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?)
+		UNION SELECT provider_release_id FROM metadata_edition WHERE release_id IN (?)
 		UNION SELECT (matching_review->'proposal'->>'provider_release_id')::uuid FROM local_release WHERE id IN (?)
-	) ORDER BY pr.provider_key`, source.ProviderID, bun.List(albums), bun.List(albums)).Scan(ctx, &keys); err != nil {
+	) ORDER BY pr.provider_key`, source.ProviderID, bun.List(albums), bun.List(albums), bun.List(albums)).Scan(ctx, &keys); err != nil {
 		return albumCardKeys{}, err
 	}
 	artists, recordings := map[string]bool{}, map[string]bool{}
@@ -263,11 +297,10 @@ func readAlbumCardKeys(ctx context.Context, tx bun.Tx, source catalogdb.Source, 
 	return albumCardKeys{releases: keys, artists: mapKeys(artists), recordings: mapKeys(recordings)}, nil
 }
 
-// Acquire the pin's foreign key locks before local_release, in the same
-// order as an automatic move of the album bindings.
+// Lock live album candidates before the local owner, as in bulk selection.
 func lockAlbumEditionBindings(ctx context.Context, tx bun.Tx, releaseID uuid.UUID) error {
 	_, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
-		WHERE local_release_id=? ORDER BY provider_release_id,provider_id FOR KEY SHARE`, releaseID)
+		WHERE local_release_id=? ORDER BY provider_release_id,provider_id FOR UPDATE`, releaseID)
 	return err
 }
 
@@ -278,15 +311,13 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if edition != uuid.Nil {
-			if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
-				return err
-			}
+		if err := lockAlbumEditionBindings(ctx, tx, releaseID); err != nil {
+			return err
 		}
 		receipt := token + ":" + edition.String()
 		var active, replay bool
 		if err := tx.NewRaw(`SELECT matching_review IS NOT NULL,(`+albumReceiptSQL+`)->>'last' IS NOT DISTINCT FROM ?
-			FROM local_release WHERE id=? FOR UPDATE`, receipt, releaseID).Scan(ctx, &active, &replay); err != nil {
+			FROM local_release WHERE id=? FOR UPDATE NOWAIT`, receipt, releaseID).Scan(ctx, &active, &replay); err != nil {
 			return err
 		}
 		if !active {
@@ -295,7 +326,10 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 			}
 			return ErrPublicationAdmissionConflict
 		}
-		if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
+		if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{releaseID}); err != nil {
+			return err
+		}
+		if err := lockAlbumSelection(ctx, tx, []uuid.UUID{releaseID}); err != nil {
 			return err
 		}
 		review, err := readAlbumReview(ctx, tx, releaseID)
@@ -305,23 +339,32 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 		if review == nil || review.Token != token {
 			return ErrPublicationAdmissionConflict
 		}
-		var previousCatalog string
+		mode := albumReviewKeep
+		var unchanged []uuid.UUID
 		keepCurrent := edition == uuid.Nil
 		if !keepCurrent {
-			var covered bool
-			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM provider_release pr JOIN provider c ON c.id=pr.provider_id
-					WHERE pr.id=? AND c.code IN ('local','musicbrainz'))
-				AND total>0 AND total=covered,
-				COALESCE((SELECT pinned AND provider_release_id=? FROM metadata_edition
-					WHERE release_id=? AND position_id IS NULL FOR UPDATE),false),
-				COALESCE((SELECT c.code FROM metadata_edition e JOIN provider c ON c.id=e.provider_id
-					WHERE e.release_id=? AND e.position_id IS NULL),'')
-				FROM (`+albumCoverageSQL+`) coverage`, edition, edition, releaseID, releaseID, edition, releaseID).
-				Scan(ctx, &covered, &keepCurrent, &previousCatalog); err != nil {
+			var covered, changed bool
+			var skip []byte
+			if err := tx.NewRaw(`SELECT total>0 AND total=covered AND NOT duplicate_track,
+				COALESCE(e.pinned AND e.provider_release_id=b.provider_release_id AND NOT map_changed,false),
+				e.decision_id IS NOT NULL AND (e.provider_release_id<>b.provider_release_id OR map_changed),
+				CASE WHEN e.provider_release_id=b.provider_release_id AND map_changed THEN unchanged END
+				FROM (`+albumCoverageSQL+`) coverage
+				JOIN provider_local_release b ON b.local_release_id=? AND b.provider_release_id=?
+				LEFT JOIN metadata_edition e ON e.release_id=b.local_release_id AND e.position_id IS NULL`, edition, releaseID, releaseID, edition).
+				Scan(ctx, &covered, &keepCurrent, &changed, &skip); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
 			if !covered {
 				return ErrPublicationAdmissionConflict
+			}
+			if changed {
+				mode = albumReviewSwitch
+			}
+			if len(skip) != 0 {
+				if err := json.Unmarshal(skip, &unchanged); err != nil {
+					return err
+				}
 			}
 			// Only the same existing album pin preserves the proposal scope.
 			if !keepCurrent {
@@ -341,22 +384,21 @@ func (repository *SetupManagerRepository) ConfirmAlbumReview(ctx context.Context
 				ELSE '{}'::jsonb END)::text END WHERE id=?`, keepCurrent, receipt, receipt, keepCurrent, releaseID); err != nil {
 			return err
 		}
-		return reconcileConfirmedAlbum(ctx, tx, releaseID, previousCatalog)
+		return reconcileConfirmedAlbum(ctx, tx, releaseID, mode, unchanged...)
 	})
-	if isMatchingWriteContention(err) {
+	if isMatchingWriteContention(err) || deliverydiagnostic.SQLStateOf(err) == "55P03" {
 		return ErrPublicationAdmissionConflict
 	}
 	return err
 }
 
-// Rebuild from CURRENT and the effective edition after all pins. Never replay
-// an intermediate refresh or carry a previous edition's delta across a switch.
-func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, previousCatalog string) error {
+// Rebuild from CURRENT and the effective edition after all pins.
+func reconcileConfirmedAlbum(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, mode albumSelectionMode, unchanged ...uuid.UUID) error {
 	source, _, err := CatalogMusicBrainzSource(ctx, tx)
 	if err != nil {
 		return err
 	}
-	return reconcileAlbumSelection(ctx, tx, releaseID, previousCatalog, false, source, nil)
+	return reconcileAlbumSelection(ctx, tx, releaseID, mode, source, nil, unchanged...)
 }
 
 func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, row *TrackPublication, strict bool, choice metadataEdition) (*LibraryFirstPublicationContext, error) {
@@ -381,21 +423,53 @@ func readAlbumSelectionContext(ctx context.Context, tx bun.Tx, releaseID uuid.UU
 	return first, nil
 }
 
+func matchesMetadataPair(first *LibraryFirstPublicationContext, choice metadataEdition) bool {
+	return first.MetadataProviderID == choice.ProviderID && first.MetadataReleaseID == choice.ProviderReleaseID &&
+		first.MetadataTrackID == choice.ProviderTrackID && choice.ProviderTrackID != uuid.Nil
+}
+
+type albumSelectionMode uint8
+
+const (
+	albumAutomaticRefresh albumSelectionMode = iota
+	albumReviewKeep
+	albumReviewSwitch
+	albumPolicySwitch
+)
+
 // A policy switch needs a proven projection for every effective edition.
 // The caller rolls back the entire selection on any error.
-func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, previousCatalog string, requireProjection bool, source catalogdb.Source, plan *catalogSelectionPlan) error {
+func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, mode albumSelectionMode, source catalogdb.Source, plan *catalogSelectionPlan, unchanged ...uuid.UUID) error {
+	requireProjection := mode == albumPolicySwitch
 	// A second review can precede installation. Recover the pending switch
 	// before catalogSelectionStep.apply replaces the position's dirty scopes.
 	var current []struct {
 		TrackPublication
 		PositionPin   bool
 		PendingSwitch bool
+		Guarded       bool
+		GuardMatches  bool
+		GuardedSwitch bool
+		GuardQueued   bool
 	}
 	if err := tx.NewRaw(`SELECT p.position_id,p.epoch,p.actual_audio,p.actual_metadata,p.relative_path,
+		p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id,
 		pin.position_id IS NOT NULL AS position_pin,
-		COALESCE(d.provider_delta->>'catalog_switch'='true',false) AS pending_switch
+		EXISTS (SELECT FROM publication_reconciliation_dirty_scope work
+			WHERE work.output_epoch=g.output_epoch AND work.position_id=g.position_id AND work.scope=g.scope) AS guard_queued,
+		COALESCE(d.provider_delta->>'catalog_switch'='true'
+			AND d.provider_delta->>'track_key'=accepted.provider_track_id::text
+			AND d.provider_delta->>'release_key'=edition.provider_key,false) AS pending_switch,
+		g.position_id IS NOT NULL AS guarded,
+		COALESCE(to_jsonb(g) @> jsonb_build_object('provider_id',accepted.provider_id,
+			'edition_id',accepted.provider_release_id,'provider_track_id',accepted.provider_track_id),false) AS guard_matches,
+		COALESCE(g.scope='musicbrainz_metadata',false) AS guarded_switch
 		FROM track_publication p JOIN release_track r ON r.id=p.position_id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
+		LEFT JOIN metadata_source_guard g ON g.position_id=p.position_id AND g.output_epoch=p.epoch AND g.generation=p.generation
+		CROSS JOIN LATERAL (SELECT r.release_id,r.id AS position_id,true AS include_saved) target
+		LEFT JOIN LATERAL (`+acceptedMetadataPairSQL+`) accepted ON true
+		LEFT JOIN provider_release edition ON edition.id=accepted.provider_release_id AND edition.provider_id=accepted.provider_id
 		LEFT JOIN metadata_edition pin ON pin.release_id=r.release_id AND pin.position_id=r.id AND pin.pinned
 		LEFT JOIN publication_reconciliation_dirty_scope d ON d.output_epoch=p.epoch AND d.position_id=p.position_id AND d.scope=?
 		WHERE r.release_id=? ORDER BY p.position_id`, musicbrainzMetadataReconciliationScope, releaseID).Scan(ctx, &current); err != nil {
@@ -410,12 +484,42 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		return err
 	}
 	for _, row := range current {
+		skip := row.PositionPin || slices.Contains(unchanged, row.PositionID)
+		// A review can hide the guarded scope until its generation is
+		// acknowledged. Only restore missing work for the same decision.
+		if skip && (requireProjection || !row.Guarded) {
+			continue
+		}
+		if row.Guarded && (!row.GuardMatches || requireProjection || mode == albumReviewSwitch && !skip) {
+			return ErrPublicationAdmissionConflict
+		}
+		if row.Guarded {
+			if row.GuardQueued {
+				continue
+			}
+			if !row.GuardedSwitch {
+				if err := requestPublicationReconciliationWith(ctx, tx, row.Epoch, []uuid.UUID{row.PositionID}, []string{localReviewScope}); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 		step := catalogSelectionStep{epoch: row.Epoch, position: row.PositionID}
 		// During a preview, ignore only the automatic album choice. Pins still win.
 		choice, err := resolveMetadataEdition(ctx, tx, releaseID, row.PositionID, plan == nil)
 		if err != nil {
 			return err
 		}
+		if plan != nil {
+			saved, err := readMetadataEdition(ctx, tx, releaseID, row.PositionID)
+			if err != nil {
+				return err
+			}
+			if saved.ProviderID == choice.ProviderID && saved.ProviderReleaseID == choice.ProviderReleaseID && saved.ProviderTrackID == choice.ProviderTrackID {
+				continue
+			}
+		}
+		step.choice = choice
 		if choice.Code == "local" {
 			first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row.TrackPublication, requireProjection, choice)
 			if err != nil {
@@ -424,7 +528,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 				}
 				return err
 			}
-			if requireProjection && first.MetadataReleaseID != choice.ProviderReleaseID {
+			if requireProjection && (!matchesMetadataPair(first, choice) || first.providerFacts == nil) {
 				return ErrLocalOutputUnconfirmed
 			}
 			_, desired, err := LocalReviewTagInput(first, template)
@@ -440,13 +544,17 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			}
 			continue
 		}
-		catalogSwitch := row.PendingSwitch || previousCatalog == "local" && !row.PositionPin
-		strict := requireProjection || catalogSwitch
+		// A token-only confirmation keeps the assignment. Only a proven
+		// different installed pair can turn that review into a switch.
+		origin := PublicationMetadataSource{row.MetadataProviderID, row.MetadataReleaseID, row.MetadataTrackID}
+		catalogSwitch := row.GuardedSwitch || row.PendingSwitch || requireProjection || mode == albumReviewSwitch ||
+			mode == albumReviewKeep && choice.DecisionID != uuid.Nil && choice.ProviderTrackID != uuid.Nil &&
+				origin.complete() && !origin.matches(choice)
 		var provider *PublicationProviderTagContext
 		if choice.Code == "musicbrainz" && source.ID != uuid.Nil {
 			var pending bool
 			err = readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, row.PositionID,
-				source.Endpoint, source.ConfigurationIdentity, &provider, &pending)
+				source.Endpoint, source.ConfigurationIdentity, &provider, &pending, choice)
 			if err != nil && !errors.Is(err, ErrPublicationAdmissionConflict) {
 				return err
 			}
@@ -454,7 +562,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 				provider = nil
 			}
 		}
-		if strict && (provider == nil || provider.Release.ID != choice.ProviderReleaseID) {
+		if catalogSwitch && (provider == nil || !provider.MetadataSource().matches(choice)) {
 			return ErrPublicationAdmissionConflict
 		}
 		if provider == nil {
@@ -474,21 +582,38 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if err != nil {
 			return err
 		}
-		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row.TrackPublication, strict, choice)
+		first, err := readAlbumSelectionContext(ctx, tx, releaseID, &row.TrackPublication, catalogSwitch, choice)
 		if err != nil {
 			return err
 		}
-		if strict && (first.MetadataReleaseID != choice.ProviderReleaseID || len(first.Blockers) != 0 ||
+		if catalogSwitch && (!matchesMetadataPair(first, choice) || len(first.Blockers) != 0 ||
 			first.providerFacts == nil || first.providerFacts.DiscNumber == nil) {
 			return ErrPublicationAdmissionConflict
 		}
 		base := first.PublicationPathTokens()
+		if row.GuardedSwitch {
+			delta, err := metadataSwitchDelta(provider, base, metadata.Tags, protection.Keys, template, row.RelativePath)
+			if err != nil {
+				return err
+			}
+			if delta == nil {
+				return ErrPublicationAdmissionConflict
+			}
+			if err := writeMusicBrainzPublicationDelta(ctx, tx, row.Epoch, row.PositionID, *delta); err != nil {
+				return err
+			}
+			continue
+		}
+		currentTokens := reviewedPathTokens
+		if catalogSwitch {
+			currentTokens = metadataSourceCurrentTokens
+		}
 		before := musicBrainzPublicationBefore{
 			catalogSwitch: catalogSwitch,
 			context:       provider,
 			base:          base,
 			tags:          metadata.Tags,
-			pathTokens:    reviewedPathTokens(base, metadata.Tags, protection.Keys),
+			pathTokens:    currentTokens(base, metadata.Tags, protection.Keys),
 			protected:     protection.Keys,
 			extension:     strings.TrimPrefix(path.Ext(row.RelativePath), "."),
 		}

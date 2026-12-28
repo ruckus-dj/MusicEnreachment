@@ -3,6 +3,7 @@ import {
   getOperation,
   listLocalProviderArtists,
   listLocalProviderRecordings,
+  readLocalProviderRelease,
 } from "../../api/generated/client";
 import type {
   LocalProviderItem,
@@ -125,6 +126,27 @@ type CheckedEdition = ReleaseCheckHit & {
   selection: IncomingCreationSelection;
 };
 
+async function readEditionTracks(id: string, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const result = await readLocalProviderRelease(id, requestOptions(signal));
+  signal.throwIfAborted();
+  if (
+    result.status !== 200 ||
+    result.data.id !== id ||
+    result.data.provider_code !== localSearch.code ||
+    result.data.kind !== "release" ||
+    !result.data.tracks?.length
+  )
+    throw new Error("Local tracklist unavailable");
+  return result.data.tracks.map((track) => ({
+    id: track.id,
+    number: track.displayed_number.trim() || String(track.position + 1),
+    title: track.title_override || track.recording_title,
+    durationMs:
+      track.duration_override_ms ?? track.recording_duration_ms ?? undefined,
+  }));
+}
+
 function checkedEdition(
   item: ManualSearchViewItem,
   kind: IncomingCreationSelection["kind"],
@@ -135,10 +157,16 @@ function checkedEdition(
     title: item.title,
     artist: item.artistCredit ?? "",
     provider: catalogName(item.provider),
-    details:
-      [item.date, item.country, item.disambiguation]
-        .filter(Boolean)
-        .join(" · ") || undefined,
+    year: item.date,
+    country: item.country,
+    disambiguation: item.disambiguation,
+    href: item.href,
+    trackCount: item.trackCount,
+    mediaCount: item.mediaCount || undefined,
+    loadTracks:
+      kind === "local"
+        ? (signal) => readEditionTracks(item.id, signal)
+        : undefined,
   };
 }
 

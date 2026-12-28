@@ -180,7 +180,7 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 			if err != nil {
 				return err
 			}
-			if owner == uuid.Nil {
+			if owner == uuid.Nil || owner == id {
 				return insertPublishedBindings(ctx, tx, args, source.ProviderID, result.Target, tracks)
 			}
 			occupied = result.Target
@@ -235,7 +235,9 @@ func artistTargets(ctx context.Context, db bun.IDB, source AutomaticFallbackProv
 func publishedEditionOwner(ctx context.Context, tx bun.Tx, provider, edition uuid.UUID) (uuid.UUID, error) {
 	var owner uuid.UUID
 	err := tx.NewRaw(`SELECT local_release_id FROM provider_local_release
-		WHERE provider_id=? AND provider_release_id=?`, provider, edition).Scan(ctx, &owner)
+		WHERE provider_id=? AND provider_release_id=?
+		UNION SELECT release_id FROM metadata_edition WHERE provider_id=? AND provider_release_id=?`,
+		provider, edition, provider, edition).Scan(ctx, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, nil
 	}
@@ -273,6 +275,7 @@ func (misses artistMisses) confirm(ctx context.Context, tx bun.Tx, source Automa
 	if len(targets) != len(misses) {
 		return ErrIncomingMatchConflict
 	}
+	var destinations publishedDestinations
 	for _, target := range targets {
 		miss := misses[target]
 		if miss == nil {
@@ -283,9 +286,14 @@ func (misses artistMisses) confirm(ctx context.Context, tx bun.Tx, source Automa
 				return err
 			}
 		}
-		if err := lockPublishedDestination(ctx, tx, target.ReleaseID, source.ProviderID, miss.occupied); err != nil {
-			return err
-		}
+		destinations.albums = append(destinations.albums, target.ReleaseID)
+		destinations.editions = append(destinations.editions, miss.occupied)
+	}
+	if err := delta.lockDestinations(ctx, tx, source.ProviderID, destinations); err != nil {
+		return err
+	}
+	for _, target := range targets {
+		miss := misses[target]
 		if miss.occupied != uuid.Nil {
 			owner, err := publishedEditionOwner(ctx, tx, source.ProviderID, miss.occupied)
 			if err != nil {

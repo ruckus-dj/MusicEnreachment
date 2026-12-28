@@ -184,6 +184,12 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			return nil
 		}
 		var permitInputs string
+		if input.ProviderTags != nil || input.SourceRepublish != nil {
+			frozen, err := DecodePublicationInputs(attempt.FrozenInputs)
+			if err != nil || frozen.metadataSource() != input.metadataSource() {
+				return ErrPublicationAdmissionConflict
+			}
+		}
 		var holds publicationResultHolds
 		if newOrdinaryInstall || prepared != nil && prepared.begin && !prepared.recovering {
 			permitInputs, err = readInstallInputs(ctx, tx, attempt, input)
@@ -252,6 +258,15 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			if !current {
 				return nil
 			}
+			// The guarded candidate check above validates ExecutionStart without
+			// locking. Take the album before any dependent permit writes.
+			if prepared.begin && !prepared.recovering && providerRefresh && !input.ProviderTags.localReview() &&
+				input.ProviderTags.Refresh.MetadataRequestID != uuid.Nil {
+				var album uuid.UUID
+				if err := tx.NewRaw(`SELECT id FROM local_release WHERE id=? FOR SHARE`, attempt.ExecutionStart.ReleaseID).Scan(ctx, &album); err != nil {
+					return fmt.Errorf("lock metadata source album: %w", err)
+				}
+			}
 		}
 		member, err := lockPublicationMatchingRecheckMemberTx(ctx, tx, attempt)
 		if err != nil {
@@ -261,6 +276,9 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			frozen, err := DecodePublicationInputs(attempt.FrozenInputs)
 			if err != nil {
 				return err
+			}
+			if frozen.MetadataSource != input.MetadataSource {
+				return ErrPublicationAdmissionConflict
 			}
 			if frozen.Audio != nil && frozen.Audio.MatchingRecheckID != nil &&
 				(!matchingMove || member == nil || !matchingRecheckMoveContract(attempt, frozen, member) ||
@@ -797,6 +815,8 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				projection.retainLyricsWithWarning(attempt.PreparedLyrics.WarningCode)
 			}
 			publication.InitialLyrics = mustPublicationJSON(projection)
+		} else if projection := guardedAbsentLyricsWarning(input, previous, attempt, assets.Lyrics); projection != nil {
+			publication.InitialLyrics = mustPublicationJSON(*projection)
 		}
 		// Complete database validation before crossing the filesystem boundary.
 		// A mismatched receipt or invalid metadata must not attempt a rename.
@@ -806,6 +826,11 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 			if err := checkInstallInputs(ctx, tx, attempt, input, permitInputs); err != nil {
 				return err
+			}
+			if providerRefresh && !prepared.recovering && input.ProviderTags.Refresh.MetadataRequestID != uuid.Nil {
+				if err := lockMetadataGuard(ctx, tx, attempt, input); err != nil {
+					return err
+				}
 			}
 			if input.ProviderTags.localReview() && !prepared.recovering {
 				if err := checkLocalReviewAuthority(ctx, tx, attempt.ExecutionStart.ReleaseID, attempt.PositionID, attempt.Epoch, input, true); err != nil {
@@ -854,6 +879,7 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 				return fmt.Errorf("commit publication result: settle Local review: %w", err)
 			}
 		}
+		publication.recordMetadataSource(input, previous)
 		publication.ValidatedAt = time.Now().UTC()
 		var searchChanges publicationSearchChanges
 		if attempt.ExpectedGeneration == nil {
@@ -880,11 +906,14 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 		} else {
 			res, err := tx.NewUpdate().Model(&publication).
 				Column("epoch", "generation", "source_sha256", "source_probe_result_id", "source_filename", "relative_path", "ownership", "actual_audio", "actual_metadata", "actual_assets",
+					"metadata_provider_id", "metadata_release_id", "metadata_track_id",
 					"initial_lyrics", "cover_embedding", "matching_confidence", "quality_policy_version", "validated_at").
 				Where("position_id=? AND epoch=? AND generation=?", attempt.PositionID, attempt.Epoch, *attempt.ExpectedGeneration).
 				Where("relative_path=? AND ownership=?::jsonb", previous.RelativePath, string(previous.Ownership)).
 				Where("source_sha256 IS NOT DISTINCT FROM ?", previous.SourceSHA256).
 				Where("source_probe_result_id IS NOT DISTINCT FROM ?", previous.SourceProbeResultID).
+				Where("COALESCE(metadata_provider_id,?)=? AND COALESCE(metadata_release_id,?)=? AND COALESCE(metadata_track_id,?)=?",
+					uuid.Nil, previous.MetadataProviderID, uuid.Nil, previous.MetadataReleaseID, uuid.Nil, previous.MetadataTrackID).
 				Where(publicationCurrentWithoutInstall).Exec(ctx)
 			if err != nil {
 				return fmt.Errorf("commit publication result: replace current publication: %w", err)
@@ -895,6 +924,13 @@ func (repository *SetupManagerRepository) settlePublicationResultTx(
 			}
 			if rows != 1 {
 				return fmt.Errorf("commit publication result: CURRENT changed: %w", ErrPublicationAdmissionConflict)
+			}
+			var request uuid.UUID
+			if providerRefresh {
+				request = input.ProviderTags.Refresh.MetadataRequestID
+			}
+			if err := retireMetadataSourceGuard(ctx, tx, attempt.Epoch, attempt.PositionID, *attempt.ExpectedGeneration, request); err != nil {
+				return err
 			}
 		}
 		if err := advancePublicationCurrent(ctx, tx, attempt.PositionID); err != nil {
@@ -1163,6 +1199,25 @@ func plainTagOnlyRewrite(input PublicationInputs) bool {
 		input.Rewrite != nil && input.Audio == nil && input.AudioUpgrade == nil && input.ProviderTags == nil &&
 		input.ManualLyrics == nil && input.ManualCover == nil && input.AutomaticLyricsRetry == nil &&
 		input.SourceRepublish == nil && input.InitialLyrics == nil
+}
+
+// A failed lookup is retryable. Absence proves neither an earlier answer nor its origin.
+func guardedAbsentLyricsWarning(input PublicationInputs, previous *TrackPublication, attempt *TrackPublicationAttempt, installed PublicationLyricsOutcome) *PublicationInitialLyricsProjection {
+	receipt := attempt.PreparedLyrics
+	if !input.checkProviderLyrics() || input.ProviderTags.Refresh == nil || input.ProviderTags.Refresh.MetadataRequestID == uuid.Nil ||
+		previous == nil || len(previous.InitialLyrics) != 0 || receipt == nil || !receipt.KeepCurrent || receipt.WarningCode == "" {
+		return nil
+	}
+	current := input.ProviderTags.Current
+	absent := PublicationLyricsOutcome{State: PublicationAssetAbsent}
+	if current.Assets.Lyrics != absent || installed != absent || len(current.Tags["LYRICS"]) != 0 || len(input.DesiredTags["LYRICS"]) != 0 {
+		return nil
+	}
+	return &PublicationInitialLyricsProjection{
+		Version: PublicationInitialLyricsVersion, Generation: attempt.CandidateGeneration,
+		Source: "none", Outcome: PublicationInitialLyricsNotRequested, ResolutionWarningCode: receipt.WarningCode,
+		Authority: string(librarymetadata.AuthorityAutomatic), AuthorityState: string(librarymetadata.StateAbsent),
+	}
 }
 
 func plainRewriteLyricsUnchanged(previous TrackPublication, observation PublicationStageObservation, candidateAssets PublicationAssetOutcomes) bool {

@@ -83,7 +83,7 @@ func musicBrainzDirectLookupKey(key string) (string, string, bool) {
 // RecordMusicBrainzLookupIssue records only authoritative direct lookup outcomes;
 // it never changes the last accepted response or normalized provider graph.
 func (repository *ProviderCacheRepository) RecordMusicBrainzLookupIssue(ctx context.Context, ticket ProviderRefreshTicket, fence *ProviderDeliveryFence, issue MusicBrainzLookupIssue) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	record := func(ctx context.Context, tx bun.Tx) error {
 		if fence == nil {
 			return recordMusicBrainzLookupIssue(ctx, tx, ticket, nil, issue)
 		}
@@ -106,7 +106,14 @@ func (repository *ProviderCacheRepository) RecordMusicBrainzLookupIssue(ctx cont
 			)
 		}
 		return nil
-	})
+	}
+	run := func() error {
+		return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, record)
+	}
+	if ticket.catalogRefresh != nil {
+		return retryProviderDBRollback(ctx, run)
+	}
+	return run()
 }
 
 func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket ProviderRefreshTicket, delivery *providerDeliveryObservation, issue MusicBrainzLookupIssue) error {
@@ -126,6 +133,11 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 			return fmt.Errorf("record MusicBrainz lookup issue: invalid replacement")
 		}
 	}
+	if ticket.catalogRefresh != nil || ticket.recordingIdentity != nil {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 		return fmt.Errorf("record MusicBrainz lookup issue: lock configuration: %w", err)
 	}
@@ -134,10 +146,38 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 		return fmt.Errorf("record MusicBrainz lookup issue: read configuration: %w", err)
 	}
 	if currentIdentity != ticket.ConfigurationIdentity {
+		if ticket.catalogRefresh != nil {
+			return ErrCatalogMatchStale
+		}
 		return fmt.Errorf("record MusicBrainz lookup issue: configuration changed")
 	}
 	if delivery != nil && delivery.kind != "provider_"+kind+"_lookup" {
 		return errors.New("record MusicBrainz lookup issue: delivery kind differs from ticket")
+	}
+	if delivery != nil {
+		if err := delivery.checkRecordingIdentity(ticket); err != nil {
+			return err
+		}
+	}
+	if ticket.recordingIdentity != nil && (delivery == nil || issue.Status != MusicBrainzLookupNotFound) {
+		return ErrRecordingIdentityBlocked
+	}
+	if ticket.catalogRefresh != nil {
+		if delivery == nil {
+			return ErrCatalogMatchStale
+		}
+		if err := lockCatalogRefresh(ctx, tx); err != nil {
+			return err
+		}
+	}
+	if delivery != nil {
+		target, err := delivery.checkCatalogRefresh(ctx, tx, ticket)
+		if err != nil {
+			return err
+		}
+		if target.Action == "standard" && issue.Status != MusicBrainzLookupNotFound {
+			return ErrCatalogMatchStale
+		}
 	}
 	var providerID uuid.UUID
 	var identity, providerCode string
@@ -174,6 +214,27 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	if err != nil {
 		return err
 	}
+	if !claimed && ticket.catalogRefresh != nil && ticket.catalogRefresh.intent.Authority == "standard" {
+		return ErrCatalogMatchStale
+	}
+	if r := ticket.recordingIdentity; r != nil {
+		// With the exact cache row claimed, a 404 cannot replace a redirect
+		// committed after admission. Roll back the claim on lost authority.
+		if err := r.Intent.lookupDue(ctx, tx, ticket.ProviderSourceID, ticket.ConfigurationIdentity); err != nil {
+			return err
+		}
+	}
+	if delivery != nil && delivery.catalogMatchLookup() {
+		// Roll back the reservation claim before saving a receipt or creating
+		// a replacement that the periodic merge pass could apply. A 404 must
+		// not overwrite an existing redirect either.
+		if issue.Status == MusicBrainzLookupReplacementPending {
+			return ErrCatalogMatchRefreshRequired
+		}
+		if err := guardCatalogMatchReplacement(ctx, tx, ticket, mbid); err != nil {
+			return err
+		}
+	}
 	if delivery != nil {
 		if !claimed {
 			if err := recordLookupIssueReplay(ctx, tx, ticket, issue); err != nil {
@@ -192,6 +253,11 @@ func recordMusicBrainzLookupIssue(ctx context.Context, tx bun.Tx, ticket Provide
 	}
 	if !claimed {
 		return nil
+	}
+	if ticket.catalogRefresh != nil {
+		if err := lockCatalogResponseWrites(ctx, tx, ticket.ProviderID, nil); err != nil {
+			return err
+		}
 	}
 	evidence := musicBrainzGraphCapture{sourceID: ticket.ProviderSourceID}
 	if err := evidence.observe(ctx, tx, kind, mbid); err != nil {

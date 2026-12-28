@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { Checkbox } from "react-aria-components";
 import { navigateHash } from "../../app/hashLocation";
 import { meloTrovePaths } from "../../app/MeloTroveRoute";
@@ -94,8 +94,8 @@ export type ReleaseOverviewMedia = {
 };
 
 type ReleaseOverviewContent = {
-  heading: ReleaseOverviewHeading;
   metadataSource?: MetadataSourceModel;
+  heading: ReleaseOverviewHeading;
   /** Optional exact artist destination for quick navigation. */
   artistHref?: string;
   credentials: readonly ReleaseOverviewCredit[];
@@ -255,6 +255,7 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const t = (key: ExactReleaseMessage) => exactReleaseCopy[locale][key];
   const [detailsOpen, setDetailsOpen] = useState(false);
   const detailsPanelId = useId();
+  const reviewPanel = useRef<HTMLDetailsElement>(null);
 
   if (props.heading === null) {
     const { unavailable } = props;
@@ -305,6 +306,11 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
     primaryArtistResolution,
   } = props;
   const formatter = new Intl.NumberFormat(locale);
+  const source = props.metadataSource;
+  const review = source && !("retry" in source) ? source.review : undefined;
+  const unknown =
+    source && ("retry" in source || source.receipt?.status === "unknown");
+  const assignment = providerRefresh?.albumReview;
   const selection = heading.selection;
   const selected = Boolean(selection?.isSelected);
   const mixed = Boolean(selection?.isIndeterminate);
@@ -312,7 +318,13 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
   const hasArtwork = Boolean(
     heading.artwork.imageSrc || heading.artwork.imageFile,
   );
-  const hasDetails = Boolean(metadataEditor || providerRefresh || deletion);
+  const hasDetails = Boolean(
+    metadataEditor ||
+      providerRefresh?.action ||
+      providerRefresh?.issue ||
+      providerRefresh?.genreError ||
+      deletion,
+  );
   const publicationCount = publication
     ? new Set(
         [
@@ -472,14 +484,70 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
           )}
         </section>
       )}
-      {props.metadataSource && (
-        <MetadataSource locale={locale} model={props.metadataSource} />
+      {(providerRefresh?.rematch || providerRefresh?.identity) && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <TrackProviderRefreshView
+            rematch={providerRefresh.rematch}
+            identity={providerRefresh.identity}
+          />
+        </div>
       )}
-      {providerRefresh?.albumReview && (
-        <AlbumReviewView
-          key={providerRefresh.albumReview.revision}
+      {props.metadataSource && (
+        <MetadataSource
           locale={locale}
-          review={providerRefresh.albumReview}
+          model={props.metadataSource}
+          openReview={
+            assignment && !unknown
+              ? () => {
+                  const panel = reviewPanel.current;
+                  if (!panel) return;
+                  panel.open = true;
+                  panel.querySelector("summary")?.focus();
+                  panel.scrollIntoView?.({ block: "nearest" });
+                }
+              : undefined
+          }
+        />
+      )}
+      {!unknown && assignment && review?.status === "waiting" && (
+        <details ref={reviewPanel} className="grid gap-2">
+          <summary className="cursor-pointer font-medium">
+            {locale === "ru"
+              ? "Проверьте сопоставление альбома"
+              : "Review album matching"}
+          </summary>
+          <AlbumReviewView
+            key={assignment.revision}
+            locale={locale}
+            review={{
+              ...assignment,
+              editions: assignment.editions?.filter((item) => item.current),
+              onConfirm: (id) =>
+                id === undefined
+                  ? assignment.onConfirm()
+                  : Promise.resolve("conflict" as const),
+            }}
+          />
+          <AppButton
+            size="sm"
+            onPress={() => {
+              const panel = reviewPanel.current;
+              if (!panel) return;
+              panel.open = false;
+              panel.querySelector("summary")?.focus();
+            }}
+          >
+            {locale === "ru"
+              ? "Отложить без подтверждения"
+              : "Defer without confirming"}
+          </AppButton>
+        </details>
+      )}
+      {!unknown && !review && assignment && (
+        <AlbumReviewView
+          key={assignment.revision}
+          locale={locale}
+          review={assignment}
         />
       )}
       {hasDetails && (
@@ -503,7 +571,11 @@ export function ReleaseOverviewView(props: ReleaseOverviewViewProps) {
             className={detailsPanelClass}
           >
             {providerRefresh && (
-              <TrackProviderRefreshView {...providerRefresh} />
+              <TrackProviderRefreshView
+                {...providerRefresh}
+                rematch={undefined}
+                identity={undefined}
+              />
             )}
             {metadataEditor && (
               <ReleaseMetadataEditorOutlet

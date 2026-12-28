@@ -18,6 +18,13 @@ func TestMatchingRecheckProtectionPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	fixture := prepareBoundPublicationProvider(t, preparePublicationResultFixture(t))
 	db := fixture.f.db
+	choice, err := readMetadataEdition(ctx, db, fixture.release, fixture.position)
+	if err != nil || choice.ProviderTrackID == uuid.Nil {
+		t.Fatalf("missing initial pair: %+v, %v", choice, err)
+	}
+	if err := fixture.repo.SetMetadataEdition(ctx, fixture.release, uuid.Nil, choice.ProviderReleaseID); err != nil {
+		t.Fatal(err)
+	}
 	recordingID, artistID := uuid.New(), uuid.New()
 	exec := func(t *testing.T, tx bun.IDB, query string, args ...any) {
 		t.Helper()
@@ -103,6 +110,10 @@ func TestMatchingRecheckProtectionPostgreSQL(t *testing.T) {
 					WHERE local_release_id=?`, fixture.release)
 				exec(t, tx, `DELETE FROM provider_local_track
 					WHERE local_track_id=(SELECT track_id FROM release_track WHERE id=?)`, fixture.position)
+				got, err := readMetadataEdition(ctx, tx, fixture.release, fixture.position)
+				if err != nil || !got.Pinned || got.ProviderTrackID != choice.ProviderTrackID {
+					t.Fatalf("lost accepted pair after detach: %+v, %v", got, err)
+				}
 			},
 			stable: true,
 		},
@@ -170,6 +181,9 @@ func TestMatchingRecheckProtectionPostgreSQL(t *testing.T) {
 					SELECT ?, t.metadata FROM local_track t JOIN release_track p ON p.track_id=t.id WHERE p.id=?`,
 					newTrack, fixture.position)
 				exec(t, tx, `UPDATE release_track SET track_id=? WHERE id=?`, newTrack, fixture.position)
+				if err := syncMetadataPositions(ctx, tx, nil, []uuid.UUID{fixture.position}); err != nil {
+					t.Fatal(err)
+				}
 			},
 		},
 		{

@@ -342,10 +342,12 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 		t.Fatalf("changed pair threshold did not produce a new preview: %q, %v", confirmation.PreviewDigest, err)
 	}
 
-	// ON UPDATE CASCADE would silently move either pin to the new edition.
-	for _, pin := range []*uuid.UUID{nil, &position} {
-		exec(`INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
-			VALUES (?,?,?,?,true,false)`, local, pin, provider.ID, oldRelease)
+	// Both scopes protect the accepted pair against a manual rematch.
+	editions := NewSetupManagerRepository(db)
+	for _, pin := range []uuid.UUID{uuid.Nil, position} {
+		if err := editions.SetMetadataEdition(ctx, local, pin, oldRelease); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := repo.PreviewLibraryReleaseRematch(ctx, intent); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
 			t.Fatalf("preview with old edition pinned at %v: %v", pin, err)
 		}
@@ -353,15 +355,53 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 			t.Fatalf("confirm with old edition pinned at %v: %v", pin, err)
 		}
 		var retained uuid.UUID
-		if err := db.NewRaw(`DELETE FROM metadata_edition WHERE release_id=? AND position_id IS NOT DISTINCT FROM ?::uuid
-			AND provider_id=? AND pinned RETURNING provider_release_id`, local, pin, provider.ID).Scan(ctx, &retained); err != nil || retained != oldRelease {
+		if err := db.NewRaw(`SELECT provider_release_id FROM metadata_edition WHERE release_id=?
+			AND position_id IS NOT DISTINCT FROM NULLIF(?::uuid,?::uuid) AND provider_id=? AND pinned`,
+			local, pin, uuid.Nil, provider.ID).Scan(ctx, &retained); err != nil || retained != oldRelease {
 			t.Fatalf("old edition pin at %v after conflict: %s, %v", pin, retained, err)
 		}
+		if err := editions.SetMetadataEdition(ctx, local, pin, uuid.Nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := editions.SetMetadataEdition(ctx, local, uuid.Nil, oldRelease, provider.ID); err != nil {
+		t.Fatal(err)
+	}
+	original, err := readMetadataEdition(ctx, db, local, position)
+	if err != nil || original.DecisionID == uuid.Nil || original.ProviderTrackID != oldTrack {
+		t.Fatalf("initial rematch decision: %+v, %v", original, err)
 	}
 	// A retained first attempt remains the owner of its frozen output; rematch
 	// should commit new binding debt rather than waiting for its worker.
 	var epoch uuid.UUID
 	if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton=true`).Scan(ctx, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	// Preview with CURRENT already present so a digest mismatch cannot
+	// masquerade as the legacy writer's publication guard.
+	published, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = published.Rollback() }()
+	if _, err := published.ExecContext(ctx, testpostgres.PublicationSourceCTE+`
+		INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,epoch,generation,relative_path,
+			ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+		SELECT source_sha256,id,?,?,?,'album/track.flac','{}','{}','{}','{}',1,now() FROM fixture_probe`,
+		position, epoch, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	legacy := LibraryRepository{db: published}
+	currentDigest, err := legacy.PreviewLibraryReleaseRematch(ctx, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.ConfirmLibraryReleaseRematch(ctx, intent, LibraryReleaseRematchConfirmation{
+		RequestID: uuid.New(), PreviewDigest: currentDigest,
+	}); !errors.Is(err, ErrLibraryReleaseRematchConflict) {
+		t.Fatalf("legacy rematch on CURRENT: %v", err)
+	}
+	if err := published.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	operation, candidateGeneration := uuid.New(), uuid.New()
@@ -379,10 +419,31 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	client := openPublicationRiver(t, db)
 	injected := errors.New("injected edition artwork enqueue failure")
 	repo.WithArtistPhotoJobs(failAfterArtistPhotoInsert{RiverInserter: client, err: injected})
-	if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, injected) {
-		t.Fatalf("artwork admission did not fail the binding transaction: %v", err)
-	}
+	func() {
+		// Pin a separate session before confirm. PostgreSQL lets a session
+		// take an exclusive lock over its own leaked shared lock.
+		probe, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := probe.Rollback(); err != nil {
+				t.Error(err)
+			}
+		}()
+		if err := repo.ConfirmLibraryReleaseRematch(ctx, intent, confirmation); !errors.Is(err, injected) {
+			t.Fatalf("artwork admission did not fail the binding transaction: %v", err)
+		}
+		lockCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := lockOutputAdmissionGateExclusive(lockCtx, probe); err != nil {
+			t.Fatalf("acquire exclusive output gate after failed rematch: %v", err)
+		}
+	}()
 	assertProtection("failed rematch")
+	if got, err := readMetadataEdition(ctx, db, local, position); err != nil || got != original {
+		t.Fatalf("failed rematch changed accepted pair: %+v, %v", got, err)
+	}
 	var rolledBackBinding uuid.UUID
 	if err := db.NewRaw(`SELECT provider_release_id FROM provider_local_release WHERE local_release_id=?`, local).
 		Scan(ctx, &rolledBackBinding); err != nil || rolledBackBinding != oldRelease {
@@ -461,6 +522,10 @@ func TestManualReleaseRematchMovesExactBindingsPostgreSQL(t *testing.T) {
 	}
 	if releaseID != graph.Releases[0].ID || trackID != graph.Tracks[0].ID || positionTrack != localTrack || title != "local title" {
 		t.Fatalf("unexpected moved state: %s %s %s %q", releaseID, trackID, positionTrack, title)
+	}
+	if got, err := readMetadataEdition(ctx, db, local, position); err != nil || !got.Admitted || got.Pinned ||
+		got.DecisionID == original.DecisionID || got.ProviderReleaseID != releaseID || got.ProviderTrackID != trackID {
+		t.Fatalf("confirmed rematch lost accepted pair: %+v, %v", got, err)
 	}
 	var receipts, issues, aliases int
 	if err := db.NewRaw(`SELECT (SELECT count(*) FROM musicbrainz_manual_release_receipt WHERE request_id=?), (SELECT count(*) FROM musicbrainz_lookup_issue WHERE provider_source_id=? AND mbid=?), (SELECT count(*) FROM musicbrainz_accepted_alias WHERE provider_id=? AND entity_kind='release' AND old_mbid=?)`, confirmation.RequestID, source.ID, old, provider.ID, old).Scan(ctx, &receipts, &issues, &aliases); err != nil {

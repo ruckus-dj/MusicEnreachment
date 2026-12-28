@@ -94,8 +94,9 @@ func TestMusicBrainzTTLPreWireWaitPostgreSQL(t *testing.T) {
 						exec(`INSERT INTO provider_release(id,provider_id,provider_key,title)
 							SELECT ?,id,?,'Album' FROM provider WHERE code='local'`, edition, edition.String())
 						exec(testpostgres.BindingSQL("release", `SELECT id,?::uuid,?::uuid,'manual',NULL FROM provider WHERE code='local'`), edition, release)
-						exec(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted)
-							SELECT ?,id,?,true,false FROM provider WHERE code='local'`, release, edition)
+						if err := persistence.NewSetupManagerRepository(db).SetMetadataEdition(ctx, release, uuid.Nil, edition); err != nil {
+							t.Fatal(err)
+						}
 						exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,
 							epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
 							SELECT source_sha256,id,?,output_epoch,?,?, '{}','{}','{}','{}',1,now()

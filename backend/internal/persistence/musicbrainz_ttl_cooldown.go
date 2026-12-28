@@ -71,7 +71,8 @@ func musicBrainzTTLIntentSQL(alias string) string {
 // recordMusicBrainzTTLFailure is called under the shared configuration lock,
 // in the same transaction that changes the active operation to failed.
 func recordMusicBrainzTTLFailure(ctx context.Context, tx bun.Tx, operation *Operation) error {
-	if !IsMusicBrainzTTLOperation(operation) || operation.FinishedAt == nil {
+	if operation == nil || operation.FinishedAt == nil ||
+		(!IsMusicBrainzTTLOperation(operation) && !recordingIdentityLookupFailed(operation)) {
 		return nil
 	}
 	_, err := tx.ExecContext(ctx, `INSERT INTO provider_musicbrainz_ttl_cooldown
@@ -118,9 +119,16 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, configLock); err != nil {
 			return fmt.Errorf("recover provider operation: lock configuration: %w", err)
 		}
+		// River can discard the only attempt after acceptance committed.
+		// Decide from the locked row, since the ACK can race candidate discovery.
+		const acknowledged = `kind='provider_release_lookup' AND provider_explicit_refresh
+			AND input_snapshot->>'catalog_match_refresh' IS NOT NULL
+			AND provider_result_kind='response' AND provider_result_epoch=provider_execution_epoch`
 		operation := new(Operation)
 		err := tx.NewRaw(operationWriteModelReturningSQL(`UPDATE operation
-			SET state='failed', stage='provider_fetch_failed', safe_error=?, finished_at=now(), updated_at=now()
+			SET state=CASE WHEN `+acknowledged+` THEN 'succeeded' ELSE 'failed' END,
+			    stage=CASE WHEN `+acknowledged+` THEN 'provider_response_saved' ELSE 'provider_fetch_failed' END,
+			    safe_error=CASE WHEN `+acknowledged+` THEN NULL ELSE ? END, finished_at=now(), updated_at=now()
 			WHERE id=? AND kind=? AND attempt=? AND provider_execution_epoch=?
 			  AND river_job_id IS NOT DISTINCT FROM ?
 			  AND state IN ('queued','running') AND state=? AND stage=?
@@ -135,15 +143,17 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("recover provider operation: fail operation: %w", err)
+			return fmt.Errorf("recover provider operation: settle operation: %w", err)
 		}
 		if terminal != nil {
 			if err := terminal.confirmRecovery(ctx, tx, operation); err != nil {
 				return err
 			}
 		}
-		if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
-			return err
+		if operation.State == "failed" {
+			if err := recordMusicBrainzTTLFailure(ctx, tx, operation); err != nil {
+				return err
+			}
 		}
 		if err := settleMatchingProviderDependencies(ctx, tx, repository.riverInserter, operation); err != nil {
 			return err

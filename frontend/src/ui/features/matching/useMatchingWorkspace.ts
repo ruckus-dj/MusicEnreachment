@@ -32,6 +32,7 @@ type Preview = {
   key: string;
   request: MatchingSaveRequest;
   assignedRows: MatchingPreviewRow[];
+  rejected?: boolean;
 };
 
 type Feedback = {
@@ -104,7 +105,9 @@ export function useMatchingWorkspace({
     ? targets.find(
         (target) => target.mode === "local" && target.id === localReleaseId,
       )
-    : (routeTarget ?? rememberedTarget ?? group?.defaultTarget);
+    : releaseId
+      ? routeTarget
+      : (rememberedTarget ?? group?.defaultTarget);
   const groupId = group?.id;
   const targetKey = JSON.stringify([
     groupId,
@@ -258,7 +261,7 @@ export function useMatchingWorkspace({
       key: group.id,
       releaseId: prepareReleaseId,
       selectionKey: targetKey,
-      disabled: hidden,
+      disabled: hidden || !data.preparationEnabled,
       prepare: data.prepare,
       onPrepared: (selection: ManualSearchSelection) => choose(selection, true),
     },
@@ -327,6 +330,32 @@ export function useMatchingWorkspace({
   const assignedTracks = Object.keys(associations).length;
   const used = new Set(Object.values(associations).flat());
   const free = [...activeFileIds].filter((id) => !used.has(id)).length;
+  const review = board.review;
+  const weak =
+    review?.pairs.filter((pair) => pair.score < review.threshold) ?? [];
+  const openPairs = weak.filter(
+    (pair) =>
+      activeFileIds.has(pair.sourceId) &&
+      positionById.has(pair.trackId) &&
+      !associations[pair.trackId]?.includes(pair.sourceId),
+  );
+  const currentPair = weak.find(
+    (pair) =>
+      pair.sourceId === inspectedFile?.id &&
+      pair.trackId === inspected?.track_id,
+  );
+  function previewPosition(trackId: string, sourceId: string) {
+    const pair = weak.find(
+      (item) => item.sourceId === sourceId && item.trackId === trackId,
+    );
+    const label = board?.positionLabels[trackId];
+    return pair
+      ? [
+          label,
+          matchingMessage(locale, "manualPair", { score: pair.score }),
+        ].join(" · ")
+      : label;
+  }
   const assignedRows = positions.flatMap(({ track_id }) =>
     (associations[track_id] ?? []).flatMap((id) => {
       const file = allSources.get(id);
@@ -335,7 +364,7 @@ export function useMatchingWorkspace({
             {
               key: id,
               source: file.label,
-              position: board.positionLabels[track_id],
+              position: previewPosition(track_id, id),
             },
           ]
         : [];
@@ -367,6 +396,26 @@ export function useMatchingWorkspace({
 
   return {
     ...common,
+    pairReview:
+      review && (review.reason || openPairs.length)
+        ? {
+            reason: review.reason && matchingMessage(locale, review.reason),
+            explanation:
+              review.reason &&
+              matchingMessage(
+                locale,
+                review.reason === "changed"
+                  ? "changedDetail"
+                  : "unconfirmedDetail",
+              ),
+            threshold: review.threshold,
+            pairs: openPairs.map((pair) => ({
+              ...pair,
+              file: allSources.get(pair.sourceId)?.label ?? pair.sourceId,
+              position: board.positionLabels[pair.trackId],
+            })),
+          }
+        : undefined,
     selectedEdition: {
       title: board.release.title,
       detail,
@@ -388,6 +437,13 @@ export function useMatchingWorkspace({
       associations,
       selectedSourceId: sourceDeselected ? null : (inspectedFile?.id ?? null),
       inspectedTrackId: inspected?.track_id,
+      pairScore:
+        review && currentPair && !sourceDeselected
+          ? matchingMessage(locale, "weakPair", {
+              score: currentPair.score,
+              threshold: review.threshold,
+            })
+          : undefined,
       onSelectedSourceChange: (id) => {
         if (id) inspectFile(id);
         else deselectSource(true);
@@ -479,14 +535,21 @@ export function useMatchingWorkspace({
             ),
           ].join(" · "),
           rows: previewRows,
-          notice: stale ? matchingMessage(locale, "stalePreview") : undefined,
+          notice: stale
+            ? matchingMessage(locale, "stalePreview")
+            : preview.rejected
+              ? matchingMessage(locale, "rejected")
+              : undefined,
           primary: {
             label: linkCopy.save,
-            disabled: stale || !previewAssignedIds.size,
+            disabled: stale || preview.rejected || !previewAssignedIds.size,
             onPress: () => {
-              if (stale) return;
+              if (stale || preview.rejected) return;
               const result = data.saveLinks(preview.request);
-              if (!result) return;
+              if (!result) {
+                setPreview({ ...preview, rejected: true });
+                return;
+              }
               setPreview(undefined);
               focusReceipt(result.receiptId);
               setEditsByTarget((previous) => {

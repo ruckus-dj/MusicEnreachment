@@ -30,7 +30,6 @@ export interface AlbumReview {
 export interface AlbumReviewConfirmation {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
-  provider_release_id?: string;
   /**
      * @minLength 64
      * @maxLength 64
@@ -140,6 +139,355 @@ export interface CatalogConfirmInputBody {
   request_id: string;
   /** @pattern ^[0-9a-f]{64}$ */
   token: string;
+}
+
+export interface CatalogMatchBlocker {
+  code: string;
+  position_id: string;
+}
+
+export interface MetadataSourceKey {
+  provider: string;
+  provider_release_id: string;
+  provider_track_id: string;
+}
+
+/**
+ * @nullable
+ */
+export type CatalogMatchPositionAssignmentAfter = typeof CatalogMatchPositionAssignmentAfter[keyof typeof CatalogMatchPositionAssignmentAfter] | null;
+
+
+export const CatalogMatchPositionAssignmentAfter = {
+  automatic: 'automatic',
+  manual: 'manual',
+} as const;
+
+/**
+ * @nullable
+ */
+export type CatalogMatchPositionAssignmentBefore = typeof CatalogMatchPositionAssignmentBefore[keyof typeof CatalogMatchPositionAssignmentBefore] | null;
+
+
+export const CatalogMatchPositionAssignmentBefore = {
+  automatic: 'automatic',
+  manual: 'manual',
+} as const;
+
+export type CatalogMatchPositionComparison = typeof CatalogMatchPositionComparison[keyof typeof CatalogMatchPositionComparison];
+
+
+export const CatalogMatchPositionComparison = {
+  same: 'same',
+  different: 'different',
+  unknown: 'unknown',
+} as const;
+
+export interface CatalogMatchRecording {
+  id: string;
+  label?: string;
+  namespace: string;
+}
+
+export type CatalogMatchEffectsFile = typeof CatalogMatchEffectsFile[keyof typeof CatalogMatchEffectsFile];
+
+
+export const CatalogMatchEffectsFile = {
+  unchanged: 'unchanged',
+  blocked: 'blocked',
+  unpublished: 'unpublished',
+} as const;
+
+export type CatalogMatchEffectsPath = typeof CatalogMatchEffectsPath[keyof typeof CatalogMatchEffectsPath];
+
+
+export const CatalogMatchEffectsPath = {
+  unchanged: 'unchanged',
+  blocked: 'blocked',
+  unpublished: 'unpublished',
+} as const;
+
+export type CatalogMatchEffectsTags = typeof CatalogMatchEffectsTags[keyof typeof CatalogMatchEffectsTags];
+
+
+export const CatalogMatchEffectsTags = {
+  unchanged: 'unchanged',
+  blocked: 'blocked',
+  unpublished: 'unpublished',
+} as const;
+
+export interface CatalogMatchEffects {
+  file: CatalogMatchEffectsFile;
+  path: CatalogMatchEffectsPath;
+  tags: CatalogMatchEffectsTags;
+}
+
+export interface CatalogMatchPosition {
+  after: MetadataSourceKey | null;
+  album: MetadataSourceKey | null;
+  /** @nullable */
+  assignment_after: CatalogMatchPositionAssignmentAfter;
+  /** @nullable */
+  assignment_before: CatalogMatchPositionAssignmentBefore;
+  before: MetadataSourceKey | null;
+  comparison: CatalogMatchPositionComparison;
+  current: MetadataSourceKey | null;
+  current_recording: CatalogMatchRecording | null;
+  effects: CatalogMatchEffects;
+  explicit: boolean;
+  medium: number;
+  needs_approval: boolean;
+  origin_unknown: boolean;
+  pending: boolean;
+  pending_proven: boolean;
+  pending_source: MetadataSourceKey | null;
+  pin: MetadataSourceKey | null;
+  position: number;
+  position_id: string;
+  proposed_recording: CatalogMatchRecording | null;
+  published: boolean;
+  recording_bound: boolean;
+  recording_id: string;
+  relative_path: string;
+  /** @nullable */
+  score: number | null;
+  title: string;
+  weak: boolean;
+}
+
+export interface CatalogMatchTarget {
+  displayed_number: string;
+  medium: number;
+  position: number;
+  provider_track_id: string;
+  recording: CatalogMatchRecording | null;
+  title: string;
+}
+
+export interface CatalogMatchCandidate {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  album_pinned: boolean;
+  /** @nullable */
+  before_edition: string | null;
+  blockers: CatalogMatchBlocker[];
+  edition_id: string;
+  needs_approval: boolean;
+  positions: CatalogMatchPosition[];
+  provider: string;
+  release_id: string;
+  targets: CatalogMatchTarget[];
+  threshold: number;
+}
+
+export type CatalogMatchConfirmInputBodyProvider = typeof CatalogMatchConfirmInputBodyProvider[keyof typeof CatalogMatchConfirmInputBodyProvider];
+
+
+export const CatalogMatchConfirmInputBodyProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface CatalogMatchPair {
+  explicit: boolean;
+  position_id: string;
+  provider_track_id: string;
+}
+
+export interface CatalogMatchConfirmInputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  accept_manual: boolean;
+  edition_id: string;
+  pairs: CatalogMatchPair[];
+  provider: CatalogMatchConfirmInputBodyProvider;
+  request_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
+export type CatalogMatchDraftProvider = typeof CatalogMatchDraftProvider[keyof typeof CatalogMatchDraftProvider];
+
+
+export const CatalogMatchDraftProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface CatalogMatchDraft {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  edition_id: string;
+  pairs: CatalogMatchPair[];
+  provider: CatalogMatchDraftProvider;
+}
+
+export interface CatalogMatchEdition {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  edition_id: string;
+  id: string;
+  provider: string;
+}
+
+export interface CatalogMatchHit {
+  artist_credit?: string;
+  country?: string;
+  date?: string;
+  id: string;
+  title: string;
+  track_count?: number;
+  url?: string;
+}
+
+export type CatalogMatchLookupProvider = typeof CatalogMatchLookupProvider[keyof typeof CatalogMatchLookupProvider];
+
+
+export const CatalogMatchLookupProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface CatalogMatchLookup {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  provider: CatalogMatchLookupProvider;
+  /** For a MusicBrainz page selection, pass the search operation ID. Omit for direct MBID or URL entry and Local. */
+  search_operation_id?: string;
+  /**
+     * @minLength 1
+     * @maxLength 2048
+     */
+  selected: string;
+}
+
+export interface CatalogMatchPreviewResponse {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  album_pinned: boolean;
+  /** @nullable */
+  before_edition: string | null;
+  blockers: CatalogMatchBlocker[];
+  edition_id: string;
+  needs_approval: boolean;
+  positions: CatalogMatchPosition[];
+  provider: string;
+  release_id: string;
+  targets: CatalogMatchTarget[];
+  threshold: number;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
+export interface CatalogMatchReceipt {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  changed: number;
+  new_manual: number;
+  release_id: string;
+  request_id: string;
+  token: string;
+}
+
+export type CatalogMatchRefreshActionAction = typeof CatalogMatchRefreshActionAction[keyof typeof CatalogMatchRefreshActionAction];
+
+
+export const CatalogMatchRefreshActionAction = {
+  standard: 'standard',
+  accepted: 'accepted',
+  unavailable: 'unavailable',
+} as const;
+
+export interface CatalogMatchRefreshAction {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  action: CatalogMatchRefreshActionAction;
+  edition_id: string;
+  mbid: string;
+  reason: string;
+  refresh_token?: string;
+  warning?: string;
+}
+
+export interface CatalogMatchRefreshRequest {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  lookup_operation_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  refresh_token: string;
+  request_id: string;
+}
+
+export type CatalogMatchRefreshStatusResult = typeof CatalogMatchRefreshStatusResult[keyof typeof CatalogMatchRefreshStatusResult];
+
+
+export const CatalogMatchRefreshStatusResult = {
+  pending: 'pending',
+  failed: 'failed',
+  stale: 'stale',
+  incomplete: 'incomplete',
+  preview_required: 'preview_required',
+} as const;
+
+export interface CatalogMatchRefreshStatus {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  edition_id: string;
+  lookup_operation_id: string;
+  mbid: string;
+  operation_id: string;
+  request_id: string;
+  response_saved: boolean;
+  result: CatalogMatchRefreshStatusResult;
+  stage: string;
+  state: string;
+}
+
+export interface CatalogMatchResults {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  items: CatalogMatchHit[];
+  limit: number;
+  offset: number;
+  provider: string;
+  total: number;
+}
+
+export type CatalogMatchSearchProvider = typeof CatalogMatchSearchProvider[keyof typeof CatalogMatchSearchProvider];
+
+
+export const CatalogMatchSearchProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface CatalogMatchSearch {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  /**
+     * @minimum 1
+     * @maximum 100
+     */
+  limit: number;
+  /**
+     * @minimum 0
+     * @maximum 2147483647
+     */
+  offset: number;
+  provider: CatalogMatchSearchProvider;
+  /**
+     * @minLength 1
+     * @maxLength 1024
+     */
+  query: string;
+}
+
+export interface CatalogMatchStart {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  edition?: CatalogMatchEdition;
+  operation_id?: string;
+  page?: CatalogMatchResults;
 }
 
 export type CatalogPreferenceCode = typeof CatalogPreferenceCode[keyof typeof CatalogPreferenceCode];
@@ -3320,12 +3668,6 @@ export interface MediaPolicy {
   refresh_hours: MediaPolicyRefreshHours;
 }
 
-export interface MetadataEditionPin {
-  /** A URL to the JSON Schema for this object. */
-  readonly $schema?: string;
-  provider_release_id: string;
-}
-
 export interface MetadataEditionSettings {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -3375,6 +3717,192 @@ export interface MetadataSource {
   token: string;
   /** @nullable */
   tracks: MetadataSourceTrack[] | null;
+}
+
+export interface MetadataSourceBlocker {
+  position_id: string;
+  reason: string;
+}
+
+export interface MetadataSourceState {
+  effective: MetadataSourceKey | null;
+  pinned: boolean;
+  saved: MetadataSourceKey | null;
+}
+
+export interface MetadataSourceChange {
+  after: MetadataSourceState;
+  before: MetadataSourceState;
+  position_id: string;
+}
+
+export type MetadataSourceCommandAction = typeof MetadataSourceCommandAction[keyof typeof MetadataSourceCommandAction];
+
+
+export const MetadataSourceCommandAction = {
+  pin: 'pin',
+  unpin: 'unpin',
+} as const;
+
+export type MetadataSourceCommandScope = typeof MetadataSourceCommandScope[keyof typeof MetadataSourceCommandScope];
+
+
+export const MetadataSourceCommandScope = {
+  album: 'album',
+  position: 'position',
+} as const;
+
+export interface MetadataSourceCommand {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  action: MetadataSourceCommandAction;
+  position_id?: string;
+  provider_release_id?: string;
+  scope: MetadataSourceCommandScope;
+}
+
+export type MetadataSourceConfirmAction = typeof MetadataSourceConfirmAction[keyof typeof MetadataSourceConfirmAction];
+
+
+export const MetadataSourceConfirmAction = {
+  pin: 'pin',
+  unpin: 'unpin',
+} as const;
+
+export type MetadataSourceConfirmScope = typeof MetadataSourceConfirmScope[keyof typeof MetadataSourceConfirmScope];
+
+
+export const MetadataSourceConfirmScope = {
+  album: 'album',
+  position: 'position',
+} as const;
+
+export interface MetadataSourceConfirm {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  action: MetadataSourceConfirmAction;
+  allow_full_projection?: boolean;
+  position_id?: string;
+  provider_release_id?: string;
+  request_id: string;
+  scope: MetadataSourceConfirmScope;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
+export interface MetadataSourceConfirmation {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  queued: number;
+  release_id: string;
+  request_id: string;
+  source: MetadataSource;
+  token: string;
+}
+
+export interface MetadataTagChange {
+  /** @nullable */
+  after: string[] | null;
+  /** @nullable */
+  before: string[] | null;
+}
+
+export type MetadataSourceFileDiffTags = {[key: string]: MetadataTagChange};
+
+export type MetadataSourceLyricsEffect = typeof MetadataSourceLyricsEffect[keyof typeof MetadataSourceLyricsEffect];
+
+
+export const MetadataSourceLyricsEffect = {
+  pending: 'pending',
+  keep: 'keep',
+  replace: 'replace',
+  remove: 'remove',
+  none: 'none',
+} as const;
+
+export type MetadataSourceLyricsState = typeof MetadataSourceLyricsState[keyof typeof MetadataSourceLyricsState];
+
+
+export const MetadataSourceLyricsState = {
+  needsPreparation: 'needsPreparation',
+  preparing: 'preparing',
+  found: 'found',
+  absent: 'absent',
+  instrumental: 'instrumental',
+  failed: 'failed',
+  disabled: 'disabled',
+} as const;
+
+export interface MetadataSourceLyrics {
+  effect: MetadataSourceLyricsEffect;
+  retryable: boolean;
+  state: MetadataSourceLyricsState;
+}
+
+export interface MetadataSourceFileDiff {
+  after_path: string;
+  before_path: string;
+  empty: boolean;
+  generation: string;
+  lyrics: MetadataSourceLyrics;
+  origin_unknown: boolean;
+  position_id: string;
+  tags: MetadataSourceFileDiffTags;
+}
+
+export interface MetadataSourceIntent {
+  position_id: string;
+  provider_release_id: string;
+  release_id: string;
+}
+
+export type MetadataSourcePrepareAction = typeof MetadataSourcePrepareAction[keyof typeof MetadataSourcePrepareAction];
+
+
+export const MetadataSourcePrepareAction = {
+  pin: 'pin',
+  unpin: 'unpin',
+} as const;
+
+export type MetadataSourcePrepareScope = typeof MetadataSourcePrepareScope[keyof typeof MetadataSourcePrepareScope];
+
+
+export const MetadataSourcePrepareScope = {
+  album: 'album',
+  position: 'position',
+} as const;
+
+export interface MetadataSourcePrepare {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  action: MetadataSourcePrepareAction;
+  position_id?: string;
+  provider_release_id?: string;
+  retry?: boolean;
+  scope: MetadataSourcePrepareScope;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
+export interface MetadataSourcePreview {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  active_review: boolean;
+  /** @nullable */
+  affected: MetadataSourceChange[] | null;
+  /** @nullable */
+  blockers: MetadataSourceBlocker[] | null;
+  /** @nullable */
+  file_diff: MetadataSourceFileDiff[] | null;
+  /**
+     * Inherited pairs before and after the album decision, masked by unchanged position pins.
+     * @nullable
+     */
+  hidden_album_changes?: MetadataSourceChange[] | null;
+  intent: MetadataSourceIntent;
+  requires_full_projection: boolean;
+  selection: MetadataSourceChange;
+  token: string;
 }
 
 export interface MovePreflightBody {
@@ -3771,6 +4299,12 @@ export interface OperationsPipelineBody {
   subprocesses: OperationsPipelineSubprocesses;
 }
 
+export interface PrepareOutputBody {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  queued: number;
+}
+
 export interface PublicationLyricsInputBody {
   /** A URL to the JSON Schema for this object. */
   readonly $schema?: string;
@@ -3778,6 +4312,193 @@ export interface PublicationLyricsInputBody {
   expected_generation: string;
   /** @minimum 0 */
   expected_metadata_revision: number;
+}
+
+export type RecordingIdentityBlockerCode = typeof RecordingIdentityBlockerCode[keyof typeof RecordingIdentityBlockerCode];
+
+
+export const RecordingIdentityBlockerCode = {
+  source_unavailable: 'source_unavailable',
+  target_unverified: 'target_unverified',
+  binding_changed: 'binding_changed',
+  target_owned: 'target_owned',
+  foreign_position: 'foreign_position',
+  manual_conflict: 'manual_conflict',
+  missing_snapshot: 'missing_snapshot',
+  active_publication: 'active_publication',
+  pending_unverified: 'pending_unverified',
+  projection_unverified: 'projection_unverified',
+  path_conflict: 'path_conflict',
+  review_pending: 'review_pending',
+} as const;
+
+export interface RecordingIdentityBlocker {
+  code: RecordingIdentityBlockerCode;
+  position_id: string;
+  release_id: string;
+}
+
+export type RecordingIdentityConfirmProvider = typeof RecordingIdentityConfirmProvider[keyof typeof RecordingIdentityConfirmProvider];
+
+
+export const RecordingIdentityConfirmProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface RecordingIdentityConfirm {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  accept_manual: boolean;
+  current_id: string;
+  provider: RecordingIdentityConfirmProvider;
+  recording_id: string;
+  request_id: string;
+  target_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token: string;
+}
+
+export type RecordingIdentityCurrentTags = {[key: string]: string[]};
+
+export interface RecordingIdentityKey {
+  edition_id: string;
+  provider: string;
+  provider_track_id: string;
+}
+
+export interface RecordingIdentityCurrent {
+  generation: string;
+  output_epoch: string;
+  relative_path: string;
+  source: RecordingIdentityKey | null;
+  tags: RecordingIdentityCurrentTags;
+}
+
+export type RecordingIdentityDraftProvider = typeof RecordingIdentityDraftProvider[keyof typeof RecordingIdentityDraftProvider];
+
+
+export const RecordingIdentityDraftProvider = {
+  local: 'local',
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface RecordingIdentityDraft {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  current_id: string;
+  provider: RecordingIdentityDraftProvider;
+  recording_id: string;
+  target_id: string;
+}
+
+export type RecordingIdentityEffectsFile = typeof RecordingIdentityEffectsFile[keyof typeof RecordingIdentityEffectsFile];
+
+
+export const RecordingIdentityEffectsFile = {
+  unchanged: 'unchanged',
+  unpublished: 'unpublished',
+  blocked: 'blocked',
+} as const;
+
+export type RecordingIdentityProjectionTags = {[key: string]: string[]};
+
+export interface RecordingIdentityProjection {
+  /** @nullable */
+  relative_path: string | null;
+  tags: RecordingIdentityProjectionTags;
+}
+
+export interface RecordingIdentityEffects {
+  after: RecordingIdentityProjection | null;
+  before: RecordingIdentityProjection | null;
+  complete: boolean;
+  file: RecordingIdentityEffectsFile;
+}
+
+export type RecordingIdentityLookupProvider = typeof RecordingIdentityLookupProvider[keyof typeof RecordingIdentityLookupProvider];
+
+
+export const RecordingIdentityLookupProvider = {
+  musicbrainz: 'musicbrainz',
+} as const;
+
+export interface RecordingIdentityLookup {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  current_id: string;
+  provider: RecordingIdentityLookupProvider;
+  recording_id: string;
+  target_id: string;
+}
+
+export interface RecordingIdentityLookupResponse {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  operation_id: string;
+}
+
+export interface RecordingIdentityRecording {
+  id: string;
+  label: string;
+  namespace: string;
+}
+
+export interface RecordingIdentityPosition {
+  album: RecordingIdentityKey | null;
+  current: RecordingIdentityCurrent | null;
+  effective: RecordingIdentityKey | null;
+  effects: RecordingIdentityEffects;
+  live: RecordingIdentityKey | null;
+  medium: number;
+  origin_unknown: boolean;
+  pending: boolean;
+  pending_proven: boolean;
+  pending_source: RecordingIdentityKey | null;
+  pin: RecordingIdentityKey | null;
+  position: number;
+  position_id: string;
+  provider_recording: RecordingIdentityRecording | null;
+  published: boolean;
+  recording_bound_after: boolean;
+  recording_bound_before: boolean;
+  recording_id: string;
+  release_id: string;
+  track_id: string;
+}
+
+export interface RecordingIdentityPreviewResponse {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  affected_positions: number;
+  affected_releases: number;
+  blockers: RecordingIdentityBlocker[];
+  complete: boolean;
+  current: RecordingIdentityRecording;
+  current_id: string;
+  method_before: string;
+  needs_approval: boolean;
+  positions: RecordingIdentityPosition[];
+  provider: string;
+  recording_id: string;
+  release_id: string;
+  target: RecordingIdentityRecording;
+  target_id: string;
+  /** @pattern ^[0-9a-f]{64}$ */
+  token?: string;
+}
+
+export interface RecordingIdentityReceipt {
+  /** A URL to the JSON Schema for this object. */
+  readonly $schema?: string;
+  affected_positions: number;
+  affected_releases: number;
+  current_id: string;
+  provider: string;
+  recording_id: string;
+  release_id: string;
+  request_id: string;
+  target_id: string;
 }
 
 export interface ReleaseCoverPositionOperation {
@@ -4606,35 +5327,11 @@ export const ListLibraryReleasesAvailability = {
   missing: 'missing',
 } as const;
 
-export type UnpinMetadataEditionParams = {
-/**
- * Omit to address the album.
- */
-position_id?: string;
-/**
- * Token returned by the album metadata-source read.
- * @pattern ^[0-9a-f]{64}$
- */
-expected_token?: string;
-};
-
 export type GetMetadataEditionParams = {
 /**
  * Omit to address the album.
  */
 position_id?: string;
-};
-
-export type PinMetadataEditionParams = {
-/**
- * Omit to address the album.
- */
-position_id?: string;
-/**
- * Token returned by the album metadata-source read.
- * @pattern ^[0-9a-f]{64}$
- */
-expected_token?: string;
 };
 
 export type GetLibraryReleaseRematchCandidateParams = {

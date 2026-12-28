@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -23,13 +24,13 @@ const (
 	PublicationLyricsLookupFailed  = "failed"
 )
 
-// PublicationLyricsLookup is the durable result of one exact provider lookup.
-// The lookup key binds the request to the selected source authority and the
-// complete LRCLIB request fields, so a result can never satisfy another source
-// or another metadata revision.
+// PublicationLyricsLookup belongs either to a selected source or to a
+// temporary metadata preview. The latter never carries source authority.
 type PublicationLyricsLookup struct {
 	bun.BaseModel `bun:"table:publication_lyrics_lookup"`
 
+	MetadataIntent          *MetadataSourceIntent            `bun:"metadata_intent,type:jsonb,nullzero"`
+	MetadataResult          *PublicationPreparedLyrics       `bun:"metadata_result,type:jsonb,nullzero"`
 	ID                      uuid.UUID                        `bun:"id,pk,type:uuid"`
 	LookupKey               string                           `bun:"lookup_key"`
 	ReleaseID               uuid.UUID                        `bun:"release_id,type:uuid"`
@@ -85,7 +86,7 @@ func (repository *SetupManagerRepository) ReadPublicationLyricsPreviewContext(ct
 }
 
 func (start PublicationLyricsLookupStart) Validate() error {
-	if start.OperationID == uuid.Nil || start.LookupKey == "" || start.ReleaseID == uuid.Nil || start.PositionID == uuid.Nil ||
+	if start.OperationID == uuid.Nil || start.LookupKey == "" || strings.HasPrefix(start.LookupKey, "metadata:") || start.ReleaseID == uuid.Nil || start.PositionID == uuid.Nil ||
 		start.CurrentGeneration == uuid.Nil || start.SourceAuthorityRevision == uuid.Nil || start.AssociationID == uuid.Nil ||
 		len(start.CanonicalSourceSHA256) != 0 && len(start.CanonicalSourceSHA256) != sha256.Size || !start.Lookup.Enabled ||
 		start.Lookup.Artist == "" || start.Lookup.Track == "" || start.Lookup.DurationSeconds == nil || *start.Lookup.DurationSeconds <= 0 {
@@ -112,7 +113,7 @@ func readPublicationLyricsLookup(ctx context.Context, database bun.IDB, key stri
 		return nil, errors.New("read publication lyrics lookup: key is required")
 	}
 	lookup := new(PublicationLyricsLookup)
-	if err := database.NewSelect().Model(lookup).Where("lookup_key = ?", key).Scan(ctx); err != nil {
+	if err := database.NewSelect().Model(lookup).Where("metadata_intent IS NULL AND lookup_key = ?", key).Scan(ctx); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
@@ -171,7 +172,7 @@ func (repository *SetupManagerRepository) StartPublicationLyricsLookup(
 			}
 			reset, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
 				SET state='queued', operation_id=?, source='', lyrics='', sha256='', warning_code='', safe_error='', updated_at=now()
-				WHERE id=? AND operation_id=? AND state='failed'`, start.OperationID, existing.ID, existing.OperationID)
+				WHERE metadata_intent IS NULL AND id=? AND operation_id=? AND state='failed'`, start.OperationID, existing.ID, existing.OperationID)
 			if err := checkPublicationLyricsLookupWrite("reset failed intent", reset, err); err != nil {
 				if errors.Is(err, errPublicationLyricsLookupChanged) {
 					continue
@@ -264,7 +265,7 @@ func (repository *SetupManagerRepository) CompletePublicationLyricsLookup(ctx co
 		}
 		updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
 			SET state='ready', operation_id=NULL, source=?, lyrics=?, sha256=?, warning_code=?, safe_error='', updated_at=now()
-			WHERE operation_id=? AND state IN ('queued','running')`,
+			WHERE metadata_intent IS NULL AND operation_id=? AND state IN ('queued','running')`,
 			prepared.Source, prepared.Lyrics, prepared.SHA256, prepared.WarningCode, operationID)
 		if err := checkPublicationLyricsLookupWrite("save result", updated, err); err != nil {
 			return err
@@ -291,6 +292,10 @@ func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx contex
 		if err != nil {
 			return err
 		}
+		failure, err := repository.lyricsFailure(ctx, tx, operationID, safe)
+		if err != nil {
+			return err
+		}
 		settled, err := tx.ExecContext(ctx, operationWriteSQL(`UPDATE operation SET state='failed', stage='lyrics_preparation_failed',
 			safe_error=?, finished_at=now(), updated_at=now()
 			WHERE id=? AND kind=? AND state IN ('queued','running') AND river_job_id=?`),
@@ -298,7 +303,7 @@ func (repository *SetupManagerRepository) FailPublicationLyricsLookup(ctx contex
 		if err := checkPublicationLyricsLookupWrite("fail operation", settled, err); err != nil {
 			return err
 		}
-		if err := failPublicationLyricsLookupIntent(ctx, tx, operationID, safe); err != nil {
+		if err := failure.apply(ctx, tx, operationID); err != nil {
 			return err
 		}
 		if hasFacts {
@@ -359,10 +364,39 @@ func checkPublicationLyricsLookupWrite(action string, result sql.Result, err err
 	}
 }
 
-func failPublicationLyricsLookupIntent(ctx context.Context, tx bun.Tx, operationID uuid.UUID, safe string) error {
+type lyricsLookupFailure struct {
+	safe    string
+	discard *PublicationLyricsLookup
+}
+
+// Lock the catalog before the operation for metadata intents. Source
+// republish retains its original operation, lookup and River write order.
+func (repository *SetupManagerRepository) lyricsFailure(ctx context.Context, tx bun.Tx, operationID uuid.UUID, safe string) (lyricsLookupFailure, error) {
+	var row PublicationLyricsLookup
+	err := tx.NewSelect().Model(&row).Where("metadata_intent IS NOT NULL AND operation_id=?", operationID).Scan(ctx)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lyricsLookupFailure{safe: safe}, nil
+	}
+	if err != nil {
+		return lyricsLookupFailure{}, err
+	}
+	plan, err := repository.metadataLyricsDelivery(ctx, tx, &row, true)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrPublicationPositionNotFound) {
+		return lyricsLookupFailure{}, err
+	}
+	if plan == nil {
+		return lyricsLookupFailure{discard: &row}, nil
+	}
+	return lyricsLookupFailure{safe: "lyrics_lookup_failed"}, nil
+}
+
+func (failure lyricsLookupFailure) apply(ctx context.Context, tx bun.Tx, operationID uuid.UUID) error {
+	if failure.discard != nil {
+		return discardMetadataLyrics(ctx, tx, failure.discard)
+	}
 	updated, err := tx.ExecContext(ctx, `UPDATE publication_lyrics_lookup
 		SET state='failed', source='', lyrics='', sha256='', warning_code=?, safe_error=?, updated_at=now()
-		WHERE operation_id=? AND state IN ('queued','running')`, safe, safe, operationID)
+		WHERE operation_id=? AND state IN ('queued','running')`, failure.safe, failure.safe, operationID)
 	return checkPublicationLyricsLookupWrite("save failure", updated, err)
 }
 
@@ -418,7 +452,7 @@ func (job publicationLyricsJob) writeMilestone(ctx context.Context, tx bun.Tx, o
 }
 
 func validatePublicationLyricsLookupRow(row *PublicationLyricsLookup) error {
-	if row == nil || row.LookupKey == "" || row.ReleaseID == uuid.Nil || row.PositionID == uuid.Nil ||
+	if row == nil || row.MetadataIntent != nil || row.MetadataResult != nil || row.LookupKey == "" || row.ReleaseID == uuid.Nil || row.PositionID == uuid.Nil ||
 		row.CurrentGeneration == uuid.Nil || row.SourceAuthorityRevision == uuid.Nil || row.AssociationID == uuid.Nil ||
 		len(row.CanonicalSourceSHA256) != 0 && len(row.CanonicalSourceSHA256) != sha256.Size ||
 		(row.State == PublicationLyricsLookupReady) != (row.OperationID == uuid.Nil) || !row.Lookup.Enabled ||

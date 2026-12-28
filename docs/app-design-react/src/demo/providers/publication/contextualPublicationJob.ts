@@ -5,11 +5,17 @@ import {
   selectedSourceId,
   usableFile,
 } from "../incoming/incomingModel";
-import type { OriginalTrack } from "../library/catalogData";
+import {
+  effectiveReleaseDate,
+  type OriginalRelease,
+  type OriginalTrack,
+} from "../library/catalogData";
 import { demoPathInside } from "../sources/demoPathValidation";
 import {
   type DemoPublicationCatalog,
+  type PublicationAuthority,
   publicationPathOwned,
+  publicationReference,
 } from "./libraryPublicationDemo";
 import { retainedOutputIssue } from "./publicationOutput";
 
@@ -35,6 +41,27 @@ export type ContextualPublicationPreparation = {
   evidence: string;
   result: OriginalTrack;
 };
+
+export function contextualReference(
+  catalog: PublicationAuthority,
+  release: OriginalRelease,
+  track: OriginalTrack,
+) {
+  const reference = publicationReference(catalog, release, track);
+  if (
+    reference &&
+    reference.epoch > 1 &&
+    JSON.stringify(effectiveReleaseDate(release, track)) !==
+      JSON.stringify(
+        effectiveReleaseDate(release, {
+          ...track,
+          editionDate: reference.map.year ?? "",
+        }),
+      )
+  )
+    return null;
+  return reference;
+}
 
 export function prepareContextualPublication(
   catalog: ContextualPublicationCatalog,
@@ -69,6 +96,9 @@ export function prepareContextualPublication(
   // alternative changes only this assignment, so it must still be a linked
   // source of the live position.
   if (!target || !current || current.sourceId !== target.sourceId) return null;
+  const reference = contextualReference(catalog, release, current);
+  if (reference === null || catalog.publicationHeld?.(releaseId, positionId))
+    return null;
   const linkedSourceIds = new Set([
     ...(current.sourceIds ?? []),
     ...(current.sourceId ? [current.sourceId] : []),
@@ -96,7 +126,8 @@ export function prepareContextualPublication(
     exactPlan,
     catalog.files,
     projected,
-    catalog.providers,
+    // A contextual publication must not rebind the recording from a legacy link.
+    reference ? [] : catalog.providers,
     false,
     catalog.artists,
     catalog.destination,
@@ -117,6 +148,10 @@ export function prepareContextualPublication(
     )
   )
     return null;
+  if (reference) {
+    result.providerTrackId = current.providerTrackId;
+    result.published.sourceReference = reference;
+  }
   return {
     releaseId,
     positionId,
@@ -145,7 +180,7 @@ export function settleContextualPublication(
     live.evidence !== prepared.evidence
   )
     return null;
-  return structuredClone(prepared.result);
+  return live.result;
 }
 
 export function commitContextualPublication(

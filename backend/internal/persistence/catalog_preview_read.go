@@ -26,12 +26,15 @@ const catalogPreviewSQL = `WITH published AS (
 )
 SELECT album.id AS release_id, published.token, published.epoch, published.manual,
 	(` + activeAlbumReviewSQL + `) AS review,
-	(COALESCE(saved.pinned,false) OR published.overridden OR EXISTS (` + matchingManualSourcesSQL + `)) AS fixed,
+	(COALESCE(saved.pinned OR NOT saved.admitted,false) OR coverage.duplicate_track OR published.overridden
+		OR EXISTS (SELECT FROM release_track pos JOIN metadata_source_guard g ON g.position_id=pos.id
+			WHERE pos.release_id=album.id AND g.output_epoch=published.epoch
+			AND NOT EXISTS (SELECT FROM metadata_edition pin WHERE pin.position_id=pos.id AND pin.release_id=pos.release_id)) OR EXISTS (` + matchingManualSourcesSQL + `)) AS fixed,
 	saved.provider_release_id AS current_id, provider.code AS current_code, previous.title AS current_title,
 	best.provider_release_id AS candidate_id, best.code AS candidate_code, candidate.title AS candidate_title,
 	CASE WHEN entity.field_evidence->'title' IS NOT NULL THEN entity.fields->>'title' END AS accepted_title,
 	CASE WHEN entity.field_evidence->'disambiguation' IS NOT NULL THEN entity.fields->>'disambiguation' END AS disambiguation,
-	coverage.total, coverage.covered, coverage.pinned_positions
+	coverage.total, coverage.covered, coverage.pinned_positions, coverage.map_changed
 FROM published JOIN local_release album ON album.id=published.id
 LEFT JOIN metadata_edition saved ON saved.release_id=album.id AND saved.position_id IS NULL
 LEFT JOIN provider ON provider.id=saved.provider_id
@@ -72,14 +75,15 @@ func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx, plans map[uuid.U
 		return CatalogPriorityPreview{}, err
 	}
 
-	// Only manual fields require a projected output to classify a candidate.
+	// A remap within the same edition must compare pairs before replacing them.
+	// Manual fields also require the projected output to classify a candidate.
 	// In confirm these reads run under the same locks as the edition update.
 	for i, row := range rows {
-		if !row.Manual || row.album().Reason != "change" {
+		if row.album().Reason != "change" || !row.Manual && row.CurrentID != row.CandidateID {
 			continue
 		}
-		var plan catalogSelectionPlan
-		err := reconcileAlbumSelection(ctx, tx, row.ReleaseID, row.CurrentCode, true, source, &plan)
+		plan := catalogSelectionPlan{}
+		err := reconcileAlbumSelection(ctx, tx, row.ReleaseID, albumPolicySwitch, source, &plan)
 		switch {
 		case errors.Is(err, ErrPublicationAdmissionConflict), errors.Is(err, ErrLocalOutputUnconfirmed):
 			rows[i].Fixed = true
@@ -117,7 +121,7 @@ func readCatalogPriorityPreview(ctx context.Context, tx bun.Tx, plans map[uuid.U
 	for i, row := range rows {
 		if row.AcceptedTitle != "" {
 			title := domain.ReleaseTitle(row.AcceptedTitle, row.Disambiguation)
-			if row.CurrentCode == "musicbrainz" {
+			if row.CurrentCode == "musicbrainz" && (row.CandidateCode != "musicbrainz" || row.CurrentID == row.CandidateID) {
 				row.CurrentTitle = title
 			}
 			if row.CandidateCode == "musicbrainz" {

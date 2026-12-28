@@ -118,6 +118,20 @@ func TestPreparedUnusedPermitAcceptsUnchangedStampOnlyPredecessor(t *testing.T) 
 	if err := verifyPreparedInstallDidNotRun(ctx, work, &receipt, staging.root, target, true, predecessor); err != nil {
 		t.Fatalf("unchanged stamp-only predecessor: %v", err)
 	}
+	// A guarded move can stop at Begin, or lose delivery after Begin but
+	// before its callback creates the approved parent.
+	const move = "Album/track.flac"
+	nodes := []persistence.PublicationNamespaceNode{{RelativePath: "Album", NodeKind: "dir", DirectoryScope: "album"}}
+	parent, err := walkPublicationTargetParent(ctx, staging.root, move, nodes, false)
+	if err != nil || parent != nil {
+		t.Fatalf("missing parent before permit: parent=%v err=%v", parent, err)
+	}
+	if err := verifyPreparedInstallDidNotRun(ctx, work, &receipt, staging.root, move, false, predecessor); err != nil {
+		t.Fatalf("unused move permit with missing parent: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(output, "Album")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no destination directory before callback, got %v", err)
+	}
 }
 
 func TestPreparedCandidateRecoveryRequiresExactDestinationVersionAndDigest(t *testing.T) {

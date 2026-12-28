@@ -62,9 +62,10 @@ func (repository *SetupManagerRepository) AcknowledgePublicationReconciliationNo
 }
 
 type reconciliationPosition struct {
-	ReleaseID   uuid.UUID  `bun:"release_id,type:uuid"`
-	TrackID     uuid.UUID  `bun:"track_id,type:uuid"`
-	RecordingID *uuid.UUID `bun:"recording_id,type:uuid,nullzero"`
+	Edition     metadataEdition `bun:"-"`
+	ReleaseID   uuid.UUID       `bun:"release_id,type:uuid"`
+	TrackID     uuid.UUID       `bun:"track_id,type:uuid"`
+	RecordingID *uuid.UUID      `bun:"recording_id,type:uuid,nullzero"`
 }
 
 func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, releaseID uuid.UUID, guard PendingPublicationUpdate) (PublicationReconciliationDecision, error) {
@@ -81,6 +82,10 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	var activeConfiguration string
 	err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &activeConfiguration)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return PublicationReconciliationDecision{}, err
+	}
+	selector.Edition, err = readMetadataEdition(ctx, tx, releaseID, guard.PositionID)
+	if err != nil {
 		return PublicationReconciliationDecision{}, err
 	}
 	bindings, err := readReconciliationBindingWitness(ctx, tx, selector)
@@ -176,7 +181,7 @@ func evaluatePublicationReconciliationCurrentTx(ctx context.Context, tx bun.Tx, 
 	}
 	return publicationReconciliationNoopDecision(
 		guard, releaseID, current.Generation, revision, action,
-		current, authority, format, activeConfiguration, bindings, owners, audioWitness, publication.QualityPolicyVersion, bindingFacts,
+		current, authority, format, activeConfiguration, selector.Edition, bindings, owners, audioWitness, publication.QualityPolicyVersion, bindingFacts,
 	)
 }
 
@@ -217,13 +222,14 @@ func readReconciliationBindingWitness(ctx context.Context, tx bun.Tx, position r
 	err := tx.NewRaw(`SELECT links.kind,links.provider_id,links.bound_id,links.method,links.decision_origin
 		FROM (
 			SELECT 'release' AS kind,provider_id,provider_release_id AS bound_id,method,decision_origin
-			FROM provider_local_release WHERE local_release_id=?
+			FROM provider_local_release WHERE local_release_id=? AND provider_release_id=?
 			UNION ALL
-			SELECT 'track',provider_id,provider_track_id,method,decision_origin FROM provider_local_track WHERE local_track_id=?
+			SELECT 'track',provider_id,provider_track_id,method,decision_origin FROM provider_local_track WHERE local_track_id=? AND provider_track_id=?
 			UNION ALL
 			SELECT 'recording',provider_id,provider_recording_id,method,decision_origin FROM provider_local_recording WHERE local_recording_id=?
 		) links
-		ORDER BY links.kind,links.provider_id,links.bound_id`, position.ReleaseID, position.TrackID, position.RecordingID).Scan(ctx, &bindings)
+		ORDER BY links.kind,links.provider_id,links.bound_id`, position.ReleaseID, position.Edition.ProviderReleaseID,
+		position.TrackID, position.Edition.ProviderTrackID, position.RecordingID).Scan(ctx, &bindings)
 	return bindings, err
 }
 

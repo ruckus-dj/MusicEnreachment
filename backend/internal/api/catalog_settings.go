@@ -3,9 +3,9 @@ package api
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/google/uuid"
@@ -23,8 +23,10 @@ type CatalogSettingsRepository interface {
 	ReadMetadataSource(context.Context, uuid.UUID) (persistence.MetadataSource, error)
 	ReadMetadataEditionSettings(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataEditionSettings, error)
 	ConfirmAlbumReview(context.Context, uuid.UUID, string, uuid.UUID) error
-	SetMetadataEdition(context.Context, uuid.UUID, uuid.UUID, uuid.UUID) error
-	SetMetadataEditionIfCurrent(context.Context, uuid.UUID, uuid.UUID, uuid.UUID, string) error
+	PreviewMetadataSource(context.Context, persistence.MetadataSourceIntent) (persistence.MetadataSourcePreview, error)
+	PrepareMetadataSourceLyrics(context.Context, persistence.MetadataSourceIntent, string, bool) (int, error)
+	ConfirmMetadataSource(context.Context, uuid.UUID, persistence.MetadataSourceIntent, string, bool) (persistence.MetadataSourceConfirmation, error)
+	ReadMetadataSourceReceipt(context.Context, uuid.UUID, uuid.UUID) (persistence.MetadataSourceConfirmation, error)
 }
 
 type catalogPoliciesOutput struct{ Body []persistence.CatalogPolicy }
@@ -83,48 +85,67 @@ type MetadataEditionTarget struct {
 	PositionID string    `query:"position_id" format:"uuid" doc:"Omit to address the album."`
 }
 
-type MetadataEditionWriteTarget struct {
-	MetadataEditionTarget
-	ExpectedToken string `query:"expected_token" pattern:"^[0-9a-f]{64}$" doc:"Token returned by the album metadata-source read."`
+// Only omission may leave an ID unset. A pointer would also accept JSON null.
+type metadataSourceID struct{ uuid.UUID }
+
+func (metadataSourceID) Schema(huma.Registry) *huma.Schema {
+	return &huma.Schema{Type: "string", Format: "uuid"}
 }
 
-// A malformed parameter must not turn a conditional position write into
-// an unconditional command or an album-wide change.
-func (target *MetadataEditionWriteTarget) Resolve(ctx huma.Context) []error {
-	params, err := url.ParseQuery(ctx.URL().RawQuery)
-	if err != nil {
-		return []error{huma.Error400BadRequest("invalid metadata edition query")}
+func (id *metadataSourceID) UnmarshalJSON(data []byte) error {
+	var value uuid.UUID
+	if err := json.Unmarshal(data, &value); err != nil {
+		return err
 	}
-	for name, value := range map[string]string{"position_id": target.PositionID, "expected_token": target.ExpectedToken} {
-		if values, ok := params[name]; ok && (len(values) != 1 || value == "" || values[0] != value) {
-			return []error{huma.Error400BadRequest("invalid " + name)}
-		}
+	if value == uuid.Nil {
+		return errors.New("expected a non-zero metadata source UUID")
 	}
+	id.UUID = value
 	return nil
 }
 
-type metadataEditionInput struct {
-	MetadataEditionWriteTarget
-	Body metadataEditionPin
+type MetadataSourceCommand struct {
+	Scope             string           `json:"scope" enum:"album,position"`
+	Action            string           `json:"action" enum:"pin,unpin"`
+	PositionID        metadataSourceID `json:"position_id,omitempty" nullable:"false"`
+	ProviderReleaseID metadataSourceID `json:"provider_release_id,omitempty" nullable:"false"`
 }
 
-type metadataEditionPin struct {
-	ProviderReleaseID uuid.UUID `json:"provider_release_id"`
+func (command MetadataSourceCommand) intent(release uuid.UUID) (persistence.MetadataSourceIntent, error) {
+	intent := persistence.MetadataSourceIntent{
+		ReleaseID: release, PositionID: command.PositionID.UUID, ProviderReleaseID: command.ProviderReleaseID.UUID,
+	}
+	if release == uuid.Nil || (command.Scope != "album" && command.Scope != "position") ||
+		(command.Action != "pin" && command.Action != "unpin") ||
+		(command.Scope == "position") != (intent.PositionID != uuid.Nil) ||
+		(command.Action == "pin") != (intent.ProviderReleaseID != uuid.Nil) {
+		return intent, huma.Error400BadRequest("invalid metadata source scope or action")
+	}
+	return intent, nil
+}
+
+type metadataSourcePrepare struct {
+	MetadataSourceCommand
+	Token string `json:"token" pattern:"^[0-9a-f]{64}$"`
+	Retry bool   `json:"retry,omitempty"`
+}
+
+type metadataSourceConfirm struct {
+	MetadataSourceCommand
+	RequestID           uuid.UUID `json:"request_id"`
+	Token               string    `json:"token" pattern:"^[0-9a-f]{64}$"`
+	AllowFullProjection bool      `json:"allow_full_projection,omitempty"`
 }
 
 type albumReviewConfirmation struct {
-	Token             string     `json:"token" minLength:"64" maxLength:"64"`
-	ProviderReleaseID *uuid.UUID `json:"provider_release_id,omitempty"`
+	Token string `json:"token" minLength:"64" maxLength:"64"`
 }
 
 type metadataSourceInput struct {
 	ReleaseID uuid.UUID `path:"release_id"`
 }
 
-type metadataSourceOutput struct {
-	CacheControl string `header:"Cache-Control"`
-	Body         persistence.MetadataSource
-}
+type metadataSourceOutput struct{ Body persistence.MetadataSource }
 
 type metadataEditionOutput struct {
 	Body persistence.MetadataEditionSettings
@@ -276,7 +297,7 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 
 	huma.Register(api, huma.Operation{
 		OperationID: "confirm-album-review", Method: http.MethodPost, Path: "/library/releases/{release_id}/matching-review",
-		Summary: "Confirm the current album or pin a bound edition", Tags: []string{"Library"},
+		Summary: "Confirm the current album matching", Tags: []string{"Library"},
 		DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
 	}, func(ctx context.Context, input *struct {
 		ReleaseID uuid.UUID `path:"release_id"`
@@ -285,14 +306,10 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		if err := check(ctx, true); err != nil {
 			return nil, err
 		}
-		var edition uuid.UUID
-		if input.Body.ProviderReleaseID != nil {
-			edition = *input.Body.ProviderReleaseID
-			if edition == uuid.Nil {
-				return nil, huma.Error400BadRequest("invalid provider release ID")
-			}
+		if input.ReleaseID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid release ID")
 		}
-		err := store.ConfirmAlbumReview(ctx, input.ReleaseID, input.Body.Token, edition)
+		err := store.ConfirmAlbumReview(ctx, input.ReleaseID, input.Body.Token, uuid.Nil)
 		switch {
 		case errors.Is(err, persistence.ErrLocalOutputUnconfirmed):
 			return nil, huma.Error409Conflict("local_output_unconfirmed")
@@ -306,8 +323,13 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		return nil, nil
 	})
 
+	noStore := huma.Middlewares{func(ctx huma.Context, next func(huma.Context)) {
+		ctx.SetHeader("Cache-Control", "no-store")
+		next(ctx)
+	}}
+	const sourcePath = "/library/releases/{release_id}/metadata-source"
 	huma.Register(api, huma.Operation{
-		OperationID: "get-metadata-source", Method: http.MethodGet, Path: "/library/releases/{release_id}/metadata-source",
+		OperationID: "get-metadata-source", Method: http.MethodGet, Path: sourcePath, Middlewares: noStore,
 		Summary: "Read album and track metadata sources and pin eligibility", Tags: []string{"Library"}, Errors: []int{400, 404, 503},
 	}, func(ctx context.Context, input *metadataSourceInput) (*metadataSourceOutput, error) {
 		if err := check(ctx, false); err != nil {
@@ -323,11 +345,11 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		if err != nil {
 			return nil, huma.Error500InternalServerError("failed to read metadata source")
 		}
-		return &metadataSourceOutput{CacheControl: "no-store", Body: result}, nil
+		return &metadataSourceOutput{Body: result}, nil
 	})
 	const path = "/library/releases/{release_id}/metadata-edition"
 	huma.Register(api, huma.Operation{
-		OperationID: "get-metadata-edition", Method: http.MethodGet, Path: path,
+		OperationID: "get-metadata-edition", Method: http.MethodGet, Path: path, Middlewares: noStore,
 		Summary: "Read bound editions, effective selection and pins", Tags: []string{"Library"}, Errors: []int{400, 404, 503},
 	}, func(ctx context.Context, input *MetadataEditionTarget) (*metadataEditionOutput, error) {
 		if err := check(ctx, false); err != nil {
@@ -346,44 +368,121 @@ func registerCatalogSettings(api huma.API, deps Dependencies) {
 		}
 		return &metadataEditionOutput{Body: result}, nil
 	})
-	save := func(ctx context.Context, target MetadataEditionWriteTarget, edition uuid.UUID) (*struct{}, error) {
+	type previewOutput struct {
+		Body persistence.MetadataSourcePreview
+	}
+	type confirmationOutput struct {
+		Body persistence.MetadataSourceConfirmation
+	}
+	huma.Register(api, huma.Operation{
+		OperationID: "preview-metadata-source", Method: http.MethodPost, Path: sourcePath + "/preview",
+		Summary: "Preview a metadata source change", Tags: []string{"Library"}, Middlewares: noStore,
+		Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *struct {
+		ReleaseID uuid.UUID `path:"release_id"`
+		Body      MetadataSourceCommand
+	}) (*previewOutput, error) {
 		if err := check(ctx, true); err != nil {
 			return nil, err
 		}
-		position, err := target.position()
+		intent, err := input.Body.intent(input.ReleaseID)
 		if err != nil {
 			return nil, err
 		}
-		if target.ExpectedToken != "" {
-			err = store.SetMetadataEditionIfCurrent(ctx, target.ReleaseID, position, edition, target.ExpectedToken)
-		} else {
-			err = store.SetMetadataEdition(ctx, target.ReleaseID, position, edition)
+		result, err := store.PreviewMetadataSource(ctx, intent)
+		if err != nil {
+			return nil, metadataSourceError(err)
 		}
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-			return nil, huma.Error404NotFound("release not found")
-		case errors.Is(err, persistence.ErrCatalogPriorityBusy):
-			return nil, huma.Error503ServiceUnavailable("metadata source is busy")
-		case errors.Is(err, persistence.ErrPublicationAdmissionConflict):
-			return nil, huma.Error409Conflict("metadata source changed or edition is no longer bound")
-		case err != nil:
-			return nil, huma.Error500InternalServerError("failed to save metadata edition")
+		return &previewOutput{Body: result}, nil
+	})
+	// Only the two references allow null. Both fields are always serialized.
+	state := api.OpenAPI().Components.Schemas.SchemaFromRef("#/components/schemas/MetadataSourceState")
+	for _, name := range []string{"effective", "saved"} {
+		state.Properties[name] = &huma.Schema{AnyOf: []*huma.Schema{state.Properties[name], {Type: "null"}}}
+	}
+	type prepareOutput struct {
+		Body struct {
+			Queued int `json:"queued"`
 		}
-		return nil, nil
 	}
 	huma.Register(api, huma.Operation{
-		OperationID: "pin-metadata-edition", Method: http.MethodPut, Path: path,
-		Summary: "Pin a bound edition for an album or position", Tags: []string{"Library"}, DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
-	}, func(ctx context.Context, input *metadataEditionInput) (*struct{}, error) {
-		if input.Body.ProviderReleaseID == uuid.Nil {
-			return nil, huma.Error400BadRequest("invalid provider release ID")
+		OperationID: "prepare-metadata-source-lyrics", Method: http.MethodPost, Path: sourcePath + "/prepare-lyrics",
+		Summary: "Prepare lyrics and preview again before confirming", Tags: []string{"Library"}, Middlewares: noStore,
+		DefaultStatus: http.StatusAccepted, Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *struct {
+		ReleaseID uuid.UUID `path:"release_id"`
+		Body      metadataSourcePrepare
+	}) (*prepareOutput, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
 		}
-		return save(ctx, input.MetadataEditionWriteTarget, input.Body.ProviderReleaseID)
+		intent, err := input.Body.intent(input.ReleaseID)
+		if err != nil {
+			return nil, err
+		}
+		out := new(prepareOutput)
+		out.Body.Queued, err = store.PrepareMetadataSourceLyrics(ctx, intent, input.Body.Token, input.Body.Retry)
+		if err != nil {
+			return nil, metadataSourceError(err)
+		}
+		return out, nil
 	})
 	huma.Register(api, huma.Operation{
-		OperationID: "unpin-metadata-edition", Method: http.MethodDelete, Path: path,
-		Summary: "Remove the pin for an album or position", Tags: []string{"Library"}, DefaultStatus: http.StatusNoContent, Errors: []int{400, 404, 409, 503},
-	}, func(ctx context.Context, input *MetadataEditionWriteTarget) (*struct{}, error) {
-		return save(ctx, *input, uuid.Nil)
+		OperationID: "confirm-metadata-source", Method: http.MethodPost, Path: sourcePath + "/confirm",
+		Summary: "Confirm a previewed metadata source change", Tags: []string{"Library"}, Middlewares: noStore,
+		Errors: []int{400, 404, 409, 503},
+	}, func(ctx context.Context, input *struct {
+		ReleaseID uuid.UUID `path:"release_id"`
+		Body      metadataSourceConfirm
+	}) (*confirmationOutput, error) {
+		if err := check(ctx, true); err != nil {
+			return nil, err
+		}
+		body := input.Body
+		intent, err := body.intent(input.ReleaseID)
+		if err != nil {
+			return nil, err
+		}
+		if body.RequestID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid request ID")
+		}
+		result, err := store.ConfirmMetadataSource(ctx, body.RequestID, intent, body.Token, body.AllowFullProjection)
+		if err != nil {
+			return nil, metadataSourceError(err)
+		}
+		return &confirmationOutput{Body: result}, nil
 	})
+	huma.Register(api, huma.Operation{
+		OperationID: "get-metadata-source-receipt", Method: http.MethodGet, Path: sourcePath + "/receipts/{request_id}",
+		Summary: "Read a committed metadata source change", Tags: []string{"Library"}, Middlewares: noStore,
+		Errors: []int{400, 404, 503},
+	}, func(ctx context.Context, input *struct {
+		ReleaseID uuid.UUID `path:"release_id"`
+		RequestID uuid.UUID `path:"request_id"`
+	}) (*confirmationOutput, error) {
+		if err := check(ctx, false); err != nil {
+			return nil, err
+		}
+		if input.ReleaseID == uuid.Nil || input.RequestID == uuid.Nil {
+			return nil, huma.Error400BadRequest("invalid release or request ID")
+		}
+		result, err := store.ReadMetadataSourceReceipt(ctx, input.ReleaseID, input.RequestID)
+		if err != nil {
+			return nil, metadataSourceError(err)
+		}
+		return &confirmationOutput{Body: result}, nil
+	})
+}
+
+func metadataSourceError(err error) error {
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return huma.Error404NotFound("release or request not found")
+	case errors.Is(err, persistence.ErrCatalogPriorityBusy):
+		return huma.Error503ServiceUnavailable("metadata source is busy")
+	case errors.Is(err, persistence.ErrPublicationAdmissionConflict), errors.Is(err, persistence.ErrLocalOutputUnconfirmed):
+		return huma.Error409Conflict("metadata source preview is stale or blocked")
+	default:
+		return huma.Error500InternalServerError("metadata source operation failed")
+	}
 }

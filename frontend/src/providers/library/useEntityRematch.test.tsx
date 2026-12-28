@@ -77,7 +77,7 @@ it("masks a late candidate when the local scope changes", async () => {
       .mockReturnValueOnce(pending),
   );
   const { result, rerender } = renderHook(
-    ({ localId }) => useEntityRematch("recording", localId, old, "ru", vi.fn()),
+    ({ localId }) => useEntityRematch("artist", localId, old, "ru", vi.fn()),
     { initialProps: { localId: "local" } },
   );
   act(() => result.current?.onChange(target));

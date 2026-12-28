@@ -13,6 +13,7 @@ import {
   usableFile,
 } from "../incoming/incomingModel";
 import { sameEdition } from "../library/catalogData";
+import { initializeIdentity, manualMB } from "../library/sourceMaps";
 
 type SaveMatchingLinksResult = {
   receipt: MatchingLinkReceipt;
@@ -119,6 +120,8 @@ export function saveMatchingLinks(
       : releases.find((item) => item.id === plan.localReleaseId);
   if (plan.mode === "provider" && release && !sameEdition(release, plan.target))
     return null;
+  const existingTracks = new Set(release?.tracks);
+  const owners = releases.flatMap((item) => item.tracks);
   if (!release) {
     if (plan.mode === "local") {
       release = materializeLocalRelease(plan.target, localProviderId ?? "");
@@ -211,8 +214,8 @@ export function saveMatchingLinks(
     );
     if (plan.mode === "provider") {
       if (draft?.providerTrackId) track.providerTrackId = draft.providerTrackId;
-      if (provider) track.recordingId = provider.track.recordingId;
-    } else if (provider) {
+    }
+    if (provider && !manualMB(track)) {
       track.recordingId = provider.track.recordingId;
     }
     positions.push({
@@ -226,6 +229,9 @@ export function saveMatchingLinks(
     });
   }
   if (!positions.length) return null;
+  for (const track of release.tracks) {
+    if (!existingTracks.has(track)) initializeIdentity(track, owners);
+  }
 
   group.fileIds = group.fileIds.filter((id) => !savedFileIds.has(id));
   for (const assignments of Object.values(group.drafts))

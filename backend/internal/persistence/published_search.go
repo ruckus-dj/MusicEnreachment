@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/uptrace/bun"
 )
@@ -102,15 +103,15 @@ func validatePublishedInputs(ctx context.Context, tx bun.Tx, id uuid.UUID, expec
 		`SELECT id FROM media_fingerprint_result WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
 		`SELECT id FROM media_probe_result WHERE id IN (SELECT p.source_probe_result_id FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
 	} {
-		if _, err := tx.ExecContext(ctx, query, id); err != nil {
-			return err
+		if _, err := tx.ExecContext(ctx, query+" NOWAIT", id); err != nil {
+			return matchingDestinationError(err)
 		}
 	}
 	current, err := readPublishedCurrent(ctx, tx, id)
 	if err != nil {
 		return err
 	}
-	if current.Threshold != expected.Threshold || !maps.Equal(current.Positions, expected.Positions) || !maps.Equal(current.Generations, expected.Generations) {
+	if current.editionInputs != expected.editionInputs || current.Threshold != expected.Threshold || !maps.Equal(current.Positions, expected.Positions) || !maps.Equal(current.Generations, expected.Generations) {
 		return ErrIncomingMatchConflict
 	}
 	before, err := matchingLocalRecheckCaptureDigest(expected.Captures)
@@ -130,6 +131,12 @@ func validatePublishedInputs(ctx context.Context, tx bun.Tx, id uuid.UUID, expec
 // One conflict rolls back the release and every position in the caller's
 // transaction. Never remap a track shared with a different position.
 func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, providerID, target uuid.UUID, tracks map[uuid.UUID]uuid.UUID) error {
+	return bindPublishedBeforePromotion(ctx, tx, args, providerID, target, tracks, nil)
+}
+
+func bindPublishedBeforePromotion(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, providerID, target uuid.UUID,
+	tracks map[uuid.UUID]uuid.UUID, bindIncoming func() error,
+) error {
 	releaseID := args.ReleaseID
 	positions := slices.SortedFunc(maps.Keys(tracks), compareMatchingUUIDs)
 	choices := make(map[uuid.UUID]metadataEdition)
@@ -154,13 +161,16 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		}
 		inserted = true
 	}
+	slices.SortFunc(positions, func(a, b uuid.UUID) int {
+		return compareMatchingUUIDs(tracks[a], tracks[b])
+	})
 	for _, position := range positions {
 		entity := tracks[position]
-		if err := lockAutomaticBinding(ctx, tx, "track", providerID, entity); err != nil {
+		if err := tryAutomaticBinding(ctx, tx, "track", providerID, entity); err != nil {
 			return err
 		}
 		if fill {
-			if choices[position].Code == args.Code {
+			if choices[position].ProviderReleaseID == target {
 				continue
 			}
 			free, err := publishedPairFree(ctx, tx, position, providerID, entity)
@@ -191,7 +201,7 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 		if !fill {
 			var existing uuid.UUID
 			err = tx.NewRaw(`SELECT provider_track_id FROM provider_local_track
-				WHERE provider_id=? AND local_track_id=? FOR UPDATE`, providerID, local).Scan(ctx, &existing)
+				WHERE provider_id=? AND local_track_id=? FOR UPDATE NOWAIT`, providerID, local).Scan(ctx, &existing)
 			if err == nil {
 				if existing != entity {
 					return ErrIncomingMatchConflict
@@ -199,13 +209,20 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 				continue
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
-				return err
+				return matchingDestinationError(err)
 			}
 		}
 		if err := insertMatchingBinding(ctx, tx, "track", providerID, entity, local, "automatic", DecisionOriginMatching); err != nil {
 			return err
 		}
 		inserted = true
+	}
+	// Promotion snapshots the whole album. Receipt pairs must be present
+	// by then, but cannot themselves authorize a switch.
+	if bindIncoming != nil {
+		if err := bindIncoming(); err != nil {
+			return err
+		}
 	}
 	for id, before := range choices {
 		after, err := readMetadataEdition(ctx, tx, releaseID, id)
@@ -223,20 +240,69 @@ func insertPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearc
 }
 
 func lockPublishedDestination(ctx context.Context, tx bun.Tx, releaseID, provider, target uuid.UUID) error {
-	if target != uuid.Nil {
-		if err := lockAutomaticBinding(ctx, tx, "release", provider, target); err != nil {
+	return (publishedDestinations{albums: []uuid.UUID{releaseID}, editions: []uuid.UUID{target}}).lock(ctx, tx, provider)
+}
+
+type publishedDestinations struct {
+	albums   []uuid.UUID
+	editions []uuid.UUID
+	parents  []uuid.UUID
+}
+
+func (d *publishedDestinations) replace(release uuid.UUID, change secondaryReplacement) {
+	d.albums = append(d.albums, release)
+	d.editions = append(d.editions, change.old, change.target)
+	d.parents = append(d.parents, change.old, change.target)
+}
+
+func orderedDestinations(ids []uuid.UUID) []uuid.UUID {
+	slices.SortFunc(ids, compareMatchingUUIDs)
+	return slices.DeleteFunc(slices.Compact(ids), func(id uuid.UUID) bool { return id == uuid.Nil })
+}
+
+// Collect the entire ACK before taking the first binding. A per-album loop
+// would acquire the next album's binding below the previous album's pairs.
+func (d publishedDestinations) lock(ctx context.Context, tx bun.Tx, provider uuid.UUID) error {
+	if len(d.albums) == 0 {
+		return nil
+	}
+	albums, editions, parents := orderedDestinations(d.albums), orderedDestinations(d.editions), orderedDestinations(d.parents)
+	for _, id := range editions {
+		if err := tryAutomaticBinding(ctx, tx, "release", provider, id); err != nil {
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `SELECT local_release_id FROM provider_local_release
-		WHERE local_release_id=? OR (provider_id=? AND provider_release_id=?)
-		ORDER BY provider_release_id,provider_id FOR UPDATE`, releaseID, provider, target); err != nil {
+	if err := lockMatchingDestinations(ctx, tx, albums, provider, editions); err != nil {
 		return err
 	}
-	if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
-		return err
+	// The parent FK protects absent track bindings. Never hold it while
+	// acquiring the album or a position already owned by FIRST.
+	if len(parents) != 0 {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_release WHERE provider_id=? AND id IN (?)
+			ORDER BY id FOR UPDATE NOWAIT`, provider, bun.List(parents)); err != nil {
+			return matchingDestinationError(err)
+		}
 	}
-	return lockMatchingAlbumAuthority(ctx, tx, []uuid.UUID{releaseID})
+	return matchingDestinationError(lockMatchingAlbumAuthority(ctx, tx, albums, editions...))
+}
+
+func lockMatchingDestinations(ctx context.Context, tx bun.Tx, albums []uuid.UUID, provider uuid.UUID, editions []uuid.UUID) error {
+	if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id=ANY(ARRAY[?]::uuid[]) OR (provider_id=? AND provider_release_id=ANY(ARRAY[?]::uuid[]))
+		ORDER BY provider_release_id,provider_id FOR UPDATE NOWAIT`, bun.List(albums), provider, bun.List(editions)); err != nil {
+		return matchingDestinationError(err)
+	}
+	if len(albums) == 0 {
+		return nil
+	}
+	return matchingDestinationError(lockMatchingAlbumRowsNowait(ctx, tx, albums))
+}
+
+func matchingDestinationError(err error) error {
+	if err != nil && deliverydiagnostic.SQLStateOf(err) == "55P03" {
+		return errors.Join(ErrIncomingMatchConflict, err)
+	}
+	return err
 }
 
 func addPublishedBindings(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, provider uuid.UUID, expected PublishedAlbum, result PublishedSearchResult) error {

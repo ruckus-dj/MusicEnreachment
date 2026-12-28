@@ -62,7 +62,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		if _, err := tx.ExecContext(ctx, `UPDATE local_release SET matching_review=NULL WHERE id=?`, releaseID); err != nil {
 			return err
 		}
-		return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
+		return reconcileConfirmedAlbum(ctx, tx, releaseID, albumAutomaticRefresh)
 	}
 	tracks, blocked := publishedTargets(album.Positions, pairs)
 	// A compilation may arrive from both the artist and the release group.
@@ -82,9 +82,9 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	var authority string
 	if err := tx.NewRaw(`SELECT jsonb_build_array(n.output_epoch,a.metadata_revision,
 		(SELECT jsonb_agg(to_jsonb(policy) ORDER BY policy.code) FROM (`+catalogPoliciesSQL+`) policy),
-		(SELECT jsonb_agg(to_jsonb(e) ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=a.id),
+		(SELECT (`+matchingEditionWitnessSQL+`) FROM (VALUES (a.id)) d(release_id)),
 		jsonb_agg(jsonb_build_array(r.id,p.generation,r.metadata_revision,r.track_id,t.metadata_revision,r.recording_id,c.metadata_revision,
-			s.revision,b.method,bt.method,bc.method,
+			s.revision,b.method,bt.method,bc.method,bc.decision_origin,
 			(SELECT jsonb_agg(jsonb_build_array(ts.id,ts.decision_method,ts.source_metadata_result_id) ORDER BY ts.id)
 				FROM track_source ts WHERE ts.track_id=r.track_id AND ts.selected)) ORDER BY r.id))::text
 		FROM local_release a JOIN release_track r ON r.release_id=a.id JOIN local_track t ON t.id=r.track_id
@@ -124,7 +124,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			return err
 		}
 		if confirmed {
-			return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
+			return reconcileConfirmedAlbum(ctx, tx, releaseID, albumAutomaticRefresh)
 		}
 	}
 	if confirmed {
@@ -142,7 +142,7 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 			if err := movePublishedEdition(ctx, tx, releaseID, album, target, tracks, &blocked); err != nil {
 				return err
 			}
-			return reconcileConfirmedAlbum(ctx, tx, releaseID, "")
+			return reconcileConfirmedAlbum(ctx, tx, releaseID, albumAutomaticRefresh)
 		})
 		if !errors.Is(err, ErrMatchingAlbumReview) {
 			return err

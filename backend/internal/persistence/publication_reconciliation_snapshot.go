@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
 )
@@ -14,6 +15,7 @@ import (
 // generation, not authority to admit work or acknowledge it.
 type PublicationReconciliationSnapshot struct {
 	PublicationReconciliationContext
+	MetadataGuard   *MetadataSourceGuard
 	LocalReview     bool
 	ProviderDelta   *PublicationMusicBrainzDelta
 	MusicBrainz     settings.MusicBrainzConfig
@@ -52,22 +54,34 @@ func readPublicationReconciliationSnapshotTx(
 	if !facts.HasCurrentPublication {
 		return snapshot, nil
 	}
+	snapshot.MetadataGuard, err = readMetadataGuard(ctx, tx, guard.PositionID)
+	if err != nil {
+		return nil, err
+	}
 	snapshot.LocalReview, err = hasLocalReviewScope(ctx, tx, guard.PositionID, guard.OutputEpoch)
 	if err != nil {
 		return nil, err
 	}
-	if snapshot.LocalReview {
-		// A newer position or album pin takes precedence over this older request.
-		choice, err := readMetadataEdition(ctx, tx, facts.ReleaseID, guard.PositionID)
-		if err != nil {
-			return nil, err
-		}
-		snapshot.LocalReview = choice.Code == "local"
+	choice, err := readMetadataEdition(ctx, tx, facts.ReleaseID, guard.PositionID)
+	if err != nil {
+		return nil, err
 	}
-	if !snapshot.LocalReview {
-		snapshot.ProviderDelta, err = readPublicationMusicBrainzDeltaForGeneration(ctx, tx, guard)
+	// A later choice may have superseded a request, even within the same edition.
+	snapshot.LocalReview = snapshot.LocalReview && choice.Code == "local" && choice.ProviderTrackID != uuid.Nil
+	if choice.Code == "musicbrainz" && choice.ProviderTrackID != uuid.Nil {
+		delta, err := readPublicationMusicBrainzDeltaForGeneration(ctx, tx, guard)
 		if err != nil {
 			return nil, fmt.Errorf("read publication reconciliation provider delta: %w", err)
+		}
+		if delta != nil && (delta.TrackKey == choice.ProviderTrackID.String() || delta.TrackKey == "" && choice.DecisionID == uuid.Nil) {
+			var key string
+			if err := tx.NewRaw(`SELECT provider_key FROM provider_release WHERE provider_id=? AND id=?`,
+				choice.ProviderID, choice.ProviderReleaseID).Scan(ctx, &key); err != nil {
+				return nil, err
+			}
+			if key == delta.ReleaseKey {
+				snapshot.ProviderDelta = delta
+			}
 		}
 	}
 	snapshot.CurrentDecision, err = evaluatePublicationReconciliationCurrentTx(ctx, tx, facts.ReleaseID, guard)

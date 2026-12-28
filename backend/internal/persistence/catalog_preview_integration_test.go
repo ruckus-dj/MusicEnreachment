@@ -5,16 +5,21 @@ package persistence
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -37,8 +42,9 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		VALUES ('musicbrainz_mode','self-hosted'),('musicbrainz_base_url',?)
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, pendingGraphMusicBrainzWebsite)
 	local := bindAlbumReviewLocalEdition(t, f)
-	exec(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted)
-		VALUES (?,?,?,false,true)`, f.release, localProviderID, local)
+	if err := repo.SetMetadataEdition(ctx, f.release, uuid.Nil, local, localProviderID); err != nil {
+		t.Fatal(err)
+	}
 	var mb uuid.UUID
 	if err := base.db.NewRaw(`SELECT provider_release_id FROM provider_local_release
 		WHERE local_release_id=? AND provider_id=?`, f.release, f.source.ProviderID).Scan(ctx, &mb); err != nil {
@@ -52,8 +58,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			(SELECT to_jsonb(pos) FROM release_track pos WHERE pos.id=?),
 			(SELECT jsonb_agg(c ORDER BY c.request_id) FROM catalog_priority_receipt c),
 			(SELECT jsonb_agg(e ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=r.id),
+			(SELECT jsonb_agg(m ORDER BY m.decision_id,m.position_id) FROM metadata_edition_track m WHERE m.release_id=r.id),
 			(SELECT jsonb_agg(p ORDER BY p.position_id) FROM track_publication p),
 			(SELECT jsonb_agg(q ORDER BY q.output_epoch,q.position_id) FROM publication_reconciliation_request q),
+			(SELECT jsonb_agg(g ORDER BY g.position_id) FROM metadata_source_guard g),
 			(SELECT jsonb_agg(d ORDER BY d.output_epoch,d.position_id,d.scope) FROM publication_reconciliation_dirty_scope d),
 			(SELECT count(*) FROM operation), (SELECT count(*) FROM river_job))::text
 			FROM local_release r WHERE r.id=?`, f.position, f.release).Scan(ctx, &snapshot); err != nil {
@@ -101,10 +109,26 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	accepted, err := readMetadataEdition(ctx, tx, f.release, f.position)
+	if err != nil || accepted.ProviderReleaseID != local || accepted.ProviderTrackID == uuid.Nil || accepted.DecisionID == uuid.Nil {
+		t.Fatalf("initial Local snapshot = %+v, %v", accepted, err)
+	}
 	write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
 	write(`DELETE FROM provider_local_release WHERE provider_release_id=?`, local)
 	write(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, mb)
-	write(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted) VALUES (?,?,?,false,true)`, f.release, f.source.ProviderID, mb)
+	if detached, err := readMetadataEdition(ctx, tx, f.release, f.position); err != nil || detached != accepted {
+		t.Fatalf("detachment changed Local decision = %+v, %v", detached, err)
+	}
+	if err := lockMetadataEditionScope(ctx, tx, metadataEditionScope{
+		Albums: []uuid.UUID{f.release}, Editions: []uuid.UUID{local, mb},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	replaced, err := writeMetadataEdition(ctx, tx, `UPDATE metadata_edition SET decision_id=gen_random_uuid(),
+		provider_id=?,provider_release_id=? WHERE decision_id=?`, f.source.ProviderID, mb, accepted.DecisionID)
+	if err != nil || replaced == uuid.Nil || replaced == accepted.DecisionID {
+		t.Fatalf("replace detached Local decision: %s, %v", replaced, err)
+	}
 	write(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
 		SELECT ?,?,source_sha256,'{"TITLE":["Local track"]}','{}',now() FROM track_publication WHERE position_id=?`, uuid.New(), uuid.New(), f.position)
 	// Local.Save provisioned provider_track. The publication fixture inserted
@@ -161,8 +185,14 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	// A shared track conflicts after release insertion. The savepoint
 	// must leave neither a binding nor a publication request behind.
 	shared := uuid.New()
-	write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
-		SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, shared, f.position)
+	write(insertUnboundSiblingSQL, shared, f.position)
+	if err := syncMetadataPositions(ctx, tx, []uuid.UUID{shared}, nil); err != nil {
+		t.Fatal(err)
+	}
+	write(shareSiblingTrackSQL, f.position, shared)
+	if err := syncMetadataPositions(ctx, tx, nil, []uuid.UUID{shared}); err != nil {
+		t.Fatal(err)
+	}
 	unchanged := state(tx)
 	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
 		t.Fatal(err)
@@ -350,6 +380,8 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
 			JOIN track_publication p ON p.position_id=q.position_id AND p.epoch=q.output_epoch
 			JOIN metadata_edition e ON e.release_id=? AND e.position_id IS NULL
+			JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=p.position_id
+			JOIN bound_metadata_pair b ON b.position_id=m.position_id AND b.provider_track_id=m.provider_track_id
 			WHERE p.position_id=? AND to_jsonb(p)=?::jsonb AND e.admitted AND NOT e.pinned AND e.provider_release_id=?
 			AND d.scope IN (?,?) GROUP BY q.requested_generation
 			HAVING bool_and(d.scope=? AND d.generation=q.requested_generation AND (d.provider_delta IS NOT NULL)=?)`,
@@ -366,7 +398,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 
 	requestID := uuid.New()
 	conflict(requestID, token)
-	// An explicit pin only changes the decision, even for published tracks.
+	// Pinning the inherited Local edition changes only the decision.
 	readSource := func(positions int) (MetadataSource, int) {
 		t.Helper()
 		hook := new(reconciliationBatchQueryCount)
@@ -376,23 +408,96 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}
 		return source, hook.count
 	}
+	sourceState := func() string {
+		t.Helper()
+		var receipts string
+		if err := base.db.NewRaw(`SELECT COALESCE(jsonb_agg(r ORDER BY request_id)::text,'')
+			FROM metadata_source_receipt r`).Scan(ctx, &receipts); err != nil {
+			t.Fatal(err)
+		}
+		return state(base.db) + receipts
+	}
+	// SQL owns the transaction and the frozen decision. The service tests
+	// exercise the native namespace, including the collision suffix.
+	plannedPath := ""
+	repo.SetMetadataSourcePlanner(func(_ context.Context, _ MetadataSourceOutput, first *LibraryFirstPublicationContext, refresh *PublicationProviderTagRefresh) ([]PublicationNamespaceNode, error) {
+		target := refresh.TargetRelativePath
+		if first.MetadataEdition == "musicbrainz" && plannedPath != "" {
+			target = plannedPath
+		}
+		return []PublicationNamespaceNode{{NodeKind: "file", RelativePath: target}}, nil
+	})
+	sourcePreview := func(position, edition uuid.UUID) MetadataSourcePreview {
+		t.Helper()
+		intent := MetadataSourceIntent{ReleaseID: f.release, PositionID: position, ProviderReleaseID: edition}
+		p, err := repo.PreviewMetadataSource(ctx, intent)
+		if err != nil || p.Intent != intent || p.Token == "" || len(p.Blockers) != 0 {
+			t.Fatalf("source preview = %+v, %v", p, err)
+		}
+		return p
+	}
+	selectLocal := func(position, edition uuid.UUID, positions int) {
+		t.Helper()
+		p := sourcePreview(position, edition)
+		if len(p.Affected) != 0 || len(p.FileDiff) != 0 || p.RequiresFullProjection {
+			t.Fatalf("unexpected work for inherited Local = %+v", p)
+		}
+		id := uuid.New()
+		result, err := repo.ConfirmMetadataSource(ctx, id, p.Intent, p.Token, false)
+		saved, _ := readSource(positions)
+		if err != nil || result.RequestID != id || result.Queued != 0 || !reflect.DeepEqual(result.Source, saved) {
+			t.Fatalf("Local confirmation = %+v, %v", result, err)
+		}
+		for _, track := range saved.Tracks {
+			if track.ID == position && (edition == uuid.Nil && track.Pinned == nil ||
+				edition == local && track.Pinned != nil && *track.Pinned == local) {
+				return
+			}
+		}
+		t.Fatalf("missing Local decision on %v: %+v", position, saved)
+	}
 	beforePin := state(base.db)
-	single, statements := readSource(1)
-	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, mb, single.Token); err != nil {
-		t.Fatal(err)
-	}
-	pinnedSource, _ := readSource(1)
-	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, uuid.Nil, pinnedSource.Token); err != nil {
-		t.Fatal(err)
-	}
+	_, statements := readSource(1)
+	selectLocal(f.position, local, 1)
+	selectLocal(f.position, uuid.Nil, 1)
 	if state(base.db) != beforePin {
 		t.Fatal("pin cycle changed CURRENT, publication requests, metadata or jobs")
 	}
-	// UUID order makes the pinned Local position run before the MB position.
-	// An invalid second CURRENT must roll back even the first request and wake.
+	// Keep a pending Local request on the pinned sibling. Switching the
+	// album must neither replace it nor wake the pinned position again.
 	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
-	exec(`INSERT INTO release_track(id,release_id,track_id,medium,position)
-		SELECT ?,release_id,track_id,medium,position+1 FROM release_track WHERE id=?`, first, f.position)
+	exec(insertUnboundSiblingSQL, first, f.position)
+	var siblingOwner uuid.UUID
+	if err := base.db.NewRaw(`SELECT track_id FROM release_track WHERE id=?`, first).Scan(ctx, &siblingOwner); err != nil {
+		t.Fatal(err)
+	}
+	siblingTrack := uuid.New()
+	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+		SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE release_id=?`, siblingTrack, local)
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := syncMetadataPositions(ctx, tx, []uuid.UUID{first}, nil); err != nil {
+			return err
+		}
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "track", localProviderID, siblingTrack); err != nil {
+			return err
+		}
+		_, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.InsertProvisionedSQL("track",
+			"VALUES (?,?,?,'manual',NULL)", ""), localProviderID, siblingTrack, siblingOwner)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeReleasePositionForTest(ctx, base.db, shareSiblingTrackSQL, f.position, first); err != nil {
+		t.Fatal(err)
+	}
+	sharedPair, err := readMetadataEdition(ctx, base.db, f.release, first)
+	if err != nil || sharedPair.ProviderTrackID != siblingTrack || sharedPair.ProviderReleaseID != local ||
+		sharedPair.ScopePositionID != uuid.Nil || sharedPair.DecisionID == uuid.Nil {
+		t.Fatalf("shared owner changed the accepted sibling pair: %+v, %v", sharedPair, err)
+	}
 	var sibling TrackPublication
 	if err := base.db.NewSelect().Model(&sibling).Where("position_id=?", f.position).Scan(ctx); err != nil {
 		t.Fatal(err)
@@ -401,23 +506,237 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if _, err := base.db.NewInsert().Model(&sibling).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
-	pair, count := readSource(2)
+	_, count := readSource(2)
 	if count != statements {
 		t.Fatalf("batch read took %d queries for two positions, want %d", count, statements)
 	}
-	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, first, local, pair.Token); err != nil {
+	// Reconstruct each installed path from CURRENT before proposing MusicBrainz.
+	// The two positions share a local track but have different installed titles.
+	var oldTemplate []string
+	if err := base.db.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, settings.PublicationPathTemplateKey).Scan(ctx, &oldTemplate); err != nil {
 		t.Fatal(err)
 	}
-	afterPin := state(base.db)
-	if err := repo.SetMetadataEditionIfCurrent(ctx, f.release, f.position, mb, pair.Token); !errors.Is(err, ErrPublicationAdmissionConflict) || state(base.db) != afterPin {
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,'album/{TRACK_NAME}.{EXT}')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.PublicationPathTemplateKey)
+	exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags,TITLE}',
+		jsonb_build_array(CASE WHEN position_id=? THEN 'pinned' ELSE 'track' END))
+		WHERE position_id IN (?,?)`, first, first, f.position)
+	staleSource := sourcePreview(f.position, mb)
+	if !staleSource.RequiresFullProjection || len(staleSource.FileDiff) != 1 || staleSource.FileDiff[0].BeforePath != "album/track.flac" {
+		t.Fatalf("expected a confirmable switch before the sibling pin: %+v", staleSource)
+	}
+	// Restore the distinct Local pair before pinning and accepting the MB album.
+	if err := writeReleasePositionForTest(ctx, base.db, `UPDATE release_track SET track_id=? WHERE id=?`, siblingOwner, first); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readMetadataEdition(ctx, base.db, f.release, first); err != nil || got != sharedPair {
+		t.Fatalf("restoring the owner changed the accepted sibling pair: %+v, %v", got, err)
+	}
+	staleSource = sourcePreview(f.position, mb)
+	selectLocal(first, local, 2)
+	afterPin := sourceState()
+	if _, err := repo.ConfirmMetadataSource(ctx, uuid.New(), staleSource.Intent, staleSource.Token, true); !errors.Is(err, ErrPublicationAdmissionConflict) || sourceState() != afterPin {
 		t.Fatalf("stale pin after another position changed: %v", err)
 	}
+	exec(`UPDATE track_publication SET actual_metadata=?::jsonb WHERE position_id IN (?,?)`,
+		string(sibling.ActualMetadata), first, f.position)
+	if len(oldTemplate) == 0 {
+		exec(`DELETE FROM app_setting WHERE setting_name=?`, settings.PublicationPathTemplateKey)
+	} else {
+		exec(`UPDATE app_setting SET setting_value=? WHERE setting_name=?`, oldTemplate[0], settings.PublicationPathTemplateKey)
+	}
+	// Run repository transactions as savepoints. Keep the two real CURRENTs,
+	// the hidden album pair and the later switch guard intact for priority review.
+	noScores := func(context.Context, string, PublishedAlbum) ([]CatalogMatchScore, error) { return nil, nil }
+	withMatch := func(run func(bun.Tx, *LibraryRepository, func(string, ...any))) {
+		t.Helper()
+		tx, err := base.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		run(tx, &LibraryRepository{db: tx, catalogMatchPath: repo.metadataPlanner}, func(query string, args ...any) {
+			t.Helper()
+			if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	withMatch(func(tx bun.Tx, library *LibraryRepository, write func(string, ...any)) {
+		original := accepted.ProviderTrackID
+		write(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method)
+			SELECT gen_random_uuid(),r.track_id,p.source_sha256,true,true,'manual'
+			FROM release_track r JOIN track_publication p ON p.position_id=r.id WHERE r.id=?`, first)
+		// A Local track can refer to an MB recording. The sibling stays native.
+		graph := pendingGraphAuthorityGraph(t)
+		write(`UPDATE provider_release_track SET recording_id=? WHERE id=?`, graph.Recordings[0].ID, original)
+		recording := uuid.New()
+		write(`INSERT INTO local_recording(id,title) VALUES (?,'Sibling')`, recording)
+		write(`UPDATE release_track SET recording_id=? WHERE id=?`, recording, first)
+		write(testpostgres.BindingSQL("recording", `SELECT provider_id,recording_id,?::uuid,'manual',NULL
+			FROM provider_release_track WHERE id=?`), recording, siblingTrack)
+		if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		intent := CatalogMatchIntent{ReleaseID: f.release, Provider: "local", EditionID: local,
+			Pairs: []CatalogMatchPair{{first, original, true}, {f.position, siblingTrack, true}}}
+		readMatch := func() CatalogMatchPreview {
+			t.Helper()
+			p, err := library.PreviewCatalogMatch(ctx, intent, noScores)
+			if err != nil || len(p.Positions) != 2 || p.Token == "" {
+				t.Fatalf("Local match: %+v, %v", p, err)
+			}
+			return p
+		}
+		protected := func() string {
+			t.Helper()
+			var extra string
+			if err := tx.NewRaw(`SELECT jsonb_build_array(
+				(SELECT jsonb_agg(r ORDER BY r.id) FROM release_track r),
+				(SELECT jsonb_agg(s ORDER BY s.id) FROM track_source s),
+				(SELECT jsonb_agg(b ORDER BY b.provider_recording_id) FROM provider_local_recording b),
+				(SELECT jsonb_agg(b ORDER BY b.provider_id) FROM provider_local_release b),
+				(SELECT jsonb_agg(b ORDER BY b.provider_track_id) FROM provider_local_track b WHERE b.provider_id<>?))::text`,
+				localProviderID).Scan(ctx, &extra); err != nil {
+				t.Fatal(err)
+			}
+			return state(tx) + extra
+		}
+		before := protected()
+		p := readMatch()
+		a, b := p.Positions[0], p.Positions[1]
+		if len(p.Blockers) != 0 || !p.NeedsApproval || !a.NeedsApproval || !b.NeedsApproval ||
+			a.PositionID != f.position || b.PositionID != first || b.RecordingID != recording || !a.OriginUnknown || a.Current != nil ||
+			a.RecordingBound || !b.RecordingBound || b.Comparison != "unknown" || b.CurrentRecording != nil ||
+			a.ProposedRecording == nil || a.ProposedRecording.Namespace != "local" || a.ProposedRecording.ID != row.Tracks[0].Local.ID ||
+			b.ProposedRecording == nil || b.ProposedRecording.Namespace != "musicbrainz" || b.ProposedRecording.ID.String() != graph.Recordings[0].ProviderKey ||
+			!sameMetadataKey(a.Before, &MetadataSourceKey{"local", local, original}) ||
+			!sameMetadataKey(b.Before, &MetadataSourceKey{"local", local, siblingTrack}) ||
+			!sameMetadataKey(a.Album, a.Before) || !sameMetadataKey(b.Album, b.Before) || !sameMetadataKey(b.Pin, b.Before) ||
+			!sameMetadataKey(a.After, b.Before) || !sameMetadataKey(b.After, a.Before) {
+			t.Fatalf("Local permutation: %+v", p)
+		}
+		cmd := CatalogMatchConfirmation{CatalogMatchIntent: intent, RequestID: uuid.New(), Token: p.Token}
+		reject := func(command CatalogMatchConfirmation, want error) {
+			t.Helper()
+			if _, err := library.ConfirmCatalogMatch(ctx, command, noScores); !errors.Is(err, want) {
+				t.Fatalf("match error = %v, want %v", err, want)
+			}
+		}
+		reject(cmd, ErrCatalogMatchApproval)
+		cmd.AcceptManual = true
+		writer, _ := beginPublicationNamespaceBlocker(t, ctx, base.db)
+		if _, err := writer.ExecContext(ctx, `UPDATE provider_release_track SET displayed_number='B' WHERE id=?`, siblingTrack); err != nil {
+			t.Fatal(err)
+		}
+		reject(cmd, ErrCatalogMatchStale)
+		if err := writer.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		write("SAVEPOINT outside_owner")
+		outside := uuid.New()
+		if err := insertLocalCatalogOwner(ctx, tx, "local_track", outside, `INSERT INTO local_track(id) VALUES (?)`, outside); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := writeCatalogBinding(ctx, tx, "track", `UPDATE provider_local_track SET local_track_id=?
+			WHERE provider_track_id=?`, outside, siblingTrack); err != nil || n != 1 {
+			t.Fatalf("move track to outside owner: %d, %v", n, err)
+		}
+		reject(cmd, ErrCatalogMatchStale)
+		occupied := readMatch()
+		if !slices.Contains(occupied.Blockers, CatalogMatchBlocker{Code: "edition_owned"}) {
+			t.Fatalf("outside track owner: %+v", occupied.Blockers)
+		}
+		blocked := cmd
+		blocked.Token = occupied.Token
+		reject(blocked, ErrCatalogMatchBlocked)
+		write("ROLLBACK TO SAVEPOINT outside_owner")
+
+		// Fail the last write, after both unique bindings have moved.
+		write(`ALTER TABLE catalog_match_receipt ADD CONSTRAINT reject_match CHECK (changed=0) NOT VALID`)
+		var failure *pgconn.PgError
+		if _, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); !errors.As(err, &failure) || failure.ConstraintName != "reject_match" ||
+			protected() != before || readMatch().Token != p.Token {
+			t.Fatalf("match rollback: %v", err)
+		}
+		write(`ALTER TABLE catalog_match_receipt DROP CONSTRAINT reject_match`)
+		want := CatalogMatchReceipt{cmd.RequestID, f.release, p.Token, 2, 0}
+		for range 2 {
+			if got, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); err != nil || got != want || protected() != before {
+				t.Fatalf("match or replay changed accepted state: %+v, %v", got, err)
+			}
+		}
+		if got, err := library.ReadCatalogMatchReceipt(ctx, f.release, cmd.RequestID); err != nil || got != want {
+			t.Fatalf("read match: %+v, %v", got, err)
+		}
+		if _, err := library.ReadCatalogMatchReceipt(ctx, uuid.New(), cmd.RequestID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("foreign receipt: %v", err)
+		}
+		cmd.AcceptManual = false
+		reject(cmd, ErrCatalogMatchRequest)
+		after := readMatch()
+		if len(after.Blockers) != 0 || after.NeedsApproval || !after.Positions[1].RecordingBound || !sameMetadataKey(after.Positions[0].Before, a.After) ||
+			!sameMetadataKey(after.Positions[1].Before, b.After) || !sameMetadataKey(after.Positions[1].Album, b.Album) {
+			t.Fatalf("saved permutation: %+v", after)
+		}
+
+		// A method-only confirmation must protect the parent and the exact
+		// pair without a graph move, even with a manual sibling.
+		write(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, local)
+		write(`UPDATE provider_local_track SET method='automatic',decision_origin='matching' WHERE provider_track_id=?`, original)
+		cmd.RequestID, cmd.Token = uuid.New(), after.Token
+		reject(cmd, ErrCatalogMatchStale)
+		p = readMatch()
+		fixed := p.Positions[1]
+		if p.NeedsApproval || fixed.AssignmentBefore == nil || *fixed.AssignmentBefore != "automatic" ||
+			fixed.AssignmentAfter == nil || *fixed.AssignmentAfter != "manual" {
+			t.Fatalf("promote pair: %+v", p)
+		}
+		source, _, err := CatalogMusicBrainzSource(ctx, tx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		revisions := func() string {
+			t.Helper()
+			plan := catalogMatchPlan{provider: localProviderID, preview: p}
+			digest, err := plan.revisions(ctx, tx, source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return digest
+		}
+		version := revisions()
+		cmd.Token = p.Token
+		want = CatalogMatchReceipt{cmd.RequestID, f.release, p.Token, 0, 1}
+		for range 2 {
+			if got, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); err != nil || got != want {
+				t.Fatalf("promotion or replay: %+v, %v", got, err)
+			}
+		}
+		if got, err := library.ReadCatalogMatchReceipt(ctx, f.release, cmd.RequestID); err != nil || got != want {
+			t.Fatalf("read promotion: %+v, %v", got, err)
+		}
+		saved := readMatch().Positions[1]
+		if saved.AssignmentBefore == nil || *saved.AssignmentBefore != "manual" || !sameMetadataKey(saved.Before, fixed.Before) ||
+			protected() != before || revisions() != version {
+			t.Fatalf("promotion changed identity or failed to protect bindings: %+v", saved)
+		}
+	})
 	listener, err := pgx.Connect(ctx, testpostgres.URL(t, base.db))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = listener.Close(ctx) }()
 	if _, err := listener.Exec(ctx, "LISTEN "+PublicationReconciliationWakeChannel); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return requestPublicationReconciliationWith(ctx, tx, base.guard.Epoch, []uuid.UUID{first}, []string{localReviewScope})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	exec(`UPDATE track_publication SET actual_metadata='{}' WHERE position_id=?`, f.position)
@@ -428,6 +747,13 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if mixed.Reason != "change" || mixed.PinnedPositions != 1 || mixed.Coverage == nil || mixed.Coverage.Covered != 2 {
 		t.Fatalf("mixed preview = %+v", mixed)
 	}
+	// Force rollback after the MB request and wake have both been issued.
+	exec(`ALTER TABLE catalog_priority_receipt ADD CONSTRAINT reject_priority CHECK (request_id<>?::uuid) NOT VALID`, requestID)
+	beforeFailure := state(base.db)
+	if _, err := repo.ConfirmCatalogPriorities(ctx, requestID, updated); err == nil || !strings.Contains(err.Error(), "reject_priority") || state(base.db) != beforeFailure {
+		t.Fatalf("priority receipt failure did not roll back the switch: %v", err)
+	}
+	exec(`ALTER TABLE catalog_priority_receipt DROP CONSTRAINT reject_priority`)
 	confirm(requestID, updated)
 	if _, err := listener.Exec(ctx, "SELECT pg_notify($1,'done')", PublicationReconciliationWakeChannel); err != nil {
 		t.Fatal(err)
@@ -445,13 +771,16 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		JOIN publication_reconciliation_request q USING(position_id)
 		JOIN publication_reconciliation_dirty_scope d USING(output_epoch,position_id)
 		WHERE e.position_id=? AND e.pinned AND e.provider_release_id=? AND q.output_epoch=?
-		AND d.scope=? AND d.generation=q.requested_generation)`, first, local, base.guard.Epoch, localReviewScope).Scan(ctx, &pinned); err != nil || !pinned {
+		AND d.scope=? AND d.generation=q.requested_generation AND q.requested_generation=1)`, first, local, base.guard.Epoch, localReviewScope).Scan(ctx, &pinned); err != nil || !pinned {
 		t.Fatalf("pinned Local request = %v, %v", pinned, err)
 	}
 	// Restore the single-position fixture before reversing the album choice.
 	exec(`DELETE FROM publication_reconciliation_request WHERE position_id=?`, first)
 	exec(`DELETE FROM track_publication WHERE position_id=?`, first)
 	exec(`DELETE FROM release_track WHERE id=?`, first)
+	exec(`DELETE FROM provider_local_track WHERE provider_track_id=?`, siblingTrack)
+	exec(`DELETE FROM provider_release_track WHERE id=?`, siblingTrack)
+	exec(`DELETE FROM local_track WHERE id=?`, siblingOwner)
 	mbGeneration := checkEdition(mb, musicbrainzMetadataReconciliationScope)
 	if err := repo.SetCatalogPolicy(ctx, "musicbrainz", 30, true); err != nil {
 		t.Fatal(err)
@@ -492,14 +821,27 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		tracks := map[uuid.UUID]uuid.UUID{f.position: track}
 		write(`DELETE FROM provider_local_track WHERE provider_track_id=?`, track)
 		write(`DELETE FROM provider_local_release WHERE provider_release_id=?`, edition)
-		var other uuid.UUID
+		var other, third uuid.UUID
 		if additional != nil {
 			// A second CURRENT and a distinct Local track on the same edition.
 			localTrack := uuid.New()
 			other = uuid.New()
-			write(`INSERT INTO local_track(id,title) VALUES (?,'Second')`, localTrack)
-			write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
+			must(insertLocalCatalogOwner(ctx, tx, "local_track", localTrack, `INSERT INTO local_track(id,title) VALUES (?,'Second')`, localTrack))
+			_, err := writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(id,release_id,track_id,medium,position)
 				SELECT ?,release_id,?,medium,position+1 FROM release_track WHERE id=?`, additional.PositionID, localTrack, f.position)
+			must(err)
+			third = uuid.New()
+			audio := uuid.New()
+			must(insertLocalCatalogOwner(ctx, tx, "local_track", audio, `INSERT INTO local_track(id,title) VALUES (?,'Third')`, audio))
+			_, err = writeCatalogEdges(ctx, tx, releasePositionMutation, `INSERT INTO release_track(id,release_id,track_id,medium,position)
+				SELECT ?,release_id,?,medium,position+2 FROM release_track WHERE id=?`, third, audio, f.position)
+			must(err)
+			var fresh int
+			must(tx.NewRaw(`SELECT count(*) FROM metadata_edition_fresh f JOIN metadata_edition e USING (decision_id)
+				WHERE f.position_id IN (?,?) AND e.provider_release_id=?`, additional.PositionID, third, mb).Scan(ctx, &fresh))
+			if fresh != 2 {
+				t.Fatalf("new positions awaiting MusicBrainz assignment: %d", fresh)
+			}
 			const source = "second published source"
 			second := PublicationAudioInput{
 				MediaVariantID: sha256.Sum256([]byte(source)), SizeBytes: int64(len(source)),
@@ -508,8 +850,15 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			seedPublicationAudioEvidence(t, ctx, tx, &second)
 			current := *additional
 			current.SourceSHA256, current.SourceProbeResultID = second.MediaVariantID[:], &second.ProbeResultID
-			_, err := tx.NewInsert().Model(&current).Exec(ctx)
+			must(admitMetadataEdition(ctx, tx, f.release, current.PositionID, mb, uuid.Nil))
+			_, err = tx.NewInsert().Model(&current).Exec(ctx)
 			must(err)
+			var remaining []uuid.UUID
+			must(tx.NewRaw(`SELECT position_id FROM metadata_edition_fresh WHERE position_id IN (?,?)`,
+				current.PositionID, third).Scan(ctx, &remaining))
+			if len(remaining) != 1 || remaining[0] != third {
+				t.Fatalf("fresh positions after FIRST = %v, want only %s", remaining, third)
+			}
 			write(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 				SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE id=?`, other, track)
 			// Read both original variants through the same probe and metadata
@@ -543,8 +892,13 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			}
 			// If another writer filled the gap, the event itself cannot switch.
 			write("SAVEPOINT occupied")
-			write(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`),
-				provider, other, additional.PositionID)
+			must(bindingidentity.ProvisionEntity(ctx, tx, "track", provider, other))
+			n, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.InsertProvisionedSQL("track",
+				`SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`, ""), provider, other, additional.PositionID)
+			must(err)
+			if n != 1 {
+				t.Fatalf("occupied track writes: %d", n)
+			}
 			must(apply(ctx, tx))
 			if state(tx) != before {
 				t.Fatal("full score without a new binding triggered a switch")
@@ -569,15 +923,18 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			result.Pairs[0].ProviderTrackID = track
 
 			// A first publication outside CURRENT still freezes the album.
-			third, audio, operation := uuid.New(), uuid.New(), uuid.New()
-			write(`INSERT INTO local_track(id,title) VALUES (?,'Third')`, audio)
-			write(`INSERT INTO release_track(id,release_id,track_id,medium,position)
-				SELECT ?,release_id,?,medium,position+2 FROM release_track WHERE id=?`, third, audio, f.position)
+			must(admitMetadataEdition(ctx, tx, f.release, third, mb, uuid.Nil))
+			operation := uuid.New()
 			write(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES (?,'publish_track_v1','queued','queued',
 				jsonb_build_object('version',1,'position_id',?::uuid,'output_epoch',?::uuid,'intent_kind','audio'))`,
 				operation, third, additional.Epoch)
 			write(`INSERT INTO track_publication_attempt(operation_id,position_id,epoch,candidate_generation,intent_kind,phase,frozen_inputs,namespace_manifest)
 				VALUES (?,?,?,?,'audio','queued','{}','{}')`, operation, third, additional.Epoch, uuid.New())
+			var stillFresh bool
+			must(tx.NewRaw(`SELECT EXISTS (SELECT FROM metadata_edition_fresh WHERE position_id=?)`, third).Scan(ctx, &stillFresh))
+			if stillFresh {
+				t.Fatal("queued FIRST retained the third position's freshness marker")
+			}
 			must(lockPublishedDestination(ctx, tx, f.release, provider, edition))
 			pending := state(tx)
 			err = tx.RunInTx(ctx, nil, apply)
@@ -610,6 +967,19 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	testCatalogCardFence(t, f)
 
 	// Both projections must keep the published manual title while replacing or clearing GENRE.
+	seenDecisions := make(map[uuid.UUID]bool)
+	newAlbumDecision := func(edition uuid.UUID) uuid.UUID {
+		t.Helper()
+		choice, err := readMetadataEdition(ctx, base.db, f.release, f.position)
+		if err != nil || choice.ProviderReleaseID != edition || choice.ScopePositionID != uuid.Nil ||
+			choice.DecisionID == uuid.Nil || seenDecisions[choice.DecisionID] {
+			t.Fatalf("expected a fresh inherited decision for %s, got %+v: %v", edition, choice, err)
+		}
+		seenDecisions[choice.DecisionID] = true
+		return choice.DecisionID
+	}
+	initialDecision := newAlbumDecision(local)
+	var latestDecision uuid.UUID
 	var original, originalRelease string
 	var revision, releaseRevision int64
 	if err := base.db.NewRaw(`SELECT p.metadata::text,p.metadata_revision,r.metadata::text,r.metadata_revision
@@ -680,6 +1050,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			confirm(id, fresh)
 			genreRequests = append(genreRequests, id)
 			generation := checkEdition(step.edition, step.scope)
+			latestDecision = newAlbumDecision(step.edition)
 			assertCatalogManualTags(t, f, generation, step.scope, title, tc.want)
 			var preserved bool
 			if err := base.db.NewRaw(`SELECT p.metadata->'local_metadata'=?::jsonb AND r.metadata->'local_metadata'=?::jsonb
@@ -740,7 +1111,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		localGeneration, base.guard.Epoch, f.position, localReviewScope)
 	exec(`UPDATE publication_reconciliation_request SET requested_generation=? WHERE output_epoch=? AND position_id=?`,
 		localGeneration, base.guard.Epoch, f.position)
-	if state(base.db) != before {
+	// Returning to Local creates a new decision shared by the album and its single track.
+	oldRef := `"decision_id": "` + initialDecision.String() + `"`
+	newRef := `"decision_id": "` + latestDecision.String() + `"`
+	if strings.Count(before, oldRef) != 2 || state(base.db) != strings.Replace(before, oldRef, newRef, 2) {
 		t.Fatal("manual tag round trips did not restore the Local fixture")
 	}
 
@@ -749,8 +1123,40 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	conflict(uuid.New(), preview(1))
 	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_base_url'`, pendingGraphMusicBrainzWebsite)
 	updated = preview(1)
-	generation := uuid.New()
-	exec(`UPDATE track_publication SET generation=? WHERE position_id=?`, generation, f.position)
+	namespace := func(file string) []PublicationNamespaceNode {
+		return []PublicationNamespaceNode{
+			{CanonicalKey: "album", RelativePath: "album", NodeKind: "dir", DirectoryScope: "album"},
+			{CanonicalKey: file, RelativePath: file, NodeKind: "file"},
+		}
+	}
+	replaceGeneration := func(previous uuid.UUID) uuid.UUID {
+		t.Helper()
+		next := uuid.New()
+		if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := reservePublicationNamespace(ctx, tx, PublicationAdmission{
+				PositionID: f.position, ExpectedEpoch: base.guard.Epoch, CandidateGeneration: next, NamespaceManifest: namespace("album/track.flac"),
+			}); err != nil {
+				return err
+			}
+			res, err := tx.ExecContext(ctx, `WITH authority AS (
+				UPDATE position_source_authority SET publication_generation=? WHERE position_id=? AND publication_generation=?
+			), retired AS (
+				DELETE FROM publication_namespace_reservation WHERE position_id=? AND generation=?
+			) UPDATE track_publication SET generation=? WHERE position_id=? AND generation=?`,
+				next, f.position, previous, f.position, previous, next, f.position, previous)
+			if err != nil {
+				return err
+			}
+			if err := requireRowsAffected(res, 1, "replace CURRENT"); err != nil {
+				return err
+			}
+			return retireMetadataSourceGuard(ctx, tx, base.guard.Epoch, f.position, previous, uuid.Nil)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	generation := replaceGeneration(base.guard.CandidateGeneration)
 	if preview(1) == updated {
 		t.Fatal("new CURRENT generation retained the token")
 	}
@@ -791,6 +1197,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		(?,?,'artist',?,'{"name":"Guest"}','{"name":{"authority":3,"fetch_order":1}}',3,1,1,now())`,
 		f.source.ID, f.source.ProviderID, recordingKey, artistKey, DirectRecordingLookupEvidence,
 		f.source.ID, f.source.ProviderID, artistKey)
+	var localRecording uuid.UUID
+	if err := base.db.NewRaw(`SELECT recording_id FROM provider_release_track WHERE release_id=?`, local).Scan(ctx, &localRecording); err != nil {
+		t.Fatal(err)
+	}
 	exec(`UPDATE provider_release_track SET recording_id=? WHERE release_id=?`, recordingID, local)
 	prior := preview(0)
 	for _, card := range []graphIdentity{{kind: "recording", key: recordingKey}, {kind: "artist", key: artistKey}} {
@@ -817,6 +1227,503 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	exec(`UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, uuid.New())
 	if result, err := repo.PreviewCatalogPriorities(ctx); err != nil || len(result.Albums) != 0 {
 		t.Fatalf("old epoch included: %+v, %v", result, err)
+	}
+
+	// Restore both exact tracks after the missing-edge and guest-credit cases.
+	exec(`UPDATE publication_namespace_state SET output_epoch=? WHERE singleton`, base.guard.Epoch)
+	exec(`UPDATE provider_source_release_track SET present=true WHERE provider_source_id=? AND release_id=?`, f.source.ID, mb)
+	exec(`UPDATE provider_release_track SET recording_id=? WHERE release_id=?`, localRecording, local)
+	for _, code := range []string{"local", "musicbrainz"} {
+		if err := repo.SetCatalogPolicy(ctx, code, 5, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Install the Local tags at the fixture's existing path. Returning to this
+	// exact projection must retire the pending switch without another request.
+	const installedTemplate = `album/{ALBUM_MBID_PART | "track"}.{EXT}`
+	exec(`UPDATE provider_release SET metadata=jsonb_set(metadata,'{edition}','{"catalog_number":"LOCAL-1"}') WHERE id=?`, local)
+	plannedPath = "album/aaaaaaaa [12345678].flac"
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?)
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.PublicationPathTemplateKey, installedTemplate)
+	installed, err := repo.ReadLibraryFirstPublicationContext(ctx, f.release, f.position)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, localTags, err := LocalReviewTagInput(installed, installedTemplate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTags, err := json.Marshal(localTags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := base.db.NewRaw(`UPDATE track_publication p SET actual_metadata=jsonb_set(actual_metadata,'{tags}',?::jsonb)
+		WHERE position_id=? RETURNING to_jsonb(p)::text`, string(rawTags), f.position).Scan(ctx, &current); err != nil {
+		t.Fatal(err)
+	}
+	otherWork := func() string {
+		t.Helper()
+		var snapshot string
+		if err := base.db.NewRaw(`SELECT jsonb_build_array(
+			(SELECT count(*) FROM operation), (SELECT count(*) FROM river_job),
+			(SELECT jsonb_agg(q ORDER BY output_epoch,position_id) FROM publication_reconciliation_request q
+				WHERE (output_epoch,position_id)<>(?,?)),
+			(SELECT jsonb_agg(d ORDER BY output_epoch,position_id,scope) FROM publication_reconciliation_dirty_scope d
+				WHERE (output_epoch,position_id)<>(?,?) OR scope NOT IN (?,?)))::text`,
+			base.guard.Epoch, f.position, base.guard.Epoch, f.position, localReviewScope, musicbrainzMetadataReconciliationScope).Scan(ctx, &snapshot); err != nil {
+			t.Fatal(err)
+		}
+		return snapshot
+	}
+	var previousGeneration int64
+	if err := base.db.NewRaw(`SELECT requested_generation FROM publication_reconciliation_request
+		WHERE output_epoch=? AND position_id=?`, base.guard.Epoch, f.position).Scan(ctx, &previousGeneration); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,'false')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value='false'`, settings.LRCLIBEnabledKey)
+	// Native lookup evidence contributes to the reviewed projection digest.
+	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{media}',raw_source->'media')
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, f.source.ID, f.releaseKey)
+	baseline, unrelated := sourceState(), otherWork()
+	change := sourcePreview(f.position, mb)
+	if len(change.FileDiff) != 1 || change.FileDiff[0].PositionID != f.position || change.FileDiff[0].Generation != generation ||
+		change.FileDiff[0].Empty || !change.RequiresFullProjection || sourceState() != baseline {
+		t.Fatalf("expected read-only Local to MusicBrainz preview: %+v", change)
+	}
+	sourceID := uuid.New()
+	applySource := func(consent bool) (MetadataSourceConfirmation, error) {
+		return repo.ConfirmMetadataSource(ctx, sourceID, change.Intent, change.Token, consent)
+	}
+	if _, err := applySource(false); !errors.Is(err, ErrPublicationAdmissionConflict) || sourceState() != baseline {
+		t.Fatalf("confirmation without consent changed state or returned %v", err)
+	}
+	plannedPath = "album/aaaaaaaa [123456789abc].flac"
+	if _, err := applySource(true); !errors.Is(err, ErrPublicationAdmissionConflict) || sourceState() != baseline {
+		t.Fatalf("changed native destination accepted: %v", err)
+	}
+	plannedPath = change.FileDiff[0].AfterPath
+	// Fail the last INSERT after the pin and dirty scope have both been written.
+	exec(`ALTER TABLE metadata_source_receipt ADD CONSTRAINT reject_switch CHECK (request_id<>?::uuid) NOT VALID`, sourceID)
+	var rejected *pgconn.PgError
+	if _, err := applySource(true); !errors.As(err, &rejected) || rejected.ConstraintName != "reject_switch" || sourceState() != baseline {
+		t.Fatalf("receipt failure did not roll back selection and work: %v", err)
+	}
+	exec(`ALTER TABLE metadata_source_receipt DROP CONSTRAINT reject_switch`)
+	committed, err := applySource(true)
+	saved, _ := readSource(1)
+	if err != nil || committed.RequestID != sourceID || committed.ReleaseID != f.release || committed.Token != change.Token ||
+		committed.Queued != 1 || saved.Tracks[0].Pinned == nil || *saved.Tracks[0].Pinned != mb || !reflect.DeepEqual(committed.Source, saved) {
+		t.Fatalf("committed switch = %+v, %v", committed, err)
+	}
+	var queued int64
+	if err := base.db.NewRaw(`SELECT q.requested_generation FROM publication_reconciliation_request q
+		JOIN track_publication p ON p.epoch=q.output_epoch AND p.position_id=q.position_id
+		JOIN publication_reconciliation_dirty_scope d ON d.output_epoch=q.output_epoch AND d.position_id=q.position_id
+		WHERE q.position_id=? AND to_jsonb(p)=?::jsonb AND d.generation=q.requested_generation
+		AND d.scope=? AND d.provider_delta IS NOT NULL AND NOT EXISTS (
+			SELECT 1 FROM publication_reconciliation_dirty_scope other WHERE other.scope<>d.scope
+			AND other.output_epoch=q.output_epoch AND other.position_id=q.position_id
+			AND (other.scope=? OR other.generation=q.requested_generation))`,
+		f.position, current, musicbrainzMetadataReconciliationScope, localReviewScope).Scan(ctx, &queued); err != nil || queued != previousGeneration+1 || otherWork() != unrelated {
+		t.Fatalf("expected only the MusicBrainz request and unchanged CURRENT: %d, %v", queued, err)
+	}
+	diff := change.FileDiff[0]
+	if diff.Lyrics.State != "disabled" || diff.Lyrics.Retryable {
+		t.Fatalf("disabled provider scheduled lyrics: %+v", diff.Lyrics)
+	}
+	if diff.BeforePath != "album/track.flac" || diff.AfterPath != "album/aaaaaaaa [12345678].flac" ||
+		!slices.Equal(diff.Tags["CATALOGNUMBER"].Before, []string{"LOCAL-1"}) || !reflect.DeepEqual(diff.Tags["CATALOGNUMBER"].After, []string{}) {
+		t.Fatalf("expected a move and catalog number removal: %+v", diff)
+	}
+	var worker PublicationInputs
+	readPlan := func() MetadataSourceGuard {
+		t.Helper()
+		var g MetadataSourceGuard
+		var raw []byte
+		if err := base.db.NewRaw(`SELECT * FROM metadata_source_guard WHERE position_id=?`, f.position).Scan(ctx, &g); err != nil {
+			t.Fatal(err)
+		}
+		if err := base.db.NewRaw(`SELECT provider_delta FROM publication_reconciliation_dirty_scope
+			WHERE output_epoch=? AND position_id=? AND scope=?`, g.OutputEpoch, g.PositionID, g.Scope).Scan(ctx, &raw); err != nil {
+			t.Fatal(err)
+		}
+		var delta PublicationMusicBrainzDelta
+		if json.Unmarshal(raw, &delta) != nil || !delta.CatalogSwitch || g.Scope != musicbrainzMetadataReconciliationScope ||
+			g.OutputEpoch != base.guard.Epoch || g.Generation != diff.Generation || g.TargetPath != diff.AfterPath || g.EditionID != mb ||
+			delta.AfterPathTokens["ALBUM_MBID_PART"] != "aaaaaaaa" || len(delta.AfterTags) != len(diff.Tags) {
+			t.Fatalf("saved plan differs from preview: %+v, %+v", g, delta)
+		}
+		for key, values := range diff.Tags {
+			if !slices.Equal(delta.BeforeTags[key], values.Before) || !reflect.DeepEqual(delta.AfterTags[key], values.After) {
+				t.Fatalf("queued %s differs from reviewed values: %+v, %+v", key, values, delta)
+			}
+		}
+		provider := readProviderGenreAuthorityContext(t, ctx, f)
+		digest, err := metadataDigest(provider.ProjectionDigest, delta.Digest(), diff.Tags, g.Lyrics)
+		if err != nil || digest != g.PlanDigest || g.metadataSource() != provider.MetadataSource() {
+			t.Fatalf("guard lost reviewed intent: %+v, %v", g, err)
+		}
+		if worker.ProviderTags == nil {
+			desired, err := publication.ApplyProviderTagPatch(localTags, delta.AfterTags, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := installed.Library.Current
+			worker = publicationProviderTagFixture(t)
+			worker.DesiredTags = desired
+			worker.Rewrite = &PublicationRewriteInput{
+				CurrentGeneration: generation, RelativePath: diff.BeforePath, Ownership: file.Ownership.Identity, AudioFacts: file.Audio.Facts,
+			}
+			tags := worker.ProviderTags
+			tags.MetadataSource = provider.MetadataSource()
+			tags.ReleaseKey, tags.TrackKey = delta.ReleaseKey, delta.TrackKey
+			tags.CheckLyrics = true
+			tags.Current = PublicationCurrentWitness{
+				Generation: generation, RelativePath: diff.BeforePath, Tags: localTags, Ownership: file.Ownership.Identity,
+				AudioFacts: file.Audio.Facts, Assets: file.Assets, ArtworkInventory: []PublicationArtworkWitness{},
+			}
+			tags.ProviderSourceID, tags.Endpoint, tags.ConfigurationIdentity = delta.ProviderSourceID, delta.Endpoint, delta.ConfigurationIdentity
+			tags.AuthorityRevision, tags.Patch = provider.ProjectionDigest, delta.AfterTags
+			tags.Refresh = &PublicationProviderTagRefresh{
+				MetadataRequestID: g.RequestID, TargetRelativePath: g.TargetPath, DeltaDigest: delta.Digest(), CatalogSwitch: true,
+				ReleaseKey: delta.ReleaseKey, TrackKey: delta.TrackKey, ObservedGeneration: queued,
+				PathTemplate: delta.PathTemplate, AfterPathTokens: delta.AfterPathTokens,
+			}
+		}
+		return g
+	}
+	originalGuard := readPlan()
+	withMatch(func(tx bun.Tx, library *LibraryRepository, write func(string, ...any)) {
+		// Detach only the live links. The pin and queued projection still own their pair.
+		write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, mb)
+		write(`DELETE FROM provider_local_release WHERE provider_release_id=?`, mb)
+		if err := testpostgres.SeedCatalogRevisionsTx(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		intent := CatalogMatchIntent{ReleaseID: f.release, Provider: "musicbrainz", EditionID: mb,
+			Pairs: []CatalogMatchPair{{f.position, originalGuard.ProviderTrackID, true}}}
+		// The no-op authority above deliberately uses an unrelated variant.
+		unproven, err := library.PreviewCatalogMatch(ctx, intent, noScores)
+		if err != nil || !slices.Contains(unproven.Blockers, CatalogMatchBlocker{f.position, "missing_proof"}) {
+			t.Fatalf("mismatched authority: %+v, %v", unproven, err)
+		}
+		write(`UPDATE position_source_authority a SET media_variant_id=p.source_sha256
+			FROM track_publication p WHERE a.position_id=p.position_id AND p.position_id=?`, f.position)
+		before := state(tx)
+		p, err := library.PreviewCatalogMatch(ctx, intent, noScores)
+		if err != nil || len(p.Blockers) != 0 || p.BeforeEdition != nil || len(p.Positions) != 1 {
+			t.Fatalf("detached MusicBrainz match: %+v, %v", p, err)
+		}
+		pos := p.Positions[0]
+		if pos.Before != nil || pos.AssignmentBefore != nil || pos.AssignmentAfter == nil || *pos.AssignmentAfter != "manual" ||
+			!pos.Pending || !pos.PendingProven || !sameMetadataKey(pos.PendingSource, pos.Pin) ||
+			!sameMetadataKey(pos.Pin, &MetadataSourceKey{"musicbrainz", mb, originalGuard.ProviderTrackID}) ||
+			pos.ProposedRecording == nil || pos.ProposedRecording.Namespace != "musicbrainz" ||
+			pos.ProposedRecording.ID.String() != pendingGraphAuthorityGraph(t).Recordings[0].ProviderKey {
+			t.Fatalf("pending MusicBrainz pair: %+v", pos)
+		}
+		cmd := CatalogMatchConfirmation{CatalogMatchIntent: intent, RequestID: uuid.New(), Token: p.Token}
+		// Keep every identity and generation intact, changing only a reviewed value.
+		write(`SAVEPOINT changed_delta`)
+		write(`UPDATE publication_reconciliation_dirty_scope
+			SET provider_delta=jsonb_set(provider_delta,'{after_tags,CATALOGNUMBER}','["OTHER"]',false)
+			WHERE output_epoch=? AND position_id=? AND scope=?`, originalGuard.OutputEpoch, f.position, originalGuard.Scope)
+		altered, err := library.PreviewCatalogMatch(ctx, intent, noScores)
+		if err != nil || len(altered.Positions) != 1 || altered.Positions[0].PendingProven ||
+			!slices.Contains(altered.Blockers, CatalogMatchBlocker{f.position, "pending_unverified"}) {
+			t.Fatalf("changed pending delta: %+v, %v", altered, err)
+		}
+		if _, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); !errors.Is(err, ErrCatalogMatchStale) {
+			t.Fatalf("changed delta retained the approved token: %v", err)
+		}
+		blocked := cmd
+		blocked.Token = altered.Token
+		if _, err := library.ConfirmCatalogMatch(ctx, blocked, noScores); !errors.Is(err, ErrCatalogMatchBlocked) {
+			t.Fatalf("accepted changed pending delta: %v", err)
+		}
+		write(`ROLLBACK TO SAVEPOINT changed_delta`)
+		if got, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); err != nil || got.Changed != 1 || got.NewManual != 1 || state(tx) != before {
+			t.Fatalf("relink changed pending switch: %+v, %v", got, err)
+		}
+		write(`UPDATE metadata_source_guard SET generation=? WHERE position_id=?`, uuid.New(), f.position)
+		stale, err := library.PreviewCatalogMatch(ctx, intent, noScores)
+		if err != nil || !slices.Contains(stale.Blockers, CatalogMatchBlocker{f.position, "pending_unverified"}) {
+			t.Fatalf("stale pending guard: %+v, %v", stale, err)
+		}
+		cmd.RequestID, cmd.Token = uuid.New(), stale.Token
+		if _, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); !errors.Is(err, ErrCatalogMatchBlocked) {
+			t.Fatalf("accepted stale pending guard: %v", err)
+		}
+	})
+	targetNodes := namespace(diff.AfterPath)
+	attempt := &TrackPublicationAttempt{
+		Epoch: base.guard.Epoch, PositionID: f.position, ExpectedGeneration: &generation,
+		IntentKind: "rewrite", CandidateGeneration: uuid.New(),
+		NamespaceManifest: mustPublicationJSON(map[string]any{"version": 1, "nodes": targetNodes}),
+		FrozenInputs:      mustPublicationJSON(worker),
+		PreparedLyrics:    &originalGuard.Lyrics,
+		ExecutionStart:    &CurrentPublicationExecutionStart{ReleaseID: f.release},
+	}
+	checkWorker := func(settling bool) error {
+		tx, err := base.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if settling {
+			// Exercise recovery against both real reservations without leaving
+			// a candidate behind for the next preview.
+			if err := reservePublicationNamespace(ctx, tx, PublicationAdmission{
+				PositionID: f.position, ExpectedEpoch: attempt.Epoch, CandidateGeneration: attempt.CandidateGeneration, NamespaceManifest: targetNodes,
+			}); err != nil {
+				return err
+			}
+			delivery := base.guard
+			delivery.CandidateGeneration = attempt.CandidateGeneration
+			ok, err := checkPreparedPublicationCandidateAuthority(ctx, tx, attempt, delivery, worker, true, true)
+			if err == nil && !ok {
+				return ErrPublicationAdmissionConflict
+			}
+			return err
+		}
+		// Detach only the assignment inside this rolled-back transaction.
+		// Matching still observes the lost manual evidence, the guard does not.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_local_track WHERE binding_release_id=?`, mb); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM provider_local_release WHERE provider_release_id=?`, mb); err != nil {
+			return err
+		}
+		live := worker.Clone()
+		if err := projectCurrentProviderTags(ctx, tx, attempt, f.release, diff.AfterPath, &live, nil); err != nil {
+			return err
+		}
+		return checkMetadataGuard(ctx, tx, base.guard.Epoch, f.position, f.release, live, false)
+	}
+	if originalGuard.RequestID != sourceID {
+		t.Fatal("missing request identity")
+	}
+	// Review must restore a consumed scope even when an album change
+	// skips this pinned position. A second review leaves queued work alone.
+	exec(`DELETE FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
+		base.guard.Epoch, f.position, musicbrainzMetadataReconciliationScope)
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := reconcileConfirmedAlbum(ctx, tx, f.release, albumReviewSwitch); err != nil {
+			return err
+		}
+		return reconcileConfirmedAlbum(ctx, tx, f.release, albumReviewKeep)
+	}); err != nil || readPlan() != originalGuard {
+		t.Fatalf("review lost the guarded switch: %v", err)
+	}
+	if err := checkWorker(false); err != nil {
+		t.Fatalf("recreated identical scope refused: %v", err)
+	}
+	tags := worker.ProviderTags
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return writeMusicBrainzPublicationDelta(ctx, tx, attempt.Epoch, f.position, PublicationMusicBrainzDelta{
+			ProviderSourceID: tags.ProviderSourceID, Endpoint: tags.Endpoint, ConfigurationIdentity: tags.ConfigurationIdentity,
+			ReleaseKey: tags.Refresh.ReleaseKey, TrackKey: tags.Refresh.TrackKey, AfterTags: map[string][]string{"TITLE": {"Other"}},
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWorker(false); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("changed scope inherited the reviewed path: %v", err)
+	}
+	if err := checkWorker(true); err != nil {
+		t.Fatalf("merged scope blocked recovery of already installed bytes: %v", err)
+	}
+	again := sourcePreview(f.position, mb)
+	if !reflect.DeepEqual(again.FileDiff, change.FileDiff) {
+		t.Fatalf("same pin lost its pending diff: %+v", again)
+	}
+	nextRequest := uuid.New()
+	if _, err := repo.ConfirmMetadataSource(ctx, nextRequest, again.Intent, again.Token, true); err != nil || readPlan().RequestID != nextRequest {
+		t.Fatalf("renew guarded pin: %v", err)
+	}
+	if _, err := applySource(true); err != nil || readPlan().RequestID != nextRequest {
+		t.Fatalf("old receipt replaced the guard: %v", err)
+	}
+	if err := checkWorker(true); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("old executor could settle a new decision: %v", err)
+	}
+	queued += 3
+	backToLocal := sourcePreview(f.position, uuid.Nil)
+	if len(backToLocal.FileDiff) != 1 || !backToLocal.FileDiff[0].Empty || backToLocal.RequiresFullProjection {
+		t.Fatalf("installed Local projection = %+v", backToLocal)
+	}
+	reverted, err := repo.ConfirmMetadataSource(ctx, uuid.New(), backToLocal.Intent, backToLocal.Token, false)
+	if err != nil || reverted.Queued != 0 || len(reverted.Source.Tracks) != 1 || reverted.Source.Tracks[0].Pinned != nil {
+		t.Fatalf("return to Local = %+v, %v", reverted, err)
+	}
+	var retired bool
+	if err := base.db.NewRaw(`SELECT requested_generation=? AND reconciled_generation=requested_generation
+		AND NOT EXISTS (SELECT 1 FROM metadata_source_guard)
+		AND NOT EXISTS (SELECT 1 FROM publication_reconciliation_dirty_scope WHERE scope IN (?,?))
+		AND to_jsonb(p)=?::jsonb FROM publication_reconciliation_request q
+		JOIN track_publication p ON p.epoch=q.output_epoch AND p.position_id=q.position_id
+		WHERE q.position_id=?`, queued, localReviewScope, musicbrainzMetadataReconciliationScope, current, f.position).Scan(ctx, &retired); err != nil || !retired || otherWork() != unrelated {
+		t.Fatalf("empty diff left work or changed CURRENT: %v", err)
+	}
+	afterReturn := sourceState()
+	if receipt, err := repo.ReadMetadataSourceReceipt(ctx, f.release, sourceID); err != nil || !reflect.DeepEqual(receipt, committed) {
+		t.Fatalf("stored source receipt = %+v, %v", receipt, err)
+	}
+	if replay, err := applySource(true); err != nil || !reflect.DeepEqual(replay, committed) {
+		t.Fatalf("replayed source receipt = %+v, %v", replay, err)
+	}
+	if _, err := applySource(false); !errors.Is(err, ErrPublicationAdmissionConflict) || sourceState() != afterReturn {
+		t.Fatalf("receipt replay or changed consent overwrote the Local decision: %v", err)
+	}
+
+	switchAgain := sourcePreview(f.position, mb)
+	if _, err := repo.ConfirmMetadataSource(ctx, uuid.New(), switchAgain.Intent, switchAgain.Token, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return requestPublicationReconciliationWith(ctx, tx, attempt.Epoch, []uuid.UUID{f.position}, []string{"independent"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// A foreign replacement (e.g. cover only) leaves the pin but must
+	// never let reconciliation consume the switch as an ordinary refresh.
+	next := replaceGeneration(generation)
+	var pending []string
+	if err := base.db.NewRaw(`SELECT scope FROM publication_reconciliation_dirty_scope d
+		WHERE output_epoch=? AND position_id=? AND generation>? AND NOT EXISTS (
+			SELECT FROM metadata_source_guard g WHERE g.position_id=d.position_id) ORDER BY scope`, attempt.Epoch, f.position, queued).Scan(ctx, &pending); err != nil ||
+		!slices.Equal(pending, []string{"independent"}) {
+		t.Fatalf("foreign replacement left scopes %v, %v", pending, err)
+	}
+	retry := sourcePreview(f.position, mb)
+	diff.Generation = next
+	if !reflect.DeepEqual(retry.FileDiff, []MetadataSourceFileDiff{diff}) || retry.Token == switchAgain.Token {
+		t.Fatalf("lost review after foreign replacement: %+v", retry)
+	}
+	if _, err := repo.ConfirmMetadataSource(ctx, uuid.New(), retry.Intent, retry.Token, true); err != nil {
+		t.Fatalf("renew switch on new CURRENT: %v", err)
+	}
+
+	// Exercise the real River route, owner constraint and cleanup lock with
+	// a synthetic provider answer. No filesystem or LRCLIB access is needed.
+	repo.SetRiverInserter(coverArtTestWake{})
+	exec(`UPDATE app_setting SET setting_value='true' WHERE setting_name=?`, settings.LRCLIBEnabledKey)
+	// Give the track its own credit. ALBUMARTIST alone cannot authorize a lyrics lookup.
+	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks,0,artist-credit}',fields->'artist-credit'),
+		content_revision=content_revision+1 WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
+		f.source.ID, f.releaseKey)
+	exec(`UPDATE track_publication SET initial_lyrics=NULL,
+		actual_metadata=jsonb_set(actual_metadata,'{tags,TITLE}','["Previous"]') WHERE position_id=?`, f.position)
+	need := sourcePreview(f.position, mb)
+	if need.FileDiff[0].Lyrics.State != "needsPreparation" || need.accepts(need.Token, true) {
+		t.Fatalf("expected a pending lookup: %+v", need)
+	}
+	start := func(p MetadataSourcePreview, repeat bool) (*PublicationLyricsLookup, int64) {
+		t.Helper()
+		if n, err := repo.PrepareMetadataSourceLyrics(ctx, p.Intent, p.Token, repeat); err != nil || n != 1 {
+			t.Fatalf("prepare: %d %v", n, err)
+		}
+		var job int64
+		var op uuid.UUID
+		if err := base.db.NewRaw(`UPDATE river_job j SET state='running',attempt=1,attempted_at=now()
+			FROM operation o JOIN publication_lyrics_lookup l ON l.operation_id=o.id
+			WHERE j.id=o.river_job_id AND l.position_id=? AND j.queue=? AND l.metadata_intent IS NOT NULL
+			RETURNING j.id,o.id`, f.position, publication.AssetsQueue).Scan(ctx, &job, &op); err != nil {
+			t.Fatal(err)
+		}
+		row, err := repo.ClaimPublicationLyricsLookupDelivery(ctx, op, job, 1)
+		if err != nil || row == nil || row.MetadataIntent == nil || *row.MetadataIntent != p.Intent {
+			t.Fatalf("claim: %+v %v", row, err)
+		}
+		return row, job
+	}
+	lyricsLookup, job := start(need, false)
+	if _, err := repo.PrepareMetadataSourceLyrics(ctx, need.Intent, need.Token, false); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("replayed pending preview: %v", err)
+	}
+	if _, err := base.db.ExecContext(ctx, `UPDATE publication_lyrics_lookup SET association_id=? WHERE id=?`, uuid.New(), lyricsLookup.ID); err == nil {
+		t.Fatal("metadata lookup accepted source authority")
+	}
+	if source, err := repo.ReadPublicationLyricsLookup(ctx, lyricsLookup.LookupKey); err != nil || source != nil {
+		t.Fatalf("metadata intent visible to SourceRepublish: %+v %v", source, err)
+	}
+	exec(`UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, job)
+	if err := repo.RecoverPublicationLyricsLookups(ctx, job, coverArtTestWake{}); err != nil {
+		t.Fatal(err)
+	}
+	failed := sourcePreview(f.position, mb)
+	if !failed.FileDiff[0].Lyrics.Retryable || !failed.accepts(failed.Token, true) {
+		t.Fatalf("terminal job left pending: %+v", failed)
+	}
+	if _, err := repo.PrepareMetadataSourceLyrics(ctx, failed.Intent, failed.Token, false); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("implicit retry: %v", err)
+	}
+	lyricsLookup, job = start(failed, true)
+	capture, err := repo.ReadMetadataLyricsRequest(ctx, lyricsLookup)
+	if err != nil || capture == nil {
+		t.Fatalf("capture: %+v %v", capture, err)
+	}
+	match := capture.Current.LyricsMatch
+	if match.Title != "Track" || match.Artist != "Artist" || match.Album != "Release" {
+		t.Fatalf("unexpected projected lyrics input: %+v", match)
+	}
+	reply := PublicationPreparedLyrics{Source: "lrclib", Mode: capture.Current.LyricsMode, Lyrics: "[00:01.00]Synthetic"}
+	if match.Duration <= 0 {
+		match.Duration, reply.MeasuredDuration = 145.25, 145.25
+	}
+	reply.SHA256, reply.LookupKey = testAssetDigest(reply.Lyrics), PublicationLyricsKey(match, reply.Mode)
+	// Change authority after capture. Restoring it cannot resurrect a reply
+	// that arrived while the policy was disabled.
+	exec(`UPDATE app_setting SET setting_value='false' WHERE setting_name=?`, settings.LRCLIBEnabledKey)
+	if err := repo.CompleteMetadataLyrics(ctx, lyricsLookup, job, 1, &reply); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE app_setting SET setting_value='true' WHERE setting_name=?`, settings.LRCLIBEnabledKey)
+	renewed := sourcePreview(f.position, mb)
+	if renewed.FileDiff[0].Lyrics.State != "needsPreparation" {
+		t.Fatalf("stale answer survived: %+v", renewed)
+	}
+	lyricsLookup, job = start(renewed, false)
+	for range 2 {
+		if err := repo.CompleteMetadataLyrics(ctx, lyricsLookup, job, 1, &reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready := sourcePreview(f.position, mb)
+	if ready.FileDiff[0].Lyrics.Effect != "replace" || !slices.Equal(ready.FileDiff[0].Tags["LYRICS"].After, []string{reply.Lyrics}) {
+		t.Fatalf("prepared diff: %+v", ready)
+	}
+	if _, err := repo.ConfirmMetadataSource(ctx, uuid.New(), failed.Intent, failed.Token, true); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("accepted obsolete warning: %v", err)
+	}
+	id := uuid.New()
+	if _, err := repo.ConfirmMetadataSource(ctx, id, ready.Intent, ready.Token, true); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE publication_lyrics_lookup SET updated_at=now()-interval '1 day' WHERE id=?`, lyricsLookup.ID)
+	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if _, err := tx.ExecContext(ctx, `SELECT id FROM publication_lyrics_lookup WHERE id=? FOR UPDATE`, lyricsLookup.ID); err != nil {
+			return err
+		}
+		if err := cleanupMetadataLyrics(ctx, base.db); err != nil {
+			return err
+		}
+		return tx.NewRaw(`SELECT id FROM publication_lyrics_lookup WHERE id=?`, lyricsLookup.ID).Scan(ctx, &lyricsLookup.ID)
+	}); err != nil {
+		t.Fatalf("cleanup raced confirmation: %v", err)
+	}
+	if err := cleanupMetadataLyrics(ctx, base.db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.ConfirmMetadataSource(ctx, id, ready.Intent, ready.Token, true); err != nil {
+		t.Fatalf("replay after cleanup: %v", err)
+	}
+	var frozen MetadataSourceGuard
+	if err := base.db.NewRaw(`SELECT * FROM metadata_source_guard WHERE request_id=?
+		AND NOT EXISTS (SELECT FROM publication_lyrics_lookup WHERE id=?)`, id, lyricsLookup.ID).Scan(ctx, &frozen); err != nil ||
+		frozen.Lyrics.Lyrics != reply.Lyrics || frozen.Lyrics.LookupKey != reply.LookupKey || frozen.Lyrics.InputDigest == "" {
+		t.Fatalf("lost approved lyrics after cleanup: %+v %v", frozen, err)
 	}
 }
 
@@ -872,7 +1779,17 @@ func assertConcurrentCatalogPin(t *testing.T, f pendingGraphFixture, local uuid.
 	defer cancel()
 	db := f.f.db
 	writer, pid := beginPublicationNamespaceBlocker(t, ctx, db)
-	// No position pin exists yet. The INSERT takes FOR KEY SHARE on the binding.
+	// Use the same binding-first order as the unconditional pin writer.
+	if err := lockAlbumEditionBindings(ctx, writer, f.release); err != nil {
+		t.Fatal(err)
+	}
+	ids := []uuid.UUID{f.release}
+	if err := lockMatchingAlbumRows(ctx, writer, ids); err != nil {
+		t.Fatal(err)
+	}
+	if err := lockAlbumSelection(ctx, writer, ids); err != nil {
+		t.Fatal(err)
+	}
 	if err := pinMetadataEdition(ctx, writer, f.release, f.position, local); err != nil {
 		t.Fatal(err)
 	}

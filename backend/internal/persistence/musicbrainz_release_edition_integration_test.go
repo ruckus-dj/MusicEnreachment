@@ -120,6 +120,10 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 					recordingAliasID, source.ProviderID, base.Tracks[0].ID)
 				if tc.mutation == "alias_delete" {
 					exec(insertAlias, aliasArgs...)
+					// The alias is required to prove both the live edge and the saved pin.
+					if err := NewSetupManagerRepository(db).SetMetadataEdition(ctx, local, position, oldRelease); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			exec(`INSERT INTO musicbrainz_lookup_issue(provider_source_id,configuration_identity,entity_kind,mbid,status,replacement_mbid,generation,fetch_order,observed_at) VALUES (?,?,'release',?,'replacement_pending',?,1,1,now()-interval '1 hour')`, source.ID, source.ConfigurationIdentity, oldKey, targetKey)
@@ -213,6 +217,17 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 			if !inserted {
 				t.Fatalf("%s writer did not finish before merge (possible lock): conflict=%q err=%v", tc.mutation, conflict, err)
 			}
+			if tc.mutation == "alias_delete" {
+				wantRelease, wantTrack := base.Releases[0].ID, base.Tracks[0].ID
+				if tc.commit {
+					wantRelease, wantTrack = oldRelease, oldTrack
+				}
+				got, readErr := readMetadataEdition(ctx, db, local, position)
+				if readErr != nil || !got.Pinned || got.ScopePositionID != position ||
+					got.ProviderReleaseID != wantRelease || got.ProviderTrackID != wantTrack {
+					t.Fatalf("merge pin after concurrent alias deletion: %+v, %v", got, readErr)
+				}
+			}
 			if !tc.commit {
 				if err != nil || conflict != "" {
 					t.Fatalf("rolled-back %s: conflict=%q err=%v", tc.mutation, conflict, err)
@@ -270,6 +285,12 @@ func TestMusicBrainzReleaseMergeConcurrentEditionAttachmentPostgreSQL(t *testing
 			conflict, err = repo.acceptMusicBrainzMerge(ctx, input, moveMusicBrainzReleaseBinding)
 			if err != nil || conflict != tc.conflict {
 				t.Fatalf("fresh merge: conflict=%q err=%v", conflict, err)
+			}
+			if tc.mutation == "alias_delete" {
+				got, err := readMetadataEdition(ctx, db, local, position)
+				if err != nil || !got.Pinned || got.ProviderReleaseID != oldRelease || got.ProviderTrackID != oldTrack {
+					t.Fatalf("unproven merge changed accepted pair: %+v, %v", got, err)
+				}
 			}
 		})
 	}

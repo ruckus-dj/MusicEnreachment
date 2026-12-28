@@ -1,6 +1,10 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -8,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -170,12 +175,108 @@ func TestPlanReviewedLocalPath(t *testing.T) {
 		ReleaseID: uuid.New(), PositionID: position, Current: &persistence.LibraryPublicationCurrent{Record: persistence.TrackPublication{Generation: generation, RelativePath: current}},
 		NamespaceManifest: []persistence.LibraryPublicationNamespaceNode{{Claim: claim, PositionID: &position, Generation: &generation}},
 	}, NamespaceClaims: []persistence.PublicationNamespaceClaim{claim}}
+	info, err := os.Stat(filepath.Join(root, current))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size, modified := info.Size(), info.ModTime().UnixMicro()
+	first.Library.Current.Ownership.Identity = persistence.PublicationFileIdentity{
+		SizeBytes: &size, MTime: &modified, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("owned"))),
+	}
+	output := persistence.MetadataSourceOutput{Root: root, Collisions: map[string]bool{current: false, "New.flac": false}}
+	// A path-only Local decision has no provider delta or tag changes.
+	revision := strings.Repeat("a", 64)
+	keep := persistence.PublicationPreparedLyrics{Source: "none", KeepCurrent: true, InputDigest: revision}
+	capture := &persistence.PublicationAssetPreparation{
+		Guard: persistence.PublicationDeliveryGuard{OperationID: uuid.New(), RiverJobID: 1, RiverAttempt: 1},
+		Input: persistence.PublicationInputs{ProviderTags: &persistence.PublicationProviderTagInput{
+			CheckLyrics: true, Refresh: &persistence.PublicationProviderTagRefresh{MetadataRequestID: uuid.New()},
+		}},
+	}
+	repository := &automaticLyricsRetryRepository{capture: capture}
+	fixture := automaticLyricsRetryFixture{
+		repository: repository, lookup: &automaticLyricsRetryLookup{}, commands: &automaticLyricsRetryCommands{},
+		service: &PublicationAssetPreparer{repository: repository, river: reconcileRiverStub{}},
+	}
+	if err := fixture.prepareAssets(); err == nil || fixture.lookup.callCount() != 0 {
+		t.Fatal("missing guard receipt allowed a fresh lookup")
+	}
+	warning := keep
+	warning.WarningCode = "lyrics_lookup_failed"
+	capture.ApprovedLyrics = &warning
+	fixture.expectPrepared(t, warning, 0, 0)
+	fixture.expectPrepared(t, warning, 0, 0)
+	raw, err := json.Marshal([]any{revision, "", map[string]any{}, keep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := persistence.MetadataSourceGuard{
+		PositionID: position, OutputEpoch: uuid.New(), Generation: generation, RequestID: uuid.New(),
+		ProviderID: uuid.New(), EditionID: uuid.New(), ProviderTrackID: uuid.New(),
+		Scope: "local_album_review", PlanDigest: fmt.Sprintf("%x", sha256.Sum256(raw)), Lyrics: keep,
+	}
+	provider := persistence.PublicationProviderTagInput{
+		MetadataSource: persistence.PublicationMetadataSource{
+			ProviderID: guard.ProviderID, EditionID: guard.EditionID, ProviderTrackID: guard.ProviderTrackID,
+		},
+		CheckLyrics: true, AuthorityRevision: revision, Current: persistence.PublicationCurrentWitness{Generation: generation},
+		Refresh: &persistence.PublicationProviderTagRefresh{MetadataRequestID: guard.RequestID, LocalEditionID: guard.EditionID},
+	}
 	for _, title := range []string{"Old", "New"} {
 		refresh := &persistence.PublicationProviderTagRefresh{TargetRelativePath: title + ".flac", PathTemplate: "{TRACK_NAME}.{EXT}", AfterPathTokens: map[string]string{"TRACK_NAME": title}}
+		preview, err := PlanMetadataSourcePath(t.Context(), output, first, refresh)
+		if err != nil || reconciliationNamespaceFile(preview) != title+" [deadbeef].flac" {
+			t.Fatalf("read-only plan %q: %v, %v", title, preview, err)
+		}
 		nodes, err := planReviewedLocalPath(t.Context(), first, root, refresh)
 		if err != nil || reconciliationNamespaceFile(nodes) != title+" [deadbeef].flac" {
 			t.Fatalf("Local path %q: %v, %v", title, nodes, err)
 		}
+		guard.TargetPath = reconciliationNamespaceFile(preview)
+		provider.Refresh.TargetRelativePath = reconciliationNamespaceFile(nodes)
+		if !guard.Matches(guard.OutputEpoch, position, &provider, nil) {
+			t.Fatal("worker lost the reviewed destination")
+		}
+	}
+
+	if !output.Collisions["New.flac"] || output.Collisions[current] {
+		t.Fatalf("unexpected suffix dependencies: %v", output.Collisions)
+	}
+	late := &persistence.PublicationProviderTagRefresh{TargetRelativePath: "New.flac", PathTemplate: "{TRACK_NAME}.{EXT}"}
+	if err := os.WriteFile(filepath.Join(root, "New [deadbeef].flac"), []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	replanned, err := PlanMetadataSourcePath(t.Context(), output, first, late)
+	if err != nil || reconciliationNamespaceFile(replanned) != "New [deadbeef0000].flac" {
+		t.Fatalf("late collision: %v, %v", replanned, err)
+	}
+	provider.Refresh.TargetRelativePath = reconciliationNamespaceFile(replanned)
+	if guard.Matches(guard.OutputEpoch, position, &provider, nil) {
+		t.Fatal("late suffix inherited approval")
+	}
+	late.TargetRelativePath = "New.flac/leaf.flac"
+	if _, err := PlanMetadataSourcePath(t.Context(), output, first, late); err == nil {
+		t.Fatal("regular file accepted as an intermediate directory")
+	}
+	late.TargetRelativePath = "missing/nested/" + strings.Repeat("x", 256) + ".flac"
+	if _, err := PlanMetadataSourcePath(t.Context(), output, first, late); err == nil {
+		t.Fatal("oversized component accepted beneath a missing parent")
+	}
+	compare := readOnlyNamespaceComparator(func(relative string) (sourcefs.OutputDirectory, error) {
+		if relative == "existing" {
+			return nil, os.ErrPermission
+		}
+		return nil, os.ErrNotExist
+	})
+	if _, err := compare(t.Context(), "existing/missing/nested", "leaf", "leaf"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("nearest ancestor failure lost: %v", err)
+	}
+	late.TargetRelativePath = "missing/leaf.flac"
+	if _, err := PlanMetadataSourcePath(t.Context(), output, first, late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
+		t.Fatal("read-only planning created a parent")
 	}
 
 	// The pinned directory may have a different native spelling from the rendered one.

@@ -73,6 +73,7 @@ export function useMatchingPreparation({
 
   return {
     value,
+    disabled,
     pending,
     prepared,
     errors: failed

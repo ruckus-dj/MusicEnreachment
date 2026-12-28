@@ -18,6 +18,9 @@ func (repository *SetupManagerRepository) RecoverPublicationLyricsLookups(ctx co
 	cursor := uuid.Nil
 	const page = 128
 	var result error
+	if jobID == 0 {
+		result = cleanupMetadataLyrics(ctx, repository.db)
+	}
 	for {
 		var ids []uuid.UUID
 		if err := repository.db.NewRaw(`SELECT o.id FROM operation o
@@ -70,10 +73,14 @@ func (repository *SetupManagerRepository) recoverPublicationLyricsLookup(ctx con
 		switch job.state {
 		case "completed", "cancelled", "discarded":
 			const safe = "lyrics_lookup_delivery_ended"
+			failure, err := repository.lyricsFailure(ctx, tx, id, safe)
+			if err != nil {
+				return err
+			}
 			if err := writeOperation(`state='failed',stage='lyrics_preparation_failed',safe_error=?,finished_at=now(),updated_at=now()`, safe); err != nil {
 				return err
 			}
-			if err := failPublicationLyricsLookupIntent(ctx, tx, id, safe); err != nil {
+			if err := failure.apply(ctx, tx, id); err != nil {
 				return err
 			}
 			return job.writeMilestone(ctx, tx, id, *previousJobID, safe)

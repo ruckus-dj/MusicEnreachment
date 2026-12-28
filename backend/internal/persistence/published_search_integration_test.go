@@ -16,6 +16,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -78,10 +79,11 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 			jsonb_agg(jsonb_build_array(r,p,a) ORDER BY r.id),
 			(SELECT jsonb_agg(q ORDER BY q.output_epoch,q.position_id) FROM publication_reconciliation_request q),
 			(SELECT jsonb_agg(s ORDER BY s.id) FROM track_source s),
-			(SELECT jsonb_agg(e ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=?))::text
+			(SELECT jsonb_agg(e ORDER BY e.position_id) FROM metadata_edition e WHERE e.release_id=?),
+			(SELECT jsonb_agg(m ORDER BY m.decision_id,m.position_id) FROM metadata_edition_track m WHERE m.release_id=?))::text
 			FROM track_publication p JOIN position_source_authority a USING (position_id)
 			JOIN release_track r ON r.id=p.position_id
-			WHERE r.release_id=? AND p.epoch=?`, f.release, f.release, f.f.guard.Epoch).Scan(ctx, &snapshot); err != nil {
+			WHERE r.release_id=? AND p.epoch=?`, f.release, f.release, f.release, f.f.guard.Epoch).Scan(ctx, &snapshot); err != nil {
 			t.Fatal(err)
 		}
 		return snapshot
@@ -213,8 +215,24 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		t.Fatalf("changed Local layout = %v", err)
 	}
 	// A second position sharing the local track conflicts after release insertion.
-	other := addObservedReconciliationPositions(t, f.f, 1)[0]
-	if err := f.cache.CompletePublishedSearch(ctx, current, now, album, result); !errors.Is(err, ErrIncomingMatchConflict) {
+	other := uuid.New()
+	exec(insertUnboundSiblingSQL, other, f.position)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := syncMetadataPositions(ctx, tx, []uuid.UUID{other}, nil); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, shareSiblingTrackSQL, f.position, other); err != nil {
+			return err
+		}
+		return syncMetadataPositions(ctx, tx, nil, []uuid.UUID{other})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := f.cache.ReadPublishedSearch(ctx, current, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.cache.CompletePublishedSearch(ctx, current, now, shared, result); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("shared track = %v", err)
 	}
 	if publication() != before {
@@ -377,18 +395,22 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		t.Fatalf("failed replacement lost old bindings or delivery: %v", err)
 	}
 	destination = secondTrack
-	// A pin on the incumbent would cascade away on deletion. A manual
+	// A pin on the incumbent blocks automatic replacement. A manual
 	// track binding is independently protected after removing that pin.
-	exec(`INSERT INTO metadata_edition(release_id,position_id,provider_id,provider_release_id,pinned,admitted)
-		VALUES (?,?,?,?,true,false)`, f.release, f.position, localProviderID, local)
+	if err := f.repo.SetMetadataEdition(ctx, f.release, f.position, local); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, replace); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.NewRaw(`SELECT pinned AND provider_release_id=? FROM metadata_edition WHERE position_id=?`,
-		local, f.position).Scan(ctx, &intact); err != nil || !intact {
+	if err := db.NewRaw(`SELECT e.pinned AND e.provider_release_id=? AND m.provider_track_id=?
+		FROM metadata_edition e JOIN metadata_edition_track m USING(decision_id,position_id) WHERE e.position_id=?`,
+		local, track, f.position).Scan(ctx, &intact); err != nil || !intact {
 		t.Fatalf("replacement lost position pin: %v", err)
 	}
-	exec(`DELETE FROM metadata_edition WHERE position_id=?`, f.position)
+	if err := f.repo.SetMetadataEdition(ctx, f.release, f.position, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
 	checkLocal()
 	request(second)
 	schedule(reviewAt, 5)
@@ -409,12 +431,25 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 		SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE id=?`, extra, secondTrack)
 	exec(`INSERT INTO local_track(id) VALUES (?)`, foreign)
-	exec(testpostgres.BindingSQL("track", `VALUES (?,?,?,'automatic','matching')`), localProviderID, extra, foreign)
+	testpostgres.SeedCatalogRevisions(t, db)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "track", localProviderID, extra); err != nil {
+			return err
+		}
+		_, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.InsertProvisionedSQL("track",
+			"VALUES (?,?,?,'automatic','matching')", ""), localProviderID, extra, foreign)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), reviewAt, replace); err != nil {
 		t.Fatal(err)
 	}
 	checkLocal()
-	exec(`DELETE FROM provider_local_track WHERE provider_track_id=? AND local_track_id=?`, extra, foreign)
+	if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("track"),
+		`DELETE FROM provider_local_track WHERE provider_track_id=? AND local_track_id=?`, extra, foreign); err != nil {
+		t.Fatal(err)
+	}
 	exec(`DELETE FROM provider_release_track WHERE id=?`, extra)
 	request(second)
 	schedule(reviewAt, 7)
@@ -510,6 +545,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		AND NOT EXISTS (SELECT FROM provider_local_track WHERE binding_release_id=?)
 		FROM metadata_edition e JOIN provider_local_release b ON b.local_release_id=e.release_id AND b.provider_release_id=e.provider_release_id
 		JOIN release_track r ON r.release_id=e.release_id JOIN provider_local_track t ON t.local_track_id=r.track_id AND t.binding_release_id=b.provider_release_id
+		JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=r.id AND m.provider_track_id=t.provider_track_id
 		JOIN track_publication p ON p.position_id=r.id JOIN publication_reconciliation_request q ON q.position_id=p.position_id AND q.output_epoch=p.epoch
 		JOIN publication_reconciliation_dirty_scope d ON d.position_id=q.position_id AND d.output_epoch=q.output_epoch AND d.scope=?
 		JOIN catalog_search_schedule s ON s.release_id=e.release_id AND s.code='local'
@@ -587,17 +623,35 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	// other position unbound and preserve both manual source choices.
 	unmatched, localTrack, generation := uuid.New(), uuid.New(), uuid.New()
 	exec(`INSERT INTO local_track(id,title) VALUES (?,'Unmatched')`, localTrack)
-	exec(`INSERT INTO release_track(id,release_id,track_id,medium,position)
-		SELECT ?,release_id,?,medium,position+1 FROM release_track WHERE id=?`, unmatched, localTrack, f.position)
-	exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,
-		position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
-		SELECT source_sha256,id,?,?,?,'unmatched.flac','{}','{}','{}','{}',1,? FROM fixture_probe`,
-		unmatched, base.guard.Epoch, generation, now)
+	testpostgres.SeedCatalogRevisions(t, db)
+	if err := writeReleasePositionForTest(ctx, db, `INSERT INTO release_track(id,release_id,track_id,medium,position)
+		SELECT ?,release_id,?,medium,position+1 FROM release_track WHERE id=?`, unmatched, localTrack, f.position); err != nil {
+		t.Fatal(err)
+	}
+	const unmatchedFresh = `SELECT EXISTS (SELECT FROM metadata_edition_fresh WHERE position_id=?)`
+	var fresh bool
+	if err := db.NewRaw(unmatchedFresh, unmatched).Scan(ctx, &fresh); err != nil || !fresh {
+		t.Fatalf("unmatched position fresh before FIRST = %v, %v", fresh, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := admitMetadataEdition(ctx, tx, f.release, unmatched, local, uuid.Nil); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,
+			position_id,epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at)
+			SELECT source_sha256,id,?,?,?,'unmatched.flac','{}','{}','{}','{}',1,? FROM fixture_probe`,
+			unmatched, base.guard.Epoch, generation, now)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.NewRaw(unmatchedFresh, unmatched).Scan(ctx, &fresh); err != nil || fresh {
+		t.Fatalf("unmatched position fresh after FIRST = %v, %v", fresh, err)
+	}
 	exec(`INSERT INTO media_metadata_result(id,winning_result_id,source_sha256,observed_tags,provenance,observed_at)
 		SELECT ?,?,source_sha256,'{"TITLE":["Unmatched"]}','{}',? FROM track_publication WHERE position_id=?`,
 		uuid.New(), uuid.New(), now, unmatched)
 	seedLocalNoopAuthority(t, ctx, db, base.guard.Epoch, unmatched, generation)
-	testpostgres.SeedCatalogRevisions(t, db)
 	now = now.Add(720 * time.Hour)
 	if err := f.cache.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, now); err != nil {
 		t.Fatal(err)
@@ -890,8 +944,19 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	c = edition()
 	// A proven owner is a settled exclusion, not a transient lock conflict.
 	owner := uuid.New()
-	exec(`INSERT INTO local_release(id,title) VALUES (?,'Other album')`, owner)
-	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, c.ID, owner)
+	claim := bindingidentity.InsertProvisionedSQL("release", "VALUES (?,?,?,'manual',NULL)", "")
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := insertLocalCatalogOwner(ctx, tx, "local_release", owner, `INSERT INTO local_release(id,title) VALUES (?,'Other album')`, owner); err != nil {
+			return err
+		}
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "release", source.ProviderID, c.ID); err != nil {
+			return err
+		}
+		_, err := writeCatalogBinding(ctx, tx, "release", claim, source.ProviderID, c.ID, owner)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	addEdition(late, c.ProviderKey)
 	occupiedDelta, err := f.cache.ReadyEditionDelta(ctx, source, now)
 	if err != nil || occupiedDelta == nil || occupiedDelta.ListMBID != late {
@@ -901,14 +966,19 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if err != nil || len(misses) != 1 {
 		t.Fatalf("occupied edition misses = %+v, %v", misses, err)
 	}
-	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, c.ID)
+	if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("release"),
+		`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, source.ProviderID, c.ID); err != nil {
+		t.Fatal(err)
+	}
 	err = db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return misses.confirm(ctx, tx, source, *occupiedDelta)
 	})
 	if !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("accepted expired ownership: %v", err)
 	}
-	exec(testpostgres.ManualBindingSQL("release", 1), source.ProviderID, c.ID, owner)
+	if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("release"), claim, source.ProviderID, c.ID, owner); err != nil {
+		t.Fatal(err)
+	}
 	if err := ack(3, c.ProviderKey); err != nil {
 		t.Fatal(err)
 	}
@@ -1036,8 +1106,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	exec(`WITH track AS (INSERT INTO local_track(id) VALUES (gen_random_uuid()) RETURNING id)
 		INSERT INTO release_track(id,release_id,track_id,medium,position) SELECT ?,?,id,1,1 FROM track`, otherPosition, otherAlbum)
 	seedBindingReconciliationCurrent(t, f.repo, f.f.guard.Epoch, otherPosition, uuid.New())
-	exec(`INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted) VALUES (?,?,?,false,true)`,
-		otherAlbum, source.ProviderID, unrelated.ID)
+	if err := f.repo.SetMetadataEdition(ctx, otherAlbum, uuid.Nil, unrelated.ID, source.ProviderID); err != nil {
+		t.Fatal(err)
+	}
 	saveGroup(f.releaseKey, c.ProviderKey)
 	compareSecondary(group)
 	saveGroup(f.releaseKey, c.ProviderKey)
@@ -1049,7 +1120,10 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	// binding is itself the only pending ID. ACK must use the new witness.
 	exec(`DELETE FROM track_publication WHERE position_id IN
 		(SELECT id FROM release_track WHERE release_id=? AND id<>?)`, f.release, f.position)
-	exec(`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_release_id=?`, owner, c.ID)
+	if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("release"),
+		`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_release_id=?`, owner, c.ID); err != nil {
+		t.Fatal(err)
+	}
 	applyWinner := func(delta *MusicBrainzEditionDelta, incumbent string, winner ProviderRelease) error {
 		t.Helper()
 		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
@@ -1130,8 +1204,17 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 
 	// An incumbent can change without leaving the same artist list.
-	exec(`UPDATE metadata_edition SET provider_id=?,provider_release_id=?,pinned=false,admitted=true
-		WHERE release_id=? AND position_id IS NULL`, source.ProviderID, c.ID, f.release)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockMetadataSelection(ctx, tx, f.release); err != nil {
+			return err
+		}
+		_, err := writeMetadataEdition(ctx, tx, `UPDATE metadata_edition SET decision_id=gen_random_uuid(),
+			provider_id=?,provider_release_id=?,pinned=false,admitted=true WHERE release_id=? AND position_id IS NULL`,
+			source.ProviderID, c.ID, f.release)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	addEdition(artist.ProviderKey, a.ProviderKey)
 	delta, err = f.cache.ReadyEditionDelta(ctx, source, now)
 	if err != nil || delta == nil || len(delta.incumbentInputs) != 1 {

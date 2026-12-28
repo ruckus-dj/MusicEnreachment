@@ -1,11 +1,13 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -38,12 +40,12 @@ type musicBrainzReleaseTrackBindingMove struct {
 }
 
 func moveMusicBrainzReleaseTrackBinding(ctx context.Context, tx bun.Tx, providerID uuid.UUID,
-	move musicBrainzReleaseTrackBindingMove, manual bool,
+	move musicBrainzReleaseTrackBindingMove, manual bool, batch *metadataEdgeBatch,
 ) (bool, error) {
 	if err := bindingidentity.ProvisionEntity(ctx, tx, "track", providerID, move.TargetTrackID); err != nil {
 		return false, err
 	}
-	n, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.MoveProvisionedSQL("track", `,
+	n, err := batch.writeCatalogBinding(ctx, tx, "track", bindingidentity.MoveProvisionedSQL("track", `,
 		method=CASE WHEN ? THEN 'manual' ELSE method END,
 		decision_origin=CASE WHEN ? THEN NULL ELSE decision_origin END`,
 		`provider_id=? AND provider_track_id=? AND local_track_id=?
@@ -70,7 +72,7 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 	if merge.OldProviderEntityID == uuid.Nil {
 		return "", nil
 	}
-	reason, err := moveMusicBrainzMergedReleaseTracks(ctx, tx, merge.Graph, merge.ProviderSourceID,
+	moves, reason, err := planMusicBrainzMergedReleaseTracks(ctx, tx, merge.Graph, merge.ProviderSourceID,
 		merge.ProviderID, merge.OldProviderEntityID, merge.TargetProviderEntityID, merge.OldOwnerID, merge.OldMBID, merge.TargetMBID)
 	if reason != "" || err != nil || merge.OldOwnerID == uuid.Nil {
 		return reason, err
@@ -78,7 +80,8 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", merge.ProviderID, merge.TargetProviderEntityID); err != nil {
 		return "", err
 	}
-	n, err := writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", "",
+	batch := merge.releaseBatch
+	n, err := batch.writeCatalogBinding(ctx, tx, "release", bindingidentity.MoveProvisionedSQL("release", "",
 		`provider_id=? AND provider_release_id=? AND local_release_id=?`),
 		merge.TargetProviderEntityID, merge.ProviderID, merge.OldProviderEntityID, merge.OldOwnerID)
 	if err != nil {
@@ -87,16 +90,24 @@ func moveMusicBrainzReleaseBinding(ctx context.Context, tx bun.Tx, merge musicBr
 	if n != 1 {
 		return "", fmt.Errorf("musicbrainz release binding changed during merge: %w", errMusicBrainzMergeStale)
 	}
+	for _, move := range moves {
+		moved, err := moveMusicBrainzReleaseTrackBinding(ctx, tx, merge.ProviderID, move, false, batch)
+		if err != nil {
+			return "", err
+		}
+		if !moved {
+			return "", fmt.Errorf("musicbrainz track proof changed during merge: %w", errMusicBrainzMergeStale)
+		}
+	}
 	return "", notifyProviderLocalBindings(ctx, tx, "release", merge.OldOwnerID)
 }
 
-// moveMusicBrainzMergedReleaseTracks is called under the merge's provider
-// and matching write fences. It changes only provider bindings, and only
-// after every local position has an exact, collision-free destination.
-func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
+// Prove the complete mapping before writing the release binding. The
+// caller then moves track bindings in provider UUID order under the savepoint.
+func planMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 	graph *musicBrainzGraphCapture,
 	sourceID, providerID, oldReleaseID, targetReleaseID, localReleaseID uuid.UUID, oldMBID, targetMBID string,
-) (string, error) {
+) ([]musicBrainzReleaseTrackBindingMove, string, error) {
 	const unverified = "release_positions_unverified"
 
 	var oldBindings int
@@ -104,13 +115,13 @@ func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 		JOIN provider_release_track t ON (t.provider_id,t.id)=(b.provider_id,b.provider_track_id)
 		WHERE t.provider_id=? AND t.release_id=?`,
 		providerID, oldReleaseID).Scan(ctx, &oldBindings); err != nil {
-		return "", fmt.Errorf("count bound MusicBrainz release tracks: %w", err)
+		return nil, "", fmt.Errorf("count bound MusicBrainz release tracks: %w", err)
 	}
 	if localReleaseID == uuid.Nil {
 		if oldBindings != 0 {
-			return unverified, nil
+			return nil, unverified, nil
 		}
-		return "", nil
+		return nil, "", nil
 	}
 
 	var local []musicBrainzReleaseMergePosition
@@ -122,48 +133,48 @@ func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 		LEFT JOIN provider_local_recording r ON r.provider_id=? AND r.local_recording_id=p.recording_id
 		LEFT JOIN provider_recording pr ON (pr.provider_id,pr.id)=(r.provider_id,r.provider_recording_id)
 		WHERE p.release_id=? ORDER BY p.medium,p.position,p.id`, providerID, providerID, localReleaseID).Scan(ctx, &local); err != nil {
-		return "", fmt.Errorf("read MusicBrainz release merge positions: %w", err)
+		return nil, "", fmt.Errorf("read MusicBrainz release merge positions: %w", err)
 	}
 	if len(local) != oldBindings {
-		return unverified, nil
+		return nil, unverified, nil
 	}
 	if len(local) == 0 {
-		return "", nil
+		return nil, "", nil
 	}
 
 	old, err := readMusicBrainzReleaseMergeTracks(ctx, tx, graph, sourceID, providerID, oldReleaseID, oldMBID)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	target, err := readMusicBrainzReleaseMergeTracks(ctx, tx, graph, sourceID, providerID, targetReleaseID, targetMBID)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if old == nil || target == nil {
-		return unverified, nil
+		return nil, unverified, nil
 	}
 
 	moves := make([]musicBrainzReleaseTrackBindingMove, 0, len(local))
 	touched := make(map[uuid.UUID]bool, len(local))
 	for _, position := range local {
 		if position.UsedByOtherEdition {
-			return "shared_local_track", nil
+			return nil, "shared_local_track", nil
 		}
 		slot := [2]int{position.Medium, position.Position}
 		before, oldPresent := old[slot]
 		after, targetPresent := target[slot]
 		if position.OldTrackID == nil || !oldPresent || !targetPresent ||
 			before.TrackID != *position.OldTrackID || before.NativeKey != after.NativeKey || touched[after.TrackID] {
-			return unverified, nil
+			return nil, unverified, nil
 		}
 		if before.RecordingKey != after.RecordingKey || before.RecordingKey != position.LocalRecordingKey {
 			equal, err := musicBrainzMergedRecordingKeysEqual(ctx, tx, graph, providerID,
 				before.RecordingKey, after.RecordingKey, position.LocalRecordingKey)
 			if err != nil {
-				return "", err
+				return nil, "", err
 			}
 			if !equal {
-				return "local_recording_conflict", nil
+				return nil, "local_recording_conflict", nil
 			}
 		}
 		touched[after.TrackID] = true
@@ -182,21 +193,15 @@ func moveMusicBrainzMergedReleaseTracks(ctx context.Context, tx bun.Tx,
 	if err := tx.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM provider_local_track WHERE provider_id=? AND provider_track_id IN (?)
 	)`, providerID, bun.List(targetTrackIDs)).Scan(ctx, &occupied); err != nil {
-		return "", fmt.Errorf("check MusicBrainz merge destination tracks: %w", err)
+		return nil, "", fmt.Errorf("check MusicBrainz merge destination tracks: %w", err)
 	}
 	if occupied {
-		return "distinct_local_track_owners", nil
+		return nil, "distinct_local_track_owners", nil
 	}
-	for _, move := range moves {
-		moved, err := moveMusicBrainzReleaseTrackBinding(ctx, tx, providerID, move, false)
-		if err != nil {
-			return "", err
-		}
-		if !moved {
-			return "", fmt.Errorf("musicbrainz track proof changed during merge: %w", errMusicBrainzMergeStale)
-		}
-	}
-	return "", nil
+	slices.SortFunc(moves, func(a, b musicBrainzReleaseTrackBindingMove) int {
+		return bytes.Compare(a.OldTrackID[:], b.OldTrackID[:])
+	})
+	return moves, "", nil
 }
 
 type musicBrainzReleaseMergeProvenTrack struct {

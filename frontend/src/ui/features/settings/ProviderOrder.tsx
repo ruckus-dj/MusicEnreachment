@@ -4,16 +4,24 @@ import { EditionCard, type EditionInfo } from "../../components/EditionCard";
 import { useReorder } from "../../components/useReorder";
 import type { Locale } from "../../i18n/types";
 import { libraryReleaseHref } from "../library/libraryDetailRoute";
+import { settingsMessages } from "./settingsFormMessages";
 import { settingsTabHash } from "./settingsRoute";
 
-type ProviderCategory = "catalogs" | "lyrics" | "covers" | "portraits";
-type LyricsMode = "any" | "synced" | "plain";
+export type ProviderCategory = "catalogs" | "lyrics" | "covers" | "portraits";
+export type LyricsMode = "any" | "synced" | "plain";
 export type PriorityRow = {
   id: string;
   current?: EditionInfo;
   proposed?: EditionInfo;
   coverage?: { covered: number; total: number };
-  reason: "fixed" | "partial" | "same" | "change" | "unavailable" | "review";
+  reason:
+    | "fixed"
+    | "partial"
+    | "same"
+    | "change"
+    | "unavailable"
+    | "review"
+    | "pairProjection";
   pinned: number;
 };
 type Candidate = { name: string; album: number; accepted: number };
@@ -40,6 +48,7 @@ export type ProviderOrderModel = {
     providers: {
       name: string;
       enabled: boolean;
+      dirty?: boolean;
       toggle: (enabled: boolean) => void;
       move: (target: number) => void;
     }[];
@@ -88,6 +97,13 @@ function ProviderList({
             }
             isSelected={provider.enabled}
             isDisabled={busy}
+            description={
+              provider.dirty
+                ? locale === "ru"
+                  ? `Есть несохранённые изменения ${provider.name}.`
+                  : `${provider.name} has unsaved changes.`
+                : undefined
+            }
             onChange={provider.toggle}
           />
         </li>
@@ -122,6 +138,8 @@ export function ProviderOrder({
         fixed: "Издание останется без изменений",
         review: "Нужен ручной разбор",
         partial: "Новое издание не покрывает все опубликованные позиции",
+        pairProjection:
+          "Источник сохранён. Для другой пары нельзя проверить теги, путь и текст.",
         same: "Источник уже выбран",
         change: "Сменится источник",
         unavailable: "Нет доступных изданий",
@@ -130,6 +148,8 @@ export function ProviderOrder({
         fixed: "Edition will stay unchanged",
         review: "Manual review required",
         partial: "The new edition lacks published positions",
+        pairProjection:
+          "Source retained. Tags, path and lyrics cannot be verified for a different pair.",
         same: "Source already selected",
         change: "Source will change",
         unavailable: "No available editions",
@@ -200,6 +220,9 @@ export function ProviderOrder({
           >
             <h4 className="mb-2 font-semibold">{labels[category]}</h4>
             <ProviderList locale={locale} providers={providers} busy={busy} />
+            {category === "lyrics" && providers.length === 1 && (
+              <p className={help}>{settingsMessages[locale].lrclibHelp}</p>
+            )}
             {!providers.some((p) => p.enabled) && (
               <p className={help}>
                 {ru ? "Поиск отключён" : "Search disabled"}

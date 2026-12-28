@@ -101,6 +101,28 @@ func TestManualPickerSearchStartValidatesPageBeforeProvider(t *testing.T) {
 	if !errors.Is(err, ErrManualPickerSearchInvalid) || provider.kind != "" {
 		t.Fatalf("invalid page error = %v, provider kind = %q", err, provider.kind)
 	}
+	match := NewLibraryReleaseRematch(&persistence.LibraryRepository{}, nil, nil)
+	release := uuid.New()
+	for _, page := range []CatalogMatchSearch{
+		{Provider: "local", Query: "album", Offset: -1, Limit: 1},
+		{Provider: "musicbrainz", Query: "album", Offset: 2147483648, Limit: 1},
+		{Provider: "local", Query: "album", Limit: 0},
+		{Provider: "musicbrainz", Query: "album", Limit: 101},
+		{Provider: "local", Query: "  ", Limit: 1},
+	} {
+		if _, err := match.SearchCatalogMatch(t.Context(), release, page); !errors.Is(err, persistence.ErrCatalogMatchInvalid) {
+			t.Fatalf("catalog page %+v: %v", page, err)
+		}
+	}
+	for _, input := range []CatalogMatchLookup{
+		{Provider: "local", Selected: pickerReleaseURL},
+		{Provider: "local", Selected: pickerReleaseID, SearchOperationID: &release},
+		{Provider: "musicbrainz", Selected: pickerReleaseID, SearchOperationID: new(uuid.UUID)},
+	} {
+		if _, err := match.LookupCatalogMatch(t.Context(), release, input); !errors.Is(err, persistence.ErrCatalogMatchInvalid) {
+			t.Fatalf("catalog selection %+v: %v", input, err)
+		}
+	}
 }
 
 const pickerReleaseID = "11111111-1111-4111-8111-111111111111"

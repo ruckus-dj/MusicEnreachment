@@ -254,6 +254,43 @@ func TestBuildPublicationProviderCanonicalTagPatchDerivesBoundRecordingMBIDWitho
 	if len(patch) != 0 {
 		t.Fatalf("unbound recording patch = %#v, want none", patch)
 	}
+
+	intent := RecordingIdentityIntent{
+		ReleaseID: uuid.New(), RecordingID: uuid.New(), Provider: "musicbrainz",
+		CurrentID: uuid.MustParse(recordingKey), TargetID: uuid.New(),
+	}
+	for _, tc := range []struct {
+		provider             string
+		id                   uuid.UUID
+		before, after, valid bool
+	}{
+		{"musicbrainz", intent.CurrentID, true, false, true},
+		{"musicbrainz", intent.CurrentID, true, true, false},
+		{"musicbrainz", intent.TargetID, false, true, true},
+		{"musicbrainz", intent.TargetID, true, true, false},
+		{"musicbrainz", uuid.New(), false, false, true},
+		{"musicbrainz", uuid.New(), false, true, false},
+		{"local", uuid.New(), true, true, true},
+		{"local", uuid.New(), false, true, false},
+	} {
+		key := &RecordingIdentityKey{tc.provider, uuid.New(), uuid.New()}
+		p := RecordingIdentityPosition{
+			RecordingID: intent.RecordingID, Effective: key, Pin: key,
+			ProviderRecording:    &RecordingIdentityRecording{tc.provider, tc.id, "Pair"},
+			RecordingBoundBefore: tc.before, RecordingBoundAfter: tc.after,
+		}
+		if p.validBounds(intent) != tc.valid {
+			t.Errorf("unexpected binding authority for %+v", tc)
+		}
+		p.Effective = nil
+		if p.validBounds(intent) {
+			t.Errorf("provider recording without effective pair: %+v", tc)
+		}
+	}
+	p := RecordingIdentityPosition{RecordingBoundAfter: true}
+	if p.validBounds(intent) {
+		t.Fatal("missing provider recording acquired authority")
+	}
 }
 
 func TestBuildPublicationProviderCanonicalTagPatchProjectsAcceptedReleaseAndRecordingFields(t *testing.T) {

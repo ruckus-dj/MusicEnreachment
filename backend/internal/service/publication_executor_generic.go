@@ -13,6 +13,11 @@ import (
 )
 
 func openPublicationTargetParent(ctx context.Context, root sourcefs.OutputDirectory, relative string, nodes []persistence.PublicationNamespaceNode) (sourcefs.OutputDirectory, error) {
+	return walkPublicationTargetParent(ctx, root, relative, nodes, true)
+}
+
+// Without creation, a nil parent reports the first missing approved directory.
+func walkPublicationTargetParent(ctx context.Context, root sourcefs.OutputDirectory, relative string, nodes []persistence.PublicationNamespaceNode, create bool) (sourcefs.OutputDirectory, error) {
 	if relative == "" || path.IsAbs(relative) || path.Clean(relative) != relative || strings.ContainsAny(relative, "\\:\x00") {
 		return nil, sourcefs.ErrInvalidPath
 	}
@@ -53,6 +58,12 @@ func openPublicationTargetParent(ctx context.Context, root sourcefs.OutputDirect
 		}
 		next, err := traversal.OpenExistingDir(ctx, part)
 		if errors.Is(err, os.ErrNotExist) {
+			if !create {
+				if owned {
+					return nil, current.Close()
+				}
+				return nil, nil
+			}
 			next, err = current.CreateDirExclusive(ctx, part)
 			// Another authorized executor may have created the namespace directory
 			// after our read-only lookup. Reopen it without following links.

@@ -49,6 +49,7 @@ export type MatchingBoardProps = {
 	/** Replace the tracklist pane's header without replacing its actions. */
 	editionHeader?: ReactNode;
 	inspectedTrackId?: string;
+	pairScore?: string;
 	selectedSourceId?: string | null;
 	defaultSelectedSourceId?: string | null;
 	sourceSort?: SourceFileSort;
@@ -92,6 +93,7 @@ export function MatchingBoard({
 	positionsHidden,
 	editionHeader,
 	inspectedTrackId,
+	pairScore,
 	selectedSourceId,
 	defaultSelectedSourceId,
 	sourceSort,
@@ -179,10 +181,11 @@ export function MatchingBoard({
 	const selectedSource =
 		selection && members.includes(selection) ? sourceFor(selection) : undefined;
 	const selectedTrackId =
-		positionChoice?.groupId === groupId &&
+		inspectedTrackId ??
+		(positionChoice?.groupId === groupId &&
 		positionChoice.releaseId === release.release_id
 			? positionChoice.trackId
-			: inspectedTrackId;
+			: undefined);
 	const selectedTrack = tracks.find(
 		({ position }) => position.track_id === selectedTrackId,
 	);
@@ -473,6 +476,11 @@ export function MatchingBoard({
 											: ""}
 										{selectedTrack.shortLabel}
 									</div>
+									{pairScore && (
+										<div className="text-xs font-medium text-[var(--warning)] tabular-nums">
+											{pairScore}
+										</div>
+									)}
 								</>
 							) : (
 								<div className="text-xs text-[var(--muted)]">

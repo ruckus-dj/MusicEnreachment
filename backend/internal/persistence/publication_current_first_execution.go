@@ -396,6 +396,10 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 	scope := attempt.CurrentFirstScope
 	explicit := scope.ExplicitReleaseID != uuid.Nil
 	admitted := snapshot.admitted
+	source := snapshot.library.Context.metadataSource()
+	if source != admitted.MetadataSource {
+		return nil, nil
+	}
 	intent := CurrentFirstPublicationIntent{
 		Audio: *admitted.Audio, SourceMode: admitted.SourceAuthorityMode, Format: admitted.Format,
 		PreparedLyrics: attempt.PreparedLyrics,
@@ -406,6 +410,10 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 	if err != nil || plan == nil {
 		return nil, err
 	}
+	if plan.Inputs.MetadataSource != (PublicationMetadataSource{}) && plan.Inputs.MetadataSource != source {
+		return nil, nil
+	}
+	plan.Inputs.MetadataSource = source
 	if !publicationFirstAudioCandidateInput(attempt, plan.Inputs) ||
 		plan.Inputs.SourceAuthorityMode != admitted.SourceAuthorityMode || plan.Lyrics.Validate() != nil ||
 		!reflect.DeepEqual(scope.Namespace, plan.Namespace) ||

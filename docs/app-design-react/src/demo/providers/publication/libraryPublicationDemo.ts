@@ -12,6 +12,10 @@ import {
 } from "../library/catalogData";
 import { demoReleasePrimaryArtistId } from "../library/libraryPrimaryArtistDemo";
 import {
+  canProjectTransition,
+  type SourceReference,
+} from "../library/sourceMaps";
+import {
   choosePublicationOutput,
   demoIsLosslessCodec,
   demoOutputCodec,
@@ -28,6 +32,11 @@ type Disposition =
   | "blocked";
 
 export interface DemoPublicationCatalog {
+  publicationSource?: (
+    release: OriginalRelease,
+    track: OriginalTrack,
+  ) => SourceReference | undefined;
+  publicationHeld?: (releaseId: string, positionId: string) => boolean;
   releases: readonly OriginalRelease[];
   files: SourceFiles;
   artists: CatalogArtist[];
@@ -70,6 +79,34 @@ function canonical(value: unknown): string {
   return JSON.stringify(value) ?? "null";
 }
 
+export type PublicationAuthority = Pick<
+  DemoPublicationCatalog,
+  "publicationSource" | "publicationHeld"
+>;
+
+// undefined is a legacy fixture without source tracking. null means that
+// publication cannot prove which pair the output would actually represent.
+export function publicationReference(
+  catalog: PublicationAuthority,
+  release: OriginalRelease,
+  track: OriginalTrack,
+) {
+  const current = track.published?.sourceReference;
+  const next = catalog.publicationSource?.(release, track);
+  if (!next)
+    return catalog.publicationSource || current || release.acceptedAlbumMap
+      ? null
+      : undefined;
+  if (
+    next.pair !== next.map.positions[track.id] ||
+    next.epoch !== (next.map.epoch ?? 1) ||
+    next.generation !== (current?.generation ?? 0) + 1 ||
+    !canProjectTransition(release, track, current?.map, next.map)
+  )
+    return null;
+  return next;
+}
+
 function planPosition(
   catalog: DemoPublicationCatalog,
   position: DemoPublicationPosition,
@@ -88,6 +125,16 @@ function planPosition(
   if (!release || !track) return { ...row, reason: "position_not_found" };
 
   const current = track.published;
+  const reference = publicationReference(catalog, release, track);
+  if (catalog.publicationHeld?.(release.id, track.id))
+    return {
+      ...row,
+      current,
+      disposition: "blocked",
+      reason: "publication_attempt_active",
+    };
+  if (reference === null)
+    return { ...row, current, disposition: "blocked", reason: "withheld" };
   const file = track.sourceId ? catalog.files[track.sourceId] : undefined;
   const source = file?.available && file.locations?.length ? file : undefined;
   const issues = publicationMetadataIssues(release, track);
@@ -118,13 +165,17 @@ function planPosition(
       reason: firstBlocker ?? "publication_path_unavailable",
     };
 
+  const projection =
+    reference && reference.epoch > 1
+      ? { ...track, editionDate: reference.map.year ?? "" }
+      : track;
   const target = choosePublicationOutput(source, {
     ...catalog.destination,
     artist: originalArtistName(
       demoReleasePrimaryArtistId(release, catalog.artists) ?? release.artistId,
       catalog.artists,
     ),
-    year: effectiveReleaseYear(release),
+    year: effectiveReleaseYear(release, projection),
     release: effectiveReleaseTitle(release),
     position: track.position,
     title: track.title,
@@ -148,13 +199,14 @@ function planPosition(
     };
   const output = {
     ...current,
+    sourceReference: reference,
     path,
     container: target.container,
     codec: demoOutputCodec(source.codec, catalog.destination.format),
     sourceId: source.id,
     tags: effectivePublicationTags(
       release,
-      track,
+      projection,
       catalog.artists,
       catalog.files,
       target.container,
@@ -167,7 +219,7 @@ function planPosition(
     mode === "ordinary" &&
     current?.sourceId === source.id &&
     current.codec === output.codec &&
-    !metadataChanged(release, track, catalog.artists) &&
+    !metadataChanged(release, projection, catalog.artists) &&
     canonical(current.tags) === canonical(output.tags) &&
     (current.coverHash ?? null) === output.coverHash &&
     (current.lyrics ?? null) === output.lyrics &&

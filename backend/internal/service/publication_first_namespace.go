@@ -44,6 +44,13 @@ func planFirstPublicationNamespaceWithPredecessor(ctx context.Context, outputRoo
 // an exact CURRENT claim identity may be exempted. Without that authority the
 // rendered target is checked against collisions like any other exact target.
 func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoot string, positionID uuid.UUID, candidates []publication.NamespaceCandidate, claims []persistence.PublicationNamespaceClaim, exactTarget, comparison bool, currentPath string, currentClaimID *uuid.UUID, predecessor *persistence.PublicationNamespaceClaim) (_ []persistence.PublicationNamespaceNode, resultErr error) {
+	return planNativePublicationPath(ctx, outputRoot, positionID, candidates, claims, exactTarget, comparison, currentPath, currentClaimID, predecessor, nil)
+}
+
+func planNativePublicationPath(ctx context.Context, outputRoot string, positionID uuid.UUID, candidates []publication.NamespaceCandidate,
+	claims []persistence.PublicationNamespaceClaim, exactTarget, comparison bool, currentPath string, currentClaimID *uuid.UUID,
+	predecessor *persistence.PublicationNamespaceClaim, preview *persistence.MetadataSourceOutput,
+) (_ []persistence.PublicationNamespaceNode, resultErr error) {
 	candidates = append([]publication.NamespaceCandidate(nil), candidates...)
 	if predecessor != nil {
 		if err := validatePredecessorNamespaceClaim(*predecessor, claims, positionID); err != nil {
@@ -108,6 +115,9 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 	}
 
 	compare := newPublicationNamespaceComparator(openParent)
+	if preview != nil {
+		compare = readOnlyNamespaceComparator(openParent)
+	}
 
 	nativeClaims := make([]publication.NamespaceClaim, 0, len(claims))
 	abandonedClaims := make(map[string]bool, len(claims))
@@ -128,6 +138,10 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 		if claim.Abandoned {
 			abandonedClaims[claim.CanonicalKey] = true
 		}
+	}
+
+	if preview != nil && currentCanonicalKey == "" {
+		return nil, persistence.ErrPublicationAdmissionConflict
 	}
 
 	// Resolve the directory portion first so sibling discovery runs under the
@@ -237,6 +251,19 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 				exemptExactName := exactTarget && ownClaim && name == base &&
 					(currentClaimID == nil || path.Join(parentPath, name) == currentPath)
 				onDisk, lookupErr := publicationNamespaceDiskOccupied(ctx, parent, name, exemptExactName)
+				if preview != nil && onDisk {
+					// A disk hit precedes claim lookup. Include possible native
+					// aliases so moving a sibling cannot silently shorten a suffix.
+					directory := path.Dir(path.Join(parentPath, name))
+					for old, blocked := range preview.Collisions {
+						if blocked || old == currentPath || path.Dir(old) != directory {
+							continue
+						}
+						if equal, err := compare(ctx, parentPath, path.Base(old), name); equal || err != nil {
+							preview.Collisions[old] = true
+						}
+					}
+				}
 				if lookupErr != nil || onDisk {
 					return onDisk, lookupErr
 				}
@@ -260,6 +287,11 @@ func planPublicationNamespaceWithCurrentExemption(ctx context.Context, outputRoo
 					return false, compareErr
 				}
 				if equal {
+					if preview != nil && claim.RelativePath != currentPath {
+						if _, affected := preview.Collisions[claim.RelativePath]; affected {
+							preview.Collisions[claim.RelativePath] = true
+						}
+					}
 					return true, nil
 				}
 			}

@@ -124,27 +124,41 @@ it.each([
   expect(selectRelease).toHaveBeenCalledExactlyOnceWith("result");
 });
 
-it("returns to incoming after confirmation and preserves the exact matching selector on cancel", async () => {
+const groupDraft = {
+  tracks: ["one", "two"].map((id) => ({
+    id,
+    recordingId: id,
+    sourceName: `${id}.flac`,
+    titleOverride: id,
+    durationOverrideMs: 120000,
+  })),
+};
+
+async function startDraft(group?: EditorData["groupDraft"]) {
   const saveRelease = vi.fn(async () => "new local");
-  const read = (): IncomingCreationResult => ({
+  renderCreation(() => ({
     kind: "editor",
-    editor: {
-      ...editor,
-      checkRelease: async () => [],
-      groupDraft: {
-        tracks: ["one", "two"].map((id) => ({
-          id,
-          recordingId: id,
-          sourceName: `${id}.flac`,
-          titleOverride: id,
-          durationOverrideMs: 120000,
-        })),
-      },
-    },
+    editor: { ...editor, checkRelease: async () => [], groupDraft: group },
     useRelease: () => undefined,
     saveRelease,
-  });
-  const { unmount } = renderCreation(read);
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Check editions" }));
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "No suitable edition — continue",
+    }),
+  );
+  return saveRelease;
+}
+
+it("preserves the exact matching selector on cancel", () => {
+  const saveRelease = vi.fn();
+  renderCreation(() => ({
+    kind: "editor",
+    editor: { ...editor, groupDraft },
+    useRelease: () => undefined,
+    saveRelease,
+  }));
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   expect(window.location.hash).toBe(
     incomingGroupMatchingHref(route.groupId, route.releaseId, {
@@ -153,15 +167,56 @@ it("returns to incoming after confirmation and preserves the exact matching sele
     }),
   );
   expect(saveRelease).not.toHaveBeenCalled();
-  unmount();
+});
 
-  renderCreation(read);
+it("returns to matching with the saved Local ID outside group creation", async () => {
+  const saveRelease = await startDraft();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Save release and return" }),
+  );
+  await waitFor(() =>
+    expect(window.location.hash).toBe(
+      incomingGroupMatchingHref(route.groupId, undefined, {
+        localReleaseId: "new local",
+      }),
+    ),
+  );
+  expect(saveRelease).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ title: "Example Record" }),
+  );
+});
+
+it("keeps a recovered group draft separate from a new edition lookup", async () => {
+  const useRelease = vi.fn();
+  renderCreation(() => ({
+    kind: "editor",
+    editor: { ...editor, groupDraft, retryGroup: true },
+    useRelease,
+    saveRelease: async () => {
+      throw new Error("Creation failed");
+    },
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry creation" }));
+  await screen.findByText(/Could not save the release/);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Back to the edition check" }),
+  );
+  const title = { name: "Release title" };
+  fireEvent.change(screen.getByRole("textbox", title), {
+    target: { value: "Another title" },
+  });
   fireEvent.click(screen.getByRole("button", { name: "Check editions" }));
   fireEvent.click(
-    await screen.findByRole("button", {
-      name: "No suitable edition — continue",
-    }),
+    await screen.findByRole("button", { name: "Return with this edition" }),
   );
+  fireEvent.click(await screen.findByRole("button", { name: "Keep editing" }));
+  expect(useRelease).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Return to draft" }));
+  expect(screen.getByRole("textbox", title)).toHaveValue("Example Record");
+});
+
+it("returns to incoming after confirming the reordered group", async () => {
+  const saveRelease = await startDraft(groupDraft);
   fireEvent.click(screen.getByRole("button", { name: "Edit position 1" }));
   fireEvent.change(
     screen.getByRole("textbox", { name: "Title at this position" }),

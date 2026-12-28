@@ -21,6 +21,7 @@ type libraryMetadataSpecSchema struct {
 	Properties map[string]libraryMetadataSpecSchema `json:"properties"`
 	Required   []string                             `json:"required"`
 	Items      *libraryMetadataSpecSchema           `json:"items"`
+	AnyOf      []libraryMetadataSpecSchema          `json:"anyOf"`
 }
 
 type libraryMetadataSpecResponse struct {
@@ -127,6 +128,21 @@ func TestLibraryMetadataOpenAPIDisplaySchemaIsGETOnly(t *testing.T) {
 	var document libraryMetadataSpecDocument
 	if err := json.Unmarshal(encoded, &document); err != nil {
 		t.Fatalf("decode OpenAPI document: %v", err)
+	}
+
+	state := document.component(t, "MetadataSourceState")
+	key := document.component(t, "MetadataSourceKey")
+	for _, name := range []string{"provider", "provider_release_id", "provider_track_id"} {
+		if !key.requires(name) || !key.property(t, name).typeNames(t)["string"] {
+			t.Errorf("MetadataSourceKey.%s must be a required string", name)
+		}
+	}
+	for _, name := range []string{"effective", "saved"} {
+		field := state.property(t, name)
+		if !state.requires(name) || field.Ref != "" || len(field.AnyOf) != 2 ||
+			field.AnyOf[0].Ref != "#/components/schemas/MetadataSourceKey" || !field.AnyOf[1].typeNames(t)["null"] {
+			t.Errorf("MetadataSourceState.%s must require a key or null: %+v", name, field)
+		}
 	}
 
 	const (

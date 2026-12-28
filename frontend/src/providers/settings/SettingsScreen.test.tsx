@@ -399,7 +399,7 @@ async function applyDebugLogLevel() {
 }
 
 describe("SettingsScreen", () => {
-  it("keeps a rejected AcoustID draft but clears it after an accepted write even if refresh fails", async () => {
+  it("keeps rejected provider drafts and clears an accepted AcoustID key even if refresh fails", async () => {
     let acceptKey = false;
     const write = vi.fn(async ({ request }: { request: Request }) => {
       expect(await request.json()).toEqual({ key: "write-only-key" });
@@ -407,10 +407,29 @@ describe("SettingsScreen", () => {
         ? new HttpResponse(null, { status: 204 })
         : new HttpResponse(null, { status: 500 });
     });
-    server.use(http.put("/api/settings/acoustid/application-key", write));
+    const rejectLyrics = vi.fn(() => new HttpResponse(null, { status: 500 }));
+    server.use(
+      http.get("/api/settings/catalogs", () =>
+        HttpResponse.json({}, { status: 503 }),
+      ),
+      http.put("/api/settings/lrclib", rejectLyrics),
+      http.put("/api/settings/acoustid/application-key", write),
+    );
 
     renderSettings();
     await selectSettingsTab("Провайдеры");
+    await screen.findByText("Не удалось загрузить порядок поиска.");
+    const lyrics = screen.getByRole("switch", { name: "LRCLIB включён" });
+    expect(lyrics).toBeChecked();
+    fireEvent.click(lyrics);
+    await waitFor(() => {
+      expect(rejectLyrics).toHaveBeenCalledOnce();
+      expect(lyrics).toBeEnabled();
+    });
+    expect(lyrics).not.toBeChecked();
+    expect(lyrics).toHaveAccessibleDescription(
+      "Есть несохранённые изменения LRCLIB.",
+    );
     const key = screen.getByLabelText("Ключ приложения AcoustID");
     const save = screen.getByRole("button", {
       name: "Сохранить ключ AcoustID",
@@ -1782,11 +1801,18 @@ describe("SettingsScreen", () => {
       "album-completion-help",
     );
     await selectSettingsTab("Провайдеры");
-    fireEvent.click(screen.getByLabelText("LRCLIB включён"));
+    const lyrics = within(screen.getByRole("region", { name: "Тексты" }));
+    const lrclib = lyrics.getByRole("switch", { name: "LRCLIB включён" });
+    expect(lrclib).toBeChecked();
+    fireEvent.click(lrclib);
+    expect(lrclib).toBeDisabled();
     await waitFor(() => expect(lrclibWrites).toHaveBeenCalledTimes(1));
     expect(
       await screen.findByText("Настройка LRCLIB сохранена."),
     ).toBeInTheDocument();
+    expect(lrclib).not.toBeChecked();
+    expect(lrclib).toBeEnabled();
+    expect(lyrics.queryByText(/несохранённые изменения LRCLIB/)).toBeNull();
 
     await selectSettingsTab("Общие");
     fireEvent.click(screen.getByRole("button", { name: /Уровень журнала/ }));

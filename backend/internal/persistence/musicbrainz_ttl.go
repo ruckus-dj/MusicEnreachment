@@ -29,6 +29,7 @@ const (
 	MusicBrainzTTLFresh    = "fresh"
 	MusicBrainzTTLCooling  = "cooling"
 	MusicBrainzTTLMissing  = "missing"
+	MusicBrainzTTLDeferred = "deferred"
 
 	musicBrainzTTLFailurePause = time.Hour
 )
@@ -67,6 +68,49 @@ func needsInitialDiscography(ctx context.Context, db bun.IDB, source uuid.UUID, 
 		return false, fmt.Errorf("check initial MusicBrainz discography: %w", err)
 	}
 	return needed, nil
+}
+
+// A standard refresh cannot supply an independent TTL receipt. Always
+// inspect it under active-provider-operation, before reading card evidence.
+var errStandardRefreshActive = errors.New("standard catalog refresh active")
+
+func guardStandardRefresh(ctx context.Context, tx bun.Tx, op *Operation) error {
+	if op.Kind != "provider_release_lookup" {
+		return nil
+	}
+	var active bool
+	err := tx.NewRaw(`SELECT EXISTS (SELECT FROM operation
+		WHERE kind='provider_release_lookup' AND provider_source_id=? AND provider_configuration_identity=?
+		AND provider_cache_key=? AND state IN ('queued','running') AND provider_explicit_refresh
+		AND input_snapshot#>>'{catalog_match_refresh,authority}'='standard')`,
+		*op.ProviderSourceID, *op.ProviderConfigurationIdentity, *op.ProviderCacheKey).Scan(ctx, &active)
+	if err != nil {
+		return err
+	}
+	if active {
+		return errStandardRefreshActive
+	}
+	return nil
+}
+
+func independentReleaseAcquisition(op *Operation) bool {
+	if op == nil || op.Kind != "provider_release_lookup" || op.ProviderExplicitRefresh ||
+		op.ProviderSourceID == nil || op.ProviderConfigurationIdentity == nil || op.ProviderCacheKey == nil {
+		return false
+	}
+	var intent struct {
+		TTL     bool `json:"ttl_refresh"`
+		Initial bool `json:"initial_acquisition"`
+	}
+	return json.Unmarshal(op.InputSnapshot, &intent) == nil && (intent.TTL || intent.Initial)
+}
+
+func lockMusicBrainzAcquisition(ctx context.Context, tx bun.Tx, op *Operation) error {
+	key := fmt.Sprintf("%s:%s:%s:%s", op.Kind, *op.ProviderSourceID, *op.ProviderConfigurationIdentity, *op.ProviderCacheKey)
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('active-provider-operation'),hashtext(?))`, key); err != nil {
+		return err
+	}
+	return guardStandardRefresh(ctx, tx, op)
 }
 
 // AdmitMusicBrainzTTL atomically checks freshness and admits one eligible entity.
@@ -108,7 +152,6 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 	if json.Unmarshal(operation.InputSnapshot, &intent) != nil || !intent.TTLRefresh || intent.MBID != mbid || operation.ProviderExplicitRefresh {
 		return result, errors.New("invalid MusicBrainz TTL intent")
 	}
-	lockKey := fmt.Sprintf("%s:%s:%s:%s", operation.Kind, *operation.ProviderSourceID, *operation.ProviderConfigurationIdentity, *operation.ProviderCacheKey)
 	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := CheckCatalogEnabled(ctx, tx, "musicbrainz"); err != nil {
 			return err
@@ -153,8 +196,12 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 				return fmt.Errorf("admit MusicBrainz TTL: %w", err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))`, "active-provider-operation", lockKey); err != nil {
-			return fmt.Errorf("admit MusicBrainz TTL: lock key: %w", err)
+		if err := lockMusicBrainzAcquisition(ctx, tx, operation); err != nil {
+			if errors.Is(err, errStandardRefreshActive) {
+				result.Status = MusicBrainzTTLDeferred
+				return nil
+			}
+			return err
 		}
 		lookupKind := kind
 		if kind == "artist_discography" {
@@ -231,6 +278,24 @@ func (repository *SetupManagerRepository) AdmitMusicBrainzTTL(
 					return err
 				}
 				result = MusicBrainzTTLAdmission{Status: MusicBrainzTTLAdmitted, Operation: operation}
+				return nil
+			}
+			if operation.MusicBrainzReleaseBinding != nil {
+				// Keep the binding and key locked through initial insertion.
+				// A second transaction could miss an entire explicit refresh.
+				initial := *operation
+				initial.InputSnapshot, err = json.Marshal(struct {
+					SchemaVersion      int    `json:"schema_version"`
+					MBID               string `json:"mbid"`
+					InitialAcquisition bool   `json:"initial_acquisition"`
+				}{1, mbid, true})
+				if err != nil {
+					return err
+				}
+				if err := repository.createOperationAndEnqueueTx(ctx, tx, &initial, client, args, nil); err != nil {
+					return err
+				}
+				result = MusicBrainzTTLAdmission{Status: MusicBrainzTTLAdmitted, Operation: &initial}
 				return nil
 			}
 			result.Status = MusicBrainzTTLMissing
@@ -415,7 +480,8 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 	WHERE checked_at <= ? AND NOT EXISTS (
 		SELECT 1 FROM operation o WHERE o.kind=c.operation_kind AND o.provider_source_id=?
 		AND o.provider_configuration_identity=? AND o.provider_cache_key=c.cache_key
-		AND o.state IN ('queued','running') AND `+musicBrainzTTLIntentSQL("o")+`
+		AND o.state IN ('queued','running') AND (`+musicBrainzTTLIntentSQL("o")+`
+			OR (o.provider_explicit_refresh AND o.input_snapshot#>>'{catalog_match_refresh,authority}'='standard'))
 	)
 		AND NOT EXISTS (SELECT 1 FROM active_browse b WHERE b.cache_key=c.cache_key)
 		AND (cd.cooldown_until IS NULL OR cd.cooldown_until <= ?)

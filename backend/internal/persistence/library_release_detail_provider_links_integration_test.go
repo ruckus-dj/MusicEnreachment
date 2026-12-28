@@ -5,12 +5,16 @@ package persistence
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -207,15 +211,16 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 			t.Fatal(err)
 		}
 	}
+	localA, mbA, mbB := uuid.New(), uuid.New(), uuid.New()
 	for _, edge := range []struct {
-		provider, release, recording, track uuid.UUID
-		number                              int
+		id, provider, release, recording, track uuid.UUID
+		number                                  int
 	}{
-		{localProviderID, localRelease, localRecording, trackA, 0},
-		{musicbrainz, musicbrainzRelease, musicbrainzRecordingA, trackA, 0},
-		{musicbrainz, musicbrainzRelease, musicbrainzRecordingB, trackB, 1},
+		{localA, localProviderID, localRelease, localRecording, trackA, 0},
+		{mbA, musicbrainz, musicbrainzRelease, musicbrainzRecordingA, trackA, 0},
+		{mbB, musicbrainz, musicbrainzRelease, musicbrainzRecordingB, trackB, 1},
 	} {
-		id := uuid.New()
+		id := edge.id
 		if _, err := db.ExecContext(ctx, `INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 			VALUES (?,?,?,?,0,?,?)`, id, edge.provider, edge.release, edge.recording, edge.number, []string{"1", "2"}[edge.number]); err != nil {
 			t.Fatal(err)
@@ -225,6 +230,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		}
 	}
 
+	testpostgres.SeedCatalogRevisions(t, db)
 	const preserved = `SELECT jsonb_build_array(
 		(SELECT jsonb_agg(r ORDER BY provider_id) FROM provider_local_release r),
 		(SELECT jsonb_agg(t ORDER BY provider_id,provider_track_id) FROM provider_local_track t),
@@ -304,10 +310,20 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		}
 		assertPreserved(step.name)
 	}
+	previewPin := func(position, edition uuid.UUID) MetadataSourcePreview {
+		t.Helper()
+		intent := MetadataSourceIntent{ReleaseID: releaseID, PositionID: position, ProviderReleaseID: edition}
+		preview, err := repo.PreviewMetadataSource(ctx, intent)
+		if err != nil || preview.Token == "" || preview.Intent != intent || len(preview.Blockers) != 0 ||
+			preview.RequiresFullProjection || len(preview.FileDiff) != 0 {
+			t.Fatalf("unpublished pin preview = %+v, %v", preview, err)
+		}
+		return preview
+	}
 	// Hold the unconditional writer's binding lock before changing the pin.
 	// The contender starts with a current token, even on the first insert
 	// when there is no metadata_edition row to lock.
-	racePin := func(name string, position, winner, requested uuid.UUID) string {
+	racePin := func(name string, position, winner, requested uuid.UUID) {
 		t.Helper()
 		source, err := repo.ReadMetadataSource(ctx, releaseID)
 		if err != nil {
@@ -322,21 +338,24 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 				t.Fatalf("%s: expected existing pin on %s, got %v", name, winner, pin)
 			}
 		}
-		writer, err := db.BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
+		preview := previewPin(position, requested)
+		requestID := uuid.New()
+		confirm := func() error {
+			_, err := repo.ConfirmMetadataSource(ctx, requestID, preview.Intent, preview.Token, false)
+			return err
 		}
-		defer writer.Rollback()
+		writer, pid := beginPublicationNamespaceBlocker(t, ctx, db)
 		if err := lockAlbumEditionBindings(ctx, writer, releaseID); err != nil {
-			t.Fatal(err)
-		}
-		var pid int
-		if err := writer.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid); err != nil {
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
 		go func() {
-			done <- repo.SetMetadataEditionIfCurrent(ctx, releaseID, position, requested, source.Token)
+			defer close(done)
+			done <- confirm()
+		}()
+		defer func() {
+			_ = writer.Rollback()
+			<-done
 		}()
 		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
 		if err := pinMetadataEdition(ctx, writer, releaseID, position, winner); err != nil {
@@ -352,24 +371,34 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		if err := <-done; !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("%s: waiting write = %v, want conflict", name, err)
 		}
-		if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, position, requested, source.Token); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		if err := confirm(); !errors.Is(err, ErrPublicationAdmissionConflict) {
 			t.Fatalf("%s: stale retry = %v, want conflict", name, err)
+		}
+		if _, err := repo.ReadMetadataSourceReceipt(ctx, releaseID, requestID); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("%s: expected no receipt after conflict, got %v", name, err)
 		}
 		got, err := repo.ReadMetadataSource(ctx, releaseID)
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s: conflict changed winner: got %+v, want %+v, err=%v", name, got, want, err)
 		}
-		return got.Token
 	}
 	racePin("first album pin", uuid.Nil, musicbrainzRelease, localRelease)
 	racePin("replace album pin", uuid.Nil, localRelease, musicbrainzRelease)
-	token := racePin("delete renewed album pin", uuid.Nil, localRelease, uuid.Nil)
-	if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, positionA, musicbrainzRelease, token); err != nil {
-		t.Fatalf("pin position with fresh token: %v", err)
-	}
-	token = racePin("delete renewed position pin", positionA, musicbrainzRelease, uuid.Nil)
-	if err := repo.SetMetadataEditionIfCurrent(ctx, releaseID, positionA, uuid.Nil, token); err != nil {
-		t.Fatalf("unpin position with fresh token: %v", err)
+	racePin("delete renewed album pin", uuid.Nil, localRelease, uuid.Nil)
+	for _, edition := range []uuid.UUID{musicbrainzRelease, uuid.Nil} {
+		preview := previewPin(positionA, edition)
+		id := uuid.New()
+		result, err := repo.ConfirmMetadataSource(ctx, id, preview.Intent, preview.Token, false)
+		if err != nil || result.RequestID != id || result.Queued != 0 || len(result.Source.Tracks) != 3 {
+			t.Fatalf("confirm unpublished position = %+v, %v", result, err)
+		}
+		a := result.Source.Tracks[0]
+		if a.ID != positionA || (edition == uuid.Nil) != (a.Pinned == nil) || a.Pinned != nil && *a.Pinned != edition {
+			t.Fatalf("position A after selecting %v = %+v", edition, a)
+		}
+		if edition != uuid.Nil {
+			racePin("delete renewed position pin", positionA, edition, uuid.Nil)
+		}
 	}
 	if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, uuid.Nil); err != nil {
 		t.Fatalf("unconditional album unpin: %v", err)
@@ -379,9 +408,88 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		t.Fatalf("pins after conditional and unconditional deletes: %+v, %v", cleared, err)
 	}
 	assertPreserved("pin races")
-	// A competing first admission owns the unique album key. Roll it
-	// back after a policy change so the waiting insert uses its previous
-	// statement snapshot. Its final optimistic check must reject that row.
+	// A binding writer can already own the edge when FIRST holds a position.
+	// The optimistic comparison must fail before the writer needs that position.
+	const touch = `UPDATE provider_local_release SET method=method WHERE provider_id=? AND provider_release_id=?`
+	optimistic := testpostgres.CheckOptimisticSQL(t, db)
+	for _, writer := range []string{"binding update", "binding and album fence", "pin replacement"} {
+		if writer == "pin replacement" {
+			if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, localRelease); err != nil {
+				t.Fatal(err)
+			}
+		}
+		edge, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+		switch writer {
+		case "binding update":
+			if _, err := edge.ExecContext(ctx, touch, localProviderID, localRelease); err != nil {
+				t.Fatal(err)
+			}
+		case "binding and album fence":
+			if _, err := edge.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
+				WHERE provider_id=? AND provider_release_id=? FOR UPDATE`, localProviderID, localRelease); err != nil {
+				t.Fatal(err)
+			}
+			if err := lockMetadataEditionScope(ctx, edge, metadataEditionScope{Albums: []uuid.UUID{releaseID}}); err != nil {
+				t.Fatal(err)
+			}
+		case "pin replacement":
+			// A new decision ID races promotion of the still-visible,
+			// unadmitted pin, even when both choose the same edition.
+			if err := pinMetadataEdition(ctx, edge, releaseID, uuid.Nil, localRelease); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Expire the context before the outer lock timeout so only the
+		// production CAS can produce the expected lock error.
+		bounded, cancel := context.WithTimeout(ctx, 3*time.Second)
+		err := optimistic.RunInTx(bounded, nil, func(ctx context.Context, tx bun.Tx) error {
+			if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout='5s'"); err != nil {
+				return err
+			}
+			return admitMetadataEdition(ctx, tx, releaseID, positionA, localRelease, localA)
+		})
+		cancel()
+		if err := edge.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		var busy *pgconn.PgError
+		if !errors.Is(err, ErrPublicationAdmissionConflict) || !errors.As(err, &busy) || busy.Code != "55P03" {
+			t.Fatalf("FIRST behind %s: %v", writer, err)
+		}
+		if writer == "pin replacement" {
+			if err := repo.SetMetadataEdition(ctx, releaseID, uuid.Nil, uuid.Nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// In the reverse order a writer waits for the admitted snapshot. Roll
+	// back FIRST so the following policy races still start without a decision.
+	held, heldPID := beginPublicationNamespaceBlocker(t, ctx, optimistic)
+	defer held.Rollback()
+	if _, err := held.ExecContext(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
+		t.Fatal(err)
+	}
+	if err := admitMetadataEdition(ctx, held, releaseID, positionA, localRelease, localA); err != nil {
+		t.Fatal(err)
+	}
+	var timeout string
+	if err := held.NewRaw("SHOW lock_timeout").Scan(ctx, &timeout); err != nil || timeout != "2s" {
+		t.Fatalf("FIRST left lock_timeout=%q: %v", timeout, err)
+	}
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := db.ExecContext(ctx, touch, localProviderID, localRelease)
+		writerDone <- err
+	}()
+	waitForPublicationNamespaceBlocker(t, ctx, db, heldPID, writerDone)
+	if err := held.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+	// A competing first admission holds the FIRST arbitration key. Roll it back
+	// after a policy change. The waiter must reject its earlier choice.
 	for _, enabled := range []bool{true, false} {
 		blocker, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -398,7 +506,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		done := make(chan error, 1)
 		go func() {
 			done <- db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-				return admitMetadataEdition(ctx, tx, releaseID, positionA, localRelease)
+				return admitMetadataEdition(ctx, tx, releaseID, positionA, localRelease, localA)
 			})
 		}()
 		waitForPublicationNamespaceBlocker(t, ctx, db, pid, done)
@@ -420,7 +528,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		}
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return admitMetadataEdition(ctx, tx, releaseID, positionA, musicbrainzRelease)
+		return admitMetadataEdition(ctx, tx, releaseID, positionA, musicbrainzRelease, mbA)
 	}); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("stale planned edition: %v", err)
 	}
@@ -434,7 +542,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		t.Fatal(err)
 	}
 	defer first.Rollback()
-	if err := admitMetadataEdition(ctx, first, releaseID, positionA, localRelease); err != nil {
+	if err := admitMetadataEdition(ctx, first, releaseID, positionA, localRelease, localA); err != nil {
 		t.Fatal(err)
 	}
 	var firstPID int
@@ -494,14 +602,14 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		t.Fatal(err)
 	}
 	defer admission.Rollback()
-	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease); err != nil {
+	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease, localA); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if _, err := tx.ExecContext(ctx, "SET LOCAL lock_timeout='2s'"); err != nil {
 			return err
 		}
-		return admitMetadataEdition(ctx, tx, releaseID, positionB, localRelease)
+		return admitMetadataEdition(ctx, tx, releaseID, positionB, localRelease, uuid.Nil)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -512,7 +620,7 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 	if err := repo.SetMetadataEdition(ctx, releaseID, positionA, musicbrainzRelease); err != nil {
 		t.Fatal(err)
 	}
-	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease); !errors.Is(err, ErrPublicationAdmissionConflict) {
+	if err := admitMetadataEdition(ctx, admission, releaseID, positionA, localRelease, localA); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("accepted stale position edition: %v", err)
 	}
 	if err := admission.Rollback(); err != nil {
@@ -527,4 +635,87 @@ func TestReleaseDetailAndCatalogPositionsUseExactProviderBindingsPostgreSQL(t *t
 		t.Fatalf("accepted stale move protection after concurrent pin: %v", err)
 	}
 
+	// Reassign the live graph under a hidden album pair, then detach the
+	// accepted edition. Only an explicit new decision may take the swap.
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	write := func(query string, args ...any) {
+		t.Helper()
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := pinMetadataEdition(ctx, tx, releaseID, uuid.Nil, musicbrainzRelease); err != nil {
+		t.Fatal(err)
+	}
+	const detachTracks = `DELETE FROM provider_local_track WHERE binding_release_id=?`
+	if _, err := writeCatalogBinding(ctx, tx, "track", detachTracks, musicbrainzRelease); err != nil {
+		t.Fatal(err)
+	}
+	swap := bindingidentity.InsertProvisionedSQL("track", "VALUES (?,?,?,'manual',NULL),(?,?,?,'manual',NULL)", "")
+	if n, err := writeCatalogBinding(ctx, tx, "track", swap, musicbrainz, mbB, trackA, musicbrainz, mbA, trackB); err != nil || n != 2 {
+		t.Fatalf("swap accepted track bindings: %d, %v", n, err)
+	}
+	if err := setMetadataEditionTx(ctx, tx, releaseID, positionA, uuid.Nil); err != nil {
+		t.Fatal(err)
+	}
+	album, err := readMetadataEdition(ctx, tx, releaseID, positionA)
+	if err != nil || album.ScopePositionID != uuid.Nil || album.ProviderTrackID != mbA || album.DecisionID == uuid.Nil {
+		t.Fatalf("unpin lost hidden pair after swap: %+v, %v", album, err)
+	}
+	if err := admitMetadataEdition(ctx, tx, releaseID, positionA, musicbrainzRelease, mbB); !errors.Is(err, ErrPublicationAdmissionConflict) {
+		t.Fatalf("admitted live track instead of accepted track: %v", err)
+	}
+	if err := pinMetadataEdition(ctx, tx, releaseID, uuid.Nil, musicbrainzRelease); err != nil {
+		t.Fatal(err)
+	}
+	swapped, err := readMetadataEdition(ctx, tx, releaseID, positionA)
+	if err != nil || swapped.DecisionID == album.DecisionID || swapped.ProviderTrackID != mbB {
+		t.Fatalf("same-edition acceptance missed swap: %+v, %v", swapped, err)
+	}
+	replacement, foreign := uuid.New(), uuid.New()
+	write(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Replacement')`, replacement, musicbrainz, uuid.NewString())
+	if err := provisionCatalogOwner(ctx, tx, "provider_release", replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err := bindingidentity.ProvisionEntity(ctx, tx, "release", musicbrainz, replacement); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writeCatalogBinding(ctx, tx, "track", detachTracks, musicbrainzRelease); err != nil {
+		t.Fatal(err)
+	}
+	move := bindingidentity.MoveProvisionedSQL("release", "", "provider_id=? AND local_release_id=?")
+	if n, err := writeCatalogBinding(ctx, tx, "release", move, replacement, musicbrainz, releaseID); err != nil || n != 1 {
+		t.Fatalf("replace accepted release binding: %d, %v", n, err)
+	}
+	var live uuid.UUID
+	if err := tx.NewRaw(`SELECT provider_release_id FROM provider_local_release WHERE local_release_id=? AND provider_id=?`,
+		releaseID, musicbrainz).Scan(ctx, &live); err != nil || live != replacement {
+		t.Fatalf("replacement binding: %s, %v", live, err)
+	}
+	if got, err := readMetadataEdition(ctx, tx, releaseID, positionA); err != nil || got != swapped {
+		t.Fatalf("replacement moved detached decision: %+v, %v", got, err)
+	}
+	write(`INSERT INTO local_release(id) VALUES (?)`, foreign)
+	claim := bindingidentity.InsertProvisionedSQL("release", "VALUES (?,?,?,'manual',NULL)", "")
+	err = tx.RunInTx(ctx, nil, func(ctx context.Context, attempt bun.Tx) error {
+		_, err := writeCatalogBinding(ctx, attempt, "release", claim, musicbrainz, musicbrainzRelease, foreign)
+		return err
+	})
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != "23505" || pg.ConstraintName != "metadata_edition_owner" {
+		t.Fatalf("foreign claim on detached edition: %v", err)
+	}
+	if got, err := readMetadataEdition(ctx, tx, releaseID, positionA); err != nil || got != swapped {
+		t.Fatalf("refused claim changed detached snapshot: %+v, %v", got, err)
+	}
+	if err := deleteMetadataEdition(ctx, tx, swapped.DecisionID); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := writeCatalogBinding(ctx, tx, "release", claim, musicbrainz, musicbrainzRelease, foreign); err != nil || n != 1 {
+		t.Fatalf("claim after releasing detached decision: %d, %v", n, err)
+	}
 }

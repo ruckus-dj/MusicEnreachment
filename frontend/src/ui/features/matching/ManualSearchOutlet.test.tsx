@@ -72,9 +72,9 @@ it.each([
 
   const { rerender, unmount } = render(view([observe("a"), observe("b")]));
   expect(onMount.mock.calls).toEqual([["a"], ["b"]]);
-  expect(
-    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
-  ).toHaveValue("Northern Lines");
+  expect(screen.getByRole("textbox", { name: "Search catalogs" })).toHaveValue(
+    "Northern Lines",
+  );
 
   rerender(view([observe("b", "running"), observe("a")]));
   expect(onMount).toHaveBeenCalledTimes(2);

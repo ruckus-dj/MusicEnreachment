@@ -30,6 +30,7 @@ const PublicationSourceRepublishInputsVersion = 4
 // PublicationInputs is the versioned, immutable execution contract retained by
 // a publication attempt. Intent-specific data is deliberately disjoint.
 type PublicationInputs struct {
+	MetadataSource       PublicationMetadataSource             `json:"metadata_source,omitzero"`
 	Version              int                                   `json:"version"`
 	QualityPolicyVersion int                                   `json:"quality_policy_version,omitempty"`
 	IntentKind           string                                `json:"intent_kind"`
@@ -189,6 +190,10 @@ func DecodePublicationInputs(raw json.RawMessage) (PublicationInputs, error) {
 
 // Validate enforces version, discriminated intent, selectors and portable paths.
 func (input PublicationInputs) Validate() error {
+	if source := input.MetadataSource; source != (PublicationMetadataSource{}) &&
+		(input.Audio == nil || input.AudioUpgrade != nil || source.ProviderID == uuid.Nil || source.EditionID == uuid.Nil) {
+		return errors.New("invalid audio metadata source")
+	}
 	if input.Version != PublicationInputsVersion && input.Version != PublicationAudioUpgradeInputsVersion && input.Version != PublicationProviderTagInputsVersion && input.Version != PublicationSourceRepublishInputsVersion {
 		return fmt.Errorf("unsupported publication inputs version %d", input.Version)
 	}

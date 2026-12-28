@@ -434,6 +434,12 @@ func checkPreparedPublicationCandidateAuthority(ctx context.Context, tx bun.Tx, 
 		if !publicationPreparedCandidateInput(attempt, input) {
 			return false, nil
 		}
+		if err := checkPreparedMetadataGuard(ctx, tx, attempt, input, settling); err != nil {
+			if errors.Is(err, ErrPublicationAdmissionConflict) {
+				return false, nil
+			}
+			return false, err
+		}
 		if !settling && input.checkProviderLyrics() {
 			fresh, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, attempt, input)
 			if err != nil || !fresh {

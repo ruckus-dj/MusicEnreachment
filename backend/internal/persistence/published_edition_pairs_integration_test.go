@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/bindingidentity"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func seedPublishedRecording(t *testing.T, f pendingGraphFixture) {
@@ -117,8 +119,10 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 		checkProtectedPublishedPairs(t, f, track, request, review, publication)
 		// An edit with full coverage must retire the reservation even if the pair is later freed.
 		covered := request()
-		exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`),
-			provider, track, f.position)
+		if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("track"), bindingidentity.InsertProvisionedSQL("track",
+			`SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`, ""), provider, track, f.position); err != nil {
+			t.Fatal(err)
+		}
 		editLocal()
 		exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, provider, track)
 		if err := review(covered); !errors.Is(err, ErrIncomingMatchConflict) {
@@ -363,7 +367,11 @@ func checkProtectedPublishedPairs(t *testing.T, f pendingGraphFixture, track uui
 	job := request()
 	owner := uuid.New()
 	exec(`INSERT INTO local_track(id) VALUES (?)`, owner)
-	exec(testpostgres.ManualBindingSQL("track", 1), localProviderID, track, owner)
+	testpostgres.SeedCatalogRevisions(t, db)
+	if err := writeCatalogEdgesForTest(ctx, db, bindingEdgeMutation("track"), bindingidentity.InsertProvisionedSQL("track",
+		"VALUES (?,?,?,'manual',NULL)", ""), localProviderID, track, owner); err != nil {
+		t.Fatal(err)
+	}
 	protected(job, "occupied provider track")
 	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND local_track_id=?`, localProviderID, owner)
 
@@ -371,8 +379,17 @@ func checkProtectedPublishedPairs(t *testing.T, f pendingGraphFixture, track uui
 	other := uuid.New()
 	exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
 		SELECT ?,provider_id,release_id,recording_id,medium,position+1,'2' FROM provider_release_track WHERE id=?`, other, track)
-	exec(testpostgres.BindingSQL("track", `SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`),
-		localProviderID, other, f.position)
+	testpostgres.SeedCatalogRevisions(t, db)
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := bindingidentity.ProvisionEntity(ctx, tx, "track", localProviderID, other); err != nil {
+			return err
+		}
+		_, err := writeCatalogBinding(ctx, tx, "track", bindingidentity.InsertProvisionedSQL("track",
+			`SELECT ?,?,track_id,'manual',NULL FROM release_track WHERE id=?`, ""), localProviderID, other, f.position)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 	protected(job, "occupied local track")
 	exec(`DELETE FROM provider_local_track WHERE provider_id=? AND provider_track_id=?`, localProviderID, other)
 	exec(`DELETE FROM provider_release_track WHERE id=?`, other)

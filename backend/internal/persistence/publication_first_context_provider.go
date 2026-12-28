@@ -24,6 +24,8 @@ type firstPublicationProviderFacts struct {
 	PositionOverride                         bool
 	LocalExternalRecording                   bool
 	RecordingBound                           bool
+	LocalRecordingID, BoundRecordingID       uuid.UUID
+	PairRecording                            *CatalogMatchRecording
 	ReleaseFields                            map[string]librarymetadata.FieldValue
 	PositionFields                           map[string]librarymetadata.FieldValue
 	ReleaseID                                *uuid.UUID
@@ -73,14 +75,15 @@ func firstPublicationProviderUUID(value string) *uuid.UUID {
 }
 
 type firstPublicationMusicBrainzEdge struct {
-	ReleaseKey   string
-	TrackID      uuid.UUID
-	RecordingID  uuid.UUID
-	RecordingKey string
-	Medium       int
-	Position     int
-	Authority    int
-	FetchOrder   int64
+	ReleaseKey     string
+	TrackID        uuid.UUID
+	RecordingID    uuid.UUID
+	RecordingKey   string
+	RecordingTitle string
+	Medium         int
+	Position       int
+	Authority      int
+	FetchOrder     int64
 }
 
 func readFirstPublicationMusicBrainzEdge(
@@ -88,32 +91,30 @@ func readFirstPublicationMusicBrainzEdge(
 	tx bun.IDB,
 	source catalogdb.Source,
 	releaseID, positionID uuid.UUID,
+	candidate ...metadataEdition,
 ) (*firstPublicationMusicBrainzEdge, error) {
-	var rows []firstPublicationMusicBrainzEdge
-	err := tx.NewRaw(`SELECT release.provider_key AS release_key,
+	choice, err := publicationEdition(ctx, tx, releaseID, positionID, candidate)
+	if err != nil || choice.Code != "musicbrainz" || choice.ProviderID != source.ProviderID || choice.ProviderTrackID == uuid.Nil {
+		return nil, err
+	}
+	var edge firstPublicationMusicBrainzEdge
+	err = tx.NewRaw(`SELECT release.provider_key AS release_key,
 			accepted.track_id, accepted.recording_id,
-			recording.provider_key AS recording_key,
+			recording.provider_key AS recording_key, recording.title AS recording_title,
 			accepted.medium, accepted.position,
 			accepted.authority, accepted.fetch_order
-		FROM provider_local_release release_binding
-		JOIN provider ON provider.id=release_binding.provider_id AND provider.code='musicbrainz'
-		JOIN provider_release release ON release.id=release_binding.provider_release_id AND release.provider_id=release_binding.provider_id
-		JOIN provider_local_track track_binding ON track_binding.provider_id=release_binding.provider_id
-		JOIN provider_source_release_track accepted ON accepted.provider_source_id=? AND accepted.provider_id=track_binding.provider_id
-			AND accepted.track_id=track_binding.provider_track_id
-			AND accepted.release_id=release_binding.provider_release_id AND accepted.present
+		FROM provider_source_release_track accepted
+		JOIN provider_release release ON release.id=accepted.release_id AND release.provider_id=accepted.provider_id
 		JOIN provider_recording recording ON recording.id=accepted.recording_id AND recording.provider_id=accepted.provider_id
-		JOIN release_track local_edge ON local_edge.release_id=release_binding.local_release_id
-			AND local_edge.track_id=track_binding.local_track_id AND local_edge.id=?
-		WHERE release_binding.provider_id=? AND release_binding.local_release_id=?
-		ORDER BY release.provider_key,accepted.track_id`, source.ID, positionID, source.ProviderID, releaseID).Scan(ctx, &rows)
-	if err != nil {
-		return nil, fmt.Errorf("read first publication provider position binding: %w", err)
-	}
-	if len(rows) != 1 {
+		WHERE accepted.provider_source_id=? AND accepted.provider_id=? AND accepted.release_id=?
+			AND accepted.track_id=? AND accepted.present`, source.ID, source.ProviderID, choice.ProviderReleaseID, choice.ProviderTrackID).Scan(ctx, &edge)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return &rows[0], nil
+	if err != nil {
+		return nil, fmt.Errorf("read first publication provider position: %w", err)
+	}
+	return &edge, nil
 }
 
 func readFirstPublicationMusicBrainzProviderFacts(
@@ -121,7 +122,7 @@ func readFirstPublicationMusicBrainzProviderFacts(
 	tx bun.IDB,
 	accepted *acceptedProviderReleaseFields,
 	releaseID, positionID uuid.UUID,
-	medium, ordinal int,
+	choice metadataEdition,
 	recordingID *uuid.UUID,
 ) (*firstPublicationProviderFacts, error) {
 	facts := newFirstPublicationProviderFacts()
@@ -142,9 +143,8 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		}
 		err = tx.NewRaw(`SELECT b.local_artist_id::text AS artist_id,c.name AS credit_name,c.name_join_phrase AS join_phrase
 			FROM provider_source_release_artist_credit c
-			JOIN provider_local_release r ON r.provider_id=c.provider_id AND r.provider_release_id=c.release_id
-			LEFT JOIN provider_local_artist b ON b.provider_id=c.provider_id AND b.provider_artist_id=c.artist_id AND c.authority=? AND c.fetch_order=?
-			WHERE r.local_release_id=? AND c.provider_source_id=? AND c.provider_id=? AND c.present ORDER BY c.position`, proof.Authority, proof.FetchOrder, releaseID, accepted.source.ID, accepted.source.ProviderID).Scan(ctx, &facts.ReleaseCredits)
+			LEFT JOIN provider_local_artist b ON b.provider_id=c.provider_id AND b.provider_artist_id=c.artist_id
+			WHERE c.authority=? AND c.fetch_order=? AND c.release_id=? AND c.provider_source_id=? AND c.provider_id=? AND c.present ORDER BY c.position`, proof.Authority, proof.FetchOrder, choice.ProviderReleaseID, accepted.source.ID, accepted.source.ProviderID).Scan(ctx, &facts.ReleaseCredits)
 		if err != nil {
 			return nil, err
 		}
@@ -221,20 +221,21 @@ func readFirstPublicationMusicBrainzProviderFacts(
 		}
 		facts.CatalogNumbers = append(facts.CatalogNumbers, firstPublicationNonemptyValues(catalogNumbers)...)
 	}
-	return facts.readMusicBrainzPosition(ctx, tx, accepted, releaseID, positionID, medium, ordinal, recordingID)
+	return facts.readMusicBrainzPosition(ctx, tx, accepted, releaseID, positionID, choice, recordingID)
 }
 
 func (facts *firstPublicationProviderFacts) readMusicBrainzPosition(
 	ctx context.Context, tx bun.IDB, accepted *acceptedProviderReleaseFields,
-	releaseID, positionID uuid.UUID, medium, ordinal int, recordingID *uuid.UUID,
+	releaseID, positionID uuid.UUID, choice metadataEdition, recordingID *uuid.UUID,
 ) (*firstPublicationProviderFacts, error) {
-	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, accepted.source, releaseID, positionID)
+	edge, err := readFirstPublicationMusicBrainzEdge(ctx, tx, accepted.source, releaseID, positionID, choice)
 	if err != nil {
 		return nil, err
 	}
-	if edge == nil || !strings.EqualFold(edge.ReleaseKey, accepted.key) || edge.Medium != medium || edge.Position != ordinal {
+	if edge == nil || !strings.EqualFold(edge.ReleaseKey, accepted.key) {
 		return facts, nil
 	}
+	facts.PairRecording = catalogRecording("musicbrainz", edge.RecordingID, edge.RecordingKey, edge.RecordingTitle)
 	typedEvidence, err := firstPublicationProviderEvidence(accepted.evidence, "media", "normalized_tracks", "__tracks")
 	if err != nil {
 		return nil, err
@@ -292,17 +293,22 @@ func (facts *firstPublicationProviderFacts) readMusicBrainzPosition(
 		// The exact local/provider recording binding owns the recording identity
 		// even when no direct observation entity has arrived. A fresh automatic
 		// release lookup may expose only the release-embedded recording.
+		entity := choice.binding.entity(accepted.source.ProviderID, *recordingID)
 		err := tx.NewRaw(`SELECT entity.fields, entity.field_evidence
-			FROM provider_local_recording binding
-			JOIN provider_recording recording ON recording.id=binding.provider_recording_id AND recording.provider_id=binding.provider_id
-			LEFT JOIN provider_source_entity entity ON entity.provider_source_id=? AND entity.provider_id=binding.provider_id
+			FROM provider_recording recording
+			LEFT JOIN provider_source_entity entity ON entity.provider_source_id=? AND entity.provider_id=recording.provider_id
 				AND entity.entity_kind='recording' AND entity.provider_key=recording.provider_key
-			WHERE binding.provider_id=? AND recording.provider_key=? AND binding.local_recording_id=?`,
-			accepted.source.ID, accepted.source.ProviderID, edge.RecordingKey, *recordingID).Scan(ctx, &record)
+			WHERE recording.provider_id=? AND recording.id=? AND recording.provider_key=?
+			AND (CASE WHEN ?::uuid IS NOT NULL THEN recording.id=? ELSE EXISTS (
+				SELECT FROM provider_local_recording binding WHERE binding.provider_id=recording.provider_id
+				AND binding.provider_recording_id=recording.id AND binding.local_recording_id=?) END)`,
+			accepted.source.ID, accepted.source.ProviderID, edge.RecordingID, edge.RecordingKey,
+			entity, entity, *recordingID).Scan(ctx, &record)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("read first publication provider recording binding: %w", err)
 		}
 		if err == nil {
+			facts.RecordingBound = true
 			facts.RecordingID = firstPublicationProviderUUID(edge.RecordingKey)
 			if len(record.Fields) != 0 && storedRecordingMarker(record.Evidence) {
 				fields, decodeErr := decodeFrozenObject(record.Fields)
@@ -398,7 +404,7 @@ func decodeFrozenEvidence(raw json.RawMessage) (map[string]catalogdb.FieldEviden
 	return evidence, nil
 }
 
-func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID) (*firstPublicationProviderFacts, error) {
+func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, choice metadataEdition) (*firstPublicationProviderFacts, error) {
 	facts := newFirstPublicationProviderFacts()
 	var release struct {
 		Title    string
@@ -406,9 +412,7 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		Metadata json.RawMessage `bun:"metadata,type:jsonb"`
 	}
 	err := tx.NewRaw(`SELECT provider_release.id,provider_release.title,provider_release.metadata
-		FROM provider_local_release binding
-		JOIN provider_release ON provider_release.id=binding.provider_release_id AND provider_release.provider_id=binding.provider_id
-		WHERE binding.provider_id=? AND binding.local_release_id=?`, localProviderID, releaseID).Scan(ctx, &release)
+		FROM provider_release WHERE provider_id=? AND id=?`, localProviderID, choice.ProviderReleaseID).Scan(ctx, &release)
 	if errors.Is(err, sql.ErrNoRows) {
 		return facts, nil
 	}
@@ -467,37 +471,57 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		WHERE c.provider_id=? AND c.release_id=? AND c.present ORDER BY c.position`, localProviderID, release.ID).Scan(ctx, &facts.ReleaseCredits); err != nil {
 		return nil, err
 	}
+	if choice.ProviderTrackID == uuid.Nil {
+		return facts, nil
+	}
 	var edge struct {
 		Medium, Position, TrackTotal, DiscTotal int
 		Title                                   string
 		RecordingTitle                          string
-		RecordingBound                          bool
+		BoundRecordingID                        uuid.UUID
+		LocalRecordingID                        uuid.UUID
+		TrackLengthMS                           *int64 `bun:"track_length_ms"`
+		RecordingLengthMS                       *int64 `bun:"recording_length_ms"`
 		ID                                      uuid.UUID
 		ProviderID                              uuid.UUID
 		ProviderKey                             string
+		ProviderCode                            string
 		Metadata                                json.RawMessage
 	}
-	err = tx.NewRaw(`SELECT t.medium,t.position,
+	err = tx.NewRaw(`SELECT t.medium,t.position,p.recording_id AS local_recording_id,provider.code AS provider_code,
         (SELECT count(*) FROM provider_release_track x WHERE x.provider_id=t.provider_id AND x.release_id=t.release_id AND x.medium=t.medium AND x.present) AS track_total,
         (SELECT count(DISTINCT x.medium) FROM provider_release_track x WHERE x.provider_id=t.provider_id AND x.release_id=t.release_id AND x.present) AS disc_total,
+        NULLIF(t.metadata->>'duration_override_ms','')::bigint AS track_length_ms,
+        CASE WHEN r.provider_id=t.provider_id THEN NULLIF(r.metadata->>'duration_ms','')::bigint END AS recording_length_ms,
         t.metadata->>'title_override' AS title,r.title AS recording_title,r.id,r.provider_id,r.provider_key,r.metadata,
-        EXISTS (SELECT 1 FROM provider_local_recording m WHERE m.provider_id=r.provider_id
-            AND m.provider_recording_id=r.id AND m.local_recording_id=p.recording_id) AS recording_bound
-		FROM release_track p JOIN provider_local_track b ON b.local_track_id=p.track_id AND b.provider_id=?
-		JOIN provider_release_track t ON t.id=b.provider_track_id AND t.provider_id=b.provider_id AND t.release_id=? AND t.present
+        (SELECT m.provider_recording_id FROM provider_local_recording m WHERE m.provider_id=r.provider_id
+            AND m.local_recording_id=p.recording_id) AS bound_recording_id
+		FROM release_track p JOIN provider_release_track t ON t.id=? AND t.provider_id=? AND t.release_id=? AND t.present
 		JOIN provider_recording r ON r.id=t.recording_id
-		WHERE p.id=? AND p.release_id=?`, localProviderID, release.ID, positionID, releaseID).Scan(ctx, &edge)
+		JOIN provider ON provider.id=r.provider_id
+		WHERE p.id=? AND p.release_id=?`, choice.ProviderTrackID, localProviderID, release.ID, positionID, releaseID).Scan(ctx, &edge)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	if err == nil {
-		facts.RecordingBound = edge.RecordingBound
+		facts.LocalRecordingID, facts.BoundRecordingID = edge.LocalRecordingID, edge.BoundRecordingID
+		facts.PairRecording = catalogRecording(edge.ProviderCode, edge.ID, edge.ProviderKey, edge.RecordingTitle)
+		if entity := choice.binding.entity(edge.ProviderID, edge.LocalRecordingID); entity != nil {
+			facts.BoundRecordingID = *entity
+		}
+		facts.RecordingBound = edge.ID == facts.BoundRecordingID
+		facts.TrackLengthMS = edge.TrackLengthMS
 		facts.TrackNumber = firstPublicationIntPointer(edge.Position + 1)
 		facts.DiscNumber = firstPublicationIntPointer(edge.Medium + 1)
 		facts.TrackTotal, facts.DiscTotal = &edge.TrackTotal, &edge.DiscTotal
 		facts.TrackTitle = edge.Title
+		facts.LocalExternalRecording = edge.ProviderID != localProviderID
+		if facts.localRecordingConflict() {
+			return facts, nil
+		}
 		if edge.ProviderID == localProviderID {
 			facts.RecordingTitle = edge.RecordingTitle
+			facts.RecordingLengthMS = edge.RecordingLengthMS
 			err = tx.NewRaw(`SELECT b.local_artist_id::text AS artist_id,
         CASE WHEN a.provider_id=(SELECT id FROM provider WHERE code='musicbrainz') THEN a.provider_key END AS mbid,c.item->>'credit_name' AS credit_name,c.item->>'join_phrase' AS join_phrase
 				FROM jsonb_array_elements(?::jsonb->'credits') WITH ORDINALITY c(item,ord)
@@ -512,7 +536,9 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 			if err != nil {
 				return nil, err
 			}
-			facts.LocalExternalRecording = true
+			if found && hasProviderFieldEvidence(evidence, "length") {
+				facts.RecordingLengthMS = matchingRecordingLength(mustPublicationJSON(fields))
+			}
 			if found && hasProviderFieldEvidence(evidence, "title") {
 				facts.RecordingTitle = jsonString(fields["title"])
 			}
@@ -525,6 +551,12 @@ func readFirstPublicationLocalProviderFacts(ctx context.Context, tx bun.IDB, rel
 		}
 	}
 	return facts, nil
+}
+
+// A Local track can supply its own catalog data before any binding exists.
+// Once L has a different binding, the paired recording cannot supply fallback.
+func (facts *firstPublicationProviderFacts) localRecordingConflict() bool {
+	return facts.BoundRecordingID != uuid.Nil && !facts.RecordingBound
 }
 
 func applyFirstPublicationProviderFacts(result *LibraryFirstPublicationContext) {

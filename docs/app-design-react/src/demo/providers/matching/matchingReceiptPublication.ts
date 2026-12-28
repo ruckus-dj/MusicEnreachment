@@ -644,6 +644,7 @@ export function applyMatchingReceiptPublication(
           readAt: "Только что · демо",
         }
       : {
+          initialSnapshot: { output_epoch: 1, generation: 1 },
           tags: structuredClone(target.tags),
           coverHash: target.coverHash,
           lyrics: target.lyrics,

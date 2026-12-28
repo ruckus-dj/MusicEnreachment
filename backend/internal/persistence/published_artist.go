@@ -15,11 +15,12 @@ import (
 // matched incoming group is not an artist relationship.
 const publishedArtistFrom = `
 	FROM metadata_edition d
-	JOIN provider chosen ON chosen.id=d.provider_id
 	JOIN release_artist a ON a.release_id=d.release_id
 	JOIN provider_local_artist b ON b.local_artist_id=a.artist_id
 	JOIN provider p ON p.id=b.provider_id
 	WHERE d.position_id IS NULL
+	AND NOT EXISTS (SELECT FROM provider_local_release live WHERE live.local_release_id=d.release_id
+		AND live.provider_id=p.id AND live.provider_release_id=d.provider_release_id)
 	AND EXISTS (SELECT FROM release_track r JOIN track_publication t ON t.position_id=r.id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
 		WHERE r.release_id=d.release_id)`
@@ -29,16 +30,18 @@ const missingArtistEdition = `
 		WHERE link.local_release_id=d.release_id AND link.provider_id=p.id)`
 
 const publishedArtistTargetsSQL = `SELECT DISTINCT d.release_id,b.binding_provider_key AS artist_mbid,p.id AS provider_id` +
-	publishedArtistFrom + ` AND chosen.code='local' AND p.code='musicbrainz'
+	publishedArtistFrom + ` AND p.code='musicbrainz'
 	AND b.binding_provider_key ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`
 
-const publishedLocalArtistsFrom = publishedArtistFrom + ` AND chosen.code='musicbrainz' AND p.code='local'`
+const publishedLocalArtistsFrom = publishedArtistFrom + ` AND p.code='local'`
 
 const publishedLocalTargetsSQL = `SELECT DISTINCT d.release_id,c.release_id AS edition_id` + publishedLocalArtistsFrom + `
 	AND EXISTS (SELECT FROM provider_release_artist_credit credit WHERE credit.release_id=c.release_id
 		AND credit.provider_id=p.id AND credit.present AND credit.artist_id=b.provider_artist_id)
 	AND NOT EXISTS (SELECT FROM provider_local_release owner
-		WHERE owner.provider_id=p.id AND owner.provider_release_id=c.release_id)`
+		WHERE owner.provider_id=p.id AND owner.provider_release_id=c.release_id)
+	AND NOT EXISTS (SELECT FROM metadata_edition e WHERE e.provider_id=p.id
+		AND e.provider_release_id=c.release_id AND e.release_id<>d.release_id)`
 
 const firstPublishedAtSQL = `SELECT min(t.validated_at) FROM release_track r
 	JOIN track_publication t ON t.position_id=r.id
@@ -134,8 +137,9 @@ func readPublishedLocalBatch(ctx context.Context, tx bun.Tx, args PublishedSearc
 		(SELECT COALESCE(jsonb_agg(jsonb_build_array(id,local_artist_id,created_at) ORDER BY id,local_artist_id),'[]') FROM artists)::text AS bindings,
 		to_jsonb(ARRAY(SELECT release_id FROM candidates c WHERE NOT EXISTS (
 			SELECT FROM provider_local_release b WHERE b.provider_id=? AND b.provider_release_id=c.release_id
+			UNION ALL SELECT FROM metadata_edition e WHERE e.provider_release_id=c.release_id AND e.release_id<>?
 		) ORDER BY release_id)) AS ids FROM work`, localProviderID, args.ReleaseID, args.DeliveryID, now, args.ReleaseID,
-		localProviderID, localProviderID, localProviderID).Scan(ctx, &batch)
+		localProviderID, localProviderID, localProviderID, args.ReleaseID).Scan(ctx, &batch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return batch, ErrIncomingMatchConflict
 	}

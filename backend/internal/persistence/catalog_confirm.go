@@ -139,34 +139,40 @@ func (repository *SetupManagerRepository) ConfirmCatalogPriorities(ctx context.C
 }
 
 func lockCatalogPriorityAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, sourceID uuid.UUID) error {
+	return lockCatalogAlbums(ctx, tx, ids, sourceID, true)
+}
+
+func lockCatalogAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, sourceID uuid.UUID, requireEdition bool, extraEditions ...uuid.UUID) error {
 	// Match album replacement's global binding order before taking any CURRENT
 	// lock. Preview albums are already ordered by release ID.
-	var editions []uuid.UUID
-	if err := tx.NewRaw(`SELECT provider_release_id FROM provider_local_release
-		WHERE local_release_id IN (?) ORDER BY provider_release_id,provider_id FOR UPDATE`, bun.List(ids)).Scan(ctx, &editions); err != nil {
+	query := `SELECT provider_release_id FROM provider_local_release
+		WHERE local_release_id IN (?) OR provider_release_id=ANY(ARRAY[?]::uuid[])
+		ORDER BY provider_release_id,provider_id FOR UPDATE`
+	if len(extraEditions) != 0 {
+		query += " NOWAIT"
+	}
+	if _, err := tx.ExecContext(ctx, query, bun.List(ids), bun.List(extraEditions)); err != nil {
 		return err
 	}
-	if len(editions) == 0 {
+	if err := lockMatchingAlbumRowsWithWait(ctx, tx, ids, " NOWAIT", ErrPublicationAdmissionConflict); err != nil {
+		return err
+	}
+	if err := lockAlbumSelection(ctx, tx, ids, extraEditions...); err != nil {
+		return err
+	}
+	var editions []uuid.UUID
+	if err := tx.NewRaw(`SELECT provider_release_id FROM provider_local_release WHERE local_release_id IN (?)
+		UNION SELECT provider_release_id FROM metadata_edition WHERE release_id IN (?) ORDER BY provider_release_id`,
+		bun.List(ids), bun.List(ids)).Scan(ctx, &editions); err != nil {
+		return err
+	}
+	if len(editions) == 0 && requireEdition {
 		return ErrPublicationAdmissionConflict
 	}
-	if err := lockMatchingAlbumRows(ctx, tx, ids); err != nil {
-		return err
-	}
-	// The preview excludes manual choices but preserves individual position pins.
-	if err := lockMatchingAlbumAuthority(ctx, tx, ids); err != nil {
-		return err
-	}
-	for _, query := range []string{
-		`SELECT provider_track_id FROM provider_local_track WHERE binding_release_id IN (?) ORDER BY provider_track_id FOR SHARE NOWAIT`,
-		`SELECT id FROM provider_release WHERE id IN (?) ORDER BY id FOR UPDATE NOWAIT`,
-	} {
-		if _, err := tx.ExecContext(ctx, query, bun.List(editions)); err != nil {
+	if len(editions) != 0 {
+		if err := lockCatalogEditionRows(ctx, tx, editions, sourceID); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT track_id FROM provider_source_release_track
-		WHERE provider_source_id=? AND release_id IN (?) ORDER BY track_id FOR SHARE NOWAIT`, sourceID, bun.List(editions)); err != nil {
-		return err
 	}
 	// A binding inserted after the child-row scan could otherwise appear in
 	// the projection and disappear before commit. Guard its immediate FK.
@@ -180,8 +186,10 @@ func lockCatalogPriorityAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, 
 		ORDER BY m.provider_recording_id FOR SHARE NOWAIT`, bun.List(ids)); err != nil {
 		return err
 	}
-	if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, editions, false); err != nil {
-		return err
+	if len(editions) != 0 {
+		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, editions, false); err != nil {
+			return err
+		}
 	}
 	// Reconciliation writers take the request before touching dirty scopes.
 	_, err := tx.ExecContext(ctx, `SELECT q.position_id FROM publication_reconciliation_request q
@@ -190,22 +198,75 @@ func lockCatalogPriorityAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, 
 	return err
 }
 
+func lockCatalogEditionRows(ctx context.Context, tx bun.Tx, editions []uuid.UUID, sourceID uuid.UUID) error {
+	for _, query := range []string{
+		`SELECT id FROM provider_release WHERE id IN (?) ORDER BY id FOR UPDATE NOWAIT`,
+		`SELECT provider_track_id FROM provider_local_track WHERE binding_release_id IN (?) ORDER BY provider_track_id FOR SHARE NOWAIT`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(editions)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT release_id FROM provider_source_release_artist_credit
+		WHERE provider_source_id=? AND release_id IN (?) ORDER BY release_id,position FOR SHARE NOWAIT`,
+		sourceID, bun.List(editions)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT track_id FROM provider_source_release_track
+		WHERE provider_source_id=? AND release_id IN (?) ORDER BY track_id FOR SHARE NOWAIT`, sourceID, bun.List(editions)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func lockAlbumSelection(ctx context.Context, tx bun.Tx, ids []uuid.UUID, extraEditions ...uuid.UUID) error {
+	if err := lockMatchingAlbumAuthority(ctx, tx, ids, extraEditions...); err != nil {
+		return err
+	}
+	for _, query := range []string{
+		`SELECT t.provider_track_id FROM provider_local_track t JOIN release_track r ON r.track_id=t.local_track_id
+			WHERE r.release_id IN (?) ORDER BY t.provider_track_id FOR SHARE OF t NOWAIT`,
+		`SELECT t.position_id FROM track_publication_attempt t JOIN release_track r ON r.id=t.position_id
+			WHERE r.release_id IN (?) ORDER BY t.position_id FOR SHARE OF t NOWAIT`,
+		`SELECT i.position_id FROM publication_prepared_install_permit i JOIN release_track r ON r.id=i.position_id
+			WHERE r.release_id IN (?) ORDER BY i.position_id FOR SHARE OF i NOWAIT`,
+		`SELECT decision_id FROM metadata_edition_track WHERE release_id IN (?) ORDER BY decision_id,position_id FOR UPDATE`,
+		`SELECT f.position_id FROM metadata_edition_fresh f JOIN release_track r ON r.id=f.position_id
+			WHERE r.release_id IN (?) ORDER BY f.position_id FOR UPDATE OF f NOWAIT`,
+		`SELECT g.position_id FROM metadata_source_guard g JOIN release_track r ON r.id=g.position_id
+			WHERE r.release_id IN (?) ORDER BY g.position_id FOR UPDATE OF g NOWAIT`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(ids)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func applyCatalogPriority(ctx context.Context, tx bun.Tx, album CatalogPriorityAlbum, source catalogdb.Source, plan catalogSelectionPlan) error {
-	result, err := tx.ExecContext(ctx, `UPDATE metadata_edition e SET provider_id=b.provider_id,
-		provider_release_id=b.provider_release_id FROM provider_local_release b
+	_, err := writeMetadataEdition(ctx, tx, `UPDATE metadata_edition e SET provider_id=b.provider_id,
+		provider_release_id=b.provider_release_id,decision_id=gen_random_uuid() FROM provider_local_release b
 		WHERE e.release_id=? AND e.position_id IS NULL AND e.admitted AND NOT e.pinned
 		AND e.provider_release_id=? AND b.local_release_id=e.release_id AND b.provider_release_id=?`,
 		album.ReleaseID, album.Current.ProviderReleaseID, album.Proposed.ProviderReleaseID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrPublicationAdmissionConflict
+	}
 	if err != nil {
 		return err
 	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return ErrPublicationAdmissionConflict
-	}
 	if plan == nil {
-		return reconcileAlbumSelection(ctx, tx, album.ReleaseID, album.Current.Code, true, source, nil)
+		return reconcileAlbumSelection(ctx, tx, album.ReleaseID, albumPolicySwitch, source, nil)
 	}
 	for _, step := range plan {
+		actual, err := readMetadataEdition(ctx, tx, album.ReleaseID, step.position)
+		if err != nil {
+			return err
+		}
+		if actual.Pinned || actual.ProviderID != step.choice.ProviderID || actual.ProviderReleaseID != step.choice.ProviderReleaseID ||
+			actual.ProviderTrackID != step.choice.ProviderTrackID {
+			return ErrPublicationAdmissionConflict
+		}
 		if err := step.apply(ctx, tx); err != nil {
 			return err
 		}

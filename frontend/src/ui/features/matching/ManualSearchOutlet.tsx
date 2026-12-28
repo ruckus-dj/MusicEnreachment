@@ -32,7 +32,10 @@ type SearchPresentation = Pick<
 type SearchSuggestion = { suggestedQuery?: string };
 
 type MatchingSearchController = {
-  searchData: Pick<MatchingWorkspaceData, "initialSearchLimit" | "search">;
+  searchData: Pick<
+    MatchingWorkspaceData,
+    "initialSearchLimit" | "search" | "catalogs"
+  >;
   selectedItem: ManualSearchSelection | null;
   onSelect: (selection: ManualSearchSelection) => boolean;
 };
@@ -81,6 +84,7 @@ export function ManualSearchOutlet({
   if ("searchData" in source)
     return (
       <MatchingSearchContent
+        key={JSON.stringify(source.searchData.catalogs)}
         {...source}
         {...presentation}
         suggestedQuery={suggestedQuery}

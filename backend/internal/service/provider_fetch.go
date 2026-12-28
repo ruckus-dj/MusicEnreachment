@@ -118,8 +118,12 @@ type providerFetchIntent struct {
 	// InitialAcquisition requires a canonical direct release card, not merely
 	// a successful legacy raw cache response.
 	InitialAcquisition bool `json:"initial_acquisition,omitempty"`
-	// RematchCandidate requires a fresh, canonical direct release observation.
+	// RematchCandidate requires a fresh direct release or artist observation.
 	RematchCandidate bool `json:"rematch_candidate,omitempty"`
+	// Published catalog lookup has no incumbent MBID or rematch authority.
+	CatalogMatchReleaseID *uuid.UUID                             `json:"catalog_match_release_id,omitempty"`
+	CatalogMatchRefresh   *persistence.CatalogMatchRefreshIntent `json:"catalog_match_refresh,omitempty"`
+	RecordingIdentity     *persistence.RecordingIdentityIntent   `json:"recording_identity,omitempty"`
 }
 
 func NewProviderFetchService(registry *settings.Registry, factory *ProviderFactory, cache *persistence.ProviderCacheRepository) *ProviderFetchService {
@@ -303,10 +307,10 @@ func (service *ProviderFetchService) startRematchCandidate(ctx context.Context, 
 	return starter.StartOrReuseActiveProviderOperation(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID})
 }
 
-// StartMusicBrainzEntityRematchCandidate acquires an exact artist or recording
+// StartMusicBrainzEntityRematchCandidate acquires an exact artist
 // after the repository reauthorizes the unresolved local binding.
 func (service *ProviderFetchService) StartMusicBrainzEntityRematchCandidate(ctx context.Context, kind string, localID, oldMBID, targetMBID uuid.UUID) (*persistence.Operation, error) {
-	if (kind != "artist" && kind != "recording") || localID == uuid.Nil || oldMBID == uuid.Nil || targetMBID == uuid.Nil || oldMBID == targetMBID {
+	if !validMusicBrainzEntityRematch(kind, localID, oldMBID, targetMBID) {
 		return nil, errors.New("invalid MusicBrainz entity rematch selection")
 	}
 	starter, ok := service.operations.(activeProviderOperationStarter)
@@ -323,6 +327,32 @@ func (service *ProviderFetchService) StartMusicBrainzEntityRematchCandidate(ctx 
 	}
 	operation.EntityRematchAdmission = &persistence.LibraryMusicBrainzEntityRematchAdmission{Kind: kind, LocalID: localID, OldMBID: oldMBID}
 	return starter.StartOrReuseActiveProviderOperation(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID})
+}
+
+// StartRecordingIdentityLookup only acquires evidence. A subsequent preview
+// must read the stored card independently of the operation's terminal state.
+func (service *ProviderFetchService) StartRecordingIdentityLookup(ctx context.Context, i persistence.RecordingIdentityIntent) (*persistence.Operation, error) {
+	if i.Provider != "musicbrainz" || i.ReleaseID == uuid.Nil || i.RecordingID == uuid.Nil ||
+		i.CurrentID == uuid.Nil || i.TargetID == uuid.Nil || i.CurrentID == i.TargetID {
+		return nil, persistence.ErrRecordingIdentityInvalid
+	}
+	starter, ok := service.operations.(activeProviderOperationStarter)
+	if !ok || service.river == nil {
+		return nil, errors.New("durable provider operations are unavailable")
+	}
+	op, err := service.PrepareOperation(ctx, "recording_lookup", i.TargetID.String(), 0, 0, false)
+	if err != nil {
+		return nil, err
+	}
+	op.InputSnapshot, err = json.Marshal(providerFetchIntent{SchemaVersion: 1, MBID: i.TargetID.String(), RecordingIdentity: &i})
+	if err != nil {
+		return nil, err
+	}
+	result, err := starter.StartOrReuseActiveProviderOperation(ctx, op, service.river, ProviderFetchOperationArgs{OperationID: op.ID})
+	if deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)) {
+		return nil, persistence.ErrRecordingIdentityStale
+	}
+	return result, err
 }
 
 // StartMusicBrainzReleaseRefresh admits a release lookup using the MBID resolved
@@ -354,31 +384,29 @@ func (service *ProviderFetchService) StartMusicBrainzReleaseRefresh(ctx context.
 	if err != nil {
 		return nil, err
 	}
-	result, err := starter.AdmitMusicBrainzTTL(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID}, time.Duration(hours)*time.Hour, service.now().UTC(), 1)
-	if err != nil {
-		return nil, err
-	}
-	switch result.Status {
-	case persistence.MusicBrainzTTLAdmitted, persistence.MusicBrainzTTLReused:
-		return result.Operation, nil
-	case persistence.MusicBrainzTTLFresh:
-		return nil, ErrMusicBrainzMetadataFresh
-	case persistence.MusicBrainzTTLCooling:
-		return nil, ErrMusicBrainzMetadataCooling
-	case persistence.MusicBrainzTTLMissing:
-		// Initial acquisition is not a periodic refresh.
-		intent.TTLRefresh = false
-		intent.InitialAcquisition = true
-		operation.InputSnapshot, err = json.Marshal(intent)
+	for {
+		result, err := starter.AdmitMusicBrainzTTL(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID}, time.Duration(hours)*time.Hour, service.now().UTC(), 1)
 		if err != nil {
 			return nil, err
 		}
-		if err := service.operations.CreateOperationAndEnqueue(ctx, operation, service.river, ProviderFetchOperationArgs{OperationID: operation.ID}, nil); err != nil {
-			return nil, err
+		switch result.Status {
+		case persistence.MusicBrainzTTLAdmitted, persistence.MusicBrainzTTLReused:
+			return result.Operation, nil
+		case persistence.MusicBrainzTTLFresh:
+			return nil, ErrMusicBrainzMetadataFresh
+		case persistence.MusicBrainzTTLCooling:
+			return nil, ErrMusicBrainzMetadataCooling
+		case persistence.MusicBrainzTTLDeferred:
+			// Wait outside the transaction. Recheck binding, configuration,
+			// freshness and cooldown before admitting independent work.
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+		default:
+			return nil, errors.New("invalid MusicBrainz TTL admission result")
 		}
-		return operation, nil
-	default:
-		return nil, errors.New("invalid MusicBrainz TTL admission result")
 	}
 }
 
@@ -424,6 +452,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	if operation.MandatoryArtistSearch {
 		return service.executeMandatoryArtistSearch(ctx, operations, operation, jobID, riverAttempt)
 	}
+	if operation.State == "running" && savedCatalogMatchResponse(operation) {
+		return operations.SucceedForProviderDelivery(ctx, operation, operation.ProviderExecutionEpoch, "provider_response_saved")
+	}
 	compoundDiscography := isCompoundDiscographyOperation(operation)
 	boundedLookup := isDirectMusicBrainzLookupKind(operation.Kind) && riverAttempt > 0 && riverMaxAttempts > 0
 	if operation.Kind != acoustIDLookupOperationKind && operation.ProviderSourceID != nil && operation.ProviderConfigurationIdentity != nil &&
@@ -447,6 +478,23 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		return err
 	}
 	if !claimed {
+		// The response may have committed between GetOperation and the
+		// conditional claim. Finish only the delivery that owns that ACK.
+		if catalogMatchDelivery(operation) {
+			current, err := service.operations.GetOperation(ctx, id)
+			if err != nil {
+				return err
+			}
+			if current.RiverJobID != nil && *current.RiverJobID == jobID && current.Attempt == operation.Attempt &&
+				savedCatalogMatchResponse(current) {
+				switch current.State {
+				case "succeeded", "failed":
+					return nil
+				case "running":
+					return operations.SucceedForProviderDelivery(ctx, current, current.ProviderExecutionEpoch, "provider_response_saved")
+				}
+			}
+		}
 		return fmt.Errorf("provider operation delivery is already claimed")
 	}
 	delivery := provideractivity.Delivery{OperationID: operation.ID, RiverJobID: jobID, Attempt: riverAttempt, ExecutionEpoch: epoch}
@@ -469,9 +517,26 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		return service.failProviderOperation(ctx, operations, operation, epoch, fmt.Errorf("provider operation intent has trailing data"))
 	}
 	rematchKind := strings.TrimSuffix(strings.TrimPrefix(operation.Kind, "provider_"), "_lookup")
-	if intent.RematchCandidate && (intent.TTLRefresh || intent.InitialAcquisition || intent.Discography ||
-		intent.Query != "" || intent.Offset != 0 || intent.Limit != 0 || operation.ProviderExplicitRefresh ||
-		(rematchKind != "release" && rematchKind != "artist" && rematchKind != "recording") ||
+	if id := intent.CatalogMatchReleaseID; id != nil && (*id == uuid.Nil || intent.RematchCandidate || operation.Kind != "provider_release_lookup") {
+		return service.failProviderOperation(ctx, operations, operation, epoch, errors.New("invalid catalog match lookup"))
+	}
+	refresh := intent.CatalogMatchRefresh
+	if refresh != nil && (operation.Kind != "provider_release_lookup" || intent.RematchCandidate ||
+		(refresh.Authority != "standard" && refresh.Authority != "accepted") ||
+		!operation.ProviderExplicitRefresh || intent.TTLRefresh || intent.InitialAcquisition ||
+		*operation.ProviderCacheKey != "release-lookup:"+intent.MBID ||
+		intent.CatalogMatchReleaseID != nil || operation.ID != catalogRefreshOperationID(refresh.RequestID)) {
+		return service.failProviderOperation(ctx, operations, operation, epoch, persistence.ErrCatalogMatchStale)
+	}
+	recording := intent.RecordingIdentity
+	if recording != nil && (operation.Kind != "provider_recording_lookup" || intent.RematchCandidate ||
+		intent.MBID != recording.TargetID.String() || recording.Provider != "musicbrainz") {
+		return service.failProviderOperation(ctx, operations, operation, epoch, persistence.ErrRecordingIdentityInvalid)
+	}
+	requireFreshCard := intent.RematchCandidate || intent.CatalogMatchReleaseID != nil || refresh != nil || recording != nil
+	if requireFreshCard && (intent.TTLRefresh || intent.InitialAcquisition || intent.Discography ||
+		intent.Query != "" || intent.Offset != 0 || intent.Limit != 0 || operation.ProviderExplicitRefresh != (refresh != nil) ||
+		(rematchKind != "release" && rematchKind != "artist" && recording == nil) ||
 		operation.Kind != "provider_"+rematchKind+"_lookup" || !validProviderMBID(intent.MBID) ||
 		*operation.ProviderCacheKey != mbcatalog.LookupKey(rematchKind, intent.MBID)) {
 		return service.failProviderOperation(ctx, operations, operation, epoch, errors.New("invalid rematch candidate intent"))
@@ -519,7 +584,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	artistDelivery := persistence.ProviderDeliveryFence{
 		OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
 	}
-	if artistResponseKind && !intent.InitialAcquisition && !intent.RematchCandidate {
+	if artistResponseKind && !intent.InitialAcquisition && !requireFreshCard {
 		replayed, err := service.cache.ReplayMatchingArtistResponse(ctx, artistDelivery)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -530,7 +595,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	}
 	var fallbackReleaseLookup bool
 	if operation.Kind == "provider_release_search" || operation.Kind == "provider_recording_search" ||
-		operation.Kind == "provider_release_lookup" {
+		operation.Kind == "provider_release_lookup" && refresh == nil {
 		receipt, direct, err := service.cache.ReplayAutomaticFallbackSearchReceipt(ctx, artistDelivery)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -553,7 +618,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return err
 		}
 	}
-	if operation.Kind == "provider_release_lookup" && !intent.InitialAcquisition && !intent.RematchCandidate {
+	if operation.Kind == "provider_release_lookup" && !intent.InitialAcquisition && !requireFreshCard {
 		captured, err := service.cache.ReplayManualLookupCapture(ctx, artistDelivery)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
@@ -573,7 +638,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return succeed("provider_result_reused")
 		}
 	}
-	if !fallbackReleaseLookup && !intent.TTLRefresh && !intent.InitialAcquisition && !intent.RematchCandidate &&
+	if !fallbackReleaseLookup && !intent.TTLRefresh && !intent.InitialAcquisition && !requireFreshCard &&
 		!mbcatalog.IsDiscoveryKey(*operation.ProviderCacheKey) {
 		response, err := service.cache.GetCurrentCachedResponse(ctx, *operation.ProviderSourceID, *operation.ProviderCacheKey, *operation.ProviderConfigurationIdentity)
 		if err != nil {
@@ -640,6 +705,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
 		if delay := service.fetchGate.cooldownRemaining(fetchKey); delay > 0 {
+			if refresh != nil {
+				return service.failProviderOperation(ctx, operations, operation, epoch, ErrMusicBrainzMetadataCooling)
+			}
 			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay, nil)
 		}
 	}
@@ -648,7 +716,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	if err != nil {
 		return service.failProviderOperation(ctx, operations, operation, epoch, err)
 	}
-	if intent.TTLRefresh || intent.InitialAcquisition || intent.RematchCandidate {
+	if intent.TTLRefresh || intent.InitialAcquisition || requireFreshCard {
 		kind := strings.TrimPrefix(operation.Kind, "provider_")
 		kind = strings.TrimSuffix(kind, "_lookup")
 		if (kind != "artist" && kind != "release" && kind != "recording") ||
@@ -660,12 +728,20 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			mode := persistence.MusicBrainzReserveTTL
 			if intent.InitialAcquisition {
 				mode = persistence.MusicBrainzReserveInitialRelease
+			} else if intent.CatalogMatchReleaseID != nil {
+				mode = persistence.MusicBrainzReserveCatalogMatch
 			} else if intent.RematchCandidate {
 				mode = persistence.MusicBrainzReserveRematchCandidate
 			}
 			var fresh bool
 			var err error
-			ticket, fresh, err = service.cache.ReserveMusicBrainzCardIfNeeded(ctx, source.ID, config.Identity, kind, intent.MBID, mode)
+			if recording != nil {
+				ticket, fresh, err = service.cache.ReserveRecordingIdentityLookup(ctx, source.ID, config.Identity, *recording, artistDelivery)
+			} else if refresh != nil {
+				ticket, fresh, err = service.cache.ReserveCatalogMatchRefresh(ctx, source.ID, config.Identity, intent.MBID, artistDelivery, *refresh)
+			} else {
+				ticket, fresh, err = service.cache.ReserveMusicBrainzCardIfNeeded(ctx, source.ID, config.Identity, kind, intent.MBID, mode)
+			}
 			if err != nil {
 				return err
 			}
@@ -675,7 +751,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return nil
 		})
 	}
-	if !intent.TTLRefresh && !intent.InitialAcquisition && !intent.RematchCandidate && !mbcatalog.IsDiscoveryKey(ticket.CacheKey) {
+	if !intent.TTLRefresh && !intent.InitialAcquisition && !requireFreshCard && !mbcatalog.IsDiscoveryKey(ticket.CacheKey) {
 		if boundedLookup {
 			ctx = musicbrainz.WithPreWireCheck(ctx, func(ctx context.Context) error {
 				provideractivity.MarkStage(ctx, provideractivity.StageReadingCache)
@@ -694,6 +770,9 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	var revision string
 	var graph persistence.ProviderGraph
 	requestCtx := ctx
+	if refresh != nil {
+		requestCtx = musicbrainz.WithDurableLookupRetries(ctx)
+	}
 	if boundedLookup {
 		var cancel context.CancelFunc
 		requestCtx, cancel = context.WithDeadlineCause(musicbrainz.WithDurableLookupRetries(ctx), lookupDeadline, errMusicBrainzLookupDeadline)
@@ -795,6 +874,11 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		return succeed("provider_fallback_release_not_found")
 	}
 	if err != nil && !mbcatalog.IsDiscoveryKey(ticket.CacheKey) {
+		// A candidate redirect must never become input to automatic merge.
+		var replacement *musicbrainz.EntityReplacementError
+		if recording != nil && errors.As(err, &replacement) {
+			return service.failProviderOperation(ctx, operations, operation, epoch, err)
+		}
 		if handled, issueErr := service.failMusicBrainzLookupIssue(ctx, operations, operation, epoch, ticket, err); handled {
 			return issueErr
 		}
@@ -803,16 +887,17 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		if errors.Is(context.Cause(requestCtx), errMusicBrainzLookupDeadline) {
 			return service.failProviderOperation(ctx, operations, operation, epoch, errMusicBrainzLookupDeadline)
 		}
-		if delay := lookupDeferral(err); delay > 0 && ctx.Err() == nil {
+		if delay := lookupDeferral(err); refresh == nil && delay > 0 && ctx.Err() == nil {
 			return service.snoozeMusicBrainzLookup(ctx, operations, operation, artistDelivery, lookupDeadline, delay, err)
 		}
 	}
-	if !intent.TTLRefresh && ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !mbcatalog.IsDiscoveryKey(fetchKey.cacheKey) {
+	if !intent.TTLRefresh && (refresh == nil || refresh.Authority != "standard") &&
+		ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !mbcatalog.IsDiscoveryKey(fetchKey.cacheKey) {
 		service.fetchGate.pause(fetchKey)
 	}
 	retryReason := musicbrainz.UnavailableReason(err)
 	// Only direct lookups have fenced recovery when River discards a delivery.
-	if ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(persistence.MusicBrainzLookupAttemptLimit, riverMaxAttempts) {
+	if refresh == nil && ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(persistence.MusicBrainzLookupAttemptLimit, riverMaxAttempts) {
 		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
 			return err
 		}
@@ -830,6 +915,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		provideractivity.MarkStage(ctx, provideractivity.StageSavingResult)
 		response := persistence.ProviderSuccessfulResponse{
 			Ticket: ticket, FetchedAt: service.now().UTC(), Revision: revision, Payload: payload, Graph: graph,
+			CatalogMatchLookup:          intent.CatalogMatchReleaseID != nil,
 			Delivery:                    &persistence.ProviderDeliveryFence{OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch},
 			ReleaseURLRelationsIncluded: operation.Kind == "provider_release_lookup",
 		}
@@ -840,6 +926,12 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			err = service.cache.ApplySuccessfulDiscovery(ctx, response)
 		default:
 			err = service.cache.ApplySuccessfulResponse(ctx, response)
+		}
+		if response.CatalogMatchLookup && errors.Is(err, persistence.ErrCatalogMatchRefreshRequired) {
+			return service.finishCatalogMatchRefreshRequired(ctx, operations, operation, epoch)
+		}
+		if recording != nil && errors.Is(err, persistence.ErrCatalogMatchRefreshRequired) {
+			return service.failProviderOperation(ctx, operations, operation, epoch, persistence.ErrRecordingIdentityBlocked)
 		}
 		if err != nil {
 			err = fmt.Errorf("%w: %w", errProviderResultSave, err)
@@ -852,6 +944,12 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 }
 
 func (service *ProviderFetchService) failProviderOperation(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, cause error) error {
+	if operation.ProviderExplicitRefresh && (errors.Is(cause, persistence.ErrCatalogDisabled) || errors.Is(cause, errProviderConfigurationChanged)) {
+		var intent providerFetchIntent
+		if json.Unmarshal(operation.InputSnapshot, &intent) == nil && intent.CatalogMatchRefresh != nil {
+			cause = persistence.ErrCatalogMatchStale
+		}
+	}
 	if errors.Is(cause, persistence.ErrCatalogDisabled) && !operation.MandatoryArtistSearch {
 		fence := persistence.ProviderDeliveryFence{
 			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
@@ -868,7 +966,18 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		hasStage = activeStage != ""
 	}
 	code, status, safe := musicbrainz.FailureDiagnostic(cause)
+	var replacement *musicbrainz.EntityReplacementError
 	switch reason := musicbrainz.UnavailableReason(cause); {
+	case operation.Kind == "provider_recording_lookup" && errors.As(cause, &replacement):
+		stage, code = "provider_entity_replaced", "provider_result_replaced"
+		safe = "MusicBrainz redirected the selected recording. No replacement was applied."
+	case errors.Is(cause, persistence.ErrRecordingIdentityBlocked), errors.Is(cause, persistence.ErrRecordingIdentityStale):
+		code, safe = "inputs_changed", "The recording selection could not be verified. Request a new preview."
+	case errors.Is(cause, persistence.ErrMusicBrainzTTLCooling):
+		code, safe = "provider_cooldown", "MusicBrainz lookup is cooling down. Try again later."
+	case errors.Is(cause, persistence.ErrCatalogMatchStale):
+		stage, code = "catalog_match_stale", "provider_configuration_changed"
+		safe = "The accepted edition or MusicBrainz refresh authorization changed. Request a new preview."
 	case reason != "" && ctx.Err() == nil:
 		stage = persistence.MusicBrainzUnavailableStage
 		if code == "" {

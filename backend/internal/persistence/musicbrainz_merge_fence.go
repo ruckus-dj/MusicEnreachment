@@ -42,6 +42,14 @@ func (scope musicBrainzMergeCompatibilityScope) advance(ctx context.Context, tx 
 func observeMusicBrainzMergeCompatibilityScope(
 	ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext,
 ) (musicBrainzMergeCompatibilityScope, error) {
+	return observeCatalogCompatibilityScope(ctx, tx, merge, false)
+}
+
+// A manual recording move also needs Local tracks referencing an MB
+// recording and the other catalog's bindings on the same local tracks.
+func observeCatalogCompatibilityScope(
+	ctx context.Context, tx bun.Tx, merge musicBrainzMergeContext, allCatalogs bool,
+) (musicBrainzMergeCompatibilityScope, error) {
 	var scope musicBrainzMergeCompatibilityScope
 	if merge.Kind == "artist" {
 		return scope, nil
@@ -66,7 +74,7 @@ func observeMusicBrainzMergeCompatibilityScope(
 			SELECT provider_key FROM captured
 			UNION
 			SELECT a.old_mbid::text FROM musicbrainz_accepted_alias a JOIN input i USING (provider_id)
-			WHERE a.entity_kind=i.kind AND a.target_mbid IN (SELECT provider_key::uuid FROM captured)
+			WHERE a.entity_kind=i.kind AND a.target_mbid::text IN (SELECT provider_key FROM captured)
 		), local_bindings AS (
 			SELECT r.provider_key, r.id AS entity_id, b.local_release_id AS owner_id
 			FROM input i JOIN provider_release r ON i.kind='release' AND r.provider_id=i.provider_id
@@ -81,29 +89,35 @@ func observeMusicBrainzMergeCompatibilityScope(
 			SELECT kind, provider_id, entity_id, owner_id FROM local_bindings CROSS JOIN input
 		), owners AS (
 			SELECT DISTINCT owner_id FROM roots WHERE owner_id IS NOT NULL
+			UNION
+			SELECT d.release_id FROM roots r JOIN metadata_edition d USING (provider_id)
+			WHERE r.kind='release' AND d.provider_release_id=r.entity_id
 		), registry_tracks AS (
 			SELECT t.id FROM roots r JOIN provider_release_track t USING (provider_id)
 			WHERE r.kind='release' AND t.release_id=r.entity_id
 			UNION
-			SELECT t.id FROM roots r JOIN provider_release_track t USING (provider_id)
-			WHERE r.kind='recording' AND t.recording_id=r.entity_id
+			SELECT t.id FROM roots r JOIN provider_release_track t ON t.recording_id=r.entity_id
+			WHERE r.kind='recording' AND (? OR t.provider_id=r.provider_id)
 			UNION
 			SELECT t.track_id FROM roots r JOIN provider_source_release_track t USING (provider_id)
 			WHERE r.kind='release' AND t.release_id=r.entity_id
 			UNION
-			SELECT t.track_id FROM roots r JOIN provider_source_release_track t USING (provider_id)
-			WHERE r.kind='recording' AND t.recording_id=r.entity_id
+			SELECT t.track_id FROM roots r JOIN provider_source_release_track t ON t.recording_id=r.entity_id
+			WHERE r.kind='recording' AND (? OR t.provider_id=r.provider_id)
 		), tracks AS (
-			SELECT b.local_track_id AS id FROM provider_local_track b JOIN input i USING (provider_id)
+			SELECT b.local_track_id AS id FROM provider_local_track b JOIN input i ON (? OR b.provider_id=i.provider_id)
 			WHERE b.provider_track_id IN (SELECT id FROM registry_tracks)
 			UNION
-			SELECT p.track_id FROM roots r JOIN release_track p ON p.release_id=r.owner_id WHERE r.kind='release'
+			SELECT p.track_id FROM metadata_edition_track m JOIN release_track p ON p.id=m.position_id
+			WHERE m.provider_track_id IN (SELECT id FROM registry_tracks)
+			UNION
+			SELECT p.track_id FROM owners o JOIN release_track p ON p.release_id=o.owner_id WHERE (SELECT kind FROM input)='release'
 			UNION
 			SELECT p.track_id FROM roots r JOIN release_track p ON p.recording_id=r.owner_id WHERE r.kind='recording'
 		), affected_tracks AS (
 			SELECT id FROM registry_tracks
 			UNION
-			SELECT b.provider_track_id FROM provider_local_track b JOIN input i USING (provider_id)
+			SELECT b.provider_track_id FROM provider_local_track b JOIN input i ON (? OR b.provider_id=i.provider_id)
 			WHERE b.local_track_id IN (SELECT id FROM tracks)
 		), catalog_keys(scope, owner_id) AS (
 			SELECT 'provider_' || kind, entity_id FROM roots
@@ -138,7 +152,8 @@ func observeMusicBrainzMergeCompatibilityScope(
 		ORDER BY scope, owner_id`,
 		merge.Kind, merge.ProviderID,
 		merge.OldMBID, merge.OldProviderEntityID, merge.OldOwnerID,
-		merge.TargetMBID, merge.TargetProviderEntityID, merge.TargetOwnerID, uuid.Nil, uuid.Nil).Scan(ctx, &rows); err != nil {
+		merge.TargetMBID, merge.TargetProviderEntityID, merge.TargetOwnerID,
+		allCatalogs, allCatalogs, allCatalogs, allCatalogs, uuid.Nil, uuid.Nil).Scan(ctx, &rows); err != nil {
 		return scope, fmt.Errorf("observe MusicBrainz compatibility revisions: %w", err)
 	}
 	for _, row := range rows {

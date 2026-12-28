@@ -264,6 +264,7 @@ func readManualEditionActiveLookups(ctx context.Context, tx bun.Tx, source Provi
 		WHERE op.kind=? AND op.provider_source_id=? AND op.provider_configuration_identity=?
 			AND op.state IN ('queued','running') AND op.provider_cache_key IN (?)
 			AND op.input_snapshot->>'schema_version'='1'
+			AND op.input_snapshot->'recording_identity' IS NULL
 			AND ('recording-lookup:' || (op.input_snapshot->>'mbid'))=op.provider_cache_key
 			AND job.kind IN ('provider_fetch_v1','operation_v1',?) AND job.queue=?
 			AND job.state IN ('available','pending','scheduled','running','retryable')

@@ -13,7 +13,7 @@ import (
 )
 
 // All observations belong to the same repeatable-read confirmation snapshot.
-// The conditional writes run after the binding, receipt and demand writes.
+// Graph revisions are advanced after the binding, receipt and demand writes.
 type manualRematchProof struct {
 	graph    musicBrainzGraphCapture
 	evidence musicBrainzGraphCapture
@@ -34,6 +34,19 @@ func (proof *manualRematchProof) observe(ctx context.Context, tx bun.Tx, merge m
 }
 
 func (proof *manualRematchProof) confirm(ctx context.Context, tx bun.Tx, tracks []musicBrainzManualReleaseTrackPlan) error {
+	if err := claimManualTrackRevisions(ctx, tx, tracks); err != nil {
+		return err
+	}
+	if err := proof.layout.advance(ctx, tx); err != nil {
+		return err
+	}
+	if err := proof.graph.advance(ctx, tx); err != nil {
+		return err
+	}
+	return proof.evidence.advance(ctx, tx)
+}
+
+func claimManualTrackRevisions(ctx context.Context, tx bun.Tx, tracks []musicBrainzManualReleaseTrackPlan) error {
 	if len(tracks) > 0 {
 		ids := make([]uuid.UUID, len(tracks))
 		versions := make([]int64, len(tracks))
@@ -72,13 +85,7 @@ func (proof *manualRematchProof) confirm(ctx context.Context, tx bun.Tx, tracks 
 			}
 		}
 	}
-	if err := proof.layout.advance(ctx, tx); err != nil {
-		return err
-	}
-	if err := proof.graph.advance(ctx, tx); err != nil {
-		return err
-	}
-	return proof.evidence.advance(ctx, tx)
+	return nil
 }
 
 func validMusicBrainzManualRematch(localID, oldMBID, targetMBID uuid.UUID, freshAfter time.Time) bool {

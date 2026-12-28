@@ -78,8 +78,11 @@ func (c *providerLibraryChanges) notify(ctx context.Context, tx bun.Tx, provider
 		JOIN provider_recording r ON (r.provider_id,r.id)=(b.provider_id,b.provider_recording_id)
 		WHERE r.provider_id=? AND r.provider_key IN (?)
 		UNION
-		SELECT 'release', b.local_release_id FROM provider_local_release b
-		JOIN provider_release r ON (r.provider_id,r.id)=(b.provider_id,b.provider_release_id)
+		SELECT 'release', b.local_release_id FROM (
+			SELECT local_release_id,provider_id,provider_release_id FROM provider_local_release
+			UNION ALL
+			SELECT release_id,provider_id,provider_release_id FROM metadata_edition
+		) b JOIN provider_release r ON (r.provider_id,r.id)=(b.provider_id,b.provider_release_id)
 		WHERE r.provider_id=? AND (r.provider_key IN (?) OR r.id IN (?))`,
 		providerID, bun.List(c.artists), bun.List(c.creditedArtists),
 		providerID, bun.List(c.recordings), providerID, bun.List(c.releases), bun.List(c.releaseEdges))

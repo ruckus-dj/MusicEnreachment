@@ -56,7 +56,8 @@ func promotePublishedCatalog(ctx context.Context, tx bun.Tx, args PublishedSearc
 	// release_track. Their immediate FKs fence new positions and attempts.
 	// An in-flight first publication has no CURRENT row to join against.
 	var eligible, publishing bool
-	if err := tx.NewRaw(`SELECT e.admitted AND NOT (`+activeAlbumReviewSQL+`)
+	if err := tx.NewRaw(`SELECT d.admitted AND (`+acceptedEditionBoundSQL+`)
+		AND NOT `+matchingEditionGuardSQL+` AND NOT (`+activeAlbumReviewSQL+`)
 		AND (SELECT count(*) FROM release_track r JOIN track_publication p ON p.position_id=r.id
 			JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=p.epoch
 			WHERE r.release_id=album.id)=?
@@ -65,8 +66,8 @@ func promotePublishedCatalog(ctx context.Context, tx bun.Tx, args PublishedSearc
 		EXISTS (SELECT FROM track_publication_attempt t JOIN release_track r ON r.id=t.position_id
 			JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
 			WHERE r.release_id=album.id)
-		FROM local_release album JOIN metadata_edition e ON e.release_id=album.id AND e.position_id IS NULL
-		WHERE album.id=? AND e.provider_release_id=?`, len(tracks), id, id, id, current.ProviderReleaseID).
+		FROM local_release album JOIN metadata_edition d ON d.release_id=album.id AND d.position_id IS NULL
+		WHERE album.id=? AND d.provider_release_id=?`, len(tracks), id, id, id, current.ProviderReleaseID).
 		Scan(ctx, &eligible, &publishing); err != nil || !eligible {
 		return err
 	}
@@ -104,7 +105,7 @@ func promotePublishedCatalog(ctx context.Context, tx bun.Tx, args PublishedSearc
 		}
 	}
 	var plan catalogSelectionPlan
-	err = reconcileAlbumSelection(ctx, tx, id, current.Code, true, source, &plan)
+	err = reconcileAlbumSelection(ctx, tx, id, albumPolicySwitch, source, &plan)
 	if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, ErrLocalOutputUnconfirmed) {
 		return recordAlbumReview(ctx, tx, id, "replacement_blocked")
 	}

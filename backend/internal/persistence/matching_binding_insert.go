@@ -52,7 +52,7 @@ func isMusicBrainzBindingKeyConflict(err error) bool {
 		return false
 	}
 	switch pgErr.ConstraintName {
-	case "provider_local_artist_pkey", "provider_local_recording_pkey", "provider_local_release_pkey", "provider_local_track_pkey":
+	case "metadata_edition_owner", "provider_local_artist_pkey", "provider_local_recording_pkey", "provider_local_release_pkey", "provider_local_track_pkey":
 		return true
 	default:
 		return false
@@ -69,7 +69,7 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 	switch kind {
 	case "artist", "recording":
 		providerColumn = "provider_" + kind + "_id"
-		retired = `SELECT 1 FROM musicbrainz_manual_entity_receipt
+		retired = `SELECT 1 FROM ` + manualEntityRetirements + ` receipt
 			WHERE provider_id=? AND entity_kind=? AND old_provider_entity_id=?`
 		retiredArgs = []any{providerID, kind, entityID}
 	case "release", "track":
@@ -110,7 +110,7 @@ func insertMatchingBinding(ctx context.Context, tx bun.Tx, kind string, provider
 	n, err := writeCatalogBinding(ctx, tx, kind, bindingidentity.InsertProvisionedSQL(kind, `
 		SELECT ?::uuid,?::uuid,?::uuid,?,?::text WHERE NOT EXISTS (`+retired+`)
 		`, `ON CONFLICT (provider_id,`+providerColumn+`) DO NOTHING`), args...)
-	if isMusicBrainzEligibilityViolation(err) {
+	if isMusicBrainzEligibilityViolation(err) || isMusicBrainzBindingKeyConflict(err) {
 		return errors.Join(ErrIncomingMatchConflict, err)
 	}
 	if err != nil {

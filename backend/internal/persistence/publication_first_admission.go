@@ -78,7 +78,6 @@ type AutomaticAlbumPositionAdmission struct {
 }
 
 type firstPublicationAdmissionHook struct {
-	metadataReleaseID        uuid.UUID
 	digest                   string
 	prepare                  PrepareFirstPublicationAdmission
 	sourceSelection          *FirstPublicationSourceSelection
@@ -356,7 +355,7 @@ func validateFirstAdmissionGrant(ctx context.Context, tx bun.Tx, request Publica
 
 // Snapshot the catalog without retaining a connection while the native planner
 // runs. The write transaction separately validates the grant, source and slot.
-func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context, request *PublicationAdmission, input PublicationInputs) ([]PublicationNamespaceNode, error) {
+func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context, request *PublicationAdmission, input *PublicationInputs) ([]PublicationNamespaceNode, error) {
 	var prepare PrepareFirstPublicationAdmission
 	if request.firstAdmission != nil {
 		prepare = request.firstAdmission.prepare
@@ -369,7 +368,7 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 	var snapshot *FirstPublicationAdmissionSnapshot
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
 		var err error
-		snapshot, err = readAudioAdmissionSnapshot(ctx, tx, *request, input)
+		snapshot, err = readAudioAdmissionSnapshot(ctx, tx, *request, *input)
 		if err != nil {
 			return err
 		}
@@ -378,9 +377,7 @@ func (repository *SetupManagerRepository) planAudioAdmission(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if request.firstAdmission != nil {
-		request.firstAdmission.metadataReleaseID = snapshot.Context.MetadataReleaseID
-	}
+	input.MetadataSource = snapshot.Context.metadataSource()
 	// Detach every mutable request component before handing it to service code.
 	plannerRequest := *request
 	plannerRequest.planningWitness = ""

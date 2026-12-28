@@ -606,7 +606,7 @@ func retryProviderDBRollback(ctx context.Context, run func() error) error {
 		}
 		err := run()
 		if err == nil || attempt == maxAttempts ||
-			(!errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err) &&
+			(!errors.Is(err, errCatalogRefreshBusy) && !errors.Is(err, errMusicBrainzMergeStale) && !isMatchingWriteContention(err) &&
 				!errors.Is(err, errMandatoryArtistSearchDispatchRace)) {
 			return err
 		}
@@ -636,17 +636,39 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 	// Compare before/after projections within one catalogue snapshot. A
 	// conflicting demand write retries the database work, not the HTTP call.
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
+		// Freeze absent aliases and target owners before the first snapshot.
+		// The source evidence CAS below covers concurrent inbound issues.
+		if ticket.recordingIdentity != nil {
+			if _, err := tx.ExecContext(ctx, `LOCK TABLE musicbrainz_accepted_alias,provider_local_recording
+				IN SHARE MODE NOWAIT`); err != nil {
+				return catalogRefreshLockError(err)
+			}
+		}
+		if ticket.catalogRefresh != nil || ticket.recordingIdentity != nil {
+			if err := lockCatalogRefreshPolicy(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("apply successful provider response: acquire output admission gate: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 			return fmt.Errorf("apply successful provider response: lock configuration: %w", err)
 		}
+		catalogResponse := ticket.catalogRefresh != nil || response.CatalogMatchLookup
+		if catalogResponse {
+			if err := lockCatalogResponse(ctx, tx, ticket, mbid); err != nil {
+				return fmt.Errorf("protect catalog match owners: %w", err)
+			}
+		}
 		var currentIdentity string
 		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &currentIdentity); err != nil {
 			return fmt.Errorf("apply successful provider response: read current configuration: %w", err)
 		}
 		if currentIdentity != ticket.ConfigurationIdentity {
+			if ticket.catalogRefresh != nil {
+				return ErrCatalogMatchStale
+			}
 			return fmt.Errorf("apply successful provider response: configuration changed")
 		}
 		var delivery providerDeliveryObservation
@@ -658,6 +680,21 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 		}
 		deliveryKind := delivery.kind
+		if err := delivery.checkRecordingIdentity(ticket); err != nil {
+			return err
+		}
+		if response.CatalogMatchLookup != delivery.catalogMatchLookup() {
+			return errors.New("catalog match lookup differs from operation intent")
+		}
+		refreshTarget, err := delivery.checkCatalogRefresh(ctx, tx, ticket)
+		if err != nil {
+			return err
+		}
+		if r := ticket.catalogRefresh; r != nil {
+			if err := refreshTarget.invalidate(ctx, tx, r.intent.ReleaseID); err != nil {
+				return err
+			}
+		}
 		var source ProviderSource
 		var providerCode string
 		if err := tx.NewRaw(`SELECT source.id,source.provider_id,source.endpoint,source.configuration_identity,provider.code
@@ -741,8 +778,16 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 		}
 		wireHash := sha256.Sum256(response.Payload)
 		replayed := acceptedGeneration.Valid && acceptedGeneration.Int64 == ticket.Generation
+		if refreshTarget.Action == "standard" && (replayed || directEntity == nil) {
+			return ErrCatalogMatchStale
+		}
 		if replayed && !bytes.Equal(acceptedHash, wireHash[:]) {
 			return fmt.Errorf("apply successful provider response: accepted refresh payload conflicts with ticket")
+		}
+		if r := ticket.recordingIdentity; r != nil && !replayed {
+			if err := r.Intent.lookupDue(ctx, tx, ticket.ProviderSourceID, ticket.ConfigurationIdentity); err != nil {
+				return err
+			}
 		}
 		var decision providerContentDecision
 		var cards musicBrainzGraphCapture
@@ -768,6 +813,19 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				return fmt.Errorf("apply successful provider response: inspect content: %w", err)
 			}
 		}
+		if ticket.recordingIdentity != nil && (!musicBrainzSource || kind != "recording" || directEntity == nil ||
+			response.Browse != nil || response.RecordingProbe != nil) {
+			return ErrRecordingIdentityInvalid
+		}
+		if response.CatalogMatchLookup && !replayed {
+			if !musicBrainzSource || kind != "release" || directEntity == nil {
+				return ErrCatalogMatchInvalid
+			}
+			if err := guardCatalogMatchReplacement(ctx, tx, ticket, mbid); err != nil {
+				return err
+			}
+			decision.catalogMatchLookup = true
+		}
 		equal := !replayed && directEntity != nil && !decision.Changed
 		reuse := equal
 		if equal && kind == "recording" {
@@ -790,6 +848,10 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				claimErr = claimProviderSuccess(ctx, tx, response, wireHash[:], reuse, directEntity != nil)
 			}
 			if errors.Is(claimErr, errProviderReservationSettled) {
+				// Standard refresh recovers only from its own operation ACK.
+				if refreshTarget.Action == "standard" {
+					return ErrCatalogMatchStale
+				}
 				// A concurrent identical delivery may have won after our read.
 				// Reuse its accepted content, never the losing wire payload.
 				err := tx.NewRaw(`SELECT payload,revision FROM provider_response_cache
@@ -806,6 +868,15 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				replayed = true
 			} else if claimErr != nil {
 				return claimErr
+			}
+			if (catalogResponse || ticket.recordingIdentity != nil) && !replayed {
+				var artists []ProviderArtist
+				if !equal {
+					artists = response.Graph.Artists
+				}
+				if err := lockCatalogResponseWrites(ctx, tx, ticket.ProviderID, artists); err != nil {
+					return err
+				}
 			}
 			// A separate statement sees any issue committed before our cache
 			// claim. Replaying a receipt must not clear a later observation.
@@ -925,7 +996,7 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				return fmt.Errorf("apply successful provider response: save graph: %w", err)
 			}
 			if beforePublication != nil {
-				if err := finishMusicBrainzPublicationCapture(ctx, tx, ticket, source, accepted, beforePublication, repository.publicationScorer); err != nil {
+				if err := finishMusicBrainzPublicationCapture(ctx, tx, ticket, source, accepted, beforePublication, repository.publicationScorer, response.CatalogMatchLookup || ticket.recordingIdentity != nil); err != nil {
 					return fmt.Errorf("apply successful provider response: capture publication after: %w", err)
 				}
 			}

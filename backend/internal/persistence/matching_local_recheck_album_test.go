@@ -40,8 +40,11 @@ func TestReviewedLocalOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	first.MetadataReleaseID = uuid.New()
-	first.providerFacts = &firstPublicationProviderFacts{TrackNumber: firstPublicationIntPointer(1)}
+	first.MetadataProviderID, first.MetadataReleaseID, first.MetadataTrackID = localProviderID, uuid.New(), uuid.New()
+	first.providerFacts = &firstPublicationProviderFacts{
+		TrackNumber: firstPublicationIntPointer(1), LocalRecordingID: uuid.New(),
+		PairRecording: &CatalogMatchRecording{Namespace: "local", ID: uuid.New()},
+	}
 	current := &LibraryPublicationCurrent{Record: TrackPublication{RelativePath: "Album/Track.flac"}}
 	first.Library.Current = current
 	lossless := true
@@ -61,13 +64,24 @@ func TestReviewedLocalOutput(t *testing.T) {
 		return input, desired
 	}
 	initial, _ := project()
-	if len(initial.Patch) != 0 || initial.Refresh.TargetRelativePath != current.Record.RelativePath {
+	if initial.MetadataSource != first.metadataSource() || len(initial.Patch) != 0 || initial.Refresh.TargetRelativePath != current.Record.RelativePath {
 		t.Fatal("unchanged Local requires rewrite")
 	}
 	first.Metadata.Position.Revision++
 	revised, _ := project()
 	if revised.AuthorityRevision == initial.AuthorityRevision {
 		t.Fatal("stale revision accepted")
+	}
+	first.providerFacts.BoundRecordingID = first.providerFacts.PairRecording.ID
+	first.providerFacts.RecordingBound = true
+	bound, _ := project()
+	first.providerFacts.RecordingBound = false
+	first.providerFacts.PairRecording.ID = uuid.New()
+	unbound, _ := project()
+	first.providerFacts.PairRecording.ID = uuid.New()
+	other, _ := project()
+	if bound.AuthorityRevision == unbound.AuthorityRevision || unbound.AuthorityRevision == other.AuthorityRevision {
+		t.Fatal("unchanged tags concealed a change of recording authority")
 	}
 	current.Metadata.Tags["BARCODE"] = []string{"old"}
 	current.Metadata.Tags["MUSICBRAINZ_ALBUMID"] = []string{uuid.NewString()}

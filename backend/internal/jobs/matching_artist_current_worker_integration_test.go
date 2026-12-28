@@ -1472,6 +1472,8 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			JOIN publication_result_receipt r ON r.operation_id=a.publication_operation_id
 				AND r.position_id=a.position_id AND r.output_epoch=a.output_epoch
 			JOIN track_publication p ON p.position_id=r.position_id AND p.epoch=r.output_epoch AND p.generation=r.generation
+			JOIN metadata_edition_track m ON m.position_id=p.position_id
+				AND (p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id)=(m.provider_id,m.provider_release_id,m.provider_track_id)
 			WHERE a.apply_operation_id=? AND a.state='admitted')
 			AND NOT EXISTS (SELECT FROM publication_automatic_album)
 			AND (SELECT count(*)=1 FROM publication_result_receipt)
@@ -1529,7 +1531,8 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id)
 				JOIN track_publication p ON p.position_id=q.position_id AND p.epoch=q.output_epoch
 				JOIN metadata_edition e ON e.release_id=? AND e.position_id IS NULL
-				WHERE e.admitted AND NOT e.pinned AND e.provider_release_id=?
+				JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=p.position_id
+				WHERE p.metadata_release_id<>e.provider_release_id AND e.admitted AND NOT e.pinned AND e.provider_release_id=?
 				AND p.position_id=? AND to_jsonb(p)=?::jsonb AND q.requested_generation>?
 				AND q.requested_generation>q.reconciled_generation AND d.generation=q.requested_generation
 				AND d.scope='local_album_review' AND d.provider_delta IS NULL)`,

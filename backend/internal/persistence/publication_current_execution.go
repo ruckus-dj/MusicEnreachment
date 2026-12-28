@@ -223,6 +223,14 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 	if input.ProviderTags != nil {
 		admittedTags := input.DesiredTags
 		err := projectCurrentProviderTags(ctx, tx, &attempt, release, target.RelativePath, &input, &snapshot.delta)
+		if refresh := input.ProviderTags.Refresh; refresh != nil {
+			if err == nil {
+				err = checkMetadataGuard(ctx, tx, attempt.Epoch, attempt.PositionID, release, input, false)
+			}
+			if refresh.MetadataRequestID != uuid.Nil && (errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows)) {
+				err = errCurrentProviderRefreshPathChanged
+			}
+		}
 		if errors.Is(err, errCurrentProviderRefreshPathChanged) {
 			snapshot.disposition = "returned"
 		} else if err != nil {
@@ -371,7 +379,8 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 		provider.Endpoint, provider.ConfigurationIdentity, &snapshot); err != nil {
 		return err
 	}
-	if snapshot == nil || snapshot.Source.ID != provider.ProviderSourceID {
+	if snapshot == nil || snapshot.Source.ID != provider.ProviderSourceID ||
+		provider.MetadataSource != (PublicationMetadataSource{}) && provider.MetadataSource != snapshot.MetadataSource() {
 		return ErrPublicationAdmissionConflict
 	}
 	snapshot.OutputContainer = provider.Current.AudioFacts.Container
@@ -445,6 +454,9 @@ func projectCurrentProviderTags(ctx context.Context, tx bun.Tx, attempt *TrackPu
 	}
 	provider.ProtectedKeys = protection.Keys
 	provider.AuthorityRevision = snapshot.Digest
+	if refresh != nil && refresh.MetadataRequestID != uuid.Nil {
+		provider.AuthorityRevision = snapshot.ProjectionDigest
+	}
 	input.DesiredTags, err = publication.ApplyProviderTagPatch(provider.Current.Tags, provider.Patch, provider.ProtectedKeys)
 	return err
 }

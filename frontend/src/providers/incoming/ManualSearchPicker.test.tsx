@@ -212,13 +212,13 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   expect(cdDetails).toHaveTextContent(
     "Labels: Warner Music Russia (5054197-1)",
   );
-  expect(cdDetails).toHaveTextContent("MusicBrainz score: 100");
-  expect(screen.getByText(/Format: Vinyl \/ CD · 2 discs/)).toHaveTextContent(
-    "MusicBrainz score: 98",
-  );
+  expect(cdDetails).toHaveTextContent("Discs: 1");
+  expect(cdDetails).toHaveTextContent("Search score: 100");
+  const vinylDetails = screen.getByText(/Format: Vinyl \/ CD · Discs: 2/);
+  expect(vinylDetails).toHaveTextContent("Search score: 98");
   expect(
     screen.getByRole("button", {
-      name: /Choose “Выходи за меня \(deluxe edition\)” \(Artist: Anacondaz,.*Format: CD/,
+      name: /Choose “Выходи за меня \(deluxe edition\)” \(Artist: Anacondaz,.*Format: CD, Discs: 1/,
     }),
   ).toBeInTheDocument();
   fireEvent.click(
@@ -271,7 +271,7 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
   expect(screen.getByText("Выходи за меня (live)")).toBeInTheDocument();
   expect(
     screen.getByRole("button", {
-      name: /Выбрать «Выходи за меня \(live\)» \(Исполнитель: Anacondaz,.*2021-11-12/,
+      name: /Выбрать «Выходи за меня \(live\)» \(Исполнитель: Anacondaz,.*2021-11-12.*Оценка поиска: 87/,
     }),
   ).toBeInTheDocument();
   await waitFor(() => {
@@ -508,6 +508,8 @@ function editionSearchFixture(mbCount = 1) {
             id: sharedId,
             title: "Local anthology",
             provider_code: "local",
+            kind: "release",
+            tracks: [],
             edition: {
               artist_credit: "Various Artists",
               track_count: 21,
@@ -562,7 +564,9 @@ function editionSearchFixture(mbCount = 1) {
             url: editionURL.replace(sharedId, id),
             title: index ? `Edition ${index + 1}` : "MusicBrainz anthology",
             "artist-credit": [{ name: "MusicBrainz anthology" }],
+            date: "2021-04-17",
             "track-count": 12,
+            media: [{ format: "CD" }],
             score: 100,
           };
         });
@@ -665,7 +669,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
     within(catalog).getByRole("option", { name: "MusicBrainz" }),
   ).toHaveValue("musicbrainz");
   const query = screen.getByRole("textbox", {
-    name: "Search Local and MusicBrainz",
+    name: "Search catalogs",
   });
   expect(query).toHaveValue("");
   expect(
@@ -736,7 +740,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   ).toBeInTheDocument();
   expect(within(musicBrainzRow).getByText(/Tracks: 12/)).toBeInTheDocument();
   expect(
-    within(musicBrainzRow).queryByText(/MusicBrainz score/),
+    within(musicBrainzRow).queryByText(/Search score|MusicBrainz score/),
   ).not.toBeInTheDocument();
   expect(localRow.nextElementSibling).toBe(musicBrainzRow);
   expect(within(localRow).queryByRole("link")).toBeNull();
@@ -745,6 +749,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   });
   expect(link).toHaveAttribute("href", editionURL);
   expect(link).toHaveAttribute("target", "_blank");
+  expect(link).toHaveAttribute("rel", "noopener noreferrer");
   link.focus();
   expect(link).toHaveFocus();
   fireEvent.keyDown(link, { key: "Enter" });
@@ -774,11 +779,14 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
   rerender(view({ ARTIST: ["Другой артист"], ALBUM: ["Другой альбом"] }));
   fireEvent.click(screen.getByRole("button", { name: "Switch locale" }));
   expect(
-    screen.getByRole("textbox", { name: "Поиск в Local и MusicBrainz" }),
+    screen.getByRole("textbox", { name: "Поиск по каталогам" }),
   ).toHaveValue(suggested);
+  fireEvent.change(catalog, { target: { value: "local" } });
+  expect(query).toHaveValue(suggested);
   fireEvent.change(query, { target: { value: "manual draft" } });
   rerender(view({ ALBUM: ["New album"] }));
   expect(query).toHaveValue("manual draft");
+  expect(catalog).toHaveValue("local");
   expect(localSearch).toHaveBeenCalledTimes(2);
   expect(musicBrainzSearch).toHaveBeenCalledTimes(2);
 
@@ -1097,10 +1105,9 @@ it("restarts the combined list when retrying Local changes its total", async () 
 it("routes an official release URL only to MusicBrainz and rejects it in Local", async () => {
   const { localSearch, musicBrainzSearch, select, search, queryClient } =
     await openEditionSearch();
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
-    { target: { value: officialURL } },
-  );
+  fireEvent.change(screen.getByRole("textbox", { name: "Search catalogs" }), {
+    target: { value: officialURL },
+  });
   search();
   await screen.findByText("MusicBrainz anthology");
   expect(musicBrainzSearch).toHaveBeenCalledExactlyOnceWith(
@@ -1117,12 +1124,9 @@ it("routes an official release URL only to MusicBrainz and rejects it in Local",
       },
     ),
   );
-  fireEvent.change(
-    screen.getByRole("textbox", { name: "Search Local and MusicBrainz" }),
-    {
-      target: { value: foreign },
-    },
-  );
+  fireEvent.change(screen.getByRole("textbox", { name: "Search catalogs" }), {
+    target: { value: foreign },
+  });
   search();
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "No selected catalog recognizes this release link.",
@@ -1217,6 +1221,26 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
       { once: true },
     ),
   );
+  const details = vi.fn();
+  server.use(
+    http.get("/api/provider-catalog/releases/:id", ({ params }) => {
+      details(params.id);
+      return HttpResponse.json({
+        id: details.mock.calls.length === 1 ? sharedId : params.id,
+        kind: "release",
+        provider_code: "local",
+        tracks: [
+          {
+            id: "opening",
+            displayed_number: " ",
+            position: 0,
+            recording_title: "Opening",
+            recording_duration_ms: 90000,
+          },
+        ],
+      });
+    }),
+  );
   const partial = await checkLocalReleaseEditions(...args, both);
   expect(partial.failedCatalogs).toEqual(["Local"]);
   expect(partial.hits.map((hit) => hit.selection)).toEqual([
@@ -1241,6 +1265,19 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
     { kind: "prepare", id: sharedId },
   ]);
   expect(hits[0].id).not.toBe(hits[1].id);
+  expect(hits[0]).toMatchObject({
+    year: "2021-04",
+    country: "GB",
+    disambiguation: "Reissue",
+    trackCount: 21,
+  });
+  expect(hits[1].loadTracks).toBeUndefined();
+  expect(hits[1]).toMatchObject({
+    href: editionURL,
+    year: "2021-04-17",
+    trackCount: 12,
+    mediaCount: 1,
+  });
 
   const offsets: number[] = [];
   const queries: (string | null)[] = [];
@@ -1250,6 +1287,8 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
     id: sharedId.slice(0, -2) + String(index).padStart(2, "0"),
     provider_code: "local",
     title: "Anthology",
+    kind: "release",
+    tracks: [],
     edition: {
       artist_credit: index === 25 ? "Artist" : `Artist ${index + 1}`,
     },
@@ -1323,9 +1362,24 @@ it("keeps duplicate-check routes distinct for identical Local and external IDs",
 
   expect(within(list).getAllByText("Anthology")).toHaveLength(26);
   expect(onUseRelease).not.toHaveBeenCalled();
-  const target = within(list).getByText("Artist · Local").closest("li");
+  const target = within(list).getByText("Artist: Artist").closest("li");
   if (!target) throw new Error("Missing requested artist");
+  expect(within(target).getByText("Local")).toBeVisible();
   expect(within(target).getByText("Anthology")).toBeVisible();
+  expect(details).not.toHaveBeenCalled();
+  const summary = within(target).getByText("Tracklist");
+  fireEvent.click(summary);
+  const error = await within(target).findByRole("alert");
+  expect(within(target).queryByText("Opening")).toBeNull();
+  expect(within(list).getAllByText("Anthology")).toHaveLength(26);
+  fireEvent.click(summary);
+  await waitFor(() => expect(error).not.toBeInTheDocument());
+  fireEvent.click(summary);
+  const tracks = await within(target).findByRole("list", { name: "Anthology" });
+  expect(within(tracks).getByText("1")).toBeVisible();
+  expect(within(tracks).getByText("Opening")).toBeVisible();
+  expect(within(tracks).getByText("1:30")).toBeVisible();
+  expect(details.mock.calls).toEqual([[cards[25].id], [cards[25].id]]);
   fireEvent.click(
     within(target).getByRole("button", { name: "Return with this edition" }),
   );

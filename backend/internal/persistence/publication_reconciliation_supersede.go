@@ -41,7 +41,20 @@ func releaseSupersededPublicationRefresh(ctx context.Context, tx bun.Tx, guard P
 		return false, nil
 	}
 	observed := input.ProviderTags.Refresh.ObservedGeneration
+	if input.ProviderTags.Refresh.MetadataRequestID != uuid.Nil {
+		approval, err := readMetadataGuard(ctx, tx, attempt.PositionID)
+		if err != nil {
+			return false, err
+		}
+		if !approval.Matches(attempt.Epoch, attempt.PositionID, input.ProviderTags, input.DesiredTags) {
+			return false, ErrPublicationAdmissionConflict
+		}
+	}
 	if start := attempt.ExecutionStart; start != nil && start.Inputs.ProviderTags != nil && start.Inputs.ProviderTags.Refresh != nil {
+		if start.Inputs.ProviderTags.Refresh.MetadataRequestID != input.ProviderTags.Refresh.MetadataRequestID ||
+			start.Inputs.metadataSource() != input.metadataSource() {
+			return false, ErrPublicationAdmissionConflict
+		}
 		observed = max(observed, start.Inputs.ProviderTags.Refresh.ObservedGeneration)
 	}
 	if observed >= guard.ObservedGeneration {

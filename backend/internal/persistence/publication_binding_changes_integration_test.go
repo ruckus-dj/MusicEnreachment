@@ -133,6 +133,20 @@ func TestReadPublicationBindingPositionsPostgreSQL(t *testing.T) {
 			}
 		})
 	}
+
+	// A predecessor is a dependency, but the publication reader still
+	// requires the exact recording referenced by the accepted source track.
+	exec(testpostgres.ManualBindingSQL("recording", 1), provider, canonicalRecording, recording)
+	if err := NewSetupManagerRepository(db).SetMetadataEdition(ctx, release, uuid.Nil, providerRelease, provider); err != nil {
+		t.Fatal(err)
+	}
+	var rows []catalogMatchRow
+	if err := db.NewRaw(catalogMatchRowsSQL, provider, provider, source.ID, localProviderID, release).Scan(ctx, &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0].PositionID != main || rows[0].BoundMBKey != canonicalRecordingKey.String() || rows[0].RecordingBound {
+		t.Fatalf("alias granted recording authority: %+v", rows)
+	}
 }
 
 func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
@@ -187,7 +201,7 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 			if !slices.Equal(got, []uuid.UUID{position}) {
 				t.Errorf("affected positions = %v, want only %v", got, position)
 			}
-			genres, err := readFirstPublicationLocalProviderGenres(ctx, tx, release, position)
+			genres, err := readFirstPublicationLocalProviderGenres(ctx, tx, release, position, nil)
 			if err != nil {
 				return err
 			}
@@ -209,6 +223,40 @@ func TestLocalRecordingArtistBindingPositionsPostgreSQL(t *testing.T) {
 	assertPosition(t, true)
 	exec(`DELETE FROM provider_local_artist WHERE provider_id=? AND provider_artist_id=?`, localProviderID, providerArtist)
 	assertPosition(t, false)
+
+	// The same Local track survives a recording move. Read its overrides
+	// and recording credits through the actual joins on both sides.
+	owner, target := uuid.New(), uuid.New()
+	exec(`INSERT INTO local_recording(id,title) VALUES (?,'Owner');
+		UPDATE release_track SET recording_id=? WHERE id=?;
+		UPDATE provider_release_track SET metadata='{"title_override":"Position","duration_override_ms":123}' WHERE id=?;
+		INSERT INTO provider_recording(id,provider_id,provider_key,title) VALUES (?,?,?,'Target')`,
+		owner, owner, position, providerTrack, target, localProviderID, target.String())
+	exec(testpostgres.ManualBindingSQL("recording", 1), localProviderID, recording, owner)
+	if err := db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+		choice := metadataEdition{Code: "local", ProviderID: localProviderID, ProviderReleaseID: providerRelease, ProviderTrackID: providerTrack}
+		for _, bound := range []bool{true, false} {
+			if !bound {
+				choice.binding = &recordingBindingView{providerID: localProviderID, localID: owner, entityID: target}
+			}
+			facts, err := readFirstPublicationLocalProviderFacts(ctx, tx, release, position, choice)
+			if err != nil {
+				return err
+			}
+			genres, err := readFirstPublicationLocalProviderGenres(ctx, tx, release, position, facts, choice)
+			if err != nil {
+				return err
+			}
+			if facts.RecordingBound != bound || facts.TrackTitle != "Position" || facts.TrackLengthMS == nil || *facts.TrackLengthMS != 123 ||
+				facts.PairRecording == nil || facts.PairRecording.ID != recording || genres == nil ||
+				(facts.RecordingTitle != "") != bound || (len(facts.PositionCredits) != 0) != bound || (len(genres.Artists) != 0) != bound {
+				t.Errorf("Local fallback bound=%v: %+v, genres %+v", bound, facts, genres)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRequestPublicationBindingChangesPostgreSQL(t *testing.T) {

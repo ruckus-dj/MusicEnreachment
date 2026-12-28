@@ -24,7 +24,7 @@ func publishedDependencyEditions(ctx context.Context, tx bun.Tx, source Provider
 	var keys []string
 	err := tx.NewRaw(`SELECT DISTINCT b.binding_provider_key FROM (`+publishedDependencyTracks+`) edge
 		JOIN provider_local_release b ON b.provider_id=edge.provider_id AND b.provider_release_id=edge.release_id
-		JOIN metadata_edition d ON d.release_id=b.local_release_id AND d.position_id IS NULL AND d.provider_id<>b.provider_id
+		JOIN metadata_edition d ON d.release_id=b.local_release_id AND d.position_id IS NULL AND d.provider_release_id<>b.provider_release_id
 		JOIN release_track r ON r.release_id=d.release_id
 		JOIN track_publication t ON t.position_id=r.id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
@@ -67,7 +67,7 @@ func refreshEditionPairs(ctx context.Context, tx bun.Tx, source ProviderSource, 
 		}
 		for _, ref := range snapshot.CanonicalDependencies.Entities {
 			if ref.Kind == "release" {
-				if err := requestPublishedEditionPairs(ctx, tx, after.ID, ticket, after.ProviderKey, ref.ContentRevision); err != nil {
+				if err := schedulePublishedEditionPairs(ctx, tx, after.ID, ticket, after.ProviderKey, ref.ContentRevision, ticket.recordingIdentity != nil); err != nil {
 					return err
 				}
 			}
@@ -79,6 +79,10 @@ func refreshEditionPairs(ctx context.Context, tx bun.Tx, source ProviderSource, 
 // One secondary edition per album and catalog. Only a change to that
 // edition can replace the event, independently of artist and search clocks.
 func requestPublishedEditionPairs(ctx context.Context, tx bun.Tx, id uuid.UUID, ticket ProviderRefreshTicket, key string, revision int64) error {
+	return schedulePublishedEditionPairs(ctx, tx, id, ticket, key, revision, false)
+}
+
+func schedulePublishedEditionPairs(ctx context.Context, tx bun.Tx, id uuid.UUID, ticket ProviderRefreshTicket, key string, revision int64, catalogMatchLookup bool) error {
 	// Local has no content revision. Invalidate the previous event under
 	// the writer lock even if no CURRENT position still needs a pair.
 	if ticket.ProviderID == localProviderID {
@@ -90,13 +94,13 @@ func requestPublishedEditionPairs(ctx context.Context, tx bun.Tx, id uuid.UUID, 
 			return err
 		}
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule AS s
+	result, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule AS s
 		(release_id,code,first_seen_at,edition_event,edition_id,edition_source_id,edition_configuration,edition_revision)
 		SELECT target.release_id,p.code,pub.first_at,?,b.provider_release_id,
 			NULLIF(?::uuid,?),NULLIF(?,''),NULLIF(?::bigint,0)
 		FROM provider_local_release b JOIN provider p ON p.id=b.provider_id
 		JOIN metadata_edition target ON target.release_id=b.local_release_id AND target.position_id IS NULL
-			AND target.provider_id<>b.provider_id
+			AND target.provider_release_id<>b.provider_release_id
 		JOIN LATERAL (
 			SELECT min(t.validated_at) AS first_at FROM release_track r
 			JOIN track_publication t ON t.position_id=r.id
@@ -113,6 +117,17 @@ func requestPublishedEditionPairs(ctx context.Context, tx bun.Tx, id uuid.UUID, 
 			edition_id=excluded.edition_id,edition_source_id=excluded.edition_source_id,
 			edition_configuration=excluded.edition_configuration,edition_revision=excluded.edition_revision`,
 		uuid.New(), ticket.ProviderSourceID, uuid.Nil, ticket.ConfigurationIdentity, revision, ticket.ProviderID, id, key)
+	if err == nil && catalogMatchLookup {
+		// Use the actual M19 eligibility query, including the CURRENT gaps.
+		// Roll back the event and graph together, preserving any prior event.
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			return ErrCatalogMatchRefreshRequired
+		}
+	}
 	return err
 }
 
@@ -120,7 +135,7 @@ const publishedEditionPairsFrom = `
 	FROM provider_local_release b JOIN metadata_edition d ON d.release_id=b.local_release_id
 	WHERE s.edition_event IS NOT NULL AND COALESCE(policy.enabled,true)
 	AND b.local_release_id=s.release_id AND b.provider_id=p.id AND b.provider_release_id=s.edition_id
-	AND b.method='automatic' AND d.position_id IS NULL AND d.provider_id<>p.id
+	AND b.method='automatic' AND d.position_id IS NULL AND d.provider_release_id<>b.provider_release_id
 	AND EXISTS (SELECT FROM release_track r JOIN track_publication t ON t.position_id=r.id
 		JOIN publication_namespace_state n ON n.singleton AND n.output_epoch=t.epoch
 		WHERE r.release_id=s.release_id)`

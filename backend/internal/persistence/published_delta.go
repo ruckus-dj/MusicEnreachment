@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"slices"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -41,7 +40,7 @@ func (delta MusicBrainzEditionDelta) lockPending(ctx context.Context, tx bun.Tx,
 func (delta MusicBrainzEditionDelta) membership() string {
 	artist := ""
 	if delta.Kind == "artist" {
-		artist = ` OR (d.provider_id<>b.provider_id AND EXISTS (SELECT FROM release_artist credit JOIN provider_local_artist artist
+		artist = ` OR (d.provider_release_id<>b.provider_release_id AND EXISTS (SELECT FROM release_artist credit JOIN provider_local_artist artist
 			ON artist.local_artist_id=credit.artist_id AND artist.provider_id=b.provider_id
 			WHERE credit.release_id=d.release_id AND artist.binding_provider_key=l.artist_mbid::text))`
 	}
@@ -55,6 +54,10 @@ func (delta MusicBrainzEditionDelta) membership() string {
 					OR (?='artist' AND e.fields->'artist-credit' @> jsonb_build_array(jsonb_build_object('artist',jsonb_build_object('id',?::text))))
 				))` + artist + `))`
 }
+
+// Even within one provider, a detached binding is only a graph candidate.
+const publishedSecondarySQL = `(d.provider_id<>b.provider_id OR d.provider_release_id<>b.provider_release_id
+	OR NOT (` + acceptedEditionBoundSQL + `))`
 
 type publishedIncumbent struct {
 	ReleaseID  uuid.UUID
@@ -75,15 +78,15 @@ func (delta MusicBrainzEditionDelta) incumbents(ctx context.Context, tx bun.Tx, 
 		witnesses = append(witnesses, id)
 	}
 	var albums []publishedIncumbent
-	err := tx.NewRaw(`SELECT d.release_id,b.binding_provider_key AS current_key,d.provider_id<>b.provider_id AS secondary,
-		jsonb_build_array(d.provider_id,d.provider_release_id,d.pinned,b.provider_release_id,b.method,
+	err := tx.NewRaw(`SELECT d.release_id,b.binding_provider_key AS current_key,`+publishedSecondarySQL+` AS secondary,
+		jsonb_build_array((`+matchingEditionWitnessSQL+`),
 		jsonb_agg(jsonb_build_array(t.position_id,t.generation,t.source_sha256,r.track_id,
-			(SELECT jsonb_build_array(bt.provider_track_id,bt.method) FROM provider_local_track bt
-				WHERE bt.provider_id=b.provider_id AND bt.local_track_id=r.track_id),
-			(SELECT pin.provider_release_id FROM metadata_edition pin WHERE pin.position_id=r.id AND pin.release_id=d.release_id)) ORDER BY t.position_id))::text AS inputs`+
+			(SELECT st.present FROM provider_local_track bt LEFT JOIN provider_source_release_track st
+				ON st.provider_source_id=s.id AND st.track_id=bt.provider_track_id
+				WHERE bt.provider_id=b.provider_id AND bt.local_track_id=r.track_id)) ORDER BY t.position_id))::text AS inputs`+
 		publishedMBFrom+delta.membership()+` AND (? OR d.release_id=?)
 		AND (d.provider_id=b.provider_id OR d.release_id IN (?) OR NOT (? AND b.binding_provider_key=?))
-		GROUP BY d.release_id,d.provider_id,b.provider_id,d.provider_release_id,d.pinned,b.provider_release_id,b.binding_provider_key,b.method ORDER BY d.release_id`,
+		GROUP BY d.decision_id,d.release_id,b.provider_id,b.provider_release_id,b.binding_provider_key ORDER BY d.release_id`,
 		source, identity, table, key, delta.ListMBID, delta.Kind, delta.ListMBID, delta.Kind, delta.ListMBID, only == uuid.Nil, only,
 		bun.List(witnesses), len(delta.Keys) == 1, delta.Keys[0]).Scan(ctx, &albums)
 	return albums, err
@@ -182,36 +185,31 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 					return ErrIncomingMatchConflict
 				}
 				committed = after[0]
+				if err := tx.NewRaw(`SELECT (`+matchingEditionWitnessSQL+`)::text FROM (VALUES (?::uuid)) d(release_id)`, releaseID).Scan(ctx, &album.editionInputs); err != nil {
+					return err
+				}
 				album.CurrentKey = committed.CurrentKey
 				album.Snapshot = ProviderMatchingSnapshot{CanonicalDependencies: album.Snapshot.CanonicalDependencies}
 				secondary[releaseID] = secondaryWitness{PublishedAlbum: album, change: change}
 				return nil
 			}
-			// Match the destination-before-album lock order of M17.
+			destinations := publishedDestinations{albums: []uuid.UUID{releaseID}, editions: []uuid.UUID{target}}
 			if target != uuid.Nil {
-				provider := album.Snapshot.Source.ProviderID
-				bindings := []uuid.UUID{target}
 				for _, row := range album.Snapshot.Releases {
 					if row.ProviderKey == album.CurrentKey {
-						bindings = append(bindings, row.ID)
-					}
-				}
-				slices.SortFunc(bindings, compareMatchingUUIDs)
-				for _, id := range bindings {
-					if err := lockAutomaticBinding(ctx, tx, "release", provider, id); err != nil {
-						return err
+						destinations.editions = append(destinations.editions, row.ID)
 					}
 				}
 			}
-			// A Local admission also locks its binding before local_release.
-			// Include every catalog here, ahead of guardMatchingAlbumAuthority.
-			if _, err := tx.ExecContext(ctx, `SELECT local_release_id FROM provider_local_release
-				WHERE local_release_id=? OR (provider_id=? AND provider_release_id=?)
-				ORDER BY provider_release_id,provider_id FOR UPDATE`, releaseID, album.Snapshot.Source.ProviderID, target); err != nil {
+			if err := destinations.lock(ctx, tx, album.Snapshot.Source.ProviderID); err != nil {
 				return err
 			}
-			if _, err := lockMatchingAlbumCurrent(ctx, tx, releaseID); err != nil {
+			before, err := delta.incumbents(ctx, tx, source, identity, releaseID)
+			if err != nil {
 				return err
+			}
+			if len(before) != 1 || before[0] != current {
+				return ErrIncomingMatchConflict
 			}
 			if err := replacePublishedEdition(ctx, tx, releaseID, album, target, pairs); err != nil {
 				return err

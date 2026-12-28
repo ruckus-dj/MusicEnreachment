@@ -39,6 +39,14 @@ func readPublicationBindingPositions(
 		return nil, fmt.Errorf("read publication binding positions: unknown binding kind %q", kind)
 	}
 
+	// Changing a live assignment cannot invalidate a saved metadata map.
+	// Recording and artist authority remain independent dependencies.
+	if kind == "release" || kind == "track" {
+		dependencies = `SELECT a.id FROM (` + dependencies + `) a JOIN release_track r ON r.id=a.id
+			WHERE NOT EXISTS (SELECT FROM metadata_edition e WHERE e.release_id=r.release_id
+				AND (e.position_id IS NULL OR e.position_id=r.id))`
+	}
+
 	// All SQL identifiers interpolated below are selected by the switch.
 	var entities string
 	var args []any
@@ -68,6 +76,7 @@ func readPublicationBindingPositions(
 	args = append(args, bun.List(localIDs))
 	var positions []uuid.UUID
 	err := tx.NewRaw(`WITH provider_scope AS (SELECT ?::uuid AS id), `+entities+`
+		pairs AS NOT MATERIALIZED (`+publicationPairsSQL+`),
 		owners AS (
 			SELECT unnest(ARRAY[?]::uuid[]) AS id
 			UNION
@@ -92,8 +101,7 @@ const publicationReleaseBindingPositions = `
 const publicationRecordingBindingPositions = `
 	SELECT id FROM release_track WHERE recording_id IN (SELECT id FROM owners)
 	UNION ALL
-	SELECT p.id FROM provider_local_track binding
-	JOIN release_track p ON p.track_id=binding.local_track_id
+	SELECT binding.position_id AS id FROM pairs binding
 	JOIN (
 		SELECT id AS track_id FROM provider_release_track
 		WHERE provider_id=(SELECT id FROM provider_scope) AND recording_id IN (SELECT id FROM entities)
@@ -102,6 +110,14 @@ const publicationRecordingBindingPositions = `
 		WHERE provider_id=(SELECT id FROM provider_scope) AND present AND recording_id IN (SELECT id FROM entities)
 	) edge ON edge.track_id=binding.provider_track_id
 	WHERE binding.provider_id=(SELECT id FROM provider_scope)`
+
+// Before the first decision album credits also affect uncovered siblings.
+const publicationCreditOwners = `SELECT position_id AS id,provider_id,provider_release_id FROM pairs
+	UNION ALL
+	SELECT r.id,b.provider_id,b.provider_release_id FROM release_track r
+	JOIN provider_local_release b ON b.local_release_id=r.release_id
+	WHERE NOT EXISTS (SELECT FROM metadata_edition e WHERE e.release_id=r.release_id
+		AND (e.position_id IS NULL OR e.position_id=r.id))`
 
 const publicationArtistBindingPositions = `
 	SELECT p.id FROM release_artist credit JOIN release_track p USING (release_id)
@@ -119,14 +135,12 @@ const publicationArtistBindingPositions = `
 	WHERE credit.artist_id IN (SELECT id FROM owners)
 	UNION ALL
 	SELECT p.id FROM provider_source_release_artist_credit credit
-	JOIN provider_local_release binding ON (binding.provider_id,binding.provider_release_id)=(credit.provider_id,credit.release_id)
-	JOIN release_track p ON p.release_id=binding.local_release_id
+	JOIN (` + publicationCreditOwners + `) p ON (p.provider_id,p.provider_release_id)=(credit.provider_id,credit.release_id)
 	WHERE credit.provider_id=(SELECT id FROM provider_scope) AND credit.present AND credit.artist_id IN (SELECT id FROM entities)
 	UNION ALL
 	SELECT p.id FROM provider_source_entity observed
 	JOIN provider_release r ON (r.provider_id,r.provider_key)=(observed.provider_id,observed.provider_key)
-	JOIN provider_local_release binding ON (binding.provider_id,binding.provider_release_id)=(r.provider_id,r.id)
-	JOIN release_track p ON p.release_id=binding.local_release_id
+	JOIN (` + publicationCreditOwners + `) p ON (p.provider_id,p.provider_release_id)=(r.provider_id,r.id)
 	CROSS JOIN LATERAL jsonb_array_elements(CASE
 		WHEN jsonb_typeof(observed.fields->'artist-credit')='array' THEN observed.fields->'artist-credit'
 		ELSE '[]'::jsonb END) credit
@@ -145,10 +159,8 @@ const publicationArtistBindingPositions = `
 		AND jsonb_exists(observed.field_evidence,'artist-credit')
 		AND lower(credit->'artist'->>'id') IN (SELECT provider_key FROM entity_keys)
 	UNION ALL
-	SELECT p.id FROM provider_source_release_track edge
-	JOIN provider_local_release release_binding ON (release_binding.provider_id,release_binding.provider_release_id)=(edge.provider_id,edge.release_id)
-	JOIN provider_local_track track_binding ON (track_binding.provider_id,track_binding.provider_track_id)=(edge.provider_id,edge.track_id)
-	JOIN release_track p ON p.release_id=release_binding.local_release_id AND p.track_id=track_binding.local_track_id
+	SELECT p.position_id AS id FROM provider_source_release_track edge
+	JOIN pairs p ON (p.provider_id,p.provider_release_id,p.provider_track_id)=(edge.provider_id,edge.release_id,edge.track_id)
 	JOIN provider_recording recording ON (recording.provider_id,recording.id)=(edge.provider_id,edge.recording_id)
 	JOIN provider_source_entity observed ON observed.provider_source_id=edge.provider_source_id
 		AND observed.provider_id=edge.provider_id AND observed.entity_kind='recording' AND observed.provider_key=recording.provider_key
@@ -159,13 +171,11 @@ const publicationArtistBindingPositions = `
 		AND jsonb_exists(observed.field_evidence,'artist-credit')
 		AND lower(credit->'artist'->>'id') IN (SELECT provider_key FROM entity_keys)
 	UNION ALL
-	SELECT p.id FROM provider_source_entity observed
+	SELECT p.position_id AS id FROM provider_source_entity observed
 	JOIN provider_release r ON (r.provider_id,r.provider_key)=(observed.provider_id,observed.provider_key)
-	JOIN provider_local_release binding ON (binding.provider_id,binding.provider_release_id)=(r.provider_id,r.id)
 	JOIN provider_source_release_track edge ON edge.provider_source_id=observed.provider_source_id
 		AND (edge.provider_id,edge.release_id)=(r.provider_id,r.id) AND edge.present
-	JOIN provider_local_track track_binding ON (track_binding.provider_id,track_binding.provider_track_id)=(edge.provider_id,edge.track_id)
-	JOIN release_track p ON p.release_id=binding.local_release_id AND p.track_id=track_binding.local_track_id
+	JOIN pairs p ON (p.provider_id,p.provider_release_id,p.provider_track_id)=(edge.provider_id,edge.release_id,edge.track_id)
 	JOIN provider_recording recording ON (recording.provider_id,recording.id)=(edge.provider_id,edge.recording_id)
 	CROSS JOIN LATERAL jsonb_array_elements(CASE
 		WHEN jsonb_typeof(observed.fields->'normalized_tracks')='array' THEN observed.fields->'normalized_tracks'
@@ -181,16 +191,14 @@ const publicationArtistBindingPositions = `
 // exact paired release and track bindings, even when the artist is unbound.
 const publicationLocalRecordingArtistBindingPositions = `
 	UNION ALL
-	SELECT p.id FROM provider_local_release release_binding
-	JOIN provider_release_track edge ON (edge.provider_id,edge.release_id)=(release_binding.provider_id,release_binding.provider_release_id)
+	SELECT p.position_id AS id FROM pairs p
+	JOIN provider_release_track edge ON (edge.provider_id,edge.release_id,edge.id)=(p.provider_id,p.provider_release_id,p.provider_track_id)
 		AND edge.present
-	JOIN provider_local_track track_binding ON (track_binding.provider_id,track_binding.provider_track_id)=(edge.provider_id,edge.id)
-	JOIN release_track p ON p.release_id=release_binding.local_release_id AND p.track_id=track_binding.local_track_id
 	JOIN provider_recording recording ON (recording.provider_id,recording.id)=(edge.provider_id,edge.recording_id)
 	CROSS JOIN LATERAL jsonb_array_elements(CASE
 		WHEN jsonb_typeof(recording.metadata->'credits')='array' THEN recording.metadata->'credits'
 		ELSE '[]'::jsonb END) credit
-	WHERE release_binding.provider_id=(SELECT id FROM provider_scope)
+	WHERE p.provider_id=(SELECT id FROM provider_scope)
 		AND lower(credit->>'artist_id') IN (SELECT id::text FROM entities)`
 
 // The binding writer holds the output admission gate before mutating inputs.

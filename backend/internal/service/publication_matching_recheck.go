@@ -134,7 +134,8 @@ func musicBrainzRewriteInput(provider *persistence.PublicationProviderTagContext
 	protection persistence.PublicationProviderTagProtection, refresh *persistence.PublicationProviderTagRefresh,
 ) persistence.PublicationProviderTagInput {
 	return persistence.PublicationProviderTagInput{
-		Refresh: refresh, ReleaseKey: provider.Release.ProviderKey, TrackKey: provider.Position.ID.String(),
+		MetadataSource: provider.MetadataSource(),
+		Refresh:        refresh, ReleaseKey: provider.Release.ProviderKey, TrackKey: provider.Position.ID.String(),
 		ProviderSourceID: provider.Source.ID, Endpoint: provider.Source.Endpoint, ConfigurationIdentity: provider.Source.ConfigurationIdentity,
 		AuthorityRevision: provider.Digest, Patch: patch.Tags, Notices: append([]string{}, patch.Notices...), ProtectedKeys: protection.Keys,
 	}

@@ -180,7 +180,7 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 		t.Fatalf("pending update after confirmation = %+v, %v", pending, err)
 	}
 	snapshot, err := repo.ReadPublicationReconciliationSnapshot(ctx, *pending)
-	if err != nil || snapshot == nil || snapshot.ProviderDelta == nil {
+	if err != nil || snapshot == nil || snapshot.ProviderDelta == nil || snapshot.ProviderDelta.CatalogSwitch {
 		t.Fatalf("missing provider delta after confirmation: %+v, %v", snapshot, err)
 	}
 	if album := snapshot.ProviderDelta.AfterTags["ALBUM"]; len(album) != 1 || album[0] != latest {
@@ -447,7 +447,15 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 		t.Fatalf("switch without MusicBrainz projection = %v", err)
 	}
 	exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_base_url'`, pendingGraphMusicBrainzWebsite)
-	for _, target := range []uuid.UUID{edition, uuid.Nil} {
+	for i, target := range []uuid.UUID{edition, uuid.Nil, uuid.Nil} {
+		if i == 2 {
+			// No pending switch survives. Only the installed track differs
+			// from the accepted pair in the same MusicBrainz edition.
+			exec(`DELETE FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
+				base.guard.Epoch, f.position, musicbrainzMetadataReconciliationScope)
+			exec(`UPDATE track_publication SET metadata_provider_id=?,metadata_release_id=?,metadata_track_id=?
+				WHERE position_id=?`, f.source.ProviderID, edition, uuid.New(), f.position)
+		}
 		if err := repo.ConfirmAlbumReview(ctx, f.release, record().Token, target); err != nil {
 			t.Fatal(err)
 		}
@@ -462,7 +470,12 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	// A second affected CURRENT must extend the review, even when both
 	// positions use the same local track and the same audio.
 	prior := record()
-	second := addObservedReconciliationPositions(t, base, 1)[0]
+	second := uuid.New()
+	exec(insertUnboundSiblingSQL, second, f.position)
+	testpostgres.SeedCatalogRevisions(t, base.db)
+	if err := writeReleasePositionForTest(ctx, base.db, shareSiblingTrackSQL, f.position, second); err != nil {
+		t.Fatal(err)
+	}
 	var sibling TrackPublication
 	if err := base.db.NewSelect().Model(&sibling).Where("position_id=?", f.position).Scan(ctx); err != nil {
 		t.Fatal(err)
@@ -485,7 +498,6 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	if err := repo.ConfirmAlbumReview(ctx, f.release, prior.Token, uuid.Nil); !errors.Is(err, ErrPublicationAdmissionConflict) {
 		t.Fatalf("confirmation after a second affected position = %v", err)
 	}
-	testpostgres.SeedCatalogRevisions(t, base.db)
 	// An immediate PK on (release_id,medium,position) makes a direct swap
 	// fail. Both generations must stay on the original position UUIDs.
 	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -524,6 +536,14 @@ func TestAlbumReviewConfirmationPostgreSQL(t *testing.T) {
 	}
 }
 
+// A shared owner can appear after acceptance. Inserting a second position
+// already bound to the same provider track would violate snapshot uniqueness.
+const insertUnboundSiblingSQL = `WITH sibling AS (INSERT INTO local_track(id) VALUES (gen_random_uuid()) RETURNING id)
+	INSERT INTO release_track(id,release_id,track_id,medium,position)
+	SELECT ?,r.release_id,s.id,r.medium,r.position+1 FROM release_track r CROSS JOIN sibling s WHERE r.id=?`
+
+const shareSiblingTrackSQL = `UPDATE release_track SET track_id=(SELECT track_id FROM release_track WHERE id=?) WHERE id=?`
+
 func bindAlbumReviewLocalEdition(t *testing.T, f pendingGraphFixture) uuid.UUID {
 	t.Helper()
 	ctx, db := t.Context(), f.f.db
@@ -556,8 +576,8 @@ func bindAlbumReviewLocalEdition(t *testing.T, f pendingGraphFixture) uuid.UUID 
 	return release
 }
 
-// PostgreSQL must undo earlier writes at the inner savepoint and cascade the
-// successful release binding update into the admitted metadata edition.
+// PostgreSQL must undo earlier writes at the inner savepoint and commit the
+// replacement decision with its exact pair on success.
 func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 	t.Helper()
 	ctx, provider, epoch := t.Context(), f.source.ProviderID, f.f.guard.Epoch
@@ -576,7 +596,7 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 		must(err)
 	}
 	old := pendingGraphAuthorityGraph(t)
-	local, key := uuid.New(), uuid.NewString()
+	local, key := uuid.New(), "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	exec(`UPDATE position_source_authority SET mode='automatic' WHERE position_id=?`, f.position)
 	exec(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_id=? AND local_release_id=?`, provider, f.release)
 	exec(`UPDATE provider_local_track SET method='automatic',decision_origin='matching' WHERE provider_id=? AND provider_track_id=?`, provider, old.Tracks[0].ID)
@@ -640,6 +660,7 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 		AND b.provider_track_id=? AND to_jsonb(p)::text=? AND COALESCE(q.requested_generation,0)=?
 		FROM metadata_edition e JOIN release_track r ON r.release_id=e.release_id
 		JOIN provider_local_track b ON b.local_track_id=r.track_id AND b.provider_id=e.provider_id
+		JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=r.id AND m.provider_track_id=b.provider_track_id
 		JOIN track_publication p ON p.position_id=r.id AND p.epoch=?
 		LEFT JOIN publication_reconciliation_request q ON q.position_id=p.position_id AND q.output_epoch=p.epoch
 		WHERE r.id=? AND e.position_id IS NULL`, old.Releases[0].ID, local, old.Tracks[0].ID, current, generation, epoch, f.position).Scan(ctx, &retained))
@@ -673,9 +694,11 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 				`{"version":1,"scope":"release","desired":{"release_mbid":{"state":"value","value":"`+f.releaseKey+`","authority":"manual","provenance":{"kind":"manual"}}}}`, f.release)
 		case "occupied":
 			// Renumbering discovers this occupant after changing recording and track.
-			exec(`WITH extra AS (INSERT INTO local_track(id,title) VALUES (?,'Occupied') RETURNING id)
-				INSERT INTO release_track(release_id,track_id,position) SELECT ?,id,0 FROM extra`, uuid.New(), f.release)
-			must(testpostgres.SeedCatalogRevisionsTx(ctx, tx))
+			occupied := uuid.New()
+			must(insertLocalCatalogOwner(ctx, tx, "local_track", occupied, `INSERT INTO local_track(id,title) VALUES (?,'Occupied')`, occupied))
+			_, err := writeCatalogEdges(ctx, tx, releasePositionMutation,
+				`INSERT INTO release_track(release_id,track_id,position) VALUES (?,?,0)`, f.release, occupied)
+			must(err)
 		}
 		must(replacePublishedEdition(ctx, tx, f.release, album, g.Releases[0].ID, pairs))
 		var bindings, unchanged, work, review bool
@@ -695,6 +718,7 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 			JOIN provider_local_track b ON b.local_track_id=r.track_id AND b.provider_id=a.provider_id
 			JOIN provider_local_recording c ON c.local_recording_id=r.recording_id AND c.provider_id=a.provider_id
 			JOIN metadata_edition e ON e.release_id=l.id AND e.position_id IS NULL AND e.provider_id=a.provider_id
+			JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=r.id AND m.provider_track_id=b.provider_track_id
 			JOIN track_publication p ON p.position_id=r.id AND p.epoch=?
 			LEFT JOIN publication_reconciliation_request q ON q.position_id=r.id AND q.output_epoch=p.epoch
 			LEFT JOIN publication_reconciliation_dirty_scope d ON d.position_id=r.id AND d.output_epoch=p.epoch AND d.scope=?
@@ -710,12 +734,26 @@ func checkPublishedEditionMove(t *testing.T, f pendingGraphFixture) {
 	}
 	// With the disc already correct the remaining tag changes must not move the file.
 	setCurrentDisc("1")
-	must(reconcileConfirmedAlbum(ctx, tx, f.release, ""))
+	exec(`UPDATE track_publication SET metadata_provider_id=?,metadata_release_id=?,metadata_track_id=?,
+		actual_metadata=jsonb_set(actual_metadata,'{tags,MUSICBRAINZ_ALBUMID}',jsonb_build_array(?::text))
+		WHERE position_id=?`, provider, old.Releases[0].ID, old.Tracks[0].ID, f.releaseKey, f.position)
+	must(reconcileConfirmedAlbum(ctx, tx, f.release, albumAutomaticRefresh))
 	var samePath bool
-	must(tx.NewRaw(`SELECT provider_delta->'after_path_tokens'='{}'::jsonb
+	must(tx.NewRaw(`SELECT provider_delta->'after_path_tokens'='{}'::jsonb AND provider_delta->>'catalog_switch' IS NULL
 		FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
 		epoch, f.position, musicbrainzMetadataReconciliationScope).Scan(ctx, &samePath))
 	if !samePath {
-		t.Fatal("unchanged disc scheduled another path change")
+		t.Fatal("automatic refresh moved the file or gained full projection authority")
+	}
+	exec(`UPDATE app_setting SET setting_value='album/{ALBUM_MBID_PART}.{EXT}' WHERE setting_name='publication_path_template'`)
+	must(reconcileConfirmedAlbum(ctx, tx, f.release, albumReviewKeep))
+	var moved bool
+	must(tx.NewRaw(`SELECT provider_delta->>'catalog_switch'='true'
+		AND provider_delta#>>'{before_path_tokens,ALBUM_MBID_PART}'=?
+		AND provider_delta#>>'{after_path_tokens,ALBUM_MBID_PART}'=?
+		FROM publication_reconciliation_dirty_scope WHERE output_epoch=? AND position_id=? AND scope=?`,
+		f.releaseKey[:8], key[:8], epoch, f.position, musicbrainzMetadataReconciliationScope).Scan(ctx, &moved))
+	if !moved {
+		t.Fatal("confirmed MusicBrainz switch lost the installed album identifier")
 	}
 }

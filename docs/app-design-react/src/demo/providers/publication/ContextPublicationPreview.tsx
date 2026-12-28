@@ -36,11 +36,15 @@ import { publicationNoticeMessage } from "../notices/publicationNoticeMessages";
 import { demoPathInside } from "../sources/demoPathValidation";
 import {
   type ContextualPublicationPreparation,
+  contextualReference,
   prepareContextualPublication,
   retainedCurrentUnavailable,
 } from "./contextualPublicationJob";
 import { individualPublicationDetails } from "./individualPublicationDetails";
-import { publicationPathOwned } from "./libraryPublicationDemo";
+import {
+  type PublicationAuthority,
+  publicationPathOwned,
+} from "./libraryPublicationDemo";
 import { publicationArtistNotices } from "./publicationArtistNotices";
 import {
   fixturePublicationDestination,
@@ -172,7 +176,8 @@ type DemoPublicationQueue = (
   prepared: ContextualPublicationPreparation,
 ) => void | "artwork" | "discography" | "lyrics";
 
-type ContextPublicationPreviewArgs = {
+type ContextPublicationPreviewArgs = PublicationAuthority & {
+  sourceSnapshot?: string;
   destination?: PublicationDestination;
   plan: IncomingPlan | undefined;
   files: IncomingFiles;
@@ -193,6 +198,9 @@ type ContextPublicationPreviewArgs = {
 };
 
 function useDemoContextPublicationPreviewModel({
+  publicationSource,
+  publicationHeld,
+  sourceSnapshot,
   destination = fixturePublicationDestination,
   plan,
   files,
@@ -264,6 +272,11 @@ function useDemoContextPublicationPreviewModel({
     positionId,
   );
   const track = row?.track;
+  const reference =
+    release &&
+    track &&
+    contextualReference({ publicationSource }, release, track);
+  const held = release && publicationHeld?.(release.id, positionId);
   const current = row?.previous;
   const positionChanged =
     !release ||
@@ -308,7 +321,9 @@ function useDemoContextPublicationPreviewModel({
   );
   const retainedUnavailable = Boolean(
     retainedWorkflow &&
-      (!current ||
+      (reference === null ||
+        held ||
+        !current ||
         !source ||
         retainedSourceMismatch ||
         retainedIssue ||
@@ -325,21 +340,26 @@ function useDemoContextPublicationPreviewModel({
           ? "unchanged"
           : "ready"
       : undefined;
-  const error = previewStale
-    ? publicationMessage(locale, "stalePreview")
-    : positionChanged
-      ? publicationMessage(locale, "stalePreview")
-      : inventoryChanged
-        ? publicationMessage(locale, "inventoryChanged")
-        : templateUnsupported
-          ? publicationMessage(locale, "pathUndetermined")
-          : currentOutsideOutput
-            ? publicationMessage(locale, "currentOutsideOutput")
-            : retainedIssue
-              ? publicationMessage(locale, retainedIssue)
-              : outputBlocked
-                ? publicationMessage(locale, "pathUndetermined")
-                : "";
+  const error =
+    reference === null
+      ? locale === "ru"
+        ? "Нельзя проверить пару и дату принятого источника для этой публикации."
+        : "The accepted source pair and date cannot be verified for this publication."
+      : previewStale || held || sourceSnapshot !== JSON.stringify(reference)
+        ? publicationMessage(locale, "stalePreview")
+        : positionChanged
+          ? publicationMessage(locale, "stalePreview")
+          : inventoryChanged
+            ? publicationMessage(locale, "inventoryChanged")
+            : templateUnsupported
+              ? publicationMessage(locale, "pathUndetermined")
+              : currentOutsideOutput
+                ? publicationMessage(locale, "currentOutsideOutput")
+                : retainedIssue
+                  ? publicationMessage(locale, retainedIssue)
+                  : outputBlocked
+                    ? publicationMessage(locale, "pathUndetermined")
+                    : "";
   const rebuildSource = Boolean(
     source &&
       (!current ||
@@ -445,6 +465,8 @@ function useDemoContextPublicationPreviewModel({
     if (!canConfirm || !row?.assignment || !track) return;
     const prepared = prepareContextualPublication(
       {
+        publicationSource,
+        publicationHeld,
         releases,
         files,
         providers,
@@ -455,7 +477,12 @@ function useDemoContextPublicationPreviewModel({
       },
       effectivePlan,
     );
-    if (!prepared) return;
+    if (
+      !prepared ||
+      JSON.stringify(prepared.result.published?.sourceReference) !==
+        sourceSnapshot
+    )
+      return;
     const pending = onQueue(prepared);
     setPreparation(pending);
     if (pending) return;
@@ -486,7 +513,7 @@ function useDemoContextPublicationPreviewModel({
   };
 }
 
-type DemoPositionPublicationArgs = {
+type DemoPositionPublicationArgs = PublicationAuthority & {
   destination: PublicationDestination;
   release: OriginalRelease;
   positionId: string;
@@ -514,25 +541,29 @@ export function demoPositionPublicationSource(
 }
 
 type PreparedPublication = {
+  sourceSnapshot?: string;
   plan: IncomingPlan;
   destination: PublicationDestination;
   preview: PositionPreviewSnapshot | null;
 };
 
 function useDemoPositionPublicationModel({
+  publicationSource,
+  publicationHeld,
   destination,
   release,
   positionId,
   state,
   files,
   releases,
-  providers,
+  providers: availableProviders,
   artists,
   onQueue,
   hasCustomTemplate = false,
 }: DemoPositionPublicationArgs): ContextPublicationPreviewModel | null {
   const { locale } = useI18n();
   const [prepared, setPrepared] = useState<PreparedPublication>();
+  const providers = publicationSource ? [] : availableProviders;
   const [admissionRevision, setAdmissionRevision] = useState(0);
   const [workflow, setWorkflow] = useState<"comparison" | "retained_same_path">(
     "comparison",
@@ -560,7 +591,11 @@ function useDemoPositionPublicationModel({
       retainCurrentPath: hasCurrent && nextWorkflow === "retained_same_path",
     };
     const destinationSnapshot = { ...destination };
+    const track = release.tracks.find((item) => item.id === positionId);
     return {
+      sourceSnapshot: JSON.stringify(
+        track && contextualReference({ publicationSource }, release, track),
+      ),
       plan: preparedPlan,
       destination: destinationSnapshot,
       preview: capturePositionPreview(
@@ -623,6 +658,9 @@ function useDemoPositionPublicationModel({
     prepared && !samePositionPreview(prepared.preview, currentPreview),
   );
   const previewModel = useDemoContextPublicationPreviewModel({
+    publicationSource,
+    publicationHeld,
+    sourceSnapshot: prepared?.sourceSnapshot,
     destination: prepared?.destination,
     previewStale,
     plan: prepared?.plan,

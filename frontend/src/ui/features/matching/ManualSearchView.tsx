@@ -1,6 +1,7 @@
 import { useId } from "react";
 import { Button as AriaButton, type ButtonProps } from "react-aria-components";
 import { AppButton } from "../../components/AppButton";
+import { EditionCard } from "../../components/EditionCard";
 import {
 	type ManualSearchMessageKey,
 	type ManualSearchSelection,
@@ -44,7 +45,7 @@ function editionDetails(
 			? message("releaseTracks", { count: item.trackCount })
 			: undefined,
 		formats ? message("releaseFormats", { formats }) : undefined,
-		item.mediaCount > 1
+		item.mediaCount > 0
 			? message("discCount", { count: item.mediaCount })
 			: undefined,
 		labels.length
@@ -330,54 +331,18 @@ export function ManualSearchView({
 										key={JSON.stringify([item.provider, item.id])}
 										className="flex items-start justify-between gap-2 px-3 py-2"
 									>
-										<div className="min-w-0 flex-1">
-											<p className="m-0 font-medium wrap-anywhere">
-												<span>{item.title}</span>
-												{item.disambiguation ? (
-													<span className="ml-1 text-sm font-normal text-[var(--muted)]">
-														({item.disambiguation})
-													</span>
-												) : null}
-											</p>
-											{showProviders ? (
-												<p className="mt-1 mb-0 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm wrap-anywhere">
-													<span className="rounded border border-[var(--line)] bg-[var(--raised)] px-1.5 py-0.5 text-xs text-[var(--muted)]">
-														{providerName}
-													</span>
-													{item.artistCredit ? (
-														<span>
-															{message("releaseArtist", {
-																artist: item.artistCredit,
-															})}
-														</span>
-													) : null}
-												</p>
-											) : item.artistCredit ? (
-												<p className="m-0 text-sm">
-													{message("releaseArtist", {
-														artist: item.artistCredit,
-													})}
-												</p>
-											) : null}
-											{details.length ? (
-												<p className="mt-1 mb-0 text-xs text-[var(--muted)] wrap-anywhere">
-													{details.join(" · ")}
-												</p>
-											) : null}
-											{item.href && (
-												<a
-													className="text-sm underline underline-offset-2"
-													href={item.href}
-													target="_blank"
-													rel="noopener noreferrer"
-												>
-													{locale === "ru"
-														? "Открыть издание в "
-														: "Open edition in "}
-													{providerName}
-												</a>
-											)}
-										</div>
+										<EditionCard
+											locale={locale}
+											edition={{
+												title: item.title,
+												artist: item.artistCredit,
+												provider: providerName,
+												href: item.href,
+												disambiguation: item.disambiguation,
+											}}
+											showProvider={showProviders}
+											details={details}
+										/>
 										<Button
 											aria-label={chooseLabel(
 												item,

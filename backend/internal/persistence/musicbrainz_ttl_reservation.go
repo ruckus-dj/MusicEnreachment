@@ -16,10 +16,32 @@ import (
 
 type MusicBrainzReservationMode int
 
+var errInvalidMusicBrainzTTL = errors.New("invalid configured MusicBrainz TTL")
+
+func musicBrainzCardTTLHours(ctx context.Context, tx bun.Tx) (int, error) {
+	var value string
+	err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, appsettings.MusicBrainzMetadataTTLHoursKey).Scan(ctx, &value)
+	if errors.Is(err, sql.ErrNoRows) {
+		return appsettings.DefaultMusicBrainzMetadataTTLHours, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	hours, err := strconv.Atoi(value)
+	if err != nil || hours < appsettings.MinMusicBrainzMetadataTTLHours || hours > appsettings.MaxMusicBrainzMetadataTTLHours {
+		return 0, errInvalidMusicBrainzTTL
+	}
+	return hours, nil
+}
+
 const (
 	MusicBrainzReserveTTL MusicBrainzReservationMode = iota
 	MusicBrainzReserveInitialRelease
 	MusicBrainzReserveRematchCandidate
+	MusicBrainzReserveCatalogMatch
+	// Only ReserveCatalogMatchRefresh supplies the required delivery proof.
+	musicBrainzReserveExplicitEdition
+	musicBrainzReserveIdentity
 )
 
 // ReserveMusicBrainzCardIfNeeded checks current evidence and reserves a
@@ -27,12 +49,14 @@ const (
 // The transaction commits before the caller sends any network request.
 func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
 	if sourceID == uuid.Nil || identity == "" || !validCanonicalKey(MatchingCanonicalKey{Kind: kind, MBID: mbid}) ||
-		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveRematchCandidate || (mode == MusicBrainzReserveInitialRelease && kind != "release") {
+		mode < MusicBrainzReserveTTL || mode > MusicBrainzReserveCatalogMatch ||
+		(mode == MusicBrainzReserveRematchCandidate && kind != "release" && kind != "artist") ||
+		((mode == MusicBrainzReserveInitialRelease || mode == MusicBrainzReserveCatalogMatch) && kind != "release") {
 		return ProviderRefreshTicket{}, false, errors.New("invalid MusicBrainz conditional reservation")
 	}
 	const maxAttempts = 3
 	for attempt := 1; ; attempt++ {
-		ticket, fresh, err := repository.tryReserveMusicBrainzCard(ctx, sourceID, identity, kind, mbid, mode)
+		ticket, fresh, err := repository.tryReserveMusicBrainzCard(ctx, sourceID, identity, kind, mbid, mode, nil, nil)
 		if err == nil {
 			return ticket, fresh, nil
 		}
@@ -43,10 +67,15 @@ func (repository *ProviderCacheRepository) ReserveMusicBrainzCardIfNeeded(ctx co
 	}
 }
 
-func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode) (ProviderRefreshTicket, bool, error) {
+func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context.Context, sourceID uuid.UUID, identity, kind, mbid string, mode MusicBrainzReservationMode, refresh *catalogRefreshReservation, recording *recordingIdentityReservation) (ProviderRefreshTicket, bool, error) {
 	var ticket ProviderRefreshTicket
 	var fresh bool
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if refresh != nil || recording != nil {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext(?))`, "musicbrainz-config"); err != nil {
 			return fmt.Errorf("reserve MusicBrainz card: lock configuration: %w", err)
 		}
@@ -55,6 +84,9 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 			return fmt.Errorf("reserve MusicBrainz card: read configuration: %w", err)
 		}
 		if current != identity {
+			if refresh != nil {
+				return ErrCatalogMatchStale
+			}
 			return errors.New("reserve MusicBrainz card: configuration changed")
 		}
 		var source ProviderSource
@@ -64,7 +96,25 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 			return fmt.Errorf("reserve MusicBrainz card: lock source: %w", err)
 		}
 		if source.ConfigurationIdentity != identity || code != "musicbrainz" {
+			if refresh != nil {
+				return ErrCatalogMatchStale
+			}
 			return errors.New("reserve MusicBrainz card: source changed")
+		}
+		var target catalogRefreshTarget
+		if refresh != nil {
+			if err := lockCatalogRefresh(ctx, tx); err != nil {
+				return err
+			}
+			ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: "release-lookup:" + mbid, ConfigurationIdentity: identity, catalogRefresh: refresh}
+			delivery, err := observeProviderDelivery(ctx, tx, ticket, refresh.fence)
+			if err != nil {
+				return err
+			}
+			target, err = delivery.checkCatalogRefresh(ctx, tx, ticket)
+			if err != nil {
+				return err
+			}
 		}
 		graph := musicBrainzGraphCapture{providerID: source.ProviderID}
 		evidence := musicBrainzGraphCapture{sourceID: source.ID}
@@ -73,6 +123,23 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 		}
 		if err := evidence.observe(ctx, tx, kind, mbid); err != nil {
 			return err
+		}
+		if mode == musicBrainzReserveIdentity {
+			if recording == nil || kind != "recording" || recording.Intent.TargetID.String() != mbid {
+				return ErrRecordingIdentityInvalid
+			}
+			ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID,
+				ConfigurationIdentity: identity, CacheKey: recording.Intent.lookupKey(), recordingIdentity: recording}
+			delivery, err := observeProviderDelivery(ctx, tx, ticket, recording.Fence)
+			if err != nil {
+				return err
+			}
+			if err := delivery.checkRecordingIdentity(ticket); err != nil {
+				return err
+			}
+			if err := recording.Intent.authorizeLookup(ctx, tx, sourceID, identity); err != nil {
+				return err
+			}
 		}
 		var releaseBindings []catalogEdgeObservation
 		if mode == MusicBrainzReserveTTL && kind == "release" {
@@ -84,14 +151,9 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 		}
 		hours := appsettings.DefaultMusicBrainzMetadataTTLHours
 		if mode != MusicBrainzReserveInitialRelease {
-			var savedTTL string
-			err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, appsettings.MusicBrainzMetadataTTLHoursKey).Scan(ctx, &savedTTL)
-			if err == nil {
-				hours, err = strconv.Atoi(savedTTL)
-				if err != nil || hours < appsettings.MinMusicBrainzMetadataTTLHours || hours > appsettings.MaxMusicBrainzMetadataTTLHours {
-					return errors.New("reserve MusicBrainz card: invalid configured TTL")
-				}
-			} else if !errors.Is(err, sql.ErrNoRows) {
+			var err error
+			hours, err = musicBrainzCardTTLHours(ctx, tx)
+			if err != nil {
 				return fmt.Errorf("reserve MusicBrainz card: read TTL: %w", err)
 			}
 		}
@@ -124,6 +186,19 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 			}
 		}
 		switch mode {
+		case MusicBrainzReserveCatalogMatch, musicBrainzReserveExplicitEdition, musicBrainzReserveIdentity:
+			// Retirement does not mask a current accepted map. Even an
+			// incomplete recent card must wait for TTL. Status checks the
+			// full projection independently, without a second request.
+			if mode == musicBrainzReserveExplicitEdition && refresh == nil {
+				return ErrCatalogMatchInvalid
+			}
+			fresh = versioned && card.Checked.Valid && !due
+			if fresh && refresh != nil {
+				if err := target.invalidate(ctx, tx, refresh.intent.ReleaseID); err != nil {
+					return err
+				}
+			}
 		case MusicBrainzReserveTTL:
 			fresh = !due
 			pending, aliased, err := musicBrainzPendingTargetState(ctx, tx, sourceID, identity, kind, mbid)
@@ -139,18 +214,15 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 			fresh = canonical
 		case MusicBrainzReserveRematchCandidate:
 			if canonical && card.Authority == 3 && card.Checked.Valid && !due {
-				browsed := kind == "recording" && storedRecordingSource(card.Evidence) == RecordingBrowseEvidence
 				var payload []byte
-				err := tx.NewRaw(`SELECT CASE WHEN ? THEN e.raw_source ELSE c.payload END
+				err := tx.NewRaw(`SELECT c.payload
 				FROM provider_source_entity e
-				LEFT JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=e.provider_id
+				JOIN provider_response_cache c ON c.provider_source_id=e.provider_source_id AND c.provider_id=e.provider_id
 					AND c.cache_key=? AND c.accepted_generation IS NOT NULL
 					AND c.accepted_configuration_identity=? AND c.payload=e.raw_source
 				WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind=? AND e.provider_key=?
-					AND (? OR c.payload IS NOT NULL)
 					AND ((?='release' AND EXISTS (SELECT 1 FROM provider_release p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key))
-						OR (?='artist' AND EXISTS (SELECT 1 FROM provider_artist p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key))
-						OR (?='recording' AND EXISTS (SELECT 1 FROM provider_recording p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key)))
+						OR (?='artist' AND EXISTS (SELECT 1 FROM provider_artist p WHERE p.provider_id=e.provider_id AND p.provider_key=e.provider_key)))
 					AND NOT EXISTS (
 					SELECT 1 FROM musicbrainz_lookup_issue i
 					WHERE i.provider_source_id=? AND i.configuration_identity=? AND i.entity_kind=?
@@ -158,22 +230,29 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 				) AND NOT EXISTS (
 					SELECT 1 FROM musicbrainz_accepted_alias a
 					WHERE a.provider_id=? AND a.entity_kind=? AND a.old_mbid=?::uuid
-				)`, browsed, kind+"-lookup:"+mbid, identity, sourceID, source.ProviderID, kind, mbid, browsed,
-					kind, kind, kind, sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
+				)`, kind+"-lookup:"+mbid, identity, sourceID, source.ProviderID, kind, mbid,
+					kind, kind, sourceID, identity, kind, mbid, source.ProviderID, kind, mbid).Scan(ctx, &payload)
 				if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return fmt.Errorf("reserve MusicBrainz card: read candidate proof: %w", err)
 				}
-				if browsed {
-					fresh = err == nil && musicbrainz.ValidateBrowsedRecording(mbid, payload)
-				} else {
-					fresh = err == nil && musicbrainz.ValidateLookupPayload(kind, mbid, payload) == nil
-				}
+				fresh = err == nil && musicbrainz.ValidateLookupPayload(kind, mbid, payload) == nil
 			}
 		}
 		if fresh {
 			return validateFreshMusicBrainzReservation(ctx, tx, graph, evidence, releaseBindings, kind, mbid)
 		}
 		cacheKey := kind + "-lookup:" + mbid
+		if recording != nil {
+			op := Operation{Kind: "provider_recording_lookup", ProviderSourceID: &sourceID,
+				ProviderConfigurationIdentity: &identity, ProviderCacheKey: &cacheKey}
+			cooling, err := musicBrainzTTLCooling(ctx, tx, &op, now)
+			if err != nil {
+				return err
+			}
+			if cooling {
+				return ErrMusicBrainzTTLCooling
+			}
+		}
 		var generation, fetchOrder int64
 		if err := tx.NewRaw(`INSERT INTO provider_response_cache (provider_source_id,provider_id,cache_key,generation,fetch_order)
 			VALUES (?,?,?,1,nextval('provider_fetch_order_seq'))
@@ -198,7 +277,40 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 		if err := CheckCatalogEnabled(ctx, tx, code); err != nil {
 			return err
 		}
+		if recording != nil {
+			// Match response acceptance order: cache, revisions, then operation.
+			// A claim during reservation must roll back the provisional generation.
+			var epoch int64
+			err := tx.NewRaw(`SELECT provider_execution_epoch FROM operation WHERE id=? FOR SHARE`,
+				recording.Fence.OperationID).Scan(ctx, &epoch)
+			if errors.Is(err, sql.ErrNoRows) || (err == nil && epoch != recording.Fence.ExecutionEpoch) {
+				return ErrRecordingIdentityStale
+			}
+			if err != nil {
+				return fmt.Errorf("reserve recording identity: lock delivery: %w", err)
+			}
+			delivery, err := observeProviderDelivery(ctx, tx, ticket, recording.Fence)
+			if err != nil {
+				return err
+			}
+			if err := delivery.checkRecordingIdentity(ticket); err != nil {
+				return err
+			}
+		}
 		ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: cacheKey, Generation: generation, FetchOrder: fetchOrder, ConfigurationIdentity: identity}
+		ticket.recordingIdentity = recording
+		if refresh != nil {
+			current, err := readCatalogRefreshTarget(ctx, tx, refresh.intent.ReleaseID, refresh.intent.LookupOperationID)
+			if err != nil {
+				return err
+			}
+			if !refresh.intent.matches(current) || current.MBID != target.MBID || current.revision != target.revision ||
+				current.source != target.source {
+				return ErrCatalogMatchStale
+			}
+			refresh.token = current.RefreshToken
+			ticket.catalogRefresh = refresh
+		}
 		return nil
 	})
 	return ticket, fresh, err

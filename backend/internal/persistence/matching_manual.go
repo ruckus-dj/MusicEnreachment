@@ -699,6 +699,11 @@ func materializeManualMatching(ctx context.Context, tx bun.Tx, state manualMatch
 	if err != nil {
 		return err
 	}
+	if !created {
+		if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{localReleaseID}); err != nil {
+			return matchingDestinationError(err)
+		}
+	}
 	if created {
 		evidence, _ := json.Marshal(state.release.FieldEvidence)
 		if err := writeManualMetadata(ctx, tx, "local_release", localReleaseID, "title", state.release.ProviderKey, state.fence.ProviderSourceID, state.fence.ProviderID, state.fence.AcceptedProjectionRevision, evidence); err != nil {

@@ -95,12 +95,22 @@ func seedMatchingBindingConsumers(t *testing.T, db *bun.DB, fixture *incomingMat
 		FROM provider_source_release_artist_credit WHERE provider_source_id=? AND release_id=?`,
 		otherEdition, fixture.source, fixture.releaseID)
 	if !promote {
-		// There is no binding yet; the provider track relation still
-		// makes this position a consumer of the recording binding.
-		providerTrack := uuid.New()
-		exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
-			VALUES (?,?,?,?,0,0,'1')`, providerTrack, fixture.provider, otherEdition, providerRecording)
-		exec(testpostgres.ManualBindingSQL("track", 1), fixture.provider, providerTrack, otherTrack)
+		// Each position needs a track from its own bound edition. Only the
+		// recording connects the second edition to the matching decision.
+		recordingEdition, recordingTrack := uuid.New(), uuid.New()
+		exec(`INSERT INTO local_track(id,title) VALUES (?,'Recording only')`, recordingTrack)
+		exec(`INSERT INTO provider_release(id,provider_id,provider_key,title) VALUES (?,?,?,'Recording only')`,
+			recordingEdition, fixture.provider, uuid.NewString())
+		exec(testpostgres.ManualBindingSQL("release", 1), fixture.provider, recordingEdition, recordingRelease)
+		for _, pair := range []struct{ edition, localTrack uuid.UUID }{
+			{otherEdition, otherTrack},
+			{recordingEdition, recordingTrack},
+		} {
+			providerTrack := uuid.New()
+			exec(`INSERT INTO provider_release_track(id,provider_id,release_id,recording_id,medium,position,displayed_number)
+				VALUES (?,?,?,?,0,0,'1')`, providerTrack, fixture.provider, pair.edition, providerRecording)
+			exec(testpostgres.ManualBindingSQL("track", 1), fixture.provider, providerTrack, pair.localTrack)
+		}
 		exec(`WITH fixture_position AS (
 			INSERT INTO release_track(id,release_id,track_id,position) VALUES (?,?,?,0),(?,?,?,0) RETURNING release_id, medium
 		), fixture_medium AS (
@@ -108,7 +118,7 @@ func seedMatchingBindingConsumers(t *testing.T, db *bun.DB, fixture *incomingMat
 			SELECT DISTINCT release_id, medium FROM fixture_position
 			ON CONFLICT (release_id,medium) DO NOTHING
 		) SELECT 1 FROM fixture_position`,
-			otherPosition, otherRelease, otherTrack, recordingPosition, recordingRelease, otherTrack)
+			otherPosition, otherRelease, otherTrack, recordingPosition, recordingRelease, recordingTrack)
 	} else {
 		// Confirmation promotes the retained automatic binding.
 		sharedRecording := uuid.New()

@@ -266,6 +266,11 @@ func materializeMatchingDecision(ctx context.Context, tx bun.Tx, client RiverIns
 	if err != nil {
 		return nil, err
 	}
+	if !releaseCreated && !snapshotBindings {
+		if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{localReleaseID}); err != nil {
+			return nil, matchingDestinationError(err)
+		}
+	}
 	if onRelease != nil {
 		if err := onRelease(localReleaseID, releaseCreated); err != nil {
 			return nil, err
@@ -498,6 +503,15 @@ func (authority materializationAuthority) bindingReadSuffix() string {
 	return " FOR UPDATE"
 }
 
+func (authority materializationAuthority) recordingReadSuffix() string {
+	// Local recheck uses separate READ COMMITTED statements. Keep a reused
+	// owner stable until its new position is visible to identity confirmation.
+	if authority.snapshotBindings {
+		return " FOR SHARE"
+	}
+	return " FOR UPDATE"
+}
+
 func (authority materializationAuthority) resolveRecording(ctx context.Context, tx bun.Tx, providerID, id uuid.UUID) (uuid.UUID, error) {
 	resolved, err := resolveMatchingAlias(ctx, tx, providerID, id, "recording")
 	if err != nil {
@@ -527,9 +541,9 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	var hasAlias, oldRetired, targetRetired bool
 	var target, oldOwner, targetOwner uuid.NullUUID
 	err := tx.NewRaw(`SELECT a.old_mbid IS NOT NULL,target.id,ob.`+localColumn+`,tb.`+localColumn+`,
-		ob.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+		ob.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM `+manualEntityRetirements+` receipt
 			WHERE receipt.provider_id=old.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=old.id),
-		tb.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM musicbrainz_manual_entity_receipt receipt
+		tb.`+localColumn+` IS NULL AND EXISTS (SELECT 1 FROM `+manualEntityRetirements+` receipt
 			WHERE receipt.provider_id=target.provider_id AND receipt.entity_kind=? AND receipt.old_provider_entity_id=target.id)
 		FROM `+entityTable+` old
 		LEFT JOIN musicbrainz_accepted_alias a ON a.provider_id=old.provider_id AND a.entity_kind=? AND a.old_mbid::text=lower(old.provider_key)
@@ -544,7 +558,9 @@ func resolveMatchingAlias(ctx context.Context, tx bun.Tx, providerID, id uuid.UU
 	if err != nil {
 		return uuid.Nil, fmt.Errorf("resolve matching %s alias: %w", kind, err)
 	}
-	if oldRetired {
+	// After an explicit return a confirmed MB merge may have moved the
+	// recording onward. Only the accepted alias can authorize that hop.
+	if oldRetired && (kind != "recording" || !hasAlias) {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}
 	if !hasAlias {
@@ -588,11 +604,31 @@ func (authority materializationAuthority) canReuseLocalCatalogBinding(providerID
 		providerID == localProviderID && existingMethod == "manual"
 }
 
+func automaticBindingKey(kind string, providerID, entityID uuid.UUID) string {
+	return "frozen-apply-" + kind + ":" + providerID.String() + ":" + entityID.String()
+}
+
+var errAutomaticBindingBusy = fmt.Errorf("automatic binding is busy: %w", ErrIncomingMatchConflict)
+
+// A late secondary writer may already own the primary album or its
+// decision. Do not wait backwards for a creator of a missing edge.
+func tryAutomaticBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID uuid.UUID) error {
+	var acquired bool
+	if err := tx.NewRaw(`SELECT pg_try_advisory_xact_lock(hashtext(?))`,
+		automaticBindingKey(kind, providerID, entityID)).Scan(ctx, &acquired); err != nil {
+		return err
+	}
+	if !acquired {
+		return errAutomaticBindingBusy
+	}
+	return nil
+}
+
 // FOR UPDATE cannot lock a missing binding. Serialize automatic creators
 // before the lookup, in a separate statement so READ COMMITTED observes
 // the winner. The normal mapping and manual protection checks still apply.
 func lockAutomaticBinding(ctx context.Context, tx bun.Tx, kind string, providerID, entityID uuid.UUID) error {
-	key := "frozen-apply-" + kind + ":" + providerID.String() + ":" + entityID.String()
+	key := automaticBindingKey(kind, providerID, entityID)
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext(?))`, key); err != nil {
 		return fmt.Errorf("lock automatic %s binding: %w", kind, err)
 	}
@@ -763,7 +799,7 @@ func ensureLocalTrack(ctx context.Context, tx bun.Tx, providerID, providerTrackI
 	}
 	var recordingCreated bool
 	var recordingID uuid.UUID
-	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.bindingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &recordingID)
+	err = tx.NewRaw(`SELECT local_recording_id FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.recordingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &recordingID)
 	if errors.Is(err, sql.ErrNoRows) {
 		recordingID = uuid.New()
 		if err := insertLocalCatalogOwner(ctx, tx, "local_recording", recordingID, `INSERT INTO local_recording(id,title) VALUES (?,?)`, recordingID, recordingTitle); err != nil {
@@ -848,9 +884,11 @@ func ensureLocalTrackForRecording(ctx context.Context, tx bun.Tx, providerID, pr
 func ensureManualRecordingAuthority(ctx context.Context, tx bun.Tx, providerID, providerRecordingID uuid.UUID, authority materializationAuthority) error {
 	var localID uuid.UUID
 	var method string
-	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.bindingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &localID, &method)
+	err := tx.NewRaw(`SELECT local_recording_id,method FROM provider_local_recording WHERE provider_id=? AND provider_recording_id=?`+authority.recordingReadSuffix(), providerID, providerRecordingID).Scan(ctx, &localID, &method)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		// A mapped track alone cannot authorize a different recording that
+		// appears between this authority check and the caller's owner read.
+		return ErrIncomingMatchConflict
 	}
 	if err != nil {
 		return err

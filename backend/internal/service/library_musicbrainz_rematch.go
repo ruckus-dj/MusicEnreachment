@@ -10,7 +10,7 @@ import (
 )
 
 func validMusicBrainzEntityRematch(kind string, localID, oldMBID, targetMBID uuid.UUID) bool {
-	return (kind == "artist" || kind == "recording") && localID != uuid.Nil &&
+	return kind == "artist" && localID != uuid.Nil &&
 		oldMBID != uuid.Nil && targetMBID != uuid.Nil && oldMBID != targetMBID
 }
 

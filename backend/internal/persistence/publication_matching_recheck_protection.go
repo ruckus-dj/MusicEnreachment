@@ -85,17 +85,15 @@ func readMatchingRecheckProtection(ctx context.Context, tx bun.Tx, releaseID, po
 		return "", err
 	}
 	snapshot := struct {
-		Catalog          string
+		Source           PublicationMetadataSource
 		Version          int
 		Owners           []matchingRecheckManualOwner
 		TagProtection    PublicationProviderTagProtection
 		TrackCredits     json.RawMessage
 		RecordingCredits json.RawMessage
 	}{
-		// A technical rebind within the catalog must not invalidate frozen
-		// tags. Its new projection is handled by reconciliation.
-		Catalog:          choice.Code,
-		Version:          1,
+		Source:           PublicationMetadataSource{ProviderID: choice.ProviderID, EditionID: choice.ProviderReleaseID, ProviderTrackID: choice.ProviderTrackID},
+		Version:          2,
 		Owners:           make([]matchingRecheckManualOwner, 0, 4),
 		TagProtection:    tagProtection,
 		TrackCredits:     row.TrackCredits,

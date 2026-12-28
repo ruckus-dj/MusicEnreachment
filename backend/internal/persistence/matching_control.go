@@ -144,7 +144,9 @@ var controlQueries = []struct{ kind, query string }{
 
 	// Catalogue identities, source-specific full cards, credits and positions.
 	{"catalog_policy", `SELECT code,priority,enabled FROM catalog_policy`},
-	{"metadata_edition", `SELECT release_id,position_id,provider_id,provider_release_id,pinned,admitted FROM metadata_edition`},
+	{"metadata_edition", `SELECT * FROM metadata_edition`},
+	{"metadata_edition_track", `SELECT * FROM metadata_edition_track`},
+	{"metadata_edition_fresh", `SELECT * FROM metadata_edition_fresh`},
 	{"provider", `SELECT id,code FROM provider`},
 	{"source", `SELECT id,provider_id,namespace,configuration_identity FROM provider_source`},
 	{"card", `SELECT provider_source_id,provider_id,entity_kind,provider_key,name,fields,field_evidence,raw_source,complete,authority,content_revision FROM provider_source_entity`},
@@ -217,6 +219,13 @@ var controlQueries = []struct{ kind, query string }{
 				AND e.provider_release_id=b.provider_release_id AND (e.position_id IS NULL OR e.position_id=rt.id)
 			WHERE b.local_release_id=rt.release_id
 			ORDER BY p.code,b.binding_provider_key,e.position_id IS NOT NULL) AS editions,
+		ARRAY(SELECT jsonb_build_array(p.code,pr.provider_key,e.position_id IS NOT NULL,e.pinned,e.admitted,pt.medium,pt.position)
+			FROM metadata_edition e JOIN provider p ON p.id=e.provider_id
+			JOIN provider_release pr ON pr.id=e.provider_release_id
+			LEFT JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=rt.id
+			LEFT JOIN provider_release_track pt ON pt.id=m.provider_track_id
+			WHERE e.release_id=rt.release_id AND (e.position_id IS NULL OR e.position_id=rt.id)
+			ORDER BY e.position_id IS NOT NULL) AS accepted_editions,
 		ARRAY(SELECT jsonb_build_array(p.code,b.binding_provider_key)
 			FROM provider_local_recording b JOIN provider p ON p.id=b.provider_id
 			WHERE b.local_recording_id=rt.recording_id ORDER BY p.code,b.binding_provider_key) AS recordings,

@@ -32,11 +32,17 @@ type secondaryEdition struct {
 	snapshot ProviderMatchingSnapshot
 }
 
+func secondaryBusy(err error) bool {
+	var pg *pgconn.PgError
+	return errors.Is(err, errPublishedCatalogBusy) || errors.Is(err, errAutomaticBindingBusy) ||
+		errors.As(err, &pg) && pg.Code == "55P03"
+}
+
 // A secondary conflict must undo every secondary write, including the album
 // choice, without invalidating the winner or scheduling another publication.
 func secondaryConflict(err error) bool {
 	var pg *pgconn.PgError
-	return !errors.Is(err, errPublishedCatalogBusy) && !isMatchingWriteContention(err) && (applyInputsUnavailable(err) ||
+	return !secondaryBusy(err) && !isMatchingWriteContention(err) && (applyInputsUnavailable(err) ||
 		errors.Is(err, ErrMatchingAlbumReview) || errors.Is(err, ErrMatchingManualProtection) ||
 		errors.Is(err, ErrCatalogDisabled) || errors.Is(err, ErrMatchingCanonicalDependenciesStale) ||
 		errors.As(err, &pg) && pg.Code == "23505" && (pg.ConstraintName == "provider_local_release_provider_id_local_release_id_key" ||
@@ -196,10 +202,11 @@ func (edition secondaryEdition) bind(ctx context.Context, tx bun.Tx, receipt cat
 	// Only a fresh CURRENT pair can trigger promotion. A miss still leaves
 	// the receipt authoritative for unpublished positions.
 	if len(tracks) != 0 {
-		if err := insertPublishedBindings(ctx, tx, args, edition.provider, target, tracks); err != nil {
+		if err := bindPublishedBeforePromotion(ctx, tx, args, edition.provider, target, tracks, func() error {
+			return edition.bindIncoming(ctx, tx, receipt, true, album.Generations)
+		}); err != nil {
 			return err
 		}
-		occupied = true
 		after, err := readMetadataEdition(ctx, tx, args.ReleaseID, uuid.Nil)
 		if err != nil {
 			return err
@@ -207,6 +214,7 @@ func (edition secondaryEdition) bind(ctx context.Context, tx bun.Tx, receipt cat
 		if after != current && (after.Code != args.Code || after.ProviderReleaseID != target) {
 			return ErrIncomingMatchConflict
 		}
+		return nil
 	}
 	return edition.bindIncoming(ctx, tx, receipt, occupied, album.Generations)
 }
@@ -245,7 +253,7 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 		return err
 	}
 	album, provider, target := receipt.LocalReleaseID, edition.provider, edition.decision.SelectedRelease.ProviderReleaseID
-	if err := guardMatchingAlbumAuthority(ctx, tx, []uuid.UUID{album}); err != nil {
+	if err := guardMatchingAlbumAuthority(ctx, tx, []uuid.UUID{album}, receipt.ProviderReleaseID, target); err != nil {
 		return err
 	}
 	if err := requireCurrentMatchingRelease(ctx, tx, provider, target); err != nil {
@@ -269,16 +277,27 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 	}
 	if len(published) == 0 {
 		// Preserve the original source without granting publication or a pin.
-		if _, err := tx.ExecContext(ctx, `INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted)
+		if _, err := writeMetadataEdition(ctx, tx, `INSERT INTO metadata_edition(release_id,provider_id,provider_release_id,pinned,admitted)
 			SELECT local_release_id,provider_id,provider_release_id,false,false FROM provider_local_release
-			WHERE local_release_id=? AND provider_release_id=? ON CONFLICT DO NOTHING`, album, receipt.ProviderReleaseID); err != nil {
+			WHERE local_release_id=? AND provider_release_id=? ON CONFLICT DO NOTHING`, album, receipt.ProviderReleaseID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		current, err := readMetadataEdition(ctx, tx, album, uuid.Nil)
 		if err != nil {
 			return err
 		}
-		if current.ProviderReleaseID != receipt.ProviderReleaseID {
+		if current.DecisionID == uuid.Nil || current.ProviderReleaseID != receipt.ProviderReleaseID {
+			return ErrIncomingMatchConflict
+		}
+		var complete bool
+		if err := tx.NewRaw(`SELECT NOT EXISTS (
+			SELECT FROM jsonb_each(?::jsonb->'positions') pair
+			WHERE NOT EXISTS (SELECT FROM metadata_edition_track m WHERE m.decision_id=?
+				AND m.position_id=(pair.value->>'position_id')::uuid
+				AND m.provider_track_id=(pair.value->>'provider_track_id')::uuid))`, string(encoded), current.DecisionID).Scan(ctx, &complete); err != nil {
+			return err
+		}
+		if !complete {
 			return ErrIncomingMatchConflict
 		}
 	}
@@ -287,9 +306,11 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 			return err
 		}
 	}
-	for _, position := range slices.SortedFunc(maps.Keys(tracks), compareMatchingUUIDs) {
+	for _, position := range slices.SortedFunc(maps.Keys(tracks), func(a, b uuid.UUID) int {
+		return compareMatchingUUIDs(tracks[a].entity, tracks[b].entity)
+	}) {
 		entity, members := tracks[position].entity, tracks[position].members
-		if err := lockAutomaticBinding(ctx, tx, "track", provider, entity); err != nil {
+		if err := tryAutomaticBinding(ctx, tx, "track", provider, entity); err != nil {
 			return err
 		}
 		var local uuid.UUID
@@ -305,7 +326,7 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 				JOIN track_source s ON s.track_id=r.track_id AND s.media_variant_id=i.media_variant_id AND s.decision_method='automatic'
 				WHERE pair.key IN (?) AND (pair.value->>'position_id')::uuid=r.id
 				AND (pair.value->>'provider_track_id')::uuid=w.provider_track_id)=?
-			FOR SHARE OF w`, provider, entity, target, edition.decision.GroupID, receipt.ProviderReleaseID,
+			FOR SHARE OF w NOWAIT`, provider, entity, target, edition.decision.GroupID, receipt.ProviderReleaseID,
 			album, position, receipt.Generation, bun.List(members), len(members)).Scan(ctx, &local, &same)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrIncomingMatchConflict
@@ -345,7 +366,7 @@ func (edition secondaryEdition) link(ctx context.Context, tx bun.Tx, receipt cat
 	err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return edition.bind(ctx, tx, receipt, score)
 	})
-	if errors.Is(err, errPublishedCatalogBusy) {
+	if secondaryBusy(err) {
 		return ErrSecondaryCatalogBusy
 	}
 	if secondaryConflict(err) {

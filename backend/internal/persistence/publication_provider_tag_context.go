@@ -34,6 +34,9 @@ type PublicationProviderTagContext struct {
 	ArtistFacts    []PublicationProviderTagArtist `json:"artist_facts"`
 	GenreArtists   []FirstPublicationGenreArtist  `json:"genre_artists"`
 	Digest         string                         `json:"digest"`
+	// Guards retain owner identities and RecordingBound. Only the full digest
+	// includes mutable binding methods and origins for matching and manual writes.
+	ProjectionDigest string `json:"-"`
 	// Supplied by the caller from the fenced CURRENT audio facts, not from
 	// MusicBrainz or output settings. It only controls tag representation.
 	OutputContainer publication.AudioContainer `json:"-"`
@@ -103,9 +106,8 @@ type PublicationProviderTagOwner struct {
 	BindingDecisionOrigin *string         `json:"binding_decision_origin,omitempty"`
 }
 
-// ReadPublicationProviderTagContextForPosition resolves provider keys only
-// from the existing MusicBrainz/local bindings for this position. The binding
-// lookup and accepted projection read share one repeatable-read transaction.
+// ReadPublicationProviderTagContextForPosition reads the selected pair and its
+// projection in one repeatable-read transaction.
 func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPosition(ctx context.Context, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string) (*PublicationProviderTagContext, error) {
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" {
 		return nil, fmt.Errorf("read publication provider tag context: required identity is missing")
@@ -125,63 +127,53 @@ func (repository *SetupManagerRepository) ReadPublicationProviderTagContextForPo
 func (repository *SetupManagerRepository) ReadRecheckProviderTags(ctx context.Context, releaseID, positionID uuid.UUID, endpoint, identity string) (*PublicationProviderTagContext, error) {
 	var result *PublicationProviderTagContext
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, identity, &result, nil)
+		return readBoundMusicBrainzTags(ctx, tx, releaseID, positionID, endpoint, identity, &result, nil)
 	})
 	return result, err
 }
 
-// readPublicationProviderTagContextForPositionTx derives the provider keys from
-// the selected local bindings inside the caller's transaction without taking
-// locks.
-func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext) error {
-	choice, err := readMetadataEdition(ctx, tx, releaseID, positionID)
+// Matching evaluates the live assignment independently of the metadata decision.
+func readBoundMusicBrainzTags(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, identity string, result **PublicationProviderTagContext, pending *bool) error {
+	var choice metadataEdition
+	err := tx.NewRaw(`SELECT p.code,b.provider_id,b.provider_release_id,b.provider_track_id
+		FROM bound_metadata_pair b JOIN provider p ON p.id=b.provider_id
+		WHERE b.release_id=? AND b.position_id=? AND p.code='musicbrainz'`, releaseID, positionID).Scan(ctx, &choice)
+	if err == sql.ErrNoRows {
+		return ErrPublicationAdmissionConflict
+	}
 	if err != nil {
 		return err
 	}
-	if choice.Code != "musicbrainz" {
-		return ErrPublicationAdmissionConflict
-	}
+	return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, identity, result, pending, choice)
+}
+
+func readPublicationProviderTagContextForPositionTx(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext) error {
 	return readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, result, nil)
 }
 
-// readPublicationProviderTagContextForPositionTxWithAvailability is used by
-// reconciliation, which may defer only when the accepted release graph itself
-// has not arrived. All other failures remain errors, as they are for strict
-// admission readers.
-func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext, graphPending *bool) error {
+// An explicit preview pair replaces the whole choice, even within one edition.
+// A missing track in either mode is a gap, never a request to consult bindings.
+func publicationEdition(ctx context.Context, tx bun.IDB, releaseID, positionID uuid.UUID, candidate []metadataEdition) (metadataEdition, error) {
+	switch len(candidate) {
+	case 0:
+		return readMetadataEdition(ctx, tx, releaseID, positionID)
+	case 1:
+		return candidate[0], nil
+	default:
+		return metadataEdition{}, ErrPublicationAdmissionConflict
+	}
+}
+
+func readPublicationProviderTagContextForPositionTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity string, result **PublicationProviderTagContext, graphPending *bool, candidate ...metadataEdition) error {
 	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" {
 		return fmt.Errorf("read publication provider tag context: required identity is missing")
 	}
-	var binding struct {
-		ReleaseKey string `bun:"release_key"`
-		TrackKey   string `bun:"track_key"`
-	}
-	err := tx.NewRaw(`SELECT release.provider_key AS release_key, track_binding.provider_track_id::text AS track_key
-		FROM provider_local_release release_binding
-		JOIN provider_local_track track_binding ON track_binding.provider_id=release_binding.provider_id
-		JOIN provider ON provider.id=release_binding.provider_id AND provider.code='musicbrainz'
-		JOIN provider_release release ON release.id=release_binding.provider_release_id AND release.provider_id=release_binding.provider_id
-		JOIN provider_source_release_track track ON track.provider_id=track_binding.provider_id
-			AND track.track_id=track_binding.provider_track_id AND track.release_id=release_binding.provider_release_id AND track.present=true
-		JOIN release_track local_edge ON local_edge.release_id=release_binding.local_release_id
-			AND local_edge.track_id=track_binding.local_track_id AND local_edge.id=?
-		WHERE release_binding.local_release_id=?
-		ORDER BY release.provider_key,track_binding.provider_track_id`, positionID, releaseID).Scan(ctx, &binding)
-	if err == sql.ErrNoRows {
-		return fmt.Errorf("read publication provider tag context: selected local position has no accepted MusicBrainz binding: %w", ErrPublicationAdmissionConflict)
-	}
+	choice, err := publicationEdition(ctx, tx, releaseID, positionID, candidate)
 	if err != nil {
-		return fmt.Errorf("read publication provider tag context: resolve local provider binding: %w", err)
+		return err
 	}
-	if binding.ReleaseKey == "" || binding.TrackKey == "" {
-		return fmt.Errorf("read publication provider tag context: selected local provider binding is incomplete: %w", ErrPublicationAdmissionConflict)
-	}
-	return readPublicationProviderTagContextTxWithAvailability(ctx, tx, releaseID, positionID, endpoint, expectedIdentity, binding.ReleaseKey, binding.TrackKey, result, graphPending)
-}
-
-func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx bun.Tx, releaseID, positionID uuid.UUID, endpoint, expectedIdentity, releaseKey, trackKey string, result **PublicationProviderTagContext, graphPending *bool) error {
-	if releaseID == uuid.Nil || positionID == uuid.Nil || endpoint == "" || expectedIdentity == "" || releaseKey == "" || trackKey == "" {
-		return fmt.Errorf("read publication provider tag context: required identity is missing")
+	if choice.Code != "musicbrainz" || choice.ProviderTrackID == uuid.Nil {
+		return ErrPublicationAdmissionConflict
 	}
 	var source ProviderSource
 	if err := tx.NewRaw(`SELECT id,provider_id,namespace,endpoint,configuration_identity FROM provider_source
@@ -190,6 +182,21 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 		endpoint, expectedIdentity).Scan(ctx, &source); err != nil {
 		return fmt.Errorf("read publication provider tag context: read active source: %w", err)
 	}
+	if choice.ProviderID != uuid.Nil && choice.ProviderID != source.ProviderID {
+		return ErrPublicationAdmissionConflict
+	}
+	var releaseKey string
+	err = tx.NewRaw(`SELECT r.provider_key FROM provider_release r
+		JOIN provider_source_release_track t ON t.provider_id=r.provider_id AND t.release_id=r.id
+		WHERE r.provider_id=? AND r.id=? AND t.provider_source_id=? AND t.track_id=? AND t.present`,
+		source.ProviderID, choice.ProviderReleaseID, source.ID, choice.ProviderTrackID).Scan(ctx, &releaseKey)
+	if err == sql.ErrNoRows {
+		return ErrPublicationAdmissionConflict
+	}
+	if err != nil {
+		return fmt.Errorf("read publication provider tag context: resolve pair: %w", err)
+	}
+	trackKey := choice.ProviderTrackID.String()
 	snapshot, err := readPublicationProviderProjection(ctx, tx, source, releaseKey, trackKey)
 	if err != nil {
 		return fmt.Errorf("read publication provider tag context: read accepted projection: %w", err)
@@ -204,6 +211,9 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 		}
 	}
 	_, hasTrackEvidence := releaseEvidence(release, "__tracks")
+	if release != nil && release.ID != choice.ProviderReleaseID {
+		return ErrPublicationAdmissionConflict
+	}
 	if release == nil || !hasTrackEvidence {
 		if graphPending != nil {
 			*graphPending = true
@@ -237,7 +247,7 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 			ctxSnapshot.ArtistEntities = append(ctxSnapshot.ArtistEntities, entity)
 		}
 	}
-	if err := readPublicationProviderTagOwners(ctx, tx, release.ID, selected.ID, releaseID, positionID, &ctxSnapshot); err != nil {
+	if err := readPublicationProviderTagOwners(ctx, tx, release.ID, selected.ID, releaseID, positionID, &ctxSnapshot, choice.binding); err != nil {
 		return fmt.Errorf("read publication provider tag context: read local owners: %w", err)
 	}
 	ctxSnapshot.GenreArtists = []FirstPublicationGenreArtist{}
@@ -266,6 +276,14 @@ func readPublicationProviderTagContextTxWithAvailability(ctx context.Context, tx
 		return fmt.Errorf("encode publication provider tag context: %w", err)
 	}
 	digest := sha256.Sum256(encoded)
+	projection := ctxSnapshot
+	projection.ReleaseOwner.BindingMethod, projection.ReleaseOwner.BindingDecisionOrigin = "", nil
+	projection.TrackOwner.BindingMethod, projection.TrackOwner.BindingDecisionOrigin = "", nil
+	projection.RecordingOwner.BindingMethod, projection.RecordingOwner.BindingDecisionOrigin = "", nil
+	ctxSnapshot.ProjectionDigest, err = metadataDigest(projection)
+	if err != nil {
+		return err
+	}
 	ctxSnapshot.Digest = hex.EncodeToString(digest[:])
 	*result = &ctxSnapshot
 	return nil
@@ -304,7 +322,7 @@ func readPublicationProviderTagArtists(ctx context.Context, tx bun.Tx, providerI
 	return rows, nil
 }
 
-func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerReleaseID, providerTrackID, requestedReleaseID, requestedPositionID uuid.UUID, result *PublicationProviderTagContext) error {
+func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerReleaseID, providerTrackID, requestedReleaseID, requestedPositionID uuid.UUID, result *PublicationProviderTagContext, view *recordingBindingView) error {
 	var releaseOwner struct {
 		ID       uuid.UUID       `bun:"id,type:uuid"`
 		Title    string          `bun:"title"`
@@ -313,7 +331,9 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Method   string          `bun:"method"`
 		Origin   *string         `bun:"decision_origin"`
 	}
-	queryRelease := `SELECT r.id,r.title,r.metadata,r.metadata_revision,m.method,m.decision_origin FROM provider_local_release m JOIN local_release r ON r.id=m.local_release_id WHERE m.provider_id=? AND m.provider_release_id=? AND r.id=?`
+	queryRelease := `SELECT r.id,r.title,r.metadata,r.metadata_revision,COALESCE(m.method,'') AS method,m.decision_origin
+		FROM local_release r LEFT JOIN provider_local_release m ON r.id=m.local_release_id AND m.provider_id=? AND m.provider_release_id=?
+		WHERE r.id=?`
 	if err := tx.NewRaw(queryRelease, result.Source.ProviderID, providerReleaseID, requestedReleaseID).Scan(ctx, &releaseOwner); err != nil {
 		return fmt.Errorf("read bound release owner: %w", err)
 	}
@@ -342,8 +362,11 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 		Method   string          `bun:"method"`
 		Origin   *string         `bun:"decision_origin"`
 	}
-	queryTrack := `SELECT local_track.id,local_track.title,local_track.metadata,local_track.metadata_revision,m.method,m.decision_origin FROM provider_local_track m JOIN local_track ON local_track.id=m.local_track_id WHERE m.provider_id=? AND m.provider_track_id=? AND m.local_track_id=?`
-	if err := tx.NewRaw(queryTrack, result.Source.ProviderID, providerTrackID, edge.TrackID).Scan(ctx, &trackOwner); err != nil {
+	queryTrack := `SELECT local_track.id,local_track.title,local_track.metadata,local_track.metadata_revision,COALESCE(m.method,'') AS method,m.decision_origin
+		FROM local_track LEFT JOIN provider_local_track m ON local_track.id=m.local_track_id
+			AND m.provider_id=? AND m.provider_track_id=? AND m.binding_release_id=?
+		WHERE local_track.id=?`
+	if err := tx.NewRaw(queryTrack, result.Source.ProviderID, providerTrackID, providerReleaseID, edge.TrackID).Scan(ctx, &trackOwner); err != nil {
 		return fmt.Errorf("read bound local track owner: %w", err)
 	}
 	result.TrackOwner = publicationTagOwner(trackOwner.ID, trackOwner.Metadata, trackOwner.Revision, trackOwner.Method, trackOwner.Origin)
@@ -363,6 +386,14 @@ func readPublicationProviderTagOwners(ctx context.Context, tx bun.Tx, providerRe
 	}
 	result.RecordingOwner = publicationTagOwner(recordingOwner.ID, recordingOwner.Metadata, recordingOwner.Revision, "", nil)
 	result.RecordingOwner.Title = recordingOwner.Title
+	if entity := view.entity(result.Source.ProviderID, *edge.RecordingID); entity != nil {
+		if result.Position.RecordingProviderKey == view.key {
+			result.RecordingBound = true
+			result.RecordingOwner.BindingMethod = view.method
+			result.RecordingOwner.BindingDecisionOrigin = view.origin
+		}
+		return nil
+	}
 	var binding struct {
 		Method string  `bun:"method"`
 		Origin *string `bun:"decision_origin"`

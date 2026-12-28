@@ -32,6 +32,19 @@ import type {
   BrowseServerDirectoriesParams,
   CatalogBody,
   CatalogConfirmInputBody,
+  CatalogMatchCandidate,
+  CatalogMatchConfirmInputBody,
+  CatalogMatchDraft,
+  CatalogMatchEdition,
+  CatalogMatchLookup,
+  CatalogMatchPreviewResponse,
+  CatalogMatchReceipt,
+  CatalogMatchRefreshAction,
+  CatalogMatchRefreshRequest,
+  CatalogMatchRefreshStatus,
+  CatalogMatchResults,
+  CatalogMatchSearch,
+  CatalogMatchStart,
   CatalogPoliciesUpdate,
   CatalogPolicy,
   CatalogPolicyUpdate,
@@ -145,16 +158,26 @@ import type {
   MatchingReview,
   MatchingReviewTrackAssignment,
   MediaPolicy,
-  MetadataEditionPin,
   MetadataEditionSettings,
   MetadataSource,
+  MetadataSourceCommand,
+  MetadataSourceConfirm,
+  MetadataSourceConfirmation,
+  MetadataSourcePrepare,
+  MetadataSourcePreview,
   MovePreflightBody,
   MovePreflightInputBody,
   OperationResponse,
   OperationsBody,
   OperationsPipelineBody,
-  PinMetadataEditionParams,
+  PrepareOutputBody,
   PublicationLyricsInputBody,
+  RecordingIdentityConfirm,
+  RecordingIdentityDraft,
+  RecordingIdentityLookup,
+  RecordingIdentityLookupResponse,
+  RecordingIdentityPreviewResponse,
+  RecordingIdentityReceipt,
   ReleaseCoverBatch,
   ReleaseCoverGalleryStatus,
   ReleaseCoverSummary,
@@ -175,7 +198,6 @@ import type {
   SourcesBody,
   StartInstallBody,
   StartMoveBody,
-  UnpinMetadataEditionParams,
   UpdateAcoustIDApplicationKeyBody,
   UpdateLRCLIBBody,
   UpdateLogLevelBody,
@@ -4258,7 +4280,7 @@ export type getLibraryMusicBrainzRematchCandidateResponseError = (getLibraryMusi
 
 export type getLibraryMusicBrainzRematchCandidateResponse = (getLibraryMusicBrainzRematchCandidateResponseSuccess | getLibraryMusicBrainzRematchCandidateResponseError)
 
-export const getGetLibraryMusicBrainzRematchCandidateUrl = (kind: 'artist' | 'recording',
+export const getGetLibraryMusicBrainzRematchCandidateUrl = (kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams,) => {
   const normalizedParams = new URLSearchParams();
@@ -4276,9 +4298,9 @@ export const getGetLibraryMusicBrainzRematchCandidateUrl = (kind: 'artist' | 're
 }
 
 /**
- * @summary Read a verified MusicBrainz entity rematch candidate
+ * @summary Read a verified MusicBrainz artist rematch candidate
  */
-export const getLibraryMusicBrainzRematchCandidate = async (kind: 'artist' | 'recording',
+export const getLibraryMusicBrainzRematchCandidate = async (kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options?: RequestInit): Promise<getLibraryMusicBrainzRematchCandidateResponse> => {
 
@@ -4302,7 +4324,7 @@ export const getLibraryMusicBrainzRematchCandidate = async (kind: 'artist' | 're
 
 
 
-export const getGetLibraryMusicBrainzRematchCandidateQueryKey = (kind: 'artist' | 'recording',
+export const getGetLibraryMusicBrainzRematchCandidateQueryKey = (kind: 'artist',
     localId: string,
     params?: GetLibraryMusicBrainzRematchCandidateParams,) => {
     return [
@@ -4311,7 +4333,7 @@ export const getGetLibraryMusicBrainzRematchCandidateQueryKey = (kind: 'artist' 
     }
 
 
-export const getGetLibraryMusicBrainzRematchCandidateQueryOptions = <TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(kind: 'artist' | 'recording',
+export const getGetLibraryMusicBrainzRematchCandidateQueryOptions = <TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
 ) => {
@@ -4336,7 +4358,7 @@ export type GetLibraryMusicBrainzRematchCandidateQueryError = ErrorModel
 
 
 export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
- kind: 'artist' | 'recording',
+ kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -4348,7 +4370,7 @@ export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnT
  , queryClient?: QueryClient
   ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
- kind: 'artist' | 'recording',
+ kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -4360,17 +4382,17 @@ export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnT
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
- kind: 'artist' | 'recording',
+ kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
  , queryClient?: QueryClient
   ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
 /**
- * @summary Read a verified MusicBrainz entity rematch candidate
+ * @summary Read a verified MusicBrainz artist rematch candidate
  */
 
 export function useGetLibraryMusicBrainzRematchCandidate<TData = Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError = ErrorModel>(
- kind: 'artist' | 'recording',
+ kind: 'artist',
     localId: string,
     params: GetLibraryMusicBrainzRematchCandidateParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLibraryMusicBrainzRematchCandidate>>, TError, TData>>, fetch?: RequestInit}
  , queryClient?: QueryClient
@@ -4433,7 +4455,7 @@ export type confirmLibraryMusicBrainzRematchResponseError = (confirmLibraryMusic
 
 export type confirmLibraryMusicBrainzRematchResponse = (confirmLibraryMusicBrainzRematchResponseSuccess | confirmLibraryMusicBrainzRematchResponseError)
 
-export const getConfirmLibraryMusicBrainzRematchUrl = (kind: 'artist' | 'recording',
+export const getConfirmLibraryMusicBrainzRematchUrl = (kind: 'artist',
     localId: string,) => {
 
 
@@ -4443,9 +4465,9 @@ export const getConfirmLibraryMusicBrainzRematchUrl = (kind: 'artist' | 'recordi
 }
 
 /**
- * @summary Confirm a MusicBrainz entity rematch candidate
+ * @summary Confirm a MusicBrainz artist rematch candidate
  */
-export const confirmLibraryMusicBrainzRematch = async (kind: 'artist' | 'recording',
+export const confirmLibraryMusicBrainzRematch = async (kind: 'artist',
     localId: string,
     libraryMusicBrainzRematchConfirmInputBody: NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>, options?: RequestInit): Promise<confirmLibraryMusicBrainzRematchResponse> => {
 
@@ -4515,10 +4537,10 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
     export type ConfirmLibraryMusicBrainzRematchMutationResult = NonNullable<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>>
     export type ConfirmLibraryMusicBrainzRematchMutationBody = NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>
     export type ConfirmLibraryMusicBrainzRematchMutationError = ErrorModel
-    export type ConfirmLibraryMusicBrainzRematchMutationVariables = {kind: 'artist' | 'recording';localId: string;data: NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>}
+    export type ConfirmLibraryMusicBrainzRematchMutationVariables = {kind: 'artist';localId: string;data: NonReadonly<LibraryMusicBrainzRematchConfirmInputBody>}
 
     /**
- * @summary Confirm a MusicBrainz entity rematch candidate
+ * @summary Confirm a MusicBrainz artist rematch candidate
  */
 export const useConfirmLibraryMusicBrainzRematch = <TError = ErrorModel,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmLibraryMusicBrainzRematch>>, TError,ConfirmLibraryMusicBrainzRematchMutationVariables, TContext>, fetch?: RequestInit}
@@ -4575,7 +4597,7 @@ export type startLibraryMusicBrainzRematchLookupResponseError = (startLibraryMus
 
 export type startLibraryMusicBrainzRematchLookupResponse = (startLibraryMusicBrainzRematchLookupResponseSuccess | startLibraryMusicBrainzRematchLookupResponseError)
 
-export const getStartLibraryMusicBrainzRematchLookupUrl = (kind: 'artist' | 'recording',
+export const getStartLibraryMusicBrainzRematchLookupUrl = (kind: 'artist',
     localId: string,) => {
 
 
@@ -4585,9 +4607,9 @@ export const getStartLibraryMusicBrainzRematchLookupUrl = (kind: 'artist' | 'rec
 }
 
 /**
- * @summary Look up a proposed MusicBrainz entity for manual rematching
+ * @summary Look up a proposed MusicBrainz artist for manual rematching
  */
-export const startLibraryMusicBrainzRematchLookup = async (kind: 'artist' | 'recording',
+export const startLibraryMusicBrainzRematchLookup = async (kind: 'artist',
     localId: string,
     libraryReleaseRematchSelection: NonReadonly<LibraryReleaseRematchSelection>, options?: RequestInit): Promise<startLibraryMusicBrainzRematchLookupResponse> => {
 
@@ -4657,10 +4679,10 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
     export type StartLibraryMusicBrainzRematchLookupMutationResult = NonNullable<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>>
     export type StartLibraryMusicBrainzRematchLookupMutationBody = NonReadonly<LibraryReleaseRematchSelection>
     export type StartLibraryMusicBrainzRematchLookupMutationError = ErrorModel
-    export type StartLibraryMusicBrainzRematchLookupMutationVariables = {kind: 'artist' | 'recording';localId: string;data: NonReadonly<LibraryReleaseRematchSelection>}
+    export type StartLibraryMusicBrainzRematchLookupMutationVariables = {kind: 'artist';localId: string;data: NonReadonly<LibraryReleaseRematchSelection>}
 
     /**
- * @summary Look up a proposed MusicBrainz entity for manual rematching
+ * @summary Look up a proposed MusicBrainz artist for manual rematching
  */
 export const useStartLibraryMusicBrainzRematchLookup = <TError = ErrorModel,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof startLibraryMusicBrainzRematchLookup>>, TError,StartLibraryMusicBrainzRematchLookupMutationVariables, TContext>, fetch?: RequestInit}
@@ -6190,6 +6212,1651 @@ export function useGetLibraryRelease<TData = Awaited<ReturnType<typeof getLibrar
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
   const queryOptions = getGetLibraryReleaseQueryOptions(releaseId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type getCatalogMatchCandidateResponse200 = {
+  data: CatalogMatchCandidate
+  status: 200
+}
+
+export type getCatalogMatchCandidateResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchCandidateResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchCandidateResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getCatalogMatchCandidateResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchCandidateResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchCandidateResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchCandidateResponseSuccess = (getCatalogMatchCandidateResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchCandidateResponseError = (getCatalogMatchCandidateResponse400 | getCatalogMatchCandidateResponse404 | getCatalogMatchCandidateResponse409 | getCatalogMatchCandidateResponse422 | getCatalogMatchCandidateResponse500 | getCatalogMatchCandidateResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchCandidateResponse = (getCatalogMatchCandidateResponseSuccess | getCatalogMatchCandidateResponseError)
+
+export const getGetCatalogMatchCandidateUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/candidate`
+}
+
+/**
+ * @summary Suggest catalog tracks for unassigned positions
+ */
+export const getCatalogMatchCandidate = async (releaseId: string,
+    catalogMatchDraft: NonReadonly<CatalogMatchDraft>, options?: RequestInit): Promise<getCatalogMatchCandidateResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getGetCatalogMatchCandidateUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchDraft)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchCandidateResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchCandidateResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchCandidateMutationKey = () => ['getCatalogMatchCandidate'] as const;
+
+export const getGetCatalogMatchCandidateMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof getCatalogMatchCandidate>>, TError,GetCatalogMatchCandidateMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof getCatalogMatchCandidate>>, TError,GetCatalogMatchCandidateMutationVariables, TContext> => {
+
+const mutationKey = getGetCatalogMatchCandidateMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof getCatalogMatchCandidate>>, GetCatalogMatchCandidateMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  getCatalogMatchCandidate(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type GetCatalogMatchCandidateMutationResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchCandidate>>>
+    export type GetCatalogMatchCandidateMutationBody = NonReadonly<CatalogMatchDraft>
+    export type GetCatalogMatchCandidateMutationError = ErrorModel
+    export type GetCatalogMatchCandidateMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchDraft>}
+
+    /**
+ * @summary Suggest catalog tracks for unassigned positions
+ */
+export const useGetCatalogMatchCandidate = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof getCatalogMatchCandidate>>, TError,GetCatalogMatchCandidateMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof getCatalogMatchCandidate>>,
+        TError,
+        GetCatalogMatchCandidateMutationVariables,
+        TContext
+      > => {
+      return useMutation(getGetCatalogMatchCandidateMutationOptions(options), queryClient);
+    }
+
+export type confirmCatalogMatchResponse200 = {
+  data: CatalogMatchReceipt
+  status: 200
+}
+
+export type confirmCatalogMatchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmCatalogMatchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmCatalogMatchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmCatalogMatchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmCatalogMatchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmCatalogMatchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmCatalogMatchResponseSuccess = (confirmCatalogMatchResponse200) & {
+  headers: Headers;
+};
+export type confirmCatalogMatchResponseError = (confirmCatalogMatchResponse400 | confirmCatalogMatchResponse404 | confirmCatalogMatchResponse409 | confirmCatalogMatchResponse422 | confirmCatalogMatchResponse500 | confirmCatalogMatchResponse503) & {
+  headers: Headers;
+};
+
+export type confirmCatalogMatchResponse = (confirmCatalogMatchResponseSuccess | confirmCatalogMatchResponseError)
+
+export const getConfirmCatalogMatchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/confirm`
+}
+
+/**
+ * @summary Confirm a complete catalog match preview
+ */
+export const confirmCatalogMatch = async (releaseId: string,
+    catalogMatchConfirmInputBody: NonReadonly<CatalogMatchConfirmInputBody>, options?: RequestInit): Promise<confirmCatalogMatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmCatalogMatchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchConfirmInputBody)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmCatalogMatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmCatalogMatchResponse
+}
+
+
+
+
+
+export const getConfirmCatalogMatchMutationKey = () => ['confirmCatalogMatch'] as const;
+
+export const getConfirmCatalogMatchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogMatch>>, TError,ConfirmCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogMatch>>, TError,ConfirmCatalogMatchMutationVariables, TContext> => {
+
+const mutationKey = getConfirmCatalogMatchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmCatalogMatch>>, ConfirmCatalogMatchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  confirmCatalogMatch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmCatalogMatchMutationResult = NonNullable<Awaited<ReturnType<typeof confirmCatalogMatch>>>
+    export type ConfirmCatalogMatchMutationBody = NonReadonly<CatalogMatchConfirmInputBody>
+    export type ConfirmCatalogMatchMutationError = ErrorModel
+    export type ConfirmCatalogMatchMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchConfirmInputBody>}
+
+    /**
+ * @summary Confirm a complete catalog match preview
+ */
+export const useConfirmCatalogMatch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmCatalogMatch>>, TError,ConfirmCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmCatalogMatch>>,
+        TError,
+        ConfirmCatalogMatchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmCatalogMatchMutationOptions(options), queryClient);
+    }
+
+export type lookupCatalogMatchResponse200 = {
+  data: CatalogMatchStart
+  status: 200
+}
+
+export type lookupCatalogMatchResponse202 = {
+  data: CatalogMatchStart
+  status: 202
+}
+
+export type lookupCatalogMatchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type lookupCatalogMatchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type lookupCatalogMatchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type lookupCatalogMatchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type lookupCatalogMatchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type lookupCatalogMatchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type lookupCatalogMatchResponseSuccess = (lookupCatalogMatchResponse200 | lookupCatalogMatchResponse202) & {
+  headers: Headers;
+};
+export type lookupCatalogMatchResponseError = (lookupCatalogMatchResponse400 | lookupCatalogMatchResponse404 | lookupCatalogMatchResponse409 | lookupCatalogMatchResponse422 | lookupCatalogMatchResponse500 | lookupCatalogMatchResponse503) & {
+  headers: Headers;
+};
+
+export type lookupCatalogMatchResponse = (lookupCatalogMatchResponseSuccess | lookupCatalogMatchResponseError)
+
+export const getLookupCatalogMatchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/lookup`
+}
+
+/**
+ * @summary Resolve a Local edition or acquire an exact MusicBrainz release
+ */
+export const lookupCatalogMatch = async (releaseId: string,
+    catalogMatchLookup: NonReadonly<CatalogMatchLookup>, options?: RequestInit): Promise<lookupCatalogMatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getLookupCatalogMatchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchLookup)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: lookupCatalogMatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as lookupCatalogMatchResponse
+}
+
+
+
+
+
+export const getLookupCatalogMatchMutationKey = () => ['lookupCatalogMatch'] as const;
+
+export const getLookupCatalogMatchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof lookupCatalogMatch>>, TError,LookupCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof lookupCatalogMatch>>, TError,LookupCatalogMatchMutationVariables, TContext> => {
+
+const mutationKey = getLookupCatalogMatchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof lookupCatalogMatch>>, LookupCatalogMatchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  lookupCatalogMatch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type LookupCatalogMatchMutationResult = NonNullable<Awaited<ReturnType<typeof lookupCatalogMatch>>>
+    export type LookupCatalogMatchMutationBody = NonReadonly<CatalogMatchLookup>
+    export type LookupCatalogMatchMutationError = ErrorModel
+    export type LookupCatalogMatchMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchLookup>}
+
+    /**
+ * @summary Resolve a Local edition or acquire an exact MusicBrainz release
+ */
+export const useLookupCatalogMatch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof lookupCatalogMatch>>, TError,LookupCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof lookupCatalogMatch>>,
+        TError,
+        LookupCatalogMatchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getLookupCatalogMatchMutationOptions(options), queryClient);
+    }
+
+export type getCatalogMatchLookupResponse200 = {
+  data: CatalogMatchEdition
+  status: 200
+}
+
+export type getCatalogMatchLookupResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchLookupResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchLookupResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getCatalogMatchLookupResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchLookupResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchLookupResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchLookupResponseSuccess = (getCatalogMatchLookupResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchLookupResponseError = (getCatalogMatchLookupResponse400 | getCatalogMatchLookupResponse404 | getCatalogMatchLookupResponse409 | getCatalogMatchLookupResponse422 | getCatalogMatchLookupResponse500 | getCatalogMatchLookupResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchLookupResponse = (getCatalogMatchLookupResponseSuccess | getCatalogMatchLookupResponseError)
+
+export const getGetCatalogMatchLookupUrl = (releaseId: string,
+    operationId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/lookup/${operationId}`
+}
+
+/**
+ * @summary Resolve a fresh MusicBrainz lookup to a candidate edition
+ */
+export const getCatalogMatchLookup = async (releaseId: string,
+    operationId: string, options?: RequestInit): Promise<getCatalogMatchLookupResponse> => {
+
+  const res = await fetch(getGetCatalogMatchLookupUrl(releaseId,operationId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchLookupResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchLookupResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchLookupQueryKey = (releaseId: string,
+    operationId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/catalog-match/lookup/${operationId}`
+    ] as const;
+    }
+
+
+export const getGetCatalogMatchLookupQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError = ErrorModel>(releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogMatchLookupQueryKey(releaseId,operationId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogMatchLookup>>> = ({ signal }) => getCatalogMatchLookup(releaseId,operationId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && operationId !== null && operationId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogMatchLookupQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchLookup>>>
+export type GetCatalogMatchLookupQueryError = ErrorModel
+
+
+export function useGetCatalogMatchLookup<TData = Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchLookup>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchLookup>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchLookup<TData = Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchLookup>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchLookup>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchLookup<TData = Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Resolve a fresh MusicBrainz lookup to a candidate edition
+ */
+
+export function useGetCatalogMatchLookup<TData = Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchLookup>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogMatchLookupQueryOptions(releaseId,operationId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type getCatalogMatchRefreshActionResponse200 = {
+  data: CatalogMatchRefreshAction
+  status: 200
+}
+
+export type getCatalogMatchRefreshActionResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchRefreshActionResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchRefreshActionResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getCatalogMatchRefreshActionResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchRefreshActionResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchRefreshActionResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchRefreshActionResponseSuccess = (getCatalogMatchRefreshActionResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchRefreshActionResponseError = (getCatalogMatchRefreshActionResponse400 | getCatalogMatchRefreshActionResponse404 | getCatalogMatchRefreshActionResponse409 | getCatalogMatchRefreshActionResponse422 | getCatalogMatchRefreshActionResponse500 | getCatalogMatchRefreshActionResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchRefreshActionResponse = (getCatalogMatchRefreshActionResponseSuccess | getCatalogMatchRefreshActionResponseError)
+
+export const getGetCatalogMatchRefreshActionUrl = (releaseId: string,
+    operationId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/lookup/${operationId}/refresh`
+}
+
+/**
+ * @summary Check refresh authority after a lookup requires refresh
+ */
+export const getCatalogMatchRefreshAction = async (releaseId: string,
+    operationId: string, options?: RequestInit): Promise<getCatalogMatchRefreshActionResponse> => {
+
+  const res = await fetch(getGetCatalogMatchRefreshActionUrl(releaseId,operationId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchRefreshActionResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchRefreshActionResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchRefreshActionQueryKey = (releaseId: string,
+    operationId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/catalog-match/lookup/${operationId}/refresh`
+    ] as const;
+    }
+
+
+export const getGetCatalogMatchRefreshActionQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError = ErrorModel>(releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogMatchRefreshActionQueryKey(releaseId,operationId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>> = ({ signal }) => getCatalogMatchRefreshAction(releaseId,operationId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && operationId !== null && operationId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogMatchRefreshActionQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>>
+export type GetCatalogMatchRefreshActionQueryError = ErrorModel
+
+
+export function useGetCatalogMatchRefreshAction<TData = Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchRefreshAction<TData = Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchRefreshAction<TData = Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Check refresh authority after a lookup requires refresh
+ */
+
+export function useGetCatalogMatchRefreshAction<TData = Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefreshAction>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogMatchRefreshActionQueryOptions(releaseId,operationId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type previewCatalogMatchResponse200 = {
+  data: CatalogMatchPreviewResponse
+  status: 200
+}
+
+export type previewCatalogMatchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type previewCatalogMatchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type previewCatalogMatchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type previewCatalogMatchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type previewCatalogMatchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type previewCatalogMatchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type previewCatalogMatchResponseSuccess = (previewCatalogMatchResponse200) & {
+  headers: Headers;
+};
+export type previewCatalogMatchResponseError = (previewCatalogMatchResponse400 | previewCatalogMatchResponse404 | previewCatalogMatchResponse409 | previewCatalogMatchResponse422 | previewCatalogMatchResponse500 | previewCatalogMatchResponse503) & {
+  headers: Headers;
+};
+
+export type previewCatalogMatchResponse = (previewCatalogMatchResponseSuccess | previewCatalogMatchResponseError)
+
+export const getPreviewCatalogMatchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/preview`
+}
+
+/**
+ * @summary Preview the submitted catalog pairs without filling gaps
+ */
+export const previewCatalogMatch = async (releaseId: string,
+    catalogMatchDraft: NonReadonly<CatalogMatchDraft>, options?: RequestInit): Promise<previewCatalogMatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPreviewCatalogMatchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchDraft)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: previewCatalogMatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as previewCatalogMatchResponse
+}
+
+
+
+
+
+export const getPreviewCatalogMatchMutationKey = () => ['previewCatalogMatch'] as const;
+
+export const getPreviewCatalogMatchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewCatalogMatch>>, TError,PreviewCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof previewCatalogMatch>>, TError,PreviewCatalogMatchMutationVariables, TContext> => {
+
+const mutationKey = getPreviewCatalogMatchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewCatalogMatch>>, PreviewCatalogMatchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  previewCatalogMatch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewCatalogMatchMutationResult = NonNullable<Awaited<ReturnType<typeof previewCatalogMatch>>>
+    export type PreviewCatalogMatchMutationBody = NonReadonly<CatalogMatchDraft>
+    export type PreviewCatalogMatchMutationError = ErrorModel
+    export type PreviewCatalogMatchMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchDraft>}
+
+    /**
+ * @summary Preview the submitted catalog pairs without filling gaps
+ */
+export const usePreviewCatalogMatch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewCatalogMatch>>, TError,PreviewCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewCatalogMatch>>,
+        TError,
+        PreviewCatalogMatchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewCatalogMatchMutationOptions(options), queryClient);
+    }
+
+export type getCatalogMatchReceiptResponse200 = {
+  data: CatalogMatchReceipt
+  status: 200
+}
+
+export type getCatalogMatchReceiptResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchReceiptResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchReceiptResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchReceiptResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchReceiptResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchReceiptResponseSuccess = (getCatalogMatchReceiptResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchReceiptResponseError = (getCatalogMatchReceiptResponse400 | getCatalogMatchReceiptResponse404 | getCatalogMatchReceiptResponse422 | getCatalogMatchReceiptResponse500 | getCatalogMatchReceiptResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchReceiptResponse = (getCatalogMatchReceiptResponseSuccess | getCatalogMatchReceiptResponseError)
+
+export const getGetCatalogMatchReceiptUrl = (releaseId: string,
+    requestId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/receipts/${requestId}`
+}
+
+/**
+ * @summary Read a committed catalog match for this release
+ */
+export const getCatalogMatchReceipt = async (releaseId: string,
+    requestId: string, options?: RequestInit): Promise<getCatalogMatchReceiptResponse> => {
+
+  const res = await fetch(getGetCatalogMatchReceiptUrl(releaseId,requestId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchReceiptResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchReceiptResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchReceiptQueryKey = (releaseId: string,
+    requestId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/catalog-match/receipts/${requestId}`
+    ] as const;
+    }
+
+
+export const getGetCatalogMatchReceiptQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError = ErrorModel>(releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogMatchReceiptQueryKey(releaseId,requestId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogMatchReceipt>>> = ({ signal }) => getCatalogMatchReceipt(releaseId,requestId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && requestId !== null && requestId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogMatchReceiptQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchReceipt>>>
+export type GetCatalogMatchReceiptQueryError = ErrorModel
+
+
+export function useGetCatalogMatchReceipt<TData = Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchReceipt<TData = Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchReceipt<TData = Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read a committed catalog match for this release
+ */
+
+export function useGetCatalogMatchReceipt<TData = Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogMatchReceiptQueryOptions(releaseId,requestId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type refreshCatalogMatchResponse202 = {
+  data: CatalogMatchStart
+  status: 202
+}
+
+export type refreshCatalogMatchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type refreshCatalogMatchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type refreshCatalogMatchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type refreshCatalogMatchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type refreshCatalogMatchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type refreshCatalogMatchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type refreshCatalogMatchResponseSuccess = (refreshCatalogMatchResponse202) & {
+  headers: Headers;
+};
+export type refreshCatalogMatchResponseError = (refreshCatalogMatchResponse400 | refreshCatalogMatchResponse404 | refreshCatalogMatchResponse409 | refreshCatalogMatchResponse422 | refreshCatalogMatchResponse500 | refreshCatalogMatchResponse503) & {
+  headers: Headers;
+};
+
+export type refreshCatalogMatchResponse = (refreshCatalogMatchResponseSuccess | refreshCatalogMatchResponseError)
+
+export const getRefreshCatalogMatchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/refresh`
+}
+
+/**
+ * @summary Refresh a linked or accepted detached MusicBrainz edition. This may republish files.
+ */
+export const refreshCatalogMatch = async (releaseId: string,
+    catalogMatchRefreshRequest: NonReadonly<CatalogMatchRefreshRequest>, options?: RequestInit): Promise<refreshCatalogMatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getRefreshCatalogMatchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchRefreshRequest)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: refreshCatalogMatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as refreshCatalogMatchResponse
+}
+
+
+
+
+
+export const getRefreshCatalogMatchMutationKey = () => ['refreshCatalogMatch'] as const;
+
+export const getRefreshCatalogMatchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshCatalogMatch>>, TError,RefreshCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof refreshCatalogMatch>>, TError,RefreshCatalogMatchMutationVariables, TContext> => {
+
+const mutationKey = getRefreshCatalogMatchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof refreshCatalogMatch>>, RefreshCatalogMatchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  refreshCatalogMatch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type RefreshCatalogMatchMutationResult = NonNullable<Awaited<ReturnType<typeof refreshCatalogMatch>>>
+    export type RefreshCatalogMatchMutationBody = NonReadonly<CatalogMatchRefreshRequest>
+    export type RefreshCatalogMatchMutationError = ErrorModel
+    export type RefreshCatalogMatchMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchRefreshRequest>}
+
+    /**
+ * @summary Refresh a linked or accepted detached MusicBrainz edition. This may republish files.
+ */
+export const useRefreshCatalogMatch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof refreshCatalogMatch>>, TError,RefreshCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof refreshCatalogMatch>>,
+        TError,
+        RefreshCatalogMatchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getRefreshCatalogMatchMutationOptions(options), queryClient);
+    }
+
+export type getCatalogMatchRefreshResponse200 = {
+  data: CatalogMatchRefreshStatus
+  status: 200
+}
+
+export type getCatalogMatchRefreshResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchRefreshResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchRefreshResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getCatalogMatchRefreshResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchRefreshResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchRefreshResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchRefreshResponseSuccess = (getCatalogMatchRefreshResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchRefreshResponseError = (getCatalogMatchRefreshResponse400 | getCatalogMatchRefreshResponse404 | getCatalogMatchRefreshResponse409 | getCatalogMatchRefreshResponse422 | getCatalogMatchRefreshResponse500 | getCatalogMatchRefreshResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchRefreshResponse = (getCatalogMatchRefreshResponseSuccess | getCatalogMatchRefreshResponseError)
+
+export const getGetCatalogMatchRefreshUrl = (releaseId: string,
+    requestId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/refresh/${requestId}`
+}
+
+/**
+ * @summary Recover a refresh and recheck the edition before a new preview
+ */
+export const getCatalogMatchRefresh = async (releaseId: string,
+    requestId: string, options?: RequestInit): Promise<getCatalogMatchRefreshResponse> => {
+
+  const res = await fetch(getGetCatalogMatchRefreshUrl(releaseId,requestId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchRefreshResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchRefreshResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchRefreshQueryKey = (releaseId: string,
+    requestId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/catalog-match/refresh/${requestId}`
+    ] as const;
+    }
+
+
+export const getGetCatalogMatchRefreshQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError = ErrorModel>(releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogMatchRefreshQueryKey(releaseId,requestId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogMatchRefresh>>> = ({ signal }) => getCatalogMatchRefresh(releaseId,requestId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && requestId !== null && requestId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogMatchRefreshQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchRefresh>>>
+export type GetCatalogMatchRefreshQueryError = ErrorModel
+
+
+export function useGetCatalogMatchRefresh<TData = Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchRefresh>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchRefresh>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchRefresh<TData = Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchRefresh>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchRefresh>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchRefresh<TData = Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Recover a refresh and recheck the edition before a new preview
+ */
+
+export function useGetCatalogMatchRefresh<TData = Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchRefresh>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogMatchRefreshQueryOptions(releaseId,requestId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type searchCatalogMatchResponse200 = {
+  data: CatalogMatchStart
+  status: 200
+}
+
+export type searchCatalogMatchResponse202 = {
+  data: CatalogMatchStart
+  status: 202
+}
+
+export type searchCatalogMatchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type searchCatalogMatchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type searchCatalogMatchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type searchCatalogMatchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type searchCatalogMatchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type searchCatalogMatchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type searchCatalogMatchResponseSuccess = (searchCatalogMatchResponse200 | searchCatalogMatchResponse202) & {
+  headers: Headers;
+};
+export type searchCatalogMatchResponseError = (searchCatalogMatchResponse400 | searchCatalogMatchResponse404 | searchCatalogMatchResponse409 | searchCatalogMatchResponse422 | searchCatalogMatchResponse500 | searchCatalogMatchResponse503) & {
+  headers: Headers;
+};
+
+export type searchCatalogMatchResponse = (searchCatalogMatchResponseSuccess | searchCatalogMatchResponseError)
+
+export const getSearchCatalogMatchUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/search`
+}
+
+/**
+ * @summary Search Local or MusicBrainz editions for a published album
+ */
+export const searchCatalogMatch = async (releaseId: string,
+    catalogMatchSearch: NonReadonly<CatalogMatchSearch>, options?: RequestInit): Promise<searchCatalogMatchResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getSearchCatalogMatchUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(catalogMatchSearch)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: searchCatalogMatchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as searchCatalogMatchResponse
+}
+
+
+
+
+
+export const getSearchCatalogMatchMutationKey = () => ['searchCatalogMatch'] as const;
+
+export const getSearchCatalogMatchMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof searchCatalogMatch>>, TError,SearchCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof searchCatalogMatch>>, TError,SearchCatalogMatchMutationVariables, TContext> => {
+
+const mutationKey = getSearchCatalogMatchMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof searchCatalogMatch>>, SearchCatalogMatchMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  searchCatalogMatch(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type SearchCatalogMatchMutationResult = NonNullable<Awaited<ReturnType<typeof searchCatalogMatch>>>
+    export type SearchCatalogMatchMutationBody = NonReadonly<CatalogMatchSearch>
+    export type SearchCatalogMatchMutationError = ErrorModel
+    export type SearchCatalogMatchMutationVariables = {releaseId: string;data: NonReadonly<CatalogMatchSearch>}
+
+    /**
+ * @summary Search Local or MusicBrainz editions for a published album
+ */
+export const useSearchCatalogMatch = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof searchCatalogMatch>>, TError,SearchCatalogMatchMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof searchCatalogMatch>>,
+        TError,
+        SearchCatalogMatchMutationVariables,
+        TContext
+      > => {
+      return useMutation(getSearchCatalogMatchMutationOptions(options), queryClient);
+    }
+
+export type getCatalogMatchSearchResponse200 = {
+  data: CatalogMatchResults
+  status: 200
+}
+
+export type getCatalogMatchSearchResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getCatalogMatchSearchResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getCatalogMatchSearchResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type getCatalogMatchSearchResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getCatalogMatchSearchResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getCatalogMatchSearchResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getCatalogMatchSearchResponseSuccess = (getCatalogMatchSearchResponse200) & {
+  headers: Headers;
+};
+export type getCatalogMatchSearchResponseError = (getCatalogMatchSearchResponse400 | getCatalogMatchSearchResponse404 | getCatalogMatchSearchResponse409 | getCatalogMatchSearchResponse422 | getCatalogMatchSearchResponse500 | getCatalogMatchSearchResponse503) & {
+  headers: Headers;
+};
+
+export type getCatalogMatchSearchResponse = (getCatalogMatchSearchResponseSuccess | getCatalogMatchSearchResponseError)
+
+export const getGetCatalogMatchSearchUrl = (releaseId: string,
+    operationId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/catalog-match/search/${operationId}`
+}
+
+/**
+ * @summary Read an accepted MusicBrainz release page
+ */
+export const getCatalogMatchSearch = async (releaseId: string,
+    operationId: string, options?: RequestInit): Promise<getCatalogMatchSearchResponse> => {
+
+  const res = await fetch(getGetCatalogMatchSearchUrl(releaseId,operationId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getCatalogMatchSearchResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getCatalogMatchSearchResponse
+}
+
+
+
+
+
+export const getGetCatalogMatchSearchQueryKey = (releaseId: string,
+    operationId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/catalog-match/search/${operationId}`
+    ] as const;
+    }
+
+
+export const getGetCatalogMatchSearchQueryOptions = <TData = Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError = ErrorModel>(releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetCatalogMatchSearchQueryKey(releaseId,operationId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getCatalogMatchSearch>>> = ({ signal }) => getCatalogMatchSearch(releaseId,operationId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && operationId !== null && operationId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetCatalogMatchSearchQueryResult = NonNullable<Awaited<ReturnType<typeof getCatalogMatchSearch>>>
+export type GetCatalogMatchSearchQueryError = ErrorModel
+
+
+export function useGetCatalogMatchSearch<TData = Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchSearch>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchSearch>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchSearch<TData = Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getCatalogMatchSearch>>,
+          TError,
+          Awaited<ReturnType<typeof getCatalogMatchSearch>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetCatalogMatchSearch<TData = Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read an accepted MusicBrainz release page
+ */
+
+export function useGetCatalogMatchSearch<TData = Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError = ErrorModel>(
+ releaseId: string,
+    operationId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getCatalogMatchSearch>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetCatalogMatchSearchQueryOptions(releaseId,operationId,options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 
@@ -7763,7 +9430,7 @@ export const getConfirmAlbumReviewUrl = (releaseId: string,) => {
 }
 
 /**
- * @summary Confirm the current album or pin a bound edition
+ * @summary Confirm the current album matching
  */
 export const confirmAlbumReview = async (releaseId: string,
     albumReviewConfirmation: NonReadonly<AlbumReviewConfirmation>, options?: RequestInit): Promise<confirmAlbumReviewResponse> => {
@@ -7837,7 +9504,7 @@ const {mutation: mutationOptions, fetch: fetchOptions} = options ?
     export type ConfirmAlbumReviewMutationVariables = {releaseId: string;data: NonReadonly<AlbumReviewConfirmation>}
 
     /**
- * @summary Confirm the current album or pin a bound edition
+ * @summary Confirm the current album matching
  */
 export const useConfirmAlbumReview = <TError = ErrorModel,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmAlbumReview>>, TError,ConfirmAlbumReviewMutationVariables, TContext>, fetch?: RequestInit}
@@ -8092,140 +9759,6 @@ export const usePatchLibraryReleaseMetadata = <TError = ErrorModel,
       return useMutation(getPatchLibraryReleaseMetadataMutationOptions(options), queryClient);
     }
 
-export type unpinMetadataEditionResponse204 = {
-  data: void
-  status: 204
-}
-
-export type unpinMetadataEditionResponse400 = {
-  data: ErrorModel
-  status: 400
-}
-
-export type unpinMetadataEditionResponse404 = {
-  data: ErrorModel
-  status: 404
-}
-
-export type unpinMetadataEditionResponse409 = {
-  data: ErrorModel
-  status: 409
-}
-
-export type unpinMetadataEditionResponse422 = {
-  data: ErrorModel
-  status: 422
-}
-
-export type unpinMetadataEditionResponse500 = {
-  data: ErrorModel
-  status: 500
-}
-
-export type unpinMetadataEditionResponse503 = {
-  data: ErrorModel
-  status: 503
-}
-
-export type unpinMetadataEditionResponseSuccess = (unpinMetadataEditionResponse204) & {
-  headers: Headers;
-};
-export type unpinMetadataEditionResponseError = (unpinMetadataEditionResponse400 | unpinMetadataEditionResponse404 | unpinMetadataEditionResponse409 | unpinMetadataEditionResponse422 | unpinMetadataEditionResponse500 | unpinMetadataEditionResponse503) & {
-  headers: Headers;
-};
-
-export type unpinMetadataEditionResponse = (unpinMetadataEditionResponseSuccess | unpinMetadataEditionResponseError)
-
-export const getUnpinMetadataEditionUrl = (releaseId: string,
-    params?: UnpinMetadataEditionParams,) => {
-  const normalizedParams = new URLSearchParams();
-
-  Object.entries(params || {}).forEach(([key, value]) => {
-
-    if (value !== undefined) {
-      normalizedParams.append(key, value === null ? 'null' : String(value))
-    }
-  });
-
-  const stringifiedParams = normalizedParams.toString();
-
-  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/metadata-edition?${stringifiedParams}` : `/api/library/releases/${releaseId}/metadata-edition`
-}
-
-/**
- * @summary Remove the pin for an album or position
- */
-export const unpinMetadataEdition = async (releaseId: string,
-    params?: UnpinMetadataEditionParams, options?: RequestInit): Promise<unpinMetadataEditionResponse> => {
-
-  const res = await fetch(getUnpinMetadataEditionUrl(releaseId,params),
-  {
-    ...options,
-    method: 'DELETE'
-
-
-  }
-)
-
-
-  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
-
-  const data: unpinMetadataEditionResponse['data'] = body ? JSON.parse(body) : undefined
-  return { data, status: res.status, headers: res.headers } as unpinMetadataEditionResponse
-}
-
-
-
-
-
-export const getUnpinMetadataEditionMutationKey = () => ['unpinMetadataEdition'] as const;
-
-export const getUnpinMetadataEditionMutationOptions = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
-): UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext> => {
-
-const mutationKey = getUnpinMetadataEditionMutationKey();
-const {mutation: mutationOptions, fetch: fetchOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, fetch: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof unpinMetadataEdition>>, UnpinMetadataEditionMutationVariables> = (props) => {
-          const {releaseId,params} = props ?? {};
-
-          return  unpinMetadataEdition(releaseId,params,fetchOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type UnpinMetadataEditionMutationResult = NonNullable<Awaited<ReturnType<typeof unpinMetadataEdition>>>
-
-    export type UnpinMetadataEditionMutationError = ErrorModel
-    export type UnpinMetadataEditionMutationVariables = {releaseId: string;params?: UnpinMetadataEditionParams}
-
-    /**
- * @summary Remove the pin for an album or position
- */
-export const useUnpinMetadataEdition = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof unpinMetadataEdition>>, TError,UnpinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof unpinMetadataEdition>>,
-        TError,
-        UnpinMetadataEditionMutationVariables,
-        TContext
-      > => {
-      return useMutation(getUnpinMetadataEditionMutationOptions(options), queryClient);
-    }
-
 export type getMetadataEditionResponse200 = {
   data: MetadataEditionSettings
   status: 200
@@ -8388,155 +9921,6 @@ export function useGetMetadataEdition<TData = Awaited<ReturnType<typeof getMetad
 
 
 
-export type pinMetadataEditionResponse204 = {
-  data: void
-  status: 204
-}
-
-export type pinMetadataEditionResponse400 = {
-  data: ErrorModel
-  status: 400
-}
-
-export type pinMetadataEditionResponse404 = {
-  data: ErrorModel
-  status: 404
-}
-
-export type pinMetadataEditionResponse409 = {
-  data: ErrorModel
-  status: 409
-}
-
-export type pinMetadataEditionResponse422 = {
-  data: ErrorModel
-  status: 422
-}
-
-export type pinMetadataEditionResponse500 = {
-  data: ErrorModel
-  status: 500
-}
-
-export type pinMetadataEditionResponse503 = {
-  data: ErrorModel
-  status: 503
-}
-
-export type pinMetadataEditionResponseSuccess = (pinMetadataEditionResponse204) & {
-  headers: Headers;
-};
-export type pinMetadataEditionResponseError = (pinMetadataEditionResponse400 | pinMetadataEditionResponse404 | pinMetadataEditionResponse409 | pinMetadataEditionResponse422 | pinMetadataEditionResponse500 | pinMetadataEditionResponse503) & {
-  headers: Headers;
-};
-
-export type pinMetadataEditionResponse = (pinMetadataEditionResponseSuccess | pinMetadataEditionResponseError)
-
-export const getPinMetadataEditionUrl = (releaseId: string,
-    params?: PinMetadataEditionParams,) => {
-  const normalizedParams = new URLSearchParams();
-
-  Object.entries(params || {}).forEach(([key, value]) => {
-
-    if (value !== undefined) {
-      normalizedParams.append(key, value === null ? 'null' : String(value))
-    }
-  });
-
-  const stringifiedParams = normalizedParams.toString();
-
-  return stringifiedParams.length > 0 ? `/api/library/releases/${releaseId}/metadata-edition?${stringifiedParams}` : `/api/library/releases/${releaseId}/metadata-edition`
-}
-
-/**
- * @summary Pin a bound edition for an album or position
- */
-export const pinMetadataEdition = async (releaseId: string,
-    metadataEditionPin: NonReadonly<MetadataEditionPin>,
-    params?: PinMetadataEditionParams, options?: RequestInit): Promise<pinMetadataEditionResponse> => {
-
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-const res = await fetch(getPinMetadataEditionUrl(releaseId,params),
-  {
-    ...options,
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
-    body: JSON.stringify(metadataEditionPin)
-  }
-)
-
-
-  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
-
-  const data: pinMetadataEditionResponse['data'] = body ? JSON.parse(body) : undefined
-  return { data, status: res.status, headers: res.headers } as pinMetadataEditionResponse
-}
-
-
-
-
-
-export const getPinMetadataEditionMutationKey = () => ['pinMetadataEdition'] as const;
-
-export const getPinMetadataEditionMutationOptions = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
-): UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext> => {
-
-const mutationKey = getPinMetadataEditionMutationKey();
-const {mutation: mutationOptions, fetch: fetchOptions} = options ?
-      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
-      options
-      : {...options, mutation: {...options.mutation, mutationKey}}
-      : {mutation: { mutationKey, }, fetch: undefined};
-
-
-
-
-      const mutationFn: MutationFunction<Awaited<ReturnType<typeof pinMetadataEdition>>, PinMetadataEditionMutationVariables> = (props) => {
-          const {releaseId,data,params} = props ?? {};
-
-          return  pinMetadataEdition(releaseId,data,params,fetchOptions)
-        }
-
-
-
-
-
-
-  return  { mutationFn, ...mutationOptions }}
-
-    export type PinMetadataEditionMutationResult = NonNullable<Awaited<ReturnType<typeof pinMetadataEdition>>>
-    export type PinMetadataEditionMutationBody = NonReadonly<MetadataEditionPin>
-    export type PinMetadataEditionMutationError = ErrorModel
-    export type PinMetadataEditionMutationVariables = {releaseId: string;data: NonReadonly<MetadataEditionPin>;params?: PinMetadataEditionParams}
-
-    /**
- * @summary Pin a bound edition for an album or position
- */
-export const usePinMetadataEdition = <TError = ErrorModel,
-    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof pinMetadataEdition>>, TError,PinMetadataEditionMutationVariables, TContext>, fetch?: RequestInit}
- , queryClient?: QueryClient): UseMutationResult<
-        Awaited<ReturnType<typeof pinMetadataEdition>>,
-        TError,
-        PinMetadataEditionMutationVariables,
-        TContext
-      > => {
-      return useMutation(getPinMetadataEditionMutationOptions(options), queryClient);
-    }
-
 export type getMetadataSourceResponse200 = {
   data: MetadataSource
   status: 200
@@ -8672,6 +10056,581 @@ export function useGetMetadataSource<TData = Awaited<ReturnType<typeof getMetada
  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
 
   const queryOptions = getGetMetadataSourceQueryOptions(releaseId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
+export type confirmMetadataSourceResponse200 = {
+  data: MetadataSourceConfirmation
+  status: 200
+}
+
+export type confirmMetadataSourceResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmMetadataSourceResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmMetadataSourceResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmMetadataSourceResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmMetadataSourceResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmMetadataSourceResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmMetadataSourceResponseSuccess = (confirmMetadataSourceResponse200) & {
+  headers: Headers;
+};
+export type confirmMetadataSourceResponseError = (confirmMetadataSourceResponse400 | confirmMetadataSourceResponse404 | confirmMetadataSourceResponse409 | confirmMetadataSourceResponse422 | confirmMetadataSourceResponse500 | confirmMetadataSourceResponse503) & {
+  headers: Headers;
+};
+
+export type confirmMetadataSourceResponse = (confirmMetadataSourceResponseSuccess | confirmMetadataSourceResponseError)
+
+export const getConfirmMetadataSourceUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/metadata-source/confirm`
+}
+
+/**
+ * @summary Confirm a previewed metadata source change
+ */
+export const confirmMetadataSource = async (releaseId: string,
+    metadataSourceConfirm: NonReadonly<MetadataSourceConfirm>, options?: RequestInit): Promise<confirmMetadataSourceResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmMetadataSourceUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metadataSourceConfirm)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmMetadataSourceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmMetadataSourceResponse
+}
+
+
+
+
+
+export const getConfirmMetadataSourceMutationKey = () => ['confirmMetadataSource'] as const;
+
+export const getConfirmMetadataSourceMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmMetadataSource>>, TError,ConfirmMetadataSourceMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmMetadataSource>>, TError,ConfirmMetadataSourceMutationVariables, TContext> => {
+
+const mutationKey = getConfirmMetadataSourceMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmMetadataSource>>, ConfirmMetadataSourceMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  confirmMetadataSource(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmMetadataSourceMutationResult = NonNullable<Awaited<ReturnType<typeof confirmMetadataSource>>>
+    export type ConfirmMetadataSourceMutationBody = NonReadonly<MetadataSourceConfirm>
+    export type ConfirmMetadataSourceMutationError = ErrorModel
+    export type ConfirmMetadataSourceMutationVariables = {releaseId: string;data: NonReadonly<MetadataSourceConfirm>}
+
+    /**
+ * @summary Confirm a previewed metadata source change
+ */
+export const useConfirmMetadataSource = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmMetadataSource>>, TError,ConfirmMetadataSourceMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmMetadataSource>>,
+        TError,
+        ConfirmMetadataSourceMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmMetadataSourceMutationOptions(options), queryClient);
+    }
+
+export type prepareMetadataSourceLyricsResponse202 = {
+  data: PrepareOutputBody
+  status: 202
+}
+
+export type prepareMetadataSourceLyricsResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type prepareMetadataSourceLyricsResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type prepareMetadataSourceLyricsResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type prepareMetadataSourceLyricsResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type prepareMetadataSourceLyricsResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type prepareMetadataSourceLyricsResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type prepareMetadataSourceLyricsResponseSuccess = (prepareMetadataSourceLyricsResponse202) & {
+  headers: Headers;
+};
+export type prepareMetadataSourceLyricsResponseError = (prepareMetadataSourceLyricsResponse400 | prepareMetadataSourceLyricsResponse404 | prepareMetadataSourceLyricsResponse409 | prepareMetadataSourceLyricsResponse422 | prepareMetadataSourceLyricsResponse500 | prepareMetadataSourceLyricsResponse503) & {
+  headers: Headers;
+};
+
+export type prepareMetadataSourceLyricsResponse = (prepareMetadataSourceLyricsResponseSuccess | prepareMetadataSourceLyricsResponseError)
+
+export const getPrepareMetadataSourceLyricsUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/metadata-source/prepare-lyrics`
+}
+
+/**
+ * @summary Prepare lyrics and preview again before confirming
+ */
+export const prepareMetadataSourceLyrics = async (releaseId: string,
+    metadataSourcePrepare: NonReadonly<MetadataSourcePrepare>, options?: RequestInit): Promise<prepareMetadataSourceLyricsResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPrepareMetadataSourceLyricsUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metadataSourcePrepare)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: prepareMetadataSourceLyricsResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as prepareMetadataSourceLyricsResponse
+}
+
+
+
+
+
+export const getPrepareMetadataSourceLyricsMutationKey = () => ['prepareMetadataSourceLyrics'] as const;
+
+export const getPrepareMetadataSourceLyricsMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>, TError,PrepareMetadataSourceLyricsMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>, TError,PrepareMetadataSourceLyricsMutationVariables, TContext> => {
+
+const mutationKey = getPrepareMetadataSourceLyricsMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>, PrepareMetadataSourceLyricsMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  prepareMetadataSourceLyrics(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PrepareMetadataSourceLyricsMutationResult = NonNullable<Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>>
+    export type PrepareMetadataSourceLyricsMutationBody = NonReadonly<MetadataSourcePrepare>
+    export type PrepareMetadataSourceLyricsMutationError = ErrorModel
+    export type PrepareMetadataSourceLyricsMutationVariables = {releaseId: string;data: NonReadonly<MetadataSourcePrepare>}
+
+    /**
+ * @summary Prepare lyrics and preview again before confirming
+ */
+export const usePrepareMetadataSourceLyrics = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>, TError,PrepareMetadataSourceLyricsMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof prepareMetadataSourceLyrics>>,
+        TError,
+        PrepareMetadataSourceLyricsMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPrepareMetadataSourceLyricsMutationOptions(options), queryClient);
+    }
+
+export type previewMetadataSourceResponse200 = {
+  data: MetadataSourcePreview
+  status: 200
+}
+
+export type previewMetadataSourceResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type previewMetadataSourceResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type previewMetadataSourceResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type previewMetadataSourceResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type previewMetadataSourceResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type previewMetadataSourceResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type previewMetadataSourceResponseSuccess = (previewMetadataSourceResponse200) & {
+  headers: Headers;
+};
+export type previewMetadataSourceResponseError = (previewMetadataSourceResponse400 | previewMetadataSourceResponse404 | previewMetadataSourceResponse409 | previewMetadataSourceResponse422 | previewMetadataSourceResponse500 | previewMetadataSourceResponse503) & {
+  headers: Headers;
+};
+
+export type previewMetadataSourceResponse = (previewMetadataSourceResponseSuccess | previewMetadataSourceResponseError)
+
+export const getPreviewMetadataSourceUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/metadata-source/preview`
+}
+
+/**
+ * @summary Preview a metadata source change
+ */
+export const previewMetadataSource = async (releaseId: string,
+    metadataSourceCommand: NonReadonly<MetadataSourceCommand>, options?: RequestInit): Promise<previewMetadataSourceResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPreviewMetadataSourceUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(metadataSourceCommand)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: previewMetadataSourceResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as previewMetadataSourceResponse
+}
+
+
+
+
+
+export const getPreviewMetadataSourceMutationKey = () => ['previewMetadataSource'] as const;
+
+export const getPreviewMetadataSourceMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMetadataSource>>, TError,PreviewMetadataSourceMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof previewMetadataSource>>, TError,PreviewMetadataSourceMutationVariables, TContext> => {
+
+const mutationKey = getPreviewMetadataSourceMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewMetadataSource>>, PreviewMetadataSourceMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  previewMetadataSource(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewMetadataSourceMutationResult = NonNullable<Awaited<ReturnType<typeof previewMetadataSource>>>
+    export type PreviewMetadataSourceMutationBody = NonReadonly<MetadataSourceCommand>
+    export type PreviewMetadataSourceMutationError = ErrorModel
+    export type PreviewMetadataSourceMutationVariables = {releaseId: string;data: NonReadonly<MetadataSourceCommand>}
+
+    /**
+ * @summary Preview a metadata source change
+ */
+export const usePreviewMetadataSource = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMetadataSource>>, TError,PreviewMetadataSourceMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewMetadataSource>>,
+        TError,
+        PreviewMetadataSourceMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewMetadataSourceMutationOptions(options), queryClient);
+    }
+
+export type getMetadataSourceReceiptResponse200 = {
+  data: MetadataSourceConfirmation
+  status: 200
+}
+
+export type getMetadataSourceReceiptResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getMetadataSourceReceiptResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getMetadataSourceReceiptResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getMetadataSourceReceiptResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getMetadataSourceReceiptResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getMetadataSourceReceiptResponseSuccess = (getMetadataSourceReceiptResponse200) & {
+  headers: Headers;
+};
+export type getMetadataSourceReceiptResponseError = (getMetadataSourceReceiptResponse400 | getMetadataSourceReceiptResponse404 | getMetadataSourceReceiptResponse422 | getMetadataSourceReceiptResponse500 | getMetadataSourceReceiptResponse503) & {
+  headers: Headers;
+};
+
+export type getMetadataSourceReceiptResponse = (getMetadataSourceReceiptResponseSuccess | getMetadataSourceReceiptResponseError)
+
+export const getGetMetadataSourceReceiptUrl = (releaseId: string,
+    requestId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/metadata-source/receipts/${requestId}`
+}
+
+/**
+ * @summary Read a committed metadata source change
+ */
+export const getMetadataSourceReceipt = async (releaseId: string,
+    requestId: string, options?: RequestInit): Promise<getMetadataSourceReceiptResponse> => {
+
+  const res = await fetch(getGetMetadataSourceReceiptUrl(releaseId,requestId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getMetadataSourceReceiptResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getMetadataSourceReceiptResponse
+}
+
+
+
+
+
+export const getGetMetadataSourceReceiptQueryKey = (releaseId: string,
+    requestId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/metadata-source/receipts/${requestId}`
+    ] as const;
+    }
+
+
+export const getGetMetadataSourceReceiptQueryOptions = <TData = Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError = ErrorModel>(releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetMetadataSourceReceiptQueryKey(releaseId,requestId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getMetadataSourceReceipt>>> = ({ signal }) => getMetadataSourceReceipt(releaseId,requestId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && requestId !== null && requestId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetMetadataSourceReceiptQueryResult = NonNullable<Awaited<ReturnType<typeof getMetadataSourceReceipt>>>
+export type GetMetadataSourceReceiptQueryError = ErrorModel
+
+
+export function useGetMetadataSourceReceipt<TData = Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataSourceReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataSourceReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataSourceReceipt<TData = Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getMetadataSourceReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getMetadataSourceReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetMetadataSourceReceipt<TData = Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read a committed metadata source change
+ */
+
+export function useGetMetadataSourceReceipt<TData = Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetadataSourceReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetMetadataSourceReceiptQueryOptions(releaseId,requestId,options)
 
   const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
 
@@ -10790,6 +12749,581 @@ export const useSetLibraryReleasePrimaryArtist = <TError = ErrorModel,
       > => {
       return useMutation(getSetLibraryReleasePrimaryArtistMutationOptions(options), queryClient);
     }
+
+export type confirmRecordingIdentityResponse200 = {
+  data: RecordingIdentityReceipt
+  status: 200
+}
+
+export type confirmRecordingIdentityResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type confirmRecordingIdentityResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type confirmRecordingIdentityResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type confirmRecordingIdentityResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type confirmRecordingIdentityResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type confirmRecordingIdentityResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type confirmRecordingIdentityResponseSuccess = (confirmRecordingIdentityResponse200) & {
+  headers: Headers;
+};
+export type confirmRecordingIdentityResponseError = (confirmRecordingIdentityResponse400 | confirmRecordingIdentityResponse404 | confirmRecordingIdentityResponse409 | confirmRecordingIdentityResponse422 | confirmRecordingIdentityResponse500 | confirmRecordingIdentityResponse503) & {
+  headers: Headers;
+};
+
+export type confirmRecordingIdentityResponse = (confirmRecordingIdentityResponseSuccess | confirmRecordingIdentityResponseError)
+
+export const getConfirmRecordingIdentityUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/recording-identity/confirm`
+}
+
+/**
+ * @summary Confirm the recording binding change for all positions
+ */
+export const confirmRecordingIdentity = async (releaseId: string,
+    recordingIdentityConfirm: NonReadonly<RecordingIdentityConfirm>, options?: RequestInit): Promise<confirmRecordingIdentityResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getConfirmRecordingIdentityUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(recordingIdentityConfirm)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: confirmRecordingIdentityResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as confirmRecordingIdentityResponse
+}
+
+
+
+
+
+export const getConfirmRecordingIdentityMutationKey = () => ['confirmRecordingIdentity'] as const;
+
+export const getConfirmRecordingIdentityMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmRecordingIdentity>>, TError,ConfirmRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof confirmRecordingIdentity>>, TError,ConfirmRecordingIdentityMutationVariables, TContext> => {
+
+const mutationKey = getConfirmRecordingIdentityMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof confirmRecordingIdentity>>, ConfirmRecordingIdentityMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  confirmRecordingIdentity(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ConfirmRecordingIdentityMutationResult = NonNullable<Awaited<ReturnType<typeof confirmRecordingIdentity>>>
+    export type ConfirmRecordingIdentityMutationBody = NonReadonly<RecordingIdentityConfirm>
+    export type ConfirmRecordingIdentityMutationError = ErrorModel
+    export type ConfirmRecordingIdentityMutationVariables = {releaseId: string;data: NonReadonly<RecordingIdentityConfirm>}
+
+    /**
+ * @summary Confirm the recording binding change for all positions
+ */
+export const useConfirmRecordingIdentity = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof confirmRecordingIdentity>>, TError,ConfirmRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof confirmRecordingIdentity>>,
+        TError,
+        ConfirmRecordingIdentityMutationVariables,
+        TContext
+      > => {
+      return useMutation(getConfirmRecordingIdentityMutationOptions(options), queryClient);
+    }
+
+export type lookupRecordingIdentityResponse202 = {
+  data: RecordingIdentityLookupResponse
+  status: 202
+}
+
+export type lookupRecordingIdentityResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type lookupRecordingIdentityResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type lookupRecordingIdentityResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type lookupRecordingIdentityResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type lookupRecordingIdentityResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type lookupRecordingIdentityResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type lookupRecordingIdentityResponseSuccess = (lookupRecordingIdentityResponse202) & {
+  headers: Headers;
+};
+export type lookupRecordingIdentityResponseError = (lookupRecordingIdentityResponse400 | lookupRecordingIdentityResponse404 | lookupRecordingIdentityResponse409 | lookupRecordingIdentityResponse422 | lookupRecordingIdentityResponse500 | lookupRecordingIdentityResponse503) & {
+  headers: Headers;
+};
+
+export type lookupRecordingIdentityResponse = (lookupRecordingIdentityResponseSuccess | lookupRecordingIdentityResponseError)
+
+export const getLookupRecordingIdentityUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/recording-identity/lookup`
+}
+
+/**
+ * @summary Acquire a MusicBrainz recording card for a new preview
+ */
+export const lookupRecordingIdentity = async (releaseId: string,
+    recordingIdentityLookup: NonReadonly<RecordingIdentityLookup>, options?: RequestInit): Promise<lookupRecordingIdentityResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getLookupRecordingIdentityUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(recordingIdentityLookup)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: lookupRecordingIdentityResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as lookupRecordingIdentityResponse
+}
+
+
+
+
+
+export const getLookupRecordingIdentityMutationKey = () => ['lookupRecordingIdentity'] as const;
+
+export const getLookupRecordingIdentityMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof lookupRecordingIdentity>>, TError,LookupRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof lookupRecordingIdentity>>, TError,LookupRecordingIdentityMutationVariables, TContext> => {
+
+const mutationKey = getLookupRecordingIdentityMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof lookupRecordingIdentity>>, LookupRecordingIdentityMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  lookupRecordingIdentity(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type LookupRecordingIdentityMutationResult = NonNullable<Awaited<ReturnType<typeof lookupRecordingIdentity>>>
+    export type LookupRecordingIdentityMutationBody = NonReadonly<RecordingIdentityLookup>
+    export type LookupRecordingIdentityMutationError = ErrorModel
+    export type LookupRecordingIdentityMutationVariables = {releaseId: string;data: NonReadonly<RecordingIdentityLookup>}
+
+    /**
+ * @summary Acquire a MusicBrainz recording card for a new preview
+ */
+export const useLookupRecordingIdentity = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof lookupRecordingIdentity>>, TError,LookupRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof lookupRecordingIdentity>>,
+        TError,
+        LookupRecordingIdentityMutationVariables,
+        TContext
+      > => {
+      return useMutation(getLookupRecordingIdentityMutationOptions(options), queryClient);
+    }
+
+export type previewRecordingIdentityResponse200 = {
+  data: RecordingIdentityPreviewResponse
+  status: 200
+}
+
+export type previewRecordingIdentityResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type previewRecordingIdentityResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type previewRecordingIdentityResponse409 = {
+  data: ErrorModel
+  status: 409
+}
+
+export type previewRecordingIdentityResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type previewRecordingIdentityResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type previewRecordingIdentityResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type previewRecordingIdentityResponseSuccess = (previewRecordingIdentityResponse200) & {
+  headers: Headers;
+};
+export type previewRecordingIdentityResponseError = (previewRecordingIdentityResponse400 | previewRecordingIdentityResponse404 | previewRecordingIdentityResponse409 | previewRecordingIdentityResponse422 | previewRecordingIdentityResponse500 | previewRecordingIdentityResponse503) & {
+  headers: Headers;
+};
+
+export type previewRecordingIdentityResponse = (previewRecordingIdentityResponseSuccess | previewRecordingIdentityResponseError)
+
+export const getPreviewRecordingIdentityUrl = (releaseId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/recording-identity/preview`
+}
+
+/**
+ * @summary Preview a recording binding change across all releases
+ */
+export const previewRecordingIdentity = async (releaseId: string,
+    recordingIdentityDraft: NonReadonly<RecordingIdentityDraft>, options?: RequestInit): Promise<previewRecordingIdentityResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+const res = await fetch(getPreviewRecordingIdentityUrl(releaseId),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(recordingIdentityDraft)
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: previewRecordingIdentityResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as previewRecordingIdentityResponse
+}
+
+
+
+
+
+export const getPreviewRecordingIdentityMutationKey = () => ['previewRecordingIdentity'] as const;
+
+export const getPreviewRecordingIdentityMutationOptions = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewRecordingIdentity>>, TError,PreviewRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+): UseMutationOptions<Awaited<ReturnType<typeof previewRecordingIdentity>>, TError,PreviewRecordingIdentityMutationVariables, TContext> => {
+
+const mutationKey = getPreviewRecordingIdentityMutationKey();
+const {mutation: mutationOptions, fetch: fetchOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, fetch: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof previewRecordingIdentity>>, PreviewRecordingIdentityMutationVariables> = (props) => {
+          const {releaseId,data} = props ?? {};
+
+          return  previewRecordingIdentity(releaseId,data,fetchOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type PreviewRecordingIdentityMutationResult = NonNullable<Awaited<ReturnType<typeof previewRecordingIdentity>>>
+    export type PreviewRecordingIdentityMutationBody = NonReadonly<RecordingIdentityDraft>
+    export type PreviewRecordingIdentityMutationError = ErrorModel
+    export type PreviewRecordingIdentityMutationVariables = {releaseId: string;data: NonReadonly<RecordingIdentityDraft>}
+
+    /**
+ * @summary Preview a recording binding change across all releases
+ */
+export const usePreviewRecordingIdentity = <TError = ErrorModel,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewRecordingIdentity>>, TError,PreviewRecordingIdentityMutationVariables, TContext>, fetch?: RequestInit}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof previewRecordingIdentity>>,
+        TError,
+        PreviewRecordingIdentityMutationVariables,
+        TContext
+      > => {
+      return useMutation(getPreviewRecordingIdentityMutationOptions(options), queryClient);
+    }
+
+export type getRecordingIdentityReceiptResponse200 = {
+  data: RecordingIdentityReceipt
+  status: 200
+}
+
+export type getRecordingIdentityReceiptResponse400 = {
+  data: ErrorModel
+  status: 400
+}
+
+export type getRecordingIdentityReceiptResponse404 = {
+  data: ErrorModel
+  status: 404
+}
+
+export type getRecordingIdentityReceiptResponse422 = {
+  data: ErrorModel
+  status: 422
+}
+
+export type getRecordingIdentityReceiptResponse500 = {
+  data: ErrorModel
+  status: 500
+}
+
+export type getRecordingIdentityReceiptResponse503 = {
+  data: ErrorModel
+  status: 503
+}
+
+export type getRecordingIdentityReceiptResponseSuccess = (getRecordingIdentityReceiptResponse200) & {
+  headers: Headers;
+};
+export type getRecordingIdentityReceiptResponseError = (getRecordingIdentityReceiptResponse400 | getRecordingIdentityReceiptResponse404 | getRecordingIdentityReceiptResponse422 | getRecordingIdentityReceiptResponse500 | getRecordingIdentityReceiptResponse503) & {
+  headers: Headers;
+};
+
+export type getRecordingIdentityReceiptResponse = (getRecordingIdentityReceiptResponseSuccess | getRecordingIdentityReceiptResponseError)
+
+export const getGetRecordingIdentityReceiptUrl = (releaseId: string,
+    requestId: string,) => {
+
+
+
+
+  return `/api/library/releases/${releaseId}/recording-identity/receipts/${requestId}`
+}
+
+/**
+ * @summary Read a committed recording change by its original release
+ */
+export const getRecordingIdentityReceipt = async (releaseId: string,
+    requestId: string, options?: RequestInit): Promise<getRecordingIdentityReceiptResponse> => {
+
+  const res = await fetch(getGetRecordingIdentityReceiptUrl(releaseId,requestId),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+)
+
+
+  const body = [204, 205, 304].includes(res.status) ? null : await res.text();
+
+  const data: getRecordingIdentityReceiptResponse['data'] = body ? JSON.parse(body) : {}
+  return { data, status: res.status, headers: res.headers } as getRecordingIdentityReceiptResponse
+}
+
+
+
+
+
+export const getGetRecordingIdentityReceiptQueryKey = (releaseId: string,
+    requestId: string,) => {
+    return [
+    `/api/library/releases/${releaseId}/recording-identity/receipts/${requestId}`
+    ] as const;
+    }
+
+
+export const getGetRecordingIdentityReceiptQueryOptions = <TData = Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError = ErrorModel>(releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData>>, fetch?: RequestInit}
+) => {
+
+const {query: queryOptions, fetch: fetchOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getGetRecordingIdentityReceiptQueryKey(releaseId,requestId);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>> = ({ signal }) => getRecordingIdentityReceipt(releaseId,requestId, { signal, ...fetchOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, enabled: releaseId !== null && releaseId !== undefined && requestId !== null && requestId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type GetRecordingIdentityReceiptQueryResult = NonNullable<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>>
+export type GetRecordingIdentityReceiptQueryError = ErrorModel
+
+
+export function useGetRecordingIdentityReceipt<TData = Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getRecordingIdentityReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getRecordingIdentityReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetRecordingIdentityReceipt<TData = Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof getRecordingIdentityReceipt>>,
+          TError,
+          Awaited<ReturnType<typeof getRecordingIdentityReceipt>>
+        > , 'initialData'
+      >, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function useGetRecordingIdentityReceipt<TData = Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Read a committed recording change by its original release
+ */
+
+export function useGetRecordingIdentityReceipt<TData = Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError = ErrorModel>(
+ releaseId: string,
+    requestId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getRecordingIdentityReceipt>>, TError, TData>>, fetch?: RequestInit}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getGetRecordingIdentityReceiptQueryOptions(releaseId,requestId,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
 
 export type resolveLibrarySelectionResponse200 = {
   data: LibrarySelectionResponse

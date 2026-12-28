@@ -1,11 +1,13 @@
 import { expect, it } from "vitest";
 import { applyMetadataPreview } from "../../../test/applyMetadataPreview";
 import { publicationMetadataDiff } from "../publication/publicationMetadataDiff";
+import { prepareLyricsResult, sourceImpact } from "../settings/sourcePreview";
 import {
   type CatalogArtist,
   catalogData,
   desiredTags,
   effectivePublicationTags,
+  lyricsLookupKey,
   metadataChanged,
   originalFiles,
   originalReleases,
@@ -26,6 +28,243 @@ it("updates metadata without changing the existing audio codec or source", () =>
   expect(nextTrack?.published?.path).toBe(track.published?.path);
   if (!nextRelease || !nextTrack) throw new Error("Missing result fixture");
   expect(metadataChanged(nextRelease, nextTrack)).toBe(false);
+  const clean = { ...nextTrack, observedFile: null };
+  const impact = (
+    item: typeof clean,
+    inputs?: Parameters<typeof sourceImpact>[8],
+  ) =>
+    sourceImpact(
+      next.map((album) =>
+        album.id === nextRelease.id
+          ? {
+              ...album,
+              tracks: album.tracks.map((t) => (t.id === item.id ? item : t)),
+            }
+          : album,
+      ),
+      { ...nextRelease, tracks: [item] },
+      { source: "MusicBrainz", pins: {} },
+      { source: "Orbit", pins: {} },
+      [
+        {
+          id: "Orbit",
+          edition: { year: "2025" },
+          positions: new Set([item.id]),
+        },
+      ],
+      undefined,
+      false,
+      undefined,
+      inputs,
+    );
+  const accepted = impact(clean);
+  expect(accepted.blocked).toBe(false);
+  expect(accepted.updated).toBe(1);
+  expect(accepted.rows[0].path?.after).toContain("/2025 - Northern Lines/");
+  expect(metadataChanged(accepted.result, accepted.result.tracks[0])).toBe(
+    false,
+  );
+  const cleared = impact({
+    ...clean,
+    recordingScalarIntent: { recordingdate: { state: "explicit_empty" } },
+  });
+  expect(cleared.result.tracks[0].published?.tags.DATE).toEqual([]);
+  expect(
+    effectivePublicationTags(cleared.result, cleared.result.tracks[0]).DATE,
+  ).toEqual([]);
+  expect(cleared.result.tracks[0].published?.tags.RELEASEDATE).toEqual([
+    "2025",
+  ]);
+  const published = clean.published;
+  if (!published) throw new Error("Missing current publication");
+  const text = "Lanterns drift beyond the northern quay.";
+  const automaticLyrics = {
+    text,
+    format: "plain" as const,
+    key: lyricsLookupKey(published.tags, clean.duration ?? undefined, "any"),
+  };
+  const automatic = {
+    ...clean,
+    lyrics: text,
+    published: {
+      ...published,
+      tags: { ...published.tags, LYRICS: [text], GENRE: ["Jazz"] },
+      automaticLyrics,
+      lyrics: text,
+    },
+  };
+  expect(impact(automatic).requests).toEqual([]);
+  const synced = { mode: "synced" as const, now: 1, results: new Map() };
+  for (const protectedTrack of [
+    { ...automatic, lyrics: null },
+    { ...automatic, lyrics: "Edited by hand" },
+    { ...automatic, recordingMetadata: { lyrics: [text] } },
+    {
+      ...automatic,
+      recordingScalarIntent: { lyrics: { state: "explicit_empty" as const } },
+    },
+    {
+      ...automatic,
+      published: { ...automatic.published, automaticLyrics: undefined },
+    },
+  ]) {
+    const plan = impact(protectedTrack, synced);
+    expect(plan.requests).toEqual([]);
+    expect(plan.result.tracks[0].published?.tags.LYRICS).toEqual([text]);
+  }
+  const lookup = impact(automatic, synced).requests[0];
+  const failure = prepareLyricsResult(lookup, 0);
+  const results = new Map([[lookup.position, failure]]);
+  const incompatible = impact(automatic, { ...synced, results });
+  expect(incompatible.rows[0].lyrics).toMatchObject({
+    state: "failed",
+    effect: "remove",
+    retryable: true,
+  });
+  expect(incompatible.rows[0].tags).toContainEqual({
+    name: "LYRICS",
+    before: [text],
+    after: null,
+    removed: true,
+  });
+  results.set(
+    lookup.position,
+    prepareLyricsResult(incompatible.requests[0], 1),
+  );
+  const found = impact(automatic, { ...synced, results });
+  expect(found.requests).toEqual([]);
+  const reordered = impact(automatic, {
+    ...synced,
+    results,
+    providers: ["Verse", "LRCLIB"],
+  });
+  expect(reordered.pendingLyrics).toBe(true);
+  expect(reordered.requests[0].providers).toEqual(["Verse", "LRCLIB"]);
+  const disabled = impact(automatic, { ...synced, results, providers: [] });
+  expect(disabled.requests).toEqual([]);
+  expect(disabled.pendingLyrics).toBe(false);
+  expect(disabled.rows[0].lyrics).toEqual({
+    state: "disabled",
+    effect: "keep",
+    retryable: false,
+  });
+  expect(disabled.rows[0].tags.some((tag) => tag.name === "LYRICS")).toBe(
+    false,
+  );
+  expect(disabled.result.tracks[0].published).toMatchObject({
+    automaticLyrics,
+    lyrics: text,
+    tags: { LYRICS: [text] },
+  });
+  expect(impact(clean, { ...synced, providers: [] }).rows[0].lyrics).toEqual({
+    state: "disabled",
+    effect: "none",
+    retryable: false,
+  });
+  const unpin = sourceImpact(
+    [disabled.result],
+    disabled.result,
+    { source: "MusicBrainz", pins: { [clean.id]: "Orbit" } },
+    { source: "MusicBrainz", pins: {} },
+    [
+      {
+        id: "MusicBrainz",
+        positions: new Set([clean.id]),
+        edition: { year: "2021" },
+      },
+    ],
+    clean.id,
+    false,
+    undefined,
+    { ...synced, providers: [] },
+  );
+  expect(unpin.requests).toEqual([]);
+  expect(unpin.rows[0].lyrics).toEqual(disabled.rows[0].lyrics);
+  expect(unpin.result.tracks[0].published?.automaticLyrics).toEqual(
+    automaticLyrics,
+  );
+  expect(impact(automatic, synced).pendingLyrics).toBe(true);
+  expect(found.rows[0].tags).toContainEqual({
+    name: "LYRICS",
+    before: [text],
+    after: ["[00:01.00] " + text],
+    removed: false,
+  });
+  const plain = { ...synced, mode: "plain" as const, results };
+  const otherMode = impact(automatic, plain);
+  expect(otherMode.pendingLyrics).toBe(true);
+  results.set(lookup.position, prepareLyricsResult(otherMode.requests[0], 1));
+  const kept = impact(automatic, plain);
+  expect(kept.result.tracks[0].published?.automaticLyrics).toEqual(
+    automaticLyrics,
+  );
+  expect(kept.rows[0].lyrics?.effect).toBe("keep");
+  results.set(lookup.position, prepareLyricsResult(kept.requests[0], 1));
+  expect(impact(automatic, plain).rows[0].lyrics).toMatchObject({
+    state: "instrumental",
+    effect: "remove",
+  });
+  const unmeasured = { ...automatic, duration: null };
+  const missing = impact(unmeasured, plain).requests[0];
+  results.set(missing.position, prepareLyricsResult(missing, 1));
+  const terminal = impact(unmeasured, plain);
+  expect(terminal.requests).toEqual([]);
+  expect(terminal.pendingLyrics).toBe(false);
+  expect(terminal.rows[0].lyrics).toEqual({
+    state: "failed",
+    effect: "keep",
+    retryable: false,
+  });
+  const current = {
+    ...published,
+    path: published.path.replace("2021 -", "2025 -"),
+    tags: { ...published.tags, RELEASEDATE: ["2025"] },
+    originUnknown: true,
+    protectedTags: ["DATE", "COMMENT"],
+  };
+  const unchanged = impact({ ...clean, published: current });
+  expect(unchanged).toMatchObject({
+    updated: 0,
+    replacement: false,
+    blocked: false,
+  });
+  expect(unchanged.rows[0].tags).toEqual([]);
+  const multi = impact({
+    ...clean,
+    published: {
+      ...current,
+      tags: { ...current.tags, MOVEMENTCOUNT: ["1 · 2", "3"] },
+    },
+  });
+  expect(multi.rows[0].tags).toEqual([
+    {
+      name: "MOVEMENTCOUNT",
+      before: ["1 · 2", "3"],
+      after: null,
+      removed: true,
+    },
+  ]);
+  const obsolete = impact({
+    ...clean,
+    published: { ...current, tags: { ...current.tags, MOVEMENTCOUNT: ["3"] } },
+  });
+  expect(obsolete).toMatchObject({
+    updated: 1,
+    replacement: true,
+    blocked: false,
+  });
+  expect(obsolete.rows[0].tags).toEqual([
+    { name: "MOVEMENTCOUNT", before: ["3"], after: null, removed: true },
+  ]);
+  expect(
+    obsolete.result.tracks[0].published?.tags.MOVEMENTCOUNT,
+  ).toBeUndefined();
+  const partial = impact({
+    ...clean,
+    published: { ...published, originUnknown: true },
+  });
+  expect(partial.blocked).toBe(true);
+  expect(partial.rows[0].incomplete).toBe(true);
   expect(metadataChanged(release, track)).toBe(true);
 });
 

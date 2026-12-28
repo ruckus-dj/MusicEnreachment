@@ -70,7 +70,7 @@ export function LocalReleaseForm({
 		locale,
 		form.positions.map((p) => p.id),
 		form.move,
-		!fromGroup || form.savingRelease,
+		form.savingRelease,
 	);
 	const copy = localReleaseMessages[locale];
 	const headingRef = useRef<HTMLHeadingElement>(null);
@@ -352,22 +352,10 @@ export function LocalReleaseForm({
 							const editing = form.editId === position.id;
 							const { sourceArtists } = position;
 							return (
-								<li
-									{...(fromGroup ? order.item(index) : {})}
-									key={position.id}
-									className="py-2"
-								>
+								<li {...order.item(index)} key={position.id} className="py-2">
 									<div className={`${row} py-0`}>
-										<div
-											className={`flex min-w-0 flex-1 gap-2 wrap-anywhere ${fromGroup ? "items-center max-sm:basis-full" : "items-baseline"}`}
-										>
-											{fromGroup ? (
-												order.handle(index, name)
-											) : (
-												<span className="w-6 shrink-0 text-right text-xs text-[var(--muted)] tabular-nums">
-													{index + 1}.
-												</span>
-											)}
+										<div className="flex min-w-0 flex-1 items-center gap-2 wrap-anywhere max-sm:basis-full">
+											{order.handle(index, name)}
 											<div className="min-w-0">
 												<strong>{name}</strong>
 												<p className={muted}>
@@ -392,9 +380,7 @@ export function LocalReleaseForm({
 											</div>
 										</div>
 										<Button
-											className={
-												fromGroup ? `${secondary} max-sm:ml-auto` : secondary
-											}
+											className={`${secondary} max-sm:ml-auto`}
 											aria-expanded={editing}
 											isDisabled={form.savingRelease}
 											aria-label={`${editing ? copy.closeRow : copy.editRow} ${index + 1}`}
@@ -464,38 +450,19 @@ export function LocalReleaseForm({
 													</Button>
 												)}
 												{!fromGroup && (
-													<>
-														<Button
-															className={secondary}
-															isDisabled={form.savingRelease || index === 0}
-															onPress={() => form.move(index, index - 1)}
-														>
-															{copy.up}
-														</Button>
-														<Button
-															className={secondary}
-															isDisabled={
-																form.savingRelease ||
-																index === form.positions.length - 1
-															}
-															onPress={() => form.move(index, index + 1)}
-														>
-															{copy.down}
-														</Button>
-														<Button
-															className={secondary}
-															isDisabled={form.savingRelease}
-															onPress={() =>
-																form.setPositions((current) =>
-																	current.filter(
-																		(item) => item.id !== position.id,
-																	),
-																)
-															}
-														>
-															{copy.remove}
-														</Button>
-													</>
+													<Button
+														className={secondary}
+														isDisabled={form.savingRelease}
+														onPress={() =>
+															form.setPositions((current) =>
+																current.filter(
+																	(item) => item.id !== position.id,
+																),
+															)
+														}
+													>
+														{copy.remove}
+													</Button>
 												)}
 											</div>
 										</div>

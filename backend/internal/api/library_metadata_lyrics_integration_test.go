@@ -55,7 +55,7 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 	request := func(method, body string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		if method == http.MethodPatch || method == http.MethodPut {
+		if body != "" {
 			req.Header.Set("Content-Type", "application/json")
 		}
 		response := httptest.NewRecorder()
@@ -159,7 +159,8 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 	album := "/library/releases/" + releaseID.String() + "/metadata-edition"
 	source := "/library/releases/" + releaseID.String() + "/metadata-source"
 	position := album + "?position_id=" + positionID.String()
-	pin := `{"provider_release_id":"` + editionID.String() + `"}`
+	pin := `,"action":"pin","provider_release_id":"` + editionID.String() + `"}`
+	confirm := source + "/confirm"
 	for _, step := range []struct {
 		method, path, body string
 		status             int
@@ -169,21 +170,46 @@ func TestLibraryMetadataLyricsHTTPPostgreSQL(t *testing.T) {
 		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
 		{"GET", album, "", 200, `"disabled":true`},
 		{"GET", "/library/releases/" + uuid.NewString() + "/metadata-source", "", 404, ""},
-		{"PUT", album, pin, 204, ""},
+		{"POST", confirm, `{"scope":"album"` + pin, 200, `"queued":0`},
 		{"GET", source, "", 200, `"pinned":"` + editionID.String() + `"`},
+		// Even the current edition is not a valid input to review confirmation.
+		{"POST", "/library/releases/" + releaseID.String() + "/matching-review",
+			`{"token":"` + strings.Repeat("a", 64) + `","provider_release_id":"` + editionID.String() + `"}`, 422, ""},
 		// The media settings transaction must leave both catalog_policy and
 		// the album pin in metadata_edition intact.
 		{"PUT", "/settings/media-providers", `{"lyrics":["lrclib"],"lyrics_mode":"synced","covers":["caa","apple_music"],"artist_images":["apple_music","wikimedia"],"refresh_hours":{"lrclib":168,"apple_music":168,"caa":168,"wikimedia":168}}`, 204, ""},
 		{"GET", "/settings/catalogs", "", 200, `"enabled":false`},
 		{"GET", position, "", 200, `"album_pin":"` + editionID.String() + `"`},
-		{"PUT", position, pin, 409, ""},
-		{"DELETE", album, "", 204, ""},
+		{"POST", confirm, `{"scope":"position","position_id":"` + positionID.String() + `"` + pin, 409, ""},
+		{"POST", confirm, `{"scope":"album","action":"unpin"}`, 200, `"queued":0`},
 		{"GET", position, "", 200, `"disabled":true`},
 	} {
+		body := step.body
+		var requestID string
+		if step.path == confirm {
+			path = source + "/preview"
+			preview := request(http.MethodPost, body)
+			var plan persistence.MetadataSourcePreview
+			if preview.Code != 200 || json.Unmarshal(preview.Body.Bytes(), &plan) != nil || plan.Token == "" {
+				t.Fatalf("preview: %d %s", preview.Code, preview.Body)
+			}
+			requestID = uuid.NewString()
+			body = strings.TrimSuffix(body, "}") + `,"token":"` + plan.Token + `","request_id":"` + requestID + `"}`
+		}
 		path = step.path
-		response = request(step.method, step.body)
+		response = request(step.method, body)
 		if response.Code != step.status || !strings.Contains(response.Body.String(), step.contains) {
 			t.Fatalf("%s %s: %d %s", step.method, path, response.Code, response.Body)
+		}
+		if requestID != "" && response.Code == http.StatusOK {
+			// A replay must read the committed receipt even after the pin changed the digest.
+			replay := request(http.MethodPost, body)
+			path = source + "/receipts/" + requestID
+			receipt := request(http.MethodGet, "")
+			if replay.Code != 200 || receipt.Code != 200 || replay.Body.String() != response.Body.String() ||
+				receipt.Body.String() != response.Body.String() {
+				t.Fatalf("confirmation %s: replay=%s receipt=%s", requestID, replay.Body, receipt.Body)
+			}
 		}
 	}
 	path = metadataPath

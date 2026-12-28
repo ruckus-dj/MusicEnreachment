@@ -53,6 +53,27 @@ func (service *ProviderFetchService) musicBrainzLookupIssue(ticket persistence.P
 	return issue, true, nil
 }
 
+// Acceptance has rolled back. Settle only this delivery, even if the request
+// was cancelled during rollback. A failed terminal write must allow retry.
+func (service *ProviderFetchService) finishCatalogMatchRefreshRequired(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64) error {
+	settleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	err := operations.SucceedForProviderDelivery(settleCtx, operation, epoch, persistence.CatalogMatchRefreshRequiredStage)
+	return service.releaseUnsettledLookup(ctx, operation, epoch, err)
+}
+
+func (service *ProviderFetchService) releaseUnsettledLookup(ctx context.Context, operation *persistence.Operation, epoch int64, err error) error {
+	if err == nil || operation.RiverJobID == nil {
+		return err
+	}
+	releaseCtx, release := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer release()
+	_, releaseErr := service.cache.ReleaseMusicBrainzLookupDeliveryForRetry(releaseCtx, persistence.ProviderDeliveryFence{
+		OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
+	})
+	return deliverydiagnostic.WithCleanup(err, releaseErr)
+}
+
 // failMusicBrainzLookupIssue atomically settles authoritative direct lookup
 // failures. A handled result must never fall back to a generic failure.
 func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, ticket persistence.ProviderRefreshTicket, cause error) (bool, error) {
@@ -71,16 +92,15 @@ func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Cont
 	outcome.FillMissing(deliverydiagnostic.FactsOf(cause))
 	outcome = providerOutcomeAtStage(outcome, providerObservedStage(ctx))
 	if err := operations.failForProviderDeliveryWithLookupIssue(ctx, operation, epoch, stage, safe, ticket, issue, outcome); err != nil {
-		cause := fmt.Errorf("save MusicBrainz lookup status and fail operation: %w", err)
-		if operation.RiverJobID != nil {
-			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			_, releaseErr := service.cache.ReleaseMusicBrainzLookupDeliveryForRetry(releaseCtx, persistence.ProviderDeliveryFence{
-				OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: epoch,
-			})
-			cause = deliverydiagnostic.WithCleanup(cause, releaseErr)
+		if errors.Is(err, persistence.ErrCatalogMatchStale) || errors.Is(err, persistence.ErrRecordingIdentityStale) ||
+			errors.Is(err, persistence.ErrRecordingIdentityBlocked) || errors.Is(err, persistence.ErrMusicBrainzTTLCooling) {
+			return true, service.failProviderOperation(ctx, operations, operation, epoch, err)
 		}
-		return true, cause
+		if errors.Is(err, persistence.ErrCatalogMatchRefreshRequired) {
+			return true, service.finishCatalogMatchRefreshRequired(ctx, operations, operation, epoch)
+		}
+		return true, service.releaseUnsettledLookup(ctx, operation, epoch,
+			fmt.Errorf("save MusicBrainz lookup status and fail operation: %w", err))
 	}
 	return true, nil
 }

@@ -40,7 +40,8 @@ func checkPublicationProviderTagAuthority(ctx context.Context, tx bun.Tx, releas
 	if err != nil {
 		return fmt.Errorf("validate provider-tag authority: project accepted fields: %w", err)
 	}
-	if snapshot.Source.ID != provider.ProviderSourceID {
+	if snapshot.Source.ID != provider.ProviderSourceID ||
+		provider.MetadataSource != (PublicationMetadataSource{}) && provider.MetadataSource != snapshot.MetadataSource() {
 		return fmt.Errorf("validate provider-tag authority: accepted evidence or protection changed: %w", ErrPublicationAdmissionConflict)
 	}
 	if provider.ReleaseKey != "" && (snapshot.Release.ProviderKey != provider.ReleaseKey || snapshot.Position.ID.String() != provider.TrackKey) {

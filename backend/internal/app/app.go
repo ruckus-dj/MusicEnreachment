@@ -193,6 +193,7 @@ func Run(ctx context.Context, config Config) error {
 		return fmt.Errorf("restore matched release titles: %w", err)
 	}
 	setupManagerRepository := persistence.NewSetupManagerRepository(db)
+	setupManagerRepository.SetMetadataSourcePlanner(service.PlanMetadataSourcePath)
 	settingsRepository := persistence.NewSettingsRepository(db)
 	registry := settings.New(settingsRepository, level)
 	platform, err := registry.InitializePlatform(ctx, settings.CurrentPlatform())
@@ -298,6 +299,10 @@ func Run(ctx context.Context, config Config) error {
 	libraryRecordingSearch := service.NewLibraryRecordingSearch(providerFetch, setupManagerRepository, libraryRepository)
 	libraryReleaseDetails := service.NewLibraryReleaseDetails(libraryRepository)
 	libraryProviderRefresh := service.NewLibraryProviderRefresh(libraryRepository, providerFetch)
+	libraryRepository.SetCatalogMatchPlanner(service.PlanMetadataSourcePath)
+	libraryRepository.WithCatalogMatchLocal(func(tx bun.Tx) *persistence.LocalProviderRepository {
+		return persistence.NewLocalProviderRepository(tx, local.NewRepository(tx))
+	})
 	libraryReleaseRematch := service.NewLibraryReleaseRematch(libraryRepository, providerFetch, registry)
 	libraryPrimaryArtists := service.NewLibraryPrimaryArtists(libraryRepository)
 	libraryMetadata := service.NewLibraryMetadataService(libraryRepository)

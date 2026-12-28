@@ -347,6 +347,11 @@ func materializeManualCurrentArtist(ctx context.Context, tx bun.Tx, plan manualC
 	if err != nil {
 		return err
 	}
+	if !created {
+		if err := lockMatchingAlbumRowsNowait(ctx, tx, []uuid.UUID{localRelease}); err != nil {
+			return matchingDestinationError(err)
+		}
+	}
 	if created {
 		if len(plan.release.Credits) == 0 {
 			return ErrIncomingMatchConflict

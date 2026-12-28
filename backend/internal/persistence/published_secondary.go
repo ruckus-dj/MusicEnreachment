@@ -49,29 +49,9 @@ func (result PublishedSearchResult) replacement(album PublishedAlbum) (secondary
 }
 
 func (change secondaryReplacement) lock(ctx context.Context, tx bun.Tx, release, provider uuid.UUID) error {
-	ids := []uuid.UUID{change.old}
-	if change.target != uuid.Nil {
-		ids = append(ids, change.target)
-		slices.SortFunc(ids, compareMatchingUUIDs)
-	}
-	for _, id := range ids {
-		if err := lockAutomaticBinding(ctx, tx, "release", provider, id); err != nil {
-			return err
-		}
-	}
-	// The parent FK also fences track bindings that do not exist yet.
-	if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_release WHERE provider_id=? AND id IN (?)
-		ORDER BY id FOR UPDATE`, provider, bun.List(ids)); err != nil {
-		return err
-	}
-	if err := lockPublishedDestination(ctx, tx, release, provider, change.target); err != nil {
-		return err
-	}
-	// The ACK witness includes the current pair identities and methods.
-	_, err := tx.ExecContext(ctx, `SELECT b.provider_track_id FROM provider_local_track b
-		JOIN release_track r ON r.track_id=b.local_track_id WHERE r.release_id=? AND b.provider_id=?
-		ORDER BY b.provider_track_id FOR UPDATE OF b`, release, provider)
-	return err
+	var destinations publishedDestinations
+	destinations.replace(release, change)
+	return destinations.lock(ctx, tx, provider)
 }
 
 // Lock every edge we would remove or occupy. A pin on another edition,
@@ -83,9 +63,10 @@ func (change *secondaryReplacement) allowed(ctx context.Context, tx bun.Tx, rele
 	var eligible bool
 	err := tx.NewRaw(`SELECT EXISTS (SELECT FROM provider_local_release b
 		WHERE b.provider_id=? AND b.local_release_id=? AND b.provider_release_id=? AND b.method='automatic'
-		AND NOT EXISTS (SELECT FROM metadata_edition e WHERE e.release_id=b.local_release_id AND e.provider_id=b.provider_id)
+		AND NOT EXISTS (SELECT FROM metadata_edition e WHERE e.provider_id=b.provider_id
+			AND e.provider_release_id IN (b.provider_release_id,?))
 		AND NOT EXISTS (SELECT FROM provider_local_release owner WHERE owner.provider_id=b.provider_id AND owner.provider_release_id=?))`,
-		provider, release, change.old, change.target).Scan(ctx, &eligible)
+		provider, release, change.old, change.target, change.target).Scan(ctx, &eligible)
 	if err != nil || !eligible {
 		return 0, false, err
 	}
@@ -97,7 +78,7 @@ func (change *secondaryReplacement) allowed(ctx context.Context, tx bun.Tx, rele
 		), edges AS (
 			SELECT b.* FROM provider_local_track b WHERE b.provider_id=? AND
 				(b.binding_release_id IN (?,?) OR b.local_track_id IN (SELECT track_id FROM current_tracks))
-			ORDER BY b.provider_track_id FOR UPDATE OF b
+			ORDER BY b.provider_track_id FOR UPDATE OF b NOWAIT
 		)
 		SELECT count(*), EXISTS (SELECT FROM current_tracks c JOIN release_track other
 			ON other.track_id=c.track_id AND other.id<>c.id)
@@ -105,7 +86,7 @@ func (change *secondaryReplacement) allowed(ctx context.Context, tx bun.Tx, rele
 				OR local_track_id NOT IN (SELECT track_id FROM current_tracks))
 		FROM edges`, release, bun.List(positions), provider, change.old, change.target, change.old).Scan(ctx, &count, &blocked)
 	if err != nil || blocked || provider == localProviderID {
-		return count, !blocked, err
+		return count, !blocked, matchingDestinationError(err)
 	}
 	// Local changes do not replace any MusicBrainz identity. For MB,
 	// compare only explicit identifiers on the affected CURRENT owners.

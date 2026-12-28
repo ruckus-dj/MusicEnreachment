@@ -23,6 +23,16 @@ func TestPublicationLyricsLookupStartAndRowValidation(t *testing.T) {
 		t.Fatalf("valid start = %v", err)
 	}
 	invalid := start
+	invalid.LookupKey = "metadata:" + publicationTestLyricsSHA("intent")
+	if invalid.Validate() == nil {
+		t.Fatal("source preparation accepted a metadata intent key")
+	}
+	invalid = start
+	invalid.AssociationID = uuid.Nil
+	if invalid.Validate() == nil {
+		t.Fatal("source preparation lost association requirement")
+	}
+	invalid = start
 	invalid.Lookup.Enabled = false
 	if err := invalid.Validate(); err == nil {
 		t.Fatal("disabled lookup start was accepted")
@@ -53,6 +63,11 @@ func TestPublicationLyricsLookupStartAndRowValidation(t *testing.T) {
 	if err := validatePublicationLyricsLookupRow(row); err != nil {
 		t.Fatalf("ready row = %v", err)
 	}
+	row.MetadataIntent = &MetadataSourceIntent{ReleaseID: start.ReleaseID}
+	if validatePublicationLyricsLookupRow(row) == nil {
+		t.Fatal("metadata result accepted by source republish")
+	}
+	row.MetadataIntent = nil
 	row.WarningCode = "lyrics_lookup_failed"
 	if err := validatePublicationLyricsLookupRow(row); err == nil {
 		t.Fatal("ready row with a failure warning was accepted")

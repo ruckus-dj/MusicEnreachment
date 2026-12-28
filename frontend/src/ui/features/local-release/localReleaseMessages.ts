@@ -1,6 +1,7 @@
 export const localReleaseMessages = {
 	en: {
 		groupNotReady: "The group or its files are not ready for creation yet.",
+		locale: "en",
 		tagFallback: "Clear the title or duration to use the source file’s values.",
 		createAndMatch: "Create release and pin Local",
 		groupHelp:
@@ -21,6 +22,9 @@ export const localReleaseMessages = {
 		release: "Release title",
 		search: "Search",
 		check: "Check editions",
+		recheckHelp:
+			"Changing the search or viewing a tracklist keeps your draft intact.",
+		resumeDraft: "Return to draft",
 		recheck: "Back to the edition check",
 		checking: "Searching…",
 		checkError: "Search is unavailable. Try again; no records were created.",
@@ -56,8 +60,6 @@ export const localReleaseMessages = {
 		artistResults: "Matching artists",
 		noArtists: "No artists found for this search.",
 		addArtist: "Add artist",
-		artistUp: "Move artist up",
-		artistDown: "Move artist down",
 		removeArtist: "Remove artist",
 		createArtist: "No suitable artist — save Local artist",
 		newArtist: "New Local artist",
@@ -105,8 +107,6 @@ export const localReleaseMessages = {
 		positionTitle: "Title at this position",
 		positionDuration: "Duration at this position (M:SS or seconds)",
 		positionHelp: "Leave empty to use the recording's values.",
-		up: "Move up",
-		down: "Move down",
 		remove: "Remove from tracklist",
 		save: "Save release and return",
 		saveHelp:
@@ -124,6 +124,7 @@ export const localReleaseMessages = {
 	},
 	ru: {
 		groupNotReady: "Группа или её файлы ещё не готовы к созданию релиза.",
+		locale: "ru",
 		tagFallback:
 			"Если очистить название или длительность, используем данные исходного файла.",
 		createAndMatch: "Создать релиз и закрепить Local",
@@ -145,6 +146,9 @@ export const localReleaseMessages = {
 		release: "Название релиза",
 		search: "Найти",
 		check: "Проверить издания",
+		recheckHelp:
+			"Можно изменить запрос и посмотреть треклисты. Черновик останется без изменений.",
+		resumeDraft: "Вернуться к черновику",
 		recheck: "Вернуться к проверке изданий",
 		checking: "Ищем…",
 		checkError: "Поиск недоступен. Попробуйте ещё раз. Записи не созданы.",
@@ -181,8 +185,6 @@ export const localReleaseMessages = {
 		artistResults: "Найденные исполнители",
 		noArtists: "По этому запросу исполнителей не найдено.",
 		addArtist: "Добавить исполнителя",
-		artistUp: "Переместить исполнителя выше",
-		artistDown: "Переместить исполнителя ниже",
 		removeArtist: "Убрать исполнителя",
 		createArtist: "Нет подходящего — сохранить исполнителя Local",
 		newArtist: "Новый исполнитель Local",
@@ -231,8 +233,6 @@ export const localReleaseMessages = {
 		positionTitle: "Название в этой позиции",
 		positionDuration: "Длительность в этой позиции (М:СС или секунды)",
 		positionHelp: "Пустые поля сохраняют название и длительность композиции.",
-		up: "Переместить выше",
-		down: "Переместить ниже",
 		remove: "Убрать из треклиста",
 		save: "Сохранить релиз и вернуться",
 		saveHelp:

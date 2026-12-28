@@ -11,13 +11,13 @@ import (
 )
 
 type libraryMusicBrainzRematchStartInput struct {
-	Kind    string    `path:"kind" enum:"artist,recording"`
+	Kind    string    `path:"kind" enum:"artist"`
 	LocalID uuid.UUID `path:"local_id" format:"uuid"`
 	Body    libraryReleaseRematchSelection
 }
 
 type libraryMusicBrainzRematchCandidateInput struct {
-	Kind       string    `path:"kind" enum:"artist,recording"`
+	Kind       string    `path:"kind" enum:"artist"`
 	LocalID    uuid.UUID `path:"local_id" format:"uuid"`
 	OldMBID    uuid.UUID `query:"old_mbid" required:"true" format:"uuid"`
 	TargetMBID uuid.UUID `query:"target_mbid" required:"true" format:"uuid"`
@@ -28,7 +28,7 @@ type libraryMusicBrainzRematchCandidateOutput struct {
 }
 
 type libraryMusicBrainzRematchConfirmInput struct {
-	Kind    string    `path:"kind" enum:"artist,recording"`
+	Kind    string    `path:"kind" enum:"artist"`
 	LocalID uuid.UUID `path:"local_id" format:"uuid"`
 	Body    struct {
 		OldMBID       uuid.UUID `json:"old_mbid"`
@@ -42,7 +42,7 @@ func registerLibraryMusicBrainzRematch(api huma.API, rematch *service.LibraryRel
 	errorStatuses := []int{http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusInternalServerError, http.StatusServiceUnavailable}
 	huma.Register(api, huma.Operation{
 		OperationID: "start-library-music-brainz-rematch-lookup", Method: http.MethodPost, Path: root + "/lookup",
-		Summary: "Look up a proposed MusicBrainz entity for manual rematching", Tags: []string{"Library"},
+		Summary: "Look up a proposed MusicBrainz artist for manual rematching", Tags: []string{"Library"},
 		DefaultStatus: http.StatusAccepted, Errors: errorStatuses,
 	}, func(ctx context.Context, input *libraryMusicBrainzRematchStartInput) (*libraryMusicBrainzRefreshOutput, error) {
 		if rematch == nil || operations == nil {
@@ -61,7 +61,7 @@ func registerLibraryMusicBrainzRematch(api huma.API, rematch *service.LibraryRel
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "get-library-music-brainz-rematch-candidate", Method: http.MethodGet, Path: root + "/candidate",
-		Summary: "Read a verified MusicBrainz entity rematch candidate", Tags: []string{"Library"}, Errors: errorStatuses,
+		Summary: "Read a verified MusicBrainz artist rematch candidate", Tags: []string{"Library"}, Errors: errorStatuses,
 	}, func(ctx context.Context, input *libraryMusicBrainzRematchCandidateInput) (*libraryMusicBrainzRematchCandidateOutput, error) {
 		result, err := rematch.EntityCandidate(ctx, persistence.LibraryMusicBrainzRematchIntent{
 			Kind: input.Kind, LocalID: input.LocalID, OldMBID: input.OldMBID, TargetMBID: input.TargetMBID,
@@ -73,7 +73,7 @@ func registerLibraryMusicBrainzRematch(api huma.API, rematch *service.LibraryRel
 	})
 	huma.Register(api, huma.Operation{
 		OperationID: "confirm-library-music-brainz-rematch", Method: http.MethodPost, Path: root + "/confirm",
-		Summary: "Confirm a MusicBrainz entity rematch candidate", Tags: []string{"Library"},
+		Summary: "Confirm a MusicBrainz artist rematch candidate", Tags: []string{"Library"},
 		DefaultStatus: http.StatusNoContent, Errors: errorStatuses,
 	}, func(ctx context.Context, input *libraryMusicBrainzRematchConfirmInput) (*libraryReleaseRematchConfirmOutput, error) {
 		err := rematch.ConfirmEntity(ctx, persistence.LibraryMusicBrainzRematchIntent{
