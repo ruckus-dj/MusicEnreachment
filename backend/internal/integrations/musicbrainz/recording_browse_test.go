@@ -130,7 +130,7 @@ func TestBrowseRecordingsByReleaseDiscardsIncompleteWalk(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := browseRecordings(t, []string{browseTrackA, browseTrackB, browseTrackA},
 				browsePage{0, 3, []string{a, b}}, tc.last)
-			if err == nil || len(got) != 0 || tc.last.items != nil && !errors.Is(err, ErrInvalidResponse) {
+			if !TerminalRequestFailure(err) || len(got) != 0 || tc.last.items != nil && !errors.Is(err, ErrInvalidResponse) {
 				t.Fatalf("recordings=%v err=%v", got, err)
 			}
 		})
@@ -207,7 +207,7 @@ func TestBrowseRecordingsByReleaseRejectsRedirect(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, err := p.BrowseRecordingsByRelease(t.Context(), browseReleaseID, []string{browseTrackA})
-	if calls != 1 || err == nil || got != nil {
+	if calls != 1 || !TerminalRequestFailure(err) || got != nil {
 		t.Fatalf("calls=%d recordings=%v err=%v", calls, got, err)
 	}
 }

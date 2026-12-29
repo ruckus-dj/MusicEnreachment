@@ -120,13 +120,12 @@ func TestColdMusicBrainzLookupPausesAfterOutagePostgreSQL(t *testing.T) {
 	})
 	fetch := newMusicBrainzService(t, db, transport)
 	// A cold cache miss reads the last accepted response from PostgreSQL on failure.
-	// Exhaust normal retries before checking that the next lookup stays local.
 	if _, err := fetch.LookupRelease(ctx, id); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
 		t.Fatalf("first cold lookup: %v", err)
 	}
 	first := calls.Load()
-	if first != 6 {
-		t.Fatalf("initial requests = %d, want 6", first)
+	if first != 1 {
+		t.Fatalf("initial requests = %d, want 1", first)
 	}
 	if _, err := fetch.LookupRelease(ctx, id); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
 		t.Fatalf("lookup during outage pause: %v", err)

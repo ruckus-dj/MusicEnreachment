@@ -3,6 +3,7 @@
 package jobs
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -32,14 +33,14 @@ func TestMatchingRiverDependencyBaselinePostgreSQL(t *testing.T) {
 	requests := 0
 	transport := lookupRetryTransport(func(*http.Request) (*http.Response, error) {
 		requests++
-		status, body := http.StatusServiceUnavailable, `{}`
-		if requests == 2 {
-			status, body = http.StatusOK, `{"count":0,"offset":0,"created":"2026-01-02T00:00:00Z","artists":[]}`
+		if requests == 1 {
+			return nil, context.DeadlineExceeded
 		}
 		if requests > 2 {
 			t.Fatal("unexpected extra provider dispatch")
 		}
-		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		body := `{"count":0,"offset":0,"created":"2026-01-02T00:00:00Z","artists":[]}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
 	})
 	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &ttlDiscardWorker{})

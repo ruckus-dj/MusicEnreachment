@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -27,5 +28,9 @@ func (worker *ProviderArtistCardWorker) Work(ctx context.Context, job *river.Job
 	if worker == nil || worker.fetch == nil || job == nil {
 		return errors.New("artist card worker is not configured")
 	}
-	return worker.fetch.ExecuteArtistCard(ctx, job.Args)
+	err := worker.fetch.ExecuteArtistCard(ctx, job.Args)
+	if musicbrainz.TerminalRequestFailure(err) {
+		return river.JobCancel(err)
+	}
+	return err
 }

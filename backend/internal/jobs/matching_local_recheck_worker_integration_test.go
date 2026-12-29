@@ -326,7 +326,6 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	recheckRelease := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !healthy.Load() {
-			initialOutageRequests.Add(1)
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 			return
 		}
@@ -424,7 +423,15 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		t.Fatal(err)
 	}
 	providerCache := persistence.NewProviderCacheRepository(db)
-	providerFactory := service.NewProviderFactory(fixture.registry, nil, nil, server.Client(), nil)
+	httpClient := *server.Client()
+	base := httpClient.Transport
+	httpClient.Transport = lookupRetryTransport(func(req *http.Request) (*http.Response, error) {
+		if !healthy.Load() && initialOutageRequests.Add(1) < 3 {
+			return nil, context.DeadlineExceeded
+		}
+		return base.RoundTrip(req)
+	})
+	providerFactory := service.NewProviderFactory(fixture.registry, nil, nil, &httpClient, nil)
 	fetch := service.NewProviderFetchService(fixture.registry, providerFactory, providerCache)
 	candidates := persistence.NewIncomingMatchCandidateRepository(db)
 	fallback := &captureLocalFallbackCommit{IncomingMatchCandidateRepository: candidates}

@@ -129,7 +129,7 @@ func TestProviderFetchTTLCooldownSurvivesDismissPostgreSQL(t *testing.T) {
 	}
 	fail.Store(true)
 	failed := deliver(due)
-	if failed.State != "failed" || failed.SafeError == nil || requests.Load() != 7 {
+	if failed.State != "failed" || failed.SafeError == nil || requests.Load() != 2 {
 		t.Fatalf("failed delivery=%+v requests=%d", failed, requests.Load())
 	}
 	if after := readCard(); after != beforeCard {

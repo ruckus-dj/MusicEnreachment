@@ -144,8 +144,8 @@ func TestProviderFetchWorkerRiverDispatchPostgreSQL(t *testing.T) {
 	status.Store(http.StatusBadGateway)
 	beforeRefreshRequests := requests.Load()
 	failed := start(true)
-	if requests.Load() <= beforeRefreshRequests {
-		t.Fatal("explicit refresh failed without an HTTP request")
+	if requests.Load() != beforeRefreshRequests+1 {
+		t.Fatal("explicit refresh must make exactly one HTTP request")
 	}
 	if failed.State != "failed" || failed.Stage != persistence.MusicBrainzUnavailableStage || failed.SafeError == nil {
 		t.Fatalf("refresh failure operation: %#v", failed)

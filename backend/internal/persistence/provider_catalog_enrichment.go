@@ -345,7 +345,10 @@ func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client Ri
 		var finishedBrowse bool
 		err := tx.NewRaw(`SELECT state,jsonb_exists(args,'recording_ids')
 			AND NOT jsonb_exists(args,'manual') AND NOT jsonb_exists(args,'ttl')
-			AND (state='completed' OR (state='discarded' AND attempt>=max_attempts
+			AND (state='completed' OR (state='cancelled' AND NOT jsonb_exists(metadata,'cancel_attempted_at')
+				AND COALESCE(`+currentDeliveryCancelledByWorker+` AND metadata#>>'{output,delivery_reason}'
+					IN ('http_status','http_deadline','network_error','invalid_response','empty_response'),false))
+				OR (state='discarded' AND attempt>=max_attempts
 				AND COALESCE(errors[array_upper(errors,1)]->>'error','') NOT IN ('delivery:cancelled','delivery:deadline_exceeded')
 				AND NOT COALESCE(`+currentDeliveryOutputMatches+` AND metadata#>>'{output,delivery_reason}' IN ('cancelled','deadline_exceeded'),false)))
 			FROM river_job job WHERE id=?`, deliveries[key]).Scan(ctx, &state, &finishedBrowse)
@@ -372,9 +375,9 @@ func repairCatalogEnrichmentDeliveries(ctx context.Context, tx bun.Tx, client Ri
 				}
 			}
 			if id == 0 {
-				// Probe serially after exhausted browse retries. A provider outage
+				// Probe serially after a failed browse. A provider outage
 				// must not immediately fill every free slot with direct requests.
-				if active+inserted >= limit || state == "discarded" && active+inserted > 0 {
+				if active+inserted >= limit || (state == "discarded" || state == "cancelled") && active+inserted > 0 {
 					continue
 				}
 				id, enqueued, final, err = enqueueCatalogEnrichmentTx(ctx, tx, client, args)

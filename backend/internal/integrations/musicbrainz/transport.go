@@ -57,8 +57,8 @@ func WithRecordingProbe(ctx context.Context) context.Context {
 	return context.WithValue(WithDurableLookupRetries(ctx), recordingProbeKey{}, true)
 }
 
-// WithDurableLookupRetries makes River the sole retry owner for an exact
-// lookup. Otherwise the provider can repeat HTTP 429/5xx in a single delivery.
+// WithDurableLookupRetries enables cooldown deferral and exchange diagnostics
+// for an exact lookup whose retry budget belongs to River.
 func WithDurableLookupRetries(ctx context.Context) context.Context {
 	return context.WithValue(ctx, durableLookupRetryKey{}, true)
 }
@@ -188,11 +188,15 @@ func isTransientHTTPStatus(status int) bool {
 	}
 }
 
-func (c *responseCollector) observeAvailability(ctx context.Context, status int, err error) {
+func (c *responseCollector) observeAvailability(ctx context.Context, response *http.Response, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.dispatched {
 		return // Waiting for admission is not a provider outage.
+	}
+	status := 0
+	if response != nil {
+		status = response.StatusCode
 	}
 	c.lastStatus = status
 	c.networkFailed = err != nil
@@ -227,6 +231,10 @@ func (c *responseCollector) observeAvailability(ctx context.Context, status int,
 		c.unavailable = &availabilityError{code: "network_failure", reason: "Could not connect to MusicBrainz reliably."}
 	default:
 		c.unavailable = nil
+	}
+	if c.unavailable != nil && response == nil && err != nil {
+		cancelled := errors.Is(err, context.Canceled) && !errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline)
+		c.unavailable.retryable = !cancelled && (!errors.As(err, &dns) || !dns.IsNotFound && (dns.IsTemporary || dns.Timeout()))
 	}
 }
 
@@ -610,15 +618,11 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		dispatched = true
 		response, roundTripErr := requestTransport.RoundTrip(req)
 		if collector != nil {
-			status := 0
-			if response != nil {
-				status = response.StatusCode
-			}
 			collector.mu.Lock()
 			preWireError := collector.preWireError
 			collector.mu.Unlock()
 			if preWireError == nil {
-				collector.observeAvailability(wireCtx, status, roundTripErr)
+				collector.observeAvailability(wireCtx, response, roundTripErr)
 			}
 		}
 		if roundTripErr != nil {
@@ -700,7 +704,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		exchange.bodyEnd, exchange.bodyFailed = time.Now(), readErr != nil
 		closeErr := resp.Body.Close()
 		if readErr != nil {
-			collector.observeAvailability(wireCtx, resp.StatusCode, readErr)
+			collector.observeAvailability(wireCtx, resp, readErr)
 			return nil, fmt.Errorf("read musicbrainz response: %w", readErr)
 		}
 		collector.add(body, resp.Header.Get("Content-Type"))

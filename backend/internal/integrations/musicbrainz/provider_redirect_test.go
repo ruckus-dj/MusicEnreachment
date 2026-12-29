@@ -117,7 +117,7 @@ func TestDirectLookupStatusAndReplacement(t *testing.T) {
 					case "recording":
 						_, err = p.LookupRecording(context.Background(), from)
 					}
-					if tc.status != http.StatusServiceUnavailable && calls != 1 {
+					if calls != 1 {
 						t.Fatalf("got %d requests, want one", calls)
 					}
 					var replacement *musicbrainz.EntityReplacementError
@@ -145,7 +145,7 @@ func TestDirectLookupStatusAndReplacement(t *testing.T) {
 	}
 }
 
-func TestDirectLookupRetryUsesFinalResponse(t *testing.T) {
+func TestIndependentDirectLookupAfterServerError(t *testing.T) {
 	const from = "11111111-1111-4111-8111-111111111111"
 	const to = "22222222-2222-4222-8222-222222222222"
 	for _, tc := range []struct {
@@ -183,6 +183,10 @@ func TestDirectLookupRetryUsesFinalResponse(t *testing.T) {
 						}
 						return nil
 					})
+				}
+				_, err = p.LookupArtist(ctx, from)
+				if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || calls != 1 {
+					t.Fatalf("first lookup calls=%d: %v", calls, err)
 				}
 				_, err = p.LookupArtist(ctx, from)
 				switch tc.name {

@@ -47,7 +47,6 @@ func TestRecordingQueuePostgreSQL(t *testing.T) {
 				tracks = append(tracks, fmt.Sprintf(`{"id":"30000000-0000-4000-8000-%012d","number":"%d","position":%d,"title":"Track","recording":{"id":%q,"title":"Embedded"}}`, i+1, i+1, i+1, id))
 				items = append(items, fmt.Sprintf(`{"id":%q,"title":"Song %d","artist-credit":[],"length":null,"genres":[],"relations":[],"isrcs":[]}`, id, i))
 			}
-			const exhaustedBrowse = 1 + 5 // Initial GET and all transport retries.
 			browses, lookups := 0, 0
 			outage := false
 			fetch, config, source := newMusicBrainzFetch(t, db, MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
@@ -57,7 +56,7 @@ func TestRecordingQueuePostgreSQL(t *testing.T) {
 					case "/ws/2/recording":
 						browses++
 					case "/ws/2/recording/" + ids[0]:
-						if browses != exhaustedBrowse {
+						if browses != 1 {
 							t.Errorf("probe after %d browse GETs", browses)
 						}
 						lookups++
@@ -180,13 +179,13 @@ func TestRecordingQueuePostgreSQL(t *testing.T) {
 					}
 				}
 
-				// River retries retain the probe reservation across execution stamps.
+				// Duplicate deliveries retain the probe reservation across execution stamps.
 				outage = true
 				jobID := insertManual()
 				for _, attempt := range []int{1, 2} {
 					delivery := startStampedPublicationTestDelivery(t, ctx, db, jobID, attempt)
 					err := fetch.ExecuteCatalogEntity(delivery, args)
-					if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || browses != exhaustedBrowse || lookups != 1 {
+					if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || browses != 1 || lookups != 1 {
 						t.Fatalf("attempt=%d browse=%d direct=%d err=%v", attempt, browses, lookups, err)
 					}
 				}
@@ -197,7 +196,7 @@ func TestRecordingQueuePostgreSQL(t *testing.T) {
 						(SELECT count(*) FROM river_job WHERE queue=?)`, persistence.MusicBrainzFetchQueue).Scan(ctx, &operations, &jobs); err != nil {
 						t.Fatal(err)
 					}
-					t.Logf("503 + retry: operation=%d river_job=%d browse GET=%d direct GET=%d", operations, jobs, browses, lookups)
+					t.Logf("503 + duplicate delivery: operation=%d river_job=%d browse GET=%d direct GET=%d", operations, jobs, browses, lookups)
 					if operations != 0 || jobs != wantJobs {
 						t.Fatalf("failed probe triggered fan-out: operation=%d river_job=%d want=%d", operations, jobs, wantJobs)
 					}

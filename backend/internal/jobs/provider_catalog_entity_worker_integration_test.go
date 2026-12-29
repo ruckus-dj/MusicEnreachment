@@ -199,8 +199,8 @@ func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
 		httpStatus  int
 		unavailable bool
 	}{
-		{name: "502 after all HTTP attempts", status: http.StatusBadGateway, calls: 6, reason: "http_status", httpStatus: http.StatusBadGateway, unavailable: true},
-		{name: "recording 401 then successful redelivery", status: http.StatusUnauthorized, calls: 1, reason: "http_status", httpStatus: http.StatusUnauthorized},
+		{name: "502 is terminal", status: http.StatusBadGateway, calls: 1, reason: "http_status", httpStatus: http.StatusBadGateway, unavailable: true},
+		{name: "recording 401 then independent demand", status: http.StatusUnauthorized, calls: 1, reason: "http_status", httpStatus: http.StatusUnauthorized},
 		{name: "HTTP deadline", transport: fmt.Errorf("%s: %w", private, context.DeadlineExceeded), calls: 1, reason: "http_deadline", unavailable: true},
 		{name: "connection reset", transport: fmt.Errorf("%s: %w", private, syscall.ECONNRESET), calls: 1, reason: "network_error", unavailable: true},
 		{name: "invalid response", status: http.StatusOK, calls: 1, reason: "invalid_response"},
@@ -237,15 +237,19 @@ func TestCatalogEntityWorkerFailureDiagnosticsPostgreSQL(t *testing.T) {
 			}
 			var cancel *river.JobCancelError
 			var snooze *river.JobSnoozeError
-			if err == nil || safeErr == nil || errors.As(safeErr, &cancel) || errors.As(safeErr, &snooze) ||
+			if err == nil || safeErr == nil || errors.As(safeErr, &cancel) != (tt.transport == nil) || errors.As(safeErr, &snooze) ||
 				errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) != tt.unavailable {
-				t.Fatal("expected an ordinary retryable error with its original availability classification")
+				t.Fatal("unexpected retry or availability classification")
 			}
 			if strings.Contains(err.Error(), private) || strings.Contains(safeErr.Error(), private) || strings.Contains(safeErr.Error(), endpoint) {
 				t.Fatal("unexpected upstream details in delivery error")
 			}
 			if got := calls.Load(); got != tt.calls {
 				t.Fatalf("first delivery made %d HTTP attempts; want %d", got, tt.calls)
+			}
+			// A terminal response only permits a new, independent obligation.
+			if cancel != nil {
+				job = &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: job.Args}
 			}
 			if err := worker.Work(ctx, job); err != nil || calls.Load() != tt.calls+1 {
 				t.Fatalf("second delivery: calls=%d, error=%v", calls.Load(), err)

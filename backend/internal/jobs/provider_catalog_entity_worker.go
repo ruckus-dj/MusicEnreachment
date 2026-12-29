@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -43,7 +44,8 @@ func (worker *ProviderCatalogEntityWorker) Work(ctx context.Context, job *river.
 	if len(job.Args.RecordingIDs) > 0 && errors.Is(err, persistence.ErrCatalogDisabled) {
 		return snoozeDelivery(time.Second, err)
 	}
-	if errors.Is(err, service.ErrCatalogEntityInvalid) || errors.Is(err, service.ErrCatalogEntityStale) {
+	if errors.Is(err, service.ErrCatalogEntityInvalid) || errors.Is(err, service.ErrCatalogEntityStale) ||
+		musicbrainz.TerminalRequestFailure(err) {
 		return river.JobCancel(err)
 	}
 	return err

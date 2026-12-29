@@ -38,7 +38,7 @@ func TestDurableRecordingLookupDeadline(t *testing.T) {
 		}
 		start := time.Now()
 		_, err = provider.LookupRecording(WithDurableLookupRetries(t.Context()), mbid)
-		if !errors.Is(err, ErrTemporarilyUnavailable) || !strings.Contains(UnavailableReason(err), "timed out") {
+		if !RetryableTransportFailure(err) || !errors.Is(err, ErrTemporarilyUnavailable) || !strings.Contains(UnavailableReason(err), "timed out") {
 			t.Fatalf("dispatched deadline lost its timeout classification: %v", err)
 		}
 		if calls != 1 || time.Since(start) != RequestTimeout || strings.Contains(err.Error(), secret) ||
@@ -134,7 +134,7 @@ func TestDurableRecordingLookupAdmissionDeadline(t *testing.T) {
 					t.Fatal(err)
 				}
 				_, err = provider.LookupRecording(ctx, mbid)
-				if !errors.Is(err, tt.want) || UnavailableReason(err) != "" ||
+				if !errors.Is(err, tt.want) || TerminalRequestFailure(err) || RetryableTransportFailure(err) || UnavailableReason(err) != "" ||
 					strings.Contains(err.Error(), "untrusted admission diagnostic") {
 					t.Fatalf("admission error = %v; want %v without an outage report", err, tt.want)
 				}
@@ -208,6 +208,10 @@ func TestLookupAvailabilityDiagnostics(t *testing.T) {
 				errors.Is(err, ErrTemporarilyUnavailable) != (tt.diagnostic != "") {
 				t.Fatalf("unexpected error classification: %v", err)
 			}
+			if RetryableTransportFailure(err) != (tt.transport != nil && tt.diagnostic != "") ||
+				TerminalRequestFailure(err) == RetryableTransportFailure(err) {
+				t.Fatalf("unexpected transport retry classification: %v", err)
+			}
 			if got := UnavailableReason(err); !strings.Contains(got, tt.diagnostic) || (got != "") != (tt.diagnostic != "") {
 				t.Fatalf("unavailable diagnostic = %q; want %q", got, tt.diagnostic)
 			}
@@ -247,34 +251,25 @@ func TestDurableLookupPreservesPublicCooldown(t *testing.T) {
 	}
 }
 
-func TestNonDurableRetryBackoff(t *testing.T) {
+func TestNonDurableHTTPFailureIsNotRetried(t *testing.T) {
 	for _, tt := range []struct {
-		name        string
-		status      int
-		retryAfter  string
-		deadline    time.Duration
-		wantCalls   int
-		wantElapsed time.Duration
+		name       string
+		status     int
+		retryAfter string
 	}{
-		{name: "browse retry limit", status: 500, wantCalls: 6, wantElapsed: 5 * time.Second},
-		{name: "lookup retry limit", status: 502, wantCalls: 6, wantElapsed: 5 * time.Second},
-		{name: "retry after", status: 429, retryAfter: "2", wantCalls: 6, wantElapsed: 10 * time.Second},
-		{name: "deadline interrupts wait", status: 503, retryAfter: "30", deadline: 3 * time.Second, wantCalls: 1, wantElapsed: 3 * time.Second},
-		{name: "retry after cap", status: 503, retryAfter: "120", deadline: 61 * time.Second, wantCalls: 2, wantElapsed: 61 * time.Second},
-		{name: "not implemented", status: 501, wantCalls: 1},
+		{name: "browse", status: 500},
+		{name: "lookup", status: 502},
+		{name: "retry after", status: 429, retryAfter: "2"},
+		{name: "retry after 30", status: 503, retryAfter: "30"},
+		{name: "long retry after", status: 503, retryAfter: "120"},
+		{name: "not implemented", status: 501},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				calls := 0
-				var start time.Time
 				provider, err := NewProvider(ProviderOptions{
 					BaseURL: "https://provider.invalid",
 					HTTPClient: &http.Client{Transport: musicBrainzTestRoundTripper(func(*http.Request) (*http.Response, error) {
-						if tt.status == 500 || tt.status == 502 {
-							if elapsed := time.Since(start); elapsed != time.Duration(calls)*time.Second {
-								t.Errorf("attempt %d at %s, want %ds", calls+1, elapsed, calls)
-							}
-						}
 						calls++
 						return &http.Response{StatusCode: tt.status, Header: http.Header{"Retry-After": {tt.retryAfter}},
 							Body: io.NopCloser(strings.NewReader("untrusted upstream response"))}, nil
@@ -284,12 +279,7 @@ func TestNonDurableRetryBackoff(t *testing.T) {
 					t.Fatal(err)
 				}
 				ctx := t.Context()
-				if tt.deadline != 0 {
-					var cancel context.CancelFunc
-					ctx, cancel = context.WithTimeout(ctx, tt.deadline)
-					defer cancel()
-				}
-				start = time.Now()
+				start := time.Now()
 				const mbid = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
 				switch tt.status {
 				case http.StatusInternalServerError:
@@ -299,15 +289,11 @@ func TestNonDurableRetryBackoff(t *testing.T) {
 				default:
 					_, err = provider.SearchReleases(ctx, "test query", 0, 25)
 				}
-				if tt.deadline != 0 {
-					if !errors.Is(err, context.DeadlineExceeded) {
-						t.Fatalf("error = %v; want caller deadline", err)
-					}
-				} else if code, status, _ := FailureDiagnostic(err); code != "http_status" || status != tt.status {
+				if code, status, _ := FailureDiagnostic(err); code != "http_status" || status != tt.status {
 					t.Fatalf("error = %v; want HTTP %d diagnostic", err, tt.status)
 				}
-				if elapsed := time.Since(start); calls != tt.wantCalls || elapsed != tt.wantElapsed {
-					t.Fatalf("calls=%d, elapsed=%s; want %d, %s", calls, elapsed, tt.wantCalls, tt.wantElapsed)
+				if elapsed := time.Since(start); calls != 1 || elapsed != 0 {
+					t.Fatalf("calls=%d, elapsed=%s; want one immediate request", calls, elapsed)
 				}
 			})
 		})

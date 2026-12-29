@@ -899,17 +899,17 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		ctx.Err() == nil && errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) && !mbcatalog.IsDiscoveryKey(fetchKey.cacheKey) {
 		service.fetchGate.pause(fetchKey)
 	}
-	retryReason := musicbrainz.UnavailableReason(err)
+	retryable := boundedLookup && ctx.Err() == nil && musicbrainz.RetryableTransportFailure(err)
 	// Only direct lookups have fenced recovery when River discards a delivery.
-	if refresh == nil && ctx.Err() == nil && retryReason != "" && boundedLookup && riverAttempt < min(persistence.MusicBrainzLookupAttemptLimit, riverMaxAttempts) {
+	if refresh == nil && retryable && riverAttempt < min(persistence.MusicBrainzLookupAttemptLimit, riverMaxAttempts) {
 		if err := service.releaseMusicBrainzLookupDelivery(ctx, artistDelivery); err != nil {
 			return err
 		}
 		// Returning an error lets River back off and count the retry on this
 		// same job. Do not settle the operation or wake matching yet.
-		return musicBrainzRetryError(ctx, err, retryReason)
+		return musicBrainzRetryError(ctx, err, musicbrainz.UnavailableReason(err))
 	}
-	if boundedLookup && retryReason != "" && ctx.Err() == nil {
+	if retryable {
 		err = errors.Join(errMusicBrainzLookupAttemptsExhausted, err)
 	}
 	if err == nil && len(payload) == 0 {
@@ -1518,7 +1518,10 @@ func (service *ProviderFetchService) ensureArtistCardForConfig(ctx context.Conte
 				return result, persistence.ProviderGraph{}, nil, "", err
 			}
 			graph, err := NormalizeMusicBrainzArtistLookup(result)
-			return result, graph, result.Raw, "", err
+			if err != nil {
+				return result, persistence.ProviderGraph{}, nil, "", musicbrainz.ErrInvalidResponse
+			}
+			return result, graph, result.Raw, "", nil
 		}, nil, true)
 	return err
 }
@@ -1715,7 +1718,6 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 		return zero, err
 	}
 	defer release()
-	catalogEntityLookup := false
 	if mode == providerReadMissingOnly {
 		kind, mbid, ok := mbcatalog.CutLookupKey(cacheKey)
 		if !ok || (kind != "artist" && kind != "release" && kind != "recording") {
@@ -1733,7 +1735,6 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 				}
 			}
 		} else {
-			catalogEntityLookup = true
 			ready, err := service.cache.MusicBrainzCatalogEntityReady(ctx, source.ID, config.Identity, kind, mbid)
 			if err != nil {
 				return zero, err
@@ -1792,9 +1793,9 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 			// A consumer with last-good data can continue while the durable TTL
 			// sweep retries. A cold consumer still receives the outage.
 			service.fetchGate.pause(key)
-			if catalogEntityLookup {
-				// Catalog enrichment never reuses a last-good response here.
-				return zero, catalogEntityUnavailable(err)
+			if mode == providerReadMissingOnly {
+				// Preserve the dispatch outcome for the River worker.
+				return zero, err
 			}
 			return readLastGood()
 		}

@@ -204,7 +204,7 @@ func TestMusicBrainzTTLArtistCycleRetriesOnlyFailedBrowsePostgreSQL(t *testing.T
 	waitForTTLJobs(t, ctx, events, 2)
 	checkStates(1, 1)
 	failedBrowseRequests := browses.Load()
-	if cards.Load() != 1 || failedBrowseRequests != 6 {
+	if cards.Load() != 1 || failedBrowseRequests != 1 {
 		t.Fatalf("initial requests: card=%d browse=%d", cards.Load(), failedBrowseRequests)
 	}
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity, ArtistMBID: artist}

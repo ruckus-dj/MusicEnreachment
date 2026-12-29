@@ -13,6 +13,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -297,6 +298,36 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 			WHERE provider_source_id=? AND predecessor_kind='release'`, source.ID); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// River records the exact worker output while running, before JobCancel.
+	// Only the matching execution can transfer outstanding direct obligations.
+	for _, stale := range []bool{true, false} {
+		resetCursor()
+		dispatch(1)
+		var stamp deliverydiagnostic.ExecutionStamp
+		if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now()
+			WHERE kind=? AND state='available' AND args->>'mbid'=? RETURNING id,attempt,attempted_at`,
+			prior.Kind(), release).Scan(ctx, &stamp.JobID, &stamp.Attempt, &stamp.AttemptedAt); err != nil {
+			t.Fatal(err)
+		}
+		saved, err := recordRiverDiagnosticOutput(ctx, db.DB, stamp, deliverydiagnostic.DeliveryOutput{
+			Cancelled: true, Facts: deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 429},
+		})
+		if err != nil || !saved {
+			t.Fatalf("record browse cancellation: saved=%v err=%v", saved, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='cancelled',finalized_at=now(),
+			attempt=CASE WHEN ? THEN 2 ELSE 1 END WHERE id=?`, stale, stamp.JobID); err != nil {
+			t.Fatal(err)
+		}
+		if !stale {
+			for range targets {
+				dispatch(1)
+				dispatch(0)
+				discard("unavailable")
+			}
+		}
+		dispatch(0)
 	}
 	for _, reason := range []string{"delivery:deadline_exceeded", "delivery:cancelled"} {
 		resetCursor()

@@ -26,12 +26,6 @@ import (
 	"github.com/uptrace/bun"
 )
 
-type lookupRetryTransport func(*http.Request) (*http.Response, error)
-
-func (transport lookupRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	return transport(req)
-}
-
 // Manual deliveries share an insert-only River client. Each operation has
 // its own cache key and parent. Cases changing global policy or schema need
 // a separate database.
@@ -75,13 +69,15 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		retryAfter  time.Duration
 	}{
 		{"timeout recovers", []int{0, http.StatusOK}, 25, "provider_response_saved", "", 0},
-		{"server error exhausts application budget", []int{503, 503, 503}, 25, persistence.MusicBrainzUnavailableStage, "HTTP 503", 0},
-		{"rate limit exhausts smaller River budget", []int{429, 429}, 2, persistence.MusicBrainzUnavailableStage, "HTTP 429", 0},
+		{"timeouts exhaust application budget", []int{0, 0, 0}, 25, persistence.MusicBrainzUnavailableStage, "timed out", 0},
+		{"timeouts exhaust smaller River budget", []int{0, 0}, 2, persistence.MusicBrainzUnavailableStage, "timed out", 0},
+		{"server error is terminal", []int{503}, 25, persistence.MusicBrainzUnavailableStage, "HTTP 503", 0},
+		{"rate limit is terminal", []int{429}, 2, persistence.MusicBrainzUnavailableStage, "HTTP 429", 0},
 		{"not found is terminal", []int{404}, 25, "provider_entity_not_found", "no longer returns", 0},
 		{"invalid payload is terminal", []int{http.StatusOK}, 25, "provider_fetch_failed", "invalid response", 0},
 		{"configuration change fences retry", []int{0, configurationChanged}, 25, "provider_fetch_failed", "configuration changed", 0},
-		{"server cooldown outlasts adapter timeout", []int{429, cooling, 200}, 2, "provider_response_saved", "", 90 * time.Second},
-		{"server cooldown outlasts retry window", []int{429, cooling, retryWindowExpired}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
+		{"server cooldown outlasts adapter timeout", []int{cooling, 200}, 2, "provider_response_saved", "", 90 * time.Second},
+		{"server cooldown outlasts retry window", []int{cooling, retryWindowExpired}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -105,7 +101,9 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					t.Fatalf("unexpected request path: %s", got)
 				}
 				status, payload := http.StatusOK, valid // Seed the last-good cache.
-				if requests != 0 {
+				if wireAttempt < 0 {
+					status, payload = http.StatusTooManyRequests, secret
+				} else if requests != 0 {
 					if wireAttempt >= len(tt.statuses) || tt.statuses[wireAttempt] < 0 {
 						t.Fatalf("unexpected request at delivery %d", wireAttempt)
 					}
@@ -183,6 +181,22 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				}
 			}
 			attempt, wantRequests := 1, 1 // Include the last-good seed.
+			if tt.retryAfter > 0 {
+				// An independent request sets the public cooldown before this job dispatches.
+				gateNow = gateNow.Add(2 * time.Second)
+				wireAttempt = -1
+				provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{
+					PublicGate: publicGate, HTTPClient: &http.Client{Transport: transport},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = provider.LookupRelease(musicbrainz.WithDurableLookupRetries(ctx), mbid)
+				if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || requests != 2 {
+					t.Fatalf("seed public cooldown: requests=%d error=%v", requests, err)
+				}
+				wantRequests++
+			}
 			for i, status := range tt.statuses {
 				wireAttempt = i
 				if tt.name == "timeout recovers" && i == 1 {
@@ -204,9 +218,6 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				}
 				if status >= 0 {
 					wantRequests++
-				}
-				if tt.retryAfter > 0 && i == 0 {
-					gateNow = gateNow.Add(2 * time.Second) // Skip seed dispatch spacing.
 				}
 				// Recreate the process-local gate rather than sleeping through
 				// the cooldown. Every redelivery uses the original River job ID.
@@ -276,8 +287,8 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					if current.SafeError == nil || !strings.Contains(*current.SafeError, tt.safeReason) || strings.Contains(*current.SafeError, secret) {
 						t.Fatalf("bad terminal diagnostic: %+v", current)
 					}
-					if tt.stage == persistence.MusicBrainzUnavailableStage && !strings.Contains(*current.SafeError, "Retry limit reached") {
-						t.Fatalf("missing exhaustion diagnostic: %s", *current.SafeError)
+					if strings.Contains(*current.SafeError, "Retry limit reached") != (status == 0) {
+						t.Fatalf("incorrect exhaustion diagnostic: %s", *current.SafeError)
 					}
 				}
 				if err != nil || current.State != wantState || current.Stage != tt.stage || outcome != wantState || wakes != 1 {

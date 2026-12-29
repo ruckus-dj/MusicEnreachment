@@ -93,7 +93,7 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 				return err
 			}
 			// One reservation per target for the entire walk, including short
-			// pages and transport retries. TTL is checked after rate admission.
+			// pages. TTL is checked after rate admission.
 			if tickets == nil {
 				tickets, covered, err = service.reserveRecordingTargets(ctx, scope, targets, mode)
 				if err != nil {
@@ -108,7 +108,7 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 		items, err := provider.BrowseRecordingsByRelease(wire, release, positions)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, err
 			}
 			if errors.Is(err, ErrMusicBrainzMetadataFresh) {
 				return covered, nil
@@ -216,7 +216,7 @@ func (service *ProviderFetchService) probeRecording(ctx context.Context, scope p
 	}
 	graph, err := NormalizeMusicBrainzRecordingLookup(result)
 	if err != nil {
-		return err
+		return musicbrainz.ErrInvalidResponse
 	}
 	return service.cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
 		Ticket: ticket, FetchedAt: service.now().UTC(), Payload: result.Raw, Graph: graph, RecordingProbe: &probe,

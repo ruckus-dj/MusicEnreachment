@@ -63,8 +63,8 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		changeBeforeReserve bool
 		competingCharge     bool
 	}{
-		{name: "three transient strikes", statuses: []int{http.StatusServiceUnavailable, http.StatusBadGateway, http.StatusGatewayTimeout}},
-		{name: "retry after then accepted empty", statuses: []int{http.StatusTooManyRequests, http.StatusOK}},
+		{name: "server error is terminal", statuses: []int{http.StatusServiceUnavailable}},
+		{name: "rate limit with retry after is terminal", statuses: []int{http.StatusTooManyRequests}},
 		{name: "DNS then accepted empty", statuses: []int{0, http.StatusOK}},
 		{name: "HTTP deadline then accepted empty", statuses: []int{-1, http.StatusOK}},
 		{name: "three HTTP deadlines", statuses: []int{-1, -1, -1}},
@@ -76,11 +76,11 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		{name: "target changed before reservation", changeBeforeReserve: true},
 		{name: "target changed before accepting success", statuses: []int{http.StatusOK}, changeTarget: true},
 		{name: "target changed before terminal failure", statuses: []int{http.StatusUnauthorized}, changeTarget: true},
-		{name: "target changed before deferral", statuses: []int{http.StatusServiceUnavailable}, changeTarget: true},
+		{name: "target changed before deferral", statuses: []int{0}, changeTarget: true},
 		{name: "accepted empty", statuses: []int{http.StatusOK}},
 		{name: "public cooldown before first dispatch", statuses: []int{http.StatusOK}, publicCool: true},
-		{name: "transient journal failure", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 1},
-		{name: "uncertain journal waits for claim expiry", statuses: []int{http.StatusServiceUnavailable, http.StatusOK}, deferFailures: 2},
+		{name: "transient journal failure", statuses: []int{0, http.StatusOK}, deferFailures: 1},
+		{name: "uncertain journal waits for claim expiry", statuses: []int{0, http.StatusOK}, deferFailures: 2},
 		{name: "reservation rollback retries before one dispatch", statuses: []int{http.StatusOK}, reservationFailures: 1},
 		{name: "exhausted reservation retries never dispatch", statuses: []int{http.StatusOK}, reservationFailures: 7},
 		{name: "another charge won the same execution", competingCharge: true},
@@ -583,9 +583,6 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		minimum, jitterCap := 5*time.Second, 500*time.Millisecond
 		if i == 1 {
 			minimum, jitterCap = 30*time.Second, 3*time.Second
-		}
-		if status == http.StatusTooManyRequests {
-			minimum, jitterCap = 90*time.Second, 0
 		}
 		// Allow PostgreSQL timestamp rounding, but not another jitter sample.
 		if retryAt == nil || retryAt.Before(before.Add(minimum-time.Millisecond)) ||

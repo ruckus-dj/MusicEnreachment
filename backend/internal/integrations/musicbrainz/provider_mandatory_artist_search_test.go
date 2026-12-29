@@ -51,7 +51,7 @@ func TestMandatoryArtistSearchClassifiesTypedNetworkFailures(t *testing.T) {
 			}
 			_, err = p.SearchArtists(WithMandatoryArtistSearchDispatch(t.Context()), "artist", 0, 1)
 			code, status, safe := FailureDiagnostic(err)
-			if code != tc.diagnostic || status != 0 ||
+			if code != tc.diagnostic || status != 0 || RetryableTransportFailure(err) != tc.retry ||
 				errors.Is(err, ErrTemporarilyUnavailable) != tc.retry || !errors.Is(err, tc.cause) {
 				t.Fatalf("diagnostic=%q/%d, retry=%t, err=%v",
 					code, status, errors.Is(err, ErrTemporarilyUnavailable), err)
@@ -115,7 +115,7 @@ func TestMandatoryArtistSearchSingleHTTPStatus(t *testing.T) {
 			start := time.Now()
 			_, err = p.SearchArtists(WithMandatoryArtistSearchDispatch(t.Context()), "artist", 0, 1)
 			code, status, _ := FailureDiagnostic(err)
-			if sends.Load() != 1 || code != "http_status" || status != tc.status ||
+			if sends.Load() != 1 || RetryableTransportFailure(err) || code != "http_status" || status != tc.status ||
 				errors.Is(err, ErrTemporarilyUnavailable) != tc.temporary {
 				t.Fatalf("sends=%d code=%q status=%d err=%v", sends.Load(), code, status, err)
 			}
@@ -293,7 +293,7 @@ func TestMandatoryArtistSearchPreWireRefusalFollowsAdmission(t *testing.T) {
 	}
 }
 
-func TestMandatoryArtistSearchOptInLeavesOtherRetriesAlone(t *testing.T) {
+func TestOtherRoutesReturnRateLimitBeforeIndependentRequest(t *testing.T) {
 	const id = "11111111-1111-4111-8111-111111111111"
 	for _, route := range []string{"interactive", "release", "recording", "browse", "lookup"} {
 		t.Run(route, func(t *testing.T) {
@@ -323,17 +323,22 @@ func TestMandatoryArtistSearchOptInLeavesOtherRetriesAlone(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := WithMandatoryArtistSearchDispatch(t.Context())
-			switch route {
-			case "interactive":
-				_, err = p.SearchArtists(WithDurableLookupRetries(t.Context()), "artist", 0, 1)
-			case "release":
-				_, err = p.SearchReleases(ctx, "artist", 0, 1)
-			case "recording":
-				_, err = p.SearchRecordings(ctx, "artist", 0, 1)
-			case "browse":
-				_, err = p.BrowseReleasesByArtist(ctx, id, 0, 1)
-			case "lookup":
-				_, err = p.LookupArtist(ctx, id)
+			for call := 1; call <= 2; call++ {
+				switch route {
+				case "interactive":
+					_, err = p.SearchArtists(WithDurableLookupRetries(t.Context()), "artist", 0, 1)
+				case "release":
+					_, err = p.SearchReleases(ctx, "artist", 0, 1)
+				case "recording":
+					_, err = p.SearchRecordings(ctx, "artist", 0, 1)
+				case "browse":
+					_, err = p.BrowseReleasesByArtist(ctx, id, 0, 1)
+				case "lookup":
+					_, err = p.LookupArtist(ctx, id)
+				}
+				if call == 1 && (sends.Load() != 1 || !errors.Is(err, ErrTemporarilyUnavailable) || RetryableTransportFailure(err)) {
+					t.Fatalf("first request sends=%d err=%v", sends.Load(), err)
+				}
 			}
 			if err != nil || sends.Load() != 2 {
 				t.Fatalf("sends=%d (want 2), err=%v", sends.Load(), err)

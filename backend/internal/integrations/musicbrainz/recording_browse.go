@@ -129,9 +129,10 @@ func (p *Provider) BrowseRecordingsByRelease(ctx context.Context, releaseID stri
 	return result, nil
 }
 
-func (p *Provider) recordingPage(ctx context.Context, releaseID string, offset, total int) ([]json.RawMessage, error) {
+func (p *Provider) recordingPage(ctx context.Context, releaseID string, offset, total int) (_ []json.RawMessage, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseRecordingBrowse)
 	defer cancel()
+	defer collector.markDispatchFailure(&failure)
 	params := pageQuery(offset, RecordingBrowseLimit)
 	params.Set("release", releaseID)
 	params.Set("inc", "artist-credits isrcs genres work-level-rels work-rels artist-rels")

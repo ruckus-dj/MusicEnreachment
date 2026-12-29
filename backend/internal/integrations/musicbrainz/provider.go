@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -516,7 +515,7 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage,
 	defer cancel()
 	query := pageQuery(offset, limit)
 	query.Set("fmt", "json")
-	status, err := p.get(ctx, "/genre/all", query, false)
+	status, err := p.get(ctx, "/genre/all", query)
 	if err != nil {
 		return GenrePage{}, err
 	}
@@ -562,8 +561,9 @@ func pageQuery(offset, limit int) url.Values {
 	return url.Values{"offset": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}
 }
 
-func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kind, id, includes string) error {
-	status, err := p.get(ctx, "/"+kind+"/"+id, url.Values{"inc": {includes}}, !durableLookupRetries(ctx))
+func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kind, id, includes string) (failure error) {
+	defer collector.markDispatchFailure(&failure)
+	status, err := p.get(ctx, "/"+kind+"/"+id, url.Values{"inc": {includes}})
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -577,7 +577,7 @@ func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kin
 }
 
 func (p *Provider) getPage(ctx context.Context, collector *responseCollector, path string, query url.Values, target any) error {
-	status, err := p.get(ctx, path, query, !collector.mandatoryArtistSearch)
+	status, err := p.get(ctx, path, query)
 	if err != nil {
 		return err
 	}
@@ -590,60 +590,27 @@ func (p *Provider) getPage(ctx context.Context, collector *responseCollector, pa
 // get uses the governed client directly rather than handing request URLs or
 // upstream errors to an SDK logger. The transport buffers at most one bounded
 // body per attempt under the wire deadline.
-func (p *Provider) get(ctx context.Context, path string, query url.Values, retry bool) (int, error) {
-	const maxRetries = 5
+func (p *Provider) get(ctx context.Context, path string, query url.Values) (int, error) {
 	endpoint := p.endpoint + path + "?" + query.Encode()
-	for attempt := 0; ; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			return 0, errors.New("create musicbrainz request")
-		}
-		request.Header.Set("User-Agent", providerUserAgent)
-		request.Header.Set("Accept", "application/json")
-		response, err := p.httpClient.Do(request)
-		if err != nil {
-			return 0, safeProviderError(ctx)
-		}
-		// The governed transport has already read and closed the upstream body.
-		_ = response.Body.Close()
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		status := response.StatusCode
-		if !retry || attempt == maxRetries ||
-			(status != http.StatusTooManyRequests && (status < 500 || status == http.StatusNotImplemented)) {
-			return status, nil
-		}
-		if err := waitMusicBrainzRateInterval(ctx, retryDelay(response, attempt)); err != nil {
-			return 0, err
-		}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-}
-
-// Preserve the previous client policy: one second by default, integer
-// Retry-After on 429/503 (capped at 60s), and jittered backoff for zero.
-// The public gate also observes server cooldowns independently.
-func retryDelay(response *http.Response, attempt int) time.Duration {
-	if response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusServiceUnavailable {
-		return time.Second
-	}
-	seconds, err := strconv.Atoi(response.Header.Get("Retry-After"))
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return time.Second
+		return 0, errors.New("create musicbrainz request")
 	}
-	switch {
-	case seconds < 0 || seconds >= 60:
-		return 60 * time.Second
-	case seconds > 0:
-		return time.Duration(seconds) * time.Second
-	default:
-		const minimum = 100 * time.Millisecond
-		half := (minimum << attempt) / 2
-		return max(minimum, half+rand.N(half))
+	request.Header.Set("User-Agent", providerUserAgent)
+	request.Header.Set("Accept", "application/json")
+	response, err := p.httpClient.Do(request)
+	if err != nil {
+		return 0, safeProviderError(ctx)
 	}
+	// The governed transport has already read and closed the upstream body.
+	_ = response.Body.Close()
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return response.StatusCode, nil
 }
 
 func decodeCapturedResponse(collector *responseCollector, target any) error {
@@ -880,13 +847,45 @@ var (
 )
 
 type availabilityError struct {
-	reason string
-	code   string
-	status int
+	reason    string
+	code      string
+	status    int
+	retryable bool
 }
 
 func (e *availabilityError) Error() string { return e.reason }
 func (*availabilityError) Unwrap() error   { return ErrTemporarilyUnavailable }
+
+// Preserve the boundary between provider failures and errors from admission,
+// reservations or storage, even if cancellation masks the transport error.
+type dispatchFailure struct{ error }
+
+func (failure dispatchFailure) Unwrap() error { return failure.error }
+
+func (c *responseCollector) markDispatchFailure(failure *error) {
+	if *failure == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dispatched {
+		*failure = dispatchFailure{*failure}
+	}
+}
+
+// TerminalRequestFailure includes validation after the HTTP exchange.
+func TerminalRequestFailure(err error) bool {
+	var dispatched dispatchFailure
+	return errors.Is(err, ErrInvalidResponse) || errors.Is(err, ErrEmptyResponse) ||
+		errors.As(err, &dispatched) && !RetryableTransportFailure(err)
+}
+
+// RetryableTransportFailure requires a dispatched transient failure before
+// any HTTP response. Availability alone also covers statuses and body errors.
+func RetryableTransportFailure(err error) bool {
+	var failure *availabilityError
+	return errors.As(err, &failure) && failure.retryable
+}
 
 type httpStatusError struct{ status int }
 

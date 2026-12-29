@@ -198,7 +198,7 @@ func (service *ProviderFetchService) searchArtistsForDelivery(ctx context.Contex
 		}
 		return musicbrainz.SearchResult{}, service.deferMandatoryArtistSearch(ctx, fence, budget.Attempts, retryAt, nil)
 	}
-	if attempt == 0 || attempt >= persistence.MandatoryArtistSearchMaxAttempts || !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
+	if attempt == 0 || attempt >= persistence.MandatoryArtistSearchMaxAttempts || !musicbrainz.RetryableTransportFailure(err) {
 		return result, err
 	}
 

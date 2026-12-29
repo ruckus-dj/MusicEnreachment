@@ -3,13 +3,23 @@ package jobs
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
 	"reflect"
 	"testing"
+	"testing/iotest"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
+
+type lookupRetryTransport func(*http.Request) (*http.Response, error)
+
+func (transport lookupRetryTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return transport(req)
+}
 
 type catalogEntityExecutorFunc func(context.Context, persistence.MusicBrainzCatalogEntityArgs) error
 
@@ -18,6 +28,61 @@ func (f catalogEntityExecutorFunc) ExecuteCatalogEntity(ctx context.Context, arg
 }
 
 func TestProviderCatalogEntityWorker(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name   string
+		status int
+		err    error
+		reason string
+		retry  bool
+	}{
+		{"rate limit", 429, nil, "http_status", false},
+		{"unauthorized", 401, nil, "http_status", false},
+		{"empty", 200, nil, "empty_response", false},
+		{"body timeout", 200, context.DeadlineExceeded, "http_deadline", false},
+		{"before headers", 0, context.DeadlineExceeded, "http_deadline", true},
+		{"caller cancelled", 0, context.Canceled, "cancelled", false},
+		{"unknown transport", 0, errors.New("private"), "network_error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			calls := 0
+			transport := lookupRetryTransport(func(*http.Request) (*http.Response, error) {
+				calls++
+				if tc.err == context.Canceled {
+					stop()
+				}
+				if tc.status == 0 {
+					return nil, tc.err
+				}
+				var body io.ReadCloser = http.NoBody
+				if tc.err != nil {
+					body = io.NopCloser(iotest.ErrReader(tc.err))
+				}
+				return &http.Response{StatusCode: tc.status, Body: body}, nil
+			})
+			provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{
+				BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := NewProviderCatalogEntityWorker(catalogEntityExecutorFunc(func(ctx context.Context, args persistence.MusicBrainzCatalogEntityArgs) error {
+				_, err := provider.BrowseRecordingsByRelease(ctx, args.MBID, args.RecordingIDs)
+				return err
+			}))
+			args := persistence.MusicBrainzCatalogEntityArgs{MBID: id, RecordingIDs: []string{id}}
+			err = worker.Work(ctx, &river.Job[persistence.MusicBrainzCatalogEntityArgs]{Args: args})
+			facts, safe := safeDeliveryError(ctx, err)
+			var cancel *river.JobCancelError
+			if calls != 1 || facts.Reason != tc.reason || errors.As(safe, &cancel) == tc.retry ||
+				tc.status >= 400 && facts.HTTPStatus != tc.status {
+				t.Fatalf("calls=%d facts=%+v error=%v", calls, facts, safe)
+			}
+		})
+	}
+
 	transient := errors.New("temporary failure")
 	for _, tc := range []struct {
 		name string
