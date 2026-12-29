@@ -278,8 +278,8 @@ func (side *identityProjectionSide) project(ctx context.Context, tx bun.Tx, sour
 	step := metadataSourceStep{catalogSelectionStep: catalogSelectionStep{epoch: inputs.Epoch, position: p.PositionID, choice: choice}}
 	diff := MetadataSourceFileDiff{PositionID: p.PositionID, Generation: p.Current.Generation, BeforePath: p.Current.RelativePath}
 	var projected editionProjection
-	// Only a proven pending switch owns removals beyond ordinary refresh.
-	reason, err := inputs.projectEdition(ctx, tx, first, source, key, &diff, &step, &projected, p.PendingProven)
+	catalogSwitch := p.PendingProven && item.current.metadataSource().requiresFullProjection(choice)
+	reason, err := inputs.projectEdition(ctx, tx, first, source, key, &diff, &step, &projected, catalogSwitch)
 	if reason != "" || err != nil {
 		return nil, recording, bound, identityProjectionBlocker(reason), err
 	}

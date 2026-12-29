@@ -122,16 +122,15 @@ func (repository *SetupManagerRepository) previewMetadataSource(ctx context.Cont
 		return preview, nil, err
 	}
 	preview.ActiveReview = inputs.Active
-	// Repeating the same decision can repair an interrupted switch even
-	// after another writer retired its guard by replacing CURRENT.
+	// A pin can change without changing the effective key. Only the installed
+	// tags and path prove that no work remains, even after guard retirement.
 	selection := preview.Selection
 	repeated := !preview.changesDecision()
 	for _, track := range state.Tracks {
 		if intent.PositionID != track.ID && (intent.PositionID != uuid.Nil || track.Pinned != nil) {
 			continue
 		}
-		if !repeated && (intent.PositionID == uuid.Nil ||
-			!slices.ContainsFunc(inputs.Guards, func(g MetadataSourceGuard) bool { return g.PositionID == track.ID })) {
+		if !repeated && !slices.ContainsFunc(inputs.Current, func(row TrackPublication) bool { return row.PositionID == track.ID }) {
 			continue
 		}
 		if !slices.ContainsFunc(preview.Affected, func(c MetadataSourceChange) bool { return c.PositionID == track.ID }) {
@@ -230,7 +229,8 @@ func (inputs *metadataSourceInputs) project(ctx context.Context, tx bun.Tx, prev
 			return nil, err
 		}
 		if !matchesMetadataPair(first, choice) || len(first.Blockers) != 0 || first.providerFacts == nil ||
-			first.providerFacts.DiscNumber == nil || first.Library.Current.Record.Generation != row.Generation {
+			first.providerFacts.DiscNumber == nil || first.Library.Current.Record.Generation != row.Generation ||
+			first.Library.Current.Record.metadataSource() != row.metadataSource() {
 			preview.block(id, "projection_unavailable")
 			continue
 		}
@@ -243,7 +243,7 @@ func (inputs *metadataSourceInputs) project(ctx context.Context, tx bun.Tx, prev
 				Generation: row.Generation, ProviderID: choice.ProviderID, EditionID: choice.ProviderReleaseID, ProviderTrackID: choice.ProviderTrackID,
 			},
 		}
-		origin := PublicationMetadataSource{row.MetadataProviderID, row.MetadataReleaseID, row.MetadataTrackID}
+		origin := row.metadataSource()
 		diff := MetadataSourceFileDiff{PositionID: id, Generation: row.Generation, BeforePath: row.RelativePath, OriginUnknown: !origin.complete()}
 		reason, err := inputs.fileDiff(ctx, tx, first, source, *key, &diff, &step)
 		if err != nil {
@@ -304,7 +304,8 @@ func (inputs *metadataSourceInputs) fileDiff(ctx context.Context, tx bun.Tx, fir
 	source catalogdb.Source, key MetadataSourceKey, diff *MetadataSourceFileDiff, step *metadataSourceStep,
 ) (string, error) {
 	var projection editionProjection
-	reason, err := inputs.projectEdition(ctx, tx, first, source, key, diff, step, &projection, true)
+	catalogSwitch := first.Library.Current.Record.metadataSource().requiresFullProjection(step.choice)
+	reason, err := inputs.projectEdition(ctx, tx, first, source, key, diff, step, &projection, catalogSwitch)
 	if reason != "" || err != nil {
 		return reason, err
 	}
@@ -321,7 +322,7 @@ func (inputs *metadataSourceInputs) fileDiff(ctx context.Context, tx bun.Tx, fir
 	if err := inputs.projectLyrics(ctx, tx, current, key, projection.tags, diff, step); err != nil {
 		return "", err
 	}
-	step.approval.PlanDigest, err = metadataDigest(projection.revision, step.delta.Digest(), diff.Tags, step.approval.Lyrics)
+	step.approval.PlanDigest, err = step.approval.planDigest(projection.revision, step.delta.Digest(), diff.Tags, catalogSwitch)
 	return "", err
 }
 
@@ -525,14 +526,6 @@ func omitEmptyPathTokens(delta *PublicationMusicBrainzDelta) {
 	}
 }
 
-// Review can recreate the dirty scope before installation. Derive the
-// switch from the same CURRENT identifiers on both sides of that boundary.
-func metadataSwitchDelta(provider *PublicationProviderTagContext, base map[string]string, tags map[string][]string,
-	protected []string, template, current string,
-) (*PublicationMusicBrainzDelta, error) {
-	return metadataProjectionDelta(provider, base, tags, protected, template, current, true)
-}
-
 func metadataProjectionDelta(provider *PublicationProviderTagContext, base map[string]string, tags map[string][]string,
 	protected []string, template, current string, catalogSwitch bool,
 ) (*PublicationMusicBrainzDelta, error) {
@@ -544,7 +537,18 @@ func metadataProjectionDelta(provider *PublicationProviderTagContext, base map[s
 	if err != nil || delta == nil {
 		return delta, err
 	}
+	// The queue prunes explicit clears of already absent tags. Sign the
+	// same delta when another field or the path still needs a rewrite.
+	for key, after := range delta.AfterTags {
+		if publicationDeltaTagsEqual(tags[key], after) {
+			delete(delta.BeforeTags, key)
+			delete(delta.AfterTags, key)
+		}
+	}
 	omitEmptyPathTokens(delta)
+	if len(delta.AfterTags)+len(delta.AfterPathTokens) == 0 {
+		return nil, nil
+	}
 	return delta, nil
 }
 

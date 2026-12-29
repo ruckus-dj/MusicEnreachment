@@ -436,10 +436,42 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}
 		return p
 	}
+	var sibling TrackPublication
+	if err := base.db.NewSelect().Model(&sibling).Where("position_id=?", f.position).Scan(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var oldTemplate []string
+	if err := base.db.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, settings.PublicationPathTemplateKey).Scan(ctx, &oldTemplate); err != nil {
+		t.Fatal(err)
+	}
+	const installedTemplate = `album/{ALBUM_MBID_PART | "track"}.{EXT}`
+	installLocal := func(position uuid.UUID, template string) (*LibraryFirstPublicationContext, map[string][]string) {
+		t.Helper()
+		exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?)
+			ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.PublicationPathTemplateKey, template)
+		installed, err := repo.ReadLibraryFirstPublicationContext(ctx, f.release, position)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input, tags, err := LocalReviewTagInput(installed, template)
+		if err != nil || input.Refresh.TargetRelativePath != installed.Library.Current.Record.RelativePath {
+			t.Fatalf("installed Local path for %v: %+v, %v", position, input.Refresh, err)
+		}
+		raw, err := json.Marshal(tags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags}',?::jsonb)
+			WHERE position_id=?`, string(raw), position)
+		return installed, tags
+	}
 	selectLocal := func(position, edition uuid.UUID, positions int) {
 		t.Helper()
 		p := sourcePreview(position, edition)
-		if len(p.Affected) != 0 || len(p.FileDiff) != 0 || p.RequiresFullProjection {
+		if len(p.Affected) != 1 || p.Affected[0].PositionID != position ||
+			!sameMetadataKey(p.Affected[0].Before.Effective, p.Affected[0].After.Effective) ||
+			len(p.FileDiff) != 1 || p.FileDiff[0].PositionID != position || !p.FileDiff[0].OriginUnknown ||
+			!p.FileDiff[0].Empty || len(p.FileDiff[0].Tags) != 0 || p.FileDiff[0].BeforePath != p.FileDiff[0].AfterPath || p.RequiresFullProjection {
 			t.Fatalf("unexpected work for inherited Local = %+v", p)
 		}
 		id := uuid.New()
@@ -456,6 +488,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}
 		t.Fatalf("missing Local decision on %v: %+v", position, saved)
 	}
+	installLocal(f.position, installedTemplate)
 	beforePin := state(base.db)
 	_, statements := readSource(1)
 	selectLocal(f.position, local, 1)
@@ -463,6 +496,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if state(base.db) != beforePin {
 		t.Fatal("pin cycle changed CURRENT, publication requests, metadata or jobs")
 	}
+	exec(`UPDATE track_publication SET actual_metadata=?::jsonb WHERE position_id=?`, string(sibling.ActualMetadata), f.position)
 	// Keep a pending Local request on the pinned sibling. Switching the
 	// album must neither replace it nor wake the pinned position again.
 	first := uuid.MustParse("00000000-0000-0000-0000-000000000001")
@@ -498,10 +532,6 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		sharedPair.ScopePositionID != uuid.Nil || sharedPair.DecisionID == uuid.Nil {
 		t.Fatalf("shared owner changed the accepted sibling pair: %+v, %v", sharedPair, err)
 	}
-	var sibling TrackPublication
-	if err := base.db.NewSelect().Model(&sibling).Where("position_id=?", f.position).Scan(ctx); err != nil {
-		t.Fatal(err)
-	}
 	sibling.PositionID, sibling.Generation, sibling.RelativePath = first, uuid.New(), "album/pinned.flac"
 	if _, err := base.db.NewInsert().Model(&sibling).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -512,10 +542,6 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	// Reconstruct each installed path from CURRENT before proposing MusicBrainz.
 	// The two positions share a local track but have different installed titles.
-	var oldTemplate []string
-	if err := base.db.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name=?`, settings.PublicationPathTemplateKey).Scan(ctx, &oldTemplate); err != nil {
-		t.Fatal(err)
-	}
 	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,'album/{TRACK_NAME}.{EXT}')
 		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.PublicationPathTemplateKey)
 	exec(`UPDATE track_publication SET actual_metadata=jsonb_set(actual_metadata,'{tags,TITLE}',
@@ -532,6 +558,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if got, err := readMetadataEdition(ctx, base.db, f.release, first); err != nil || got != sharedPair {
 		t.Fatalf("restoring the owner changed the accepted sibling pair: %+v, %v", got, err)
 	}
+	installLocal(first, `album/{ALBUM_MBID_PART | "pinned"}.{EXT}`)
 	staleSource = sourcePreview(f.position, mb)
 	selectLocal(first, local, 2)
 	afterPin := sourceState()
@@ -1240,25 +1267,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	// Install the Local tags at the fixture's existing path. Returning to this
 	// exact projection must retire the pending switch without another request.
-	const installedTemplate = `album/{ALBUM_MBID_PART | "track"}.{EXT}`
 	exec(`UPDATE provider_release SET metadata=jsonb_set(metadata,'{edition}','{"catalog_number":"LOCAL-1"}') WHERE id=?`, local)
 	plannedPath = "album/aaaaaaaa [12345678].flac"
-	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,?)
-		ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.PublicationPathTemplateKey, installedTemplate)
-	installed, err := repo.ReadLibraryFirstPublicationContext(ctx, f.release, f.position)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, localTags, err := LocalReviewTagInput(installed, installedTemplate)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rawTags, err := json.Marshal(localTags)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := base.db.NewRaw(`UPDATE track_publication p SET actual_metadata=jsonb_set(actual_metadata,'{tags}',?::jsonb)
-		WHERE position_id=? RETURNING to_jsonb(p)::text`, string(rawTags), f.position).Scan(ctx, &current); err != nil {
+	installed, localTags := installLocal(f.position, installedTemplate)
+	if err := base.db.NewRaw(`SELECT to_jsonb(p)::text FROM track_publication p WHERE position_id=?`, f.position).Scan(ctx, &current); err != nil {
 		t.Fatal(err)
 	}
 	otherWork := func() string {
@@ -1288,7 +1300,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	baseline, unrelated := sourceState(), otherWork()
 	change := sourcePreview(f.position, mb)
 	if len(change.FileDiff) != 1 || change.FileDiff[0].PositionID != f.position || change.FileDiff[0].Generation != generation ||
-		change.FileDiff[0].Empty || !change.RequiresFullProjection || sourceState() != baseline {
+		change.FileDiff[0].Empty || !change.FileDiff[0].OriginUnknown || !change.RequiresFullProjection || sourceState() != baseline {
 		t.Fatalf("expected read-only Local to MusicBrainz preview: %+v", change)
 	}
 	sourceID := uuid.New()
@@ -1577,9 +1589,23 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatalf("receipt replay or changed consent overwrote the Local decision: %v", err)
 	}
 
-	switchAgain := sourcePreview(f.position, mb)
-	if _, err := repo.ConfirmMetadataSource(ctx, uuid.New(), switchAgain.Intent, switchAgain.Token, true); err != nil {
+	// The album already selects MB, but the installed file still belongs to Local.
+	exec(`UPDATE track_publication SET metadata_provider_id=?,metadata_release_id=?,metadata_track_id=? WHERE position_id=?`,
+		localProviderID, local, installed.MetadataTrackID, f.position)
+	if err := repo.SetMetadataEdition(ctx, f.release, uuid.Nil, mb); err != nil {
 		t.Fatal(err)
+	}
+	switchAgain := sourcePreview(f.position, mb)
+	key := &MetadataSourceKey{"musicbrainz", mb, originalGuard.ProviderTrackID}
+	diff.OriginUnknown = false
+	if switchAgain.Selection.Before.Pinned || !switchAgain.Selection.After.Pinned ||
+		!sameMetadataKey(switchAgain.Selection.Before.Effective, key) || !sameMetadataKey(switchAgain.Selection.After.Effective, key) ||
+		len(switchAgain.Affected) != 1 || !reflect.DeepEqual(switchAgain.FileDiff, []MetadataSourceFileDiff{diff}) {
+		t.Fatalf("inherited MB pin missed installed Local tags or path: %+v", switchAgain)
+	}
+	if result, err := repo.ConfirmMetadataSource(ctx, uuid.New(), switchAgain.Intent, switchAgain.Token, true); err != nil ||
+		result.Queued != 1 || readPlan().RequestID != result.RequestID {
+		t.Fatalf("pin inherited MB: %+v, %v", result, err)
 	}
 	if err := base.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		return requestPublicationReconciliationWith(ctx, tx, attempt.Epoch, []uuid.UUID{f.position}, []string{"independent"})
@@ -1613,9 +1639,15 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	exec(`UPDATE provider_source_entity SET fields=jsonb_set(fields,'{normalized_tracks,0,artist-credit}',fields->'artist-credit'),
 		content_revision=content_revision+1 WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`,
 		f.source.ID, f.releaseKey)
-	exec(`UPDATE track_publication SET initial_lyrics=NULL,
-		actual_metadata=jsonb_set(actual_metadata,'{tags,TITLE}','["Previous"]') WHERE position_id=?`, f.position)
+	// This CURRENT is now known MB. Its card omits label-info.
+	exec(`UPDATE track_publication SET initial_lyrics=NULL,metadata_provider_id=?,metadata_release_id=?,metadata_track_id=?,
+		actual_metadata=jsonb_set(actual_metadata,'{tags,TITLE}','["Previous"]') WHERE position_id=?`,
+		f.source.ProviderID, mb, originalGuard.ProviderTrackID, f.position)
 	need := sourcePreview(f.position, mb)
+	if _, cleared := need.FileDiff[0].Tags["CATALOGNUMBER"]; cleared || need.FileDiff[0].OriginUnknown ||
+		need.FileDiff[0].AfterPath != diff.AfterPath {
+		t.Fatalf("MB refresh lost the catalog number or reviewed path: %+v", need)
+	}
 	if need.FileDiff[0].Lyrics.State != "needsPreparation" || need.accepts(need.Token, true) {
 		t.Fatalf("expected a pending lookup: %+v", need)
 	}
@@ -1720,7 +1752,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatalf("replay after cleanup: %v", err)
 	}
 	var frozen MetadataSourceGuard
-	if err := base.db.NewRaw(`SELECT * FROM metadata_source_guard WHERE request_id=?
+	if err := base.db.NewRaw(`SELECT g.* FROM metadata_source_guard g
+		JOIN publication_reconciliation_dirty_scope d USING (output_epoch,position_id,scope)
+		WHERE g.request_id=? AND d.provider_delta IS NOT NULL AND COALESCE(d.provider_delta->>'catalog_switch','false')='false'
+		AND d.provider_delta#>'{after_tags,CATALOGNUMBER}' IS NULL
 		AND NOT EXISTS (SELECT FROM publication_lyrics_lookup WHERE id=?)`, id, lyricsLookup.ID).Scan(ctx, &frozen); err != nil ||
 		frozen.Lyrics.Lyrics != reply.Lyrics || frozen.Lyrics.LookupKey != reply.LookupKey || frozen.Lyrics.InputDigest == "" {
 		t.Fatalf("lost approved lyrics after cleanup: %+v %v", frozen, err)

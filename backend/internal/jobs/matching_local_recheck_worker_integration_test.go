@@ -1400,15 +1400,23 @@ func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispa
 			}
 		}
 	}
-	move := func(target string) (persistence.MetadataSourceFileDiff, *persistence.Operation, uuid.UUID) {
+	publish := func(target string, refresh bool) (persistence.MetadataSourceFileDiff, *persistence.Operation, uuid.UUID) {
+		t.Helper()
+		review := target == base || refresh
 		preview, err := f.setup.PreviewMetadataSource(ctx, intent)
 		must("preview "+target, err)
-		if preview.ActiveReview != (target == base) || len(preview.Blockers) != 0 || len(preview.FileDiff) != 1 {
+		if preview.ActiveReview != review || len(preview.Blockers) != 0 || len(preview.FileDiff) != 1 {
 			t.Fatalf("preview for %s: %+v", target, preview)
 		}
 		diff := preview.FileDiff[0]
-		if !diff.OriginUnknown || diff.PositionID != position || diff.BeforePath != filepath.Base(original) || diff.AfterPath != target ||
-			diff.Lyrics.State != "disabled" || !slices.Equal(diff.Tags["TITLE"].After, []string{"Fixture Track"}) ||
+		if diff.PositionID != position || diff.AfterPath != target || diff.Lyrics.State != "disabled" || diff.OriginUnknown == refresh {
+			t.Fatalf("unexpected publication to %s: %+v", target, diff)
+		}
+		if refresh {
+			if diff.BeforePath != target || preview.RequiresFullProjection || len(diff.Tags) != 1 {
+				t.Fatalf("expected partial in-place refresh: %+v", preview)
+			}
+		} else if diff.BeforePath != filepath.Base(original) || !slices.Equal(diff.Tags["TITLE"].After, []string{"Fixture Track"}) ||
 			!slices.Equal(diff.Tags["CATALOGNUMBER"].Before, []string{"LOCAL-1"}) || len(diff.Tags["CATALOGNUMBER"].After) != 0 {
 			t.Fatalf("unexpected move to %s: %+v", target, diff)
 		}
@@ -1445,14 +1453,25 @@ func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispa
 			return approval
 		}
 		guard := readPending()
-		approval := readApproval(target == base)
-		if target == base {
+		approval := readApproval(review)
+		if review {
 			// A metadata pin does not resolve the assignment review. The first
 			// reconciliation may acknowledge its generation without installing.
 			readReview()
-			checkUninstalled("after pin", false)
+			if !refresh {
+				checkUninstalled("after pin", false)
+			}
 			must("reconcile during album review", publications.ReconcilePublication(ctx, *guard))
-			checkUninstalled("after blocked reconciliation", false)
+			if refresh {
+				var queued bool
+				must("read blocked refresh", f.database.NewRaw(`SELECT EXISTS (SELECT FROM publication_reconciliation_dirty_scope
+					WHERE output_epoch=? AND position_id=? AND scope='musicbrainz_metadata')`, epoch, position).Scan(ctx, &queued))
+				if queued {
+					t.Fatal("review must recreate the refresh from the retained approval")
+				}
+			} else {
+				checkUninstalled("after blocked reconciliation", false)
+			}
 			if readApproval(true) != approval {
 				t.Fatalf("blocked reconciliation changed approval for %s", requestID)
 			}
@@ -1489,15 +1508,18 @@ func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispa
 			must("reconcile move to "+target, publications.ReconcilePublication(ctx, *pending))
 			must("read admitted move to "+target, f.database.NewRaw(`SELECT operation_id,candidate_generation
 				FROM track_publication_attempt WHERE position_id=? AND frozen_inputs#>>'{provider_tags,refresh,metadata_request_id}'=?
+				AND COALESCE((frozen_inputs#>>'{provider_tags,refresh,catalog_switch}')::boolean,false)=?
 				AND frozen_inputs#>'{provider_tags,metadata_source}'=jsonb_build_object(
 					'provider_id',?::uuid,'edition_id',?::uuid,'provider_track_id',?::uuid)`,
-				position, requestID.String(), approval.ProviderID, approval.EditionID, approval.ProviderTrackID).Scan(ctx, &op, &candidate))
+				position, requestID.String(), !refresh, approval.ProviderID, approval.EditionID, approval.ProviderTrackID).Scan(ctx, &op, &candidate))
 			must("prepare assets for "+target, preparer.PreparePublicationAssets(ctx, op, start(publication.AssetsQueue), 1))
 			must("prepare candidate for "+target, executor.ExecutePublicationPreparationDelivery(ctx, op, start(publication.PreparationQueue), 1))
 			return start(publication.Queue)
 		}
 		install := prepare(guard)
-		if target == base {
+		if refresh {
+			must("install refreshed tags", executor.ExecutePublicationDelivery(ctx, op, install, 1))
+		} else if target == base {
 			scope := readScope()
 			localFile, err := os.Stat(original)
 			must("stat CURRENT before late review", err)
@@ -1569,14 +1591,14 @@ func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispa
 		return diff, f.readOperation(t, ctx, op), candidate
 	}
 
-	_, refused, _ := move(base)
+	_, refused, _ := publish(base, false)
 	checkUninstalled("after collision", true)
 	if refused.State != "failed" || refused.Stage != persistence.CurrentFirstPublicationReturnedStage ||
 		string(read(foreign)) != "foreign" {
 		t.Fatalf("late collision: operation=%s/%s", refused.State, refused.Stage)
 	}
 
-	diff, completed, candidate := move(suffix)
+	diff, completed, candidate := publish(suffix, false)
 	var settled bool
 	var generation uuid.UUID
 	must("read CURRENT generation after installing "+suffix, f.database.NewRaw(`SELECT generation,
@@ -1620,34 +1642,72 @@ func verifyPinnedMetadataMove(t *testing.T, ctx context.Context, f analysisDispa
 		}
 	}
 	installed := filepath.Join(root, diff.AfterPath)
-	actual, err := (metadata.Reader{}).Read(ctx, installed, metadata.ReadRequest{})
-	must("read installed metadata", err)
-	for key, value := range map[string]string{
-		"X-USER":                     "keep",
-		"MUSICBRAINZ_ALBUMID":        mbid,
-		"MUSICBRAINZ_RELEASETRACKID": "55555555-5555-4555-8555-555555555555",
-		"MUSICBRAINZ_TRACKID":        "66666666-6666-4666-8666-666666666666",
-	} {
-		if !slices.Equal(actual.Tags[key], []string{value}) {
-			t.Fatalf("installed %s=%q, want %q", key, actual.Tags[key], value)
+	checkInstalled := func() {
+		t.Helper()
+		actual, err := (metadata.Reader{}).Read(ctx, installed, metadata.ReadRequest{})
+		must("read installed metadata", err)
+		for key, value := range map[string]string{
+			"X-USER":                     "keep",
+			"MUSICBRAINZ_ALBUMID":        mbid,
+			"MUSICBRAINZ_RELEASETRACKID": "55555555-5555-4555-8555-555555555555",
+			"MUSICBRAINZ_TRACKID":        "66666666-6666-4666-8666-666666666666",
+		} {
+			if !slices.Equal(actual.Tags[key], []string{value}) {
+				t.Fatalf("installed %s=%q, want %q", key, actual.Tags[key], value)
+			}
+		}
+		data := read(installed)
+		tags, err := json.Marshal(want)
+		must("encode expected tags", err)
+		var matches bool
+		must("read installed CURRENT and pin", f.database.NewRaw(`SELECT relative_path=? AND generation=? AND actual_metadata->'tags'=?::jsonb
+			AND ownership->'identity'->>'sha256'=? AND EXISTS (SELECT 1 FROM metadata_edition e
+				JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=e.position_id
+				WHERE e.position_id=p.position_id AND e.release_id=? AND e.pinned AND e.provider_release_id=?
+				AND (p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id)=(m.provider_id,m.provider_release_id,m.provider_track_id))
+			FROM track_publication p WHERE position_id=? AND epoch=?`,
+			diff.AfterPath, generation, string(tags), fmt.Sprintf("%x", sha256.Sum256(data)), release, intent.ProviderReleaseID, position, epoch).Scan(ctx, &matches))
+		if !matches || !maps.EqualFunc(actual.Tags, want, slices.Equal[[]string]) {
+			t.Fatalf("installed %s: CURRENT matches=%t tags=%v want=%v", installed, matches, actual.Tags, want)
+		}
+		if !bytes.Equal(localRecheckFLACFrames(t, before), localRecheckFLACFrames(t, data)) {
+			t.Fatal("metadata move changed encoded FLAC audio")
 		}
 	}
-	data := read(installed)
-	tags, err := json.Marshal(want)
-	must("encode expected tags", err)
-	var matches bool
-	must("read CURRENT and pin after cleanup", f.database.NewRaw(`SELECT relative_path=? AND generation=? AND actual_metadata->'tags'=?::jsonb
-		AND ownership->'identity'->>'sha256'=? AND EXISTS (SELECT 1 FROM metadata_edition e
-			JOIN metadata_edition_track m ON m.decision_id=e.decision_id AND m.position_id=e.position_id
-			WHERE e.position_id=p.position_id AND e.release_id=? AND e.pinned AND e.provider_release_id=?
-			AND (p.metadata_provider_id,p.metadata_release_id,p.metadata_track_id)=(m.provider_id,m.provider_release_id,m.provider_track_id))
-		FROM track_publication p WHERE position_id=? AND epoch=?`,
-		diff.AfterPath, candidate, string(tags), fmt.Sprintf("%x", sha256.Sum256(data)), release, intent.ProviderReleaseID, position, epoch).Scan(ctx, &matches))
-	if !matches || !maps.EqualFunc(actual.Tags, want, slices.Equal[[]string]) {
-		t.Fatalf("installed %s: CURRENT matches=%t tags=%v want=%v", installed, matches, actual.Tags, want)
-	}
-	if !bytes.Equal(localRecheckFLACFrames(t, before), localRecheckFLACFrames(t, data)) {
-		t.Fatal("metadata move changed encoded FLAC audio")
+	checkInstalled()
+
+	// Reuse the installed MB pair and the review left open by recovery.
+	// A barcode change forces a real rewrite while label-info is omitted.
+	for i, step := range []struct {
+		field, value, key string
+		after             []string
+	}{
+		{"label-info", `[{"catalog-number":"MB-1"}]`, "CATALOGNUMBER", []string{"MB-1"}},
+		{"barcode", `"1234567890128"`, "BARCODE", []string{"1234567890128"}},
+		{"label-info", `[]`, "CATALOGNUMBER", nil},
+	} {
+		if i > 0 {
+			openReview()
+		}
+		_, err := f.database.ExecContext(ctx, `UPDATE provider_source_entity SET
+			fields=(fields-'label-info') || jsonb_build_object(?::text,?::jsonb),
+			field_evidence=(field_evidence-'label-info') || jsonb_build_object(?::text,field_evidence->'title'),
+			content_revision=content_revision+1 WHERE entity_kind='release' AND provider_key=?`,
+			step.field, step.value, step.field, mbid)
+		must("update release "+step.value, err)
+		change, op, next := publish(suffix, true)
+		tag, ok := change.Tags[step.key]
+		if !ok || !slices.Equal(tag.Before, want[step.key]) || !slices.Equal(tag.After, step.after) ||
+			change.Generation != generation || next == generation || op.State != "succeeded" {
+			t.Fatalf("refresh %s: preview=%+v operation=%s/%s", step.value, change, op.State, op.Stage)
+		}
+		if step.after == nil {
+			delete(want, step.key)
+		} else {
+			want[step.key] = step.after
+		}
+		generation = next
+		checkInstalled()
 	}
 }
 

@@ -19,6 +19,15 @@ func (s PublicationMetadataSource) complete() bool {
 	return s.ProviderID != uuid.Nil && s.EditionID != uuid.Nil && s.ProviderTrackID != uuid.Nil
 }
 
+func (row *TrackPublication) metadataSource() PublicationMetadataSource {
+	return PublicationMetadataSource{row.MetadataProviderID, row.MetadataReleaseID, row.MetadataTrackID}
+}
+
+// Only a refresh of the exact installed pair can retain omitted fields.
+func (s PublicationMetadataSource) requiresFullProjection(choice metadataEdition) bool {
+	return !s.complete() || !s.matches(choice)
+}
+
 func (first *LibraryFirstPublicationContext) metadataSource() PublicationMetadataSource {
 	return PublicationMetadataSource{first.MetadataProviderID, first.MetadataReleaseID, first.MetadataTrackID}
 }

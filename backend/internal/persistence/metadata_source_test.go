@@ -1,12 +1,14 @@
 package persistence
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/uptrace/bun"
 )
@@ -406,6 +408,68 @@ func TestMetadataSourceTokenTracksDecisionInputs(t *testing.T) {
 		if changed.Matches(epoch, row.ID, &provider, after) {
 			t.Fatalf("accepted changed %s", name)
 		}
+	}
+	// A known MB file can need only a move. Omitted label-info cannot
+	// authorize a removal, even with a field evidence entry.
+	card := publicationTagProjectionFixture()
+	card.Position.ID = mbTrack
+	card.Release.FieldEvidence["label-info"] = catalogdb.FieldEvidence{}
+	origin := PublicationMetadataSource{uuid.New(), mb, mbTrack}
+	choice := metadataEdition{ProviderID: origin.ProviderID, ProviderReleaseID: mb, ProviderTrackID: mbTrack}
+	mbTags := map[string][]string{"CATALOGNUMBER": {"MB-1"}}
+	project := func(source PublicationMetadataSource) *PublicationMusicBrainzDelta {
+		t.Helper()
+		d, err := metadataProjectionDelta(&card, base, mbTags, nil, `album/{ALBUM_MBID_PART | "track"}.{EXT}`,
+			"album/track.flac", source.requiresFullProjection(choice))
+		if err != nil || d == nil || d.AfterPathTokens["ALBUM_MBID_PART"] != mb.String()[:8] {
+			t.Fatalf("MB move from %+v: %+v, %v", source, d, err)
+		}
+		return d
+	}
+	refresh := project(origin)
+	if refresh.CatalogSwitch || len(refresh.AfterTags) != 0 {
+		t.Fatalf("omitted label-info changed tags: %+v", refresh)
+	}
+	for _, source := range []PublicationMetadataSource{
+		{origin.ProviderID, mb, uuid.Nil},
+		{origin.ProviderID, mb, uuid.New()},
+		{origin.ProviderID, uuid.New(), mbTrack},
+	} {
+		full := project(source)
+		if !full.CatalogSwitch || full.AfterTags["CATALOGNUMBER"] == nil || len(full.AfterTags["CATALOGNUMBER"]) != 0 {
+			t.Fatalf("expected full projection from %+v: %+v", source, full)
+		}
+	}
+	card.Release.Fields = json.RawMessage(`{"label-info":[]}`)
+	refresh = project(origin)
+	if refresh.CatalogSwitch || len(refresh.AfterTags) != 1 || refresh.AfterTags["CATALOGNUMBER"] == nil ||
+		len(refresh.AfterTags["CATALOGNUMBER"]) != 0 || !slices.Equal(refresh.BeforeTags["CATALOGNUMBER"], mbTags["CATALOGNUMBER"]) {
+		t.Fatalf("explicit clear must remove only the installed catalog number: %+v", refresh)
+	}
+	raw, err := json.Marshal(refresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored PublicationMusicBrainzDelta
+	if err := json.Unmarshal(raw, &restored); err != nil || restored.CatalogSwitch || restored.Digest() != project(origin).Digest() {
+		t.Fatalf("restored MB delta differs from recomputed refresh: %+v, %v", restored, err)
+	}
+	guarded := approval
+	guarded.Scope = musicbrainzMetadataReconciliationScope
+	guarded.ProviderID, guarded.EditionID, guarded.ProviderTrackID = origin.ProviderID, mb, mbTrack
+	guarded.TargetPath = "album/" + mb.String()[:8] + ".flac"
+	bounded := provider
+	bounded.MetadataSource, bounded.Current.Tags = origin, mbTags
+	bounded.Refresh = &PublicationProviderTagRefresh{
+		MetadataRequestID: request, TargetRelativePath: guarded.TargetPath, TrackKey: restored.TrackKey, DeltaDigest: restored.Digest(),
+	}
+	guarded.PlanDigest, err = guarded.planDigest(want, refresh.Digest(), metadataTagChanges(mbTags, refresh.AfterTags), false)
+	if err != nil || !guarded.Matches(epoch, row.ID, &bounded, restored.AfterTags) {
+		t.Fatalf("bounded MB guard rejected its reviewed delta: %v", err)
+	}
+	bounded.Refresh.CatalogSwitch = true
+	if guarded.Matches(epoch, row.ID, &bounded, refresh.AfterTags) {
+		t.Fatal("same digest authorized a different projection mode")
 	}
 	preview.Token = want
 	if !preview.accepts(want, false) || preview.accepts("stale", true) {

@@ -546,7 +546,7 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		}
 		// A token-only confirmation keeps the assignment. Only a proven
 		// different installed pair can turn that review into a switch.
-		origin := PublicationMetadataSource{row.MetadataProviderID, row.MetadataReleaseID, row.MetadataTrackID}
+		origin := row.metadataSource()
 		catalogSwitch := row.GuardedSwitch || row.PendingSwitch || requireProjection || mode == albumReviewSwitch ||
 			mode == albumReviewKeep && choice.DecisionID != uuid.Nil && choice.ProviderTrackID != uuid.Nil &&
 				origin.complete() && !origin.matches(choice)
@@ -592,7 +592,8 @@ func reconcileAlbumSelection(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 		}
 		base := first.PublicationPathTokens()
 		if row.GuardedSwitch {
-			delta, err := metadataSwitchDelta(provider, base, metadata.Tags, protection.Keys, template, row.RelativePath)
+			delta, err := metadataProjectionDelta(provider, base, metadata.Tags, protection.Keys, template, row.RelativePath,
+				origin.requiresFullProjection(choice))
 			if err != nil {
 				return err
 			}

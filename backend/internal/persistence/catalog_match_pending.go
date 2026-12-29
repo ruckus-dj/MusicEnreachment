@@ -115,7 +115,8 @@ func catalogMatchSwitchInput(ctx context.Context, tx bun.Tx, first *LibraryFirst
 	current := file.Record.RelativePath
 	// checkMetadataGuard compares this independently derived digest with
 	// the entire queued delta as well as the approved plan.
-	delta, err := metadataSwitchDelta(provider, base, file.Metadata.Tags, protection.Keys, template, current)
+	delta, err := metadataProjectionDelta(provider, base, file.Metadata.Tags, protection.Keys, template, current,
+		file.Record.metadataSource().requiresFullProjection(choice))
 	if err != nil || delta == nil || target != current && len(delta.AfterPathTokens) == 0 {
 		return input, nil, ErrPublicationAdmissionConflict
 	}
@@ -127,7 +128,7 @@ func catalogMatchSwitchInput(ctx context.Context, tx bun.Tx, first *LibraryFirst
 	input.MetadataSource = provider.MetadataSource()
 	input.AuthorityRevision = provider.ProjectionDigest
 	input.Refresh = &PublicationProviderTagRefresh{
-		CatalogSwitch: true, TrackKey: delta.TrackKey, ReleaseKey: delta.ReleaseKey, DeltaDigest: delta.Digest(),
+		CatalogSwitch: delta.CatalogSwitch, TrackKey: delta.TrackKey, ReleaseKey: delta.ReleaseKey, DeltaDigest: delta.Digest(),
 		PathTemplate: template, AfterPathTokens: tokens, TargetRelativePath: strings.Join(components, "/"),
 	}
 	desired, err := publication.ApplyProviderTagPatch(file.Metadata.Tags, delta.AfterTags, protection.Keys)

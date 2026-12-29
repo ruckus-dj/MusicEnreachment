@@ -115,6 +115,15 @@ func readMetadataGuard(ctx context.Context, tx bun.Tx, position uuid.UUID) (*Met
 	return &g, err
 }
 
+// Bind the refresh mode even when settlement no longer has a live delta.
+// Local and full catalog projections retain their original digest.
+func (g MetadataSourceGuard) planDigest(revision, delta string, changes map[string]MetadataTagChange, catalogSwitch bool) (string, error) {
+	if g.Scope == musicbrainzMetadataReconciliationScope && !catalogSwitch {
+		return metadataDigest("musicbrainz-refresh", revision, delta, changes, g.Lyrics)
+	}
+	return metadataDigest(revision, delta, changes, g.Lyrics)
+}
+
 func (g *MetadataSourceGuard) Matches(epoch, position uuid.UUID, provider *PublicationProviderTagInput, desired map[string][]string) bool {
 	if provider == nil || provider.Refresh == nil {
 		return false
@@ -127,7 +136,7 @@ func (g *MetadataSourceGuard) Matches(epoch, position uuid.UUID, provider *Publi
 		return false
 	}
 	scope := musicbrainzMetadataReconciliationScope
-	if !provider.localReview() && (!r.CatalogSwitch || r.TrackKey != g.ProviderTrackID.String()) {
+	if !provider.localReview() && (r.DeltaDigest == "" || r.TrackKey != g.ProviderTrackID.String()) {
 		return false
 	}
 	if provider.localReview() {
@@ -144,7 +153,7 @@ func (g *MetadataSourceGuard) Matches(epoch, position uuid.UUID, provider *Publi
 	if err != nil {
 		return false
 	}
-	digest, err := metadataDigest(provider.AuthorityRevision, r.DeltaDigest, metadataTagChanges(provider.Current.Tags, output), g.Lyrics)
+	digest, err := g.planDigest(provider.AuthorityRevision, r.DeltaDigest, metadataTagChanges(provider.Current.Tags, output), r.CatalogSwitch)
 	return err == nil && g.RequestID != uuid.Nil && g.PlanDigest == digest && g.OutputEpoch == epoch && g.PositionID == position &&
 		g.Generation == provider.Current.Generation && g.Scope == scope && g.RequestID == r.MetadataRequestID &&
 		g.TargetPath == r.TargetRelativePath
@@ -190,7 +199,7 @@ func checkMetadataGuardForEdition(ctx context.Context, tx bun.Tx, epoch, positio
 	}
 	if !provider.localReview() {
 		var delta PublicationMusicBrainzDelta
-		if json.Unmarshal(raw, &delta) != nil || !delta.CatalogSwitch || delta.Digest() != provider.Refresh.DeltaDigest {
+		if json.Unmarshal(raw, &delta) != nil || delta.CatalogSwitch != provider.Refresh.CatalogSwitch || delta.Digest() != provider.Refresh.DeltaDigest {
 			return ErrPublicationAdmissionConflict
 		}
 	}
