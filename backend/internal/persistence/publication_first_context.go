@@ -1206,6 +1206,9 @@ func readFirstPublicationProviderGenres(ctx context.Context, tx bun.IDB, release
 	var result *PublicationProviderTagContext
 	// The caller already resolved the effective edition, including a proposed priority switch.
 	if err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, txValue, releaseID, positionID, source.Endpoint, source.ConfigurationIdentity, &result, nil, candidate...); err != nil {
+		if catalogConfirmationBusy(err) {
+			return nil, err
+		}
 		if (errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, errPublicationProjectionChanged)) || errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}

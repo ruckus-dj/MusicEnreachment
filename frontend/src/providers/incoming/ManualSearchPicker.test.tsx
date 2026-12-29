@@ -1005,6 +1005,7 @@ it("restarts the combined list when retrying Local changes its total", async () 
     .getAllByRole("alert")
     .find((alert) => alert.textContent?.includes("Local offline"));
   if (!local) throw new Error("Missing Local retry");
+  expect(screen.getByRole("button", { name: "Previous" })).toBeEnabled();
   // A second Local edition appeared while both catalogs were offline.
   const offsets: number[] = [];
   server.use(
@@ -1044,10 +1045,28 @@ it("restarts the combined list when retrying Local changes its total", async () 
   expect(screen.getByText("Edition 2")).toBeVisible();
 
   server.use(
-    http.get("/api/incoming-groups/group-1/manual-search/5", () =>
+    http.post(
+      "/api/incoming-groups/group-1/manual-search",
+      () => HttpResponse.json({ detail: "MB offline" }, { status: 503 }),
+      { once: true },
+    ),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByText(/MB offline/);
+  expect(screen.queryByText("No matches found.")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  await screen.findByText("Results 3–4 of 5");
+  expect(screen.getByText("MusicBrainz anthology")).toBeVisible();
+  expect(screen.getByText("Edition 2")).toBeVisible();
+  expect(musicBrainzSearch).toHaveBeenLastCalledWith(
+    expect.objectContaining({ offset: 0, limit: 2 }),
+  );
+
+  server.use(
+    http.get("/api/incoming-groups/group-1/manual-search/6", () =>
       HttpResponse.json({
         group_id: "group-1",
-        operation_id: "5",
+        operation_id: "6",
         payload: { count: 2, offset: 2, releases: [] },
       }),
     ),
@@ -1057,6 +1076,42 @@ it("restarts the combined list when retrying Local changes its total", async () 
     "MusicBrainz returned invalid search results.",
   );
   expect(screen.getByRole("button", { name: "Search" })).toBeEnabled();
+
+  // An admitted page can lose both status channels before its first
+  // snapshot or after a queued snapshot. Normal waiting still blocks paging.
+  const statusReads = vi.fn();
+  server.use(
+    http.get("/api/operations/7", () => {
+      statusReads();
+      return new HttpResponse(null, { status: 503 });
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Previous" }));
+  await screen.findByText(/503/);
+  const previous = screen.getByRole("button", { name: "Previous" });
+  expect(previous).toBeEnabled();
+  const subscription = vi.mocked(subscribeToOperation).mock.calls.at(-1);
+  if (!subscription || subscription[0] !== "7")
+    throw new Error("Missing page subscription");
+  act(() =>
+    subscription[1]({
+      id: "7",
+      kind: "provider_fetch",
+      state: "queued",
+      stage: "search",
+      bytes_completed: 0,
+      created_at: "2026-11-14T00:00:00Z",
+      updated_at: "2026-11-14T00:00:01Z",
+    }),
+  );
+  expect(previous).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Search" })).toBeDisabled();
+  act(() => subscription[2](new Error("Status stream unavailable")));
+  await waitFor(() => expect(statusReads).toHaveBeenCalledTimes(2));
+  expect(previous).toBeEnabled();
+  fireEvent.click(previous);
+  await screen.findByText("Results 1–2 of 5");
+  expect(screen.queryByRole("alert")).toBeNull();
 
   server.use(
     http.get("/api/provider-catalog/releases", () =>

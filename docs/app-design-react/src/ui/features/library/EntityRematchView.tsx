@@ -102,6 +102,10 @@ export function EntityRematchView(model: EntityRematchModel) {
     );
   return (
     <section className="my-2 grid min-w-0 gap-3" aria-label={title}>
+      {model.receipt?.status === "rejected" &&
+        model.receipt.reason === "busy" && (
+          <CommandReceipt receipt={model.receipt} locale={model.locale} />
+        )}
       {recording && model.catalog && (
         <label className="grid min-w-0 gap-2">
           {ru ? "Каталог" : "Catalogue"}

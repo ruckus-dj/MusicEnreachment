@@ -15,11 +15,23 @@ import type {
   LibraryReleaseDetailResponse,
 } from "../../api/generated/client.schemas";
 import type { ReleaseRematchModel } from "../../ui/features/library/ReleaseRematchView";
-import type { Locale } from "../../ui/i18n/types";
-import { catalogName } from "../editionSearch";
 import {
+  type ManualSearchViewError,
+  manualSearchMessage,
+} from "../../ui/features/matching/manualSearchContract";
+import type { Locale } from "../../ui/i18n/types";
+import {
+  applicableCatalogs,
+  catalogName,
+  editionCatalogs,
+  musicBrainzSlots,
+} from "../editionSearch";
+import { useManualCatalogs } from "../incoming/manualCatalogs";
+import {
+  type CatalogPage,
   type Discovery,
   discover,
+  findCatalogPage,
   readRefreshAction,
   refreshResult,
 } from "./catalogMatchDiscovery";
@@ -40,6 +52,8 @@ import {
 import { identityId } from "./recordingIdentityPreview";
 
 type State = Discovery & {
+  catalog?: string;
+  listing?: CatalogPage;
   provider: CatalogMatchDraft["provider"];
   query: string;
   limit: string;
@@ -55,7 +69,7 @@ type State = Discovery & {
 };
 
 function initial(): State {
-  return { provider: "musicbrainz", query: "", limit: "25", candidate: "" };
+  return { provider: "musicbrainz", query: "", limit: "10", candidate: "" };
 }
 
 type Target = NonNullable<Discovery["refresh"]>;
@@ -217,11 +231,17 @@ export function useCatalogMatch({
 }: Options) {
   const client = useQueryClient();
   const id = release?.id;
+  const policies = useManualCatalogs(Boolean(id));
+  const catalogs = policies.catalogs;
   const scope = useMemo(() => ({ id, positionId }), [id, positionId]);
   const [stored, setStored] = useState<{ scope: typeof scope; state: State }>();
   const active = useRef(stored);
   const controller = useRef<AbortController | undefined>(undefined);
   const callbacks = useRef({ release, onConfirmed });
+  const policyKey = useRef(policies.key);
+  const draftProvider = stored?.state.draft?.provider;
+  const disabledDraft =
+    !!draftProvider && !policies.failed && !catalogs.includes(draftProvider);
   const update = useCallback(
     (state: State) => {
       const next = { scope, state };
@@ -232,7 +252,7 @@ export function useCatalogMatch({
     [scope],
   );
 
-  function invalidateCatalogPreview() {
+  const invalidateCatalogPreview = useCallback(() => {
     const current = active.current;
     if (current?.scope !== scope || !current.state.draft) return;
     controller.current?.abort();
@@ -240,7 +260,25 @@ export function useCatalogMatch({
       ...stale(current.state),
       busy: current.state.receipt?.status === "unknown" && current.state.busy,
     });
-  }
+  }, [scope, update]);
+
+  useLayoutEffect(() => {
+    if (!disabledDraft && policyKey.current === policies.key) return;
+    policyKey.current = policies.key;
+    const current = active.current;
+    if (current?.scope !== scope) return;
+    const state = current.state;
+    if (disabledDraft) return invalidateCatalogPreview();
+    if (state.draft || state.refresh || state.receipt) return;
+    controller.current?.abort();
+    update({
+      ...initial(),
+      query: state.query,
+      limit: state.limit,
+      catalog: state.catalog,
+      candidate: state.listing ? "" : state.candidate,
+    });
+  }, [disabledDraft, invalidateCatalogPreview, policies.key, scope, update]);
 
   useLayoutEffect(() => {
     if (callbacks.current.release !== release) invalidateCatalogPreview();
@@ -254,7 +292,11 @@ export function useCatalogMatch({
       controller.current?.abort();
       const previous = active.current?.state ?? initial();
       update({
-        ...(receipt.status === "saved" ? initial() : stale(previous)),
+        ...(receipt.status === "saved"
+          ? initial()
+          : receipt.status === "rejected" && receipt.reason !== "busy"
+            ? stale(previous)
+            : { ...previous, preview: undefined, accepted: false }),
         receipt,
         busy,
       });
@@ -351,18 +393,7 @@ export function useCatalogMatch({
 
   const releaseId = id;
   const state = stored.state;
-  const {
-    provider,
-    query,
-    limit,
-    candidate,
-    page,
-    searchId,
-    operation,
-    draft,
-    plan,
-    preview,
-  } = state;
+  const { provider, query, limit, candidate, draft, plan, preview } = state;
   const refresh = state.refresh;
   const outstanding = pendingRefresh.get(releaseId);
   const previous =
@@ -380,8 +411,14 @@ export function useCatalogMatch({
   const occupied = ru
     ? "Обновление уже выполняется. Повторите позже."
     : "Refresh already in progress. Try again later.";
-  const search: State = { provider, query, limit, candidate: "" };
-  const selection = { ...search, candidate, page, searchId };
+  const catalog =
+    state.catalog && catalogs.includes(state.catalog) ? state.catalog : "";
+  const selected = catalog ? [catalog] : catalogs;
+  const listing =
+    state.listing?.scope === selected.join(",") ? state.listing : undefined;
+  const operation = state.operation ?? listing?.operation;
+  const search: State = { catalog, provider, query, limit, candidate: "" };
+  const selection = { ...search, candidate, listing };
 
   function change(next: State) {
     if (valid()) update(next);
@@ -461,6 +498,11 @@ export function useCatalogMatch({
   }
 
   function lookup(input: CatalogMatchLookup, operationId?: string) {
+    if (
+      policyKey.current !== policies.key ||
+      !catalogs.includes(input.provider)
+    )
+      return;
     const base = {
       ...selection,
       provider: input.provider,
@@ -478,14 +520,22 @@ export function useCatalogMatch({
     });
   }
 
-  function find(offset: number, operationId?: string) {
-    const input = {
-      provider,
-      query: query.trim(),
-      limit: Number(limit),
-      offset,
-    };
-    void run(search, async (signal) => {
+  function find(
+    requestedOffset?: number,
+    retry?: CatalogMatchDraft["provider"],
+  ) {
+    const offset = requestedOffset ?? 0;
+    if (
+      !selected.length ||
+      policyKey.current !== policies.key ||
+      state.operation ||
+      (listing?.operation && !retry)
+    )
+      return;
+    const input = { query: query.trim(), limit: Number(limit), offset };
+    const previousPage = requestedOffset === undefined ? undefined : listing;
+    const base = retry ? state : search;
+    void run(base, async (signal) => {
       requireMatch(
         input.query &&
           input.query.length <= 1024 &&
@@ -496,8 +546,15 @@ export function useCatalogMatch({
           offset <= 2147483647,
       );
       return {
-        ...search,
-        ...(await discover(releaseId, input, signal, operationId)),
+        ...base,
+        listing: await findCatalogPage(
+          releaseId,
+          selected,
+          input,
+          signal,
+          previousPage,
+          retry,
+        ),
       };
     });
   }
@@ -629,7 +686,61 @@ export function useCatalogMatch({
   }
 
   const counts = preview && matchCounts(preview);
-  const hit = page?.items.find((item) => item.id === candidate);
+  const offset = listing?.offset ?? 0;
+  const localTotal = listing?.localTotal ?? 0;
+  const total = localTotal + (listing?.remote?.total ?? 0);
+  const items = [listing?.local, listing?.remote].flatMap((page) => {
+    if (!page) return [];
+    const size =
+      page.provider === "local"
+        ? Number(limit)
+        : musicBrainzSlots(Number(limit), offset, localTotal);
+    return page.items.slice(0, size).map((item) => ({
+      ...item,
+      provider: page.provider,
+    }));
+  });
+  const hit = items.find(
+    (item) => item.provider === provider && item.id === candidate,
+  );
+  function choose(code: string, id: string) {
+    if (
+      (code !== "local" && code !== "musicbrainz") ||
+      !items.some((item) => item.provider === code && item.id === id)
+    )
+      return;
+    if (code === "local") lookup({ provider: code, selected: id });
+    else if (listing?.remoteId)
+      lookup({
+        provider: code,
+        selected: id,
+        search_operation_id: listing.remoteId,
+      });
+  }
+  const errors: ManualSearchViewError[] = [];
+  if (policies.failed)
+    errors.push({
+      id: "catalogs",
+      message: manualSearchMessage(locale, "offline", {
+        provider: editionCatalogs.map(({ name }) => name).join(" / "),
+      }),
+      onRetry: () => void policies.retry(),
+    });
+  if (listing && !applicableCatalogs(selected, query).length)
+    errors.push({
+      id: "link",
+      message: manualSearchMessage(locale, "invalidLink"),
+    });
+  for (const code of ["local", "musicbrainz"] as const) {
+    if (code === "local" ? listing?.localFailed : listing?.remoteFailed)
+      errors.push({
+        id: code,
+        message: manualSearchMessage(locale, "offline", {
+          provider: catalogName(code),
+        }),
+        onRetry: state.operation ? undefined : () => find(offset, code),
+      });
+  }
   const href = (url?: string) =>
     url?.startsWith("https://") ? url : undefined;
   const canRefresh =
@@ -664,16 +775,24 @@ export function useCatalogMatch({
         : "Check the status of the previous refresh."
       : state.error,
     receipt: state.receipt,
+    directLookupDisabled:
+      !plan && !refresh && !hit && !catalogs.includes("musicbrainz"),
     search: {
       locale,
       variant: "editions",
-      catalogs: ["local", "musicbrainz"],
+      compact: true,
+      catalogs,
+      errors,
       catalogName,
-      catalog: provider,
+      catalog,
       query,
       limit,
-      offset: page?.offset ?? 0,
-      disabled: Boolean(state.busy || state.receipt?.status === "unknown"),
+      offset,
+      disabled: Boolean(
+        state.busy ||
+          state.receipt?.status === "unknown" ||
+          (!policies.failed && !catalogs.length),
+      ),
       pending: Boolean(operation),
       operation: operation && {
         operation_id: operation.operation_id,
@@ -681,17 +800,17 @@ export function useCatalogMatch({
         read(id) {
           if (id !== operation.operation_id) return;
           const input = operation.input;
-          if ("query" in input) find(input.offset, id);
+          if ("query" in input) find(offset, "musicbrainz");
           else lookup(input, id);
         },
       },
-      results: page && {
-        count: page.total,
-        items: page.items.map((item) => ({
+      results: listing && {
+        count: total,
+        items: items.map((item) => ({
           id: item.id,
           title: item.title,
           href: href(item.url),
-          provider,
+          provider: item.provider,
           artistCredit: item.artist_credit,
           date: item.date,
           country: item.country,
@@ -701,38 +820,21 @@ export function useCatalogMatch({
           mediaCount: 0,
         })),
       },
-      selectedItem: page?.items.some((item) => item.id === candidate)
-        ? { provider, id: candidate }
-        : null,
+      selectedItem: hit ? { provider, id: candidate } : null,
       onCatalogChange(code) {
-        if (code === "local" || code === "musicbrainz")
-          change({ ...search, provider: code });
+        if (!code || catalogs.includes(code))
+          change({ ...search, catalog: code });
       },
       onQueryChange: (query) => change({ ...search, query }),
       onLimitChange: (limit) => change({ ...search, limit }),
-      onSearch: () => find(0),
+      onSearch: () => find(),
       onNext() {
-        if (page && page.offset + page.limit < page.total)
-          find(page.offset + page.limit);
+        if (offset + Number(limit) < total) find(offset + Number(limit));
       },
       onPrevious() {
-        if (page && page.offset > 0)
-          find(Math.max(0, page.offset - page.limit));
+        if (offset > 0) find(Math.max(0, offset - Number(limit)));
       },
-      onSelectItem(item) {
-        if (
-          !page ||
-          provider !== item.provider ||
-          !page.items.some((hit) => hit.id === item.id)
-        )
-          return;
-        if (provider === "musicbrainz" && !searchId) return;
-        lookup({
-          provider,
-          selected: item.id,
-          ...(searchId && { search_operation_id: searchId }),
-        });
-      },
+      onSelectItem: (item) => choose(item.provider, item.id),
     },
     refresh: refresh && {
       editionId: refresh.action.edition_id,
@@ -816,6 +918,7 @@ export function useCatalogMatch({
     onCandidateChange: (candidate) => change({ ...search, candidate }),
     onLoad() {
       if (draft) {
+        if (disabledDraft) return;
         const base = { ...stale(state), receipt: undefined, error: undefined };
         void run(base, (signal) => load(base, draft.edition_id, signal));
       } else if (refresh?.result === "preview_required") {
@@ -823,22 +926,14 @@ export function useCatalogMatch({
         void run(base, (signal) =>
           load(base, refresh.action.edition_id, signal),
         );
-      } else if (
-        page?.items.some((item) => item.id === candidate) &&
+      } else if (hit && !operation && !refresh) choose(provider, candidate);
+      else if (
+        !state.listing &&
+        candidate.trim() &&
         !operation &&
-        !refresh
+        (!refresh || refresh.rejected)
       )
-        lookup({
-          provider,
-          selected: candidate,
-          ...(searchId && { search_operation_id: searchId }),
-        });
-      else if (candidate.trim() && !operation && (!refresh || refresh.rejected))
-        lookup({
-          provider: "musicbrainz",
-          selected: candidate.trim(),
-          ...(searchId && { search_operation_id: searchId }),
-        });
+        lookup({ provider: "musicbrainz", selected: candidate.trim() });
     },
     onSelect(positionId, targetId) {
       if (
@@ -867,7 +962,7 @@ export function useCatalogMatch({
       });
     },
     onPreview() {
-      if (!draft) return;
+      if (!draft || state.stale || disabledDraft) return;
       const base = { ...stale(state), receipt: undefined, error: undefined };
       void run(base, async (signal) => {
         const result = await previewCatalogMatch(releaseId, draft, { signal });

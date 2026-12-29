@@ -19,6 +19,7 @@ type metadataSourceFake struct {
 	intent  persistence.MetadataSourceIntent
 	trackID uuid.UUID
 	allow   bool
+	busy    bool
 	receipt persistence.MetadataSourceConfirmation
 }
 
@@ -51,6 +52,9 @@ func (f *metadataSourceFake) ConfirmMetadataSource(_ context.Context, id uuid.UU
 	f.intent, f.allow = intent, allow
 	if token != f.token || !allow {
 		return persistence.MetadataSourceConfirmation{}, persistence.ErrPublicationAdmissionConflict
+	}
+	if f.busy {
+		return persistence.MetadataSourceConfirmation{}, persistence.ErrCatalogPriorityBusy
 	}
 	f.receipt = persistence.MetadataSourceConfirmation{ReleaseID: intent.ReleaseID, RequestID: id, Token: token}
 	return f.receipt, nil
@@ -178,5 +182,12 @@ func TestMetadataSourceHTTP(t *testing.T) {
 	review := libraryPublicationRequest(t, handler, http.MethodPost, base+"/matching-review", "{"+token+"}")
 	if review.Code != 204 || fake.calls != 5 {
 		t.Fatalf("review: %d %+v", review.Code, fake)
+	}
+	fake.busy = true
+	another := uuid.NewString()
+	busyBody := pin + strings.Replace(confirm, id.String(), another, 1) + `,"allow_full_projection":true}`
+	busy := libraryPublicationRequest(t, handler, http.MethodPost, source+"/confirm", busyBody)
+	if busy.Code != 503 || !strings.Contains(busy.Body.String(), `"detail":"metadata source is busy"`) || fake.receipt.RequestID != id {
+		t.Fatalf("busy confirm: %d %s", busy.Code, busy.Body)
 	}
 }

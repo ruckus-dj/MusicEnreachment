@@ -15,7 +15,7 @@ export type ReceiptState =
       notFound?: boolean;
       read: (id: string) => void;
     }
-  | { status: "rejected" }
+  | { status: "rejected"; reason?: "busy" }
   | {
       status: "saved";
       summary: string | Record<Locale, string>;
@@ -65,6 +65,14 @@ export function CommandReceipt({
           {ru ? "Прочитать квитанцию" : "Read receipt"}
         </AppButton>
       </div>
+    );
+  if (receipt.status === "rejected" && receipt.reason === "busy")
+    return (
+      <p role="alert">
+        {ru
+          ? "Данные временно заняты. Изменения не сохранены. Повторите предпросмотр."
+          : "Data is temporarily busy. Changes were not saved. Preview again."}
+      </p>
     );
   if (receipt.status === "rejected")
     return (

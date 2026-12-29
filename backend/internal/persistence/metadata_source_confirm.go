@@ -112,13 +112,20 @@ func (repository *SetupManagerRepository) ConfirmMetadataSource(ctx context.Cont
 		}
 		return fence.verify(ctx, tx)
 	})
-	if deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)) || errors.Is(err, ErrMatchingLocalCatalogLocked) {
+	if catalogConfirmationBusy(err) {
 		return MetadataSourceConfirmation{}, ErrCatalogPriorityBusy
 	}
 	if err != nil {
 		return MetadataSourceConfirmation{}, fmt.Errorf("confirm metadata source: %w", err)
 	}
 	return result, nil
+}
+
+// Inspect the underlying database error before treating a wrapped conflict as
+// stale. A lost connection or a client deadline cannot prove rollback.
+func catalogConfirmationBusy(err error) bool {
+	return errors.Is(err, ErrMatchingLocalCatalogLocked) ||
+		deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err))
 }
 
 func (preview MetadataSourcePreview) accepts(token string, allowFullProjection bool) bool {
@@ -171,7 +178,7 @@ func lockMetadataSourceAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, f
 	// Missing settings and artist links also affect rendered paths and manual
 	// credits. Fail fast if their writers already hold a conflicting lock.
 	if _, err := tx.ExecContext(ctx, `LOCK TABLE app_setting,local_artist,provider_local_artist,provider_artist,
-		release_artist,track_artist,recording_artist,publication_namespace_claim IN SHARE MODE NOWAIT`); err != nil {
+		publication_namespace_claim IN SHARE MODE NOWAIT`); err != nil {
 		return source, err
 	}
 	var providerID uuid.UUID
@@ -189,6 +196,22 @@ func lockMetadataSourceAlbums(ctx context.Context, tx bun.Tx, ids []uuid.UUID, f
 	}
 	if err := lockCatalogAlbums(ctx, tx, ids, source.ID, requireEdition, extraEditions...); err != nil {
 		return source, err
+	}
+	// lockCatalogAlbums holds FOR UPDATE on the releases, positions and
+	// their local tracks and recordings. Immediate parent FKs therefore close
+	// first inserts and moves into the set. Separate READ COMMITTED statements
+	// also see credits committed before the parents were locked. Protect every
+	// existing credit against edits, moves out and deletes until commit.
+	for _, query := range []string{
+		`SELECT release_id FROM release_artist WHERE release_id IN (?) ORDER BY release_id,position FOR SHARE NOWAIT`,
+		`SELECT track_id FROM track_artist WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?))
+			ORDER BY track_id,position FOR SHARE NOWAIT`,
+		`SELECT recording_id FROM recording_artist WHERE recording_id IN (SELECT recording_id FROM release_track WHERE release_id IN (?))
+			ORDER BY recording_id,position FOR SHARE NOWAIT`,
+	} {
+		if _, err := tx.ExecContext(ctx, query, bun.List(ids)); err != nil {
+			return source, err
+		}
 	}
 	if available {
 		*fence = catalogCardFence{sourceID: source.ID, missing: make(map[graphIdentity]bool)}

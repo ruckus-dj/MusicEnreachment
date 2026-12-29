@@ -87,6 +87,7 @@ export type SourcePreview = {
   scope?: string;
   pin: boolean;
   stale: boolean;
+  confirmationBusy?: boolean;
   blocked: boolean;
   changedTarget?: boolean;
   rows: {
@@ -386,6 +387,11 @@ function SourceDialog({
                 ? "Цель или состав альбома изменились. Отмените и выберите заново."
                 : "Target or album positions changed. Cancel and choose again."}
             </p>
+          ) : plan.confirmationBusy ? (
+            <CommandReceipt
+              locale={locale}
+              receipt={{ status: "rejected", reason: "busy" }}
+            />
           ) : plan.stale ? (
             <p role="alert">
               {ru
@@ -443,7 +449,8 @@ function SourceDialog({
           {plan.fullReplacement &&
             !blocked &&
             !pendingLyrics &&
-            !plan.stale && (
+            !plan.stale &&
+            !plan.confirmationBusy && (
               <label>
                 <input
                   type="checkbox"
@@ -464,7 +471,7 @@ function SourceDialog({
             <AppButton onPress={plan.close}>
               {ru ? "Закрыть" : "Close"}
             </AppButton>
-            {plan.stale ? (
+            {plan.stale || plan.confirmationBusy ? (
               <AppButton isDisabled={plan.changedTarget} onPress={plan.refresh}>
                 {ru ? "Обновить" : "Refresh"}
               </AppButton>

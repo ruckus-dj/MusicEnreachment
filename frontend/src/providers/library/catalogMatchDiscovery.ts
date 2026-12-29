@@ -15,6 +15,12 @@ import type {
   CatalogMatchSearch,
 } from "../../api/generated/client.schemas";
 import type { ReleaseRematchModel } from "../../ui/features/library/ReleaseRematchView";
+import {
+  applicableCatalogs,
+  localSearch,
+  musicBrainzSearch,
+  musicBrainzSlots,
+} from "../editionSearch";
 import { matchToken, requireMatch } from "./catalogMatchPreview";
 import { isUuid } from "./libraryRoute";
 import { identityId } from "./recordingIdentityPreview";
@@ -25,7 +31,6 @@ type Operation = NonNullable<
 type Input = CatalogMatchLookup | CatalogMatchSearch;
 export type Discovery = {
   page?: CatalogMatchResults;
-  searchId?: string;
   operation?: Omit<Operation, "read"> & { input: Input };
   refresh?: {
     action: CatalogMatchRefreshAction;
@@ -46,21 +51,20 @@ function selectedId(input: CatalogMatchLookup) {
   return id;
 }
 
-function results(
-  input: CatalogMatchSearch,
-  page?: CatalogMatchResults,
-  searchId?: string,
-) {
+function results(input: CatalogMatchSearch, page?: CatalogMatchResults) {
   requireMatch(
     page &&
       page.provider === input.provider &&
       page.offset === input.offset &&
       page.limit === input.limit &&
       Array.isArray(page.items) &&
-      page.items.length <= page.limit &&
+      page.items.length ===
+        Math.min(page.limit, Math.max(0, page.total - page.offset)) &&
+      (input.provider === "local" ||
+        !page.offset ||
+        page.offset < page.total) &&
       Number.isSafeInteger(page.total) &&
-      page.total >= 0 &&
-      (!page.items.length || page.offset + page.items.length <= page.total),
+      page.total >= 0,
   );
   const ids = new Set<string>();
   for (const item of page.items) {
@@ -71,7 +75,7 @@ function results(
     );
     ids.add(item.id);
   }
-  return { page, searchId };
+  return { page };
 }
 
 function resolved(input: CatalogMatchLookup, edition?: CatalogMatchEdition) {
@@ -90,6 +94,7 @@ export async function discover(
   input: Input,
   signal: AbortSignal,
   operationId?: string,
+  rememberSearch?: (id?: string) => void,
 ): Promise<Discovery> {
   const options = { signal, cache: "no-store" } satisfies RequestInit;
   if (!operationId) {
@@ -106,8 +111,11 @@ export async function discover(
         : resolved(input, start.data.edition);
     }
     requireMatch(start.status === 202 && identityId(start.data.operation_id));
+    if ("selected" in input)
+      requireMatch(start.data.operation_id !== input.search_operation_id);
     operationId = start.data.operation_id;
   }
+  rememberSearch?.(operationId);
   const op = await getOperation(operationId, options);
   signal.throwIfAborted();
   requireMatch(
@@ -121,6 +129,7 @@ export async function discover(
   const { state, stage } = op.data;
   if (state === "queued" || state === "running")
     return { operation: { operation_id: operationId, input, state } };
+  if (state === "failed") rememberSearch?.();
   requireMatch(state === "succeeded");
   if ("query" in input) {
     const response = await getCatalogMatchSearch(
@@ -128,8 +137,13 @@ export async function discover(
       operationId,
       options,
     );
+    if (
+      response.status === 409 &&
+      response.data.detail === "catalog_match_stale"
+    )
+      rememberSearch?.();
     requireMatch(response.status === 200);
-    return results(input, response.data, operationId);
+    return results(input, response.data);
   }
   if (stage === "refresh_required") {
     const action = await readRefreshAction(
@@ -143,6 +157,120 @@ export async function discover(
   const response = await getCatalogMatchLookup(releaseId, operationId, options);
   requireMatch(response.status === 200);
   return resolved(input, response.data);
+}
+
+type Provider = CatalogMatchSearch["provider"];
+
+export type CatalogPage = {
+  scope: string;
+  offset: number;
+  local?: CatalogMatchResults;
+  localTotal?: number;
+  localFailed?: boolean;
+  remote?: CatalogMatchResults;
+  remoteFailed?: boolean;
+  remoteId?: string;
+  remoteInput?: CatalogMatchSearch;
+  operation?: Discovery["operation"];
+};
+
+// A retry keeps the other catalog's page. An operation read always uses the
+// original provider window, never the offset of the combined list.
+export async function findCatalogPage(
+  releaseId: string,
+  catalogs: string[],
+  request: Omit<CatalogMatchSearch, "provider">,
+  signal: AbortSignal,
+  previous?: CatalogPage,
+  retry?: Provider,
+): Promise<CatalogPage> {
+  const { query, limit, offset } = request;
+  const enabled = applicableCatalogs(catalogs, query);
+  const scope = catalogs.join(",");
+  const page: CatalogPage = { scope, offset };
+  let restarted = false;
+  if (enabled.includes(localSearch)) {
+    const unknown = previous?.localFailed && previous.localTotal === undefined;
+    if (retry === "musicbrainz" || (unknown && !retry)) {
+      page.local = previous?.local;
+      page.localFailed = previous?.localFailed;
+      page.localTotal = previous?.localTotal;
+    } else {
+      const read = (offset: number) =>
+        discover(releaseId, { ...request, provider: "local", offset }, signal);
+      page.localTotal = previous?.localTotal;
+      try {
+        const start = unknown ? 0 : offset;
+        let { page: local } = await read(start);
+        signal.throwIfAborted();
+        requireMatch(local);
+        if (start && local.total !== previous?.localTotal) {
+          restarted = true;
+          page.offset = 0;
+          page.localTotal = undefined;
+          local = (await read(0)).page;
+          requireMatch(local);
+        } else if (unknown && local.total) page.offset = 0;
+        page.local = local;
+        page.localTotal = local.total;
+      } catch {
+        signal.throwIfAborted();
+        page.localFailed = true;
+      }
+    }
+  }
+  signal.throwIfAborted();
+  if (!enabled.includes(musicBrainzSearch)) return page;
+  const total = page.localTotal ?? 0;
+  const input: CatalogMatchSearch = {
+    provider: "musicbrainz",
+    query,
+    offset: Math.max(0, page.offset - total),
+    limit: Math.max(1, musicBrainzSlots(limit, page.offset, total)),
+  };
+  const last = previous?.remoteInput;
+  if (
+    retry === "local" &&
+    !restarted &&
+    previous &&
+    last &&
+    (!previous.remoteId ||
+      (last.offset === input.offset && last.limit >= input.limit))
+  ) {
+    return {
+      ...page,
+      remote: previous.remote,
+      remoteFailed: previous.remoteFailed,
+      remoteId: previous.remoteId,
+      remoteInput: last,
+      operation: previous.operation,
+    };
+  }
+  const readId = retry === "musicbrainz" ? previous?.remoteId : undefined;
+  page.remoteInput =
+    retry === "musicbrainz" &&
+    last &&
+    last.offset === input.offset &&
+    last.limit >= input.limit
+      ? last
+      : input;
+  try {
+    const result = await discover(
+      releaseId,
+      page.remoteInput,
+      signal,
+      readId,
+      (id) => {
+        page.remoteId = id;
+      },
+    );
+    page.operation = result.operation;
+    page.remote = result.page;
+  } catch {
+    signal.throwIfAborted();
+    page.remoteFailed = true;
+  }
+  return page;
 }
 
 export async function readRefreshAction(

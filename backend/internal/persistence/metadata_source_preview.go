@@ -221,6 +221,9 @@ func (inputs *metadataSourceInputs) project(ctx context.Context, tx bun.Tx, prev
 			choice.ProviderID = localProviderID
 		}
 		first, err := readAlbumSelectionContext(ctx, tx, preview.Intent.ReleaseID, &row, true, choice)
+		if catalogConfirmationBusy(err) {
+			return nil, err
+		}
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, ErrLocalOutputUnconfirmed) {
 			preview.block(id, "projection_unavailable")
 			continue
@@ -364,6 +367,9 @@ func (inputs *metadataSourceInputs) projectEdition(ctx context.Context, tx bun.T
 		var pending bool
 		err := readPublicationProviderTagContextForPositionTxWithAvailability(ctx, tx, first.Library.ReleaseID, step.position,
 			source.Endpoint, source.ConfigurationIdentity, &provider, &pending, step.choice)
+		if catalogConfirmationBusy(err) {
+			return "", err
+		}
 		if errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, sql.ErrNoRows) {
 			return "incomplete_coverage", nil
 		}

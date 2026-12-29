@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 
@@ -128,7 +129,7 @@ func (*LibraryRepository) recordingIdentityEffects(ctx context.Context, tx bun.T
 			}
 			if p.Pending {
 				if err := item.proveGuard(ctx, tx, scope.Source, &side); err != nil {
-					if ctx.Err() != nil || deliverydiagnostic.SQLStateOf(err) != "" {
+					if ctx.Err() != nil || errors.Is(err, ErrMatchingLocalCatalogLocked) || deliverydiagnostic.SQLStateOf(err) != "" {
 						return result, err
 					}
 					r.PendingProven = false
@@ -140,7 +141,7 @@ func (*LibraryRepository) recordingIdentityEffects(ctx context.Context, tx bun.T
 				if ctx.Err() != nil {
 					return result, ctx.Err()
 				}
-				if deliverydiagnostic.SQLStateOf(err) != "" {
+				if errors.Is(err, ErrMatchingLocalCatalogLocked) || deliverydiagnostic.SQLStateOf(err) != "" {
 					return result, err
 				}
 			}

@@ -875,7 +875,8 @@ export function usePublishedMatching(
       JSON.stringify(preview.intent) === JSON.stringify(intent);
     const savedSearch = state.search;
     const searchGraphChanged =
-      savedSearch?.catalog === "MusicBrainz" &&
+      savedSearch &&
+      savedSearch.catalog !== "Local" &&
       (savedSearch.graphEdition !== activeRefresh?.edition ||
         savedSearch.graphVersion !== activeRefresh?.graphVersion);
     const searchState = searchGraphChanged
@@ -886,14 +887,13 @@ export function usePublishedMatching(
           version,
         }
       : savedSearch;
-    const searchCatalog =
-      searchState?.catalog ??
-      catalogs.find((name) => name === "MusicBrainz" || name === "Local");
-    const searchCurrent = () =>
+    const searchCatalog = searchState?.catalog ?? "";
+    const searchCurrent = (catalog = searchCatalog) =>
       !sent &&
-      graphCurrent() &&
+      (graphCurrent() || (catalog === "Local" && !!graph?.sameGraph())) &&
       protection.current() &&
-      (searchCatalog !== "MusicBrainz" ||
+      (catalog === "Local" ||
+        !catalogs.includes("MusicBrainz") ||
         !activeRefresh ||
         (!activeRefresh.action.disabled && activeRefresh.sameGraph())) &&
       live.current.states === states &&
@@ -906,9 +906,9 @@ export function usePublishedMatching(
         editions,
         searchState,
         (next, selected, refreshId) => {
-          if (!searchCurrent()) return;
+          if (!searchCurrent(next.catalog)) return;
           const search =
-            next.catalog === "MusicBrainz"
+            next.catalog !== "Local"
               ? {
                   ...next,
                   graphEdition: activeRefresh?.edition,

@@ -192,6 +192,9 @@ func (plan *catalogMatchPlan) positions(ctx context.Context, tx bun.Tx, source c
 			p.PendingSource = &MetadataSourceKey{row.GuardCode, guard.EditionID, guard.ProviderTrackID}
 			if row.Proven && row.GuardValid && !row.Busy && !inputs.Active && guard.RequestID != uuid.Nil {
 				err := inputs.checkCatalogMatchGuard(ctx, tx, preview.ReleaseID, current[track.ID], guard, source, nil)
+				if catalogConfirmationBusy(err) {
+					return "", err
+				}
 				if err != nil && !errors.Is(err, ErrPublicationAdmissionConflict) && !errors.Is(err, sql.ErrNoRows) &&
 					!errors.Is(err, ErrPublicationAssetPreparationConflict) && !errors.Is(err, ErrLocalOutputUnconfirmed) &&
 					!errors.Is(err, ErrIncomingMatchConflict) && !errors.Is(err, ErrMatchingCanonicalGraphUnavailable) {

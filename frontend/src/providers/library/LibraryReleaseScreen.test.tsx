@@ -1357,6 +1357,11 @@ it("shows the selected recording issue and verifies a recording change across re
       async ({ request }) => {
         const body = await request.json();
         writes(body);
+        if (writes.mock.calls.length === 1)
+          return HttpResponse.json(
+            { detail: "recording_identity_confirm_busy" },
+            { status: 503 },
+          );
         return HttpResponse.json({
           ...intent,
           ...counts,
@@ -1486,24 +1491,44 @@ it("shows the selected recording issue and verifies a recording change across re
   identityView.rerender(<EntityRematchView {...model()} />);
   fireEvent.click(screen.getByRole("button", confirmIdentity));
   await waitFor(() =>
+    expect(model().receipt).toEqual({ status: "rejected", reason: "busy" }),
+  );
+  expect(model().input).toBe(target_id);
+  expect(model().catalog?.value).toBe("local");
+  expect(model().preview).toBeUndefined();
+  expect(sessionStorage.getItem(`recording-identity:${recording}`)).toBeNull();
+  expect(receipts).not.toHaveBeenCalled();
+  identityView.rerender(<EntityRematchView {...model()} />);
+  expect(screen.getByText(/Data is temporarily busy/)).toBeVisible();
+  act(() => model().onLoad());
+  await waitFor(() => expect(model().manual?.accepted).toBe(false));
+  expect(writes).toHaveBeenCalledOnce();
+  act(() => model().manual?.change(true));
+  act(() => model().onConfirm());
+  await waitFor(() =>
     expect(refresh).toHaveBeenCalledExactlyOnceWith(recording),
   );
-  expect(writes).toHaveBeenCalledExactlyOnceWith({
-    ...draft,
-    request_id: expect.any(String),
-    token,
-    accept_manual: true,
-  });
+  expect(writes).toHaveBeenCalledTimes(2);
+  expect(writes.mock.calls[0][0].request_id).not.toBe(
+    writes.mock.calls[1][0].request_id,
+  );
+  for (const [body] of writes.mock.calls)
+    expect(body).toEqual({
+      ...draft,
+      request_id: expect.any(String),
+      token,
+      accept_manual: true,
+    });
   expect(invalidate).toHaveBeenCalledOnce();
   expect(receipts).toHaveBeenCalledExactlyOnceWith(
-    writes.mock.calls[0][0].request_id,
+    writes.mock.calls[1][0].request_id,
   );
   expect(model().receipt).toMatchObject({
     status: "saved",
     identity: {
       ...intent,
       ...counts,
-      request_id: writes.mock.calls[0][0].request_id,
+      request_id: writes.mock.calls[1][0].request_id,
     },
   });
 });
@@ -1690,7 +1715,9 @@ it.each([
   ).toBeVisible();
 });
 
-it("rematches unpublished and published releases only after a checked preview", async () => {
+it("rematches unpublished and published releases only after a checked preview", async ({
+  onTestFinished,
+}) => {
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "en");
   vi.stubGlobal("localStorage", storage);
@@ -1889,6 +1916,11 @@ it("rematches unpublished and published releases only after a checked preview", 
   const drafts = vi.fn();
   const previews = vi.fn();
   const writes = vi.fn();
+  const receiptReads = vi.fn();
+  let finishConfirm!: () => void;
+  const confirming = new Promise<void>((resolve) => {
+    finishConfirm = resolve;
+  });
   const saved = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
   server.use(
     http.post<never, CatalogMatchSearch>(
@@ -1940,6 +1972,12 @@ it("rematches unpublished and published releases only after a checked preview", 
             { detail: "catalog_match_unavailable" },
             { status: 503 },
           );
+        if (writes.mock.calls.length === 3)
+          return HttpResponse.json(
+            { detail: "catalog_match_confirm_busy" },
+            { status: 503 },
+          );
+        await confirming;
         return HttpResponse.json({
           request_id: body.request_id,
           release_id: publishedId,
@@ -1949,10 +1987,15 @@ it("rematches unpublished and published releases only after a checked preview", 
         });
       },
     ),
+    http.get(`${catalogPath}/receipts/:id`, ({ params }) => {
+      receiptReads(params.id);
+      return new HttpResponse(null, { status: 404 });
+    }),
   );
-  const { result } = renderHook(
-    () =>
+  const { result, rerender } = renderHook(
+    (positionId: string | undefined) =>
       useCatalogMatch({
+        positionId,
         release: publishedRelease,
         locale: "en",
         onConfirmed: saved,
@@ -1967,6 +2010,40 @@ it("rematches unpublished and published releases only after a checked preview", 
     if (!result.current.model) throw new Error("Missing catalog match");
     return result.current.model;
   };
+  const policies = api.getGetCatalogPoliciesQueryKey();
+  const enabled = ["local", "musicbrainz"];
+  await waitFor(() => expect(match().search?.catalogs).toEqual(enabled));
+  expect(match().search).toMatchObject({ catalog: "", limit: "10" });
+  const original = client.getQueryData(policies);
+  async function enableLocal(on: boolean) {
+    act(() => {
+      client.setQueryData(
+        policies,
+        on
+          ? original
+          : {
+              status: 200,
+              data: [{ code: "musicbrainz", enabled: true, priority: 10 }],
+            },
+      );
+    });
+    await waitFor(() =>
+      expect(match().search?.catalogs).toEqual(on ? enabled : ["musicbrainz"]),
+    );
+  }
+  act(() => {
+    client.setQueryData(policies, {
+      status: 200,
+      data: [
+        { code: "local", enabled: true, priority: 20 },
+        { code: "musicbrainz", enabled: false, priority: 10 },
+      ],
+    });
+  });
+  await waitFor(() => expect(match().search?.catalogs).toEqual(["local"]));
+  act(() => match().search?.onCatalogChange?.("musicbrainz"));
+  expect(match().search?.catalog).toBe("");
+  expect(match().directLookupDisabled).toBe(true);
   act(() => match().search?.onCatalogChange?.(provider));
   act(() => match().search?.onQueryChange("Edition"));
   act(() => match().search?.onLimitChange("1"));
@@ -1976,10 +2053,158 @@ it("rematches unpublished and published releases only after a checked preview", 
   await waitFor(() => expect(match().search?.offset).toBe(1));
   act(() => match().search?.onNext());
   expect(pages.mock.calls).toEqual([[0], [1]]);
+  act(() => {
+    client.setQueryData(policies, original);
+  });
+  await waitFor(() => expect(match().search?.catalogs).toEqual(enabled));
+
+  // The same key exists in both catalogs. Returning to the first page
+  // creates a new search, even though its card is identical.
+  const searches = [1, 2, 3, 4].map(
+    (n) => `30000000-0000-4000-8000-00000000000${n}`,
+  );
+  const windows = vi.fn();
+  const selections = vi.fn();
+  const reads = vi.fn();
+  let started = 0;
+  let queued = true;
+  let stale = false;
+  server.use(
+    http.post<never, CatalogMatchSearch>(
+      `${catalogPath}/search`,
+      async ({ request }) => {
+        const { provider, offset, limit } = await request.json();
+        windows(provider, offset, limit);
+        if (provider === "musicbrainz")
+          return HttpResponse.json(
+            { operation_id: searches[started++] },
+            { status: 202 },
+          );
+        return HttpResponse.json({
+          page: {
+            provider,
+            offset,
+            limit,
+            total: 1,
+            items: offset ? [] : [{ id: editionId, title: "Edition" }],
+          },
+        });
+      },
+    ),
+    http.get("/api/operations/:id", ({ params }) => {
+      const pending = queued && params.id === searches[3];
+      if (pending) queued = false;
+      return HttpResponse.json({
+        id: params.id,
+        kind:
+          params.id === lookupId
+            ? "provider_release_lookup"
+            : "provider_release_search",
+        state: pending ? "queued" : "succeeded",
+      });
+    }),
+    http.get(`${catalogPath}/search/:id`, ({ params }) => {
+      reads(params.id);
+      if (params.id === searches[1]) {
+        if (stale)
+          return HttpResponse.json(
+            { detail: "catalog_match_stale" },
+            { status: 409 },
+          );
+        stale = true;
+        return new HttpResponse(null, { status: 503 });
+      }
+      return params.id === searches[2]
+        ? new HttpResponse(null, { status: 503 })
+        : HttpResponse.json({
+            provider: "musicbrainz",
+            offset: 0,
+            limit: 1,
+            total: 3,
+            items: [{ id: editionId, title: "External" }],
+          });
+    }),
+    http.post(`${catalogPath}/lookup`, async ({ request }) => {
+      const body = await request.json();
+      selections(body);
+      if (selections.mock.calls.length === 1)
+        return HttpResponse.json({ operation_id: lookupId }, { status: 202 });
+      return HttpResponse.json({
+        edition: { provider, id: editionId, edition_id: editionId },
+      });
+    }),
+    http.get(
+      `${catalogPath}/lookup/${lookupId}`,
+      () => new HttpResponse(null, { status: 503 }),
+    ),
+  );
+  act(() => match().search?.onCatalogChange?.(""));
+  act(() => match().search?.onLimitChange("2"));
+  act(() => match().search?.onSearch());
+  await waitFor(() => expect(match().search?.results?.count).toBe(4));
+  const firstPage = match().search;
+  act(() => match().search?.onNext());
+  await waitFor(() =>
+    expect(match().search?.errors?.[0]?.id).toBe("musicbrainz"),
+  );
+  expect(match().search).toMatchObject({
+    offset: 2,
+    results: { count: 1, items: [] },
+  });
+  act(() => match().search?.errors?.[0]?.onRetry?.());
+  await waitFor(() => expect(match().busy).toBe(false));
+  expect(reads.mock.calls).toEqual([
+    [searches[0]],
+    [searches[1]],
+    [searches[1]],
+  ]);
+  // The repeated GET returned stale. Only MB must restart, at the same offset.
+  act(() => match().search?.errors?.[0]?.onRetry?.());
+  await waitFor(() => expect(match().busy).toBe(false));
+  expect(reads).toHaveBeenLastCalledWith(searches[2]);
+  expect(match().search?.errors?.[0]?.id).toBe("musicbrainz");
+  act(() => match().search?.onPrevious());
+  await waitFor(() =>
+    expect(match().search?.operation?.operation_id).toBe(searches[3]),
+  );
+  act(() => match().search?.operation?.read(searches[2]));
+  expect(match().busy).toBe(false);
+  act(() => match().search?.operation?.read(searches[3]));
+  await waitFor(() => expect(match().search?.results?.count).toBe(4));
+  expect(match().search?.results?.items.map((item) => item.provider)).toEqual(
+    enabled,
+  );
+  expect(windows.mock.calls).toEqual([
+    ["local", 0, 2],
+    ["musicbrainz", 0, 1],
+    ["local", 2, 2],
+    ["musicbrainz", 1, 2],
+    ["musicbrainz", 1, 2],
+    ["local", 0, 2],
+    ["musicbrainz", 0, 1],
+  ]);
+  const external = { provider: "musicbrainz", id: editionId };
+  act(() => firstPage?.onSelectItem(external));
+  act(() => match().search?.onSelectItem(external));
+  await waitFor(() => expect(match().error).toBeTruthy());
+  expect(selections.mock.calls).toEqual([
+    [
+      {
+        provider: "musicbrainz",
+        selected: editionId,
+        search_operation_id: searches[3],
+      },
+    ],
+  ]);
+  expect(match().search?.errors).toEqual([]);
   act(() => match().search?.onSelectItem({ provider, id: editionId }));
   await waitFor(() =>
     expect(match().positions?.[0].selectedTargetId).toBe(providerTrack),
   );
+  expect(selections).toHaveBeenLastCalledWith({
+    provider,
+    selected: editionId,
+  });
   expect(match().editions).toEqual([
     { id: editionId, edition: expect.objectContaining({ title: "Edition" }) },
   ]);
@@ -2027,6 +2252,54 @@ it("rematches unpublished and published releases only after a checked preview", 
     ],
   });
   act(() => match().onConfirm());
+  act(() => match().manual?.change(true));
+  const approved = match();
+  expect(approved.manual?.accepted).toBe(true);
+  await enableLocal(false);
+  expect(match().stale).toBe(true);
+  expect(match().preview).toBeNull();
+  expect(match().manual).toBeUndefined();
+  expect(match().positions?.[0].selectedTargetId).toBe(providerTrack);
+  act(() => approved.onConfirm());
+  act(() => match().onLoad());
+  expect(match().busy).toBe(false);
+  await enableLocal(true);
+  expect(match().stale).toBe(true);
+  act(() => match().onLoad());
+  await waitFor(() => expect(match().stale).toBe(false));
+  expect(drafts).toHaveBeenLastCalledWith(draft);
+
+  // A response already read from the network can arrive after re-enabling.
+  const preview = api.previewCatalogMatch;
+  let finishPreview!: () => void;
+  const delayed = new Promise<void>((resolve) => {
+    finishPreview = resolve;
+  });
+  const ready = vi.fn();
+  const late = vi
+    .spyOn(api, "previewCatalogMatch")
+    .mockImplementationOnce(async (...args) => {
+      const response = await preview(...args);
+      ready();
+      await delayed;
+      return response;
+    });
+  onTestFinished(() => late.mockRestore());
+  act(() => match().onPreview());
+  await waitFor(() => expect(ready).toHaveBeenCalledOnce());
+  await enableLocal(false);
+  await enableLocal(true);
+  await act(async () => {
+    finishPreview();
+    await late.mock.results[0].value;
+  });
+  expect(match().preview).toBeNull();
+  expect(match().stale).toBe(true);
+  expect(writes).not.toHaveBeenCalled();
+  act(() => match().onLoad());
+  await waitFor(() => expect(match().stale).toBe(false));
+  act(() => match().onPreview());
+  await waitFor(() => expect(match().manual?.accepted).toBe(false));
   const catalogView = render(<ReleaseRematchView {...match()} />);
   fireEvent.click(screen.getByRole("button", { name: "Rematch release" }));
   const confirmMatch = { name: "Confirm replacement" };
@@ -2052,8 +2325,35 @@ it("rematches unpublished and published releases only after a checked preview", 
   await waitFor(() => expect(match().manual?.accepted).toBe(false));
   act(() => match().manual?.change(true));
   act(() => match().onConfirm());
-  await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+  await waitFor(() =>
+    expect(match().receipt).toEqual({ status: "rejected", reason: "busy" }),
+  );
+  expect(match().stale).toBe(false);
+  expect(match().preview).toBeNull();
+  expect(sessionStorage.getItem(`catalog-match:${publishedId}`)).toBeNull();
+  const refused = render(<ReleaseRematchView {...match()} locale="ru" />);
+  expect(screen.getByText(/Данные временно заняты/)).toBeVisible();
+  refused.unmount();
+  act(() => match().onPreview());
+  await waitFor(() => expect(match().manual?.accepted).toBe(false));
+  expect(previews).toHaveBeenLastCalledWith(draft);
   expect(writes).toHaveBeenCalledTimes(3);
+  act(() => match().manual?.change(true));
+  act(() => match().onConfirm());
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(4));
+  const id = writes.mock.calls[3][0].request_id;
+  await enableLocal(false);
+  expect(match().receipt).toMatchObject({ status: "unknown", id });
+  expect(sessionStorage.getItem(`catalog-match:${publishedId}`)).toContain(id);
+  expect(match().busy).toBe(true);
+  rerender(position);
+  await waitFor(() =>
+    expect(match().receipt).toMatchObject({ notFound: true }),
+  );
+  expect(receiptReads).toHaveBeenCalledExactlyOnceWith(id);
+  finishConfirm();
+  await waitFor(() => expect(saved).toHaveBeenCalledOnce());
+  expect(writes).toHaveBeenCalledTimes(4);
   for (const [body] of writes.mock.calls)
     expect(body).toEqual({
       ...draft,
@@ -2244,6 +2544,9 @@ it("reports fresh MusicBrainz data and recovers a pending catalog refresh withou
     hook = mount((await import("./useCatalogMatch")).useCatalogMatch);
   };
   const refresh = () => hook.result.current?.refresh;
+  await waitFor(() =>
+    expect(hook.result.current?.search?.catalogs).toContain("musicbrainz"),
+  );
   act(() => hook.result.current?.onCandidateChange(mbid));
   act(() => hook.result.current?.onLoad());
   await waitFor(() => expect(refresh()?.action).toBe("standard"));
@@ -3467,12 +3770,17 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     act(() => model().preview?.fullReplacement?.change(true));
     act(() => model().preview?.confirm());
     await waitFor(() =>
-      expect(model().receipt).toEqual({ status: "rejected" }),
+      expect(model().receipt).toEqual({
+        status: "rejected",
+        reason: index === 0 ? "busy" : undefined,
+      }),
     );
     expect(sessionStorage.getItem(storageKey)).toBeNull();
     expect(albumReceipt).not.toHaveBeenCalled();
     expect(saved).not.toHaveBeenCalled();
-    expect(model().preview?.stale).toBe(true);
+    expect(model().preview?.stale).toBe(index !== 0);
+    expect(model().preview?.confirmationBusy).toBe(index === 0);
+    expect(model().preview?.fullReplacement?.accepted).toBe(false);
     await waitFor(() => expect(model().album.busy).toBe(false));
     expect(read).toHaveBeenCalledTimes(7 + index);
     act(() => model().preview?.refresh());

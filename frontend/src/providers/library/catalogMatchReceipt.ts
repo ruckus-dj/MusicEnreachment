@@ -72,6 +72,7 @@ function finish(
   client: QueryClient,
   request: CatalogMatchReceipt,
   saved: boolean,
+  reason?: "busy",
 ) {
   const id = request.release_id;
   if (pending.get(id) !== request) return;
@@ -93,7 +94,7 @@ function finish(
               ru: "Сопоставление сохранено",
             },
           }
-        : { status: "rejected" },
+        : { status: "rejected", reason },
       false,
     );
 }
@@ -205,6 +206,11 @@ export async function saveMatch(
     });
     if (result.status === 200 && matches(result.data, request))
       return finish(client, request, true);
+    if (
+      result.status === 503 &&
+      result.data?.detail === "catalog_match_confirm_busy"
+    )
+      return finish(client, request, false, "busy");
     if (
       [400, 404, 409, 422].includes(result.status) ||
       (result.status === 503 &&

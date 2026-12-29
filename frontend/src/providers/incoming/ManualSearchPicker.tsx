@@ -19,6 +19,7 @@ import {
   localSearch,
   ManualPickerMessageError,
   musicBrainzSearch,
+  musicBrainzSlots,
 } from "../editionSearch";
 import { bindIncomingHook } from "./bindIncomingHook";
 import {
@@ -67,10 +68,6 @@ type GroupState = {
   errorKey?: ManualSearchMessageKey;
   errorStatus?: number;
 };
-
-function musicBrainzSlots(limit: number, offset: number, localCount: number) {
-  return Math.max(0, limit - Math.max(0, localCount - offset));
-}
 
 export function useManualSearchPicker({
   groupId,
@@ -163,6 +160,7 @@ export function useManualSearchPicker({
       state.admitting ||
         resultQuery?.isFetching ||
         (state.operationId &&
+          !operationErrors[state.operationId] &&
           (!operation ||
             operation.state === "queued" ||
             operation.state === "running")),

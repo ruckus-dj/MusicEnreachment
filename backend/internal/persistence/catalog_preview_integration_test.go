@@ -575,9 +575,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	// Run repository transactions as savepoints. Keep the two real CURRENTs,
 	// the hidden album pair and the later switch guard intact for priority review.
 	noScores := func(context.Context, string, PublishedAlbum) ([]CatalogMatchScore, error) { return nil, nil }
+	var matchProbe ConfirmCreditProbe
 	withMatch := func(run func(bun.Tx, *LibraryRepository, func(string, ...any))) {
 		t.Helper()
-		tx, err := base.db.BeginTx(ctx, nil)
+		tx, err := base.db.WithQueryHook(&matchProbe).BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -593,6 +594,19 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			}
 		})
 	}
+	// The second session needs committed FK parents and credits even when
+	// the permutation itself is only visible inside the outer transaction.
+	seedCredits := func(track, recording uuid.UUID) {
+		t.Helper()
+		exec(`INSERT INTO local_recording(id,title) VALUES (?,'Sibling');
+			INSERT INTO recording_artist(recording_id,position,artist_id,name)
+				SELECT ?,0,artist_id,name FROM release_artist WHERE release_id=? AND position=0;
+			INSERT INTO track_artist(track_id,position,artist_id,name)
+				SELECT ?,0,artist_id,name FROM release_artist WHERE release_id=? AND position=0`,
+			recording, recording, f.release, track, f.release)
+	}
+	siblingRecording := uuid.New()
+	seedCredits(siblingOwner, siblingRecording)
 	withMatch(func(tx bun.Tx, library *LibraryRepository, write func(string, ...any)) {
 		original := accepted.ProviderTrackID
 		write(`INSERT INTO track_source(id,track_id,media_variant_id,selected,compatible,decision_method)
@@ -601,8 +615,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		// A Local track can refer to an MB recording. The sibling stays native.
 		graph := pendingGraphAuthorityGraph(t)
 		write(`UPDATE provider_release_track SET recording_id=? WHERE id=?`, graph.Recordings[0].ID, original)
-		recording := uuid.New()
-		write(`INSERT INTO local_recording(id,title) VALUES (?,'Sibling')`, recording)
+		recording := siblingRecording
 		write(`UPDATE release_track SET recording_id=? WHERE id=?`, recording, first)
 		write(testpostgres.BindingSQL("recording", `SELECT provider_id,recording_id,?::uuid,'manual',NULL
 			FROM provider_release_track WHERE id=?`), recording, siblingTrack)
@@ -650,7 +663,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		cmd := CatalogMatchConfirmation{CatalogMatchIntent: intent, RequestID: uuid.New(), Token: p.Token}
 		reject := func(command CatalogMatchConfirmation, want error) {
 			t.Helper()
-			if _, err := library.ConfirmCatalogMatch(ctx, command, noScores); !errors.Is(err, want) {
+			if _, err := library.ConfirmCatalogMatch(ctx, command, noScores); !errors.Is(err, want) || errors.Is(err, ErrCatalogPriorityBusy) {
 				t.Fatalf("match error = %v, want %v", err, want)
 			}
 		}
@@ -660,7 +673,10 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		if _, err := writer.ExecContext(ctx, `UPDATE provider_release_track SET displayed_number='B' WHERE id=?`, siblingTrack); err != nil {
 			t.Fatal(err)
 		}
-		reject(cmd, ErrCatalogMatchStale)
+		if _, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); !errors.Is(err, ErrCatalogPriorityBusy) ||
+			errors.Is(err, ErrCatalogMatchStale) || errors.Is(err, ErrCatalogMatchBlocked) || protected() != before {
+			t.Fatalf("busy track changed match: %v", err)
+		}
 		if err := writer.Rollback(); err != nil {
 			t.Fatal(err)
 		}
@@ -692,10 +708,22 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}
 		write(`ALTER TABLE catalog_match_receipt DROP CONSTRAINT reject_match`)
 		want := CatalogMatchReceipt{cmd.RequestID, f.release, p.Token, 2, 0}
-		for range 2 {
-			if got, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); err != nil || got != want || protected() != before {
-				t.Fatalf("match or replay changed accepted state: %+v, %v", got, err)
+		var got CatalogMatchReceipt
+		err := matchProbe.Check(t, base.db, f.release, siblingOwner, recording, func(ctx context.Context) error {
+			var err error
+			got, err = library.ConfirmCatalogMatch(ctx, cmd, noScores)
+			if errors.Is(err, ErrCatalogPriorityBusy) {
+				if _, readErr := library.ReadCatalogMatchReceipt(ctx, f.release, cmd.RequestID); !errors.Is(readErr, sql.ErrNoRows) || readMatch().Token != p.Token {
+					t.Fatalf("busy match left a receipt or changed the preview: %v", readErr)
+				}
 			}
+			return err
+		})
+		if err != nil || got != want || protected() != before {
+			t.Fatalf("match changed accepted state: %+v, %v", got, err)
+		}
+		if replay, err := library.ConfirmCatalogMatch(ctx, cmd, noScores); err != nil || replay != want || protected() != before {
+			t.Fatalf("replay changed accepted state: %+v, %v", replay, err)
 		}
 		if got, err := library.ReadCatalogMatchReceipt(ctx, f.release, cmd.RequestID); err != nil || got != want {
 			t.Fatalf("read match: %+v, %v", got, err)
@@ -753,6 +781,9 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			t.Fatalf("promotion changed identity or failed to protect bindings: %+v", saved)
 		}
 	})
+	exec(`DELETE FROM recording_artist WHERE recording_id=?;
+		DELETE FROM local_recording WHERE id=?;
+		DELETE FROM track_artist WHERE track_id=?`, siblingRecording, siblingRecording, siblingOwner)
 	listener, err := pgx.Connect(ctx, testpostgres.URL(t, base.db))
 	if err != nil {
 		t.Fatal(err)
@@ -1265,6 +1296,14 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var sourceTrack uuid.UUID
+	if err := base.db.NewRaw("SELECT track_id FROM release_track WHERE id=?", f.position).Scan(ctx, &sourceTrack); err != nil {
+		t.Fatal(err)
+	}
+	sourceRecording := uuid.New()
+	seedCredits(sourceTrack, sourceRecording)
+	exec("UPDATE release_track SET recording_id=? WHERE id=?", sourceRecording, f.position)
+	testpostgres.SeedCatalogRevisions(t, base.db)
 	// Install the Local tags at the fixture's existing path. Returning to this
 	// exact projection must retire the pending switch without another request.
 	exec(`UPDATE provider_release SET metadata=jsonb_set(metadata,'{edition}','{"catalog_number":"LOCAL-1"}') WHERE id=?`, local)
@@ -1311,7 +1350,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatalf("confirmation without consent changed state or returned %v", err)
 	}
 	plannedPath = "album/aaaaaaaa [123456789abc].flac"
-	if _, err := applySource(true); !errors.Is(err, ErrPublicationAdmissionConflict) || sourceState() != baseline {
+	if _, err := applySource(true); !errors.Is(err, ErrPublicationAdmissionConflict) || errors.Is(err, ErrCatalogPriorityBusy) || sourceState() != baseline {
 		t.Fatalf("changed native destination accepted: %v", err)
 	}
 	plannedPath = change.FileDiff[0].AfterPath
@@ -1322,7 +1361,18 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatalf("receipt failure did not roll back selection and work: %v", err)
 	}
 	exec(`ALTER TABLE metadata_source_receipt DROP CONSTRAINT reject_switch`)
-	committed, err := applySource(true)
+	var committed MetadataSourceConfirmation
+	var sourceProbe ConfirmCreditProbe
+	switchRepo := NewSetupManagerRepository(base.db.WithQueryHook(&sourceProbe))
+	switchRepo.SetMetadataSourcePlanner(repo.metadataPlanner)
+	err = sourceProbe.Check(t, base.db, f.release, sourceTrack, sourceRecording, func(ctx context.Context) error {
+		var err error
+		committed, err = switchRepo.ConfirmMetadataSource(ctx, sourceID, change.Intent, change.Token, true)
+		if errors.Is(err, ErrCatalogPriorityBusy) && sourceState() != baseline {
+			t.Fatal("busy switch changed selection, receipt or publication work")
+		}
+		return err
+	})
 	saved, _ := readSource(1)
 	if err != nil || committed.RequestID != sourceID || committed.ReleaseID != f.release || committed.Token != change.Token ||
 		committed.Queued != 1 || saved.Tracks[0].Pinned == nil || *saved.Tracks[0].Pinned != mb || !reflect.DeepEqual(committed.Source, saved) {
@@ -1856,4 +1906,127 @@ func assertConcurrentCatalogPin(t *testing.T, f pendingGraphFixture, local uuid.
 	if state(db) != want {
 		t.Fatal("expected only the new position pin to commit")
 	}
+}
+
+// ConfirmCreditProbe runs a second PostgreSQL session immediately before the
+// receipt write, while the confirmation still owns all projection locks.
+type ConfirmCreditProbe struct {
+	AtReceipt func()
+}
+
+func (p *ConfirmCreditProbe) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if p.AtReceipt != nil && strings.HasPrefix(event.Query, "INSERT INTO ") && strings.Contains(event.Query, "_receipt") {
+		p.AtReceipt()
+		p.AtReceipt = nil
+	}
+	return ctx
+}
+
+func (*ConfirmCreditProbe) AfterQuery(context.Context, *bun.QueryEvent) {}
+
+// Check exercises each dependency separately. An UPDATE needs the child row,
+// while a new position only conflicts through the immediate FK on its parent.
+func (p *ConfirmCreditProbe) Check(t *testing.T, db *bun.DB, release, track, recording uuid.UUID, confirm func(context.Context) error) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var artist uuid.UUID
+	if err := db.NewRaw("SELECT artist_id FROM release_artist WHERE release_id=? AND position=0", release).Scan(ctx, &artist); err != nil {
+		t.Fatal(err)
+	}
+	// Commit the unrelated rows first. An overbroad FOR SHARE would miss
+	// uncommitted inserts, but must conflict with updates to visible rows.
+	otherRelease, otherTrack, otherRecording := uuid.New(), uuid.New(), uuid.New()
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	exec(`INSERT INTO local_release(id) VALUES (?);
+		INSERT INTO local_track(id) VALUES (?);
+		INSERT INTO local_recording(id) VALUES (?);
+		INSERT INTO release_medium(release_id,medium) VALUES (?,0);
+		INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0);
+		INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,0,?);
+		INSERT INTO track_artist(track_id,position,artist_id) VALUES (?,0,?);
+		INSERT INTO recording_artist(recording_id,position,artist_id) VALUES (?,0,?)`,
+		otherRelease, otherTrack, otherRecording, otherRelease, uuid.New(), otherRelease, otherTrack, otherRecording,
+		otherRelease, artist, otherTrack, artist, otherRecording, artist)
+	defer exec(`DELETE FROM release_artist WHERE release_id=?;
+		DELETE FROM track_artist WHERE track_id=?;
+		DELETE FROM recording_artist WHERE recording_id=?;
+		DELETE FROM release_track WHERE release_id=?;
+		DELETE FROM release_medium WHERE release_id=?;
+		DELETE FROM local_release WHERE id=?;
+		DELETE FROM local_track WHERE id=?;
+		DELETE FROM local_recording WHERE id=?`,
+		otherRelease, otherTrack, otherRecording, otherRelease, otherRelease, otherRelease, otherTrack, otherRecording)
+	writer, _ := beginPublicationNamespaceBlocker(t, ctx, db)
+	defer func() { _ = writer.Rollback() }()
+	write := func(query string) {
+		t.Helper()
+		if _, err := writer.ExecContext(ctx, query); err != nil {
+			t.Fatalf("%s: %v", query, err)
+		}
+	}
+	write("SET LOCAL lock_timeout='50ms'")
+	type mutation struct {
+		query string
+		args  []any
+	}
+	var conflicts, updates, inserts []mutation
+	for _, owner := range []struct {
+		kind      string
+		id, other uuid.UUID
+	}{
+		{"release", release, otherRelease},
+		{"track", track, otherTrack},
+		{"recording", recording, otherRecording},
+	} {
+		table, key := bun.Ident(owner.kind+"_artist"), bun.Ident(owner.kind+"_id")
+		update := "UPDATE ? SET name='changed' WHERE ?=? AND position=0"
+		insert := "INSERT INTO ? (?,position,artist_id) VALUES (?,1,?)"
+		conflicts = append(conflicts, mutation{update, []any{table, key, owner.id}}, mutation{insert, []any{table, key, owner.id, artist}})
+		updates = append(updates, mutation{update, []any{table, key, owner.other}})
+		inserts = append(inserts, mutation{insert, []any{table, key, owner.other, artist}})
+	}
+	one := func(m mutation) {
+		t.Helper()
+		result, err := writer.ExecContext(ctx, m.query, m.args...)
+		if err != nil {
+			t.Fatalf("%s %v: %v", m.query, m.args, err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("%s %v: affected %d, %v", m.query, m.args, n, err)
+		}
+	}
+	for _, m := range conflicts {
+		write("SAVEPOINT dependency")
+		one(m)
+		if err := confirm(ctx); !errors.Is(err, ErrCatalogPriorityBusy) || errors.Is(err, ErrPublicationAdmissionConflict) ||
+			errors.Is(err, ErrCatalogMatchStale) || errors.Is(err, ErrRecordingIdentityStale) ||
+			errors.Is(err, ErrCatalogMatchBlocked) || errors.Is(err, ErrRecordingIdentityBlocked) {
+			t.Fatalf("%s %v: expected only busy, got %v", m.query, m.args, err)
+		}
+		write("ROLLBACK TO dependency")
+	}
+	// Leave real DML open across confirmation to catch any remaining SHARE.
+	for _, m := range updates {
+		one(m)
+	}
+	p.AtReceipt = func() {
+		for _, m := range inserts {
+			one(m)
+		}
+		for _, m := range conflicts {
+			write("SAVEPOINT protected")
+			_, err := writer.ExecContext(ctx, m.query, m.args...)
+			var locked *pgconn.PgError
+			if !errors.As(err, &locked) || locked.Code != "55P03" {
+				t.Fatalf("unprotected %s %v: %v", m.query, m.args, err)
+			}
+			write("ROLLBACK TO protected")
+		}
+	}
+	err := confirm(ctx)
+	if p.AtReceipt != nil {
+		t.Fatalf("confirmation did not reach receipt: %v", err)
+	}
+	return err
 }

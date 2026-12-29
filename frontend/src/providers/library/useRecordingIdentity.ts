@@ -158,8 +158,23 @@ export function useRecordingIdentity({
       if (!recordings.includes(id)) return;
       if (active.current?.state.recordingId === id) {
         controller.current?.abort();
-        active.current = undefined;
-        setStored(undefined);
+        const { scope, state } = active.current;
+        const keep =
+          receipt.status === "unknown" ||
+          (receipt.status === "rejected" && receipt.reason === "busy");
+        const next = keep
+          ? {
+              scope,
+              state: {
+                recordingId: id,
+                input: state.input,
+                provider: state.provider,
+                busy: false,
+              },
+            }
+          : undefined;
+        active.current = next;
+        setStored(next);
       }
       const { recording_id, release_id, provider, current_id, target_id } =
         expected;

@@ -1274,6 +1274,10 @@ it("keeps AcoustID verification, source pins and published matches independent a
   );
   const model = () => matching.result.current.forAlbum(north)?.rematch;
   const finder = () => model()?.search;
+  expect(finder()?.catalog).toBe("");
+  expect(finder()?.limit).toBe("10");
+  act(() => finder()?.onCatalogChange?.("Local"));
+  act(() => finder()?.onLimitChange("2"));
   act(() => finder()?.onQueryChange(north.title));
   act(() => finder()?.onSearch());
   expect(finder()?.results?.count).toBeGreaterThan(2);
@@ -1294,24 +1298,59 @@ it("keeps AcoustID verification, source pins and published matches independent a
   act(() => finder()?.onQueryChange("Northern"));
   act(() => abandoned.read(abandoned.operation_id));
   expect(finder()?.operation).toBeUndefined();
-  const finishCatalog = () => {
-    const queued = finder()?.operation;
+  const finishCatalog = (search = finder) => {
+    const queued = search()?.operation;
     if (!queued) throw new Error("Missing queued operation");
     act(() => queued.read("other"));
-    expect(finder()?.operation?.state).toBe("queued");
+    expect(search()?.operation?.state).toBe("queued");
     act(() => queued.read(queued.operation_id));
-    expect(finder()?.operation).toMatchObject({
+    expect(search()?.operation).toMatchObject({
       operation_id: queued.operation_id,
       state: "running",
     });
-    act(() => finder()?.operation?.read(queued.operation_id));
-    expect(finder()?.operation).toBeUndefined();
+    act(() => search()?.operation?.read(queued.operation_id));
+    expect(search()?.operation).toBeUndefined();
     return queued.operation_id;
   };
   act(() => finder()?.onSearch());
+  const singleId = finishCatalog();
+  const single = finder()?.results?.items[0];
+  if (!single) throw new Error("Missing single-catalog result");
+  act(() => finder()?.onSelectItem(single));
+  expect(startCatalog).toHaveBeenLastCalledWith({
+    provider: "musicbrainz",
+    selected: single.id,
+    search_operation_id: singleId,
+  });
+  expect(finishCatalog()).not.toBe(singleId);
+
+  act(() => finder()?.onCatalogChange?.("Local"));
+  act(() => finder()?.onSearch());
+  const localCount = finder()?.results?.count;
+  if (!localCount) throw new Error("Missing Local editions");
+  act(() => finder()?.onCatalogChange?.(""));
+  act(() => finder()?.onLimitChange(String(localCount + 1)));
+  act(() => finder()?.onSearch());
+  const firstId = finishCatalog();
+  catalogFailure = true;
+  matching.rerender(0.7);
+  act(() => finder()?.onNext());
+  const offline = finder()?.operation;
+  if (!offline) throw new Error("Missing second page operation");
+  act(() => offline.read(offline.operation_id));
+  expect(finder()?.offset).toBe(localCount + 1);
+  expect(finder()?.errors).toHaveLength(1);
+  catalogFailure = false;
+  matching.rerender(0.7);
+  act(() => finder()?.onPrevious());
   const pageId = finishCatalog();
-  const mbHit = finder()?.results?.items[0];
+  expect(pageId).not.toBe(firstId);
+  expect(finder()?.results?.items[0].provider).toBe("Local");
+  const mbHit = finder()?.results?.items.find(
+    (item) => item.provider === "MusicBrainz",
+  );
   if (!mbHit) throw new Error("Missing MusicBrainz result");
+  expect(mbHit.id).toBe(single.id);
   act(() => finder()?.onSelectItem(mbHit));
   expect(startCatalog).toHaveBeenLastCalledWith({
     provider: "musicbrainz",
@@ -1319,6 +1358,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
     search_operation_id: pageId,
   });
   expect(finishCatalog()).not.toBe(pageId);
+  act(() => finder()?.onCatalogChange?.("MusicBrainz"));
   for (const query of [
     mbHit.id,
     "https://musicbrainz.org/release/" + mbHit.id,
@@ -1730,6 +1770,48 @@ it("keeps AcoustID verification, source pins and published matches independent a
   }
   expect(standardRead).toHaveBeenCalledTimes(5);
   const details = (id: string) => matching.result.current.standard(id);
+  const entry = library.find((item) => item.id === "signals");
+  const target = details("signals");
+  if (!entry || !target) throw new Error("Missing Signals search");
+  const picker = () => matching.result.current.forAlbum(entry)?.rematch?.search;
+  act(() => picker()?.onQueryChange(entry.title));
+  act(() => picker()?.onSearch());
+  finishCatalog(picker);
+  const card = picker()?.results?.items.find(
+    (item) => item.provider === "MusicBrainz" && item.id === target.mbid,
+  );
+  if (!card) throw new Error("Missing current Signals edition");
+  act(() => picker()?.onSelectItem(card));
+  finishCatalog(picker);
+  expect(picker()?.selectedItem?.id).toBe(target.mbid);
+  const beforeRefresh = picker();
+  let finish: (() => void) | undefined;
+  standardRead.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ state: "succeeded" });
+      }),
+  );
+  let pendingRead: Promise<boolean> | undefined;
+  act(() => {
+    pendingRead = target.action.onPress();
+  });
+  expect(details("signals")?.action.disabled).toBe(true);
+  act(() => beforeRefresh?.onCatalogChange?.("Local"));
+  expect(picker()?.catalog).toBe("");
+  act(() => picker()?.onCatalogChange?.("Local"));
+  expect(picker()?.catalog).toBe("Local");
+  act(() => picker()?.onCatalogChange?.("MusicBrainz"));
+  expect(picker()?.catalog).toBe("Local");
+  const starts = startCatalog.mock.calls.length;
+  act(() => picker()?.onQueryChange(entry.title));
+  act(() => picker()?.onSearch());
+  expect(picker()?.results?.items[0]?.provider).toBe("Local");
+  expect(startCatalog).toHaveBeenCalledTimes(starts);
+  await act(async () => {
+    finish?.();
+    expect(await pendingRead).toBe(true);
+  });
   useDefaults = true;
   graphRevision++;
   matching.rerender(0.7);

@@ -167,25 +167,32 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			credit := fmt.Sprintf(`[{"name":"Artist","joinphrase":"","artist":{"id":%q,"name":"Artist","sort-name":"Artist"}}]`, artistMBID)
 			exec(`INSERT INTO local_artist(id,name) VALUES (?,'Artist')`, artist)
 			exec(testpostgres.ManualBindingSQL("artist", 1), provider.ID, artistCard.Artists[0].ID, artist)
-			album := func(id, owner uuid.UUID) member {
+			makeRelease := func(id uuid.UUID, title string) persistence.RecordingIdentityKey {
 				t.Helper()
 				mbid := uuid.New()
 				g := apply("release", mbid, json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Album","artist-credit":%s,
-					"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"title":"Song",
-					"number":"1","position":1,"artist-credit":%s,"recording":{"id":%q,"title":"Song"}}]}]}`, mbid, credit, uuid.New(), credit, id)))
-				m := member{uuid.New(), uuid.New(), uuid.New(), id, persistence.RecordingIdentityKey{
+					"media":[{"position":1,"track-count":1,"track-offset":0,"tracks":[{"id":%q,"title":%q,
+					"number":"1","position":1,"artist-credit":%s,"recording":{"id":%q,"title":"Song"}}]}]}`, mbid, credit, uuid.New(), title, credit, id)))
+				return persistence.RecordingIdentityKey{
 					Provider: provider.Code, EditionID: g.Releases[0].ID, ProviderTrackID: g.Tracks[0].ID,
-				}, 1, 1}
+				}
+			}
+			album := func(id, owner uuid.UUID, title string) member {
+				t.Helper()
+				m := member{uuid.New(), uuid.New(), uuid.New(), id, makeRelease(id, title), 1, 1}
 				exec(`INSERT INTO local_release(id,title) VALUES (?,'Album');
 					INSERT INTO release_artist(release_id,position,artist_id,name) VALUES (?,0,?,'Artist');
 					INSERT INTO local_recording(id,title) VALUES (?,'local data');
-					INSERT INTO local_track(id,title) VALUES (?,'Song');
+					INSERT INTO local_track(id,title) VALUES (?,?);
 					INSERT INTO release_medium(release_id,medium) VALUES (?,0);
 					INSERT INTO release_track(id,release_id,track_id,recording_id,medium,position) VALUES (?,?,?,?,0,0)`,
-					m.release, m.release, artist, owner, m.track, m.release, m.position, m.release, m.track, owner)
+					m.release, m.release, artist, owner, m.track, title, m.release, m.position, m.release, m.track, owner)
 				return m
 			}
-			a, b := album(old, local), album(target, other)
+			a, b := album(old, local, "Song"), album(target, other, "Song")
+			exec(`INSERT INTO track_artist(track_id,position,artist_id,name) VALUES (?,0,?,'Artist');
+				INSERT INTO recording_artist(recording_id,position,artist_id,name) VALUES (?,0,?,'Artist')`,
+				a.track, artist, local, artist)
 			editions := persistence.NewSetupManagerRepository(db)
 			bind := func(m member) {
 				t.Helper()
@@ -219,18 +226,7 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			const path = "Song.flac"
-			file := filepath.Join(root, path)
 			content := []byte("synthetic CURRENT")
-			if err := os.WriteFile(file, content, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			info, err := os.Stat(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ownership := fmt.Sprintf(`{"version":1,"identity":{"size_bytes":%d,"mtime":%d,"sha256":"%x"}}`,
-				info.Size(), info.ModTime().UnixMicro(), sha256.Sum256(content))
 			exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES
 				('musicbrainz_mode','self-hosted'),('musicbrainz_base_url','https://example.invalid'),
 				('output_directory',?),('output_case_sensitive','true'),('output_unicode_normalization','none'),
@@ -240,20 +236,37 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			if err := db.NewRaw(`SELECT output_epoch FROM publication_namespace_state WHERE singleton`).Scan(ctx, &epoch); err != nil {
 				t.Fatal(err)
 			}
-			generation, claim := uuid.New(), uuid.New()
-			exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,
+			install := func(m member, path string) uuid.UUID {
+				t.Helper()
+				file := filepath.Join(root, path)
+				if err := os.WriteFile(file, content, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ownership := fmt.Sprintf(`{"version":1,"identity":{"size_bytes":%d,"mtime":%d,"sha256":"%x"}}`,
+					info.Size(), info.ModTime().UnixMicro(), sha256.Sum256(content))
+				generation, claim := uuid.New(), uuid.New()
+				exec(testpostgres.PublicationSourceCTE+`INSERT INTO track_publication(source_sha256,source_probe_result_id,position_id,
 				epoch,generation,relative_path,ownership,actual_audio,actual_metadata,actual_assets,quality_policy_version,validated_at,
 				metadata_provider_id,metadata_release_id,metadata_track_id)
 				SELECT source_sha256,id,?,?,?,?,?::jsonb,
 					'{"version":1,"facts":{"stream_index":0,"codec":"flac","lossless":true,"container":"flac","supported_source_container":true}}',
-					'{"version":1,"tags":{"ALBUM":["Manual album"],"TITLE":["Installed"],"MUSICBRAINZ_TRACKID":["`+old.String()+`"]}}',
+					'{"version":1,"tags":{"ALBUM":["Manual album"],"TITLE":["Installed"],"MUSICBRAINZ_TRACKID":["`+m.recording.String()+`"]}}',
 					'{"version":1,"cover":{"state":"absent"},"lyrics":{"state":"absent"}}',
-					1,now(),?,?,? FROM fixture_probe`, a.position, epoch, generation, path, ownership, provider.ID, a.key.EditionID, a.key.ProviderTrackID)
-			digest := sha256.Sum256([]byte(path))
-			exec(`INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)
-				VALUES (?,?,?,?,?,'file',?);
-				INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`,
-				claim, epoch, digest[:], path, path, a.position, claim, a.position, generation)
+					1,now(),?,?,? FROM fixture_probe`, m.position, epoch, generation, path, ownership, provider.ID, m.key.EditionID, m.key.ProviderTrackID)
+				digest := sha256.Sum256([]byte(path))
+				exec(`INSERT INTO publication_namespace_claim(id,epoch,key_digest,canonical_key,relative_path,node_kind,owner_position_id)
+					VALUES (?,?,?,?,?,'file',?);
+					INSERT INTO publication_namespace_reservation(namespace_claim_id,position_id,generation) VALUES (?,?,?)`,
+					claim, epoch, digest[:], path, path, m.position, claim, m.position, generation)
+				return generation
+			}
+			const path = "Song.flac"
+			file := filepath.Join(root, path)
+			generation := install(a, path)
 			testpostgres.SeedCatalogRevisions(t, db)
 			repo := persistence.NewLibraryRepository(db)
 			repo.SetCatalogMatchPlanner(service.PlanMetadataSourcePath)
@@ -360,7 +373,7 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			}
 			reject := func(c persistence.RecordingIdentityConfirmation, want error) {
 				t.Helper()
-				if _, err := repo.ConfirmRecordingIdentity(ctx, c, repo); !errors.Is(err, want) {
+				if _, err := repo.ConfirmRecordingIdentity(ctx, c, repo); !errors.Is(err, want) || errors.Is(err, persistence.ErrCatalogPriorityBusy) {
 					t.Fatalf("confirmation: got %v, want %v", err, want)
 				}
 				unknown(c.ReleaseID, c.RequestID)
@@ -465,6 +478,8 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 					(SELECT jsonb_agg(r ORDER BY r.id) FROM local_recording r),
 					(SELECT jsonb_agg(a ORDER BY a.provider_artist_id) FROM provider_local_artist a),
 					(SELECT jsonb_agg(a ORDER BY a.release_id,a.position) FROM release_artist a),
+					(SELECT jsonb_agg(a ORDER BY a.track_id,a.position) FROM track_artist a),
+					(SELECT jsonb_agg(a ORDER BY a.recording_id,a.position) FROM recording_artist a),
 					(SELECT jsonb_agg(r ORDER BY r.id) FROM local_release r),
 					(SELECT jsonb_agg(t ORDER BY t.id) FROM local_track t),
 					(SELECT jsonb_agg(p ORDER BY p.id) FROM release_track p),
@@ -506,7 +521,11 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 				source.ID, target.String()).Scan(ctx, &key); err != nil || key != target.String() {
 				t.Fatalf("concurrent card update: %s %v", key, err)
 			}
-			reject(cmd, persistence.ErrRecordingIdentityStale)
+			if _, err := repo.ConfirmRecordingIdentity(ctx, cmd, repo); !errors.Is(err, persistence.ErrCatalogPriorityBusy) ||
+				errors.Is(err, persistence.ErrRecordingIdentityStale) || errors.Is(err, persistence.ErrRecordingIdentityBlocked) || state() != before {
+				t.Fatalf("busy target card changed recording: %v", err)
+			}
+			unknown(a.release, cmd.RequestID)
 			if err := writer.Rollback(); err != nil {
 				t.Fatal(err)
 			}
@@ -573,8 +592,15 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 					if r.err != nil || r.receipt != want {
 						t.Errorf("confirmation or replay for %s: %+v, %v", r.id, r.receipt, r.err)
 					}
-				} else if !errors.Is(r.err, persistence.ErrRecordingIdentityStale) &&
-					!errors.Is(r.err, persistence.ErrRecordingIdentityBlocked) {
+					continue
+				}
+				if errors.Is(r.err, persistence.ErrCatalogPriorityBusy) {
+					if errors.Is(r.err, persistence.ErrRecordingIdentityStale) || errors.Is(r.err, persistence.ErrRecordingIdentityBlocked) {
+						t.Fatalf("ambiguous busy result: %v", r.err)
+					}
+					r.receipt, r.err = repo.ConfirmRecordingIdentity(ctx, rival, repo)
+				}
+				if !errors.Is(r.err, persistence.ErrRecordingIdentityStale) && !errors.Is(r.err, persistence.ErrRecordingIdentityBlocked) {
 					t.Errorf("competing request %s: %+v, %v", r.id, r.receipt, r.err)
 				}
 			}
@@ -603,8 +629,24 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			restore := preview(back, &b)
 			returned := want
 			returned.RecordingIdentityIntent, returned.RequestID = back, restore.RequestID
-			if r, err := repo.ConfirmRecordingIdentity(ctx, restore, repo); err != nil || r != returned {
-				t.Fatalf("explicit return: %+v, %v", r, err)
+			var probe persistence.ConfirmCreditProbe
+			moving := persistence.NewLibraryRepository(db.WithQueryHook(&probe))
+			moving.SetCatalogMatchPlanner(service.PlanMetadataSourcePath)
+			var restored persistence.RecordingIdentityReceipt
+			err = probe.Check(t, db, a.release, a.track, local, func(ctx context.Context) error {
+				var err error
+				restored, err = moving.ConfirmRecordingIdentity(ctx, restore, moving)
+				if errors.Is(err, persistence.ErrCatalogPriorityBusy) {
+					unknown(a.release, restore.RequestID)
+					owner(targetProvider, local)
+				}
+				return err
+			})
+			if err != nil || restored != returned || state() != before {
+				t.Fatalf("explicit return: %+v, %v", restored, err)
+			}
+			if replay, err := repo.ConfirmRecordingIdentity(ctx, restore, repo); err != nil || replay != returned {
+				t.Fatalf("return replay: %+v, %v", replay, err)
 			}
 			exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, uuid.NewString())
 			recoverReceipt()
@@ -627,6 +669,187 @@ func TestManualEntityRematchPostgreSQL(t *testing.T) {
 			}
 			if data, err := os.ReadFile(file); err != nil || !slices.Equal(data, content) || state() != before {
 				t.Fatalf("return or replay changed library state or installed file: %v", err)
+			}
+
+			// Restore the common source after the replay test. Give each album
+			// direct cards so no command needs to fence a missing card.
+			exec(`UPDATE app_setting SET setting_value=? WHERE setting_name='musicbrainz_config_identity'`, source.ConfigurationIdentity)
+			recordingCard := func(id uuid.UUID) uuid.UUID {
+				t.Helper()
+				return apply("recording", id, json.RawMessage(fmt.Sprintf(
+					`{"id":%q,"title":"Song","artist-credit":%s,"releases":[]}`, id, credit))).Recordings[0].ID
+			}
+			type decision struct {
+				name                   string
+				album                  member
+				edition                persistence.RecordingIdentityKey
+				owner, target, request uuid.UUID
+				token                  string
+				hook                   persistence.ConfirmCreditProbe
+				confirm                func(context.Context) error
+				effect                 *bun.RawQuery
+			}
+			prepare := func(name string) *decision {
+				t.Helper()
+				current, owner := uuid.New(), uuid.New()
+				entity := recordingCard(current)
+				title := "Song " + current.String()
+				m := album(current, owner, title)
+				bind(m)
+				d := &decision{name: name, album: m, owner: owner, request: uuid.New()}
+				switch name {
+				case "metadata_source":
+					d.effect = db.NewRaw(`SELECT EXISTS (SELECT FROM metadata_edition WHERE release_id=? AND position_id=?
+						AND provider_release_id=? AND pinned)`, m.release, m.position, m.key.EditionID)
+				case "catalog_match":
+					// Move both live edges while CURRENT retains its admitted edition.
+					d.edition = makeRelease(current, title)
+					d.effect = db.NewRaw(`SELECT EXISTS (SELECT FROM provider_local_release r JOIN provider_local_track t
+						ON t.binding_release_id=r.provider_release_id WHERE r.local_release_id=? AND r.provider_release_id=?
+						AND t.local_track_id=? AND t.provider_track_id=? AND r.method='manual' AND t.method='manual')`,
+						m.release, d.edition.EditionID, m.track, d.edition.ProviderTrackID)
+				case "recording_identity":
+					exec(testpostgres.ManualBindingSQL("recording", 1), provider.ID, entity, owner)
+					d.target = uuid.New()
+					d.effect = db.NewRaw(`SELECT EXISTS (SELECT FROM provider_local_recording WHERE local_recording_id=?
+						AND provider_recording_id=? AND method='manual')`, owner, recordingCard(d.target))
+				}
+				install(m, title+".flac")
+				return d
+			}
+			firstPin := true
+			review := func(d *decision) {
+				t.Helper()
+				m := d.album
+				hooked := db.WithQueryHook(&d.hook)
+				library := persistence.NewLibraryRepository(hooked)
+				library.SetCatalogMatchPlanner(service.PlanMetadataSourcePath)
+				switch d.name {
+				case "metadata_source":
+					setup := persistence.NewSetupManagerRepository(hooked)
+					setup.SetMetadataSourcePlanner(service.PlanMetadataSourcePath)
+					pin := persistence.MetadataSourceIntent{
+						ReleaseID: m.release, PositionID: m.position, ProviderReleaseID: m.key.EditionID,
+					}
+					if firstPin {
+						// Even a same-edition pin corrects the installed title. Establish
+						// the lyrics prerequisite before isolating the concurrency probe.
+						pending, err := setup.PreviewMetadataSource(ctx, pin)
+						if err != nil || len(pending.Blockers) != 0 || len(pending.FileDiff) != 1 ||
+							pending.FileDiff[0].Empty || pending.FileDiff[0].Lyrics.Effect != "pending" {
+							t.Fatalf("expected lyrics preparation before confirmation: %+v, %v", pending, err)
+						}
+						t.Logf("before overlap: lyrics=%+v", pending.FileDiff[0].Lyrics)
+						exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES (?,'false')
+							ON CONFLICT (setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, settings.LRCLIBEnabledKey)
+						firstPin = false
+					}
+					v, err := setup.PreviewMetadataSource(ctx, pin)
+					if err != nil || len(v.Token) != 64 || len(v.Blockers) != 0 || v.Selection.Before.Pinned || !v.Selection.After.Pinned {
+						t.Fatalf("independent pin preview: %+v, %v", v, err)
+					}
+					if len(v.FileDiff) != 1 || v.FileDiff[0].Empty || v.FileDiff[0].Lyrics.State != "disabled" ||
+						v.FileDiff[0].Lyrics.Effect != "none" {
+						t.Fatalf("expected a confirmable CURRENT change: %+v", v.FileDiff)
+					}
+					d.token = v.Token
+					d.confirm = func(ctx context.Context) error {
+						_, err := setup.ConfirmMetadataSource(ctx, d.request, v.Intent, v.Token, true)
+						return err
+					}
+				case "catalog_match":
+					match := service.NewLibraryReleaseRematch(library, nil, nil)
+					i := persistence.CatalogMatchIntent{
+						ReleaseID: m.release, Provider: provider.Code, EditionID: d.edition.EditionID,
+						Pairs: []persistence.CatalogMatchPair{{PositionID: m.position, ProviderTrackID: d.edition.ProviderTrackID, Explicit: true}},
+					}
+					v, err := match.PreviewCatalogMatch(ctx, i)
+					if err != nil || len(v.Token) != 64 || len(v.Blockers) != 0 || v.BeforeEdition == nil ||
+						*v.BeforeEdition != m.key.EditionID || !v.NeedsApproval {
+						t.Fatalf("independent match preview: %+v, %v", v, err)
+					}
+					d.token = v.Token
+					d.confirm = func(ctx context.Context) error {
+						_, err := match.ConfirmCatalogMatch(ctx, persistence.CatalogMatchConfirmation{
+							CatalogMatchIntent: i, RequestID: d.request, Token: v.Token, AcceptManual: true,
+						})
+						return err
+					}
+				case "recording_identity":
+					i := persistence.RecordingIdentityIntent{
+						ReleaseID: m.release, RecordingID: d.owner, Provider: provider.Code, CurrentID: m.recording, TargetID: d.target,
+					}
+					v, err := library.PreviewRecordingIdentity(ctx, i, library)
+					if err != nil || len(v.Token) != 64 || !v.Complete || len(v.Blockers) != 0 ||
+						v.AffectedPositions != 1 || v.AffectedReleases != 1 {
+						t.Fatalf("independent recording preview: %+v, %v", v, err)
+					}
+					d.token = v.Token
+					d.confirm = func(ctx context.Context) error {
+						_, err := library.ConfirmRecordingIdentity(ctx, persistence.RecordingIdentityConfirmation{
+							RecordingIdentityIntent: i, RequestID: d.request, Token: v.Token, AcceptManual: true,
+						}, library)
+						return err
+					}
+				}
+			}
+			// Each confirm locks its local_release FOR UPDATE. Observe the actual
+			// PostgreSQL sessions holding those relation locks from a third connection.
+			holders := func(ctx context.Context) []int {
+				t.Helper()
+				var pids []int
+				if err := db.NewRaw(`SELECT DISTINCT pid FROM pg_locks WHERE locktype='relation' AND granted
+					AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+					AND relation='local_release'::regclass AND mode='RowShareLock'`).Scan(ctx, &pids); err != nil {
+					t.Fatal(err)
+				}
+				return pids
+			}
+			visible := func(ctx context.Context, d *decision, want bool) {
+				t.Helper()
+				var receipt, effect bool
+				err := db.NewRaw(`SELECT EXISTS (SELECT FROM ? WHERE request_id=? AND release_id=? AND token=?), (?)`,
+					bun.Ident(d.name+"_receipt"), d.request, d.album.release, d.token, d.effect).Scan(ctx, &receipt, &effect)
+				if err != nil || receipt != want || effect != want {
+					t.Fatalf("%s %s: receipt=%t effect=%t want=%t: %v", d.name, d.request, receipt, effect, want, err)
+				}
+			}
+			overlap := func(first, second *decision) {
+				t.Helper()
+				testpostgres.SeedCatalogRevisions(t, db)
+				review(first)
+				review(second)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				visible(ctx, first, false)
+				visible(ctx, second, false)
+				first.hook.AtReceipt = func() {
+					before := holders(ctx)
+					second.hook.AtReceipt = func() {
+						both := holders(ctx)
+						if len(before) != 1 || len(both) != 2 || !slices.Contains(both, before[0]) {
+							t.Fatalf("%s + %s: album lock PIDs %v -> %v", first.name, second.name, before, both)
+						}
+						t.Logf("%s + %s: simultaneous album lock PIDs %v -> %v", first.name, second.name, before, both)
+					}
+					if err := second.confirm(ctx); err != nil || second.hook.AtReceipt != nil {
+						t.Fatalf("%s held, %s did not commit a new receipt: %v", first.name, second.name, err)
+					}
+					visible(ctx, first, false)
+					visible(ctx, second, true)
+				}
+				if err := first.confirm(ctx); err != nil || first.hook.AtReceipt != nil {
+					t.Fatalf("%s around %s did not commit a new receipt: %v", first.name, second.name, err)
+				}
+				visible(ctx, first, true)
+				visible(ctx, second, true)
+				t.Logf("%s + %s: both receipts and effects committed", first.name, second.name)
+			}
+			commands := []string{"metadata_source", "catalog_match", "recording_identity"}
+			for i, first := range commands {
+				for _, second := range commands[i:] {
+					overlap(prepare(first), prepare(second))
+				}
 			}
 		})
 	}

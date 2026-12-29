@@ -136,6 +136,14 @@ export function applicableCatalogs(codes: readonly string[], query: string) {
   );
 }
 
+export function musicBrainzSlots(
+  limit: number,
+  offset: number,
+  localCount: number,
+) {
+  return Math.max(0, limit - Math.max(0, localCount - offset));
+}
+
 export function catalogName(code: string) {
   return editionCatalogs.find((catalog) => catalog.code === code)?.name ?? code;
 }

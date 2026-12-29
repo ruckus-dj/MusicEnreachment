@@ -150,6 +150,14 @@ func TestLibraryReleaseRematchLookupInputs(t *testing.T) {
 	token := strings.Repeat("a", 64)
 	confirm := draft + `,"token":"` + token + `","request_id":` + id + `,"accept_manual":false}`
 	refresh := `{"request_id":` + id + `,"lookup_operation_id":` + id + `,"refresh_token":"` + token + `"}`
+	if busy, ok := catalogMatchConfirmError(persistence.ErrCatalogPriorityBusy).(*huma.ErrorModel); !ok ||
+		busy.Status != http.StatusServiceUnavailable || busy.Detail != "catalog_match_confirm_busy" {
+		t.Fatalf("confirm contention: %+v", busy)
+	}
+	if unavailable, ok := catalogMatchError(persistence.ErrCatalogPriorityBusy).(*huma.ErrorModel); !ok ||
+		unavailable.Status != http.StatusServiceUnavailable || unavailable.Detail != "catalog_match_unavailable" {
+		t.Fatalf("non-confirm availability: %+v", unavailable)
+	}
 	if busy, ok := catalogMatchError(persistence.ErrCatalogMatchBusy).(*huma.ErrorModel); !ok ||
 		busy.Status != http.StatusConflict || busy.Detail != "catalog_match_busy" {
 		t.Fatalf("refresh contention: %+v", busy)

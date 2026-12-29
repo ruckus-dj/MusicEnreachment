@@ -73,6 +73,7 @@ type State = {
   result?: MetadataSourceConfirmation;
   installed?: MetadataSourceCommand;
   rejected?: boolean;
+  confirmationBusy?: boolean;
 };
 
 const digest = /^[0-9a-f]{64}$/;
@@ -86,7 +87,11 @@ const inMemory = new Map<string, Pending[]>();
 
 // A confirm can outlive its screen. Only notify on proven success or refusal.
 const outcomeListeners = new Set<
-  (request: Pending, result?: MetadataSourceConfirmation) => void
+  (
+    request: Pending,
+    result?: MetadataSourceConfirmation,
+    busy?: boolean,
+  ) => void
 >();
 
 function pendingKey(release: string) {
@@ -335,7 +340,11 @@ export function useMetadataSource(
       await client.cancelQueries(filters);
       await client.invalidateQueries(filters);
     }
-    function onOutcome(request: Pending, result?: MetadataSourceConfirmation) {
+    function onOutcome(
+      request: Pending,
+      result?: MetadataSourceConfirmation,
+      confirmationBusy?: boolean,
+    ) {
       if (request.release_id !== releaseId) return;
       const current = active.current;
       const requests = current === initial ? recovering : current.pending;
@@ -366,7 +375,7 @@ export function useMetadataSource(
         update({ feedback: "saved", result: saved, installed });
         changed.current("saved");
       } else {
-        update({ rejected: true });
+        update({ rejected: true, confirmationBusy });
         changed.current("rejected");
       }
     }
@@ -520,6 +529,7 @@ export function useMetadataSource(
     if (
       busy ||
       active.current !== state ||
+      state.confirmationBusy ||
       draft.stale ||
       draft.changedTarget ||
       confirmationBlocked(plan) ||
@@ -537,6 +547,7 @@ export function useMetadataSource(
     changed.current("pending");
     remember(request);
     let result: MetadataSourceConfirmation | undefined;
+    let confirmationBusy = false;
     let conflict = false;
     let rejected = false;
     try {
@@ -547,11 +558,13 @@ export function useMetadataSource(
         allow_full_projection: plan.requires_full_projection && accepted,
       });
       conflict = response.status === 409;
+      confirmationBusy =
+        response.status === 503 &&
+        response.data?.detail === "metadata source is busy";
       rejected =
         conflict ||
-        [400, 404, 422].includes(response.status) ||
-        (response.status === 503 &&
-          response.data?.detail === "metadata source is busy");
+        confirmationBusy ||
+        [400, 404, 422].includes(response.status);
       if (response.status === 200 && confirmed(response.data, request))
         result = response.data;
     } catch {
@@ -565,7 +578,8 @@ export function useMetadataSource(
     }
     if (rejected) remember(request, true);
     if (result || rejected)
-      for (const notify of outcomeListeners) notify(request, result);
+      for (const notify of outcomeListeners)
+        notify(request, result, confirmationBusy);
     if (active.current !== saving) return;
     if (!result && !rejected) {
       update({ pending: [request], missing, onSaved: draft.onSaved });
@@ -577,8 +591,9 @@ export function useMetadataSource(
         ? { feedback: "saved", result, installed: command }
         : {
             rejected: true,
+            confirmationBusy,
             feedback: conflict ? "conflict" : undefined,
-            draft: { ...draft, stale: true, accepted: false },
+            draft: { ...draft, stale: !confirmationBusy, accepted: false },
           },
     );
     // The receipt is historical. Read the actual selection and review independently.
@@ -685,12 +700,16 @@ export function useMetadataSource(
             queued: result.queued,
           }
         : state.rejected
-          ? { status: "rejected" }
+          ? {
+              status: "rejected",
+              reason: state.confirmationBusy ? "busy" : undefined,
+            }
           : undefined,
     preview:
       !state.closed && draft
         ? {
             ...describe(source, draft),
+            confirmationBusy: state.confirmationBusy,
             close: () => {
               if (!busy && active.current === state)
                 update({
@@ -724,7 +743,12 @@ export function useMetadataSource(
               ? {
                   accepted: draft.accepted,
                   change: (accepted) => {
-                    if (!busy && !draft.stale && active.current === state)
+                    if (
+                      !busy &&
+                      !state.confirmationBusy &&
+                      !draft.stale &&
+                      active.current === state
+                    )
                       update({ ...state, draft: { ...draft, accepted } });
                   },
                 }

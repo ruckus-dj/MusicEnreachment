@@ -1,12 +1,15 @@
 package persistence
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
@@ -14,6 +17,18 @@ import (
 )
 
 func TestMetadataSourceTokenTracksDecisionInputs(t *testing.T) {
+	// A wrapped lock failure proves rollback, not a change to the preview.
+	for _, code := range []string{"55P03", "40001", "40P01"} {
+		err := errors.Join(ErrPublicationAdmissionConflict, &pgconn.PgError{Code: code})
+		if !catalogConfirmationBusy(err) {
+			t.Errorf("missed confirmation contention %s", code)
+		}
+	}
+	if !catalogConfirmationBusy(ErrMatchingLocalCatalogLocked) || catalogConfirmationBusy(ErrPublicationAdmissionConflict) ||
+		catalogConfirmationBusy(context.DeadlineExceeded) || catalogConfirmationBusy(&pgconn.PgError{Code: "08006"}) {
+		t.Fatal("confirmation contention confused with stale input or an uncertain outcome")
+	}
+
 	release, edition, recording, providerTrack := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	album := metadataEditionSnapshot{MetadataEditionSettings: MetadataEditionSettings{
 		Editions: []BoundMetadataEdition{{Code: "local", ProviderReleaseID: edition}},

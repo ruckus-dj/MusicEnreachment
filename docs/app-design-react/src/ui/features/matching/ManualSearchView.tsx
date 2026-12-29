@@ -308,10 +308,16 @@ export function ManualSearchView({
 					</p>
 				),
 			)}
+			{safeOffset > 0 && (!results || results.count <= safeOffset) && (
+				<Button onPress={onPrevious} isDisabled={disabled || pending}>
+					{message("previous")}
+				</Button>
+			)}
 			{results ? (
 				<>
 					{results.items.length === 0 ? (
 						!pending &&
+						safeOffset === 0 &&
 						!errors.length &&
 						results.count === 0 && (
 							<p role="status" className="m-0 text-sm text-[var(--muted)]">
@@ -376,7 +382,7 @@ export function ManualSearchView({
 									count: results.count,
 								})}
 							</span>
-							{!compact || results.count > pageLimit ? (
+							{!compact || safeOffset > 0 || results.count > pageLimit ? (
 								<>
 									<Button
 										onPress={onPrevious}

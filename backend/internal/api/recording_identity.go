@@ -141,7 +141,7 @@ func registerRecordingIdentity(api huma.API, rematch *service.LibraryReleaseRema
 			RequestID: body.RequestID, AcceptManual: body.AcceptManual,
 		})
 		if err != nil {
-			return nil, recordingIdentityError(err)
+			return nil, recordingIdentityConfirmError(err)
 		}
 		return &receiptOutput{Body: result}, nil
 	})
@@ -159,6 +159,13 @@ func registerRecordingIdentity(api huma.API, rematch *service.LibraryReleaseRema
 		}
 		return &receiptOutput{Body: result}, nil
 	})
+}
+
+func recordingIdentityConfirmError(err error) error {
+	if errors.Is(err, persistence.ErrCatalogPriorityBusy) {
+		return huma.Error503ServiceUnavailable("recording_identity_confirm_busy")
+	}
+	return recordingIdentityError(err)
 }
 
 func recordingIdentityError(err error) error {

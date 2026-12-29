@@ -85,11 +85,13 @@ func (repository *LibraryRepository) ConfirmCatalogMatch(ctx context.Context, co
 			VALUES (?,?,?,?,?,?)`, result.RequestID, result.ReleaseID, result.Token, digest, result.Changed, result.NewManual)
 		return err
 	})
+	if catalogConfirmationBusy(err) {
+		return CatalogMatchReceipt{}, ErrCatalogPriorityBusy
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrPublicationAdmissionConflict) ||
 			errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || errors.Is(err, errMusicBrainzMergeStale) ||
-			errors.Is(err, ErrLibraryReleaseRematchConflict) || errors.Is(err, ErrMatchingLocalCatalogLocked) ||
-			deliverydiagnostic.IsContentionSQLState(deliverydiagnostic.SQLStateOf(err)) ||
+			errors.Is(err, ErrLibraryReleaseRematchConflict) ||
 			deliverydiagnostic.SQLStateOf(err) == "23505" || deliverydiagnostic.SQLStateOf(err) == "23503" {
 			return CatalogMatchReceipt{}, errors.Join(ErrCatalogMatchStale, err)
 		}
@@ -170,7 +172,7 @@ func lockCatalogMatchPublications(ctx context.Context, tx bun.Tx, ids []uuid.UUI
 }
 
 // Callers supply fixed table names in lock order. Confirm maps contention
-// to stale, while response writers retry the rolled-back transaction.
+// to busy, while response writers retry the rolled-back transaction.
 func lockCatalogMatchWrites(ctx context.Context, tx bun.Tx, tables []string) error {
 	_, err := tx.ExecContext(ctx, "LOCK TABLE "+strings.Join(tables, ",")+" IN ROW EXCLUSIVE MODE NOWAIT")
 	return err

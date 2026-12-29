@@ -238,6 +238,15 @@ export async function saveIdentity(
     if (response.status === 200 && matches(response.data, expected))
       return saved(client, request);
     if (
+      response.status === 503 &&
+      response.data?.detail === "recording_identity_confirm_busy"
+    )
+      return publish({
+        request,
+        busy: false,
+        receipt: { status: "rejected", reason: "busy" },
+      });
+    if (
       [400, 404, 409, 422].includes(response.status) ||
       (response.status === 503 &&
         response.data?.detail === "recording_identity_unavailable")

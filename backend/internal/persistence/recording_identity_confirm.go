@@ -100,12 +100,15 @@ func (repository *LibraryRepository) ConfirmRecordingIdentity(ctx context.Contex
 		}
 		return nil
 	})
+	if catalogConfirmationBusy(err) {
+		return RecordingIdentityReceipt{}, ErrCatalogPriorityBusy
+	}
 	if err != nil {
 		state := deliverydiagnostic.SQLStateOf(err)
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrPublicationAdmissionConflict) ||
-			errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || errors.Is(err, ErrMatchingLocalCatalogLocked) ||
+			errors.Is(err, ErrMatchingCanonicalGraphUnavailable) ||
 			errors.Is(musicBrainzMergeLockError(err), errMusicBrainzMergeStale) ||
-			deliverydiagnostic.IsContentionSQLState(state) || state == "23505" || state == "23503" {
+			state == "23505" || state == "23503" {
 			err = errors.Join(ErrRecordingIdentityStale, err)
 		}
 		return RecordingIdentityReceipt{}, err

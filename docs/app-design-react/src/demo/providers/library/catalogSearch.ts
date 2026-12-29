@@ -20,11 +20,11 @@ export type CatalogOperationReader = (id: string) => {
   stage?: string;
 };
 type Page = {
-  provider: Provider;
   offset: number;
   limit: number;
   total: number;
   items: {
+    provider: Provider;
     id: string;
     title: string;
     artist_credit?: string;
@@ -55,6 +55,7 @@ export type SearchState = {
     provider: Provider;
   };
   failed?: boolean;
+  retry?: CatalogRequest;
 };
 
 // Only known synthetic hits can resolve to an edition. A page is not a grant.
@@ -73,31 +74,73 @@ export function catalogSearch(
   lookupStage?: (candidate: string) => string | undefined,
 ): ReleaseRematchModel["search"] {
   const enabled = catalogs.filter(isCatalog);
-  if (!enabled.length) return;
-  const catalog = saved ? saved.catalog : enabled[0];
-  if (!isCatalog(catalog) || !enabled.includes(catalog)) return;
-  const provider: Provider = catalog === "Local" ? "local" : "musicbrainz";
+  const catalog =
+    saved && isCatalog(saved.catalog) && enabled.includes(saved.catalog)
+      ? saved.catalog
+      : "";
   const query = saved?.query ?? "";
-  const limit = saved?.limit ?? "2";
+  const limit = saved?.limit ?? "10";
   const base = { catalog, query, limit, version };
   const state: SearchState =
     saved?.version === version && saved.catalog === catalog ? saved : base;
   const { operation, page, searchId } = state;
-  const scope = editions.filter((item) => item.release.provider === catalog);
-  const external = (key: string) =>
+  const names = { local: "Local", musicbrainz: "MusicBrainz" } as const;
+  const available = (provider: Provider) =>
+    enabled.includes(names[provider]) &&
+    (!catalog || names[provider] === catalog);
+  const scope = (provider: Provider) =>
+    editions.filter((item) => item.release.provider === names[provider]);
+  const external = (provider: Provider, key: string) =>
     provider === "local"
       ? identityId("local/edition", key)
       : demoMusicBrainzEntityId("release", key);
-  const fail = () => change({ ...base, failed: true });
+  const fail = () =>
+    change({
+      ...base,
+      page,
+      searchId,
+      failed: true,
+      retry: operation?.request,
+    });
+
+  function windowFor(provider: Provider, offset: number, size: number) {
+    const releases = scope(provider).map((item) => item.release);
+    // Synthetic cards are in memory. A combined offset may start midway
+    // through a provider's own page.
+    const result = searchDemoMatchingEditions(
+      {
+        query: query.trim(),
+        catalog: names[provider],
+        limit: releases.length || 1,
+        offset: 0,
+      },
+      releases,
+      artists,
+      baseURL,
+      [],
+    );
+    const items: Page["items"] = [];
+    for (const hit of result.items.slice(offset, offset + size)) {
+      const id = external(provider, hit.id);
+      if (!id || items.some((item) => item.id === id)) return;
+      items.push({
+        provider,
+        id,
+        title: hit.title,
+        artist_credit: hit.artistCredit,
+        date: hit.date,
+        track_count: hit.trackCount,
+      });
+    }
+    return { total: result.count, offset, limit: size, items };
+  }
   function finish(
     request: CatalogRequest,
     operation_id?: string,
     stage?: string,
   ) {
-    if (
-      provider !== request.provider ||
-      (provider === "musicbrainz") !== !!operation_id
-    )
+    const { provider } = request;
+    if (!available(provider) || (provider === "musicbrainz") !== !!operation_id)
       return fail();
     if ("selected" in request) {
       const id =
@@ -108,10 +151,14 @@ export function catalogSearch(
         !id ||
         (request.search_operation_id &&
           (request.search_operation_id !== searchId ||
-            !page?.items.some((item) => item.id === id)))
+            !page?.items.some(
+              (item) => item.provider === provider && item.id === id,
+            )))
       )
         return fail();
-      const matches = scope.filter((item) => external(item.key) === id);
+      const matches = scope(provider).filter(
+        (item) => external(provider, item.key) === id,
+      );
       if (matches.length !== 1) return fail();
       const item = matches[0];
       const terminalStage = read ? stage : lookupStage?.(item.id);
@@ -128,47 +175,30 @@ export function catalogSearch(
       );
       return;
     }
-    const result = searchDemoMatchingEditions(
-      { ...request, catalog },
-      scope.map((item) => item.release),
-      artists,
-      baseURL,
-      [],
-    );
-    if (result.invalidLink) return fail();
-    const items: Page["items"] = [];
-    for (const hit of result.items) {
-      const id = external(hit.id);
-      if (!id || items.some((item) => item.id === id)) return fail();
-      items.push({
-        id,
-        title: hit.title,
-        artist_credit: hit.artistCredit,
-        date: hit.date,
-        track_count: hit.trackCount,
-      });
-    }
+    if (!page) return fail();
+    const remote = windowFor(provider, request.offset, request.limit);
+    if (!remote) return fail();
     change({
       ...base,
       searchId: operation_id,
       page: {
-        provider,
-        items,
-        total: result.count,
-        offset: result.offset,
-        limit: request.limit,
+        ...page,
+        total: page.total + remote.total,
+        items: [...page.items, ...remote.items].slice(0, page.limit),
       },
     });
   }
-  function submit(request: CatalogRequest) {
-    if (operation || !active()) return;
-    if (provider === "local") return finish(request);
+  function submit(request: CatalogRequest, prefix?: Page) {
+    if (!active() || !available(request.provider)) return;
+    if (request.provider === "local") return finish(request);
+    if (operation) return;
     const { operation_id } = start?.({ ...request }) ?? {
       operation_id: crypto.randomUUID(),
     };
     if (!operation_id || operation_id === searchId) return fail();
     change({
       ...base,
+      page: prefix,
       ...("selected" in request && request.search_operation_id
         ? { page, searchId }
         : {}),
@@ -179,12 +209,27 @@ export function catalogSearch(
     const value = query.trim();
     if (!value || !Number.isInteger(+limit) || +limit < 1 || +limit > 100)
       return;
-    if (provider === "musicbrainz" && musicBrainzKey(value, baseURL)) {
-      if (value.length > 2048) return fail();
-      return submit({ provider, selected: value });
+    if (!enabled.length) return;
+    if (musicBrainzKey(value, baseURL)) {
+      if (!available("musicbrainz") || value.length > 2048) return fail();
+      return submit({ provider: "musicbrainz", selected: value });
     }
-    if (value.length > 1024) return fail();
-    submit({ provider, query: value, limit: +limit, offset });
+    if (value.length > 1024 || /:\/\/|^\/\/|^https?:/i.test(value))
+      return fail();
+    const prefix = available("local")
+      ? windowFor("local", offset, +limit)
+      : { offset, limit: +limit, items: [], total: 0 };
+    if (!prefix) return fail();
+    if (!available("musicbrainz")) return change({ ...base, page: prefix });
+    submit(
+      {
+        provider: "musicbrainz",
+        query: value,
+        limit: Math.max(1, +limit - prefix.items.length),
+        offset: Math.max(0, offset - prefix.total),
+      },
+      prefix,
+    );
   }
   return {
     locale,
@@ -193,11 +238,16 @@ export function catalogSearch(
     query,
     limit,
     compact: true,
+    pending: !!operation,
     offset: page?.offset ?? 0,
     errors: state.failed
       ? [
           {
             id: "failed",
+            onRetry: () =>
+              state.retry
+                ? submit(state.retry, page)
+                : search(page?.offset ?? 0),
             message:
               locale === "ru"
                 ? "Не удалось получить издание. Проверьте запрос и каталог."
@@ -219,33 +269,36 @@ export function catalogSearch(
         change({ ...state, operation: { ...operation, state: status.state } });
       },
     },
-    results:
-      !operation && page
-        ? {
-            count: page.total,
-            items: page.items.map((hit) => ({
-              id: hit.id,
-              title: hit.title,
-              provider: catalog,
-              artistCredit: hit.artist_credit,
-              date: hit.date,
-              trackCount: hit.track_count,
-              formats: [],
-              labels: [],
-              mediaCount: 0,
-              disambiguation: [
-                scope.find((item) => external(item.key) === hit.id)?.release
-                  .catalog,
-                hit.id,
-              ]
-                .filter(Boolean)
-                .join(" · "),
-            })),
-          }
-        : undefined,
-    selectedItem: state.lookup && { id: state.lookup.id, provider: catalog },
+    results: page
+      ? {
+          count: page.total,
+          items: page.items.map((hit) => ({
+            id: hit.id,
+            title: hit.title,
+            provider: names[hit.provider],
+            artistCredit: hit.artist_credit,
+            date: hit.date,
+            trackCount: hit.track_count,
+            formats: [],
+            labels: [],
+            mediaCount: 0,
+            disambiguation: [
+              scope(hit.provider).find(
+                (item) => external(hit.provider, item.key) === hit.id,
+              )?.release.catalog,
+              hit.id,
+            ]
+              .filter(Boolean)
+              .join(" · "),
+          })),
+        }
+      : undefined,
+    selectedItem: state.lookup && {
+      id: state.lookup.id,
+      provider: names[state.lookup.provider],
+    },
     onCatalogChange(name) {
-      if (isCatalog(name) && enabled.includes(name))
+      if (!name || (isCatalog(name) && enabled.includes(name)))
         change({ ...base, catalog: name });
     },
     onLimitChange(value) {
@@ -263,16 +316,17 @@ export function catalogSearch(
         search(page.offset + page.limit);
     },
     onSelectItem(item) {
-      if (
-        item.provider !== catalog ||
-        !page?.items.some((hit) => hit.id === item.id)
-      )
-        return;
+      const provider = page?.items.find(
+        (hit) => names[hit.provider] === item.provider && hit.id === item.id,
+      )?.provider;
+      if (!provider) return;
       if (provider === "musicbrainz" && !searchId) return;
       submit({
         provider,
         selected: item.id,
-        ...(searchId ? { search_operation_id: searchId } : {}),
+        ...(provider === "musicbrainz" && searchId
+          ? { search_operation_id: searchId }
+          : {}),
       });
     },
   };

@@ -49,6 +49,9 @@ func (plan *recordingIdentityPlan) observe(ctx context.Context, tx bun.Tx) error
 		OldOwnerID: o.OldOwner, TargetOwnerID: o.TargetOwner,
 	}
 	layout, err := observeCatalogCompatibilityScope(ctx, tx, roots, true)
+	if catalogConfirmationBusy(err) {
+		return err
+	}
 	if errors.Is(err, errMusicBrainzMergeStale) {
 		plan.block("missing_snapshot")
 		return nil

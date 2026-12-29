@@ -244,6 +244,14 @@ func TestLibraryMusicBrainzRematchOpenAPIScopesTheSelection(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("receipt recovery: %d %s", rec.Code, rec.Body)
 	}
+	if busy, ok := recordingIdentityConfirmError(persistence.ErrCatalogPriorityBusy).(*huma.ErrorModel); !ok ||
+		busy.Status != http.StatusServiceUnavailable || busy.Detail != "recording_identity_confirm_busy" {
+		t.Fatalf("confirm contention: %+v", busy)
+	}
+	if unavailable, ok := recordingIdentityError(persistence.ErrCatalogPriorityBusy).(*huma.ErrorModel); !ok ||
+		unavailable.Status != http.StatusServiceUnavailable || unavailable.Detail != "recording_identity_unavailable" {
+		t.Fatalf("non-confirm availability: %+v", unavailable)
+	}
 	for cause, status := range map[error]int{
 		sql.ErrNoRows: 404, persistence.ErrRecordingIdentityInvalid: 400, persistence.ErrRecordingIdentityRequest: 409,
 		persistence.ErrRecordingIdentityStale: 409, persistence.ErrRecordingIdentityApproval: 409,

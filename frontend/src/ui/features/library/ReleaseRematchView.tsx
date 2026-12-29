@@ -83,6 +83,7 @@ export type ReleaseRematchModel = {
   } | null;
   editions?: { id: string; edition: EditionInfo }[];
   recording?: (recordingId: string) => EntityRematchModel | undefined;
+  directLookupDisabled?: boolean;
   search?: ManualSearchViewProps & {
     operation?: {
       operation_id: string;
@@ -460,24 +461,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                       ? "Найти другое издание или указать MBID / URL"
                       : "Find another edition or enter MBID / URL"}
                   </summary>
-                  <label>
-                    {ru ? "Каталог поиска" : "Search catalogue"}
-                    <select
-                      className={ui.input}
-                      value={model.search.catalog}
-                      onChange={(event) =>
-                        model.search?.onCatalogChange?.(event.target.value)
-                      }
-                    >
-                      {model.search.catalogs?.map((name) => (
-                        <option key={name}>{name}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <ManualSearchView
-                    {...model.search}
-                    onCatalogChange={undefined}
-                  />
+                  <ManualSearchView {...model.search} />
                   {model.search.operation && (
                     <AppButton
                       onPress={() => {
@@ -539,7 +523,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                     id={candidateId}
                     className="min-h-10 w-full rounded border border-[var(--line)] bg-[var(--surface)] px-3"
                     value={model.candidate}
-                    disabled={model.busy}
+                    disabled={model.busy || model.directLookupDisabled}
                     onChange={(event) =>
                       model.onCandidateChange(event.target.value)
                     }
@@ -551,6 +535,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                   isDisabled={
                     model.busy ||
                     (!!refresh && !refresh.refreshed && !refresh.retry) ||
+                    model.directLookupDisabled ||
                     !model.candidate.trim() ||
                     (!!model.editions && (!edition || !!model.error))
                   }
@@ -668,6 +653,10 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                 {model.error}
               </p>
             )}
+            {model.receipt?.status === "rejected" &&
+              model.receipt.reason === "busy" && (
+                <CommandReceipt receipt={model.receipt} locale={model.locale} />
+              )}
             {model.stale && !refresh && (
               <p role="alert">
                 {ru

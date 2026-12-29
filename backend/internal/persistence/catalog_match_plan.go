@@ -77,6 +77,8 @@ func (plan *catalogMatchPlan) read(ctx context.Context, tx bun.Tx, intent Catalo
 	snapshot, version, err := plan.projection(ctx, tx, source, locked)
 	var scores []CatalogMatchScore
 	switch {
+	case catalogConfirmationBusy(err):
+		return err
 	case errors.Is(err, ErrMatchingCanonicalGraphUnavailable), errors.Is(err, ErrMatchingRecordingCardsUnavailable):
 		plan.preview.block(uuid.Nil, "edition_unverified")
 	case err != nil:

@@ -139,7 +139,7 @@ func registerCatalogMatch(api huma.API, rematch *service.LibraryReleaseRematch) 
 			RequestID: body.RequestID, AcceptManual: body.AcceptManual,
 		})
 		if err != nil {
-			return nil, catalogMatchError(err)
+			return nil, catalogMatchConfirmError(err)
 		}
 		return &catalogMatchReceiptOutput{Body: result}, nil
 	})
@@ -153,6 +153,13 @@ func registerCatalogMatch(api huma.API, rematch *service.LibraryReleaseRematch) 
 		}
 		return &catalogMatchReceiptOutput{Body: result}, nil
 	})
+}
+
+func catalogMatchConfirmError(err error) error {
+	if errors.Is(err, persistence.ErrCatalogPriorityBusy) {
+		return huma.Error503ServiceUnavailable("catalog_match_confirm_busy")
+	}
+	return catalogMatchError(err)
 }
 
 func catalogMatchError(err error) error {
