@@ -623,8 +623,16 @@ func retryCurrentFallbackDelivery(ctx context.Context, tx bun.Tx, client RiverIn
 	op.BytesCompleted, op.BytesTotal = 0, nil
 	now := time.Now().UTC()
 	if route.Phase == MatchingAcquisitionCurrentFallbackCalculation {
-		return enqueueCurrentArtistDelivery(ctx, tx, client, op, CurrentFallbackCalculationJobArgs{OperationID: op.ID}, nil,
-			"queued", MatchingAcquisitionCurrentFallbackCalculation, now)
+		// An explicit retry must revalidate readiness before admitting a scorer.
+		var selection currentFallbackSelection
+		if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
+			return err
+		}
+		if err := appendCurrentFallbackPhase(ctx, tx, op.ID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil); err != nil {
+			return err
+		}
+		return enqueueCurrentArtistDelivery(ctx, tx, client, op, MatchingEvaluationWakeArgs{OperationID: op.ID}, nil,
+			"waiting_provider", "waiting_provider", now)
 	}
 	// Failed prerequisites are immutable history in this run. A retry from
 	// acquisition requests a fresh logical run rather than reusing a failure.

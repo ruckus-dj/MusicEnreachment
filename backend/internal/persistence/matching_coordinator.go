@@ -154,11 +154,17 @@ func (repository *SetupManagerRepository) RetryMatchingEvaluationOperationAndEnq
 			return nil
 		}
 		var identity string
-		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil || identity != run.Identity {
+		if err := tx.NewRaw(`SELECT setting_value FROM app_setting WHERE setting_name='musicbrainz_config_identity'`).Scan(ctx, &identity); err != nil {
+			return fmt.Errorf("retry matching evaluation: read provider configuration: %w", err)
+		}
+		if identity != run.Identity {
 			return fmt.Errorf("retry matching evaluation: provider configuration changed")
 		}
 		var sourceIdentity string
-		if err := tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, run.SourceID).Scan(ctx, &sourceIdentity); err != nil || sourceIdentity != run.Identity {
+		if err := tx.NewRaw(`SELECT configuration_identity FROM provider_source WHERE id=?`, run.SourceID).Scan(ctx, &sourceIdentity); err != nil {
+			return fmt.Errorf("retry matching evaluation: read provider source: %w", err)
+		}
+		if sourceIdentity != run.Identity {
 			return fmt.Errorf("retry matching evaluation: provider source changed")
 		}
 		var stale bool

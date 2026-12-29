@@ -11,6 +11,10 @@ import (
 )
 
 func readCurrentArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput) error {
+	return readArtistMaterializations(ctx, tx, input, nil)
+}
+
+func readArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, pass *fallbackMaterializationPass) error {
 	projection := &input.Projection
 	artistKeys := make(map[string]bool)
 	addArtists := func(raw json.RawMessage) {
@@ -77,16 +81,10 @@ func readCurrentArtistMaterializations(ctx context.Context, tx bun.Tx, input *Cu
 			input.RecordingIDs[recording.ProviderKey] = recording.ID
 		}
 	}
+	build := pass.forStage(materializationSource)
 	input.Materializations = make([]FrozenMaterialization, 0, len(projection.Releases))
-	for _, release := range projection.Releases {
-		assignments := make([]FrozenTrackAssignment, 0, len(release.Tracks))
-		for _, track := range release.Tracks {
-			assignments = append(assignments, FrozenTrackAssignment{
-				ProviderTrackID: track.ID, ProviderReleaseID: release.ID, ReleaseKey: release.ProviderKey,
-				RecordingKey: track.RecordingProviderKey, Medium: track.Medium, Position: track.Position,
-			})
-		}
-		materialization, err := acceptedProjectionToMaterialization(materializationSource, release.ProviderKey, assignments)
+	for i := range projection.Releases {
+		materialization, err := build(i)
 		if err != nil {
 			return fmt.Errorf("project current artist materialization: %w", err)
 		}

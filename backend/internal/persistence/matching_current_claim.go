@@ -107,6 +107,12 @@ func observeCurrentClaim(ctx context.Context, tx bun.Tx, id uuid.UUID, jobID int
 		(!stamp.Valid() || stamp.JobID != jobID || stamp.Attempt != attempt || o.attemptedAt == nil || !stamp.AttemptedAt.Equal(*o.attemptedAt)) {
 		return nil, nil
 	}
+	// River can reoffer a job after shutdown even with MaxAttempts=1.
+	// Leave an interrupted calculation registered for terminal recovery.
+	// Only a dispatcher wake can be claimed again.
+	if o.previousClaim != nil && kind != (MatchingEvaluationWakeArgs{}).Kind() {
+		return nil, nil
+	}
 	// A repeated attempt number is a new execution only if both start
 	// times are known and the registered claim belongs to the old one.
 	if o.activeAttempt != nil && (*o.activeAttempt > attempt || *o.activeAttempt == attempt &&

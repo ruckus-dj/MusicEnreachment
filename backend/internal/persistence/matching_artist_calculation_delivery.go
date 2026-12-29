@@ -32,7 +32,7 @@ type CurrentArtistCalculationJobArgs struct {
 func (CurrentArtistCalculationJobArgs) Kind() string { return "matching_artist_calculation_v1" }
 
 func (CurrentArtistCalculationJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: MatchingLocalQueue}
+	return river.InsertOpts{Queue: MatchingLocalQueue, MaxAttempts: 1}
 }
 
 type currentArtistSelection struct {
@@ -346,17 +346,14 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 			return fmt.Errorf("dispatch current artist calculation: decode wait: %w", err)
 		}
 		if dispatch.Recovery {
-			// Don't reread inputs to settle exhausted work: the very same
-			// input read may have been what exhausted the worker's budget.
+			// Both deliveries share a phase. After River prunes the job,
+			// only waiting_provider identifies a dispatcher wake.
 			var next currentArtistTransition
-			if route.jobState == "discarded" || route.jobState == "cancelled" || wait.InterruptedWakeReused {
-				next = currentArtistTransition{
-					state:   "failed",
-					failure: "Matching was interrupted before completion. Retry to evaluate the current inputs.",
-				}
+			if route.run.State != "waiting_provider" || route.jobKind == (CurrentArtistCalculationJobArgs{}).Kind() ||
+				route.jobState == "discarded" || route.jobState == "cancelled" || wait.InterruptedWakeReused {
+				next = currentArtistTransition{state: "failed", failure: matchingInterrupted}
 			} else {
-				// Completed-but-unconsumed and missing jobs are ambiguous.
-				// Give at most one replacement dispatcher wake, never compute.
+				// Replace a lost dispatcher wake at most once per attempt.
 				wait.InterruptedWakeReused = true
 				next = currentArtistTransition{
 					state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},

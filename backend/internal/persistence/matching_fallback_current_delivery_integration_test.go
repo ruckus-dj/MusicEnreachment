@@ -972,6 +972,32 @@ func TestCurrentFallbackRegisteredWorkerExhaustsExactStages(t *testing.T) {
 			t.Fatalf("stage %d did not admit exactly the next query: %+v", index, state)
 		}
 	}
+	// Verify the actual River registration and terminal recovery, including
+	// the dispatcher boundary when the operator explicitly retries.
+	score := currentFallbackRunningJob(t, f)
+	if claim, err := f.repository.ClaimCurrentFallbackCalculationDelivery(ctx, f.runID, score, 1); err != nil || claim == nil {
+		t.Fatalf("claim calculation: %+v %v", claim, err)
+	}
+	var exhausted bool
+	if err := f.db.NewRaw(`UPDATE river_job SET state='discarded',finalized_at=now()
+		WHERE id=? RETURNING attempt=1 AND max_attempts=1`, score).Scan(ctx, &exhausted); err != nil || !exhausted {
+		t.Fatalf("first error must exhaust local calculation: %t %v", exhausted, err)
+	}
+	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, score); err != nil {
+		t.Fatal(err)
+	}
+	failed, err := f.repository.GetOperation(ctx, f.runID)
+	if err != nil || failed == nil || failed.State != "failed" || failed.RiverJobID == nil || *failed.RiverJobID != score {
+		t.Fatalf("failed calculation was rescheduled: %+v %v", failed, err)
+	}
+	if _, err := f.repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, f.runID, client,
+		persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil); err != nil {
+		t.Fatal(err)
+	}
+	wake := currentFallbackRunningJob(t, f)
+	if handled, changed, err := acquisition.ContinueCurrentFallbackWake(ctx, f.runID, wake, 1); err != nil || !handled || !changed {
+		t.Fatalf("explicit retry did not dispatch from saved facts: handled=%t changed=%t err=%v", handled, changed, err)
+	}
 	job := &river.Job[persistence.CurrentFallbackCalculationJobArgs]{
 		JobRow: &rivertype.JobRow{ID: currentFallbackRunningJob(t, f), Attempt: 1},
 		Args:   persistence.CurrentFallbackCalculationJobArgs{OperationID: f.runID},
@@ -979,7 +1005,13 @@ func TestCurrentFallbackRegisteredWorkerExhaustsExactStages(t *testing.T) {
 	if err := worker.Work(ctx, job); err != nil {
 		t.Fatal(err)
 	}
-	if state := readQuiescedMatchingGraph(t, f); state.Evaluations != 1 {
+	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if state := readQuiescedMatchingGraph(t, f); state.Evaluations != 1 || state.OperationState != "succeeded" {
 		t.Fatalf("exhausted fallback did not publish via shared owner: %+v", state)
 	}
 	var witnessText string
@@ -1224,6 +1256,9 @@ func TestCurrentFallbackRecoveryDistinguishesMissingAndTerminal(t *testing.T) {
 		t.Fatalf("dispatch changed=%t err=%v", changed, err)
 	}
 	score := currentFallbackRunningJob(t, f)
+	if delivery, err := f.repository.ClaimCurrentFallbackCalculationDelivery(ctx, f.runID, score, 1); err != nil || delivery == nil {
+		t.Fatalf("claim interrupted calculation: %+v %v", delivery, err)
+	}
 	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, score); err != nil {
 		t.Fatal(err)
 	}
@@ -1236,13 +1271,27 @@ func TestCurrentFallbackRecoveryDistinguishesMissingAndTerminal(t *testing.T) {
 		}
 	}
 	recoverJob(score)
+	interrupted, err := f.repository.GetOperation(ctx, f.runID)
+	if err != nil || interrupted == nil || interrupted.State != "failed" || interrupted.RiverJobID == nil || *interrupted.RiverJobID != score ||
+		interrupted.SafeError == nil || *interrupted.SafeError != "Matching was interrupted before completion. Retry to evaluate the current inputs." {
+		t.Fatalf("missing calculation did not settle as interrupted: %+v %v", interrupted, err)
+	}
+	retry, err := f.repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, f.runID, client,
+		persistence.MatchingEvaluationWakeArgs{OperationID: f.runID}, nil)
+	if err != nil || retry == nil || retry.Attempt != interrupted.Attempt+1 || retry.RiverJobID == nil || retry.Stage != "waiting_provider" {
+		t.Fatalf("explicit retry did not dispatch a wake: %+v %v", retry, err)
+	}
+	if _, err := f.db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *retry.RiverJobID); err != nil {
+		t.Fatal(err)
+	}
+	recoverJob(*retry.RiverJobID)
 	var replacement int64
 	if err := f.db.NewRaw(`SELECT d.river_job_id FROM matching_delivery d
 		JOIN matching_acquisition a ON a.run_id=d.run_id JOIN river_job j ON j.id=d.river_job_id
 		JOIN matching_run r ON r.id=d.run_id AND r.current_river_job_id=d.river_job_id
 		WHERE d.run_id=? AND d.consumed_at IS NULL AND a.current_phase=? AND r.state='waiting_provider'
 		AND j.kind='matching_evaluation_v1'`, f.runID, persistence.MatchingAcquisitionCurrentFallbackWait).Scan(ctx, &replacement); err != nil {
-		t.Fatalf("missing compute did not rewind to wait: %v", err)
+		t.Fatalf("missing dispatcher wake was not replaced: %v", err)
 	}
 	if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, replacement); err != nil {
 		t.Fatal(err)

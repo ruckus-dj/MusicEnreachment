@@ -109,6 +109,9 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	// another stage; a partial one leaves the same stage for direct lookups.
 	lastBrowse := -1
 	for errors.As(err, &missing) && observed.Revision == delivery.Revision && missing.StageIndex > lastBrowse {
+		if !time.Now().Before(delivery.Deadline) {
+			return finish()
+		}
 		releases := mbcatalog.RecordingBrowseReleases(missing.Layouts, missing.Unqueued)
 		if delivery.Claim.RecordingDeadline.IsZero() {
 			missing.Browse = len(releases) != 0
@@ -131,7 +134,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		}
 		observed, err = repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	}
-	if !time.Now().Before(delivery.Deadline) {
+	if finishFallbackAtDeadline(delivery.Deadline, err) {
 		return finish()
 	}
 	var changed bool
@@ -154,12 +157,23 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, children)
 	}
 	if err != nil {
-		if !time.Now().Before(delivery.Deadline) {
+		if finishFallbackAtDeadline(delivery.Deadline, err) {
 			return finish()
 		}
 		changed, err = acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, observed.Order, err)
 	}
 	return true, changed, err
+}
+
+// Only an acquisition outcome can trigger the final read. In particular,
+// crossing the cutoff during a failed database operation must not retry it.
+func finishFallbackAtDeadline(deadline time.Time, err error) bool {
+	if time.Now().Before(deadline) {
+		return false
+	}
+	var missing persistence.CurrentFallbackInputMissing
+	var failure persistence.CurrentFallbackProviderFailure
+	return err == nil || errors.As(err, &missing) || errors.As(err, &failure) && failure.RetryWindowExpired
 }
 
 func (acquisition *MatchingAcquisitionService) advanceCurrentFallbackSearch(ctx context.Context, repository currentFallbackRuntimeRepository,
@@ -192,18 +206,10 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if err != nil {
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
-	// A calculation already queued before direct wake advancement can
-	// still own a nonterminal stage.
 	if !start.Exhausted {
-		if !time.Now().Before(delivery.Deadline) {
-			return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order,
-				persistence.CurrentFallbackProviderFailure{RetryWindowExpired: true})
-		}
-		changed, err := acquisition.advanceCurrentFallbackSearch(ctx, repository, runID, *delivery, start)
-		if err != nil {
-			return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
-		}
-		return changed, nil
+		// Only the dispatcher can advance the search after an input change.
+		return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order,
+			persistence.ErrCurrentFallbackCalculationInputsChanged)
 	}
 	if publisher == nil {
 		return false, fmt.Errorf("current fallback terminal publisher is unavailable")

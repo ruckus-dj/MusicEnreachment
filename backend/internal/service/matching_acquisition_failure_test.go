@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -39,13 +40,27 @@ func TestMatchingAcquisitionFencesFailedProviderDependency(t *testing.T) {
 
 	for _, recording := range []bool{false, true} {
 		missing := persistence.CurrentFallbackProviderFailure{Recording: recording}
+		if finishFallbackAtDeadline(time.Time{}, missing) {
+			t.Fatal("late provider failure triggered another read")
+		}
 		if got := currentFallbackProviderFacts(missing).Reason; got != "provider_result_missing" {
 			t.Fatalf("missing fallback result (recording=%t): reason=%q", recording, got)
 		}
 		missing.RetryWindowExpired = true
+		if !finishFallbackAtDeadline(time.Time{}, missing) {
+			t.Fatal("expired acquisition did not request its final read")
+		}
 		if got := currentFallbackProviderFacts(missing).Reason; got != "retry_window_expired" {
 			t.Fatalf("expired fallback window (recording=%t): reason=%q", recording, got)
 		}
+	}
+	for _, cause := range []error{errors.New("read failed"), errors.New("dispatch failed"), context.Canceled} {
+		if finishFallbackAtDeadline(time.Time{}, cause) {
+			t.Fatalf("deadline masked %v", cause)
+		}
+	}
+	if !finishFallbackAtDeadline(time.Time{}, persistence.CurrentFallbackInputMissing{}) {
+		t.Fatal("missing card at cutoff bypassed final readiness check")
 	}
 }
 

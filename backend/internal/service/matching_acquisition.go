@@ -205,7 +205,8 @@ func (acquisition *MatchingAcquisitionService) browseMissingRecordings(ctx conte
 	bounded, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	_, err := fetch.browseRecordingCards(bounded, scope, releases, needed, recordingMissing)
-	if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
+	if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) &&
+		(err == nil || errors.Is(err, context.DeadlineExceeded)) {
 		return ErrMatchingAcquisitionRecordingCardsUnavailable
 	}
 	return err

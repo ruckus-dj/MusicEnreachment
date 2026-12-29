@@ -193,6 +193,11 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				}
 				return result
 			}
+			if tc.full {
+				// A scorer may start after the acquisition cutoff. It must use the
+				// current cards and still reject any subsequent change at commit.
+				exec(`UPDATE operation SET started_at=clock_timestamp()-interval '31 minutes' WHERE id=?`, f.runID)
+			}
 			start := readStart()
 			result := resultFor(start)
 			if tc.full {

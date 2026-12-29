@@ -39,7 +39,7 @@ type CurrentFallbackCalculationJobArgs struct {
 func (CurrentFallbackCalculationJobArgs) Kind() string { return "matching_fallback_calculation_v1" }
 
 func (CurrentFallbackCalculationJobArgs) InsertOpts() river.InsertOpts {
-	return river.InsertOpts{Queue: MatchingLocalQueue}
+	return river.InsertOpts{Queue: MatchingLocalQueue, MaxAttempts: 1}
 }
 
 func (repository *SetupManagerRepository) ClaimCurrentFallbackWake(ctx context.Context, runID uuid.UUID, jobID int64, riverAttempt int) (bool, *CurrentFallbackCalculationDelivery, error) {

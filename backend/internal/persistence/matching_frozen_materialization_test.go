@@ -3,7 +3,9 @@ package persistence
 import (
 	"encoding/json"
 	"errors"
+	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -74,6 +76,90 @@ func TestAcceptedProjectionToMaterializationUsesSelectedReleaseOnly(t *testing.T
 	if !reflect.DeepEqual(got, repeated) {
 		t.Fatal("repeated conversion was not stable")
 	}
+
+	t.Run("fallback stage reuse", func(t *testing.T) {
+		calls := 0
+		counted := func(s ProviderMatchingSnapshot, key string, assignments []FrozenTrackAssignment) (FrozenMaterialization, error) {
+			calls++
+			return acceptedProjectionToMaterialization(s, key, assignments)
+		}
+		pass := newFallbackMaterializationPass(counted)
+		first, err := pass.forStage(snapshot)(0)
+		if err != nil || !reflect.DeepEqual(first, got) {
+			t.Fatalf("first stage mismatch: %v", err)
+		}
+		mutate := func(m FrozenMaterialization) {
+			m.Release.Fields[0] = '!'
+			delete(m.Release.FieldSources, "date")
+			m.Release.Credits[0].ArtistNameSource.FetchOrder++
+			m.Tracks[0].TitleSource.FetchOrder++
+			m.Tracks[0].Credits[0].Name = "changed"
+		}
+		mutate(first)
+		narrow := snapshot
+		narrow.Releases = []catalogdb.MatchingRelease{selected}
+		narrow.Releases[0].Fields = slices.Clone(selected.Fields)
+		narrow.ProjectionEntities = slices.Clone(snapshot.ProjectionEntities)
+		for range 2 {
+			m, err := pass.forStage(narrow)(0)
+			if err != nil || calls != 1 || !reflect.DeepEqual(m, got) {
+				t.Fatalf("shared edition mismatch: calls=%d err=%v", calls, err)
+			}
+			mutate(m)
+		}
+		// Publication must start from a fresh pass even for identical inputs.
+		publish := newFallbackMaterializationPass(counted)
+		if m, err := publish.forStage(narrow)(0); err != nil || calls != 2 || !reflect.DeepEqual(m, got) {
+			t.Fatalf("publication did not rebuild: calls=%d err=%v", calls, err)
+		}
+		updated := narrow
+		updated.ProjectionEntities = slices.Clone(narrow.ProjectionEntities)
+		updated.ProjectionEntities[1].Name = "updated before publication"
+		fresh := newFallbackMaterializationPass(counted)
+		m, err := fresh.forStage(updated)(0)
+		if err != nil || calls != 3 || m.Release.Credits[0].ArtistName != updated.ProjectionEntities[1].Name {
+			t.Fatalf("fresh pass ignored artist update: calls=%d err=%v", calls, err)
+		}
+		for _, change := range []string{"revision", "configuration", "evidence", "recording", "artist", "missing", "ambiguous", "duplicate", "malformed"} {
+			t.Run(change, func(t *testing.T) {
+				s := narrow
+				s.Releases = slices.Clone(narrow.Releases)
+				s.ProjectionEntities = slices.Clone(narrow.ProjectionEntities)
+				switch change {
+				case "revision":
+					s.AcceptedProjectionRevision = "new"
+				case "configuration":
+					s.Source.ConfigurationIdentity = "new"
+				case "evidence":
+					s.Releases[0].FieldEvidence = maps.Clone(selected.FieldEvidence)
+					s.Releases[0].FieldEvidence["date"] = catalogdb.FieldEvidence{Authority: 2, FetchOrder: 11}
+				case "recording":
+					s.ProjectionEntities[0].Name = "different recording"
+				case "artist":
+					s.ProjectionEntities[1].Name = "different artist"
+				case "missing":
+					s.ProjectionEntities = s.ProjectionEntities[:1]
+				case "ambiguous":
+					duplicate := s.ProjectionEntities[1]
+					duplicate.ProviderKey = "ARTIST-A"
+					s.ProjectionEntities = append(s.ProjectionEntities, duplicate)
+				case "duplicate":
+					s.Releases = append(s.Releases, selected)
+				case "malformed":
+					s.ProjectionEntities[0].Fields = json.RawMessage(`{`)
+				}
+				want, wantErr := acceptedProjectionToMaterialization(s, selected.ProviderKey, []FrozenTrackAssignment{assignment})
+				before := calls
+				actual, actualErr := publish.forStage(s)(0)
+				if calls != before+1 || !reflect.DeepEqual(actual, want) || !reflect.DeepEqual(actualErr, wantErr) {
+					t.Fatalf("changed stage differs from direct conversion: calls=%d err=%v want=%v", calls-before, actualErr, wantErr)
+				}
+				if _, err := publish.forStage(narrow)(0); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
 }
 
 func TestAcceptedProjectionToMaterializationCreditsFallbackAndExplicitEmpty(t *testing.T) {

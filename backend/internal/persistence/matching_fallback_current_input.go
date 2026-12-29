@@ -154,13 +154,9 @@ func (repository *SetupManagerRepository) readCurrentFallbackInputs(ctx context.
 			return err
 		}
 		// A ready nonterminal wake advances under its own order. Terminal
-		// scoring still takes its order when the calculation actually starts.
+		// scoring reads current inputs regardless of time spent in the queue.
+		// The dispatcher alone enforces the acquisition cutoff.
 		if scoring || !start.Exhausted {
-			if start.Exhausted && route.StartedAt != nil && time.Since(*route.StartedAt) >= matchingRecordingHydrationTimeout {
-				if err := validateFallbackReadyAtDeadline(ctx, tx, runID, route.StartedAt.Add(matchingRecordingHydrationTimeout), start.CurrentFallbackCalculationInput); err != nil {
-					return err
-				}
-			}
 			if err := tx.NewRaw(`SELECT nextval('public.incoming_match_calculation_start_seq')`).Scan(ctx, &start.Order); err != nil {
 				return fmt.Errorf("allocate current fallback calculation order: %w", err)
 			}
@@ -233,6 +229,11 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 	firstStage := lastStage
 	if input.Exhausted {
 		firstStage = 0 // Recalculate earlier stages with their effective inputs.
+	}
+	// A commit reread must build from its own evidence, even in the same transaction.
+	var pass *fallbackMaterializationPass
+	if firstStage < lastStage {
+		pass = newFallbackMaterializationPass(acceptedProjectionToMaterialization)
 	}
 	for i := firstStage; i <= lastStage; i++ {
 		fact, err := readMatchingFallbackStageFact(ctx, tx, runID, i)
@@ -326,7 +327,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		stage.Target = input.Target
 		stage.Target.Projection = stage.Projection
 		stage.Target.Witness.ReleaseIDs = stage.Witness.RankedReleaseIDs
-		if err := readCurrentArtistMaterializations(ctx, tx, &stage.Target); err != nil {
+		if err := readArtistMaterializations(ctx, tx, &stage.Target, pass); err != nil {
 			return input, err
 		}
 		stage.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(stage.Target)

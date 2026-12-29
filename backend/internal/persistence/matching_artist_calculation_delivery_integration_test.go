@@ -173,27 +173,24 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 						t.Fatal(err)
 					}
 					stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: 1, AttemptedAt: start}
-					check := func(want int64) {
+					checkRejected := func() {
 						t.Helper()
 						got, err := repo.ClaimCurrentArtistCalculationDelivery(deliverydiagnostic.WithExecutionStamp(ctx, stamp), runID, jobID, 1)
-						if err != nil || (want == 0 && got != nil) || (want > 0 && (got == nil || got.Claim.ExecutionEpoch != want)) {
-							t.Fatalf("claim at %v: got=%+v err=%v want epoch=%d", stamp.AttemptedAt, got, err, want)
+						if err != nil || got != nil {
+							t.Fatalf("reclaimed calculation at %v: got=%+v err=%v", stamp.AttemptedAt, got, err)
 						}
 					}
-					check(0)
+					checkRejected()
 					exec(`UPDATE river_job SET attempted_at=? WHERE id=?`, start.Add(time.Second), jobID)
-					check(0)
-					// Before the new worker claims the run, the old run epoch
-					// still matches. Its registration must not authorize parking
-					// an execution that started after the calculation.
+					checkRejected()
+					// The old epoch still matches, but the River execution changed.
 					changed, err := repo.SettleCurrentArtistCalculationWithoutResult(ctx, openScanEnqueueRiver(t, db),
 						runID, jobID, *delivery, persistence.ErrCurrentArtistCalculationInputsChanged, true)
 					if err != nil || changed {
 						t.Fatalf("old calculation parked a restarted job: changed=%v err=%v", changed, err)
 					}
 					stamp.AttemptedAt = start.Add(time.Second)
-					check(epoch + 1)
-					check(0)
+					checkRejected()
 				}
 			})
 		}
@@ -307,7 +304,8 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 		{name: "explicit empty shortlist computes without cards", empty: true},
 		{name: "discarded compute settles until explicit retry", empty: true, failedState: "discarded"},
 		{name: "cancelled compute settles until explicit retry", empty: true, failedState: "cancelled"},
-		{name: "unknown pruned deliveries have one replacement per attempt", empty: true, failedState: "pruned"},
+		{name: "pruned compute settles until explicit retry", empty: true, failedState: "pruned"},
+		{name: "unconsumed completed compute requires retry", empty: true, failedState: "completed"},
 		{name: "changed effective values replace rather than replay the calculation", empty: true, inputDrift: true},
 	}
 	for _, tt := range tests {
@@ -682,27 +680,20 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			if tt.failedState != "" {
 				wantRemainingJobs := 1
 				if tt.failedState == "pruned" {
-					for i := range 2 {
-						if i == 1 {
-							jobID = jobFor(wakeKind, "waiting_provider")
-						}
-						exec(`DELETE FROM river_job WHERE id=?`, jobID)
-						if err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID); err != nil {
-							t.Fatal(err)
-						}
-					}
+					exec(`DELETE FROM river_job WHERE id=?`, jobID)
 					wantRemainingJobs = 0
 				} else {
 					flaky := jobs.NewCurrentArtistCalculationWorker(failingCurrentArtistPublisher{repository}, client, service.NewOperations(repository))
-					for attempt := 1; attempt <= 2; attempt++ {
-						exec(`UPDATE river_job SET state='running',attempt=?,max_attempts=2 WHERE id=?`, attempt, jobID)
-						err := flaky.Work(ctx, &river.Job[persistence.CurrentArtistCalculationJobArgs]{
-							JobRow: &rivertype.JobRow{ID: jobID, Attempt: attempt},
-							Args:   persistence.CurrentArtistCalculationJobArgs{OperationID: runID},
-						})
-						if !errors.Is(err, errCurrentArtistTestPublication) {
-							t.Fatalf("worker hid persistent failure on attempt %d: %v", attempt, err)
-						}
+					var maxAttempts int
+					if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=? RETURNING max_attempts`, jobID).Scan(ctx, &maxAttempts); err != nil || maxAttempts != 1 {
+						t.Fatalf("local artist calculation max_attempts=%d err=%v", maxAttempts, err)
+					}
+					err := flaky.Work(ctx, &river.Job[persistence.CurrentArtistCalculationJobArgs]{
+						JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, MaxAttempts: maxAttempts},
+						Args:   persistence.CurrentArtistCalculationJobArgs{OperationID: runID},
+					})
+					if !errors.Is(err, errCurrentArtistTestPublication) {
+						t.Fatalf("worker hid persistent failure: %v", err)
 					}
 					exec(`UPDATE river_job SET state=?,finalized_at=now() WHERE id=?`, tt.failedState, jobID)
 					if tt.failedState == "cancelled" {
@@ -745,7 +736,8 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					t.Fatalf("terminal recovery inserted more compute deliveries: count=%d want=%d err=%v", computeCount, wantRemainingJobs, err)
 				}
 				failed, err := repository.GetOperation(ctx, runID)
-				if err != nil || failed.State != "failed" || failed.SafeError == nil || failed.RiverJobID == nil || *failed.RiverJobID != jobID {
+				if err != nil || failed == nil || failed.State != "failed" || failed.RiverJobID == nil || *failed.RiverJobID != jobID ||
+					failed.SafeError == nil || *failed.SafeError != "Matching was interrupted before completion. Retry to evaluate the current inputs." {
 					t.Fatalf("terminal recovery did not settle the same operation: %+v err=%v", failed, err)
 				}
 				retried, err := repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, runID, client, persistence.MatchingEvaluationWakeArgs{OperationID: runID}, nil)
@@ -758,6 +750,15 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			exec(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID)
 			compute(jobID, 1)
 			compute(jobID, 1)
+			if tt.failedState == "pruned" {
+				exec(`DELETE FROM river_job WHERE id=?`, jobID)
+				if err := repository.RecoverMatchingRuntimeForTerminalJob(ctx, client, jobID); err != nil {
+					t.Fatal(err)
+				}
+				if op, err := repository.GetOperation(ctx, runID); err != nil || op == nil || op.State != "succeeded" {
+					t.Fatalf("recovery changed published artist result: %+v %v", op, err)
+				}
+			}
 			header, _ := mustIncomingMatchResult(t, ctx, persistence.NewIncomingMatchCandidateRepository(db), fixture.group.ID)
 			if header.TargetRunID != runID || header.ResultKind != persistence.MatchingArtistCurrentResultKind ||
 				header.CurrentArtistInput == nil || !reflect.DeepEqual(header.CurrentArtistInput.ReleaseIDs, releases) {

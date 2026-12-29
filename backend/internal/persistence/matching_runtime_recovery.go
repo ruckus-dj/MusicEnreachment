@@ -16,6 +16,8 @@ import (
 	"github.com/uptrace/bun"
 )
 
+const matchingInterrupted = "Matching was interrupted before completion. Retry to evaluate the current inputs."
+
 type matchingRuntimeRecoveryCandidate struct {
 	RunID      uuid.UUID `bun:"run_id"`
 	Attempt    int       `bun:"operation_attempt"`
@@ -122,25 +124,16 @@ func (repository *SetupManagerRepository) recoverCurrentFallbackDelivery(
 		}
 		owner.cursor = currentMatchingCursor{phase: route.Phase, revision: route.Revision}
 		now := time.Now().UTC()
-		if !owner.jobMissing {
+		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation || !owner.jobMissing {
 			return owner.transition(ctx, tx, client, currentArtistTransition{
-				state: "failed", failure: "Automatic MusicBrainz matching did not complete; retry matching or review the incoming group.",
+				state: "failed", failure: matchingInterrupted,
 			}, now)
-		}
-		var selection currentFallbackSelection
-		if err := json.Unmarshal(route.PhaseInput, &selection); err != nil {
-			return err
 		}
 		next := parkCurrentFallbackDelivery(candidate.RunID, now)
 		if fallbackWindowClosed(owner.operation) {
 			// Recover the observation immediately. It reinstalls the exact
 			// child cutoff if the missing delivery was a deadline wake.
 			next = parkCurrentFallbackUntil(candidate.RunID, now)
-		}
-		if route.Phase == MatchingAcquisitionCurrentFallbackCalculation {
-			next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
-				return appendCurrentFallbackPhase(ctx, tx, candidate.RunID, route, MatchingAcquisitionCurrentFallbackWait, selection, nil)
-			}
 		}
 		return owner.transition(ctx, tx, client, next, now)
 	})
