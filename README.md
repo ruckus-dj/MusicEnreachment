@@ -113,6 +113,28 @@ Automatic merge commits use `pre-merge-commit`. Merges finished with
 `git commit` use `pre-commit`. The check runs even with no matching files.
 A fast-forward creates no commit.
 
+### Test runtime budget
+
+After changing any tests, run the complete [`task test`](Taskfile.yml) on
+the exact test set. The completed test stage of the mandatory hook's
+`task verify` satisfies this requirement. Avoid a redundant run.
+
+The target is **60 seconds total** across `go:test`, `frontend:test` and
+`tools:test`. Measure one wall interval from the start of test setup
+through final cleanup. Include compilation and downloads and report their
+durations separately when measurable. Count concurrent work once. Record
+the revision, elapsed time and results for all three suites. A Go summary
+or the duration of the entire hook cannot supply the combined measurement.
+
+There is no test count cap or automatic timeout. Failures still block the
+commit. If over budget, keep necessary tests and open a concrete task for
+optimization or review of lower-priority cases. Assess any coverage loss
+before proposing removal. Never skip or delete tests automatically.
+See the [current optimization task](docs/plans/todo/test-runtime-budget.md)
+and [verification rules](AGENTS.md#verification-and-coordination).
+
+### Unused code and CI
+
 Run `task check:unused` from the repository root to check for unreachable
 Go functions (`deadcode` v0.53.0), Go `unused` findings (`golangci-lint`), and
 unused frontend files, exports, and types (Knip 5.88.1 in production mode).
@@ -265,6 +287,13 @@ server's HTTPS website address, without `/ws/2` or credentials in the URL.
 In Settings, select **Save and check MusicBrainz** to apply and test the changes.
 MeloTrove does not display saved credentials or carry them over to a different
 MusicBrainz address.
+
+When diagnosing a MusicBrainz failure, distinguish a temporary transport
+failure before any response from an HTTP status. Only the former permits an
+automatic retry of the same request. A later page or a separate lookup can
+have its own delivery. Check the recorded reason, dispatch count and next
+scheduled time before interpreting a queue retry as another HTTP request.
+Do not clear delivery records or comparison errors to force a retry.
 
 The tools root may contain unrelated files. MeloTrove writes and removes only
 exact paths for managed versions recorded in PostgreSQL (`ffmpeg/<version>/` and

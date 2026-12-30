@@ -1,5 +1,51 @@
 # Целевая модель данных
 
+## Повторная доставка и ошибки оценки
+
+В [исходной миграции](../../backend/internal/migrations/20261214001400_baseline.tx.up.sql)
+`provider_musicbrainz_delivery` хранит состояние запроса по паре
+`obligation` и `fingerprint`. Отпечаток различает конфигурацию, область,
+вариант запроса и страницу. На обязательство допускается одна резервация
+в состоянии `reserved`. В `pending` обязательно время следующей доставки,
+в `complete` хранится проверенный ответ. Номер попытки River и число
+отправок различны. Счётчик `operation_delivery_diagnostic.musicbrainz_attempts`
+ограничен диапазоном 0–3.
+
+`provider_recording_ttl_browse` связывает обновление Recording и Release
+с обязательством и исходным заданием в пределах источника и конфигурации.
+Сведения об ошибках сравнения принадлежат перепроверке Local
+(`matching_local_recheck.failed_comparisons`) и расписанию изданий
+(`catalog_search_schedule.edition_score_outcomes`). Оба поля — объекты JSON.
+Отсутствие зафиксированного исхода не доказывает отрицательного результата.
+
+### Состояние исполнения на `abebb7f7`
+
+- В `incoming_matching_generation` отдельные объекты JSON хранят ошибки
+  сравнения Local (`failed_local_comparisons`) и запреты повторного расчёта
+  MusicBrainz (`blocked_mb_scores`). В `catalog_search_schedule` вместо
+  `failed_edition_inputs` предусмотрено поле `edition_score_outcomes`
+  для исходов оценки изданий.
+- В `matching_apply_request` заполненный `recheck_job_id` уникален.
+  `recheck_claimed` может быть истинным только при наличии этого ID.
+  Это владение заданием перепроверки, а не разрешение на публикацию.
+- В `library_artwork_delivery` и `publication_automatic_album_cover_demand`
+  контрольная точка `mb_checkpoint` хранится вместе с `mb_operation_id`
+  и положительным `mb_attempt`. При отсутствии контрольной точки все три
+  поля равны NULL. Индексы по операции и попытке выделяют стадию `waiting`.
+- `provider_musicbrainz_server_cooldown` хранит срок `retry_after` по
+  32-байтовому ключу `server_sha256`. Более короткая пауза не сокращает
+  уже записанный срок.
+
+### Незавершённое решение Artist
+
+`matching_run.pending_artist_decision` содержит NULL либо один объект JSON
+версии 1. В нём связаны запуск, группа, попытка, порядок расчёта,
+поколение, ревизии и версия восстановления. Вместе с ключом
+`automatic_score_key` сохраняются исход, решение и причина.
+Для `unique` нужны издание и назначения, для `infeasible` — отсутствие
+издания и пустой список назначений. Баллы и история решений не хранятся.
+См. [проверку и восстановление решения](../../backend/internal/persistence/matching_artist_pending.go).
+
 ## Source analysis и output
 
 Продуктовый контракт source analysis, staged-copy retention, fingerprint cache
