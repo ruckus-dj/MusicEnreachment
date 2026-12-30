@@ -104,6 +104,7 @@ function presentImpact({
 }
 
 type Draft = {
+  provider: string;
   retained: string[];
   pairs: Mapping;
   explicit: string[];
@@ -728,6 +729,8 @@ export function usePublishedMatching(
       });
     }
     const expired = lookup && lookup.version !== version && !sent;
+    const disabledDraftCatalog =
+      draft && !catalogs.includes(draft.provider) ? draft.provider : undefined;
     const missingChoice = draft?.explicit.some(
       (id) =>
         draft.pairs[id] &&
@@ -738,7 +741,7 @@ export function usePublishedMatching(
         ? ru
           ? "Данные издания неполны. Сопоставление недоступно."
           : "Edition data is incomplete. Matching is unavailable."
-        : missingChoice
+        : !disabledDraftCatalog && missingChoice
           ? ru
             ? "Назначенный трек исчез. Отмените черновик и выберите издание заново."
             : "An assigned track disappeared. Cancel the draft and select the edition again."
@@ -746,11 +749,11 @@ export function usePublishedMatching(
             ? ru
               ? "Исчезла сохранённая позиция. Применение заблокировано."
               : "A retained position disappeared. Cannot apply."
-            : !editions.length
+            : !disabledDraftCatalog && !editions.length
               ? ru
                 ? "Нет включённых каталогов"
                 : "No enabled catalogues"
-              : candidate && !target
+              : !disabledDraftCatalog && candidate && !target
                 ? ru
                   ? "Выбранное издание недоступно"
                   : "Selected edition unavailable"
@@ -963,6 +966,7 @@ export function usePublishedMatching(
       candidate,
       positions,
       stale: !!expired || stale,
+      disabledDraftCatalog,
       error,
       editions: editions.map(({ id, edition }) => ({ id, edition })),
       threshold: Math.round(threshold * 100),
@@ -1293,6 +1297,7 @@ export function usePublishedMatching(
           }
         }
         const freshDraft: Draft = {
+          provider,
           retained: album.tracks.map((t) => t.id),
           pairs,
           explicit,

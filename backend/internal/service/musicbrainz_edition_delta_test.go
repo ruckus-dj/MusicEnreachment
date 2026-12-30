@@ -20,6 +20,7 @@ type editionDeltaFixture struct {
 	reads   int
 	calls   int
 	acks    int
+	reviews int
 }
 
 func (f *editionDeltaFixture) ReadyEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, time.Time) (*persistence.MusicBrainzEditionDelta, error) {
@@ -35,6 +36,14 @@ func (f *editionDeltaFixture) RecheckPublishedEditions(ctx context.Context, code
 	}
 	delta.Keys[0] = "changed by consumer"
 	return f.reject
+}
+
+func (f *editionDeltaFixture) ReviewUnboundArtists(_ context.Context, source persistence.AutomaticFallbackProviderSource, delta persistence.MusicBrainzEditionDelta, _ persistence.PublishedChangeScorer) error {
+	f.reviews++
+	if source != f.source || delta.Kind != "artist" || delta.Keys[0] != "first" {
+		return errors.New("wrong unbound artist delivery")
+	}
+	return nil
 }
 
 func (f *editionDeltaFixture) AcknowledgeEditionDelta(_ context.Context, source persistence.AutomaticFallbackProviderSource, delta persistence.MusicBrainzEditionDelta, _ persistence.PublishedChangeScorer) error {
@@ -69,4 +78,10 @@ func TestDeliverEditionDelta(t *testing.T) {
 	deliver(nil, 4, 2, 0)
 	f.reject = nil
 	deliver(nil, 5, 3, 1)
+	f.delta.Kind = "artist"
+	f.reject = persistence.ErrEditionScoreBlocked
+	deliver(nil, 6, 4, 1)
+	if f.reviews != 1 {
+		t.Fatalf("unbound reviews behind failed incumbent = %d", f.reviews)
+	}
 }

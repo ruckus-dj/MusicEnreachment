@@ -775,6 +775,7 @@ export function useCatalogMatch({
         : "Check the status of the previous refresh."
       : state.error,
     receipt: state.receipt,
+    disabledDraftCatalog: disabledDraft ? catalogName(provider) : undefined,
     directLookupDisabled:
       !plan && !refresh && !hit && !catalogs.includes("musicbrainz"),
     search: {

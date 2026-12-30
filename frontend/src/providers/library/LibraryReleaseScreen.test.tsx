@@ -2060,10 +2060,22 @@ it("rematches unpublished and published releases only after a checked preview", 
 
   // The same key exists in both catalogs. Returning to the first page
   // creates a new search, even though its card is identical.
-  const searches = [1, 2, 3, 4].map(
+  const searches = [1, 2, 3, 4, 5, 6].map(
     (n) => `30000000-0000-4000-8000-00000000000${n}`,
   );
-  const windows = vi.fn();
+  let releaseLocal!: () => void;
+  const localGate = new Promise<void>((resolve) => {
+    releaseLocal = resolve;
+  });
+  const originalSearch = api.searchCatalogMatch;
+  const windows = vi
+    .spyOn(api, "searchCatalogMatch")
+    .mockImplementation(async (...args) => {
+      const response = await originalSearch(...args);
+      if (args[1].provider === "local") await localGate;
+      return response;
+    });
+  onTestFinished(() => windows.mockRestore());
   const selections = vi.fn();
   const reads = vi.fn();
   let started = 0;
@@ -2074,7 +2086,6 @@ it("rematches unpublished and published releases only after a checked preview", 
       `${catalogPath}/search`,
       async ({ request }) => {
         const { provider, offset, limit } = await request.json();
-        windows(provider, offset, limit);
         if (provider === "musicbrainz")
           return HttpResponse.json(
             { operation_id: searches[started++] },
@@ -2119,9 +2130,12 @@ it("rematches unpublished and published releases only after a checked preview", 
         : HttpResponse.json({
             provider: "musicbrainz",
             offset: 0,
-            limit: 1,
+            limit: params.id === searches[0] ? 2 : 1,
             total: 3,
-            items: [{ id: editionId, title: "External" }],
+            items: [
+              { id: editionId, title: "External" },
+              { id: target, title: "Next edition" },
+            ].slice(0, params.id === searches[0] ? 2 : 1),
           });
     }),
     http.post(`${catalogPath}/lookup`, async ({ request }) => {
@@ -2141,7 +2155,10 @@ it("rematches unpublished and published releases only after a checked preview", 
   act(() => match().search?.onCatalogChange?.(""));
   act(() => match().search?.onLimitChange("2"));
   act(() => match().search?.onSearch());
+  expect(windows.mock.calls.map(([, body]) => body.provider)).toEqual(enabled);
+  releaseLocal();
   await waitFor(() => expect(match().search?.results?.count).toBe(4));
+  expect(match().search?.results?.items).toHaveLength(2);
   const firstPage = match().search;
   act(() => match().search?.onNext());
   await waitFor(() =>
@@ -2174,9 +2191,15 @@ it("rematches unpublished and published releases only after a checked preview", 
   expect(match().search?.results?.items.map((item) => item.provider)).toEqual(
     enabled,
   );
-  expect(windows.mock.calls).toEqual([
+  expect(
+    windows.mock.calls.map(([, body]) => [
+      body.provider,
+      body.offset,
+      body.limit,
+    ]),
+  ).toEqual([
     ["local", 0, 2],
-    ["musicbrainz", 0, 1],
+    ["musicbrainz", 0, 2],
     ["local", 2, 2],
     ["musicbrainz", 1, 2],
     ["musicbrainz", 1, 2],
@@ -2197,6 +2220,56 @@ it("rematches unpublished and published releases only after a checked preview", 
     ],
   ]);
   expect(match().search?.errors).toEqual([]);
+
+  // The speculative search was admitted and is reading its page when
+  // Local changes. Cancel the read before issuing the corrected search.
+  let reading!: () => void;
+  const readStarted = new Promise<void>((resolve) => {
+    reading = resolve;
+  });
+  let finishRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    finishRead = resolve;
+  });
+  let cancelled = false;
+  const oldRead = vi
+    .spyOn(api, "getCatalogMatchSearch")
+    .mockImplementationOnce(async (_release, _id, options) => {
+      options?.signal?.addEventListener("abort", () => {
+        cancelled = true;
+      });
+      reading();
+      await readGate;
+      return { status: 503 as const, data: {}, headers: new Headers() };
+    });
+  onTestFinished(() => oldRead.mockRestore());
+  const replacement = vi.fn();
+  windows
+    .mockImplementationOnce(async (...args) => {
+      const result = await originalSearch(...args);
+      await readStarted;
+      if (result.status === 200 && result.data.page) result.data.page.total = 0;
+      return result;
+    })
+    .mockImplementationOnce(originalSearch)
+    .mockImplementationOnce(originalSearch)
+    .mockImplementationOnce((...args) => {
+      replacement(cancelled, args[1]);
+      return originalSearch(...args);
+    });
+  act(() => match().search?.onNext());
+  await waitFor(() => expect(match().search?.results?.count).toBe(4));
+  expect(oldRead.mock.calls[0][1]).toBe(searches[4]);
+  expect(replacement).toHaveBeenCalledWith(
+    true,
+    expect.objectContaining({ provider: "musicbrainz", offset: 0, limit: 1 }),
+  );
+  await act(async () => {
+    finishRead();
+    await oldRead.mock.results[0].value;
+  });
+  expect(match().search?.errors).toEqual([]);
+  expect(match().search?.offset).toBe(0);
   act(() => match().search?.onSelectItem({ provider, id: editionId }));
   await waitFor(() =>
     expect(match().positions?.[0].selectedTargetId).toBe(providerTrack),
@@ -2260,11 +2333,56 @@ it("rematches unpublished and published releases only after a checked preview", 
   expect(match().preview).toBeNull();
   expect(match().manual).toBeUndefined();
   expect(match().positions?.[0].selectedTargetId).toBe(providerTrack);
+  const disabledView = render(<ReleaseRematchView {...match()} />);
+  fireEvent.click(screen.getByRole("button", { name: "Rematch release" }));
+  expect(
+    screen.getByRole("button", { name: "Refresh mapping" }),
+  ).toBeDisabled();
+  expect(screen.getByText(/Local is disabled/)).toBeVisible();
+  disabledView.rerender(<ReleaseRematchView {...match()} locale="ru" />);
+  expect(
+    screen.getByRole("button", { name: "Обновить расстановку" }),
+  ).toBeDisabled();
+  expect(screen.getByText(/Каталог Local отключён/)).toBeVisible();
+  disabledView.unmount();
   act(() => approved.onConfirm());
   act(() => match().onLoad());
   expect(match().busy).toBe(false);
   await enableLocal(true);
   expect(match().stale).toBe(true);
+  expect(match().disabledDraftCatalog).toBeUndefined();
+
+  const candidate = api.getCatalogMatchCandidate;
+  let received!: () => void;
+  const responseReady = new Promise<void>((resolve) => {
+    received = resolve;
+  });
+  let finishLoad!: () => void;
+  const held = new Promise<void>((resolve) => {
+    finishLoad = resolve;
+  });
+  const reload = vi
+    .spyOn(api, "getCatalogMatchCandidate")
+    .mockImplementationOnce(async (...args) => {
+      const response = await candidate(...args);
+      received();
+      await held;
+      return response;
+    });
+  onTestFinished(() => reload.mockRestore());
+  const beforeLoad = drafts.mock.calls.length;
+  act(() => match().onLoad());
+  await responseReady;
+  expect(drafts).toHaveBeenCalledTimes(beforeLoad + 1);
+  await enableLocal(false);
+  await enableLocal(true);
+  await act(async () => {
+    finishLoad();
+    await reload.mock.results[0].value;
+  });
+  expect(match().stale).toBe(true);
+  expect(match().positions?.[0].selectedTargetId).toBe(providerTrack);
+  expect(match().manual).toBeUndefined();
   act(() => match().onLoad());
   await waitFor(() => expect(match().stale).toBe(false));
   expect(drafts).toHaveBeenLastCalledWith(draft);

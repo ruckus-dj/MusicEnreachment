@@ -141,7 +141,8 @@ func PreviewTrial(ctx context.Context, sources []TrialSource, release TrialRelea
 	return result, err
 }
 
-func freeTrackTotal(values []string, positions []TrialPosition, sizes map[int]int) *int {
+// UnambiguousDisc returns the printed disc number usable for an unmatched file.
+func UnambiguousDisc(values []string) *int {
 	var disc *int
 	for _, value := range values {
 		number, _ := PositionAndTotal([]string{value}, nil)
@@ -153,6 +154,11 @@ func freeTrackTotal(values []string, positions []TrialPosition, sizes map[int]in
 		}
 		disc = number
 	}
+	return disc
+}
+
+func freeTrackTotal(values []string, positions []TrialPosition, sizes map[int]int) *int {
+	disc := UnambiguousDisc(values)
 	if disc == nil {
 		return nil
 	}

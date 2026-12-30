@@ -1,11 +1,14 @@
 package service
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
@@ -50,6 +53,95 @@ func TestComparePublishedEditions(t *testing.T) {
 			}
 		}
 	}
+
+	// Only the parent's own cancellation check inside PreviewTrial
+	// interrupts an admitted comparison without a terminal result.
+	parent, interrupt := context.WithCancel(t.Context())
+	defer interrupt()
+	interrupted := album
+	interrupted.AdmitEdition = func(string) error {
+		interrupt()
+		return nil
+	}
+	if _, _, err := comparePublishedEditions(parent, interrupted); err != persistence.ErrEditionInterrupted {
+		t.Fatalf("parent interruption = %v", err)
+	}
+
+	// Both production callbacks must stop before PreviewTrial on the same
+	// projection. A cover or a more precise date within a year is immaterial.
+	digest := func(input persistence.PublishedAlbum) string {
+		t.Helper()
+		var value string
+		input.AdmitEdition = func(key string) error {
+			value = key
+			return persistence.ErrEditionScoreBlocked
+		}
+		_, _, err := comparePublishedEditions(t.Context(), input)
+		if !errors.Is(err, persistence.ErrEditionScoreBlocked) || value == "" {
+			t.Fatalf("comparison admission = %q, %v", value, err)
+		}
+		want := value
+		value = ""
+		if _, err := scorePublishedChanges(t.Context(), "musicbrainz", input); !errors.Is(err, persistence.ErrEditionScoreBlocked) || value != want {
+			t.Fatalf("artist admission = %q, %v", value, err)
+		}
+		return want
+	}
+	probe := album
+	probe.Snapshot.Releases = slices.Clone(album.Snapshot.Releases)
+	row := &probe.Snapshot.Releases[0]
+	row.Fields = []byte(`{"date":"2001"}`)
+	original := digest(probe)
+	row.Fields = []byte(`{"date":"2001-02","cover-art-archive":{"front":true}}`)
+	if digest(probe) != original {
+		t.Fatal("non-scoring fields reopened a failure")
+	}
+	row.Fields = []byte(`{"date":"2002"}`)
+	if digest(probe) == original {
+		t.Fatal("new release year did not reopen scoring")
+	}
+	beforeThreshold := digest(probe)
+	probe.Threshold = .8
+	if digest(probe) == beforeThreshold {
+		t.Fatal("changed scoring inputs ignored")
+	}
+
+	tags := map[string][]string{"DISCNUMBER": {"1"}}
+	sources := []matching.TrialSource{{ID: "file", File: matching.ExperimentFile{Tags: tags}}}
+	cards := []matching.TrialRelease{{ID: "edition", Positions: []matching.TrialPosition{{Medium: 1}, {Medium: 2}}}}
+	position := &cards[0].Positions[0]
+	position.Track.Duration = new(3.0)
+	position.Track.Credits = []domain.ArtistCredit{{Name: "display", EmbeddedName: "embedded"}}
+	key := func() string {
+		t.Helper()
+		value, err := editionScoreDigest("", .7, sources, cards)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	last := key()
+	position.AcousticByFile = map[string]float64{}
+	position.Track.RecordingDuration = new(7.0)
+	if key() != last {
+		t.Fatal("empty acoustics or shadowed duration reopened scoring")
+	}
+	changed := func(field string) {
+		t.Helper()
+		next := key()
+		if next == last {
+			t.Fatalf("ignored %s", field)
+		}
+		last = next
+	}
+	tags["DISCNUMBER"] = []string{"1", "2"}
+	changed("ambiguous disc")
+	position.AcousticByFile["file"] = 0
+	changed("measured zero")
+	position.Track.Credits[0].EmbeddedName = "new embedded"
+	changed("canonical artist candidate")
+	position.Track.Credits[0].Name = "new display"
+	changed("display artist candidate")
 
 	compare("smaller ID cannot break a tie with CURRENT", album, uuid.Nil)
 

@@ -127,7 +127,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 		releaseID := current.ReleaseID
 		var committed publishedIncumbent
 		var waiting bool
-		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(ctx context.Context, tx bun.Tx) error {
+		err := runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(tx bun.Tx, attempt *editionAttempt) error {
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 				return err
 			}
@@ -169,7 +169,11 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 			if err != nil {
 				return err
 			}
-			target, pairs, err := compare(ctx, album)
+			args := PublishedSearchArgs{ReleaseID: releaseID, Code: "musicbrainz", SourceID: source, ConfigurationIdentity: identity}
+			result, err := attempt.score(ctx, tx, args, delta, album, func(ctx context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+				target, pairs, err := compare(ctx, album)
+				return PublishedSearchResult{Target: target, Pairs: pairs}, err
+			})
 			if err != nil {
 				return err
 			}
@@ -177,7 +181,6 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 				return err
 			}
 			if current.Secondary {
-				result := PublishedSearchResult{Target: target, Pairs: pairs}
 				change, err := result.replacement(album)
 				if err != nil {
 					return err
@@ -196,7 +199,6 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 				if err := validatePublishedInputs(ctx, tx, releaseID, album); err != nil {
 					return err
 				}
-				args := PublishedSearchArgs{ReleaseID: releaseID, Code: "musicbrainz", SourceID: source, ConfigurationIdentity: identity}
 				if err := change.apply(ctx, tx, args, provider, album.Snapshot); err != nil {
 					return err
 				}
@@ -216,6 +218,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 				secondary[releaseID] = secondaryWitness{PublishedAlbum: album, change: change, initialArtist: initial}
 				return nil
 			}
+			target, pairs := result.Target, result.Pairs
 			destinations := publishedDestinations{albums: []uuid.UUID{releaseID}, editions: []uuid.UUID{target}}
 			if target != uuid.Nil {
 				for _, row := range album.Snapshot.Releases {
@@ -270,18 +273,26 @@ func processPublishedAlbums[T any](ctx context.Context, albums []T, apply func(T
 	var pending error
 	for _, id := range albums {
 		if err := ctx.Err(); err != nil {
+			if len(failures) != 0 {
+				return errors.Join(append(failures, err)...)
+			}
 			return err
 		}
 		err := apply(id)
 		switch {
 		case err == nil:
 		case PublishedEditionPending(err):
-			pending = err
+			if pending != ErrEditionScoreBlocked {
+				pending = err
+			}
 		default:
 			failures = append(failures, err)
 		}
 	}
 	if len(failures) > 0 {
+		if pending == ErrEditionScoreBlocked {
+			failures = append(failures, pending)
+		}
 		return errors.Join(failures...)
 	}
 	return pending
@@ -291,6 +302,6 @@ func processPublishedAlbums[T any](ctx context.Context, albums []T, apply func(T
 func PublishedEditionPending(err error) bool {
 	// Only explicit deferrals qualify. A conflict joined with a SQL failure
 	// must still reach River with its original diagnostics.
-	return err == ErrMatchingRecordingCardsUnavailable || err == ErrIncomingMatchConflict ||
+	return err == ErrEditionScoreBlocked || err == ErrMatchingRecordingCardsUnavailable || err == ErrIncomingMatchConflict ||
 		err == ErrMatchingAlbumReview || err == ErrMatchingCanonicalGraphUnavailable
 }

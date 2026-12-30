@@ -1063,6 +1063,7 @@ CREATE TABLE public.matching_fallback_stage_fact (
 --
 
 CREATE TABLE public.matching_local_recheck (
+    failed_comparisons jsonb DEFAULT '{}'::jsonb NOT NULL CHECK (jsonb_typeof(failed_comparisons) = 'object'),
     id uuid NOT NULL,
     identification_pending jsonb,
     local_apply_operation_id uuid NOT NULL,
@@ -8298,6 +8299,7 @@ CREATE TABLE public.catalog_search_schedule (
             ((code='local' AND num_nonnulls(edition_source_id,edition_configuration,edition_revision)=0)
             OR (code='musicbrainz' AND edition_source_id IS NOT NULL AND edition_configuration IS NOT NULL
                 AND edition_revision IS NOT NULL AND edition_revision>0)))),
+    failed_edition_inputs jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(failed_edition_inputs)='object'),
     reviewed_artist_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
     pending_local_editions jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(pending_local_editions)='object'),
     code text NOT NULL CHECK (code IN ('musicbrainz','local')),

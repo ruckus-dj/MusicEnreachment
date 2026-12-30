@@ -32,6 +32,7 @@ type MatchingLocalRecheckTarget struct {
 	}
 	Published            bool
 	MusicBrainzPreferred bool
+	HasFailedComparisons bool
 	// CaptureDigest covers the current analysis inputs of the exact held sources.
 	CaptureDigest string
 	Assignments   []MatchingLayoutDecisionAssignment
@@ -192,11 +193,12 @@ func readMatchingLocalRecheckTarget(ctx context.Context, tx bun.Tx, id uuid.UUID
 func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UUID, lockCatalog, lockSettings bool) (*MatchingLocalRecheckTarget, matchingLocalRecheckSnapshot, error) {
 	var incumbent matchingLocalRecheckSnapshot
 	var row struct {
+		Failed    bool            `bun:"failed"`
 		Snapshot  json.RawMessage `bun:"incumbent_snapshot"`
 		Operation uuid.UUID       `bun:"local_apply_operation_id"`
 		Next      time.Time       `bun:"next_recheck_at"`
 	}
-	err := tx.NewRaw(`SELECT incumbent_snapshot,local_apply_operation_id,next_recheck_at
+	err := tx.NewRaw(`SELECT incumbent_snapshot,local_apply_operation_id,next_recheck_at,failed_comparisons<>'{}'::jsonb AS failed
 		FROM matching_local_recheck WHERE id=? AND state='waiting' AND next_recheck_at<=now()`, id).Scan(ctx, &row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, incumbent, nil
@@ -231,7 +233,8 @@ func readMatchingLocalRecheckTargetTx(ctx context.Context, tx bun.Tx, id uuid.UU
 		return nil, incumbent, err
 	}
 	target := &MatchingLocalRecheckTarget{
-		ID: id, Next: row.Next, Local: local.Releases[0], LocalDigest: local.Digest,
+		HasFailedComparisons: row.Failed,
+		ID:                   id, Next: row.Next, Local: local.Releases[0], LocalDigest: local.Digest,
 		Threshold: threshold, Captures: make([]IncomingGroupingCapture, 0, len(incumbent.Sources)),
 	}
 	locations := make([]uuid.UUID, 0, len(incumbent.Sources))

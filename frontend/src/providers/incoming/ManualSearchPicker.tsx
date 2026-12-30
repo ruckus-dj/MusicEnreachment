@@ -1,5 +1,5 @@
 import { useQueries } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { OperationResponse } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import type { ManualSearchModel } from "../../ui/features/matching/ManualSearchOutlet";
@@ -20,6 +20,7 @@ import {
   ManualPickerMessageError,
   musicBrainzSearch,
   musicBrainzSlots,
+  musicBrainzWindow,
 } from "../editionSearch";
 import { bindIncomingHook } from "./bindIncomingHook";
 import {
@@ -117,6 +118,16 @@ export function useManualSearchPicker({
   const scope = selected.join(",");
   const currentSearch = useRef({ groupId, groupRevision, scope });
   currentSearch.current = { groupId, groupRevision, scope };
+  // Returning to the same catalog list must not revive an earlier run.
+  useLayoutEffect(() => {
+    if (!state.request || state.request.scope === scope) return;
+    submitRuns.current[groupId] = (submitRuns.current[groupId] ?? 0) + 1;
+    searchAborts.current[groupId]?.abort();
+    setStates((current) => ({
+      ...current,
+      [groupId]: { query: state.query, catalog, limit: state.limit, offset: 0 },
+    }));
+  }, [catalog, groupId, scope, state.limit, state.query, state.request]);
   const link = isEditionLink(query);
   const enabled = applicableCatalogs(selected, query);
   const localEnabled = enabled.includes(localSearch);
@@ -356,10 +367,15 @@ export function useManualSearchPicker({
     let localPage = retry === "musicbrainz" ? state.local : undefined;
     let localError =
       retry === "musicbrainz" || keepLocalError ? state.localError : undefined;
-    if (localEnabled && retry !== "musicbrainz" && !keepLocalError) {
-      const controller = new AbortController();
-      searchAborts.current[requestGroup] = controller;
-      const timeout = window.setTimeout(() => controller.abort(), 15_000);
+    let controller = new AbortController();
+    searchAborts.current[requestGroup] = controller;
+    async function loadLocal() {
+      if (!localEnabled || retry === "musicbrainz" || keepLocalError) return;
+      const timeoutController = new AbortController();
+      const { signal } = timeoutController;
+      const abortLocal = () => timeoutController.abort();
+      controller.signal.addEventListener("abort", abortLocal);
+      const timeout = window.setTimeout(abortLocal, 15_000);
       try {
         const readLocal = (start: number) =>
           localSearch.search(
@@ -370,7 +386,7 @@ export function useManualSearchPicker({
               limit: pageLimit,
               offset: start,
             },
-            controller.signal,
+            signal,
           );
         localPage = await readLocal(localOffset);
         if (
@@ -386,7 +402,7 @@ export function useManualSearchPicker({
         }
       } catch (reason) {
         if (submitRuns.current[requestGroup] !== run) return;
-        localError = controller.signal.aborted
+        localError = signal.aborted
           ? { messageKey: "localResultsFailed" }
           : reason instanceof ManualPickerMessageError
             ? {
@@ -400,12 +416,48 @@ export function useManualSearchPicker({
               };
       } finally {
         window.clearTimeout(timeout);
+        controller.signal.removeEventListener("abort", abortLocal);
       }
     }
-    if (submitRuns.current[requestGroup] !== run) return;
-    if (!stillActive()) {
-      // A late Local response must not start another catalog or leave a
-      // seemingly complete page behind when the user returns to this group.
+
+    function startRemote(mbOffset: number, mbLimit: number) {
+      // Only an unacknowledged POST can reuse its key. Accepted pages are
+      // reread by operation ID, even when reading the result failed.
+      const previous = state.operationId ? undefined : state.body;
+      const requestId =
+        previous &&
+        previous.query === submittedQuery &&
+        previous.revision === groupRevision &&
+        previous.offset === mbOffset &&
+        previous.limit === mbLimit
+          ? previous.requestId
+          : crypto.randomUUID();
+      const body: EditionQuery = {
+        groupId,
+        query: submittedQuery,
+        revision: groupRevision,
+        offset: mbOffset,
+        limit: mbLimit,
+        requestId,
+      };
+      const admission = musicBrainzSearch.search(body, controller.signal).then(
+        (operationId) => ({ operationId }),
+        (reason: unknown) => ({ reason }),
+      );
+      return { body, admission };
+    }
+
+    const local = loadLocal();
+    const initial = musicBrainzWindow(pageLimit, offset, previousCount);
+    const started =
+      musicBrainzEnabled && !retry
+        ? startRemote(initial.offset, initial.limit)
+        : undefined;
+    await local;
+    function obsolete() {
+      if (submitRuns.current[requestGroup] !== run) return true;
+      if (stillActive()) return false;
+      controller.abort();
       setStates((current) => ({
         ...current,
         [requestGroup]: {
@@ -415,15 +467,16 @@ export function useManualSearchPicker({
           offset: 0,
         },
       }));
-      return;
+      return true;
     }
+    if (obsolete()) return;
     const localCount =
       localPage?.count ?? (restarted ? undefined : previousCount);
     const pageOffset = restarted ? 0 : localPage?.count ? localOffset : offset;
-    const mbOffset = Math.max(0, pageOffset - (localCount ?? 0));
-    const mbLimit = Math.max(
-      1,
-      musicBrainzSlots(pageLimit, pageOffset, localCount ?? 0),
+    const { offset: mbOffset, limit: mbLimit } = musicBrainzWindow(
+      pageLimit,
+      pageOffset,
+      localCount,
     );
     // A recovered Local page may shift the MB window. Reuse an existing page
     // only when it covers the new range. Failed providers retry independently.
@@ -455,25 +508,22 @@ export function useManualSearchPicker({
       return;
     }
 
-    // Only an unacknowledged POST can reuse its key. Accepted pages are
-    // reread by operation ID, even when reading the result failed.
-    const previous = state.operationId ? undefined : state.body;
-    const requestId =
-      previous &&
-      previous.query === submittedQuery &&
-      previous.revision === groupRevision &&
-      previous.offset === mbOffset &&
-      previous.limit === mbLimit
-        ? previous.requestId
-        : crypto.randomUUID();
-    const body: EditionQuery = {
-      groupId,
-      query: submittedQuery,
-      revision: groupRevision,
-      offset: mbOffset,
-      limit: mbLimit,
-      requestId,
-    };
+    const covered = initial.offset === mbOffset && initial.limit >= mbLimit;
+    if (started && !covered) {
+      // Local has settled. Only the superseded MB admission still uses this signal.
+      controller.abort();
+      controller = new AbortController();
+      searchAborts.current[requestGroup] = controller;
+    }
+    const { body, admission } =
+      started && covered
+        ? started
+        : startRemote(
+            mbOffset,
+            retry === "musicbrainz" && state.body?.offset === mbOffset
+              ? Math.max(mbLimit, state.body.limit)
+              : mbLimit,
+          );
     setStates((current) => {
       if (submitRuns.current[requestGroup] !== run) return current;
       return {
@@ -495,13 +545,10 @@ export function useManualSearchPicker({
       };
     });
     try {
-      const controller = new AbortController();
-      searchAborts.current[requestGroup] = controller;
-      const operationId = await musicBrainzSearch.search(
-        body,
-        controller.signal,
-      );
-      if (submitRuns.current[requestGroup] !== run) return;
+      const result = await admission;
+      if (obsolete()) return;
+      if ("reason" in result) throw result.reason;
+      const { operationId } = result;
       setStates((current) => ({
         ...current,
         [requestGroup]: {
@@ -511,7 +558,7 @@ export function useManualSearchPicker({
         },
       }));
     } catch (reason) {
-      if (submitRuns.current[requestGroup] !== run) return;
+      if (!stillActive()) return;
       const failure =
         reason instanceof ManualPickerMessageError ? reason : undefined;
       const status = failure?.status;

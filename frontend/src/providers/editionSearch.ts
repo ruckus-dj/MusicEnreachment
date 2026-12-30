@@ -144,6 +144,15 @@ export function musicBrainzSlots(
   return Math.max(0, limit - Math.max(0, localCount - offset));
 }
 
+// Before Local answers, reserve a full MB page if its prefix is unknown.
+// Display only the slots left by the actual prefix.
+export function musicBrainzWindow(limit: number, offset: number, local = 0) {
+  return {
+    offset: Math.max(0, offset - local),
+    limit: Math.max(1, musicBrainzSlots(limit, offset, local)),
+  };
+}
+
 export function catalogName(code: string) {
   return editionCatalogs.find((catalog) => catalog.code === code)?.name ?? code;
 }

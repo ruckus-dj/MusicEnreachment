@@ -29,6 +29,7 @@ type publishedEditionRechecker interface {
 
 type editionDeltaStore interface {
 	ReadyEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, time.Time) (*persistence.MusicBrainzEditionDelta, error)
+	ReviewUnboundArtists(context.Context, persistence.AutomaticFallbackProviderSource, persistence.MusicBrainzEditionDelta, persistence.PublishedChangeScorer) error
 	AcknowledgeEditionDelta(context.Context, persistence.AutomaticFallbackProviderSource, persistence.MusicBrainzEditionDelta, persistence.PublishedChangeScorer) error
 }
 
@@ -119,6 +120,12 @@ func (sweep *MusicBrainzTTLSweep) deliverEditionDelta(ctx context.Context, store
 	checked.Keys = slices.Clone(delta.Keys)
 	if err := sweep.Rechecker.RecheckPublishedEditions(ctx, "musicbrainz", source.ID, source.ConfigurationIdentity,
 		&checked); err != nil {
+		if delta.Kind == "artist" && errors.Is(err, persistence.ErrEditionScoreBlocked) && ctx.Err() == nil {
+			other := store.ReviewUnboundArtists(ctx, source, *delta, scorePublishedChanges)
+			if other != nil && !persistence.PublishedEditionPending(other) {
+				return errors.Join(err, other)
+			}
+		}
 		// Waiting for evidence or a manual review is normal. Keep the list
 		// pending without backing off the entire periodic sweep in River.
 		if persistence.PublishedEditionPending(err) {

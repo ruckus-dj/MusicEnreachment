@@ -714,7 +714,7 @@ it("shows Local and MusicBrainz editions with shared metadata and no relevance s
       query: suggested,
       entity: "release",
       offset: 0,
-      limit: 9,
+      limit: 10,
     }),
   );
 
@@ -811,7 +811,7 @@ async function openEditionSearch(mbCount = 1) {
 it.each([
   "catalog disabled",
   "group closed",
-])("does not start MusicBrainz after %s while Local is pending", async (reason) => {
+])("starts both catalogs and ignores late responses after %s", async (reason) => {
   const { search, queryClient, unmount } = await openEditionSearch();
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -826,11 +826,14 @@ it.each([
     .spyOn(client, "listLocalProviderReleases")
     .mockReturnValueOnce(response);
   const start = vi.spyOn(client, "startIncomingGroupManualPickerSearch");
+  const read = vi.spyOn(client, "getIncomingGroupManualPickerSearch");
   search();
   expect(local).toHaveBeenCalledOnce();
+  expect(start).toHaveBeenCalledOnce();
   if (reason === "group closed") {
     unmount();
     expect(local.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(start.mock.calls[0][2]?.signal?.aborted).toBe(true);
   } else {
     queryClient.setQueryData(client.getGetCatalogPoliciesQueryKey(), {
       status: 200,
@@ -842,12 +845,22 @@ it.each([
     await waitFor(() =>
       expect(screen.queryByRole("option", { name: "MusicBrainz" })).toBeNull(),
     );
+    expect(local.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(start.mock.calls[0][2]?.signal?.aborted).toBe(true);
+    queryClient.setQueryData(client.getGetCatalogPoliciesQueryKey(), {
+      status: 200,
+      data: policies,
+    });
+    await screen.findByRole("option", { name: "MusicBrainz" });
+    expect(screen.getByRole("button", { name: "Search" })).toBeEnabled();
   }
   await act(async () => {
     release();
     await response;
   });
-  expect(start).not.toHaveBeenCalled();
+  expect(start).toHaveBeenCalledOnce();
+  expect(read).not.toHaveBeenCalled();
+  expect(screen.queryByText("MusicBrainz anthology")).toBeNull();
   expect(screen.queryByText("No matches found.")).toBeNull();
   queryClient.clear();
 });
@@ -884,7 +897,7 @@ it("pages from Local into MusicBrainz and resets the page when changing catalog"
   expect(
     musicBrainzSearch.mock.calls.map(([{ offset, limit }]) => [offset, limit]),
   ).toEqual([
-    [0, 1],
+    [0, 2],
     [1, 2],
   ]);
 
@@ -1112,6 +1125,52 @@ it("restarts the combined list when retrying Local changes its total", async () 
   fireEvent.click(previous);
   await screen.findByText("Results 1–2 of 5");
   expect(screen.queryByRole("alert")).toBeNull();
+
+  // The next page starts at MB offset 2. A changed Local total resets it
+  // to zero while that POST is still in flight.
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByText("Results 3–4 of 5");
+  server.use(
+    http.get("/api/provider-catalog/releases", ({ request }) => {
+      const offset = Number(new URL(request.url).searchParams.get("offset"));
+      return HttpResponse.json({ items: [], total: 0, limit: 2, offset });
+    }),
+  );
+  let releasePost!: () => void;
+  const postGate = new Promise<void>((resolve) => {
+    releasePost = resolve;
+  });
+  const post = client.startIncomingGroupManualPickerSearch;
+  let cancelled = false;
+  const corrected = vi.fn();
+  const admissions = vi
+    .spyOn(client, "startIncomingGroupManualPickerSearch")
+    .mockImplementationOnce(async (_group, _body, options) => {
+      options?.signal?.addEventListener("abort", () => {
+        cancelled = true;
+      });
+      await postGate;
+      return {
+        headers: new Headers(),
+        status: 202 as const,
+        data: { operation_id: "obsolete" },
+      };
+    })
+    .mockImplementationOnce((...args) => {
+      corrected(cancelled);
+      return post(...args);
+    });
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  await screen.findByText("Results 1–2 of 3");
+  expect(corrected).toHaveBeenCalledWith(true);
+  expect(admissions.mock.calls.map(([, body]) => body.offset)).toEqual([2, 0]);
+  await act(async () => {
+    releasePost();
+    await admissions.mock.results[0].value;
+  });
+  expect(screen.getByText("MusicBrainz anthology")).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  admissions.mockRestore();
 
   server.use(
     http.get("/api/provider-catalog/releases", () =>

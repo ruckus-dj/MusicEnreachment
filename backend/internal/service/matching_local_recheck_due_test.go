@@ -147,6 +147,14 @@ func TestRunMatchingLocalRecheckDue(t *testing.T) {
 			retriever := &exactLocalRecheckRetrieverStub{provider: &mbcatalog.Catalog{Scope: scope, Cache: cache, Transport: transport}}
 			store := &exactLocalRecheckRepositoryStub{target: target}
 			recheck := NewMatchingLocalRecheckService(store, retriever).WithPublicationAdmission(nil, reconcileRiverStub{})
+			if enabled {
+				target.Captures = nil
+				if err := recheck.RunMatchingLocalRecheckDue(t.Context(), id, due); err != nil ||
+					store.dispatches != 0 || store.retains != 0 || retriever.resolved != 0 {
+					t.Fatalf("dispatched before audio readiness: %+v, %v", store, err)
+				}
+				target.Captures = captures
+			}
 			if err := recheck.RunMatchingLocalRecheckDue(t.Context(), id, due); err != nil {
 				t.Fatal(err)
 			}

@@ -1223,11 +1223,15 @@ it("keeps AcoustID verification, source pins and published matches independent a
   const actionReads: string[] = [];
   let standardAvailable = true;
   let useDefaults = false;
+  let localEnabled = true;
   let mbEnabled = true;
   const standardRead = vi.fn(async () => ({ state: "succeeded" as const }));
   const matching = renderHook(
     (threshold: number) => {
-      const catalogs = mbEnabled ? ["Local", "MusicBrainz"] : ["Local"];
+      const catalogs = [
+        ...(localEnabled ? ["Local"] : []),
+        ...(mbEnabled ? ["MusicBrainz"] : []),
+      ];
       const sources = useDemoPriorities(library, ["MusicBrainz", "Local"]);
       const standard = useDemoLibraryProviderRefresh(
         useDefaults
@@ -2015,6 +2019,15 @@ it("keeps AcoustID verification, source pins and published matches independent a
   act(() => old?.onConfirm());
   expect(save).not.toHaveBeenCalled();
   expect(model()?.stale).toBe(true);
+  act(() => model()?.onLoad());
+  expect(model()?.positions?.[0].selectedTargetId).toBe(weak.choices[0].id);
+  localEnabled = false;
+  matching.rerender(0.8);
+  expect(model()?.disabledDraftCatalog).toBe("Local");
+  expect(model()?.error).toBeUndefined();
+  expect(model()?.stale).toBe(true);
+  localEnabled = true;
+  matching.rerender(0.8);
   act(() => model()?.onLoad());
   expect(model()?.positions?.[0].selectedTargetId).toBe(weak.choices[0].id);
   const refreshedRows = model()?.positions;

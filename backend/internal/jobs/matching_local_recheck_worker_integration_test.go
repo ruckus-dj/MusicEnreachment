@@ -2235,7 +2235,120 @@ func verifyMatchingLocalRecheckHandoffRedelivery(
 		persistence.MatchingLocalRecheckFetchJobKind, id.String()).Scan(ctx, &fetchCount); err != nil || fetchCount != 1 {
 		t.Fatalf("recovered settlement fetched again: fetches=%d err=%v", fetchCount, err)
 	}
+	verifyLocalComparisonRecovery(t, ctx, db, id, handoffID, fetchArgs.Due)
 	executeMatchingLocalRecheckSettlement(t, ctx, fixture, runner, id, fetchArgs.Due)
+}
+
+// Use the real accepted handoff to exercise the transaction boundary, including
+// a rejected failure write, loss of a delivery and rollback after comparison.
+func verifyLocalComparisonRecovery(t *testing.T, ctx context.Context, db *bun.DB, id, handoffID uuid.UUID, due time.Time) {
+	t.Helper()
+	var source persistence.AutomaticFallbackProviderSource
+	if err := db.NewRaw(`SELECT provider_source_id AS id, provider_id, endpoint, configuration_identity
+		FROM matching_local_recheck_handoff WHERE id=?`, handoffID).Scan(ctx, &source); err != nil {
+		t.Fatal(err)
+	}
+	repository := persistence.NewIncomingMatchCandidateRepository(db)
+	target, handoff, err := repository.ReadMatchingLocalRecheckHandoffTarget(ctx, id, due, source)
+	if err != nil || target == nil || handoff == nil || handoff.ID != handoffID {
+		t.Fatalf("missing accepted comparison inputs: %v", err)
+	}
+	claim := *target
+	claim.HandoffID = handoffID
+	var saved service.MatchingLocalRecheckRetrievalResult
+	if err := json.Unmarshal(handoff.Retrieval, &saved); err != nil || len(saved.Evidence) != 1 {
+		t.Fatalf("invalid comparison evidence: %v", err)
+	}
+	evidence := saved.Evidence
+	evidence[0].CanonicalDependencies = saved.CanonicalDependencies
+	evidence[0].CanonicalScoringDependencies = saved.CanonicalScoringDependencies
+	outdated := slices.Clone(evidence)
+	outdated[0].AcceptedProjectionRevision = strings.Repeat("0", 64)
+	ran, err := repository.CompareMatchingLocalRecheck(ctx, claim, outdated, "changed", func() error {
+		return errors.New("compared a stale provider projection")
+	})
+	if ran || err != nil {
+		t.Fatalf("stale provider comparison: ran=%v err=%v", ran, err)
+	}
+	stale := claim
+	stale.Threshold = 0.9
+	ran, err = repository.CompareMatchingLocalRecheck(ctx, stale, evidence, "changed", func() error {
+		return errors.New("compared a stale threshold")
+	})
+	if ran || err != nil {
+		t.Fatalf("stale comparison: ran=%v err=%v", ran, err)
+	}
+	// A parent interruption during scoring does not exhaust this input.
+	parent, interrupt := context.WithCancel(ctx)
+	ran, err = repository.CompareMatchingLocalRecheck(parent, claim, evidence, "changed", func() error {
+		interrupt()
+		return persistence.ErrEditionInterrupted
+	})
+	interrupt()
+	if !ran || !errors.Is(err, persistence.ErrEditionInterrupted) {
+		t.Fatalf("interrupted comparison: ran=%v err=%v", ran, err)
+	}
+	for _, failure := range []error{context.DeadlineExceeded, sql.ErrConnDone, fmt.Errorf("independent failure: %w", context.Canceled)} {
+		key := uuid.NewString()
+		worker, cancel := context.WithCancel(ctx)
+		ran, err := repository.CompareMatchingLocalRecheck(worker, claim, evidence, key, func() error {
+			cancel()
+			return failure
+		})
+		cancel()
+		if !ran || !errors.Is(err, failure) {
+			t.Fatalf("comparison failure: ran=%v err=%v", ran, err)
+		}
+		original := claim.HandoffID
+		claim.HandoffID = uuid.New()
+		if _, err := db.ExecContext(ctx, `UPDATE matching_local_recheck_handoff SET id=? WHERE id=?`, claim.HandoffID, original); err != nil {
+			t.Fatal(err)
+		}
+		restarted := persistence.NewIncomingMatchCandidateRepository(db)
+		ran, err = restarted.CompareMatchingLocalRecheck(ctx, claim, evidence, key, func() error {
+			return errors.New("repeated terminal comparison")
+		})
+		if ran || err != nil {
+			t.Fatalf("failure lost on restart: ran=%v err=%v", ran, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE matching_local_recheck_handoff SET id=? WHERE id=?`, original, claim.HandoffID); err != nil {
+			t.Fatal(err)
+		}
+		claim.HandoffID = original
+	}
+	// A failed write is an unknown outcome, not a successful settlement.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE matching_local_recheck ADD CONSTRAINT reject_comparison
+		CHECK (NOT jsonb_exists(failed_comparisons, 'changed')) NOT VALID`); err != nil {
+		t.Fatal(err)
+	}
+	ran, err = repository.CompareMatchingLocalRecheck(ctx, claim, evidence, "changed", func() error { return context.DeadlineExceeded })
+	if !ran || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "outcome uncertain") ||
+		!strings.Contains(err.Error(), "reject_comparison") {
+		t.Fatalf("lost failure or recording error: ran=%v err=%v", ran, err)
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE matching_local_recheck DROP CONSTRAINT reject_comparison`); err != nil {
+		t.Fatal(err)
+	}
+	// A successful score with no committed application is unfinished.
+	for attempt := range 2 {
+		ran, err := repository.CompareMatchingLocalRecheck(ctx, claim, evidence, "changed", func() error { return nil })
+		if !ran || err != nil {
+			t.Fatalf("lost unfinished application: ran=%v err=%v", ran, err)
+		}
+		if attempt == 0 {
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM matching_local_recheck WHERE id=?`, id); err != nil {
+				_ = tx.Rollback()
+				t.Fatal(err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }
 
 func retryMatchingLocalRecheck(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, runner *service.MatchingLocalRecheckService, recheckID uuid.UUID) {

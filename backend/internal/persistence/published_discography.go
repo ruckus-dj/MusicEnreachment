@@ -30,7 +30,7 @@ const reviewedArtistSQL = `COALESCE(schedule.source_id=list.provider_source_id
 // artist binding can appear long after another album populated the cache.
 func (repository *ProviderCacheRepository) ReviewInitialArtist(ctx context.Context, source AutomaticFallbackProviderSource, now time.Time, score PublishedChangeScorer) error {
 	var target artistTarget
-	var delta MusicBrainzEditionDelta
+	delta := MusicBrainzEditionDelta{Kind: "artist"}
 	err := repository.db.NewRaw(`SELECT target.release_id,target.artist_mbid,list.content_revision,
 		COALESCE(incumbent.binding_provider_key,'')`+artistReviewFrom+`
 		AND list.pending_release_mbids='[]' AND NOT `+reviewedArtistSQL+`
@@ -98,7 +98,7 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 	args := PublishedSearchArgs{ReleaseID: id, Code: "musicbrainz", SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
 	var waiting bool
 	var negative *artistMiss
-	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	err := runEditionTx(ctx, repository.db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -173,7 +173,7 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 			if album.Snapshot.CanonicalDependencies == nil || album.Snapshot.Source.ID != source.ID || len(album.Snapshot.Releases) != len(keys) {
 				return ErrIncomingMatchConflict
 			}
-			result, err = score(ctx, args.Code, album)
+			result, err = attempt.score(ctx, tx, args, delta, album, score)
 			if err != nil {
 				return err
 			}
@@ -292,6 +292,13 @@ type artistMiss struct {
 }
 
 type artistMisses map[artistTarget]*artistMiss
+
+// ReviewUnboundArtists lets independent albums progress even when a failed
+// incumbent blocks ACK. Negative decisions still require the normal ACK.
+func (repository *ProviderCacheRepository) ReviewUnboundArtists(ctx context.Context, source AutomaticFallbackProviderSource, delta MusicBrainzEditionDelta, score PublishedChangeScorer) error {
+	_, err := repository.reviewArtistDelta(ctx, source, delta, score)
+	return err
+}
 
 func (repository *ProviderCacheRepository) reviewArtistDelta(ctx context.Context, source AutomaticFallbackProviderSource, delta MusicBrainzEditionDelta, score PublishedChangeScorer) (artistMisses, error) {
 	targets, err := artistTargets(ctx, repository.db, source, delta)

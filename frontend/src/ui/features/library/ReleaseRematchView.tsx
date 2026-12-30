@@ -84,6 +84,7 @@ export type ReleaseRematchModel = {
   editions?: { id: string; edition: EditionInfo }[];
   recording?: (recordingId: string) => EntityRematchModel | undefined;
   directLookupDisabled?: boolean;
+  disabledDraftCatalog?: string;
   search?: ManualSearchViewProps & {
     operation?: {
       operation_id: string;
@@ -535,6 +536,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                   isDisabled={
                     model.busy ||
                     (!!refresh && !refresh.refreshed && !refresh.retry) ||
+                    !!model.disabledDraftCatalog ||
                     model.directLookupDisabled ||
                     !model.candidate.trim() ||
                     (!!model.editions && (!edition || !!model.error))
@@ -657,13 +659,19 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
               model.receipt.reason === "busy" && (
                 <CommandReceipt receipt={model.receipt} locale={model.locale} />
               )}
-            {model.stale && !refresh && (
+            {model.disabledDraftCatalog ? (
+              <p role="alert">
+                {ru
+                  ? `Каталог ${model.disabledDraftCatalog} отключён. Включите его, чтобы обновить расстановку. Черновик сохранён.`
+                  : `${model.disabledDraftCatalog} is disabled. Enable it to refresh the mapping. Your draft is preserved.`}
+              </p>
+            ) : model.stale && !refresh ? (
               <p role="alert">
                 {ru
                   ? "Данные изменились. Обновите и проверьте назначения."
                   : "Data changed. Refresh and review the mapping."}
               </p>
-            )}
+            ) : null}
             {duplicate && (
               <p role="alert">
                 {ru ? "Позиция выбрана дважды" : "Duplicate target position"}

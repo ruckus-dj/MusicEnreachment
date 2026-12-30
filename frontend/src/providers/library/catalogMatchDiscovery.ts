@@ -19,7 +19,7 @@ import {
   applicableCatalogs,
   localSearch,
   musicBrainzSearch,
-  musicBrainzSlots,
+  musicBrainzWindow,
 } from "../editionSearch";
 import { matchToken, requireMatch } from "./catalogMatchPreview";
 import { isUuid } from "./libraryRoute";
@@ -189,7 +189,8 @@ export async function findCatalogPage(
   const scope = catalogs.join(",");
   const page: CatalogPage = { scope, offset };
   let restarted = false;
-  if (enabled.includes(localSearch)) {
+  async function loadLocal() {
+    if (!enabled.includes(localSearch)) return;
     const unknown = previous?.localFailed && previous.localTotal === undefined;
     if (retry === "musicbrainz" || (unknown && !retry)) {
       page.local = previous?.local;
@@ -219,14 +220,49 @@ export async function findCatalogPage(
       }
     }
   }
-  signal.throwIfAborted();
-  if (!enabled.includes(musicBrainzSearch)) return page;
-  const total = page.localTotal ?? 0;
-  const input: CatalogMatchSearch = {
+
+  async function loadRemote(
+    input: CatalogMatchSearch,
+    signal: AbortSignal,
+    readId?: string,
+  ) {
+    const remote: Omit<CatalogPage, "scope" | "offset"> = {
+      remoteInput: input,
+    };
+    try {
+      const result = await discover(releaseId, input, signal, readId, (id) => {
+        remote.remoteId = id;
+      });
+      remote.operation = result.operation;
+      remote.remote = result.page;
+    } catch {
+      remote.remoteFailed = true;
+    }
+    return remote;
+  }
+
+  const local = loadLocal();
+  const enabledMB = enabled.includes(musicBrainzSearch);
+  const initial: CatalogMatchSearch = {
     provider: "musicbrainz",
     query,
-    offset: Math.max(0, page.offset - total),
-    limit: Math.max(1, musicBrainzSlots(limit, page.offset, total)),
+    ...musicBrainzWindow(limit, offset, previous?.localTotal),
+  };
+  const tentative = new AbortController();
+  const cancel = () => tentative.abort();
+  const start = enabledMB && !retry;
+  if (start) signal.addEventListener("abort", cancel, { once: true });
+  const started = start
+    ? loadRemote(initial, tentative.signal).finally(() =>
+        signal.removeEventListener("abort", cancel),
+      )
+    : undefined;
+  await local;
+  signal.throwIfAborted();
+  if (!enabledMB) return page;
+  const input = {
+    ...initial,
+    ...musicBrainzWindow(limit, page.offset, page.localTotal),
   };
   const last = previous?.remoteInput;
   if (
@@ -247,30 +283,22 @@ export async function findCatalogPage(
     };
   }
   const readId = retry === "musicbrainz" ? previous?.remoteId : undefined;
-  page.remoteInput =
+  const remoteInput =
     retry === "musicbrainz" &&
     last &&
     last.offset === input.offset &&
     last.limit >= input.limit
       ? last
       : input;
-  try {
-    const result = await discover(
-      releaseId,
-      page.remoteInput,
-      signal,
-      readId,
-      (id) => {
-        page.remoteId = id;
-      },
-    );
-    page.operation = result.operation;
-    page.remote = result.page;
-  } catch {
-    signal.throwIfAborted();
-    page.remoteFailed = true;
-  }
-  return page;
+  const covered =
+    initial.offset === input.offset && initial.limit >= input.limit;
+  if (started && !covered) cancel();
+  const remote =
+    started && covered
+      ? await started
+      : await loadRemote(remoteInput, signal, readId);
+  signal.throwIfAborted();
+  return { ...remote, ...page };
 }
 
 export async function readRefreshAction(

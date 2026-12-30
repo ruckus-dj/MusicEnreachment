@@ -14,6 +14,9 @@ import (
 
 // PublishedAlbum holds the common inputs for scoring the incumbent and challengers.
 type PublishedAlbum struct {
+	// AdmitEdition is used only by MusicBrainz list comparisons, after
+	// projection and validation but before the first trial.
+	AdmitEdition  func(string) error `json:"-"`
 	editionInputs string
 	CurrentKey    string
 	Positions     map[uuid.UUID]domain.MediaVariantID

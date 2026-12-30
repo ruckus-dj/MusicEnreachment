@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -36,6 +39,7 @@ const (
 // writes those facts itself. Every method keeps the exact source veto unless an
 // explicit settlement succeeds.
 type matchingLocalRecheckRepository interface {
+	CompareMatchingLocalRecheck(context.Context, persistence.MatchingLocalRecheckTarget, []persistence.MatchingProviderLayoutEvidence, string, func() error) (bool, error)
 	RetireExactSupersededMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (bool, error)
 	ReadExactDueMatchingLocalRecheck(context.Context, uuid.UUID, time.Time) (*persistence.MatchingLocalRecheckTarget, error)
 	ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) (persistence.MatchingLocalRecheckPublicationPreflight, error)
@@ -75,6 +79,9 @@ func (service *MatchingLocalRecheckService) RunMatchingLocalRecheckDue(ctx conte
 	}
 	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
+	}
+	if len(target.Captures) == 0 || !matchingGroupAudioReady(target.Captures) {
+		return nil // The due sweep re-reads readiness without spending a comparison.
 	}
 	if err := service.dispatch(ctx, target); err != nil {
 		return fmt.Errorf("dispatch Local matching recheck %s: %w", id, err)
@@ -145,6 +152,18 @@ func (service *MatchingLocalRecheckService) dispatch(ctx context.Context, target
 		}
 		return fmt.Errorf("resolve MusicBrainz provider source: %w", err)
 	}
+	if target.HasFailedComparisons {
+		// Recovery still has to observe changed cache evidence. Use the due
+		// delivery itself on this same queue instead of continuously enqueueing
+		// settlements for a failed comparison.
+		current, handoff, err := service.repository.ReadMatchingLocalRecheckHandoffTarget(ctx, target.ID, target.Next, source)
+		if err != nil || current == nil {
+			return err
+		}
+		if handoff != nil {
+			return service.resumeHandoff(ctx, current, handoff, source)
+		}
+	}
 	err = service.repository.DispatchMatchingLocalRecheck(ctx, *target, source, service.river)
 	if errors.Is(err, persistence.ErrCatalogDisabled) {
 		return service.postpone(ctx, *target, matchingLocalRecheckOutageDelay)
@@ -180,6 +199,9 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 	}
 	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
+	}
+	if len(target.Captures) == 0 || !matchingGroupAudioReady(target.Captures) {
+		return nil // The due sweep re-reads readiness without spending a comparison.
 	}
 	wait := persistence.IdentificationWait{ID: target.ID, Due: target.Next}
 	identified, err := identifyMatchingGroup(ctx, service.retriever, target.Captures, wait)
@@ -259,6 +281,10 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 	if target == nil || handoff == nil || handoff.ID != args.HandoffID {
 		return nil
 	}
+	return service.resumeHandoff(ctx, target, handoff, source)
+}
+
+func (service *MatchingLocalRecheckService) resumeHandoff(ctx context.Context, target *persistence.MatchingLocalRecheckTarget, handoff *persistence.MatchingLocalRecheckHandoff, source persistence.AutomaticFallbackProviderSource) error {
 	target.HandoffID = handoff.ID
 	if !target.MusicBrainzPreferred {
 		return service.retain(ctx, *target, nil, "")
@@ -275,6 +301,7 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckSettlemen
 	}
 	var retrieval catalog.Candidates
 	var result MatchingLocalRecheckRetrievalResult
+	var err error
 	if err = json.Unmarshal(handoff.Retrieval, &result); err != nil {
 		err = fmt.Errorf("%w: invalid durable retrieval", ErrMatchingLocalRecheckMusicBrainzIncomplete)
 	} else {
@@ -307,6 +334,54 @@ func validateLocalRecheckContinuationOwner(target *persistence.MatchingLocalRech
 	return nil
 }
 
+// A partial cache or a temporarily missing analysis is not a failed
+// comparison. Keep the veto and allow discovery to supply the missing inputs.
+func localComparisonKey(input MatchingLayoutRecheckInput) (string, error) {
+	mb := input.MusicBrainz
+	if len(mb.Layouts) == 0 || len(mb.Releases) != len(mb.Layouts) || len(mb.Shortlist) != len(mb.Layouts) {
+		return "", nil
+	}
+	view, conflicts, err := matchingLayoutStageFiles(input.Captures)
+	if err != nil || matchingLayoutRecheckLocalPairs(view.Files, input.CurrentLocal, input.CurrentLocalAssignments) != "" {
+		return "", nil
+	}
+	stage, err := validateMatchingLayout(conflicts, mb.Shortlist, mb.Layouts, input.Threshold)
+	if err != nil || stage.Decision.Status == MatchingLayoutSelectionIndeterminate {
+		return "", nil
+	}
+	// Hash the scorer's effective inputs and the IDs used to project the
+	// decision. Delivery, observation times and field authority are fences,
+	// not new scoring inputs. Local only establishes the incumbent identities.
+	sources, err := matchingSources(view.Files, input.Captures, false)
+	if err != nil || len(sources) == 0 {
+		return "", err
+	}
+	type edition struct {
+		ID     uuid.UUID
+		Tracks []uuid.UUID
+		Card   matching.TrialRelease
+	}
+	editions := make(map[string]edition, len(mb.Layouts))
+	acoustic := acousticByRecording(input.Captures, input.MusicBrainzAcoustIDScores)
+	for i, layout := range mb.Layouts {
+		card, err := matchingEdition(mb.Releases[i], layout, acoustic)
+		if err != nil {
+			return "", err
+		}
+		value := edition{ID: layout.ID, Card: card}
+		for _, track := range layout.Tracks {
+			value.Tracks = append(value.Tracks, track.ID)
+		}
+		editions[layout.ProviderKey] = value
+	}
+	hash := sha256.New()
+	err = json.NewEncoder(hash).Encode([]any{input.Threshold, sources, input.CurrentLocal.ID, input.CurrentLocalAssignments, editions})
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
 func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *persistence.MatchingLocalRecheckTarget, retrieval catalog.Candidates) error {
 	if len(retrieval.Evidence) == 0 {
 		// A no-result without accepted provider evidence cannot retire the veto:
@@ -329,18 +404,42 @@ func (service *MatchingLocalRecheckService) settle(ctx context.Context, target *
 		CurrentLocalAssignments: target.Assignments,
 		Threshold:               target.Threshold,
 	}
-	result, err := RecheckMatchingLayout(ctx, input)
+	key, err := localComparisonKey(input)
 	if err != nil {
-		return errors.Join(fmt.Errorf("compare Local and MusicBrainz layouts: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
+		return fmt.Errorf("identify Local comparison inputs: %w", err)
 	}
-	if result.Status == MatchingLayoutRecheckMusicBrainz {
-		decision, err := result.MusicBrainz.DurableDecision()
-		if err != nil {
-			return errors.Join(fmt.Errorf("project MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
+	if key == "" {
+		return service.postpone(ctx, *target, matchingLocalRecheckRetryDelay)
+	}
+	var result MatchingLayoutRecheck
+	var decision persistence.MatchingLayoutDecision
+	calculated, err := service.repository.CompareMatchingLocalRecheck(ctx, *target, retrieval.Evidence, key, func() error {
+		var compareErr error
+		result, compareErr = RecheckMatchingLayout(ctx, input)
+		// Only the pure comparison can report a direct parent interruption.
+		// A timeout or another failure racing cancellation is still terminal.
+		if compareErr == context.Canceled && ctx.Err() == context.Canceled {
+			return persistence.ErrEditionInterrupted
+		}
+		if compareErr != nil {
+			return fmt.Errorf("compare Local and MusicBrainz layouts: %w", compareErr)
+		}
+		if result.Status != MatchingLayoutRecheckMusicBrainz {
+			return nil
+		}
+		decision, compareErr = result.MusicBrainz.DurableDecision()
+		if compareErr != nil {
+			return fmt.Errorf("project MusicBrainz layout decision: %w", compareErr)
 		}
 		if err := decision.Validate(target.Threshold, matchingLocalRecheckMembers(target.Captures), retrieval.Layouts); err != nil {
-			return errors.Join(fmt.Errorf("validate MusicBrainz layout decision: %w", err), service.postpone(ctx, *target, matchingLocalRecheckRetryDelay))
+			return fmt.Errorf("validate MusicBrainz layout decision: %w", err)
 		}
+		return nil
+	})
+	if err != nil || !calculated {
+		return err
+	}
+	if result.Status == MatchingLayoutRecheckMusicBrainz {
 		err = service.apply(ctx, *target, retrieval.Evidence, decision)
 		if errors.Is(err, persistence.ErrMatchingAlbumReview) {
 			review := *target

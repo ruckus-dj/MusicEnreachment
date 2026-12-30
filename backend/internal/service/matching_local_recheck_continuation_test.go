@@ -372,6 +372,67 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 			ID: uuid.New(), MusicBrainzPreferred: true, Local: input.CurrentLocal, Captures: input.Captures,
 			Assignments: input.CurrentLocalAssignments, Threshold: input.Threshold,
 		}
+		parent, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		interrupted := &localContinuationRepository{target: target, beforeCompare: cancel}
+		if err := NewMatchingLocalRecheckService(interrupted, nil).settle(parent, &target, fallback); err != persistence.ErrEditionInterrupted ||
+			interrupted.comparisons != 1 || interrupted.applied != nil || interrupted.retained || interrupted.postponed {
+			t.Fatalf("direct parent interruption: %+v, %v", interrupted, err)
+		}
+		// Incomplete evidence must not consume the one comparison for these
+		// inputs. A failure once comparison begins survives a new delivery.
+		probe := &localContinuationRepository{target: target}
+		incomplete := fallback
+		incomplete.Releases = nil
+		if err := NewMatchingLocalRecheckService(probe, nil).settle(t.Context(), &target, incomplete); err != nil ||
+			!probe.postponed || probe.comparisons != 0 {
+			t.Fatalf("admitted missing scoring inputs: %+v, %v", probe, err)
+		}
+		probe.postponed = false
+		broken := fallback
+		broken.Layouts = slices.Clone(fallback.Layouts)
+		broken.Layouts[0].Tracks = slices.Clone(broken.Layouts[0].Tracks)
+		// The graph can be scored, but its winning positions cannot be
+		// projected to a unique pair of provider track identities.
+		broken.Layouts[0].Tracks[1].ID = broken.Layouts[0].Tracks[0].ID
+		broken, err = broken.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := NewMatchingLocalRecheckService(probe, nil).settle(t.Context(), &target, broken); err == nil ||
+			probe.comparisons != 1 || probe.postponed || probe.applied != nil || probe.retained {
+			t.Fatalf("comparison error rescheduled or settled: %+v, %v", probe, err)
+		}
+		next := target
+		next.Next, next.HandoffID = time.Now(), uuid.New()
+		next.CaptureDigest = "reobserved"
+		next.Captures = slices.Clone(next.Captures)
+		next.Captures[0].MetadataObservedAt = &next.Next
+		broken.Layouts[0].FetchOrder++
+		broken.Layouts[0].Tracks[0].Authority++
+		next.HasFailedComparisons = true
+		witness, err := matchingLocalRecheckWitness(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := matchingLocalRecheckRetrievalResult(broken)
+		saved.Owner = &MatchingLocalRecheckContinuationOwner{RecheckID: next.ID, Due: next.Next, Target: witness}
+		data, err := json.Marshal(saved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe.target = next
+		probe.handoff = persistence.MatchingLocalRecheckHandoff{ID: next.HandoffID, Retrieval: data}
+		cache := &localContinuationRetriever{accepted: &broken}
+		restarted := NewMatchingLocalRecheckService(probe, cache).WithPublicationAdmission(nil, reconcileRiverStub{})
+		if err := restarted.dispatch(t.Context(), &next); err != nil || cache.resumes != 1 ||
+			probe.comparisons != 1 || probe.postponed || probe.applied != nil || probe.retained {
+			t.Fatalf("replayed failed comparison: %+v, %v", probe, err)
+		}
+		if err := NewMatchingLocalRecheckService(probe, nil).settle(t.Context(), &next, fallback); err != nil ||
+			probe.comparisons != 2 || probe.applied == nil {
+			t.Fatalf("lost corrected MusicBrainz inputs: %+v, %v", probe, err)
+		}
 		for _, conflict := range []error{persistence.ErrIncomingMatchConflict, persistence.ErrMatchingManualProtection} {
 			blocked := &localContinuationRepository{target: target, applyErr: conflict}
 			if err := NewMatchingLocalRecheckService(blocked, nil).settle(t.Context(), &target, fallback); err != nil ||
@@ -412,15 +473,33 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 
 type localContinuationRepository struct {
 	matchingLocalRecheckRepository
-	target       persistence.MatchingLocalRecheckTarget
-	handoff      persistence.MatchingLocalRecheckHandoff
-	epoch        uuid.UUID
-	appliedEpoch uuid.UUID
-	applyErr     error
-	applied      *persistence.MatchingLayoutDecision
-	postponed    bool
-	retained     bool
-	candidate    *persistence.MatchingLayoutDecision
+	beforeCompare func()
+	comparisons   int
+	failedKey     string
+	target        persistence.MatchingLocalRecheckTarget
+	handoff       persistence.MatchingLocalRecheckHandoff
+	epoch         uuid.UUID
+	appliedEpoch  uuid.UUID
+	applyErr      error
+	applied       *persistence.MatchingLayoutDecision
+	postponed     bool
+	retained      bool
+	candidate     *persistence.MatchingLayoutDecision
+}
+
+func (repo *localContinuationRepository) CompareMatchingLocalRecheck(_ context.Context, _ persistence.MatchingLocalRecheckTarget, _ []persistence.MatchingProviderLayoutEvidence, key string, compare func() error) (bool, error) {
+	if key == repo.failedKey {
+		return false, nil
+	}
+	repo.comparisons++
+	if repo.beforeCompare != nil {
+		repo.beforeCompare()
+	}
+	err := compare()
+	if err != nil && err != persistence.ErrEditionInterrupted {
+		repo.failedKey = key
+	}
+	return true, err
 }
 
 func (repo *localContinuationRepository) ReadMatchingLocalRecheckPublicationCandidates(context.Context, persistence.MatchingLocalRecheckTarget, persistence.MatchingLayoutDecision, uuid.UUID) (persistence.MatchingLocalRecheckPublicationPreflight, error) {
@@ -489,7 +568,19 @@ func (repo *localContinuationRepository) ReadMatchingLocalRecheckHandoffTarget(_
 	return &target, &repo.handoff, nil
 }
 
-type localContinuationRetriever struct{ ProviderFetchService }
+type localContinuationRetriever struct {
+	ProviderFetchService
+	accepted *catalog.Candidates
+	resumes  int
+}
+
+func (retriever *localContinuationRetriever) ResumeMatchingLocalRecheckMusicBrainz(ctx context.Context, source persistence.AutomaticFallbackProviderSource, captures []persistence.IncomingGroupingCapture, result MatchingLocalRecheckRetrievalResult) (catalog.Candidates, error) {
+	if retriever.accepted == nil {
+		return retriever.ProviderFetchService.ResumeMatchingLocalRecheckMusicBrainz(ctx, source, captures, result)
+	}
+	retriever.resumes++
+	return *retriever.accepted, nil
+}
 
 func (*localContinuationRetriever) ResolveCurrentMusicBrainzSource(context.Context) (persistence.AutomaticFallbackProviderSource, error) {
 	return persistence.AutomaticFallbackProviderSource{ID: uuid.New()}, nil

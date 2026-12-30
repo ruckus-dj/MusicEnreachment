@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -766,8 +767,16 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	seedList(artist.ProviderKey, f.releaseKey)
 	needs(false)
+	// Synthetic scorer uses just the threshold. Production trial projection
+	// and both admission callbacks are covered in TestComparePublishedEditions.
+	admit := func(album PublishedAlbum) error {
+		return album.AdmitEdition(strconv.FormatFloat(album.Threshold, 'g', -1, 64))
+	}
 	calls := 0
 	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := admit(album); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		calls++
 		if code != "musicbrainz" || album.CurrentKey != "" || album.Snapshot.CanonicalDependencies == nil ||
 			len(album.Snapshot.Releases) != 1 || album.Snapshot.Releases[0].ID != proposal.Target {
@@ -791,6 +800,26 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	initial(0, 0) // Release alone cannot substitute for the Recording.
 	seedPublishedRecording(t, f)
+	// Expire the transaction's caller inside the admitted scorer, then
+	// repeat discovery through a new repository over the same database.
+	timeout, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	err = f.cache.ReviewInitialArtist(timeout, source, now, func(ctx context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := admit(album); err != nil {
+			return PublishedSearchResult{}, err
+		}
+		<-ctx.Done()
+		return PublishedSearchResult{}, ctx.Err()
+	})
+	cancel()
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, ErrEditionScoreBlocked) {
+		t.Fatalf("persist timed out review: %v", err)
+	}
+	if err := NewProviderCacheRepository(db).ReviewInitialArtist(ctx, source, now.Add(time.Hour), score); err != nil {
+		t.Fatal(err)
+	}
+	initial(0, 0)
+	exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('matching_pair_threshold','0.78')
+		ON CONFLICT (setting_name) DO UPDATE SET setting_value=excluded.setting_value`)
 	initial(1, 1)
 	initial(1, 1)
 
@@ -872,6 +901,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	rebound := 0
 	for range 2 {
 		if err := f.cache.ReviewInitialArtist(ctx, source, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+			if err := admit(album); err != nil {
+				return PublishedSearchResult{}, err
+			}
 			rebound++
 			if rows := album.Snapshot.Releases; len(rows) != 1 || rows[0].ID != a.ID {
 				t.Fatalf("rebound guest candidates = %+v", rows)
@@ -891,6 +923,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	full, single := 0, 0
 	var c ProviderRelease
 	compare := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := admit(album); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		r := album.Snapshot.Releases
 		switch {
 		case len(r) == 2 && ((r[0].ID == a.ID && r[1].ID == proposal.Target) || (r[1].ID == a.ID && r[0].ID == proposal.Target)):
@@ -1031,11 +1066,114 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		if err := f.cache.AcknowledgeEditionDelta(ctx, source, *delta, score); !errors.Is(err, ErrIncomingMatchConflict) {
 			t.Fatalf("unscored secondary edition acknowledged: %v", err)
 		}
+		if list == key {
+			// Force both writer-first orders after the serializable snapshot
+			// exists. Neither a live writer nor a newer committed row can
+			// let this delivery enter the scorer.
+			const touch = `UPDATE catalog_search_schedule SET retry_after=retry_after WHERE release_id=? AND code=?`
+			apply := NewSetupManagerRepository(db).ApplyPublishedEditions
+			for _, state := range []string{"55P03", "40001"} {
+				err = apply(ctx, source.ID, source.ConfigurationIdentity, delta,
+					func(ctx context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+						blocked := func() error {
+							err := admit(album)
+							assertTrackEditionSQLState(t, err, state)
+							return err
+						}
+						if state == "40001" {
+							exec(touch, f.release, "musicbrainz")
+							return uuid.Nil, nil, blocked()
+						}
+						err := db.RunInTx(ctx, nil, func(ctx context.Context, writer bun.Tx) error {
+							if _, err := writer.ExecContext(ctx, touch, f.release, "musicbrainz"); err != nil {
+								return err
+							}
+							return blocked()
+						})
+						return uuid.Nil, nil, err
+					})
+				assertTrackEditionSQLState(t, err, state)
+			}
+			interrupted, interrupt := context.WithCancel(ctx)
+			defer interrupt()
+			err = apply(interrupted, source.ID, source.ConfigurationIdentity, delta,
+				func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+					if err := admit(album); err != nil {
+						return uuid.Nil, nil, err
+					}
+					interrupt()
+					return uuid.Nil, nil, ErrEditionInterrupted
+				})
+			if !errors.Is(err, ErrEditionInterrupted) || errors.Is(err, ErrEditionScoreBlocked) {
+				t.Fatalf("interrupted comparison = %v", err)
+			}
+
+			failed := 0
+			for i := range 2 {
+				retry, err := NewProviderCacheRepository(db).ReadyEditionDelta(ctx, source, now)
+				if err != nil || retry == nil || retry.ListMBID != key {
+					t.Fatalf("failed comparison lost pending list: %+v, %v", retry, err)
+				}
+				scoring, stop := context.WithCancel(ctx)
+				err = NewSetupManagerRepository(db).ApplyPublishedEditions(scoring, source.ID, source.ConfigurationIdentity, retry,
+					func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+						if err := admit(album); err != nil {
+							return uuid.Nil, nil, err
+						}
+						failed++
+						// Scorer first. A different row stays writable, but the
+						// same row cannot advance between admission and failure.
+						writerErr := db.RunInTx(ctx, nil, func(ctx context.Context, writer bun.Tx) error {
+							return withMetadataCAS(ctx, writer, func() error {
+								if err := writeCurrentMatchingRow(ctx, writer, "independent schedule", touch, f.release, "local"); err != nil {
+									t.Fatalf("unrelated writer blocked: %v", err)
+								}
+								_, err := writer.ExecContext(ctx, touch, f.release, "musicbrainz")
+								return err
+							})
+						})
+						assertTrackEditionSQLState(t, writerErr, "55P03")
+						stop()
+						return uuid.Nil, nil, sql.ErrConnDone
+					})
+				stop()
+				if !errors.Is(err, ErrEditionScoreBlocked) || failed != 1 || errors.Is(err, sql.ErrConnDone) != (i == 0) {
+					t.Fatalf("secondary attempts=%d, err=%v", failed, err)
+				}
+			}
+			// A second artist can fail independently with the very same
+			// synthetic inputs. Both keys must survive until inputs change.
+			seedList(pendingGuest, a.ProviderKey)
+			bindGuest(pendingGuest, 3)
+			coincident, cancelParent := context.WithCancel(ctx)
+			err = f.cache.ReviewInitialArtist(coincident, source, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+				if err := admit(album); err != nil {
+					return PublishedSearchResult{}, err
+				}
+				failed++
+				cancelParent()
+				return PublishedSearchResult{}, context.Canceled
+			})
+			cancelParent()
+			if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrEditionScoreBlocked) || failed != 2 {
+				t.Fatalf("independent artist attempts=%d, err=%v", failed, err)
+			}
+			var both bool
+			if err := db.NewRaw(`SELECT jsonb_exists_all(failed_edition_inputs,ARRAY[?,?]::text[])
+				FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
+				"artist:"+key, "artist:"+pendingGuest, f.release).Scan(ctx, &both); err != nil || !both {
+				t.Fatalf("failed artist markers = %v, %v", both, err)
+			}
+			exec(`UPDATE app_setting SET setting_value='0.79' WHERE setting_name='matching_pair_threshold'`)
+		}
 		compare := func() {
 			t.Helper()
 			compared := false
 			err := NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
 				func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+					if err := admit(album); err != nil {
+						return uuid.Nil, nil, err
+					}
 					if list == pendingGuest {
 						var ids []uuid.UUID
 						for _, row := range album.Snapshot.Releases {
@@ -1080,9 +1218,13 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		}
 	}
 	compareSecondary(key)
-	seedList(pendingGuest, a.ProviderKey)
+	var retained bool
+	if err := db.NewRaw(`SELECT NOT jsonb_exists(failed_edition_inputs,?) AND jsonb_exists(failed_edition_inputs,?)
+		FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
+		"artist:"+key, "artist:"+pendingGuest, f.release).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("changed inputs must clear only their own failure: %v, %v", retained, err)
+	}
 	addEdition(pendingGuest, c.ProviderKey)
-	bindGuest(pendingGuest, 3)
 	compareSecondary(pendingGuest)
 	initial(2, 4)
 
@@ -1104,6 +1246,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	exec(`UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, proposal.Target)
 	compared := false
 	if err := f.cache.ReviewInitialArtist(ctx, source, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := admit(album); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		checkCandidates(album, f.releaseKey, a.ProviderKey)
 		compared = true
 		return PublishedSearchResult{Target: a.ID}, nil
@@ -1182,6 +1327,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		t.Helper()
 		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
 			func(_ context.Context, album PublishedAlbum) (uuid.UUID, []MatchingLayoutDecisionAssignment, error) {
+				if err := admit(album); err != nil {
+					return uuid.Nil, nil, err
+				}
 				checkCandidates(album, incumbent, winner.ProviderKey)
 				for _, row := range album.Snapshot.Releases {
 					if row.ID == winner.ID {
