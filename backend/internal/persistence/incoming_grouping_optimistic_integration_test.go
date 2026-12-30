@@ -118,7 +118,8 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 	stale := IncomingGroupingGroup{ID: uuid.New(), Revision: "stale", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{3})}}
 	fresh := IncomingGroupingGroup{ID: uuid.New(), Revision: "fresh", Members: []domain.IncomingMemberID{domain.MediaMember(domain.MediaVariantID{4})}}
 	var calls int
-	err = repository.RefreshIfNeeded(ctx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+	var pass deliverydiagnostic.GroupingPass
+	err = repository.RefreshIfNeeded(deliverydiagnostic.WithGroupingPass(ctx, &pass), func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
 		calls++
 		if len(current) != 0 {
 			return nil, errors.New("a stale replacement was persisted")
@@ -144,6 +145,9 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		t.Fatal(err)
 	}
 	state, err := repository.State(ctx)
+	if pass.Computations != 3 || pass.CASAttempts != 3 || pass.Conflicts != 2 || pass.Comparison != "" {
+		t.Fatalf("recovered pass attributed an unmeasured comparison: %+v", pass)
+	}
 	if err != nil || calls != 3 || state.NeedsRefresh || state.Revision != initial.Revision+3 {
 		t.Fatalf("grouping state = %+v after %d computations, %v; want clean revision %d after 3 computations", state, calls, err, initial.Revision+3)
 	}
@@ -186,7 +190,8 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		}
 		calls = 0
 		observed := NewIncomingGroupingRepository(db.WithQueryHook(hook))
-		err = observed.RefreshIfNeeded(observedCtx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+		var failed deliverydiagnostic.GroupingPass
+		err = observed.RefreshIfNeeded(deliverydiagnostic.WithGroupingPass(observedCtx, &failed), func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
 			calls++
 			invalidate(false)
 			if len(current) != 1 || current[0].ID != fresh.ID {
@@ -201,6 +206,9 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 			}
 			return current, nil
 		})
+		if failed.Computations != 3 || failed.CASAttempts != 3 || failed.Conflicts != 3 || failed.Comparison != want || failed.After != failed.Before+1 {
+			t.Fatalf("failed pass diagnostics (%s): %+v", mode, failed)
+		}
 		var change interface{ GroupingComparison() string }
 		if calls != 3 || !errors.Is(err, ErrIncomingGroupingInvalidated) || !errors.Is(err, ErrIncomingGroupingConflict) ||
 			!deliverydiagnostic.HasInputChange(err) || !errors.As(err, &change) || change.GroupingComparison() != want ||

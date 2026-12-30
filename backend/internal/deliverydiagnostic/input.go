@@ -25,6 +25,27 @@ func GenerationChange(ctx context.Context, cause error, before, after int64) err
 
 type groupingDeadlineKey struct{}
 
+// GroupingPass belongs to one synchronous pool callback, not to its waiters.
+// Clean marker checks do not build a replacement or attempt a revision CAS.
+type GroupingPass struct {
+	Computations  int
+	CASAttempts   int
+	Conflicts     int
+	Before, After int64
+	Comparison    string
+}
+
+type groupingPassKey struct{}
+
+func WithGroupingPass(ctx context.Context, pass *GroupingPass) context.Context {
+	return context.WithValue(ctx, groupingPassKey{}, pass)
+}
+
+func CurrentGroupingPass(ctx context.Context) *GroupingPass {
+	pass, _ := ctx.Value(groupingPassKey{}).(*GroupingPass)
+	return pass
+}
+
 // WithGroupingDeadline limits optional diagnostics only, never the shared work.
 func WithGroupingDeadline(ctx context.Context, deadline time.Time) context.Context {
 	if deadline.IsZero() {
@@ -70,6 +91,9 @@ func GroupingRevisionChange(ctx context.Context, cause error, before, after int6
 	case "", "significant", "incidental", "equal", "unconfirmed":
 	default:
 		comparison = "unconfirmed"
+	}
+	if pass := CurrentGroupingPass(ctx); pass != nil {
+		pass.Before, pass.After, pass.Comparison = before, after, comparison
 	}
 	err := groupingChange{inputChange{cause}, before, after, comparison}
 	ReportGroupingChange(ctx, err)

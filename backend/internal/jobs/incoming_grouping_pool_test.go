@@ -96,8 +96,20 @@ func TestIncomingGroupingPoolWakesDispatchOnlyAfterSuccessfulRefresh(t *testing.
 		if len(dispatch) != 0 {
 			t.Fatal("a failed refresh woke dispatch")
 		}
+		for range 3 {
+			for range 32 {
+				pool.request(true)
+			}
+			release <- nil
+			<-dispatch
+			<-started
+		}
 		release <- nil
 		<-dispatch
+		synctest.Wait()
+		if len(pool.wake) != 0 || len(dispatch) != 0 {
+			t.Fatal("successful final handoff scheduled itself")
+		}
 	})
 }
 
@@ -127,7 +139,8 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 				go func() { results <- pool.RefreshIfNeeded(waiter) }()
 			}
 			synctest.Wait()
-			go pool.run(ctx, make(chan struct{}, 1), slog.New(slog.DiscardHandler))
+			var shared bytes.Buffer
+			go pool.run(ctx, make(chan struct{}, 1), slog.New(slog.NewJSONHandler(&shared, nil)))
 			for range 2 {
 				if err := <-results; !errors.Is(err, persistence.ErrIncomingGroupingInvalidated) || !deliverydiagnostic.HasInputChange(err) {
 					t.Fatal("lost shared invalidation")
@@ -135,6 +148,13 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 			}
 			stop()
 			<-pool.stopped
+			var aggregate map[string]any
+			if json.Unmarshal(shared.Bytes(), &aggregate) != nil || aggregate["level"] != "INFO" ||
+				aggregate["grouping_comparison"] != "incidental" || aggregate["before_revision"] != float64(8) ||
+				aggregate["after_revision"] != float64(9) || aggregate["diagnostic_ref"] != nil ||
+				aggregate["success"] != false || aggregate["duration_ms"] == nil || strings.Contains(shared.String(), "private") {
+				t.Fatalf("missing or unsafe unstamped pass: %s", shared.String())
+			}
 			if strings.Contains(records.String(), "private") || bytes.Count(records.Bytes(), []byte("\n")) != 2 {
 				t.Fatal("unexpected or unsafe comparison logs")
 			}
@@ -165,7 +185,7 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 		level  string
 		reason string
 	}{
-		{name: "grouping conflict", err: fmt.Errorf("refresh: %w", persistence.ErrIncomingGroupingConflict), level: "DEBUG", reason: "reason_unknown"},
+		{name: "grouping conflict", err: fmt.Errorf("refresh: %w", persistence.ErrIncomingGroupingConflict), level: "INFO", reason: "reason_unknown"},
 		{name: "unexpected failure", err: errors.New("refresh failed"), level: "WARN", reason: "reason_unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

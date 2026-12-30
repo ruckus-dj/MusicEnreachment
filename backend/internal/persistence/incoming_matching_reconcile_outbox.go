@@ -239,6 +239,16 @@ func (repository *SourceInventoryRepository) ClaimIncomingMatchingReconciliation
 	return epoch, outcome, err
 }
 
+// A scheduled Local request can subsume an addressed edit and skip a
+// conflict without snoozing. Keep independent wakes in both transfer paths.
+const matchingWakeMergeAllowedSQL = `NOT EXISTS (SELECT FROM catalog_search_schedule WHERE group_id IS NOT NULL
+				AND delivery_id IS NOT NULL AND retry_after>now())
+			AND NOT EXISTS (SELECT FROM incoming_matching_generation
+				WHERE pending_local_editions<>'{}'::jsonb AND requested_generation=reconciled_generation
+				AND requested_generation>0 AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
+				AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
+				AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))`
+
 // CoalesceReadyMatchingWakes transfers notifications, never generations, to
 // the exact running delivery before it reads the current requests. The owner
 // stays dispatched through errors and snoozes. Recovery replaces its job if
@@ -248,8 +258,6 @@ func (repository *SourceInventoryRepository) CoalesceReadyMatchingWakes(
 ) error {
 	// One statement fixes the cut for both eligibility and arrivals. As in
 	// recovery, lock events before jobs. Never wait for a competing owner.
-	// A scheduled Local search can subsume an addressed edit and then skip
-	// a conflict without snoozing. Keep independent wakes in these cases.
 	_, err := repository.db.NewRaw(`WITH events AS MATERIALIZED (
 		SELECT e.id,e.registered_job_id,e.highest_delivery_attempt,e.delivery_claimed
 		FROM incoming_matching_reconcile_event e
@@ -257,13 +265,7 @@ func (repository *SourceInventoryRepository) CoalesceReadyMatchingWakes(
 			AND ((e.id=? AND e.registered_job_id=? AND e.highest_delivery_attempt=?
 					AND e.delivery_claimed AND e.delivery_epoch=?) OR NOT e.delivery_claimed)
 			AND EXISTS (SELECT FROM incoming_grouping_state WHERE singleton AND NOT needs_refresh)
-			AND NOT EXISTS (SELECT FROM catalog_search_schedule WHERE group_id IS NOT NULL
-				AND delivery_id IS NOT NULL AND retry_after>now())
-			AND NOT EXISTS (SELECT FROM incoming_matching_generation
-				WHERE pending_local_editions<>'{}'::jsonb AND requested_generation=reconciled_generation
-				AND requested_generation>0 AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
-				AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
-				AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))
+			AND `+matchingWakeMergeAllowedSQL+`
 		ORDER BY e.registered_job_id FOR UPDATE OF e SKIP LOCKED
 	), ready AS MATERIALIZED (
 		SELECT e.id,e.delivery_claimed FROM events e JOIN river_job j ON j.id=e.registered_job_id

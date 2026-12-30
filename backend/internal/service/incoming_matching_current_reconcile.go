@@ -24,7 +24,7 @@ type incomingMatchingCurrentRequestRepository interface {
 }
 
 type incomingMatchingGroupingPreparation interface {
-	PrepareIncomingMatchingGrouping(context.Context, uuid.UUID, int64, int, int64) (persistence.IncomingMatchingGroupingDisposition, error)
+	PrepareIncomingMatchingGrouping(context.Context, uuid.UUID, int64, int, int64, *time.Time) (persistence.IncomingMatchingGroupingDisposition, error)
 	CoalesceReadyMatchingWakes(context.Context, uuid.UUID, int64, int, int64, time.Time) error
 }
 
@@ -108,14 +108,14 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 	if err != nil {
 		return err
 	}
-	// Aggregate deliveries still wait for the scheduled grouping pass. A
-	// source delivery that sees a clean projection can proceed without
-	// requesting a successor pass for every analysis completion.
+	// Only independent dirty deliveries still need to wait in this worker.
 	if disposition == persistence.IncomingMatchingGroupingRefresh {
 		return service.reconcileCurrent(ctx, delivery, true)
 	}
 	err = service.reconcileCurrent(ctx, delivery, false)
-	if errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty) {
+	var mixed mixedMatchingConflicts
+	if errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty) && !errors.As(err, &mixed) &&
+		deliverydiagnostic.SQLStateOf(err) == "" && deliverydiagnostic.FactsOf(err).SQLState == "" {
 		// Invalidation won after the clean preflight. Recheck only this
 		// explicit fence result, never a generic matching conflict.
 		if _, prepareErr := prepareIncomingMatchingGrouping(ctx, preparation, delivery); prepareErr != nil {
@@ -126,7 +126,7 @@ func (service *IncomingMatchingReconciliation) ReconcileCurrent(ctx context.Cont
 }
 
 func prepareIncomingMatchingGrouping(ctx context.Context, repository incomingMatchingGroupingPreparation, delivery IncomingMatchingReconcileDelivery) (persistence.IncomingMatchingGroupingDisposition, error) {
-	outcome, err := repository.PrepareIncomingMatchingGrouping(ctx, delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch)
+	outcome, err := repository.PrepareIncomingMatchingGrouping(ctx, delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch, delivery.AttemptedAt)
 	if err != nil {
 		return "", err
 	}
@@ -338,7 +338,8 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		if matchConflict {
 			// A competing delivery can finish immediately. Keep processing
 			// other groups and preserve the worker's short conflict retry.
-			if conflict != nil && IncomingMatchingConflictReason(conflict) != IncomingMatchingConflictReason(err) {
+			if conflict != nil && (IncomingMatchingConflictReason(conflict) != IncomingMatchingConflictReason(err) ||
+				errors.Is(conflict, persistence.ErrIncomingMatchingGroupingDirty) != errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty)) {
 				mixed = true
 			}
 			if state != "" {

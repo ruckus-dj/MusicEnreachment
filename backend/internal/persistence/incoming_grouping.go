@@ -574,6 +574,9 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 				observation.before = freezeGroupingInput(observation.ctx, partition)
 			}
 		}
+		if pass := deliverydiagnostic.CurrentGroupingPass(ctx); pass != nil {
+			pass.Computations++
+		}
 		err = repository.publishGroupingPartition(ctx, partition, onlyIfDirty, false, compute, observation)
 		if !errors.Is(err, errIncomingGroupingSnapshotChanged) {
 			return err
@@ -620,6 +623,12 @@ func (repository *IncomingGroupingRepository) publishGroupingPartition(
 		}
 		if onlyIfDirty && !state.NeedsRefresh {
 			return nil // Another writer covered this refresh.
+		}
+		if pass := deliverydiagnostic.CurrentGroupingPass(ctx); pass != nil {
+			pass.CASAttempts++
+			if state.Revision != partition.State.Revision {
+				pass.Conflicts++
+			}
 		}
 		if state.Revision != partition.State.Revision {
 			if observation != nil {

@@ -3,10 +3,13 @@
 package jobs
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"sync"
@@ -81,12 +84,55 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	}
 	inserter := newMatchingHandoffInserter(t, fixture.database)
 	groups := service.NewIncomingGroups(grouping)
-	groupingPool := NewIncomingGroupingPool(groups.RefreshIfNeeded)
+	// Publish A through the normal startup handoff before starting consumers.
+	// Then leave LISTEN disconnected so even the last transfer wake is missed.
+	drained := make(chan struct{}, 1)
+	drain := func(ctx context.Context) error {
+		if err := fixture.inventory.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
+			return err
+		}
+		select {
+		case drained <- struct{}{}:
+		default:
+		}
+		return nil
+	}
+	fixture.client = inserter
+	changeB := prepareFolderChanges(t, ctx, fixture)
+	stopInitial := startMatchingHandoffForTest(t, ctx, fixture.databaseURL, NewIncomingGroupingPool(groups.RefreshIfNeeded), drain)
+	waitMatchingHandoff(t, ctx, drained, "initial handoff")
+	stopInitial()
+	requests, err := fixture.inventory.ReadPendingCurrentRequests(ctx)
+	if err != nil || len(requests) != 1 || requests[0].RequestedGeneration <= requests[0].ReconciledGeneration {
+		t.Fatalf("ready folder obligation: %+v %v", requests, err)
+	}
+	ready := requests[0]
+	var dispatched uuid.UUID
+	if err := fixture.database.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='dispatched'`).Scan(ctx, &dispatched); err != nil {
+		t.Fatal(err)
+	}
+	if err := changeB(ctx); err != nil {
+		t.Fatal(err)
+	}
+	blocked, stable := make(chan struct{}), make(chan struct{})
+	store := &changingFolderStore{IncomingGroupingRepository: grouping, change: changeB}
+	background := service.NewIncomingGroups(store)
+	groupingPool := NewIncomingGroupingPool(func(ctx context.Context) error {
+		if store.attempts == 3 {
+			close(blocked)
+			select {
+			case <-stable:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return background.RefreshIfNeeded(ctx)
+	})
 	factory := service.NewProviderFactory(fixture.registry, nil, nil, nil, nil)
 	cache := persistence.NewProviderCacheRepository(fixture.database)
 	provider := service.NewProviderFetchService(fixture.registry, factory, cache)
 	reconcile := service.NewIncomingMatchingReconciliation(
-		groupingPool,
+		groups.WithScheduledRefresh(groupingPool.RefreshIfNeeded),
 		grouping,
 		provider,
 		fixture.setup,
@@ -114,24 +160,56 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 		pool.Close()
 	})
 	fixture.client = client
-	second := enqueueMatchingHandoffAnalysis(t, ctx, fixture, work.ID)
+	second := enqueueMatchingHandoffAnalysis(t, ctx, fixture, work.ID, time.Time{})
 	waitMatchingHandoff(t, ctx, analysisStarted, "second folder to start analysis")
 
-	drained := make(chan struct{}, 1)
-	drain := func(ctx context.Context) error {
-		if err := fixture.inventory.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
-			return err
-		}
-		select {
-		case drained <- struct{}{}:
-		default:
-		}
-		return nil
-	}
-	stopHandoff := startMatchingHandoffForTest(t, ctx, fixture.databaseURL, groupingPool, drain)
-	waitMatchingHandoff(t, ctx, drained, "initial handoff")
 	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, eventID)
+	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, dispatched)
+	var pending uuid.UUID
+	if err := fixture.database.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &pending); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	stopHandoff := recoverFolderHandoff(t, ctx, groupingPool, grouping, fixture.inventory, inserter, drain, &logs)
+	waitMatchingHandoff(t, ctx, blocked, "retry after three conflicts")
+	state, err := grouping.State(ctx)
+	if err != nil || !state.NeedsRefresh {
+		t.Fatalf("lost dirty marker after failed pass: %+v %v", state, err)
+	}
+	eventBefore, err := fixture.inventory.GetIncomingMatchingReconciliationEvent(ctx, pending)
+	if err != nil || eventBefore.State != "pending" || eventBefore.RegisteredJobID != nil {
+		t.Fatalf("premature dispatch: %+v %v", eventBefore, err)
+	}
+	if got, err := fixture.inventory.ReadPendingCurrentRequests(ctx); err != nil || len(got) != 1 || got[0] != ready {
+		t.Fatalf("changed generation while dirty: %+v %v", got, err)
+	}
+	if countScanDispatchRows(t, ctx, fixture.database, "SELECT count(*) FROM matching_run_target") != 0 {
+		t.Fatal("admitted a target before successful grouping")
+	}
+	close(stable)
+	awaitIncomingMatchingReconcileEventDone(t, ctx, fixture.inventory, pending)
 	waitMatchingHandoff(t, ctx, matchingStarted, "first folder to start matching")
+	stopHandoff()
+	checkFolderPassLogs(t, &logs)
+	if after, err := grouping.State(ctx); err != nil || after.NeedsRefresh || after.Revision != state.Revision+1 {
+		t.Fatalf("stable pass did not publish: %+v %v", after, err)
+	}
+	current, err := fixture.inventory.GetIncomingMatchingReconciliationEvent(ctx, pending)
+	if err != nil || current.RegisteredJobID == nil {
+		t.Fatalf("missing successor delivery: %+v %v", current, err)
+	}
+	if err := NewIncomingMatchingReconcileWorker(fixture.inventory, reconcile).Work(ctx, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+		JobRow: &rivertype.JobRow{ID: *current.RegisteredJobID, Attempt: 1},
+		Args:   persistence.IncomingMatchingReconcileJobArgs{EventID: pending},
+	}); err != nil {
+		t.Fatalf("replayed current: %v", err)
+	}
+	if countScanDispatchRows(t, ctx, fixture.database, `SELECT count(*) FROM matching_run_target t
+		JOIN incoming_matching_generation g ON g.group_id=t.group_id
+		WHERE g.group_id=? AND t.reconciliation_generation=? AND g.requested_generation=t.reconciliation_generation
+		AND g.reconciled_generation=g.requested_generation`, ready.GroupID, ready.RequestedGeneration) != 1 {
+		t.Fatal("expected exactly one accepted and acknowledged generation of folder A")
+	}
 	if operation := fixture.readOperation(t, ctx, second.ID); operation.State != "running" {
 		t.Fatalf("second analysis = %s; want running while first folder matches", operation.State)
 	}
@@ -151,7 +229,6 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	}
 	// Restart only the handoff for a clean replay. No new work is submitted in
 	// this phase; the already-completed event must retain its old delivery.
-	stopHandoff()
 	select {
 	case <-drained:
 	default:
@@ -180,6 +257,121 @@ func TestIncomingMatchingHandoffRestartsAfterCommitPostgreSQL(t *testing.T) {
 	if after, afterJobs := readCounts(); before != after || beforeJobs != afterJobs {
 		t.Fatalf("duplicate signals changed grouping or deliveries: before=(%+v, %d) after=(%+v, %d)",
 			before, beforeJobs, after, afterJobs)
+	}
+}
+
+// Use the normal SHA commit fence on distinct files in B. Keep their River
+// jobs scheduled so only the test can release these four prepared results.
+func prepareFolderChanges(t *testing.T, ctx context.Context, f analysisDispatchFixture) func(context.Context) error {
+	t.Helper()
+	var results []persistence.SourceSHA256Apply
+	for i := range 4 {
+		path := fmt.Sprintf("still-analyzing/change-%d.flac", i)
+		content := "synthetic " + path
+		writeScanDispatchFile(t, filepath.Join(f.source, path), content)
+		loc := registerAnalysisDispatchLocation(t, ctx, f.database, f.root, path, 1)
+		work := persistence.SourceAnalysisWork{
+			ID: uuid.New(), LocationID: loc.ID, SourceRootID: loc.SourceRootID,
+			ConfiguredPath: f.root.ConfiguredPath, InventoryPath: f.root.ConfiguredPath,
+			RelativePath: path, SizeBytes: loc.SizeBytes, Mtime: loc.Mtime, OriginScanOperationID: uuid.New(),
+		}
+		if err := f.inventory.StoreSourceAnalysisWork(ctx, &work, []persistence.SourceAnalysisStepInput{{Step: persistence.SourceStepSHA256, State: "pending"}}); err != nil {
+			t.Fatal(err)
+		}
+		op := enqueueMatchingHandoffAnalysis(t, ctx, f, work.ID, time.Now().Add(time.Hour))
+		delivery := persistence.SourceAnalysisOperationDelivery{Attempt: op.Attempt, JobID: *op.RiverJobID}
+		if _, _, _, err := f.inventory.StartNormalizedSourceAnalysisDelivery(ctx, op.ID, delivery, f.platform.Platform.GOOS, f.platform.Platform.GOARCH); err != nil {
+			t.Fatal(err)
+		}
+		attempt, err := f.inventory.ClaimSourceAnalysisStep(ctx, persistence.SourceStepClaim{
+			WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: delivery.JobID, Step: persistence.SourceStepSHA256,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte(content))
+		results = append(results, persistence.SourceSHA256Apply{
+			WorkID: work.ID, OperationID: op.ID, OperationAttempt: op.Attempt, JobID: delivery.JobID,
+			StepAttempt: attempt, SHA256: digest[:], CalculatedAt: time.Now().UTC(), Algorithm: "sha256",
+		})
+	}
+	return func(ctx context.Context) error {
+		if len(results) == 0 {
+			return errors.New("unexpected additional source change")
+		}
+		_, err := f.inventory.ApplySourceSHA256(ctx, results[0])
+		results = results[1:]
+		return err
+	}
+}
+
+type changingFolderStore struct {
+	*persistence.IncomingGroupingRepository
+	change   func(context.Context) error
+	attempts int
+}
+
+func (s *changingFolderStore) RefreshIfNeeded(ctx context.Context, compute persistence.IncomingGroupingCompute) error {
+	return s.IncomingGroupingRepository.RefreshIfNeeded(ctx, func(c []persistence.IncomingGroupingCapture, g []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+		result, err := compute(c, g)
+		s.attempts++
+		if err == nil && s.attempts <= 3 {
+			err = s.change(ctx)
+		}
+		return result, err
+	})
+}
+
+// One controlled tick of the production recovery path with LISTEN offline.
+func recoverFolderHandoff(t *testing.T, parent context.Context, pool *IncomingGroupingPool, grouping *persistence.IncomingGroupingRepository, inventory *persistence.SourceInventoryRepository, inserter persistence.RiverInserter, drain func(context.Context) error, logs *bytes.Buffer) func() {
+	t.Helper()
+	ctx, cancel := context.WithCancel(parent)
+	dispatch := make(chan struct{}, 1)
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
+	recovery := IncomingMatchingHandoffRecovery{
+		GroupingDirty: func(ctx context.Context) (bool, error) {
+			state, err := grouping.State(ctx)
+			return state.NeedsRefresh, err
+		},
+		RecoverOutbox: func(ctx context.Context) error {
+			return inventory.RecoverMatchingReconciliationBatch(ctx, inserter, nil)
+		},
+	}
+	recovery.recoverOnce(ctx, pool, logger)
+	var wg sync.WaitGroup
+	wg.Go(func() { pool.run(ctx, dispatch, logger) })
+	wg.Go(func() { runIncomingMatchingDispatch(ctx, dispatch, drain, logger, pool.setDispatchRunning) })
+	stop := func() { cancel(); wg.Wait() }
+	t.Cleanup(stop)
+	return stop
+}
+
+func checkFolderPassLogs(t *testing.T, logs *bytes.Buffer) {
+	t.Helper()
+	var failed, published int
+	for _, line := range bytes.Split(bytes.TrimSpace(logs.Bytes()), []byte("\n")) {
+		var event map[string]any
+		if err := json.Unmarshal(line, &event); err != nil {
+			t.Fatal(err)
+		}
+		if event["msg"] != "refresh incoming grouping" || event["computations"] == float64(0) {
+			continue
+		}
+		if event["diagnostic_ref"] != nil || event["handoff"] != true || event["duration_ms"] == nil {
+			t.Fatalf("unexpected background attribution: %v", event)
+		}
+		if event["success"] == false && event["computations"] == float64(3) && event["cas_attempts"] == float64(3) &&
+			event["cas_conflicts"] == float64(3) && event["grouping_comparison"] != nil {
+			failed++
+		} else if failed == 1 && event["success"] == true && event["computations"] == float64(1) &&
+			event["cas_attempts"] == float64(1) && event["cas_conflicts"] == float64(0) && event["grouping_comparison"] == nil {
+			published++
+		} else {
+			t.Fatalf("unexpected grouping pass: %v", event)
+		}
+	}
+	if failed != 1 || published != 1 {
+		t.Fatalf("background failed=%d published=%d", failed, published)
 	}
 }
 
@@ -351,7 +543,7 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if err != nil || !claimed {
 		t.Fatalf("claim synthetic source event: claimed=%v, err=%v", claimed, err)
 	}
-	if outcome, err := inventory.PrepareIncomingMatchingGrouping(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1, epoch+1); err != nil ||
+	if outcome, err := inventory.PrepareIncomingMatchingGrouping(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1, epoch+1, nil); err != nil ||
 		outcome != persistence.IncomingMatchingGroupingStale {
 		t.Fatalf("prepare with stale fence: outcome=%q, err=%v", outcome, err)
 	}
@@ -472,6 +664,9 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	if requests, err := inventory.ReadPendingCurrentRequests(ctx); err != nil || len(requests) != 0 {
 		t.Fatalf("aggregate successor left pending requests: requests=%+v err=%v", requests, err)
 	}
+	if workerRefreshes.Load() != 0 {
+		t.Fatal("clean current waited for a redundant grouping pass")
+	}
 	stopHandoff()
 	checkReadyMatchingHandoff(t, ctx, db, newSource)
 }
@@ -479,6 +674,19 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 type handoffReadFailure struct {
 	*persistence.SourceInventoryRepository
 	beforeRead func()
+}
+
+type handoffLateRequest struct {
+	*persistence.SourceInventoryRepository
+	afterRead func()
+}
+
+func (s handoffLateRequest) ReadPendingCurrentRequests(ctx context.Context) ([]persistence.IncomingMatchingCurrentRequest, error) {
+	requests, err := s.SourceInventoryRepository.ReadPendingCurrentRequests(ctx)
+	if err == nil {
+		s.afterRead()
+	}
+	return requests, err
 }
 
 func (r handoffReadFailure) ReadPendingCurrentRequests(context.Context) ([]persistence.IncomingMatchingCurrentRequest, error) {
@@ -658,6 +866,175 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 	if err := worker.Work(ctx, fresh); err != nil {
 		t.Fatalf("replayed absorbed delivery: %v", err)
 	}
+
+	// No automatic groups remain. Use a new generation for a removed group:
+	// transferring its wake must not acknowledge even this obsolete target.
+	target := uuid.New()
+	request := func() uuid.UUID {
+		t.Helper()
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{target})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var id uuid.UUID
+		if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	id := request()
+	if err := store.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
+		t.Fatal(err)
+	}
+	job := &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+		JobRow: &rivertype.JobRow{ID: *event(id, "dispatched").RegisteredJobID, Attempt: 1},
+		Args:   persistence.IncomingMatchingReconcileJobArgs{EventID: id},
+	}
+	start(job)
+	token, ok, err := store.ClaimIncomingMatchingReconciliationDelivery(ctx, id, job.ID, 1)
+	if err != nil || !ok {
+		t.Fatalf("claim current: %t %v", ok, err)
+	}
+	prepare := func() (persistence.IncomingMatchingGroupingDisposition, error) {
+		return store.PrepareIncomingMatchingGrouping(ctx, id, job.ID, 1, token, job.AttemptedAt)
+	}
+	if outcome, err := prepare(); err != nil || outcome != persistence.IncomingMatchingGroupingReady {
+		t.Fatalf("clean preflight: %q %v", outcome, err)
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		return persistence.InvalidateIncomingGrouping(ctx, tx)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next := request()
+	if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+		t.Fatal(err)
+	}
+	if e, err := store.GetIncomingMatchingReconciliationEvent(ctx, next); err != nil || e.State != "pending" {
+		t.Fatalf("dirty recovery dispatched current: %+v %v", e, err)
+	}
+	// Keep independent scheduled and addressed Local wakes even when dirty.
+	exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'ready')`, group)
+	exec(`INSERT INTO catalog_search_schedule(group_id,code,delivery_id,retry_after,generation)
+		VALUES (?,'local',?,now()+interval '15 minutes',3)`, group, uuid.New())
+	if outcome, err := prepare(); err != nil || outcome != persistence.IncomingMatchingGroupingRefresh {
+		t.Fatalf("scheduled Local merged: %q %v", outcome, err)
+	}
+	exec(`DELETE FROM catalog_search_schedule WHERE group_id=?`, group)
+	exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text) WHERE group_id=?`, uuid.New(), uuid.New(), group)
+	if outcome, err := prepare(); err != nil || outcome != persistence.IncomingMatchingGroupingRefresh {
+		t.Fatalf("addressed Local merged: %q %v", outcome, err)
+	}
+	exec(`DELETE FROM incoming_group WHERE id=?`, group)
+	exec(`UPDATE incoming_matching_generation SET pending_local_editions='{}' WHERE group_id=?`, group)
+	checkRefreshBeforeTransferCommit(t, ctx, db, id, prepare)
+	event(id, "done")
+	if outcome, err := prepare(); err != nil || outcome != persistence.IncomingMatchingGroupingStale {
+		t.Fatalf("replayed old claim: %q %v", outcome, err)
+	}
+	if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := store.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 1 ||
+		pending[0].GroupID != target || pending[0].RequestedGeneration != 2 || pending[0].ReconciledGeneration != 0 {
+		t.Fatalf("transfer lost or acknowledged a generation: %+v %v", pending, err)
+	}
+	// Submit generation 3 after the read of generation 2, before its ACK.
+	// Only the next real outbox delivery can consume the newer request.
+	var successor uuid.UUID
+	clean := groups.WithScheduledRefresh(func(context.Context) error {
+		return errors.New("unexpected refresh for clean current")
+	})
+	for _, generation := range []int64{2, 3} {
+		currentID := next
+		if generation == 3 {
+			if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+				t.Fatal(err)
+			}
+			currentID = successor
+		}
+		current := &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+			JobRow: &rivertype.JobRow{ID: *event(currentID, "dispatched").RegisteredJobID, Attempt: 1},
+			Args:   persistence.IncomingMatchingReconcileJobArgs{EventID: currentID},
+		}
+		start(current)
+		observed := handoffLateRequest{store, func() {
+			if generation == 2 {
+				successor = request()
+			}
+		}}
+		reader := service.NewIncomingMatchingReconciliation(clean, grouping, &service.ProviderFetchService{}, setup, inserter, observed)
+		if err := NewIncomingMatchingReconcileWorker(store, reader).Work(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		event(currentID, "done")
+		if successor == uuid.Nil || successor == next || countScanDispatchRows(t, ctx, db,
+			`SELECT count(*) FROM incoming_matching_generation WHERE group_id=? AND requested_generation=3 AND reconciled_generation=?`,
+			target, generation) != 1 {
+			t.Fatalf("unexpected ACK for generation %d, successor %v", generation, successor)
+		}
+	}
+}
+
+func checkRefreshBeforeTransferCommit(t *testing.T, ctx context.Context, db *bun.DB, id uuid.UUID, prepare func() (persistence.IncomingMatchingGroupingDisposition, error)) {
+	t.Helper()
+	// Force the transfer statement to see dirty but wait for its owner row
+	// until the real refresh publishes. Only the transfer may notify here.
+	listener, err := pgx.Connect(ctx, testpostgres.URL(t, db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = listener.Close(ctx) }()
+	if _, err := listener.Exec(ctx, "LISTEN "+persistence.IncomingMatchingWakeChannel); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback() }()
+	var pid int
+	if err := lock.NewRaw(`SELECT pg_backend_pid() FROM incoming_matching_reconcile_event WHERE id=? FOR UPDATE`, id).Scan(ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		outcome, err := prepare()
+		if err == nil && outcome != persistence.IncomingMatchingGroupingCoalesced {
+			err = errors.New("dirty current not transferred")
+		}
+		result <- err
+	}()
+	for {
+		var blocked bool
+		if err := db.NewRaw(`SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database()
+			AND ? = ANY(pg_blocking_pids(pid)))`, pid).Scan(ctx, &blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("transfer did not lock owner: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db)).RefreshIfNeeded(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := lock.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := listener.WaitForNotification(ctx); err != nil {
+		t.Fatalf("lost wake for existing pending current: %v", err)
+	}
 }
 
 func newMatchingHandoffInserter(t *testing.T, db *bun.DB) *river.Client[*sql.Tx] {
@@ -707,7 +1084,7 @@ func waitMatchingHandoff(t *testing.T, ctx context.Context, signal <-chan struct
 	}
 }
 
-func enqueueMatchingHandoffAnalysis(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, workID uuid.UUID) *persistence.Operation {
+func enqueueMatchingHandoffAnalysis(t *testing.T, ctx context.Context, fixture analysisDispatchFixture, workID uuid.UUID, scheduled time.Time) *persistence.Operation {
 	t.Helper()
 	rerun := false
 	snapshot, err := json.Marshal(persistence.SourceAnalysisOperationSnapshot{
@@ -727,7 +1104,7 @@ func enqueueMatchingHandoffAnalysis(t *testing.T, ctx context.Context, fixture a
 	}
 	if err := fixture.inventory.CreateNormalizedSourceAnalysisOperationAndEnqueue(
 		ctx, operation, fixture.client, service.SourceAnalysisJobArgs{OperationID: operation.ID},
-		&river.InsertOpts{Queue: service.SourceAnalysisQueue},
+		&river.InsertOpts{Queue: service.SourceAnalysisQueue, ScheduledAt: scheduled},
 	); err != nil {
 		t.Fatalf("enqueue source analysis: %v", err)
 	}

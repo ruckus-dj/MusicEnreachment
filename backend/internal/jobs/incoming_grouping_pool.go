@@ -154,13 +154,26 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 		}
 
 		started := time.Now()
-		pass.err = pool.refresh(deliverydiagnostic.WithGroupingDeadline(ctx, pass.deadline))
-		level := slog.LevelDebug
+		var stats deliverydiagnostic.GroupingPass
+		passCtx := deliverydiagnostic.WithGroupingPass(ctx, &stats)
+		pass.err = pool.refresh(deliverydiagnostic.WithGroupingDeadline(passCtx, pass.deadline))
+		level := slog.LevelInfo
 		if pass.err != nil && !errors.Is(pass.err, persistence.ErrIncomingGroupingConflict) {
 			level = slog.LevelWarn
 		}
-		logger.Log(ctx, level, "refresh incoming grouping", "stage", "matching", "reason",
-			maintenanceReason(pass.err), "duration_ms", time.Since(started).Milliseconds())
+		attrs := []slog.Attr{
+			slog.String("stage", "matching"), slog.String("reason", maintenanceReason(pass.err)),
+			slog.Int64("duration_ms", time.Since(started).Milliseconds()), slog.Bool("handoff", pass.handoff),
+			slog.Bool("success", pass.err == nil), slog.Int("computations", stats.Computations),
+			slog.Int("cas_attempts", stats.CASAttempts), slog.Int("cas_conflicts", stats.Conflicts),
+		}
+		if stats.Before != stats.After {
+			attrs = append(attrs, slog.Int64("before_revision", stats.Before), slog.Int64("after_revision", stats.After))
+			if stats.Comparison != "" {
+				attrs = append(attrs, slog.String("grouping_comparison", stats.Comparison))
+			}
+		}
+		logger.LogAttrs(ctx, level, "refresh incoming grouping", attrs...)
 		pool.mu.Lock()
 		pool.running = false
 		notify = pool.pipelineNotify

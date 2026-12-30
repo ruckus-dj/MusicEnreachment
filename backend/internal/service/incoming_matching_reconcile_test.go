@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -65,10 +66,11 @@ func (stub *reconcileProviderStub) PrepareOperation(_ context.Context, kind, que
 }
 
 type reconcileAdmissionStub struct {
-	seen       map[uuid.UUID]bool
-	groups     []uuid.UUID
-	failOnCall int
-	conflict   error
+	seen            map[uuid.UUID]bool
+	groups          []uuid.UUID
+	failOnCall      int
+	conflict        error
+	conflictByGroup map[uuid.UUID]error
 }
 
 type reconcileCurrentRequestsStub struct {
@@ -81,6 +83,23 @@ type reconcileCurrentRequestsStub struct {
 	inactiveAcknowledged bool
 	quiesced             []uuid.UUID
 	quiesceErr           error
+}
+
+type reconcileGroupingFence struct {
+	*reconcileCurrentRequestsStub
+	prepares int
+}
+
+func (s *reconcileGroupingFence) PrepareIncomingMatchingGrouping(context.Context, uuid.UUID, int64, int, int64, *time.Time) (persistence.IncomingMatchingGroupingDisposition, error) {
+	s.prepares++
+	if s.prepares == 1 {
+		return persistence.IncomingMatchingGroupingReady, nil
+	}
+	return persistence.IncomingMatchingGroupingCoalesced, nil
+}
+
+func (*reconcileGroupingFence) CoalesceReadyMatchingWakes(context.Context, uuid.UUID, int64, int, int64, time.Time) error {
+	return errors.New("unexpected ready transfer without attempted_at")
 }
 
 func (stub *reconcileCurrentRequestsStub) ReadPendingCurrentRequests(context.Context) ([]persistence.IncomingMatchingCurrentRequest, error) {
@@ -121,6 +140,9 @@ func (stub *reconcileAdmissionStub) AdmitAutomaticArtistMatchingRun(_ context.Co
 		return persistence.AutomaticArtistMatchingAdmissionResult{}, fmt.Errorf("admission fields not fenced or canonical")
 	}
 	stub.groups = append(stub.groups, admission.GroupID)
+	if conflict := stub.conflictByGroup[admission.GroupID]; conflict != nil {
+		return persistence.AutomaticArtistMatchingAdmissionResult{}, conflict
+	}
 	if stub.conflict != nil {
 		return persistence.AutomaticArtistMatchingAdmissionResult{}, stub.conflict
 	}
@@ -160,8 +182,7 @@ func TestIncomingMatchingCurrentReconciliationPlansAllGroupsAndReplaysAdmissions
 		t.Fatalf("refresh=%d queries=%v admitted=%v acknowledged=%v quiesced=%v", refresh.calls, provider.queries, admission.groups, requests.acked, requests.quiesced)
 	}
 
-	// Hold either group in turn. Only the last conflict controls the dirty
-	// recheck, while neither group alone explains the whole delivery.
+	// Hold either group in turn. Neither group alone explains the delivery.
 	admission.conflict = persistence.ErrIncomingMatchingGroupingDirty
 	for _, busy := range []uuid.UUID{firstID, secondID} {
 		service.searching.Store(busy, struct{}{})
@@ -197,6 +218,45 @@ func TestIncomingMatchingCurrentReconciliationPlansAllGroupsAndReplaysAdmissions
 		} else if state := deliverydiagnostic.SQLStateOf(err); state != dbErr.Code {
 			t.Fatalf("last conflict SQLSTATE = %q", state)
 		}
+	}
+
+	// The admission fence can turn dirty after a clean preflight. Only a
+	// pure dirty outcome can be transferred; keep mixed and database errors.
+	fence := &reconcileGroupingFence{reconcileCurrentRequestsStub: requests}
+	service.currentRequests = fence
+	service.groups = NewIncomingGroups(&persistence.IncomingGroupingRepository{}).WithScheduledRefresh(func(context.Context) error {
+		return errors.New("clean preflight must not wait for grouping")
+	})
+	admission.conflict = persistence.ErrIncomingMatchingGroupingDirty
+	for _, busy := range []uuid.UUID{firstID, secondID} {
+		fence.prepares = 0
+		service.searching.Store(busy, struct{}{})
+		err := service.ReconcileCurrent(t.Context(), delivery)
+		service.searching.Delete(busy)
+		if !errors.Is(err, persistence.ErrIncomingMatchConflict) || fence.prepares != 1 {
+			t.Fatalf("mixed conflict was transferred: %v, prepares=%d", err, fence.prepares)
+		}
+	}
+	for _, code := range []string{"40001", "40P01"} {
+		for _, failed := range []uuid.UUID{firstID, secondID} {
+			fence.prepares = 0
+			admission.conflictByGroup = map[uuid.UUID]error{failed: errors.Join(persistence.ErrIncomingMatchConflict, &pgconn.PgError{Code: code})}
+			err := service.ReconcileCurrent(t.Context(), delivery)
+			if fence.prepares != 1 || (deliverydiagnostic.SQLStateOf(err) != code && deliverydiagnostic.FactsOf(err).SQLState != code) {
+				t.Fatalf("lost %s alongside dirty: %v, prepares=%d", code, err, fence.prepares)
+			}
+		}
+	}
+	admission.conflictByGroup = nil
+	fence.prepares = 0
+	admission.conflict = errors.Join(persistence.ErrIncomingMatchingGroupingDirty, dbErr)
+	if err := service.ReconcileCurrent(t.Context(), delivery); !errors.Is(err, dbErr) || fence.prepares != 1 {
+		t.Fatalf("lost database failure: %v, prepares=%d", err, fence.prepares)
+	}
+	fence.prepares = 0
+	admission.conflict = persistence.ErrIncomingMatchingGroupingDirty
+	if err := service.ReconcileCurrent(t.Context(), delivery); !errors.Is(err, ErrIncomingMatchingDeliverySettled) || fence.prepares != 2 {
+		t.Fatalf("dirty after clean preflight: %v, prepares=%d", err, fence.prepares)
 	}
 }
 

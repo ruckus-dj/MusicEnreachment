@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/uptrace/bun"
@@ -40,31 +41,35 @@ var ErrIncomingMatchingAdmissionInputsChanged = fmt.Errorf("automatic matching a
 // marker check, as distinct from revision, generation and other match fences.
 var ErrIncomingMatchingGroupingDirty = fmt.Errorf("matching grouping is dirty: %w", ErrIncomingMatchConflict)
 
-// PrepareIncomingMatchingGrouping uses the committed dirty marker as proof that
-// a source wake cannot reconcile the current projection yet. The source event
-// carries no obligation apart from waking the generation consumer. Transfer
-// that wake, not any generation, to the pending aggregate event.
+// PrepareIncomingMatchingGrouping transfers only the executing wake, never
+// a generation or a future job. Keep independent Local and scheduled wakes.
+// The event fence is checked again by UPDATE if a takeover wins the row.
 func (repository *SourceInventoryRepository) PrepareIncomingMatchingGrouping(
-	ctx context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64,
+	ctx context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64, started *time.Time,
 ) (IncomingMatchingGroupingDisposition, error) {
 	if eventID == uuid.Nil || jobID < 1 || attempt < 1 || epoch < 1 {
 		return "", fmt.Errorf("prepare matching grouping: valid delivery fence is required")
 	}
-	// No grouping lock: if publication or dispatch wins the race, the pending
-	// successor will still be processed after the committed invalidation seen
-	// by this statement. The completion predicate also rechecks the fence on
-	// the updated event row, including against a concurrent takeover.
+	// Signal every transfer, including an existing pending successor: refresh
+	// can commit after the dirty read but before this statement commits.
 	var outcome IncomingMatchingGroupingDisposition
 	var notifications int
 	err := repository.db.NewRaw(`WITH owned AS (
-			SELECT reason FROM incoming_matching_reconcile_event
+			SELECT id,reason FROM incoming_matching_reconcile_event
 			WHERE id=? AND state='dispatched' AND registered_job_id=? AND highest_delivery_attempt=?
-				AND delivery_claimed AND delivery_epoch=?
+				AND delivery_claimed AND delivery_epoch=? FOR UPDATE
 		), completed AS (
 			UPDATE incoming_matching_reconcile_event
 			SET state='done',completed_at=now(),delivery_claimed=false
-			WHERE id=? AND state='dispatched' AND registered_job_id=? AND highest_delivery_attempt=?
-				AND delivery_claimed AND delivery_epoch=? AND reason IN ('analysis_success','scan_success')
+			WHERE id=(SELECT id FROM owned) AND state='dispatched' AND registered_job_id=? AND highest_delivery_attempt=?
+				AND delivery_claimed AND delivery_epoch=?
+				AND (reason IN ('analysis_success','scan_success') OR (reason='current'
+					AND EXISTS (SELECT FROM river_job j WHERE j.id=registered_job_id
+						AND j.kind=? AND j.queue=? AND j.priority=1 AND j.state='running'
+						AND j.attempt=highest_delivery_attempt AND j.attempted_at=?
+						AND j.args=jsonb_build_object('event_id',incoming_matching_reconcile_event.id)
+						AND NOT jsonb_exists(j.metadata,'cancel_attempted_at') AND COALESCE(cardinality(j.errors),0)=0)
+					AND `+matchingWakeMergeAllowedSQL+`))
 				AND (SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true)
 			RETURNING id
 		), successor AS (
@@ -73,17 +78,19 @@ func (repository *SourceInventoryRepository) PrepareIncomingMatchingGrouping(
 			ON CONFLICT (reason) WHERE reason='current' AND state='pending' DO NOTHING
 			RETURNING id
 		), notified AS MATERIALIZED (
-			SELECT pg_notify(?, '') FROM successor
+			SELECT pg_notify(?, '') FROM completed
 		)
 		SELECT CASE
 			WHEN EXISTS (SELECT 1 FROM completed) THEN 'coalesced'
 			WHEN NOT EXISTS (SELECT 1 FROM owned) THEN 'stale'
-			WHEN (SELECT reason FROM owned) NOT IN ('analysis_success','scan_success') THEN 'refresh'
+			WHEN (SELECT reason FROM owned)='startup' THEN 'refresh'
 			WHEN NOT grouping.needs_refresh THEN 'ready'
+			WHEN (SELECT reason FROM owned)='current' THEN 'refresh'
 			ELSE 'stale'
 		END, (SELECT count(*) FROM notified)
 		FROM incoming_grouping_state grouping WHERE singleton=true`,
-		eventID, jobID, attempt, epoch, eventID, jobID, attempt, epoch, uuid.New(), IncomingMatchingWakeChannel).
+		eventID, jobID, attempt, epoch, jobID, attempt, epoch,
+		IncomingMatchingReconcileJobKind, MatchingLocalQueue, started, uuid.New(), IncomingMatchingWakeChannel).
 		Scan(ctx, &outcome, &notifications)
 	if err != nil {
 		return "", fmt.Errorf("prepare matching grouping: %w", err)
