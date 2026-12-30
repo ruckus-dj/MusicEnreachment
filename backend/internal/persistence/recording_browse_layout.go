@@ -3,7 +3,9 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/uptrace/bun"
 )
@@ -70,4 +72,44 @@ func (repository *ProviderCacheRepository) EnqueueDueRecordingBrowse(ctx context
 		_, _, _, err := enqueueCatalogEnrichmentTx(ctx, tx, client, args)
 		return err
 	})
+}
+
+// Claim the batch atomically with the first send of each page. Only the same
+// walk may continue an unchanged obligation. A concurrent sweep losing any
+// target must replan on its next tick, without consuming an HTTP attempt.
+func rememberTTLRecordingBrowse(ctx context.Context, tx bun.Tx, args MusicBrainzCatalogEntityArgs, root int64) error {
+	tickets := deliveryTickets(ctx)
+	if tickets == nil || tickets.Revision <= 0 {
+		return ErrMusicBrainzDeliveryJournal
+	}
+	hours, err := musicBrainzCardTTLHours(ctx, tx)
+	if err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO provider_recording_ttl_browse AS b
+		(provider_source_id, configuration_identity, recording_mbid, release_mbid, obligation, root_job_id)
+		SELECT t.*, ? FROM (`+ttlRecordingBrowseObligations+`
+			AND r.content_revision=?
+			AND c.last_successful_check_at<=clock_timestamp()-(? * interval '1 hour')
+			AND NOT EXISTS (SELECT 1 FROM provider_musicbrainz_ttl_cooldown cd
+				WHERE cd.provider_source_id=s.id AND cd.configuration_identity=s.configuration_identity
+				AND cd.operation_kind='provider_recording_lookup' AND cd.provider_cache_key='recording-lookup:' || c.provider_key
+				AND cd.cooldown_until>clock_timestamp())
+		) t ORDER BY t.recording_mbid
+		ON CONFLICT (provider_source_id, configuration_identity, recording_mbid, release_mbid)
+		DO UPDATE SET obligation=excluded.obligation, root_job_id=excluded.root_job_id
+		WHERE (b.root_job_id=excluded.root_job_id AND b.obligation=excluded.obligation)
+			OR (b.root_job_id<>excluded.root_job_id AND b.obligation<>excluded.obligation)`,
+		root, args.ConfigurationIdentity, args.SourceID, args.MBID, bun.List(args.RecordingIDs), tickets.Revision, hours)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != int64(len(args.RecordingIDs)) {
+		return river.JobCancel(errors.New("MusicBrainz TTL recording browse superseded"))
+	}
+	return nil
 }

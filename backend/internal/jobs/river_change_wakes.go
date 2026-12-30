@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river/riverdriver"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 // River writes through both the root executor and existing transactions
@@ -80,6 +81,17 @@ func (e *riverChangeExecutor) JobSetStateIfRunningMany(ctx context.Context, para
 	jobs, err := e.Executor.JobSetStateIfRunningMany(ctx, params)
 	if err != nil {
 		return nil, err
+	}
+	for _, job := range jobs {
+		if job.Queue == persistence.MusicBrainzFetchQueue && job.AttemptedAt != nil && terminalRiverState(job.State) {
+			err := e.Exec(ctx, persistence.CompactMusicBrainzDeliverySQL, job.ID, job.Attempt, *job.AttemptedAt)
+			if err != nil && e.transactional {
+				return nil, err
+			}
+			if err != nil {
+				slog.WarnContext(ctx, "compact MusicBrainz delivery", "reason", classifyBackgroundError(err))
+			}
+		}
 	}
 	return jobs, e.wakeForChangedJobs(ctx, jobs)
 }

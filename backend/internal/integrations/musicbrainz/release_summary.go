@@ -8,12 +8,13 @@ import (
 
 // ReleaseSummary resolves a single edition on the configured API endpoint.
 // Only explicit selection requests the recordings and relationships.
-func (p *Provider) ReleaseSummary(ctx context.Context, id string) (SearchResult, error) {
+func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output SearchResult, failure error) {
 	if !validRequestedMBID(id) {
 		return SearchResult{}, ErrInvalidResponse
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	collector.directLookup = true
 	if err := p.lookup(ctx, collector, "release", id, "artist-credits labels release-groups media"); err != nil {
 		return SearchResult{}, err

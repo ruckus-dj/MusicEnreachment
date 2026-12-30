@@ -206,7 +206,7 @@ func TestExchangePhasesExcludePreWireAndIncludeBoundedRead(t *testing.T) {
 	})
 }
 
-func TestExchangeNativeTLSAndReusedConnection(t *testing.T) {
+func TestExchangeNativeTLSAndIsolatedConnections(t *testing.T) {
 	logs := captureExchangeLogs(t)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"id":"5b11f4ce-a62d-471e-81fc-a69a8278c7da"}`)
@@ -228,14 +228,13 @@ func TestExchangeNativeTLSAndReusedConnection(t *testing.T) {
 				t.Errorf("missing native callback %s", field)
 			}
 		}
-	}
-	requireExchangeFields(t, events[0], map[string]any{"connection_reused": false})
-	for _, field := range []string{"connect_us", "tls_us"} {
-		if events[0][field] == nil {
-			t.Errorf("missing native callback %s", field)
+		requireExchangeFields(t, event, map[string]any{"connection_reused": false})
+		for _, field := range []string{"connect_us", "tls_us"} {
+			if event[field] == nil {
+				t.Errorf("missing native callback %s", field)
+			}
 		}
 	}
-	requireExchangeFields(t, events[1], map[string]any{"connection_reused": true}, "connect_us", "tls_us")
 	if events[0]["correlation_id"] == events[1]["correlation_id"] {
 		t.Fatal("two exchanges shared an ID")
 	}

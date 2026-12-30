@@ -101,6 +101,9 @@ func NewClientWithHTTPClient(httpClient *http.Client) *Client {
 		httpClient = &http.Client{}
 	}
 	client := *httpClient
+	if _, native := client.Transport.(*http.Transport); client.Transport == nil || native {
+		client.Transport = &governedTransport{base: client.Transport}
+	}
 	client.Timeout = RequestTimeout
 	previousRedirect := client.CheckRedirect
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {

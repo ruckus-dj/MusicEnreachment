@@ -21,6 +21,7 @@ import (
 
 func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 	t.Parallel()
+	const release = "33333333-3333-4333-8333-333333333333"
 	const dueID = "11111111-1111-4111-8111-111111111111"
 	const freshID = "22222222-2222-4222-8222-222222222222"
 	db := testpostgres.OpenMigratedWithRiver(t)
@@ -28,8 +29,21 @@ func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 	defer cancel()
 
 	var mu sync.Mutex
-	var requests []string
+	var requests, offsets []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/2/recording" && r.URL.Query().Get("release") == release {
+			offset := r.URL.Query().Get("offset")
+			mu.Lock()
+			offsets = append(offsets, offset)
+			mu.Unlock()
+			if offset == "0" {
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"recording-count":2,"recording-offset":0,"recordings":[{"id":%q,"title":"Track","length":null,"artist-credit":[],"genres":[],"isrcs":[],"relations":[]}]}`, dueID)
+				return
+			}
+			http.Error(w, "refused", http.StatusUnauthorized)
+			return
+		}
 		mu.Lock()
 		requests = append(requests, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
 		mu.Unlock()
@@ -68,6 +82,7 @@ func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, sweepWorker)
 		river.AddWorker(workers, fetchWorker)
+		river.AddWorker(workers, NewProviderCatalogEntityWorker(fetch))
 	}, NewMusicBrainzTTLSweepPeriodicJob())
 	if err != nil {
 		t.Fatal(err)
@@ -118,9 +133,64 @@ func TestMusicBrainzTTLSweepRunOnStartPostgreSQL(t *testing.T) {
 		}
 	}
 	mu.Lock()
-	defer mu.Unlock()
 	if len(requests) != 1 {
 		t.Errorf("provider requests = %v, want exactly one direct lookup", requests)
+	}
+	mu.Unlock()
+
+	// The first page and its successor must share a claim. Even after River
+	// closes the second page, the same due pair only qualifies for direct work.
+	scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+	targets := []string{dueID, freshID}
+	for _, id := range targets {
+		if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
+			(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order,content_revision,last_successful_check_at)
+			VALUES (?,?,'recording',?,0,0,1,?)`, source.ID, source.ProviderID, id, due); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracks := fmt.Sprintf(`{"media":[],"normalized_tracks":[{"recording_provider_key":%q},{"recording_provider_key":%q}]}`, dueID, freshID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO provider_source_entity
+		(provider_source_id,provider_id,entity_kind,provider_key,authority,fetch_order,content_revision,last_successful_check_at,complete,fields,field_evidence)
+		VALUES (?,?,'release',?,3,1,1,?,true,?::jsonb,
+			'{"__tracks":{"authority":3,"fetch_order":1},"media":{"authority":3,"fetch_order":1},"normalized_tracks":{"authority":3,"fetch_order":1}}')`,
+		source.ID, source.ProviderID, release, now, tracks); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, unsubscribeCancelled := client.Subscribe(river.EventKindJobCancelled, river.EventKindJobFailed)
+	defer unsubscribeCancelled()
+	if err := cache.EnqueueDueRecordingBrowse(ctx, client, scope, release, targets); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-cancelled:
+		if event == nil || event.Job == nil || event.Job.State != "cancelled" || event.Job.Attempt != 1 {
+			t.Fatalf("unexpected TTL browse outcome %+v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("TTL browse did not settle on HTTP 401")
+	}
+	mu.Lock()
+	if len(offsets) != 2 || offsets[0] != "0" || offsets[1] != "1" {
+		t.Errorf("unexpected TTL browse offsets %v", offsets)
+	}
+	mu.Unlock()
+	eligible, err := cache.TTLRecordingBrowseTargets(ctx, scope, release, targets)
+	if err != nil || len(eligible) != 0 {
+		t.Fatalf("terminal browse reappeared: %v %v", eligible, err)
+	}
+	candidates, err := repo.ListMusicBrainzTTLDue(ctx, source.ID, source.ConfigurationIdentity,
+		time.Duration(settings.DefaultMusicBrainzMetadataTTLHours)*time.Hour, now, 10)
+	if err != nil || len(candidates) != 2 || candidates[0].Kind != "recording" || candidates[1].Kind != "recording" {
+		t.Fatalf("independent direct lookups lost: %v %v", candidates, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE provider_source_entity SET content_revision=2
+		WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?`, source.ID, release); err != nil {
+		t.Fatal(err)
+	}
+	eligible, err = cache.TTLRecordingBrowseTargets(ctx, scope, release, targets)
+	if err != nil || len(eligible) != 2 {
+		t.Fatalf("new release version suppressed: %v %v", eligible, err)
 	}
 }
 

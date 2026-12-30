@@ -236,15 +236,8 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 		}
 		// Reservation changes neither the graph nor accepted evidence. Only
 		// the cache ticket competes with a response or fenced replay.
-		var generation, fetchOrder int64
-		if err := tx.NewRaw(`INSERT INTO provider_response_cache
-			(provider_source_id, provider_id, cache_key, generation, fetch_order)
-			VALUES (?, ?, ?, 1, nextval('provider_fetch_order_seq'))
-			ON CONFLICT (provider_source_id, cache_key) DO UPDATE
-			SET generation = provider_response_cache.generation + 1,
-			fetch_order = nextval('provider_fetch_order_seq')
-			WHERE provider_response_cache.provider_id = EXCLUDED.provider_id
-			RETURNING generation, fetch_order`, sourceID, source.ProviderID, cacheKey).Scan(ctx, &generation, &fetchOrder); err != nil {
+		generation, fetchOrder, err := reserveRefreshCounters(ctx, tx, sourceID, source.ProviderID, expectedConfigurationIdentity, cacheKey)
+		if err != nil {
 			return fmt.Errorf("begin provider refresh: reserve generation: %w", err)
 		}
 		ticket = ProviderRefreshTicket{ProviderSourceID: sourceID, ProviderID: source.ProviderID, CacheKey: cacheKey, Generation: generation, ConfigurationIdentity: expectedConfigurationIdentity, FetchOrder: fetchOrder}

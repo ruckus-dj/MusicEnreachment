@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -222,9 +224,13 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	}
 	cache := persistence.NewProviderCacheRepository(database)
 	httpClient := &http.Client{Timeout: 5 * time.Second}
-	if probe {
+	var outageAttempts atomic.Int64
+	if probe || options.recordingOutage {
 		httpClient.Transport = testArchiveTransport(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/ws/2/recording" && r.URL.Query().Get("release") == browseEdition {
+			if options.recordingOutage && strings.TrimSuffix(r.URL.Path, "/") == "/ws/2/recording/"+recordingID && outageAttempts.Add(1) < 3 {
+				return nil, syscall.ECONNRESET
+			}
+			if probe && r.URL.Path == "/ws/2/recording" && r.URL.Query().Get("release") == browseEdition {
 				browseFailures.Add(1)
 				return nil, syscall.ECONNRESET
 			}
@@ -448,17 +454,25 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		if err != nil || job.Queue != queue {
 			t.Fatalf("matching River job = %+v, %v; want queue %q", job, err, queue)
 		}
+		attempt := job.Attempt + 1
 		setMatchingRiverJobRunning(t, ctx, database, jobID)
 		workCtx := ctx
-		if options.recordingOutage || probe && queue == persistence.MusicBrainzFetchQueue {
-			stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: 1}
-			if err := database.NewRaw(`UPDATE river_job SET attempted_at=now() WHERE id=? RETURNING attempted_at`, jobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+		if options.recordingOutage || queue == persistence.MusicBrainzFetchQueue {
+			stamp := deliverydiagnostic.ExecutionStamp{JobID: jobID, Attempt: attempt}
+			if err := database.NewRaw(`UPDATE river_job SET attempt=?,attempted_at=now() WHERE id=? RETURNING attempted_at`, attempt, jobID).Scan(ctx, &stamp.AttemptedAt); err != nil {
 				t.Fatal(err)
 			}
 			workCtx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+			job.Attempt, job.AttemptedAt = attempt, &stamp.AttemptedAt
+			workCtx, err = WithMusicBrainzDelivery(workCtx, database, client, job)
+			if err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			attempt = 1
 		}
 		return worker.Work(workCtx, &river.Job[service.MatchingEvaluationOperationArgs]{
-			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, Queue: queue},
+			JobRow: &rivertype.JobRow{ID: jobID, Attempt: attempt, Queue: queue},
 			Args:   service.MatchingEvaluationOperationArgs{OperationID: parentID},
 		})
 	}
@@ -485,22 +499,44 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		if operation.RiverJobID == nil {
 			t.Fatalf("provider operation %s has no River delivery", operationID)
 		}
-		job := &rivertype.JobRow{ID: *operation.RiverJobID, Attempt: operation.Attempt}
-		workCtx := ctx
-		if expectedStage == persistence.MusicBrainzUnavailableStage {
-			job.Attempt, job.MaxAttempts = 3, 3
-			stamp := deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt}
-			if err := database.NewRaw(`UPDATE river_job SET state='running',attempt=?,attempted_at=now()
-				WHERE id=? RETURNING attempted_at`, job.Attempt, job.ID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+		id := *operation.RiverJobID
+		for dispatch := 1; ; dispatch++ {
+			job := &river.Job[service.ProviderFetchOperationArgs]{
+				JobRow: &rivertype.JobRow{ID: id, MaxAttempts: 3},
+				Args:   service.ProviderFetchOperationArgs{OperationID: operationID},
+			}
+			workCtx := ctx
+			if dispatch == 3 {
+				// Reject settlement after the 503 is durable. Rescue must use the
+				// same three sends under a different physical River attempt.
+				if _, err := database.ExecContext(ctx, `ALTER TABLE operation_delivery_diagnostic
+					ADD CONSTRAINT reject_outage CHECK (NOT terminal_failure) NOT VALID`); err != nil {
+					t.Fatal(err)
+				}
+				if err := runProviderDelivery(t, ctx, database, client, worker, job); err == nil || outageAttempts.Load() != 3 {
+					t.Fatalf("expected failed settlement after three sends: %v", err)
+				}
+				if _, err := database.ExecContext(ctx, `ALTER TABLE operation_delivery_diagnostic DROP CONSTRAINT reject_outage`); err != nil {
+					t.Fatal(err)
+				}
+				workCtx = deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+					JobID: id, Attempt: 2, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond),
+				})
+			}
+			err := runProviderDelivery(t, workCtx, database, client, worker, job)
+			if dispatch == 3 || !options.recordingOutage || expectedStage != persistence.MusicBrainzUnavailableStage {
+				if err != nil {
+					t.Fatalf("run provider delivery %s: %v", operationID, err)
+				}
+				break
+			}
+			if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+				t.Fatalf("expected transport retry %d: %v", dispatch, err)
+			}
+			if err := database.NewRaw(`SELECT river_job_id FROM operation WHERE id=? AND river_job_id<>?`, operationID, id).Scan(ctx, &id); err != nil {
 				t.Fatal(err)
 			}
-			workCtx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
-		}
-		if err := worker.Work(workCtx, &river.Job[service.ProviderFetchOperationArgs]{
-			JobRow: job,
-			Args:   service.ProviderFetchOperationArgs{OperationID: operationID},
-		}); err != nil {
-			t.Fatalf("run provider delivery %s: %v", operationID, err)
+			makeProviderDeliveryDue(t, ctx, database, id)
 		}
 		completed, err := repository.GetOperation(ctx, operationID)
 		if err != nil {
@@ -1066,8 +1102,28 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 				fail := &failOnceHandoffInserter{RiverInserter: client}
 				worker := NewMatchingEvaluationWorker(repository, evaluator, operations).
 					WithAcquisition(service.NewMatchingAcquisitionService(repository, fetch, fail))
+				for dispatch := int64(1); dispatch <= 3; dispatch++ {
+					err := workDelivery(worker, jobID, persistence.MusicBrainzFetchQueue)
+					if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || browseFailures.Load() != dispatch || probeRequests.Load() != 0 {
+						t.Fatalf("browse dispatch %d: failures=%d probe=%d err=%v", dispatch, browseFailures.Load(), probeRequests.Load(), err)
+					}
+					if err := database.NewRaw(`SELECT (metadata->>'mb_successor')::bigint FROM river_job WHERE id=? AND state='completed'`, jobID).Scan(ctx, &jobID); err != nil {
+						t.Fatal(err)
+					}
+					makeProviderDeliveryDue(t, ctx, database, jobID)
+				}
+				if _, err := database.ExecContext(ctx, `ALTER TABLE matching_delivery ADD CONSTRAINT reject_probe
+					CHECK (NOT recording_probe_accepted) NOT VALID`); err != nil {
+					t.Fatal(err)
+				}
+				if err := workDelivery(worker, jobID, persistence.MusicBrainzFetchQueue); err == nil || fail.calls.Load() != 0 || probeRequests.Load() != 1 {
+					t.Fatalf("expected rollback after completed probe: %v", err)
+				}
+				if _, err := database.ExecContext(ctx, `ALTER TABLE matching_delivery DROP CONSTRAINT reject_probe`); err != nil {
+					t.Fatal(err)
+				}
 				err := workDelivery(worker, jobID, persistence.MusicBrainzFetchQueue)
-				if err == nil || fail.calls.Load() != 1 || browseFailures.Load() != 1 || probeRequests.Load() != 1 {
+				if err == nil || fail.calls.Load() != 1 || browseFailures.Load() != 3 || probeRequests.Load() != 1 {
 					t.Fatalf("before loss: B failures=%d D=%d inserts=%d err=%v", browseFailures.Load(), probeRequests.Load(), fail.calls.Load(), err)
 				}
 				wantRecordingIDs = wantRecordingIDs[1:]
@@ -1183,7 +1239,14 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			runProviderDelivery((*manifest.RecordingLookups)[1].RequestID)
 			runMatchingDelivery(nextWake())
 			assertParentWaiting("waiting_provider")
-			runProviderDelivery((*manifest.RecordingLookups)[0].RequestID, persistence.MusicBrainzUnavailableStage)
+			failed := runProviderDelivery((*manifest.RecordingLookups)[0].RequestID, persistence.MusicBrainzUnavailableStage)
+			var proven bool
+			if err := database.NewRaw(`SELECT diag.musicbrainz_attempts=3 AND diag.river_attempt=2 AND d.river_attempt=1
+				FROM operation_delivery_diagnostic diag JOIN provider_musicbrainz_delivery d ON d.job_id=diag.river_job_id
+				WHERE diag.operation_id=? AND d.state='failed' AND d.status=503`, failed.ID).Scan(ctx, &proven); err != nil ||
+				!proven || outageAttempts.Load() != 3 || probeRequests.Load() != 1 {
+				t.Fatalf("expected two resets then 503, attempts=%d HTTP responses=%d proof=%v err=%v", outageAttempts.Load(), probeRequests.Load(), proven, err)
+			}
 			runMatchingDelivery(nextWake())
 			pending, err := inventory.ReadPendingCurrentRequests(ctx)
 			if err != nil || len(pending) != 1 || pending[0].GroupID != group.ID ||
@@ -1283,7 +1346,7 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		t.Fatalf("canonical acquisition did not publish its current result: header=%+v err=%v", header, err)
 	}
 	beforeApplyRequests := providerRequests.Load()
-	if probe && (browseFailures.Load() != 1 || probeRequests.Load() != 1 || beforeApplyRequests != requestsBeforeHydration+2) {
+	if probe && (browseFailures.Load() != 3 || probeRequests.Load() != 1 || beforeApplyRequests != requestsBeforeHydration+2) {
 		t.Fatalf("through calculation: B failures=%d probe D=%d total D=%d", browseFailures.Load(), probeRequests.Load(), beforeApplyRequests-requestsBeforeHydration)
 	}
 	if fullBrowse && beforeApplyRequests != requestsBeforeHydration+1 {

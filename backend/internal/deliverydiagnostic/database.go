@@ -1,16 +1,12 @@
 package deliverydiagnostic
 
-import (
-	"errors"
-
-	"github.com/uptrace/bun/driver/pgdriver"
-)
+import "errors"
 
 // SQLStateOf extracts the code from the database driver without the original
 // message, statement, or parameters.
 func SQLStateOf(err error) string {
 	var state interface{ SQLState() string }
-	var postgres pgdriver.Error
+	var postgres interface{ Field(byte) string }
 	switch {
 	case errors.As(err, &state):
 		return SafeSQLState(state.SQLState())

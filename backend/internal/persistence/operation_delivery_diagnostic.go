@@ -294,8 +294,21 @@ func writeProviderOperationDiagnosticTx(ctx context.Context, tx bun.Tx, op *Oper
 		op.ProviderExecutionEpoch < 1 || !stamp.Valid() {
 		return nil
 	}
-	_, err := saveOperationDiagnostic(ctx, tx.Tx, OperationDiagnosticOwner{OperationID: op.ID, OperationAttempt: op.Attempt},
+	saved, err := saveOperationDiagnostic(ctx, tx.Tx, OperationDiagnosticOwner{OperationID: op.ID, OperationAttempt: op.Attempt},
 		stamp, outcome.Safe(), true, true, &op.ProviderExecutionEpoch)
+	t := deliveryTickets(ctx)
+	if err != nil || !saved || op.Kind != "provider_recording_lookup" || t == nil || t.fingerprint == "" {
+		return err
+	}
+	// A successor starts at River attempt one. Preserve the actual count of
+	// this request before the terminal ACK can discard its private checkpoint.
+	_, err = tx.Tx.ExecContext(ctx, `UPDATE operation_delivery_diagnostic diag SET musicbrainz_attempts=d.attempts
+		FROM river_job j JOIN provider_musicbrainz_delivery d ON d.obligation=j.metadata->>'mb_scope'
+		WHERE diag.operation_id=$1 AND diag.operation_attempt=$2 AND diag.provider_execution_epoch=$3
+			AND j.id=diag.river_job_id AND j.attempt=diag.river_attempt AND j.attempted_at=diag.river_attempted_at
+			AND d.job_id=j.id AND d.fingerprint=$4 AND d.obligation=$5 AND (j.metadata->>'mb_application_attempt')::int=$2
+			AND d.state='failed' AND d.unavailable AND d.status=COALESCE((diag.facts->>'delivery_http_status')::int,0)`,
+		op.ID, op.Attempt, op.ProviderExecutionEpoch, t.fingerprint, t.obligation)
 	return err
 }
 
@@ -319,7 +332,7 @@ func saveOperationDiagnostic(ctx context.Context, tx *sql.Tx, owner OperationDia
 			operation_attempt=excluded.operation_attempt, river_job_id=excluded.river_job_id,
 			river_attempt=excluded.river_attempt, river_attempted_at=excluded.river_attempted_at,
 			provider_execution_epoch=excluded.provider_execution_epoch, business_failed=excluded.business_failed,
-			terminal_failure=excluded.terminal_failure, facts=excluded.facts
+			terminal_failure=excluded.terminal_failure, facts=excluded.facts, musicbrainz_attempts=excluded.musicbrainz_attempts
 		WHERE (excluded.provider_execution_epoch IS NOT NULL OR
 			(old.provider_execution_epoch IS NULL AND NOT (old.business_failed AND old.terminal_failure)) OR
 			(old.operation_attempt,old.river_job_id,old.river_attempt,old.river_attempted_at) <>

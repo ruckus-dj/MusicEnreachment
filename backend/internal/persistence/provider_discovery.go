@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -74,6 +75,12 @@ func (repository *ProviderCacheRepository) ApplySuccessfulDiscographyPage(ctx co
 
 func (repository *ProviderCacheRepository) applySuccessfulDiscovery(ctx context.Context, response ProviderSuccessfulResponse, beforeSource, beforeGraph, afterGraph func(context.Context, bun.Tx) error) error {
 	var fetchOrder int64
+	if tickets := deliveryTickets(ctx); tickets != nil {
+		if tickets.DiscoveryOrder <= 0 || !tickets.fetched.Equal(response.FetchedAt) {
+			return ErrMusicBrainzDeliveryJournal
+		}
+		fetchOrder = tickets.DiscoveryOrder
+	}
 	var retry mandatoryArtistSearchRetry
 	if response.Delivery != nil {
 		fence := *response.Delivery
@@ -137,9 +144,6 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 				if err := mandatory.validateDelivery(*response.Delivery); err != nil {
 					return err
 				}
-				if !mandatory.chargedInEpoch(response.Delivery.ExecutionEpoch) {
-					return ErrMandatoryArtistSearchStale
-				}
 			}
 		}
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -174,6 +178,33 @@ func (repository *ProviderCacheRepository) applyDiscoveryAttempt(ctx context.Con
 			delivery = providerDeliveryObservation{
 				fence: *response.Delivery, kind: child.Kind, input: string(child.InputSnapshot),
 				revision: child.ProviderResultRevision, mandatory: child,
+			}
+			if !mandatory.chargedInEpoch(delivery.fence.ExecutionEpoch) {
+				// Rescue changes the lease, never the epoch that paid for the GET.
+				// Bind the exact bytes to the last debit and the current River claim.
+				t := deliveryTickets(ctx)
+				stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+				if t == nil || !t.replay || !ok || stamp.JobID != delivery.fence.RiverJobID ||
+					!mandatory.chargedInEpoch(t.ChargedEpoch) || t.ChargedEpoch >= delivery.fence.ExecutionEpoch {
+					return ErrMandatoryArtistSearchStale
+				}
+				var confirmed bool
+				err := tx.Tx.QueryRowContext(ctx, `SELECT true FROM river_job j JOIN provider_musicbrainz_delivery d
+					ON d.obligation=j.metadata->>'mb_scope' AND d.job_id=j.id
+					WHERE j.id=$1 AND j.state='running' AND j.attempt=$2 AND j.attempted_at=$3
+					AND NOT jsonb_exists(j.metadata,'cancel_attempted_at') AND j.args->>'operation_id'=$4
+					AND (j.metadata->>'mb_application_attempt')::int=$5 AND d.fingerprint=$6
+					AND d.state='complete' AND d.attempts=$7 AND d.payload=$8 AND d.obligation=$11
+					AND (d.authority->>'ChargedEpoch')::bigint=$9 AND (d.authority->>'DiscoveryOrder')::bigint=$10
+					FOR SHARE OF j,d`, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, child.ID.String(), child.Attempt,
+					t.fingerprint, child.MandatoryArtistSearchAttempts, []byte(response.Payload), t.ChargedEpoch, *fetchOrder, t.obligation).Scan(&confirmed)
+				if errors.Is(err, sql.ErrNoRows) {
+					return ErrMandatoryArtistSearchStale
+				}
+				if err != nil {
+					return err
+				}
+				delivery.replayedCharge = t.ChargedEpoch
 			}
 		} else if response.Delivery != nil {
 			var err error

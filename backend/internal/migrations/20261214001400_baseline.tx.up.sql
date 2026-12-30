@@ -1672,6 +1672,7 @@ CREATE TABLE public.operation_completion_receipt (
 --
 
 CREATE TABLE public.operation_delivery_diagnostic (
+    musicbrainz_attempts integer DEFAULT 0 NOT NULL CHECK (musicbrainz_attempts BETWEEN 0 AND 3),
     operation_id uuid NOT NULL,
     operation_attempt integer NOT NULL,
     river_job_id bigint NOT NULL,
@@ -8542,3 +8543,48 @@ CREATE TABLE public.media_variant_analysis (
     job_id bigint NOT NULL CHECK (job_id > 0)
 );
 CREATE INDEX media_variant_analysis_owner_idx ON public.media_variant_analysis(owner_work_id);
+
+-- Private per-request checkpoint. River is installed separately. A job ID
+-- identifies the reserving execution, never the owner of the whole walk.
+CREATE TABLE public.provider_musicbrainz_delivery (
+    obligation text NOT NULL CHECK (obligation ~ '^[0-9a-f]{64}$'),
+    fingerprint text NOT NULL CHECK (fingerprint ~ '^[0-9a-f]{64}$'),
+    job_id bigint NOT NULL CHECK (job_id > 0),
+    river_attempt integer NOT NULL CHECK (river_attempt > 0),
+    attempted_at timestamptz NOT NULL,
+    attempts integer NOT NULL CHECK (attempts BETWEEN 0 AND 3),
+    state text NOT NULL CHECK (state IN ('pending','reserved','complete','failed')),
+    reason text NOT NULL CHECK (reason IN ('reserved','continuation','cooldown','ok','replacement',
+        'invalid_artist_browse','not_found','empty_response','invalid_response','http_status',
+        'network_failure','http_deadline','cancelled','admission_deadline')),
+    status integer NOT NULL DEFAULT 0 CHECK (status BETWEEN 0 AND 599),
+    retry_after timestamptz,
+    scheduled_at timestamptz,
+    unavailable boolean NOT NULL DEFAULT false,
+    replacement uuid,
+    authority jsonb,
+    fetched_at timestamptz,
+    payload bytea,
+    PRIMARY KEY (obligation, fingerprint),
+    CHECK ((state = 'pending') = (scheduled_at IS NOT NULL)),
+    CHECK (state = 'pending' OR attempts > 0),
+    CHECK ((state = 'complete') = (reason = 'ok')),
+    CHECK ((state = 'complete') = (payload IS NOT NULL)),
+    CHECK (payload IS NULL OR (octet_length(payload) BETWEEN 1 AND 8388608 AND status BETWEEN 200 AND 299)),
+    CHECK ((reason = 'replacement') = (replacement IS NOT NULL))
+);
+CREATE UNIQUE INDEX provider_musicbrainz_delivery_reserved_idx
+    ON public.provider_musicbrainz_delivery (obligation) WHERE state='reserved';
+
+CREATE UNIQUE INDEX provider_musicbrainz_delivery_execution_idx
+    ON public.provider_musicbrainz_delivery (job_id,river_attempt,attempted_at) WHERE state<>'pending';
+
+CREATE TABLE public.provider_recording_ttl_browse (
+    provider_source_id uuid NOT NULL REFERENCES public.provider_source(id) ON DELETE CASCADE,
+    configuration_identity text NOT NULL,
+    recording_mbid uuid NOT NULL,
+    release_mbid uuid NOT NULL,
+    obligation text NOT NULL,
+    root_job_id bigint NOT NULL,
+    PRIMARY KEY (provider_source_id, configuration_identity, recording_mbid, release_mbid)
+);

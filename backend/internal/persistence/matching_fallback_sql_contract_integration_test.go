@@ -15,10 +15,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
 )
@@ -62,7 +64,7 @@ func testFallbackDirectReleaseReceipt(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
-			f := seedFallbackSQLRun(t, true, id)
+			f := seedFallbackSQLRun(t, true, map[string][]string{"RELEASEMBID": {id}})
 			ctx := f.ctx
 			op, err := f.repository.GetOperation(ctx, f.requestID)
 			if err != nil || op == nil || op.RiverJobID == nil {
@@ -290,13 +292,30 @@ type fallbackSQLRun struct {
 	admission  persistence.AutomaticFallbackMatchingAdmission
 }
 
+const fallbackMusicBrainzURL = "https://musicbrainz.example"
+
 // seedFallbackSQLRun establishes one real CURRENT metadata capture and group,
 // dispatches and claims a real reconciliation job, then admits a durable
 // fallback run through the repository. It does not run HTTP or workers.
-func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) fallbackSQLRun {
+func seedFallbackSQLRun(t *testing.T, withSearch bool, observed ...map[string][]string) fallbackSQLRun {
 	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
+	// Configure the target before creating the group. A later target change
+	// would request another reconciliation and change the fixture's generation.
+	registry := settings.New(persistence.NewSettingsRepository(db), nil)
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", fallbackMusicBrainzURL); err != nil {
+		t.Fatal(err)
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := persistence.NewProviderCacheRepository(db).ResolveMusicBrainzSource(ctx, mbcatalog.Endpoint(config), config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity := source.ConfigurationIdentity
 	repository := persistence.NewSetupManagerRepository(db)
 	inventory := persistence.NewSourceInventoryRepository(db)
 	rootPath, err := filepath.Abs(t.TempDir())
@@ -329,8 +348,11 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 			{"key":"TITLE","index":0,"original":"Raw track","replacement":"Fallback Track"}
 		]}}`
 	}
-	if len(directRelease) != 0 {
-		tags = json.RawMessage(fmt.Sprintf(`{"RELEASEMBID":[%q]}`, directRelease[0]))
+	if len(observed) != 0 {
+		tags, err = json.Marshal(observed[0])
+		if err != nil {
+			t.Fatal(err)
+		}
 		corrections = nil
 	}
 	if _, err := db.NewRaw(`INSERT INTO media_metadata_result(id,source_sha256,observed_tags,tag_encoding,provenance,observed_at,winning_result_id,applied_operation_id)
@@ -370,24 +392,11 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 		t.Fatalf("seed current group location fence: %v", err)
 	}
 	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}
-	if len(directRelease) != 0 {
-		tagSets = []map[string][]string{{"RELEASEMBID": {directRelease[0]}}}
+	if len(observed) != 0 {
+		tagSets = observed
 	}
 	if _, err := db.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {
 		t.Fatalf("mark current grouping fresh: %v", err)
-	}
-	const identity = "fallback-sql-contract"
-	if _, err := db.NewRaw(`INSERT INTO app_setting(setting_name,setting_value) VALUES('musicbrainz_config_identity',?) ON CONFLICT(setting_name) DO UPDATE SET setting_value=EXCLUDED.setting_value`, identity).Exec(ctx); err != nil {
-		t.Fatalf("seed provider configuration identity: %v", err)
-	}
-	cache := persistence.NewProviderCacheRepository(db)
-	provider := persistence.Provider{ID: uuid.New(), Code: "musicbrainz"}
-	if err := cache.CreateProvider(ctx, &provider); err != nil {
-		t.Fatalf("seed MusicBrainz provider: %v", err)
-	}
-	source := persistence.ProviderSource{ID: uuid.New(), ProviderID: provider.ID, Namespace: "fallback-sql-contract", Endpoint: "https://musicbrainz.example/ws/2", ConfigurationIdentity: identity}
-	if err := cache.CreateProviderSource(ctx, &source); err != nil {
-		t.Fatalf("seed MusicBrainz provider source: %v", err)
 	}
 	eventID := uuid.New()
 	if _, err := db.NewRaw(`INSERT INTO incoming_matching_reconcile_event(id,reason) VALUES (?,'startup')`, eventID).Exec(ctx); err != nil {
@@ -413,7 +422,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	if withSearch {
 		planned, artistBearing := policy.PlanFallbackQueries(tagSets)
 		if artistBearing || len(planned.Stages) == 0 {
-			t.Fatalf("fallback fixture did not produce an artist-free search plan: plan=%+v artistBearing=%v", planned, artistBearing)
+			t.Fatalf("fallback fixture did not produce an edition-first search plan: plan=%+v artistBearing=%v", planned, artistBearing)
 		}
 		plan = policy.TypedFallbackQueryPlan{SchemaVersion: planned.SchemaVersion, Stages: planned.Stages}
 		stage := plan.Stages[0]
@@ -436,7 +445,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 			input = json.RawMessage(fmt.Sprintf(`{"schema_version":1,"mbid":%q}`, stage.Query))
 		}
 		requestID = uuid.New()
-		providerID, sourceID, providerIdentity := provider.ID, source.ID, identity
+		providerID, sourceID, providerIdentity := source.ProviderID, source.ID, identity
 		providerOperation := &persistence.Operation{ID: requestID, Kind: kind, State: "queued", Stage: "queued", InputSnapshot: input,
 			ProviderSourceID: &sourceID, ProviderID: &providerID, ProviderConfigurationIdentity: &providerIdentity,
 			ProviderEndpoint: source.Endpoint, ProviderCacheKey: &cacheKey, Attempt: 1}
@@ -446,7 +455,7 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, directRelease ...string) 
 	parent := &persistence.Operation{ID: runID, Kind: "matching_evaluation_v1", State: "queued", Stage: "queued", InputSnapshot: json.RawMessage(`{}`), Attempt: 1}
 	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
-		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: provider.ID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
+		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
 		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", Plan: plan,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	}

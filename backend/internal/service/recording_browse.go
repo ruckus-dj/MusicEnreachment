@@ -13,6 +13,16 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
+func musicBrainzDeliveryInterruption(ctx context.Context, err error) error {
+	if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		return musicbrainz.ErrDeliveryDeferred
+	}
+	if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		return err
+	}
+	return nil
+}
+
 type recordingLoad int
 
 const (
@@ -36,6 +46,25 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 			return nil, err
 		}
 		if prior.MBID != "" {
+			if !prior.Accepted && musicbrainz.HasDelivery(ctx) {
+				config, err := service.registry.GetMusicBrainzConfig(ctx)
+				if err != nil {
+					return nil, err
+				}
+				if config.Identity != scope.ConfigurationIdentity {
+					return nil, mbcatalog.ErrSourceChanged
+				}
+				provider, err := service.factory.MusicBrainzForConfig(ctx, config)
+				if err != nil {
+					return nil, err
+				}
+				replay := persistence.WithRecordingProbeReplay(ctx, releases)
+				if err := service.probeRecording(replay, scope, mode == recordingManual, provider, prior.MBID,
+					persistence.ProviderRefreshTicket{}, prior); err != nil {
+					return nil, err
+				}
+				return service.afterRecordingProbe(ctx, scope, prior.MBID, needed)
+			}
 			remaining, err := service.afterRecordingProbe(ctx, scope, prior.MBID, needed)
 			if err == nil && !prior.Accepted && len(remaining) != 0 {
 				return nil, musicbrainz.ErrTemporarilyUnavailable
@@ -81,6 +110,7 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 				return nil, musicbrainz.ErrTemporarilyUnavailable
 			}
 		}
+		ctx = persistence.WithRecordingBrowseTickets(ctx, release, revisions[release])
 		wire := musicbrainz.WithPreWireCheck(ctx, func(ctx context.Context) error {
 			current, err := service.registry.GetMusicBrainzConfig(ctx)
 			if err != nil {
@@ -106,6 +136,9 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 			return nil
 		})
 		items, err := provider.BrowseRecordingsByRelease(wire, release, positions)
+		if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+			return nil, stop
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, err
@@ -118,7 +151,10 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 				slog.InfoContext(ctx, "musicbrainz recording browse probe", "reason", code, "status", status)
 				for _, id := range targets {
 					if ticket, ok := tickets[id]; ok {
-						err := service.probeRecording(ctx, scope, mode == recordingManual, provider, id, ticket)
+						err := service.probeRecording(ctx, scope, mode == recordingManual, provider, id, ticket, persistence.RecordingProbe{})
+						if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+							return nil, stop
+						}
 						if errors.Is(err, ErrMusicBrainzMetadataFresh) {
 							continue
 						}
@@ -140,7 +176,7 @@ func (service *ProviderFetchService) browseRecordingCards(ctx context.Context, s
 			slog.InfoContext(ctx, "musicbrainz recording browse fallback", "reason", code, "status", status, "targets", len(tickets))
 			return covered, nil
 		}
-		checked := service.now().UTC()
+		checked := persistence.MusicBrainzFetchedAt(ctx, service.now().UTC())
 		var stale, invalid int
 		for _, id := range targets {
 			item, found := items[id]
@@ -186,10 +222,13 @@ func recordingProbeAllowed(code string, status int) bool {
 // The browse already holds the sorted fetch gates and a reservation per MBID.
 // Re-entering the catalog worker here would wait on the same gate.
 func (service *ProviderFetchService) probeRecording(ctx context.Context, scope persistence.MatchingCanonicalScope,
-	manual bool, provider *musicbrainz.Provider, id string, ticket persistence.ProviderRefreshTicket,
+	manual bool, provider *musicbrainz.Provider, id string, ticket persistence.ProviderRefreshTicket, probe persistence.RecordingProbe,
 ) error {
-	var probe persistence.RecordingProbe
+	recovering := probe.MBID != ""
 	wire := musicbrainz.WithPreWireCheck(musicbrainz.WithRecordingProbe(ctx), func(ctx context.Context) error {
+		if recovering {
+			return musicbrainz.ErrTemporarilyUnavailable
+		}
 		if err := service.cache.CheckRecordingBrowseEnabled(ctx); err != nil {
 			return err
 		}
@@ -214,12 +253,20 @@ func (service *ProviderFetchService) probeRecording(ctx context.Context, scope p
 	if err != nil {
 		return err
 	}
+	if recovering {
+		// Replay restored the original counters. BeginRefresh only verifies
+		// them here, so a newer independent lookup cannot be displaced.
+		ticket, err = service.cache.BeginRefresh(ctx, scope.ProviderSourceID, mbcatalog.LookupKey("recording", id), scope.ConfigurationIdentity)
+		if err != nil {
+			return err
+		}
+	}
 	graph, err := NormalizeMusicBrainzRecordingLookup(result)
 	if err != nil {
 		return musicbrainz.ErrInvalidResponse
 	}
 	return service.cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
-		Ticket: ticket, FetchedAt: service.now().UTC(), Payload: result.Raw, Graph: graph, RecordingProbe: &probe,
+		Ticket: ticket, FetchedAt: persistence.MusicBrainzFetchedAt(ctx, service.now().UTC()), Payload: result.Raw, Graph: graph, RecordingProbe: &probe,
 	})
 }
 

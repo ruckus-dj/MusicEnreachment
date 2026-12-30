@@ -47,6 +47,12 @@ func (service *ProviderFetchService) RefreshMusicBrainzGroup(ctx context.Context
 	}
 	refresh := groupListRefresh{store: service.cache, registry: service.registry, now: service.now, browse: provider.BrowseReleasesByGroup}
 	err = refresh.run(ctx, args)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return stop
+	}
+	if musicbrainz.TerminalRequestFailure(err) || errors.Is(err, ErrInvalidArtistDiscographyEvidence) {
+		return river.JobCancel(err)
+	}
 	if errors.Is(err, persistence.ErrCatalogDisabled) || errors.Is(err, ErrMusicBrainzMetadataFresh) {
 		return nil
 	}
@@ -89,7 +95,7 @@ func (r groupListRefresh) run(ctx context.Context, args persistence.MusicBrainzG
 		}
 		return nil
 	}
-	ctx = musicbrainz.WithPreWireCheck(ctx, check)
+	ctx = musicbrainz.WithPreWireCheck(persistence.WithMusicBrainzTickets(ctx), check)
 	seen := make(map[string]struct{})
 	keys := make([]string, 0)
 	total := -1
@@ -98,11 +104,15 @@ func (r groupListRefresh) run(ctx context.Context, args persistence.MusicBrainzG
 		if err != nil {
 			return err
 		}
+		pageCtx := ctx
 		if ready {
-			// A retry starts at zero. Never combine pages from separate walks.
-			return river.JobSnooze(time.Minute)
+			if !musicbrainz.HasDelivery(ctx) {
+				return river.JobSnooze(time.Minute)
+			}
+			// Replaying accepted pages is free. Defer the first unsent page.
+			pageCtx = musicbrainz.WithRequestLimits(ctx, 0, time.Time{}, r.now().Add(time.Minute))
 		}
-		page, err := r.browse(ctx, args.GroupMBID, len(keys), mbcatalog.ArtistDiscographyPageSize)
+		page, err := r.browse(pageCtx, args.GroupMBID, len(keys), mbcatalog.ArtistDiscographyPageSize)
 		if err != nil {
 			return err
 		}
@@ -120,5 +130,5 @@ func (r groupListRefresh) run(ctx context.Context, args persistence.MusicBrainzG
 		return err
 	}
 	slices.Sort(keys)
-	return r.store.SaveGroupList(ctx, args, previous, r.now().UTC(), keys)
+	return r.store.SaveGroupList(ctx, args, previous, persistence.MusicBrainzFetchedAt(ctx, r.now().UTC()), keys)
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
@@ -204,7 +205,14 @@ func (acquisition *MatchingAcquisitionService) browseMissingRecordings(ctx conte
 	}
 	bounded, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	bounded = musicbrainz.WithRequestLimits(bounded, 3, deadline, time.Time{})
 	_, err := fetch.browseRecordingCards(bounded, scope, releases, needed, recordingMissing)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return stop
+	}
+	if errors.Is(err, musicbrainz.ErrDeliveryDeadline) {
+		return ErrMatchingAcquisitionRecordingCardsUnavailable
+	}
 	if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) &&
 		(err == nil || errors.Is(err, context.DeadlineExceeded)) {
 		return ErrMatchingAcquisitionRecordingCardsUnavailable

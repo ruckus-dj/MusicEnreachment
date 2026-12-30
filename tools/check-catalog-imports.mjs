@@ -11,6 +11,7 @@ const required = new Map([
   ["app", [...providers, "catalog/local", "service", "jobs"]],
   ["matching", ["domain"]],
   ["catalog", ["domain"]],
+  ["integrations/musicbrainz", ["domain"]],
   ...catalogs.map(name => [name, ["catalog", "domain"]]),
   ...providers.map(name => [name, ["domain"]]),
 ]);
@@ -29,6 +30,11 @@ for (const line of graph.trim().split(/\r?\n/)) {
 
   for (const dep of dependencies.split(" ")) {
     const internal = dep.startsWith(root) ? dep.slice(root.length) : "";
+    if (/^integrations\/musicbrainz(\/|$)/.test(name) &&
+        (dep === "database/sql" || /^github\.com\/(uptrace\/bun|riverqueue|jackc\/pgx)(\/|$)/.test(dep)
+          || /^(app|api|catalog|jobs|persistence|providers|service)(\/|$)/.test(internal))) {
+      throw new Error(`${name} depends on ${dep}`);
+    }
     if (/^(domain|matching|matchingfit)(\/|$)/.test(name)) {
       if (/^(database\/sql|net\/http)$|^github\.com\/(uptrace\/bun|riverqueue|jackc\/pgx)(\/|$)/.test(dep)
         || /^(app|api|catalog|jobs|persistence|providers|service)(\/|$)/.test(internal)

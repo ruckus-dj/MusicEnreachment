@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -179,6 +180,12 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 		}
 		changed, acquired, err := worker.acquisition.AdvanceDelivery(ctx, operation.ID, operation.Attempt, job.ID, claim, version)
 		if err != nil {
+			if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+				return musicbrainz.ErrDeliveryDeferred
+			}
+			if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+				return err
+			}
 			var dependencyFailure service.MatchingAcquisitionDependencyFailure
 			if errors.As(err, &dependencyFailure) {
 				repository, ok := worker.repository.(interface {
@@ -231,6 +238,8 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
 				})
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
+			case musicbrainz.TerminalRequestFailure(err):
+				safeError = "MusicBrainz could not supply the required matching data."
 			case errors.Is(err, service.ErrInvalidMatchingAcquisitionResponse):
 				slog.WarnContext(ctx, "accepted matching acquisition response is invalid", "operation_id", operation.ID,
 					"job_id", job.ID, "attempt", job.Attempt, "stage", "matching", "reason", "invalid_response")

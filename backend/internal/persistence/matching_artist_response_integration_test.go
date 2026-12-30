@@ -4,6 +4,7 @@ package persistence_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
@@ -62,9 +64,37 @@ func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *test
 	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil)
 	fetch := service.NewProviderFetchService(registry, factory, run.cache).WithDurableOperations(run.repository, run.client)
 	worker := jobs.NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(run.repository, run.client))
-	job := &river.Job[service.ProviderFetchOperationArgs]{
-		JobRow: &rivertype.JobRow{ID: run.fence.RiverJobID, Attempt: 2},
-		Args:   service.ProviderFetchOperationArgs{OperationID: run.operation.ID},
+	client, ok := run.client.(*river.Client[*sql.Tx])
+	if !ok {
+		t.Fatal("expected the admission River client")
+	}
+	deliver := func(attempt int) error {
+		t.Helper()
+		run.exec(t, `UPDATE river_job SET attempt=?,attempted_at=GREATEST(clock_timestamp(),attempted_at+interval '1 microsecond')
+			WHERE id=? AND state='running' AND attempt=?`, attempt, run.fence.RiverJobID, attempt-1)
+		row, err := client.JobGet(ctx, run.fence.RiverJobID)
+		if err != nil || row == nil || row.Attempt != attempt || row.AttemptedAt == nil || row.Queue != persistence.MusicBrainzFetchQueue {
+			t.Fatalf("read search execution %d: %v", attempt, err)
+		}
+		delivery, err := jobs.WithMusicBrainzDelivery(ctx, run.db, client, row)
+		if err != nil || !musicbrainz.HasDelivery(delivery) {
+			t.Fatalf("admit search execution %d: %v", attempt, err)
+		}
+		return worker.Work(delivery, &river.Job[service.ProviderFetchOperationArgs]{
+			JobRow: row, Args: service.ProviderFetchOperationArgs{OperationID: run.operation.ID},
+		})
+	}
+	checkWakes := func(want int) {
+		t.Helper()
+		var deliveries, queued, linked int
+		err := run.db.NewRaw(`SELECT (SELECT count(*) FROM matching_delivery WHERE run_id=?),
+			count(*),count(d.river_job_id) FROM river_job j
+			LEFT JOIN matching_delivery d ON d.river_job_id=j.id AND d.run_id=?
+			WHERE j.kind=? AND j.args->>'operation_id'=?`, run.admission.OriginalRunID, run.admission.OriginalRunID,
+			(persistence.MatchingEvaluationWakeArgs{}).Kind(), run.admission.OriginalRunID.String()).Scan(ctx, &deliveries, &queued, &linked)
+		if err != nil || deliveries != want || queued != want || linked != want || transport.calls.Load() != 0 {
+			t.Fatalf("deliveries=%d jobs=%d linked=%d want=%d HTTP=%d err=%v", deliveries, queued, linked, want, transport.calls.Load(), err)
+		}
 	}
 
 	// Force the final wake registration to fail. Neither success write can
@@ -73,23 +103,27 @@ func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *test
 		AS $$ BEGIN RAISE EXCEPTION 'injected wake registration failure'; END; $$;
 		CREATE TRIGGER refuse_matching_wake BEFORE INSERT ON matching_delivery
 		FOR EACH ROW EXECUTE FUNCTION refuse_matching_wake()`)
-	var snooze *river.JobSnoozeError
-	if err := worker.Work(ctx, job); !errors.As(err, &snooze) {
-		t.Fatalf("interrupted settlement returned %v; want snooze", err)
+	var failure *pgconn.PgError
+	if err := deliver(2); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) ||
+		!errors.As(err, &failure) || failure.Code != "P0001" || failure.Message != "injected wake registration failure" {
+		t.Fatalf("expected the injected wake failure through the delivery journal: %v", err)
 	}
+	checkWakes(1) // Only the original admission, no orphan River job.
 	var pending bool
 	if err := run.db.NewRaw(`SELECT child.state='running' AND dependency.terminal_outcome IS NULL
-			AND dependency.accepted_artist_response IS NOT NULL
+			AND dependency.settled_at IS NULL AND dependency.accepted_artist_response->'payload'=?::jsonb
+			AND child.mandatory_artist_search_attempts=3 AND child.mandatory_artist_search_retry_at>clock_timestamp()
 		FROM operation child JOIN matching_provider_dependency dependency ON dependency.request_id=child.id
-		WHERE child.id=?`, run.operation.ID).Scan(ctx, &pending); err != nil || !pending {
+		WHERE child.id=?`, string(payload), run.operation.ID).Scan(ctx, &pending); err != nil || !pending {
 		t.Fatalf("aborted wake left partial settlement: pending=%v, err=%v", pending, err)
 	}
 	run.exec(t, `DROP TRIGGER refuse_matching_wake ON matching_delivery`)
 	run.exec(t, `UPDATE operation SET provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes' WHERE id=?`, run.operation.ID)
-	for range 2 {
-		if err := worker.Work(ctx, job); err != nil {
+	for _, attempt := range []int{3, 4} {
+		if err := deliver(attempt); err != nil {
 			t.Fatalf("redeliver captured search: %v", err)
 		}
+		checkWakes(2) // Admission and exactly one wake, including after redelivery.
 	}
 	settled, err := run.repository.GetOperation(ctx, run.operation.ID)
 	if err != nil || settled.State != "succeeded" || settled.Stage != "provider_result_reused" || transport.calls.Load() != 0 {
@@ -99,11 +133,12 @@ func TestMandatoryArtistSearchReplayPrecedesRetryAndExhaustionPostgreSQL(t *test
 	if err != nil || receipt == nil || !sameJSON(receipt.Payload, payload) {
 		t.Fatalf("empty page receipt=%+v err=%v", receipt, err)
 	}
-	var wakes, attempts int
-	if err := run.db.NewRaw(`SELECT (SELECT count(*) FROM matching_delivery WHERE run_id=?),
-		mandatory_artist_search_attempts FROM operation WHERE id=?`, run.admission.OriginalRunID, run.operation.ID).
-		Scan(ctx, &wakes, &attempts); err != nil || wakes != 2 || attempts != 3 {
-		t.Fatalf("registered wakes=%d (including admission), attempts=%d, err=%v", wakes, attempts, err)
+	var complete bool
+	if err := run.db.NewRaw(`SELECT child.mandatory_artist_search_attempts=3 AND dependency.terminal_outcome='succeeded'
+			AND dependency.settled_at IS NOT NULL FROM operation child
+		JOIN matching_provider_dependency dependency ON dependency.request_id=child.id WHERE child.id=?`,
+		run.operation.ID).Scan(ctx, &complete); err != nil || !complete {
+		t.Fatalf("settled dependency with unchanged exhausted budget=%v err=%v", complete, err)
 	}
 }
 

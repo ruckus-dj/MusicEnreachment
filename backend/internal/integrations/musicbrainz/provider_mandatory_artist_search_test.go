@@ -113,11 +113,15 @@ func TestMandatoryArtistSearchSingleHTTPStatus(t *testing.T) {
 				t.Fatal(err)
 			}
 			start := time.Now()
-			_, err = p.SearchArtists(WithMandatoryArtistSearchDispatch(t.Context()), "artist", 0, 1)
-			code, status, _ := FailureDiagnostic(err)
-			if sends.Load() != 1 || RetryableTransportFailure(err) || code != "http_status" || status != tc.status ||
-				errors.Is(err, ErrTemporarilyUnavailable) != tc.temporary {
-				t.Fatalf("sends=%d code=%q status=%d err=%v", sends.Load(), code, status, err)
+			journal := &browseJournal{saved: make(map[string]DeliveryOutcome), attempts: make(map[string]int)}
+			for range 2 {
+				ctx := WithDelivery(WithMandatoryArtistSearchDispatch(t.Context()), journal, DeliveryOptions{})
+				_, err = p.SearchArtists(ctx, "artist", 0, 1)
+				code, status, _ := FailureDiagnostic(err)
+				if sends.Load() != 1 || DeliveryDeferred(ctx) || !TerminalRequestFailure(err) || code != "http_status" ||
+					status != tc.status || errors.Is(err, ErrTemporarilyUnavailable) != tc.temporary {
+					t.Fatalf("sends=%d code=%q status=%d err=%v", sends.Load(), code, status, err)
+				}
 			}
 			retryAfter := MandatoryArtistSearchRetryAfter(err)
 			switch {
@@ -144,11 +148,8 @@ func TestMandatoryArtistSearchNativeDispatchUsesFreshHTTP1(t *testing.T) {
 			t.Parallel()
 			var sends atomic.Int32
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				wantProtocol := protocol
+				const wantProtocol = "HTTP/1.1"
 				send := sends.Add(1)
-				if send == 2 {
-					wantProtocol = "HTTP/1.1"
-				}
 				if r.Proto != wantProtocol {
 					t.Errorf("send %d protocol=%q, want %q", send, r.Proto, wantProtocol)
 				}

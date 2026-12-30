@@ -38,14 +38,20 @@ func (worker *ProviderCatalogEntityWorker) Work(ctx context.Context, job *river.
 		if bounded.Err() != nil {
 			return river.JobCancel(bounded.Err())
 		}
-		ctx = bounded
+		ctx = musicbrainz.WithRequestLimits(bounded, 3, persistence.ManualRecordingDeadline(job.CreatedAt), time.Time{})
 	}
 	err := worker.fetch.ExecuteCatalogEntity(ctx, job.Args)
+	if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		return musicbrainz.ErrDeliveryDeferred
+	}
+	if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		return err
+	}
 	if len(job.Args.RecordingIDs) > 0 && errors.Is(err, persistence.ErrCatalogDisabled) {
 		return snoozeDelivery(time.Second, err)
 	}
 	if errors.Is(err, service.ErrCatalogEntityInvalid) || errors.Is(err, service.ErrCatalogEntityStale) ||
-		musicbrainz.TerminalRequestFailure(err) {
+		musicbrainz.TerminalRequestFailure(err) || errors.Is(err, musicbrainz.ErrDeliveryDeadline) {
 		return river.JobCancel(err)
 	}
 	return err

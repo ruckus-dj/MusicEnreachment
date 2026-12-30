@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -82,8 +83,12 @@ func (sweep *MusicBrainzTTLSweep) Sweep(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		due, err = mbcatalog.BrowseRecordingTargets(ctx, layouts, due, func(ctx context.Context, id string, _, targets []string) ([]string, error) {
-			return targets, sweep.fetch.cache.EnqueueDueRecordingBrowse(ctx, sweep.river, scope, id, targets)
+		due, err = mbcatalog.BrowseRecordingTargets(ctx, layouts, due, func(ctx context.Context, id string, positions, targets []string) ([]string, error) {
+			eligible, err := sweep.fetch.cache.TTLRecordingBrowseTargets(ctx, scope, id, targets)
+			if err != nil || len(eligible) <= (len(positions)+musicbrainz.RecordingBrowseLimit-1)/musicbrainz.RecordingBrowseLimit {
+				return nil, err
+			}
+			return eligible, sweep.fetch.cache.EnqueueDueRecordingBrowse(ctx, sweep.river, scope, id, eligible)
 		})
 		if err != nil {
 			return err

@@ -14,19 +14,23 @@ func TestArtistCatalogOutageRequiresExactExhaustedExecution(t *testing.T) {
 	start := time.UnixMicro(123456)
 	// Only the provider's classified unavailable error (including HTTP 503)
 	// writes this marker. Exhausting attempts alone is insufficient.
-	job := artistCatalogJob{State: "discarded", Attempt: 3, MaxAttempts: 3, AttemptedAt: &start}
+	job := artistCatalogJob{State: "cancelled", Attempt: 1, AttemptedAt: &start}
 	if job.exhaustedOutage(1) {
 		t.Fatal("unclassified failure triggered Local")
 	}
-	job.Outage = json.RawMessage(`{"attempt":3,"started_us":123456,"operation_attempt":1}`)
+	job.Outage = json.RawMessage(`{"attempt":1,"started_us":123456,"operation_attempt":1,"sends":1}`)
+	if job.exhaustedOutage(1) {
+		t.Fatal("single unavailable response triggered Local")
+	}
+	job.Outage = json.RawMessage(`{"attempt":1,"started_us":123456,"operation_attempt":1,"sends":3}`)
 	if !job.exhaustedOutage(1) || job.exhaustedOutage(2) {
 		t.Fatal("outage must be scoped to the failed parent attempt")
 	}
-	job.State = "cancelled"
-	if job.exhaustedOutage(1) {
-		t.Fatal("cancelled catalog delivery triggered Local")
-	}
 	job.State = "discarded"
+	if job.exhaustedOutage(1) {
+		t.Fatal("discarded technical failure triggered Local")
+	}
+	job.State = "cancelled"
 	start = start.Add(time.Microsecond)
 	if job.exhaustedOutage(1) {
 		t.Fatal("reused attempt number inherited an old outage")

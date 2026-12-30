@@ -39,6 +39,9 @@ func (service *ProviderFetchService) RetrieveMatchingLocalRecheckMusicBrainzAtSo
 		return catalog.Candidates{}, err
 	}
 	result, err := service.musicBrainzCatalog(scope).Candidates(ctx, members, domain.Default)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return catalog.Candidates{}, stop
+	}
 	if err != nil {
 		if service.matchingLocalRecheckProviderChanged(ctx, source) {
 			return catalog.Candidates{}, mbcatalog.ErrSourceChanged
@@ -93,7 +96,7 @@ func (service *ProviderFetchService) matchingLocalRecheckProviderChanged(ctx con
 func (transport catalogTransport) SearchArtists(ctx context.Context, scope *mbcatalog.Scope, query string, offset, limit int) (musicbrainz.SearchResult, error) {
 	canonicalQuery := strings.TrimSpace(query)
 	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("artist", offset, limit, canonicalQuery),
-		func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
+		func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.SearchArtists(ctx, canonicalQuery, offset, limit)
 			if err != nil {
 				return result, persistence.ProviderGraph{}, nil, "", err
@@ -107,7 +110,7 @@ func (transport catalogTransport) SearchArtists(ctx context.Context, scope *mbca
 func (transport catalogTransport) Search(ctx context.Context, scope *mbcatalog.Scope, kind, query string, offset, limit int) (musicbrainz.SearchResult, error) {
 	if kind == "provider_recording_search" {
 		return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("recording", offset, limit, query),
-			func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
+			func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 				result, err := provider.SearchRecordings(ctx, query, offset, limit)
 				if err != nil {
 					return result, persistence.ProviderGraph{}, nil, "", err
@@ -117,7 +120,7 @@ func (transport catalogTransport) Search(ctx context.Context, scope *mbcatalog.S
 			})
 	}
 	return fetchProviderResponseForConfig(transport.service, ctx, scope.Config, scope.Source, mbcatalog.SearchKey("release", offset, limit, query),
-		func(provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
+		func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.SearchResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.SearchReleases(ctx, query, offset, limit)
 			if err != nil {
 				return result, persistence.ProviderGraph{}, nil, "", err
@@ -172,7 +175,7 @@ func (transport catalogTransport) Lookup(ctx context.Context, scope *mbcatalog.S
 	}
 	var accepted []byte
 	_, err := fetchProviderResponsePinnedWithMode(transport.service, ctx, scope.Config, scope.Source, mbcatalog.LookupKey(kind, id),
-		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+		func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			lookup, normalize := provider.LookupRelease, NormalizeMusicBrainzReleaseLookup
 			switch kind {
 			case "artist":

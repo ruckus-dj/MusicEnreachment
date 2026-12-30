@@ -12,6 +12,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -77,29 +78,37 @@ func TestMatchingRiverDependencyBaselinePostgreSQL(t *testing.T) {
 			(SELECT state FROM matching_run WHERE id=?),
 			EXISTS (SELECT 1 FROM operation child JOIN river_job job ON job.id=child.river_job_id
 				WHERE child.id=? AND child.river_job_id=? AND job.args=jsonb_build_object('operation_id',child.id::text))`,
-			runID, runID, runID, op.ID, *op.ProviderCacheKey, op.ID, runID, op.ID, *op.RiverJobID).Scan(ctx, &obligations, &deliveries, &outcome, &attempts, &runState, &exactChild)
+			runID, runID, runID, op.ID, *op.ProviderCacheKey, op.ID, runID, op.ID, job.ID).Scan(ctx, &obligations, &deliveries, &outcome, &attempts, &runState, &exactChild)
 		if err != nil || obligations != 1 || deliveries != wantWakes || outcome != wantOutcome || attempts != wantAttempts || requests != wantAttempts || runState != "waiting_provider" || !exactChild {
 			t.Fatalf("dependency baseline: obligations=%d deliveries=%d outcome=%q attempts=%d requests=%d waiting=%t exact_child=%t error=%v", obligations, deliveries, outcome, attempts, requests, runState == "waiting_provider", exactChild, err)
 		}
 	}
 	check("", 0, 0)
-	var snooze *river.JobSnoozeError
-	if err := worker.Work(ctx, job); !errors.As(err, &snooze) {
-		t.Fatalf("transient provider result must snooze: %v", err)
+	if err := runProviderDelivery(t, ctx, db, client, worker, job); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		t.Fatalf("transport failure did not hand off: %v", err)
+	}
+	next := readScanDispatchOperation(t, ctx, repository, op.ID)
+	if next.RiverJobID == nil || *next.RiverJobID == job.ID || next.Attempt != op.Attempt {
+		t.Fatalf("expected a successor for the same operation: %+v", next)
+	}
+	if err := worker.Work(ctx, job); err != nil {
+		t.Fatalf("old delivery did not acknowledge its handoff: %v", err)
+	}
+	job.ID = *next.RiverJobID
+	check("", 0, 1)
+	if err := runProviderDelivery(t, ctx, db, client, worker, job); err == nil {
+		t.Fatal("early delivery was accepted")
 	}
 	check("", 0, 1)
-	if err := worker.Work(ctx, job); !errors.As(err, &snooze) {
-		t.Fatalf("early redelivery must snooze: %v", err)
-	}
-	check("", 0, 1)
+	makeProviderDeliveryDue(t, ctx, db, job.ID)
 	if _, err := db.ExecContext(ctx, `UPDATE operation SET mandatory_artist_search_retry_at=clock_timestamp()-interval '1 second' WHERE id=?`, op.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := worker.Work(ctx, job); err != nil {
+	if err := runProviderDelivery(t, ctx, db, client, worker, job); err != nil {
 		t.Fatal(err)
 	}
 	check("succeeded", 1, 2)
-	if err := worker.Work(ctx, job); err != nil {
+	if err := runProviderDelivery(t, ctx, db, client, worker, job); err != nil {
 		t.Fatal(err)
 	}
 	check("succeeded", 1, 2)

@@ -228,6 +228,9 @@ func (service *MatchingLocalRecheckService) ExecuteMatchingLocalRecheckFetch(ctx
 		return err
 	}
 	retrieval, err := service.retriever.RetrieveMatchingLocalRecheckMusicBrainzAtSource(ctx, target.Captures, target.Threshold, source)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return stop
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

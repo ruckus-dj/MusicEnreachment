@@ -78,6 +78,7 @@ func (f *ProviderFactory) musicBrainzForConfig(ctx context.Context, config setti
 	}
 	return musicbrainz.NewProvider(musicbrainz.ProviderOptions{
 		BaseURL: baseURL, PublicGate: f.publicGate, HTTPClient: f.httpClient,
+		ConfigurationIdentity:  config.Identity,
 		BasicAuth:              auth,
 		SelfHostedThrottle:     config.Mode == "self-hosted" && throttle,
 		SelfHostedDelaySeconds: delay, SelfHostedRateGate: f.selfHostedGate,

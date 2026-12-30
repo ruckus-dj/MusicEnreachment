@@ -22,7 +22,7 @@ func (service *ProviderFetchService) LookupArtistURLRelationsForConfig(ctx conte
 		return nil, err
 	}
 	result, err := fetchProviderResponseForConfig(service, ctx, config, source, "artist-lookup:"+id,
-		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+		func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			result, err := provider.LookupArtist(ctx, id)
 			if err != nil {
 				return result, persistence.ProviderGraph{}, nil, "", err

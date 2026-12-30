@@ -29,6 +29,7 @@ import (
 	"github.com/riverqueue/river/rivertype"
 	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/metadata"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
@@ -557,7 +558,7 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 				t.Fatalf("another run must not recover the Local winner's inputs: %v", err)
 			}
 			healthy.Store(true)
-			deliverLateMusicBrainzEvaluation(t, ctx, db, runID, providerWorker, matchingWorker,
+			deliverLateMusicBrainzEvaluation(t, ctx, db, client, runID, providerWorker, matchingWorker,
 				NewCurrentArtistCalculationWorker(fixture.setup, client, operations))
 			var preserved bool
 			if err := db.NewRaw(`SELECT EXISTS (SELECT FROM incoming_match_evaluation e
@@ -592,14 +593,14 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 	}
 	setMatchingRiverJobRunning(t, ctx, db, childJob)
 	providerDelivery := &river.Job[service.ProviderFetchOperationArgs]{
-		JobRow: &rivertype.JobRow{ID: childJob, Attempt: 1}, Args: service.ProviderFetchOperationArgs{OperationID: childID},
+		JobRow: &rivertype.JobRow{ID: childJob, Attempt: 1, MaxAttempts: 1}, Args: service.ProviderFetchOperationArgs{OperationID: childID},
 	}
 	var initialWakes int
 	if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parentID).Scan(ctx, &initialWakes); err != nil {
 		t.Fatal(err)
 	}
 	for dispatch := 1; dispatch <= 3; dispatch++ {
-		err := providerWorker.Work(ctx, providerDelivery)
+		err := runProviderDelivery(t, ctx, db, client, providerWorker, providerDelivery)
 		if got := initialOutageRequests.Load(); got != int64(dispatch) {
 			t.Fatalf("provider delivery %d made %d cumulative outage requests; want %d", dispatch, got, dispatch)
 		}
@@ -625,13 +626,16 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			}
 			break
 		}
-		var snooze *river.JobSnoozeError
-		if !errors.As(err, &snooze) || saved.Attempts != dispatch || saved.State != "running" ||
+		if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || saved.Attempts != dispatch || saved.State != "running" ||
 			!saved.Pending || !saved.Released || !saved.Scheduled || saved.Wakes != initialWakes {
 			t.Fatalf("artist search retry %d settled or woke matching: state=%+v err=%v", dispatch, saved, err)
 		}
-		// Redeliver the same job after making its saved retry due. The
-		// self-hosted fixture has no provider gate to advance.
+		var successor int64
+		if err := db.NewRaw(`SELECT river_job_id FROM operation WHERE id=? AND river_job_id<>?`, childID, providerDelivery.ID).Scan(ctx, &successor); err != nil {
+			t.Fatal(err)
+		}
+		makeProviderDeliveryDue(t, ctx, db, successor)
+		providerDelivery.JobRow = &rivertype.JobRow{ID: successor, MaxAttempts: 1}
 		if _, err := db.ExecContext(ctx, `UPDATE operation SET mandatory_artist_search_retry_at=clock_timestamp()-interval '1 second' WHERE id=?`, childID); err != nil {
 			t.Fatal(err)
 		}
@@ -2690,7 +2694,7 @@ func verifyManualLocalDecisionBeforeFallbackApply(
 	}
 }
 
-func deliverLateMusicBrainzEvaluation(t *testing.T, ctx context.Context, db *bun.DB, runID uuid.UUID,
+func deliverLateMusicBrainzEvaluation(t *testing.T, ctx context.Context, db *bun.DB, client *river.Client[*sql.Tx], runID uuid.UUID,
 	provider *ProviderFetchWorker, matching *MatchingEvaluationWorker, calculation *CurrentArtistCalculationWorker,
 ) {
 	t.Helper()
@@ -2708,16 +2712,27 @@ func deliverLateMusicBrainzEvaluation(t *testing.T, ctx context.Context, db *bun
 			ORDER BY pending.operation_id=?,j.id DESC LIMIT 1`, runID, runID, runID).Scan(ctx, &operationID, &jobID, &kind); err != nil {
 			t.Fatalf("read next MusicBrainz delivery: %v", err)
 		}
-		setMatchingRiverJobRunning(t, ctx, db, jobID)
-		row := &rivertype.JobRow{ID: jobID, Attempt: 1}
-		var err error
+		if kind != (service.ProviderFetchOperationArgs{}).Kind() {
+			if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=attempt+1,attempted_at=clock_timestamp()
+				WHERE id=? AND state IN ('available','scheduled')`, jobID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		row, err := client.JobGet(ctx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
 		switch kind {
 		case (service.ProviderFetchOperationArgs{}).Kind():
-			err = provider.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
+			err = runProviderDelivery(t, ctx, db, client, provider, &river.Job[service.ProviderFetchOperationArgs]{
 				JobRow: row, Args: service.ProviderFetchOperationArgs{OperationID: operationID},
 			})
 		case (service.MatchingEvaluationOperationArgs{}).Kind():
-			err = matching.Work(ctx, &river.Job[service.MatchingEvaluationOperationArgs]{
+			workCtx, admissionErr := WithMusicBrainzDelivery(ctx, db, client, row)
+			if admissionErr != nil {
+				t.Fatal(admissionErr)
+			}
+			err = matching.Work(workCtx, &river.Job[service.MatchingEvaluationOperationArgs]{
 				JobRow: row, Args: service.MatchingEvaluationOperationArgs{OperationID: runID},
 			})
 		case (persistence.CurrentArtistCalculationJobArgs{}).Kind():
@@ -2729,6 +2744,15 @@ func deliverLateMusicBrainzEvaluation(t *testing.T, ctx context.Context, db *bun
 			return
 		default:
 			t.Fatalf("unexpected MusicBrainz delivery %q", kind)
+		}
+		if errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+			// Follow only the committed owner selected by the next iteration.
+			var moved bool
+			if err := db.NewRaw(`SELECT state='completed' AND jsonb_exists(metadata,'mb_successor')
+				FROM river_job WHERE id=?`, jobID).Scan(ctx, &moved); err != nil || !moved {
+				t.Fatalf("delivery %d deferred without successor: %v", jobID, err)
+			}
+			continue
 		}
 		if err != nil {
 			t.Fatalf("deliver %s job %d: %v", kind, jobID, err)

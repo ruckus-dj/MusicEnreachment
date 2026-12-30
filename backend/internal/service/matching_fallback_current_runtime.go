@@ -56,14 +56,18 @@ func (acquisition *MatchingAcquisitionService) FetchFallbackArtistCatalog(ctx co
 	if err != nil {
 		return err
 	}
+	bounded = musicbrainz.WithRequestLimits(bounded, 3, input.Deadline, time.Time{})
 	receipt, err := fetch.musicBrainzCatalog(scope).DiscoverArtistCatalog(bounded, input.Members, input.Stage.Query)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return stop
+	}
 	if err != nil {
 		if ctx.Err() == nil && errors.Is(bounded.Err(), context.DeadlineExceeded) {
 			return nil
 		}
 		if ctx.Err() == nil && musicbrainz.UnavailableReason(err) != "" {
 			if saveErr := repository.RecordFallbackArtistOutage(ctx, job); saveErr != nil {
-				return errors.Join(err, saveErr)
+				return saveErr
 			}
 		}
 		return err
@@ -125,7 +129,12 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
 		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, missing.Unqueued)
 		if err != nil {
-			if errors.Is(err, ErrMatchingAcquisitionRecordingCardsUnavailable) {
+			if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+				return true, false, stop
+			}
+			if musicbrainz.TerminalRequestFailure(err) {
+				err = persistence.CurrentFallbackProviderFailure{Recording: true}
+			} else if errors.Is(err, ErrMatchingAcquisitionRecordingCardsUnavailable) {
 				err = persistence.CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: true}
 			} else if errors.Is(err, mbcatalog.ErrSourceChanged) {
 				err = persistence.ErrCurrentFallbackScopeChanged
@@ -143,7 +152,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		changed, err = acquisition.advanceCurrentFallbackSearch(ctx, repository, runID, *delivery, observed)
 	case err == nil:
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
-	case missing.Browse:
+	case errors.As(err, &missing) && missing.Browse:
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, nil)
 	case errors.As(err, &missing):
 		operations, prepareErr := mbcatalog.PrepareHydration(ctx, acquisition.providers, missing.Releases, missing.Recordings)

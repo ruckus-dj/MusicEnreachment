@@ -16,7 +16,7 @@ func (service *ProviderFetchService) recordMusicBrainzLookupIssue(ctx context.Co
 	if cause == nil || ctx.Err() != nil {
 		return cause
 	}
-	issue, handled, err := service.musicBrainzLookupIssue(ticket, cause)
+	issue, handled, err := service.musicBrainzLookupIssue(ctx, ticket, cause)
 	if err != nil {
 		return err
 	}
@@ -29,9 +29,9 @@ func (service *ProviderFetchService) recordMusicBrainzLookupIssue(ctx context.Co
 	return cause
 }
 
-func (service *ProviderFetchService) musicBrainzLookupIssue(ticket persistence.ProviderRefreshTicket, cause error) (persistence.MusicBrainzLookupIssue, bool, error) {
+func (service *ProviderFetchService) musicBrainzLookupIssue(ctx context.Context, ticket persistence.ProviderRefreshTicket, cause error) (persistence.MusicBrainzLookupIssue, bool, error) {
 	var replacement *musicbrainz.EntityReplacementError
-	issue := persistence.MusicBrainzLookupIssue{ObservedAt: service.now().UTC()}
+	issue := persistence.MusicBrainzLookupIssue{ObservedAt: persistence.MusicBrainzFetchedAt(ctx, service.now().UTC())}
 	switch {
 	case errors.Is(cause, musicbrainz.ErrEntityNotFound):
 		issue.Status = persistence.MusicBrainzLookupNotFound
@@ -77,7 +77,7 @@ func (service *ProviderFetchService) releaseUnsettledLookup(ctx context.Context,
 // failMusicBrainzLookupIssue atomically settles authoritative direct lookup
 // failures. A handled result must never fall back to a generic failure.
 func (service *ProviderFetchService) failMusicBrainzLookupIssue(ctx context.Context, operations *Operations, operation *persistence.Operation, epoch int64, ticket persistence.ProviderRefreshTicket, cause error) (bool, error) {
-	issue, handled, err := service.musicBrainzLookupIssue(ticket, cause)
+	issue, handled, err := service.musicBrainzLookupIssue(ctx, ticket, cause)
 	if !handled || err != nil {
 		return handled, err
 	}

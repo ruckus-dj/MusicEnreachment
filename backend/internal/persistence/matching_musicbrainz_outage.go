@@ -62,7 +62,7 @@ const requiredRecordingOutageSQL = `child.kind='provider_recording_lookup'
 	AND EXISTS (SELECT 1 FROM operation_delivery_diagnostic diagnostic
 		WHERE diagnostic.operation_id=child.id AND diagnostic.operation_attempt=child.attempt
 		AND diagnostic.river_job_id=child.river_job_id AND diagnostic.provider_execution_epoch=child.provider_execution_epoch
-		AND diagnostic.business_failed AND diagnostic.terminal_failure AND diagnostic.river_attempt>=?
+		AND diagnostic.business_failed AND diagnostic.terminal_failure AND diagnostic.musicbrainz_attempts>=?
 		AND ((diagnostic.facts->>'delivery_reason' IN ('provider_unavailable','network_error')
 				AND COALESCE(diagnostic.facts->>'delivery_http_status','0')='0')
 			OR (diagnostic.facts->>'delivery_reason'='http_status'

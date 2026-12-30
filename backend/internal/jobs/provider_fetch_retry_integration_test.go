@@ -51,12 +51,45 @@ func newProviderRetryStore(t *testing.T, public bool) (*bun.DB, *settings.Regist
 	return db, registry, client
 }
 
+// Drive the production executor against a real River claim without starting
+// a scheduler or sleeping through provider deadlines.
+func runProviderDelivery(t *testing.T, ctx context.Context, db *bun.DB, client *river.Client[*sql.Tx], worker *ProviderFetchWorker, job *river.Job[service.ProviderFetchOperationArgs]) error {
+	t.Helper()
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok {
+		stamp = deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: 1, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond)}
+		ctx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running', attempt=?, attempted_at=?, max_attempts=? WHERE id=?`,
+		stamp.Attempt, stamp.AttemptedAt, job.MaxAttempts, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	row, err := client.JobGet(ctx, job.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job.JobRow = row
+	ctx, err = WithMusicBrainzDelivery(ctx, db, client, row)
+	if err != nil {
+		return err
+	}
+	return worker.Work(ctx, job)
+}
+
+func makeProviderDeliveryDue(t *testing.T, ctx context.Context, db *bun.DB, id int64) {
+	t.Helper()
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET scheduled_at=clock_timestamp(), state='available'
+		WHERE id=? AND state IN ('scheduled','running');
+		UPDATE provider_musicbrainz_delivery SET scheduled_at=clock_timestamp() WHERE job_id=? AND state='pending'`, id, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 	// Negative statuses model deliveries that do not contact the provider.
 	const (
 		configurationChanged = -1
 		cooling              = -2
-		retryWindowExpired   = -3
 	)
 	t.Parallel()
 	sharedDB, sharedRegistry, sharedClient := newProviderRetryStore(t, false)
@@ -77,7 +110,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 		{"invalid payload is terminal", []int{http.StatusOK}, 25, "provider_fetch_failed", "invalid response", 0},
 		{"configuration change fences retry", []int{0, configurationChanged}, 25, "provider_fetch_failed", "configuration changed", 0},
 		{"server cooldown outlasts adapter timeout", []int{cooling, 200}, 2, "provider_response_saved", "", 90 * time.Second},
-		{"server cooldown outlasts retry window", []int{cooling, retryWindowExpired}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
+		{"server cooldown outlasts retry window", []int{cooling}, 2, "provider_fetch_failed", "retry window expired", time.Hour},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -180,7 +213,7 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			attempt, wantRequests := 1, 1 // Include the last-good seed.
+			wantRequests := 1 // Include the last-good seed.
 			if tt.retryAfter > 0 {
 				// An independent request sets the public cooldown before this job dispatches.
 				gateNow = gateNow.Add(2 * time.Second)
@@ -211,21 +244,16 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				if status == retryWindowExpired {
-					if _, err := db.ExecContext(ctx, `UPDATE operation SET started_at=now()-interval '10 minutes' WHERE id=?`, op.ID); err != nil {
-						t.Fatal(err)
-					}
-				}
 				if status >= 0 {
 					wantRequests++
 				}
-				// Recreate the process-local gate rather than sleeping through
-				// the cooldown. Every redelivery uses the original River job ID.
+				// Recreate the service to discard all process-local state.
 				worker := NewProviderFetchWorker(newFetch(), ops)
-				err := worker.Work(ctx, &river.Job[service.ProviderFetchOperationArgs]{
-					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: attempt, MaxAttempts: tt.maxAttempts},
+				job := &river.Job[service.ProviderFetchOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: tt.maxAttempts},
 					Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
-				})
+				}
+				err := runProviderDelivery(t, ctx, db, client, worker, job)
 				current := readScanDispatchOperation(t, ctx, repo, op.ID)
 				var outcome string
 				var wakes int
@@ -236,50 +264,41 @@ func TestProviderFetchLookupRetryPostgreSQL(t *testing.T) {
 				if err := db.NewRaw(`SELECT count(*) FROM matching_delivery WHERE run_id=?`, parent).Scan(ctx, &wakes); err != nil {
 					t.Fatal(err)
 				}
-				if requests != wantRequests || current.RiverJobID == nil || *current.RiverJobID != *op.RiverJobID || current.Attempt != op.Attempt {
+				if requests != wantRequests || current.RiverJobID == nil || current.Attempt != op.Attempt {
 					t.Fatalf("delivery changed across attempts: requests=%d op=%+v", requests, current)
 				}
 				if i < len(tt.statuses)-1 {
-					var snooze *river.JobSnoozeError
-					isSnooze := errors.As(err, &snooze)
-					if err == nil || isSnooze != (status == cooling) || strings.Contains(err.Error(), secret) ||
+					if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) || strings.Contains(err.Error(), secret) ||
 						current.State != "running" || current.SafeError != nil || current.ProviderDeliveryClaimedAt != nil ||
-						outcome != "" || wakes != 0 {
-						t.Fatalf("retry settled or leaked the operation: err=%v op=%+v outcome=%q wakes=%d", err, current, outcome, wakes)
+						*current.RiverJobID == job.ID || outcome != "" || wakes != 0 {
+						t.Fatalf("handoff settled or leaked the operation: err=%v op=%+v outcome=%q wakes=%d", err, current, outcome, wakes)
 					}
-					wantReason, wantHTTP := "http_status", status
-					switch status {
-					case 0:
-						wantReason, wantHTTP = "http_deadline", 0
-					case cooling:
-						wantReason, wantHTTP = "provider_cooldown", 0
+					var reason string
+					var sends int
+					var at time.Time
+					if err := db.NewRaw(`SELECT d.reason,d.attempts,d.scheduled_at FROM provider_musicbrainz_delivery d
+						JOIN river_job j ON (j.metadata->>'mb_successor')::bigint=d.job_id
+						WHERE j.id=? AND d.job_id=? AND d.state='pending'`, job.ID, *current.RiverJobID).Scan(ctx, &reason, &sends, &at); err != nil {
+						t.Fatal(err)
 					}
-					if reason, httpStatus := service.ProviderRetryDiagnostic(err); reason != wantReason || httpStatus != wantHTTP {
-						t.Fatalf("provider retry diagnostic = %q, HTTP %d; want %q, HTTP %d", reason, httpStatus, wantReason, wantHTTP)
-					}
-					facts, safeErr := safeDeliveryError(ctx, err)
-					if facts.Reason != wantReason || safeErr == nil ||
-						strings.Contains(safeErr.Error(), secret) || errors.As(safeErr, &snooze) != isSnooze {
-						t.Fatalf("River retry diagnostic = %q, %v; want %q (snooze=%v)", facts.Reason, safeErr, wantReason, isSnooze)
-					}
-					if isSnooze {
-						if facts.DurationMS != nil || facts.DurationBasis != "" {
-							t.Fatalf("pre-wire lookup deferral retained an exchange duration: %+v", facts)
+					if status == cooling {
+						if reason != "cooldown" || sends != 0 || time.Until(at) < time.Minute {
+							t.Fatalf("wrong cooldown: %s %d %v", reason, sends, at)
 						}
-					} else if facts.DurationMS == nil || facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
-						t.Fatalf("lookup retry did not retain the measured exchange: %+v", facts)
+						gateNow = gateNow.Add(tt.retryAfter)
+					} else if reason != "http_deadline" || sends != i+1 {
+						t.Fatalf("wrong transport retry: %s %d", reason, sends)
 					}
-					if isSnooze {
-						if snooze.Duration <= musicbrainz.RequestTimeout ||
-							(tt.retryAfter == time.Hour && (snooze.Duration <= 9*time.Minute || snooze.Duration > 10*time.Minute)) ||
-							(tt.retryAfter != time.Hour && snooze.Duration != tt.retryAfter) {
-							t.Fatalf("incorrect cooldown snooze: %s", snooze.Duration)
-						}
-						gateNow = gateNow.Add(snooze.Duration)
-					} else {
-						attempt++
+					// Simulate lost ACK after the handoff transaction committed.
+					if err := worker.Work(ctx, job); err != nil || requests != wantRequests {
+						t.Fatalf("old delivery repeated HTTP: requests=%d err=%v", requests, err)
 					}
+					op = current
+					makeProviderDeliveryDue(t, ctx, db, *op.RiverJobID)
 					continue
+				}
+				if *current.RiverJobID != job.ID {
+					t.Fatal("terminal delivery scheduled another request")
 				}
 				wantState := "succeeded"
 				if tt.safeReason != "" {

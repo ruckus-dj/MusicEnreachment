@@ -42,10 +42,15 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 		body        string
 	}
 	fixtures := map[string]fixture{}
+	const artistQuery = "Kultur Shock (USA)"
 	var artistRequests atomic.Int32
 	transport := lookupRetryTransport(func(request *http.Request) (*http.Response, error) {
 		if request.URL.Path == "/ws/2/artist/" {
 			artistRequests.Add(1)
+			params := request.URL.Query()
+			if params.Get("query") != artistQuery || params.Get("offset") != "0" || params.Get("limit") != "10" {
+				t.Error("unexpected artist search arguments")
+			}
 			return nil, fmt.Errorf("%s: %w", secret, context.DeadlineExceeded)
 		}
 		mbid := strings.TrimPrefix(request.URL.Path, "/ws/2/release/")
@@ -99,13 +104,14 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			}
 		}
 	}
-	// This deliberately records today's one-attempt terminal failure, not the
-	// planned retry behavior. River has a budget greater than one.
-	artist, err := fetch.StartProviderOperation(ctx, "artist_search", "Kultur Shock (USA)", 0, 10, false)
+	// Each transport timeout transfers the same search to a fresh River job
+	// until the provider's request budget is exhausted.
+	artist, err := fetch.StartProviderOperation(ctx, "artist_search", artistQuery, 0, 10, false)
 	if err != nil || artist.RiverJobID == nil {
 		t.Fatalf("admit artist search: %v", err)
 	}
-	wantByJobID[*artist.RiverJobID] = fixture{operationID: artist.ID, reason: "http_deadline"}
+	artistJobID := *artist.RiverJobID
+	wantByJobID[artistJobID] = fixture{operationID: artist.ID, reason: "http_deadline"}
 	parent := uuid.New()
 	parentJob, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: parent}, nil)
 	if err != nil {
@@ -132,6 +138,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	}
 	defer stopRiverClient(t, client)
 	remaining := len(wantByJobID)
+	handoffs := 0
 	for remaining > 0 {
 		select {
 		case event := <-events:
@@ -141,26 +148,56 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			}
 			diagnostic, recorded := readDeliveryDiagnostic(event.Job, event.Job.Attempt)
 			if event.Kind != river.EventKindJobCompleted || event.Job.State != rivertype.JobStateCompleted ||
-				len(event.Job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
-				diagnostic.Reason != tt.reason || diagnostic.HTTPStatus != tt.wantHTTP {
-				t.Fatalf("unexpected settlement for %s: %s (%+v), errors=%+v", tt.reason, event.Kind, diagnostic, event.Job.Errors)
+				len(event.Job.Errors) != 0 || event.Job.Attempt != 1 {
+				t.Fatalf("unexpected delivery for %s: %s, errors=%+v", tt.reason, event.Kind, event.Job.Errors)
 			}
 			if strings.Contains(string(event.Job.Metadata), secret) || strings.Contains(string(event.Job.Metadata), endpoint) {
 				t.Fatalf("River kept an unsafe diagnostic for %s", tt.reason)
+			}
+			if event.Job.ID == artistJobID && handoffs < 2 {
+				// Observe the committed owner and checkpoint before advancing only
+				// this successor's due time. An intermediate ACK must not wake matching.
+				var next int64
+				err := db.NewRaw(`SELECT n.id FROM river_job p
+					JOIN river_job n ON n.id=(p.metadata->>'mb_successor')::bigint
+					JOIN operation o ON o.river_job_id=n.id AND o.id=? AND o.attempt=?
+					JOIN provider_musicbrainz_delivery d ON d.job_id=n.id AND d.obligation=n.metadata->>'mb_scope'
+					JOIN matching_provider_dependency dep ON dep.request_id=o.id AND dep.parent_run_id=?
+					WHERE p.id=? AND p.state='completed' AND n.id<>p.id AND n.state='scheduled' AND n.attempt=0
+						AND n.args=p.args AND n.args->>'operation_id'=o.id::text AND n.kind=p.kind AND n.queue=p.queue
+						AND n.max_attempts=p.max_attempts AND n.max_attempts>1
+						AND (n.metadata->>'mb_root')::bigint=? AND n.metadata->>'mb_scope'=p.metadata->>'mb_scope'
+						AND o.state='running' AND o.provider_delivery_claimed_at IS NULL AND o.safe_error IS NULL
+						AND d.state='pending' AND d.reason='http_deadline' AND d.status=0 AND d.attempts=?
+						AND dep.terminal_outcome IS NULL AND NOT EXISTS (SELECT 1 FROM matching_delivery WHERE run_id=dep.parent_run_id)`,
+					artist.ID, artist.Attempt, parent, artistJobID, *artist.RiverJobID, handoffs+1).Scan(ctx, &next)
+				if err != nil || next == 0 || recorded || int(artistRequests.Load()) != handoffs+1 {
+					t.Fatalf("handoff %d: next=%d recorded=%v requests=%d err=%v", handoffs+1, next, recorded, artistRequests.Load(), err)
+				}
+				delete(wantByJobID, artistJobID)
+				artistJobID = next
+				wantByJobID[next] = tt
+				handoffs++
+				makeProviderDeliveryDue(t, ctx, db, next)
+				continue
+			}
+			if !recorded || !diagnostic.Failed || diagnostic.Cancelled || diagnostic.Attempt != 1 ||
+				diagnostic.Reason != tt.reason || diagnostic.HTTPStatus != tt.wantHTTP {
+				t.Fatalf("unexpected settlement for %s: %s (%+v)", tt.reason, event.Kind, diagnostic)
 			}
 			remaining--
 		case <-ctx.Done():
 			t.Fatal(ctx.Err())
 		}
 	}
-	job, err := client.JobGet(ctx, *artist.RiverJobID)
+	job, err := client.JobGet(ctx, artistJobID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	diagnostic, recorded := readDeliveryDiagnostic(job, job.Attempt)
 	if job.State != rivertype.JobStateCompleted || job.Attempt != 1 || job.MaxAttempts <= 1 ||
 		len(job.Errors) != 0 || !recorded || !diagnostic.Failed || diagnostic.Attempt != 1 ||
-		diagnostic.Reason != "http_deadline" || diagnostic.HTTPStatus != 0 || artistRequests.Load() != 1 ||
+		diagnostic.Reason != "http_deadline" || diagnostic.HTTPStatus != 0 || handoffs != 2 || artistRequests.Load() != 3 ||
 		strings.Contains(string(job.Metadata), secret) || strings.Contains(string(job.Metadata), endpoint) {
 		t.Fatalf("artist persisted job=%+v diagnostic=%+v recorded=%v requests=%d", job, diagnostic, recorded, artistRequests.Load())
 	}
@@ -197,8 +234,19 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 			t.Fatalf("artist timeout safe error = %q", *row.SafeError)
 		}
 	}
-	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, *artist.RiverJobID); err != nil {
+	if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, artistJobID); err != nil {
 		t.Fatal(err)
+	}
+	var retained bool
+	if err := db.NewRaw(`SELECT d.river_job_id=? AND d.river_attempt=? AND d.river_attempted_at=?
+		AND d.operation_attempt=o.attempt AND d.provider_execution_epoch=o.provider_execution_epoch
+		AND d.business_failed AND d.terminal_failure AND d.facts->>'delivery_reason'='http_deadline'
+		AND d.facts->>'delivery_http_status' IS NULL
+		AND strpos(d.facts::text,?)=0 AND strpos(d.facts::text,?)=0
+		AND NOT EXISTS (SELECT 1 FROM river_job WHERE id=d.river_job_id)
+		FROM operation_delivery_diagnostic d JOIN operation o ON o.id=d.operation_id WHERE o.id=?`,
+		artistJobID, job.Attempt, job.AttemptedAt, secret, endpoint, artist.ID).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("pruned artist diagnostic lost its final execution: retained=%v err=%v", retained, err)
 	}
 	rows, _, _, err = repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{Status: "failed"})
 	if err != nil {
@@ -206,6 +254,9 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	}
 	for _, row := range rows {
 		if row.ID == artist.ID {
+			if row.SafeError == nil || strings.Contains(*row.SafeError, secret) || strings.Contains(*row.SafeError, endpoint) {
+				t.Fatal("unsafe pruned artist failure")
+			}
 			if row.DeliveryReason == nil {
 				t.Fatal("pruned artist delivery lost its failure reason")
 			}

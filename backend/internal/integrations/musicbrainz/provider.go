@@ -29,6 +29,7 @@ const providerUserAgent = "MeloTrove/0.1.0 (https://github.com/ruckus/MusicEnrea
 // /ws/2 API segment is appended by the adapter and is never taken from saved
 // values. Public requests always use the shared one-request-per-second gate.
 type ProviderOptions struct {
+	ConfigurationIdentity  string
 	BaseURL                string
 	PublicGate             *PublicRateGate
 	SelfHostedThrottle     bool
@@ -39,6 +40,7 @@ type ProviderOptions struct {
 }
 
 type Provider struct {
+	identity   string
 	httpClient *http.Client
 	endpoint   string
 	gate       *PublicRateGate
@@ -153,7 +155,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 	previousRedirect := copyClient.CheckRedirect
 	copyClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if collector, ok := req.Context().Value(requestCollectorKey{}).(*responseCollector); ok &&
-			(collector.directLookup || collector.mandatoryArtistSearch || collector.kind == requestReleaseRecordingBrowse) {
+			(collector.delivery != nil || collector.directLookup || collector.mandatoryArtistSearch || collector.kind == requestReleaseRecordingBrowse) {
 			return http.ErrUseLastResponse
 		}
 		if previousRedirect != nil {
@@ -165,7 +167,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		return nil
 	}
 	httpClient = &copyClient
-	return &Provider{httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
+	return &Provider{identity: options.ConfigurationIdentity, httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
 }
 
 func endpointHost(endpoint string) string {
@@ -246,12 +248,13 @@ func (p *Provider) callContext(ctx context.Context, kind requestKind) (context.C
 	return context.WithValue(ctx, requestCollectorKey{}, collector), cancel, collector
 }
 
-func (p *Provider) LookupArtist(ctx context.Context, id string) (_ LookupResult, failure error) {
+func (p *Provider) LookupArtist(ctx context.Context, id string) (output LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestArtistLookup)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	collector.directLookup = true
 	if durableLookupRetries(ctx) {
 		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
@@ -287,12 +290,13 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (_ LookupResult,
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(artist.ID), "", artist.Name, artist.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
-func (p *Provider) LookupRelease(ctx context.Context, id string) (_ LookupResult, failure error) {
+func (p *Provider) LookupRelease(ctx context.Context, id string) (output LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	collector.directLookup = true
 	if durableLookupRetries(ctx) {
 		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
@@ -327,12 +331,13 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (_ LookupResult
 	}, nil
 }
 
-func (p *Provider) LookupRecording(ctx context.Context, id string) (_ LookupResult, failure error) {
+func (p *Provider) LookupRecording(ctx context.Context, id string) (output LookupResult, failure error) {
 	if !validRequestedMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestRecordingLookup)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	collector.directLookup = true
 	if durableLookupRetries(ctx) {
 		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
@@ -360,9 +365,10 @@ func (p *Provider) LookupRecording(ctx context.Context, id string) (_ LookupResu
 	return LookupResult{Entity: projectEntity(raw, rawBody, string(recording.ID), recording.Title, "", recording.Score), Raw: cloneRaw(rawBody)}, nil
 }
 
-func (p *Provider) SearchReleases(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
+func (p *Provider) SearchReleases(ctx context.Context, query string, offset, limit int) (output SearchResult, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseSearch)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
@@ -381,9 +387,10 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 	return projected, nil
 }
 
-func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, limit int) (SearchResult, error) {
+func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, limit int) (output SearchResult, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, requestRecordingSearch)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	if err := validateSearch(query, offset, limit); err != nil {
 		return SearchResult{}, err
 	}
@@ -404,9 +411,10 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 
 // SearchArtists searches MusicBrainz artists while retaining each provider
 // entity's raw representation for downstream sparse normalization.
-func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (_ SearchResult, failure error) {
+func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limit int) (output SearchResult, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, requestArtistSearch)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	collector.mandatoryArtistSearch, _ = ctx.Value(mandatoryArtistSearchDispatchKey{}).(bool)
 	if collector.mandatoryArtistSearch {
 		defer func() { failure = collector.withFailureDuration(ctx, failure) }()
@@ -464,9 +472,10 @@ func (p *Provider) BrowseReleasesByGroup(ctx context.Context, groupID string, of
 	return p.browseReleases(ctx, requestGroupReleaseBrowse, groupID, offset, limit)
 }
 
-func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id string, offset, limit int) (SearchResult, error) {
+func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id string, offset, limit int) (output SearchResult, failure error) {
 	ctx, cancel, collector := p.callContext(ctx, kind)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	if !validRequestedMBID(id) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
 		return SearchResult{}, errors.New("invalid musicbrainz release browse parameters")
 	}
@@ -507,12 +516,13 @@ func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id stri
 
 // GenrePage retrieves a page from MusicBrainz' complete genre catalog.
 // The response is decoded from the upstream JSON without dropping source names.
-func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage, error) {
+func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (output GenrePage, failure error) {
 	if offset < 0 || limit < 1 || limit > 100 {
 		return GenrePage{}, errors.New("invalid musicbrainz genre page parameters")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestGenrePage)
 	defer cancel()
+	defer finishDelivery(ctx, collector, &output, &failure)
 	query := pageQuery(offset, limit)
 	query.Set("fmt", "json")
 	status, err := p.get(ctx, "/genre/all", query)
@@ -520,6 +530,9 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (GenrePage,
 		return GenrePage{}, err
 	}
 	if status < 200 || status >= 300 {
+		if collector.delivery != nil {
+			return GenrePage{}, safeProviderError(ctx)
+		}
 		return GenrePage{}, fmt.Errorf("musicbrainz returned HTTP %d", status)
 	}
 	if err := validateCapturedResponse(collector); err != nil {
@@ -601,6 +614,13 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) (int,
 	}
 	request.Header.Set("User-Agent", providerUserAgent)
 	request.Header.Set("Accept", "application/json")
+	collector := ctx.Value(requestCollectorKey{}).(*responseCollector)
+	if state, ok := ctx.Value(deliveryKey{}).(*deliveryState); ok {
+		status, done, err := p.prepareDelivery(ctx, state, collector, path, query)
+		if done {
+			return status, err
+		}
+	}
 	response, err := p.httpClient.Do(request)
 	if err != nil {
 		return 0, safeProviderError(ctx)

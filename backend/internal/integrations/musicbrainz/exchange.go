@@ -93,6 +93,7 @@ type httpExchange struct {
 	wireCtx        context.Context
 	wireReturnErr  error
 	responseUnseen bool
+	failedResponse *http.Response
 	status         int
 	basicAttached  bool
 	basicChallenge bool
@@ -141,6 +142,16 @@ func (t exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	e.wireReturnErr = e.wireCtx.Err()
 	if e.wireReturnErr == nil && !deadline.IsZero() && !returnedAt.Before(deadline) {
 		e.wireReturnErr = context.DeadlineExceeded
+	}
+	if resp != nil && err != nil {
+		// Pool wrappers may discard the response on error. Keep its status
+		// and cooldown hint through classification, never the body or URL.
+		e.failedResponse = &http.Response{StatusCode: resp.StatusCode, Header: http.Header{
+			"Retry-After": {resp.Header.Get("Retry-After")},
+		}}
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 	}
 	if resp != nil && e.wireReturnErr == nil {
 		e.status = resp.StatusCode

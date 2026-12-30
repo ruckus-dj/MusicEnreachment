@@ -1,6 +1,7 @@
 package musicbrainz
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 const (
@@ -112,6 +114,41 @@ func TestBrowseRecordingsByReleaseWholeCopy(t *testing.T) {
 	}
 }
 
+// A new delivery sees only durable outcomes and attempt counters.
+type browseJournal struct {
+	saved    map[string]DeliveryOutcome
+	attempts map[string]int
+	pending  DeliveryOutcome
+	at       time.Time
+}
+
+func (j *browseJournal) Replay(_ context.Context, req DeliveryRequest) (*DeliveryOutcome, error) {
+	out, ok := j.saved[req.Fingerprint]
+	if !ok {
+		return nil, nil
+	}
+	return &out, nil
+}
+
+func (j *browseJournal) ReserveAttempt(_ context.Context, req DeliveryRequest) (int, error) {
+	j.attempts[req.Fingerprint]++
+	return j.attempts[req.Fingerprint], nil
+}
+
+func (j *browseJournal) Complete(_ context.Context, req DeliveryRequest, out DeliveryOutcome) error {
+	j.saved[req.Fingerprint] = out
+	return nil
+}
+
+func (j *browseJournal) Fail(ctx context.Context, req DeliveryRequest, out DeliveryOutcome) error {
+	return j.Complete(ctx, req, out)
+}
+
+func (j *browseJournal) Retry(_ context.Context, _ DeliveryRequest, out DeliveryOutcome, at time.Time) error {
+	j.pending, j.at = out, at
+	return nil
+}
+
 func TestBrowseRecordingsByReleaseDiscardsIncompleteWalk(t *testing.T) {
 	t.Parallel()
 	a, b := browseItem(browseTrackA), browseItem(browseTrackB)
@@ -134,6 +171,53 @@ func TestBrowseRecordingsByReleaseDiscardsIncompleteWalk(t *testing.T) {
 				t.Fatalf("recordings=%v err=%v", got, err)
 			}
 		})
+	}
+
+	now := time.Unix(100, 0)
+	options := DeliveryOptions{Scope: "walk", Now: func() time.Time { return now }}
+	journal := &browseJournal{saved: make(map[string]DeliveryOutcome), attempts: make(map[string]int)}
+	var offsets []string
+	transport := musicBrainzTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+		offset := req.URL.Query().Get("offset")
+		offsets = append(offsets, offset)
+		if len(offsets) == 2 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		item := a
+		if offset == "1" {
+			item = b
+		}
+		body := fmt.Sprintf(`{"recording-offset":%s,"recording-count":2,"recordings":[%s]}`, offset, item)
+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+			Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	for delivery := 1; delivery <= 4; delivery++ {
+		p, err := NewProvider(ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		tickets := false
+		ctx := WithDelivery(t.Context(), journal, options)
+		ctx = WithPreWireCheck(ctx, func(context.Context) error { tickets = true; return nil })
+		result, err := p.BrowseRecordingsByRelease(ctx, browseReleaseID, []string{browseTrackA, browseTrackB})
+		if !tickets || len(offsets) != min(delivery, 3) {
+			t.Fatalf("delivery %d tickets=%t sends=%v", delivery, tickets, offsets)
+		}
+		if delivery <= 2 {
+			if result != nil || !errors.Is(err, ErrDeliveryDeferred) || !DeliveryDeferred(ctx) ||
+				journal.pending.Attempt != delivery-1 || len(journal.saved) != 1 {
+				t.Fatalf("delivery %d published incomplete walk: %v", delivery, err)
+			}
+			if delay := journal.at.Sub(now); delivery == 1 && delay != 0 ||
+				delivery == 2 && (delay < 5*time.Second || delay > 5500*time.Millisecond) {
+				t.Fatalf("unexpected handoff delay %v", delay)
+			}
+			now = journal.at
+			continue
+		}
+		if err != nil || len(result) != 2 || DeliveryDeferred(ctx) || !slices.Equal(offsets, []string{"0", "1", "1"}) {
+			t.Fatalf("delivery %d offsets=%v result=%v err=%v", delivery, offsets, result, err)
+		}
 	}
 }
 
@@ -206,8 +290,12 @@ func TestBrowseRecordingsByReleaseRejectsRedirect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := p.BrowseRecordingsByRelease(t.Context(), browseReleaseID, []string{browseTrackA})
-	if calls != 1 || !TerminalRequestFailure(err) || got != nil {
-		t.Fatalf("calls=%d recordings=%v err=%v", calls, got, err)
+	journal := &browseJournal{saved: make(map[string]DeliveryOutcome), attempts: make(map[string]int)}
+	for range 2 {
+		ctx := WithDelivery(t.Context(), journal, DeliveryOptions{})
+		got, err := p.BrowseRecordingsByRelease(ctx, browseReleaseID, []string{browseTrackA})
+		if calls != 1 || !TerminalRequestFailure(err) || got != nil || DeliveryDeferred(ctx) {
+			t.Fatalf("calls=%d recordings=%v err=%v", calls, got, err)
+		}
 	}
 }

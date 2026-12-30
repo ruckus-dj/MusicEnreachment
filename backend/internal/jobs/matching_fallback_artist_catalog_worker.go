@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -23,7 +24,17 @@ func (worker *FallbackArtistCatalogWorker) Work(ctx context.Context, job *river.
 	if worker.Acquisition == nil || job == nil || job.JobRow == nil || job.AttemptedAt == nil || job.Queue != persistence.MusicBrainzFetchQueue {
 		return errors.New("invalid artist catalog delivery")
 	}
-	return worker.Acquisition.FetchFallbackArtistCatalog(ctx, persistence.FallbackArtistDelivery{
+	err := worker.Acquisition.FetchFallbackArtistCatalog(ctx, persistence.FallbackArtistDelivery{
 		FallbackArtistCatalogArgs: job.Args, JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt,
 	})
+	if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		return musicbrainz.ErrDeliveryDeferred
+	}
+	if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		return err
+	}
+	if musicbrainz.TerminalRequestFailure(err) || errors.Is(err, musicbrainz.ErrDeliveryDeadline) {
+		return river.JobCancel(err)
+	}
+	return err
 }

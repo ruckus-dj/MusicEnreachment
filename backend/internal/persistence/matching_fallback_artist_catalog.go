@@ -37,32 +37,33 @@ type FallbackArtistInput struct {
 func (repository *SetupManagerRepository) RecordFallbackArtistOutage(ctx context.Context, job FallbackArtistDelivery) error {
 	_, err := repository.db.NewRaw(`UPDATE river_job j SET metadata=jsonb_set(j.metadata,'{artist_catalog_outage}',
 		jsonb_build_object('attempt',j.attempt,'started_us',(extract(epoch FROM j.attempted_at)*1000000)::bigint,
-			'operation_attempt',parent.attempt))
-		FROM operation parent
+			'operation_attempt',parent.attempt,'sends',d.attempts))
+		FROM operation parent, provider_musicbrainz_delivery d
 		WHERE parent.id=? AND parent.state IN ('queued','running') AND j.id=? AND j.kind=? AND j.queue=?
 			AND j.args=jsonb_build_object('run_id',parent.id::text) AND j.state='running'
-			AND j.attempt=? AND j.attempted_at=? AND j.attempt>=j.max_attempts`,
-		job.RunID, job.JobID, job.Kind(), MusicBrainzFetchQueue, job.Attempt, job.AttemptedAt).Exec(ctx)
+			AND j.attempt=? AND j.attempted_at=? AND d.obligation=j.metadata->>'mb_scope'
+			AND d.job_id=j.id AND d.state='failed' AND d.unavailable AND d.attempts=?`,
+		job.RunID, job.JobID, job.Kind(), MusicBrainzFetchQueue, job.Attempt, job.AttemptedAt, MusicBrainzLookupAttemptLimit).Exec(ctx)
 	return err
 }
 
 type artistCatalogJob struct {
 	State       string
 	Attempt     int
-	MaxAttempts int
 	AttemptedAt *time.Time
 	Outage      json.RawMessage
 }
 
 func (job artistCatalogJob) exhaustedOutage(operationAttempt int) bool {
 	var marker struct {
+		Sends            int   `json:"sends"`
 		Attempt          int   `json:"attempt"`
 		StartedUS        int64 `json:"started_us"`
 		OperationAttempt int   `json:"operation_attempt"`
 	}
-	return job.State == "discarded" && job.MaxAttempts > 0 && job.Attempt >= job.MaxAttempts &&
+	return job.State == "cancelled" && job.Attempt > 0 &&
 		job.AttemptedAt != nil && json.Unmarshal(job.Outage, &marker) == nil &&
-		marker.Attempt == job.Attempt && marker.StartedUS == job.AttemptedAt.UnixMicro() &&
+		marker.Sends == MusicBrainzLookupAttemptLimit && marker.Attempt == job.Attempt && marker.StartedUS == job.AttemptedAt.UnixMicro() &&
 		marker.OperationAttempt == operationAttempt && operationAttempt > 0
 }
 

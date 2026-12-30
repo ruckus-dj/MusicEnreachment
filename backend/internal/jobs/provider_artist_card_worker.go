@@ -29,6 +29,12 @@ func (worker *ProviderArtistCardWorker) Work(ctx context.Context, job *river.Job
 		return errors.New("artist card worker is not configured")
 	}
 	err := worker.fetch.ExecuteArtistCard(ctx, job.Args)
+	if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		return musicbrainz.ErrDeliveryDeferred
+	}
+	if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		return err
+	}
 	if musicbrainz.TerminalRequestFailure(err) {
 		return river.JobCancel(err)
 	}

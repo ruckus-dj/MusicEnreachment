@@ -521,3 +521,32 @@ func (repository *SetupManagerRepository) ListMusicBrainzTTLDue(
 	}
 	return candidates, nil
 }
+
+// This key survives River cleanup. Ticket allocation and page handoffs must
+// not change it. A later successful direct check starts a new TTL cycle.
+const ttlRecordingBrowseObligations = `SELECT r.provider_source_id, s.configuration_identity,
+	c.provider_key::uuid AS recording_mbid, r.provider_key::uuid AS release_mbid,
+	concat_ws(':', r.content_revision, c.content_revision, extract(epoch FROM c.last_successful_check_at)) AS obligation
+	FROM provider_source_entity r
+	JOIN provider_source s ON s.id=r.provider_source_id AND s.configuration_identity=?
+	JOIN provider_source_entity c ON c.provider_source_id=r.provider_source_id AND c.entity_kind='recording'
+	WHERE r.provider_source_id=? AND r.entity_kind='release' AND r.provider_key=? AND r.content_revision>0
+	AND c.provider_key IN (?) AND c.content_revision>0 AND c.last_successful_check_at IS NOT NULL
+	AND NOT EXISTS (SELECT 1 FROM musicbrainz_accepted_alias a WHERE a.provider_id=s.provider_id
+		AND a.entity_kind='recording' AND a.old_mbid::text=c.provider_key)
+	AND NOT EXISTS (SELECT 1 FROM musicbrainz_lookup_issue i
+		WHERE i.provider_source_id=s.id AND i.configuration_identity=s.configuration_identity
+		AND i.entity_kind='recording' AND i.status='replacement_pending'
+		AND c.provider_key IN (i.mbid::text,i.replacement_mbid::text))`
+
+// TTLRecordingBrowseTargets leaves pending replacements and previously
+// attempted release/recording pairs to the ordinary direct admission checks.
+func (repository *ProviderCacheRepository) TTLRecordingBrowseTargets(ctx context.Context, scope MatchingCanonicalScope, release string, targets []string) ([]string, error) {
+	var eligible []string
+	err := repository.db.NewRaw(`SELECT t.recording_mbid::text FROM (`+ttlRecordingBrowseObligations+`) t
+		WHERE NOT EXISTS (SELECT 1 FROM provider_recording_ttl_browse b
+			WHERE b.provider_source_id=t.provider_source_id AND b.configuration_identity=t.configuration_identity
+			AND b.release_mbid=t.release_mbid AND b.recording_mbid=t.recording_mbid AND b.obligation=t.obligation)
+		ORDER BY t.recording_mbid`, scope.ConfigurationIdentity, scope.ProviderSourceID, release, bun.List(targets)).Scan(ctx, &eligible)
+	return eligible, err
+}

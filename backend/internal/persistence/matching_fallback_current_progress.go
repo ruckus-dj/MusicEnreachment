@@ -312,7 +312,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 				return ErrCurrentFallbackScopeChanged
 			}
 			var job artistCatalogJob
-			err := tx.NewRaw(`SELECT state,attempt,max_attempts,attempted_at,
+			err := tx.NewRaw(`SELECT state,attempt,attempted_at,
 				CASE WHEN NOT jsonb_exists(metadata,'cancel_attempted_at') THEN metadata->'artist_catalog_outage' END AS outage
 				FROM river_job WHERE id=? AND kind=? AND queue=? AND args=jsonb_build_object('run_id',?::text) FOR UPDATE`,
 				selection.ArtistJobID, (FallbackArtistCatalogArgs{}).Kind(), MusicBrainzFetchQueue, runID).Scan(ctx, &job)
@@ -329,7 +329,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 					advanceCursor: func(ctx context.Context, tx bun.Tx) error {
 						return appendCurrentFallbackPhase(ctx, tx, runID, route, route.Phase, selection, map[string]any{
 							"reason": "provider_unavailable", "artist_job_id": selection.ArtistJobID,
-							"attempt": job.Attempt, "attempted_at": job.AttemptedAt,
+							"attempt": job.Attempt, "attempted_at": job.AttemptedAt, "sends": MusicBrainzLookupAttemptLimit,
 							"operation_attempt": delivery.Attempt, "execution_epoch": delivery.Claim.ExecutionEpoch,
 						})
 					},

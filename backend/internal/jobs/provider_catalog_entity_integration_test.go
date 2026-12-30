@@ -27,8 +27,21 @@ func TestCatalogEntityRepeatedRecordingRiverPostgreSQL(t *testing.T) {
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	var requests atomic.Int32
+	const browseRelease = "10000000-0000-4000-8000-000000000003"
+	const first = "10000000-0000-4000-8000-000000000005"
+	const second = "10000000-0000-4000-8000-000000000006"
+	var requests, browses atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ws/2/recording" && r.URL.Query().Get("release") == browseRelease {
+			browses.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/ws/2/recording/"+first {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"First","releases":[],"artist-credit":[]}`, first)
+			return
+		}
 		requests.Add(1)
 		if r.URL.Path != "/ws/2/recording/"+recording {
 			t.Errorf("unexpected provider request: %s", r.URL)
@@ -161,5 +174,48 @@ func TestCatalogEntityRepeatedRecordingRiverPostgreSQL(t *testing.T) {
 	}
 	if count != 1 || requests.Load() != 1 {
 		t.Fatalf("after accepted lookup jobs=%d requests=%d, want one each", count, requests.Load())
+	}
+
+	// A real River cancellation must still carry the diagnostic that lets
+	// the dispatcher move uncovered IDs to independent direct requests.
+	failures, stopFailures := client.Subscribe(river.EventKindJobCancelled, river.EventKindJobFailed)
+	defer stopFailures()
+	payload := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Another","media":[{"position":1,"track-count":2,"track-offset":0,"tracks":[
+		{"id":"20000000-0000-4000-8000-000000000004","position":1,"number":"1","title":"One","recording":{"id":%q,"title":"One"}},
+		{"id":"20000000-0000-4000-8000-000000000005","position":2,"number":"2","title":"Two","recording":{"id":%q,"title":"Two"}}]}]}`, browseRelease, first, second))
+	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{ID: browseRelease, Raw: payload}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := cache.BeginRefresh(ctx, source.ID, "release-lookup:"+browseRelease, source.ConfigurationIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ApplySuccessfulResponse(ctx, persistence.ProviderSuccessfulResponse{
+		Ticket: ticket, FetchedAt: time.Now(), Revision: browseRelease, Payload: payload, Graph: graph,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := cache.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 1); err != nil || n != 1 {
+		t.Fatalf("dispatch browse: %d %v", n, err)
+	}
+	select {
+	case event := <-failures:
+		if event == nil || event.Kind != river.EventKindJobCancelled || event.Job == nil || browses.Load() != 1 {
+			t.Fatalf("expected cancelled browse, got %+v after %d requests", event, browses.Load())
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if n, err := cache.DispatchMusicBrainzEnrichmentPage(ctx, client, source, 1); err != nil || n != 1 {
+		t.Fatalf("dispatch independent lookup: %d %v", n, err)
+	}
+	if err := db.NewRaw(`SELECT count(*) FILTER (WHERE args->>'mbid'=?), min(id) FILTER (WHERE args->>'mbid'=? AND NOT jsonb_exists(args,'recording_ids'))
+		FROM river_job WHERE kind='musicbrainz_catalog_entity_v1'`, browseRelease, first).Scan(ctx, &count, &jobID); err != nil || count != 1 || jobID <= 0 {
+		t.Fatalf("jobs after 401: browse=%d direct=%d err=%v", count, jobID, err)
+	}
+	awaitRiverCompletion(t, ctx, events, jobID)
+	if browses.Load() != 1 {
+		t.Fatalf("browse repeated after 401: %d", browses.Load())
 	}
 }

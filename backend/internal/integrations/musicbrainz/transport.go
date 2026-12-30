@@ -58,14 +58,15 @@ func WithRecordingProbe(ctx context.Context) context.Context {
 }
 
 // WithDurableLookupRetries enables cooldown deferral and exchange diagnostics
-// for an exact lookup whose retry budget belongs to River.
+// for an exact lookup. Only WithDelivery enables scheduled retries.
 func WithDurableLookupRetries(ctx context.Context) context.Context {
 	return context.WithValue(ctx, durableLookupRetryKey{}, true)
 }
 
 func durableLookupRetries(ctx context.Context) bool {
 	durable, _ := ctx.Value(durableLookupRetryKey{}).(bool)
-	return durable
+	_, scheduled := ctx.Value(deliveryKey{}).(*deliveryState)
+	return durable || scheduled
 }
 
 // LookupCooldownError means the public gate deferred an exact lookup or
@@ -88,6 +89,7 @@ func WithBackgroundCheck(ctx context.Context, check func(context.Context) error)
 }
 
 type responseCollector struct {
+	delivery      *deliveryRequest
 	kind          requestKind
 	directLookup  bool
 	status        int
@@ -148,6 +150,15 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	if collector, ok := ctx.Value(requestCollectorKey{}).(*responseCollector); ok {
+		if collector.delivery != nil {
+			if err := collector.delivery.reserve(ctx); err != nil {
+				collector.mu.Lock()
+				collector.preWireError = err
+				collector.mu.Unlock()
+				closeRequestBody(req)
+				return nil, err
+			}
+		}
 		collector.mu.Lock()
 		collector.dispatched = true
 		collector.mu.Unlock()
@@ -204,6 +215,8 @@ func (c *responseCollector) observeAvailability(ctx context.Context, response *h
 	scopedDNS := false
 	if c.mandatoryArtistSearch {
 		c.networkCause = err
+	}
+	if c.mandatoryArtistSearch || c.delivery != nil {
 		scopedDNS = errors.As(err, &dns)
 	}
 	switch {
@@ -215,7 +228,7 @@ func (c *responseCollector) observeAvailability(ctx context.Context, response *h
 		// In particular, do not retry an authoritative error or redirect
 		// just because reading its response body timed out.
 		c.unavailable = nil
-	case c.mandatoryArtistSearch && errors.Is(err, context.Canceled) &&
+	case (c.mandatoryArtistSearch || c.delivery != nil) && errors.Is(err, context.Canceled) &&
 		!errors.Is(context.Cause(ctx), errMusicBrainzRequestDeadline):
 		c.unavailable = nil
 	case scopedDNS && dns.IsNotFound:
@@ -227,7 +240,7 @@ func (c *responseCollector) observeAvailability(ctx context.Context, response *h
 		c.unavailable = nil
 	case scopedDNS || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
-		(c.mandatoryArtistSearch && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))):
+		((c.mandatoryArtistSearch || c.delivery != nil) && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF))):
 		c.unavailable = &availabilityError{code: "network_failure", reason: "Could not connect to MusicBrainz reliably."}
 	default:
 		c.unavailable = nil
@@ -525,7 +538,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	probe, _ := parent.Value(probeExchangeKey{}).(*probeExchange)
 	exchange := &httpExchange{id: nextExchangeID.Add(1), started: time.Now()}
 	mandatory := collector != nil && collector.mandatoryArtistSearch
-	durable := collector != nil && collector.directLookup && durableLookupRetries(parent)
+	durable := collector != nil && (collector.delivery != nil || collector.directLookup && durableLookupRetries(parent))
 	if collector != nil {
 		exchange.kind = collector.kind
 	} else if probe != nil {
@@ -577,8 +590,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	_, recordingProbe := parent.Value(recordingProbeKey{}).(bool)
-	if native, ok := base.(*http.Transport); (mandatory || recordingProbe) && ok {
+	if native, ok := base.(*http.Transport); ok {
 		// Native HTTP/1 can replay a GET on a reused connection, and HTTP/2
 		// has its own retry loop. Use an empty, one-request HTTP/1 pool
 		// without adding a Connection header or changing the shared transport.
@@ -617,20 +629,28 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 	roundTrip := func() (*http.Response, error) {
 		dispatched = true
 		response, roundTripErr := requestTransport.RoundTrip(req)
+		if response == nil {
+			response = exchange.failedResponse
+		}
 		if collector != nil {
 			collector.mu.Lock()
 			preWireError := collector.preWireError
 			collector.mu.Unlock()
 			if preWireError == nil {
 				collector.observeAvailability(wireCtx, response, roundTripErr)
+				// A partial or interim HTTP reply can end in EOF before
+				// net/http returns a Response. It still precludes a retry.
+				if exchange.trace.firstHeaderByte.count != 0 && collector.unavailable != nil {
+					collector.unavailable.retryable = false
+				}
 			}
 		}
-		if roundTripErr != nil {
+		if response == nil {
 			return nil, roundTripErr
 		}
 		publicCooldown := public && t.gate != nil &&
 			(response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable)
-		scopedFailure := mandatory && (response.StatusCode < 200 || response.StatusCode >= 300)
+		scopedFailure := (mandatory || collector != nil && collector.delivery != nil) && (response.StatusCode < 200 || response.StatusCode >= 300)
 		if publicCooldown || scopedFailure {
 			now := time.Now()
 			if public && t.gate != nil {
@@ -647,6 +667,9 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 			if publicCooldown {
 				t.gate.observeRetryAfter(until, now)
 			}
+		}
+		if roundTripErr != nil {
+			return nil, roundTripErr
 		}
 		return response, nil
 	}
@@ -692,9 +715,9 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		return nil, err
 	}
 	if collector != nil && resp.Body != nil {
-		if (mandatory && (resp.StatusCode < 200 || resp.StatusCode >= 300)) ||
+		if ((mandatory || collector.delivery != nil && !collector.directLookup) && (resp.StatusCode < 200 || resp.StatusCode >= 300)) ||
 			(durable && (resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode >= 500 && resp.StatusCode <= 599))) {
-			// The worker will classify the status; its error body is not needed.
+			// The status alone settles the request. Discard its error body.
 			_ = resp.Body.Close()
 			resp.Body = http.NoBody
 			return resp, nil

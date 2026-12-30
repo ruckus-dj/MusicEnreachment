@@ -1,18 +1,15 @@
 package service
 
 import (
-	"context"
 	"errors"
 
-	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
-	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
 // providerRetryError retains only a known diagnostic at the boundary with the
 // delivery system. Its error string is safe outside a River worker too.
 type providerRetryError struct {
-	cause  error // Only needed to preserve River's snooze instruction.
+	cause  error
 	code   string
 	status int
 	safe   string
@@ -29,19 +26,6 @@ func ProviderRetryDiagnostic(err error) (code string, httpStatus int) {
 		return failure.code, failure.status
 	}
 	return "", 0
-}
-
-func musicBrainzRetryError(ctx context.Context, cause error, safe string) error {
-	code, status, _ := musicbrainz.FailureDiagnostic(cause)
-	switch code {
-	case "admission_deadline":
-		code, _ = musicBrainzAdmissionDiagnostic(provideractivity.FailedStage(ctx))
-	case "network_failure":
-		code = "network_error"
-	case "":
-		code = "provider_unavailable"
-	}
-	return deliverydiagnostic.WithFacts(providerRetryError{code: code, status: status, safe: safe}, deliverydiagnostic.FactsOf(cause))
 }
 
 func musicBrainzAdmissionDiagnostic(stage provideractivity.Stage) (code, safe string) {

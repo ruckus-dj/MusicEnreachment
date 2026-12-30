@@ -32,7 +32,7 @@ func (*ProviderFetchWorker) Timeout(job *river.Job[service.ProviderFetchOperatio
 		return 4 * time.Minute
 	}
 	// One delivery covers admission, one HTTP request and settlement.
-	// The longer retry window spans deliveries of this same job.
+	// The operation keeps its original deadline across successor jobs.
 	return 3 * time.Minute
 }
 

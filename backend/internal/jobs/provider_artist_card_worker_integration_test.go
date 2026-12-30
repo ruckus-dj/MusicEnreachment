@@ -15,6 +15,7 @@ import (
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -38,8 +39,14 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 	const release = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var direct atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/ws/2/artist/"+artist {
+			direct.Add(1)
+			_, _ = w.Write([]byte(`{"id":"` + artist + `","name":"Earlier","sort-name":"Earlier","genres":[]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"release-count":1,"release-offset":0,"releases":[{"id":"` + release + `","title":"New release"}]}`))
 	}))
 	defer server.Close()
@@ -49,7 +56,8 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 	}
 	repo := persistence.NewSetupManagerRepository(db)
 	cache := persistence.NewProviderCacheRepository(db)
-	fetch := service.NewProviderFetchService(registry, service.NewProviderFactory(registry, nil, nil, server.Client(), nil), cache)
+	factory := service.NewProviderFactory(registry, nil, nil, server.Client(), nil)
+	fetch := service.NewProviderFetchService(registry, factory, cache)
 	operations := service.NewOperations(repo)
 	client, pool, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, NewProviderFetchWorker(fetch, operations))
@@ -118,6 +126,51 @@ func TestArtistCardEnqueueRollsBackBrowseProjectionPostgreSQL(t *testing.T) {
 	var renew bool
 	if err := db.NewRaw(`SELECT renew_on_failure FROM provider_artist_card_delivery WHERE river_job_id=?`, recoveredID).Scan(ctx, &renew); err != nil || !renew {
 		t.Fatalf("repeat browse during the final attempt renew=%v, err=%v", renew, err)
+	}
+	// Lose the process after the response was journaled but before applying
+	// it. A later reservation must fence out the old body, even on redelivery.
+	row, err := client.JobGet(ctx, recoveredID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivery := func() context.Context {
+		t.Helper()
+		wire, err := WithMusicBrainzDelivery(ctx, db, client, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	config, err := registry.GetMusicBrainzConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider, err := factory.MusicBrainzForConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := musicbrainz.WithTicketReservation(persistence.WithMusicBrainzTickets(delivery()), func(ctx context.Context) error {
+		_, err := cache.BeginRefresh(ctx, *op.ProviderSourceID, "artist-lookup:"+artist, config.Identity)
+		return err
+	})
+	if _, err := provider.LookupArtist(wire, artist); err != nil {
+		t.Fatal(err)
+	}
+	newer, err := cache.BeginRefresh(ctx, *op.ProviderSourceID, "artist-lookup:"+artist, config.Identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fetch.ExecuteArtistCard(delivery(), persistence.MusicBrainzArtistCardArgs{
+		SourceID: *op.ProviderSourceID, ConfigurationIdentity: config.Identity, ArtistMBID: artist,
+	})
+	if !errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) || direct.Load() != 1 {
+		t.Fatalf("stale replay: err=%v requests=%d", err, direct.Load())
+	}
+	var untouched bool
+	if err := db.NewRaw(`SELECT generation=? AND fetch_order=? AND fetched_at IS NULL
+		FROM provider_response_cache WHERE provider_source_id=? AND cache_key=?`,
+		newer.Generation, newer.FetchOrder, newer.ProviderSourceID, newer.CacheKey).Scan(ctx, &untouched); err != nil || !untouched {
+		t.Fatalf("replay changed newer authority: %v", err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='discarded',finalized_at=now() WHERE id=?`, recoveredID); err != nil {
 		t.Fatal(err)
@@ -215,22 +268,18 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cardJobID int64
-	select {
-	case event := <-failures:
-		if event == nil || event.Kind != river.EventKindJobFailed || event.Job == nil ||
-			event.Job.Kind != (persistence.MusicBrainzArtistCardArgs{}).Kind() ||
-			event.Job.Attempt != 1 || event.Job.MaxAttempts != 5 {
-			t.Fatalf("unexpected artist transport failure: %+v", event)
-		}
-		cardJobID = event.Job.ID
-	case <-ctx.Done():
-		t.Fatal("artist transport failure was not reported")
-	}
 	select {
 	case <-started:
 	case <-ctx.Done():
 		t.Fatal("artist lookup did not retry automatically after transport timeout")
+	}
+	var cardJobID int64
+	if err := db.NewRaw(`SELECT next.id FROM river_job prev JOIN river_job next
+		ON next.id=(prev.metadata->>'mb_successor')::bigint
+		WHERE prev.kind=? AND prev.state='completed' AND prev.attempt=1
+		AND next.state='running' AND next.attempt=1 AND next.args=prev.args AND next.id<>prev.id`,
+		(persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobID); err != nil {
+		t.Fatalf("transport failure did not create an independent successor: %v", err)
 	}
 	awaitRiverCompletion(t, ctx, events, *op.RiverJobID)
 	completed := readScanDispatchOperation(t, ctx, repo, op.ID)
@@ -254,14 +303,14 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
 		t.Fatal(err)
 	}
-	if cardJobs != 1 || browseCalls.Load() != 2 {
+	if cardJobs != 2 || browseCalls.Load() != 2 {
 		t.Fatalf("active artist jobs=%d browse requests=%d", cardJobs, browseCalls.Load())
 	}
 	unblockOnce()
 	select {
 	case event := <-failures:
 		if event == nil || event.Kind != river.EventKindJobCancelled || event.Job == nil ||
-			event.Job.ID != cardJobID || event.Job.State != rivertype.JobStateCancelled || event.Job.Attempt != 2 {
+			event.Job.ID != cardJobID || event.Job.State != rivertype.JobStateCancelled || event.Job.Attempt != 1 {
 			t.Fatalf("expected artist job cancellation after HTTP 503: %+v", event)
 		}
 	case <-ctx.Done():
@@ -274,7 +323,22 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	if _, err := client.JobRetry(ctx, cardJobID); err != nil {
 		t.Fatal(err)
 	}
-	awaitRiverCompletion(t, ctx, events, cardJobID)
+	select {
+	case event := <-failures:
+		if event == nil || event.Kind != river.EventKindJobCancelled || event.Job == nil || event.Job.ID != cardJobID ||
+			attempts.Load() != 2 || cardCalls.Load() != 1 {
+			t.Fatalf("terminal job replay repeated HTTP: %+v", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("terminal artist delivery was not replayed")
+	}
+	independent, err := client.Insert(ctx, persistence.MusicBrainzArtistCardArgs{
+		SourceID: *op.ProviderSourceID, ConfigurationIdentity: *op.ProviderConfigurationIdentity, ArtistMBID: artist,
+	}, nil)
+	if err != nil || independent.UniqueSkippedAsDuplicate || independent.Job.ID == cardJobID {
+		t.Fatalf("independent demand blocked by terminal response: %v", err)
+	}
+	awaitRiverCompletion(t, ctx, events, independent.Job.ID)
 	card, err := fetch.CachedResponse(ctx, "artist-lookup:"+artist)
 	if err != nil || card == nil || card.FetchedAt == nil || len(card.Payload) == 0 || browseCalls.Load() != 2 {
 		t.Fatalf("artist card=%+v browse requests=%d err=%v", card, browseCalls.Load(), err)
@@ -300,7 +364,7 @@ func TestArtistCardJobDoesNotBlockBrowseAndRetriesPostgreSQL(t *testing.T) {
 	if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=?`, (persistence.MusicBrainzArtistCardArgs{}).Kind()).Scan(ctx, &cardJobs); err != nil {
 		t.Fatal(err)
 	}
-	if cardJobs != 2 || browseCalls.Load() != 3 {
+	if cardJobs != 4 || browseCalls.Load() != 3 {
 		t.Fatalf("completed artist job blocked new enqueue: jobs=%d browse=%d", cardJobs, browseCalls.Load())
 	}
 }

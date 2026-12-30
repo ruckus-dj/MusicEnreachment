@@ -352,7 +352,11 @@ func (catalog *GenreCatalogService) RefreshDelivery(ctx context.Context, operati
 		}
 		return nil
 	}
+	ctx = persistence.WithMusicBrainzTickets(ctx)
 	items, err := LoadGenreCatalog(musicbrainz.WithPreWireCheck(ctx, checkConfiguration), provider)
+	if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
+		return stop
+	}
 	if err != nil {
 		return catalog.failDelivery(ctx, operationID, jobID, token, identity, err)
 	}
@@ -371,7 +375,7 @@ func (catalog *GenreCatalogService) publishDelivery(ctx context.Context, operati
 	if !ok {
 		return fmt.Errorf("genre catalog delivery store is unavailable")
 	}
-	updated, err := store.ReplaceFenced(ctx, jobID, token, identity, items, time.Now().UTC())
+	updated, err := store.ReplaceFenced(ctx, jobID, token, identity, items, persistence.MusicBrainzFetchedAt(ctx, time.Now().UTC()))
 	if err != nil {
 		return catalog.failDelivery(ctx, operationID, jobID, token, identity, err)
 	}

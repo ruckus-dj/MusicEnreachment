@@ -5,15 +5,19 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -310,8 +314,88 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 			prior.Kind(), release).Scan(ctx, &stamp.JobID, &stamp.Attempt, &stamp.AttemptedAt); err != nil {
 			t.Fatal(err)
 		}
+		status := 429
+		if !stale {
+			// The active-only River key, the release ledger and the private page
+			// checkpoint must move together, even across a lost completion ACK.
+			row, err := client.JobGet(ctx, stamp.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var args MusicBrainzCatalogEntityArgs
+			if err := json.Unmarshal(row.EncodedArgs, &args); err != nil {
+				t.Fatal(err)
+			}
+			first := musicbrainz.DeliveryRequest{Fingerprint: strings.Repeat("a", 64), MaxAttempts: 3}
+			second := musicbrainz.DeliveryRequest{Fingerprint: strings.Repeat("b", 64), MaxAttempts: 3}
+			inject := &failSecondEnrichmentInsert{RiverInserter: client, calls: 1}
+			executor := NewMusicBrainzDelivery(db, inject, row, &args)
+			if n, err := executor.ReserveAttempt(ctx, first); err != nil || n != 1 {
+				t.Fatalf("reserve first page: %d %v", n, err)
+			}
+			page := musicbrainz.DeliveryOutcome{Attempt: 1, Status: 200, Reason: "ok", Payload: []byte(`{"recording-offset":0}`)}
+			if err := executor.Complete(ctx, first, page); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().UTC().Add(-time.Second)
+			continuation := musicbrainz.DeliveryOutcome{Reason: "continuation"}
+			if err := executor.Retry(ctx, second, continuation, at); !errors.Is(err, errEnrichmentInsert) {
+				t.Fatalf("missing successor rollback: %v", err)
+			}
+			// A completed fingerprint rejects the pending checkpoint after
+			// InsertTx and owner transfer. Only the earlier Complete may survive.
+			if err := executor.Retry(ctx, first, continuation, at); !errors.Is(err, errMatchingClaimLost) || inject.firstID == 0 {
+				t.Fatalf("expected checkpoint conflict after insert %d: %v", inject.firstID, err)
+			}
+			var intact bool
+			if err := db.NewRaw(`SELECT j.state='running' AND j.finalized_at IS NULL AND NOT jsonb_exists(j.metadata,'mb_successor')
+				AND NOT EXISTS (SELECT 1 FROM river_job WHERE id=?)
+				AND EXISTS (SELECT 1 FROM provider_musicbrainz_enrichment e WHERE e.provider_source_id=?
+					AND e.predecessor_mbid=? AND (SELECT bool_and(v=to_jsonb(j.id)) FROM jsonb_each(e.outstanding_deliveries) AS refs(k,v)))
+				AND EXISTS (SELECT 1 FROM provider_musicbrainz_delivery WHERE job_id=j.id AND fingerprint=?
+					AND state='complete' AND attempts=1 AND payload=?)
+				FROM river_job j WHERE j.id=?`, inject.firstID, source.ID, release, first.Fingerprint, page.Payload, row.ID).
+				Scan(ctx, &intact); err != nil || !intact {
+				t.Fatalf("checkpoint rollback left partial handoff: intact=%v err=%v", intact, err)
+			}
+			if err := executor.Retry(ctx, second, continuation, at); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := executor.Replay(ctx, first); !errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+				t.Fatalf("superseded delivery retained authority: %v", err)
+			}
+			if _, err := db.DB.ExecContext(ctx, CompactMusicBrainzDeliverySQL, row.ID, row.Attempt, *row.AttemptedAt); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+				WHERE id=? AND EXISTS (SELECT 1 FROM provider_musicbrainz_enrichment e
+					WHERE e.predecessor_mbid=? AND (SELECT bool_and(v=to_jsonb(?::bigint))
+					FROM jsonb_each(e.outstanding_deliveries) AS refs(k,v)))
+				RETURNING id,attempt,attempted_at`, inject.firstID, release, inject.firstID).
+				Scan(ctx, &stamp.JobID, &stamp.Attempt, &stamp.AttemptedAt); err != nil {
+				t.Fatal(err)
+			}
+			successor, err := client.JobGet(ctx, stamp.JobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resumed := NewMusicBrainzDelivery(db, client, successor, &args)
+			if got, err := resumed.Replay(ctx, first); err != nil || got == nil || string(got.Payload) != string(page.Payload) {
+				t.Fatalf("first page lost after ACK: %v %v", got, err)
+			}
+			if n, err := resumed.ReserveAttempt(ctx, second); err != nil || n != 1 {
+				t.Fatalf("continuation spent a send: %d %v", n, err)
+			}
+			status = 401
+			if err := resumed.Fail(ctx, second, musicbrainz.DeliveryOutcome{Attempt: 1, Status: status, Reason: "http_status"}); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := resumed.Replay(ctx, second); err != nil || got == nil || got.Status != status {
+				t.Fatalf("terminal page was not replayed: %v %v", got, err)
+			}
+		}
 		saved, err := recordRiverDiagnosticOutput(ctx, db.DB, stamp, deliverydiagnostic.DeliveryOutput{
-			Cancelled: true, Facts: deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 429},
+			Cancelled: true, Facts: deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: status},
 		})
 		if err != nil || !saved {
 			t.Fatalf("record browse cancellation: saved=%v err=%v", saved, err)
@@ -321,6 +405,13 @@ func TestProviderCatalogEnrichmentDispatchRollsBackPagePostgreSQL(t *testing.T) 
 			t.Fatal(err)
 		}
 		if !stale {
+			if _, err := db.DB.ExecContext(ctx, CompactMusicBrainzDeliverySQL, stamp.JobID, stamp.Attempt, stamp.AttemptedAt); err != nil {
+				t.Fatal(err)
+			}
+			var remaining int
+			if err := db.NewRaw(`SELECT count(*) FROM provider_musicbrainz_delivery`).Scan(ctx, &remaining); err != nil || remaining != 0 {
+				t.Fatalf("private pages left after terminal ACK: %d %v", remaining, err)
+			}
 			for range targets {
 				dispatch(1)
 				dispatch(0)

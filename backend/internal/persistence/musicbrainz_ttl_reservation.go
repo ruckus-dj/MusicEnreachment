@@ -253,12 +253,8 @@ func (repository *ProviderCacheRepository) tryReserveMusicBrainzCard(ctx context
 				return ErrMusicBrainzTTLCooling
 			}
 		}
-		var generation, fetchOrder int64
-		if err := tx.NewRaw(`INSERT INTO provider_response_cache (provider_source_id,provider_id,cache_key,generation,fetch_order)
-			VALUES (?,?,?,1,nextval('provider_fetch_order_seq'))
-			ON CONFLICT (provider_source_id,cache_key) DO UPDATE SET generation=provider_response_cache.generation+1,
-			fetch_order=nextval('provider_fetch_order_seq') WHERE provider_response_cache.provider_id=EXCLUDED.provider_id
-			RETURNING generation,fetch_order`, sourceID, source.ProviderID, cacheKey).Scan(ctx, &generation, &fetchOrder); err != nil {
+		generation, fetchOrder, err := reserveRefreshCounters(ctx, tx, sourceID, source.ProviderID, identity, cacheKey)
+		if err != nil {
 			return fmt.Errorf("reserve MusicBrainz card: reserve generation: %w", err)
 		}
 		// Take the cache row before advancing revisions, like response acceptance.

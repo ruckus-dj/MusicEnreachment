@@ -42,7 +42,7 @@ func (service *ProviderFetchService) ExecuteCatalogEntity(ctx context.Context, a
 	}
 	key := args.EntityKind + "-lookup:" + args.MBID
 	_, err = fetchProviderResponsePinnedAcceptedMissingOnly(service, ctx, config, source, key,
-		func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+		func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 			current, err := service.registry.GetMusicBrainzConfig(ctx)
 			if err != nil {
 				return musicbrainz.LookupResult{}, persistence.ProviderGraph{}, nil, "", err
@@ -77,6 +77,9 @@ func (service *ProviderFetchService) ExecuteCatalogEntity(ctx context.Context, a
 }
 
 func (service *ProviderFetchService) catalogEntityFenceError(ctx context.Context, args persistence.MusicBrainzCatalogEntityArgs, cause error) error {
+	if stop := musicBrainzDeliveryInterruption(ctx, cause); stop != nil {
+		return stop
+	}
 	if errors.Is(cause, ErrCatalogEntityStale) {
 		return cause
 	}

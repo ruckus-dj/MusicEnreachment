@@ -236,6 +236,23 @@ func (probe RecordingProbe) accept(ctx context.Context, tx bun.Tx, ticket Provid
 	if current != probe {
 		return errMatchingClaimLost
 	}
+	if t := deliveryTickets(ctx); t != nil && t.probeReleases != nil {
+		if !t.replay || t.release == "" {
+			return errMatchingClaimLost
+		}
+		var revision int64
+		err := tx.NewRaw(`SELECT content_revision FROM provider_source_entity
+			WHERE provider_source_id=? AND entity_kind='release' AND provider_key=?
+			AND content_revision=? AND `+directReleaseTracksSQL+`
+			AND fields->'normalized_tracks' @> jsonb_build_array(jsonb_build_object('recording_provider_key',?::text))
+			FOR SHARE`, ticket.ProviderSourceID, t.release, t.Revision, mbid).Scan(ctx, &revision)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrMatchingCanonicalDependenciesStale
+		}
+		if err != nil {
+			return err
+		}
+	}
 	if probe.manual {
 		return writeCurrentMatchingRow(ctx, tx, "accept manual recording probe",
 			`UPDATE river_job SET metadata=jsonb_set(metadata,'{recording_probe_accepted}','true') WHERE id=?`, stamp.JobID)

@@ -43,7 +43,7 @@ func TestArtistCardWaiterReusesConcurrentLookupPostgreSQL(t *testing.T) {
 	lookupDone, cardDone := make(chan error, 1), make(chan error, 1)
 	go func() {
 		_, err := fetchProviderResponsePinned(fetch, ctx, config, source, "artist-lookup:"+artist,
-			func(provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
+			func(ctx context.Context, provider *musicbrainz.Provider) (musicbrainz.LookupResult, persistence.ProviderGraph, []byte, string, error) {
 				result, err := provider.LookupArtist(ctx, artist)
 				if err != nil {
 					return result, persistence.ProviderGraph{}, nil, "", err
@@ -110,7 +110,7 @@ func expireReleaseCard(t *testing.T, db *bun.DB, id string) {
 func TestColdMusicBrainzLookupPausesAfterOutagePostgreSQL(t *testing.T) {
 	t.Parallel()
 	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	var calls atomic.Int32
 	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, _ *http.Request) {
@@ -118,10 +118,32 @@ func TestColdMusicBrainzLookupPausesAfterOutagePostgreSQL(t *testing.T) {
 		w.Header().Set("Retry-After", "0")
 		http.Error(w, "temporary", http.StatusServiceUnavailable)
 	})
-	fetch := newMusicBrainzService(t, db, transport)
-	// A cold cache miss reads the last accepted response from PostgreSQL on failure.
-	if _, err := fetch.LookupRelease(ctx, id); !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) {
-		t.Fatalf("first cold lookup: %v", err)
+	fetch, config, source := newMusicBrainzFetch(t, db, transport)
+	client, err := river.NewClient(riverdatabasesql.New(db.DB), &river.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := persistence.MusicBrainzCatalogEntityArgs{SourceID: source.ID, ConfigurationIdentity: config.Identity, EntityKind: "release", MBID: id}
+	inserted, err := client.Insert(ctx, args, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A cold miss and its rescue during the local pause must both preserve
+	// the original 503 for JobCancel, with a single durable reservation.
+	for attempt := 1; attempt <= 2; attempt++ {
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=?,attempted_at=clock_timestamp() WHERE id=?`, attempt, inserted.Job.ID); err != nil {
+			t.Fatal(err)
+		}
+		row, err := client.JobGet(ctx, inserted.Job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		delivery := musicbrainz.WithDelivery(ctx, persistence.NewMusicBrainzDelivery(db, client, row, &args), musicbrainz.DeliveryOptions{Scope: row.Kind})
+		_, err = fetch.LookupRelease(delivery, id)
+		_, status, _ := musicbrainz.FailureDiagnostic(err)
+		if !errors.Is(err, musicbrainz.ErrTemporarilyUnavailable) || !musicbrainz.TerminalRequestFailure(err) || status != http.StatusServiceUnavailable {
+			t.Fatalf("cold lookup attempt %d: %v", attempt, err)
+		}
 	}
 	first := calls.Load()
 	if first != 1 {

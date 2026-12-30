@@ -12,6 +12,8 @@ import (
 	"github.com/riverqueue/river/rivermigrate"
 	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/uptrace/bun"
+	"github.com/uptrace/bun/dialect/pgdialect"
 )
 
 // BootstrapArgs keeps River startable before application jobs are introduced.
@@ -80,12 +82,14 @@ func PrepareWithWorkerLimits(
 		return nil, nil, err
 	}
 	driver := &queueCapacityDriver{Driver: sqlDriver, limits: limits}
-	client, err := river.NewClient[*sql.Tx](driver, &river.Config{
+	var client *river.Client[*sql.Tx]
+	client, err = river.NewClient[*sql.Tx](driver, &river.Config{
 		Workers: workers,
 		Queues:  queues,
 		Middleware: []rivertype.Middleware{
 			requireConfiguredQueue(queues),
 			diagnoseDelivery(slog.Default(), persistence.NewOperationDiagnosticStore(database)),
+			musicBrainzDeliveryMiddleware(bun.NewDB(database, pgdialect.New()), func() persistence.RiverInserter { return client }),
 		},
 		PeriodicJobs: periodicJobs,
 		// A failed operation may own a River job that River considers completed.

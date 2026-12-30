@@ -4,6 +4,7 @@ package jobs
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -25,31 +26,6 @@ import (
 
 const artistSearchFakeDeadline = 15 * time.Millisecond
 
-// Intervene at the actual charge, after the provider's admission checks.
-type competingArtistCharge struct {
-	db    *bun.DB
-	id    uuid.UUID
-	fired bool
-	err   error
-}
-
-func (h *competingArtistCharge) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
-	q := strings.Join(strings.Fields(event.Query), " ")
-	if !h.fired && strings.Contains(q, "UPDATE operation SET mandatory_artist_search_attempts=") {
-		h.fired = true
-		writer, cancel := context.WithTimeout(ctx, 2*time.Second)
-		defer cancel()
-		var count int
-		h.err = h.db.NewRaw(`UPDATE operation SET mandatory_artist_search_attempts=1,
-			mandatory_artist_search_last_charged_epoch=provider_execution_epoch
-			WHERE id=? AND mandatory_artist_search_attempts=0 AND state='running'
-			RETURNING mandatory_artist_search_attempts`, h.id).Scan(writer, &count)
-	}
-	return ctx
-}
-
-func (*competingArtistCharge) AfterQuery(context.Context, *bun.QueryEvent) {}
-
 func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 	t.Parallel()
 	sharedDB, sharedRegistry, sharedClient := newProviderRetryStore(t, false)
@@ -62,6 +38,7 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		changeTarget        bool
 		changeBeforeReserve bool
 		competingCharge     bool
+		replay              bool
 	}{
 		{name: "server error is terminal", statuses: []int{http.StatusServiceUnavailable}},
 		{name: "rate limit with retry after is terminal", statuses: []int{http.StatusTooManyRequests}},
@@ -78,9 +55,10 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 		{name: "target changed before terminal failure", statuses: []int{http.StatusUnauthorized}, changeTarget: true},
 		{name: "target changed before deferral", statuses: []int{0}, changeTarget: true},
 		{name: "accepted empty", statuses: []int{http.StatusOK}},
+		{name: "rescue after successful dispatch", statuses: []int{http.StatusOK}, replay: true},
 		{name: "public cooldown before first dispatch", statuses: []int{http.StatusOK}, publicCool: true},
 		{name: "transient journal failure", statuses: []int{0, http.StatusOK}, deferFailures: 1},
-		{name: "uncertain journal waits for claim expiry", statuses: []int{0, http.StatusOK}, deferFailures: 2},
+		{name: "unconfirmed handoff never repeats HTTP", statuses: []int{0}, deferFailures: 7},
 		{name: "reservation rollback retries before one dispatch", statuses: []int{http.StatusOK}, reservationFailures: 1},
 		{name: "exhausted reservation retries never dispatch", statuses: []int{http.StatusOK}, reservationFailures: 7},
 		{name: "another charge won the same execution", competingCharge: true},
@@ -89,8 +67,8 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
 			db, registry, client := sharedDB, sharedRegistry, sharedClient
-			public := tt.publicCool || tt.changeBeforeReserve
-			if public || tt.deferFailures > 0 || tt.reservationFailures > 0 || tt.competingCharge || (len(tt.statuses) == 0 && !tt.changeTarget) {
+			public := tt.publicCool || tt.changeBeforeReserve || tt.competingCharge
+			if public || tt.replay || tt.deferFailures > 0 || tt.reservationFailures > 0 || (len(tt.statuses) == 0 && !tt.changeTarget) {
 				db, registry, client = newProviderRetryStore(t, public)
 			}
 			repository := persistence.NewSetupManagerRepository(db)
@@ -104,7 +82,14 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				}
 			}
 			const seedMBID = "6a097417-63d6-4bdb-b52c-0f559c53c6b8"
+			const original = `{"count":1,"offset":0,"created":"2026-01-02T00:00:00Z","artists":[{"id":"` + seedMBID + `","name":"Older"}]}`
+			var independent int
 			transport := lookupRetryTransport(func(req *http.Request) (*http.Response, error) {
+				if tt.replay && req.URL.Query().Get("query") == "artist:Newer" {
+					independent++
+					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+						Body: io.NopCloser(strings.NewReader(strings.Replace(original, "Older", "Newer", 1)))}, nil
+				}
 				if tt.publicCool && req.URL.Path == "/ws/2/artist/"+seedMBID {
 					return &http.Response{StatusCode: http.StatusTooManyRequests,
 						Header: http.Header{"Retry-After": {"90"}}, Body: io.NopCloser(strings.NewReader(`{}`))}, nil
@@ -142,18 +127,30 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				payload := `{"error":"untrusted upstream diagnostic"}`
 				if status == http.StatusOK {
 					payload = `{"count":0,"offset":0,"created":"2026-01-02T00:00:00Z","artists":[]}`
+					if tt.replay {
+						payload = original
+					}
 				}
 				return &http.Response{StatusCode: status, Header: headers, Body: io.NopCloser(strings.NewReader(payload))}, nil
 			})
 			cache := persistence.NewProviderCacheRepository(db)
-			charge := &competingArtistCharge{db: db}
-			if tt.competingCharge {
-				cache = persistence.NewProviderCacheRepository(db.WithQueryHook(charge))
-			}
 			gateNow := time.Now()
 			gate := musicbrainz.NewPublicRateGateWithWaiter(nil, func() time.Time { return gateNow })
-			if tt.changeBeforeReserve {
-				gate = musicbrainz.NewPublicRateGateWithWaiter(artistSearchGateWaiter(func() { changeGroupTarget() }), func() time.Time { return gateNow })
+			var charged bool
+			if tt.changeBeforeReserve || tt.competingCharge {
+				gate = musicbrainz.NewPublicRateGateWithWaiter(artistSearchGateWaiter(func() {
+					if tt.changeBeforeReserve {
+						changeGroupTarget()
+						return
+					}
+					// Win the charge after admission, before the executor locks the operation.
+					if err := db.NewRaw(`UPDATE operation SET mandatory_artist_search_attempts=1,
+						mandatory_artist_search_last_charged_epoch=provider_execution_epoch
+						WHERE id=? AND mandatory_artist_search_attempts=0 AND state='running'
+						RETURNING true`, operationID).Scan(ctx, &charged); err != nil {
+						t.Fatal(err)
+					}
+				}), func() time.Time { return gateNow })
 			}
 			factory := service.NewProviderFactory(registry, gate, nil, &http.Client{Transport: transport}, nil)
 			if tt.publicCool {
@@ -182,16 +179,59 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				failArtistSearchJournalWrites(t, ctx, db, tt.reservationFailures, true)
 			}
 			worker := NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(repository, client))
+			if tt.replay {
+				// Fail the receipt transaction after Complete. An independent
+				// observation must retain precedence over the rescued response.
+				if _, err := db.ExecContext(ctx, `ALTER TABLE matching_provider_dependency ADD CONSTRAINT reject_receipt
+					CHECK (accepted_artist_response IS NULL) NOT VALID`); err != nil {
+					t.Fatal(err)
+				}
+				job := &river.Job[service.ProviderFetchOperationArgs]{
+					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, MaxAttempts: 3},
+					Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
+				}
+				if err := runProviderDelivery(t, ctx, db, client, worker, job); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) || requests != 1 {
+					t.Fatalf("receipt rollback: requests=%d error=%v", requests, err)
+				}
+				if _, err := db.ExecContext(ctx, `ALTER TABLE matching_provider_dependency DROP CONSTRAINT reject_receipt;
+					UPDATE operation SET provider_delivery_claimed_at=clock_timestamp()-interval '6 minutes' WHERE id=?`, op.ID); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fetch.SearchArtists(ctx, "artist:Newer", 0, 1); err != nil {
+					t.Fatal(err)
+				}
+				rescue := deliverydiagnostic.WithExecutionStamp(ctx, deliverydiagnostic.ExecutionStamp{
+					JobID: job.ID, Attempt: 2, AttemptedAt: time.Now().UTC().Truncate(time.Microsecond),
+				})
+				if err := runProviderDelivery(t, rescue, db, client, worker, job); err != nil {
+					t.Fatal(err)
+				}
+				var preserved bool
+				if err := db.NewRaw(`SELECT o.state='succeeded' AND o.mandatory_artist_search_attempts=1
+					AND o.mandatory_artist_search_last_charged_epoch<o.provider_execution_epoch
+					AND o.provider_result_epoch=o.provider_execution_epoch
+					AND o.provider_result_order=(d.authority->>'DiscoveryOrder')::bigint
+					AND e.fetch_order>o.provider_result_order AND e.name='Newer'
+					FROM operation o JOIN provider_musicbrainz_delivery d ON d.job_id=o.river_job_id
+					JOIN provider_source_entity e ON e.provider_source_id=o.provider_source_id
+					WHERE o.id=? AND d.state='complete' AND e.entity_kind='artist' AND e.provider_key=?`,
+					op.ID, seedMBID).Scan(ctx, &preserved); err != nil || !preserved || requests != 1 || independent != 1 {
+					t.Fatalf("replayed discovery: preserved=%v requests=%d independent=%d error=%v", preserved, requests, independent, err)
+				}
+				receipt, err := repository.GetMatchingArtistResponse(ctx, runID, op.ID)
+				if err != nil || receipt == nil || !strings.Contains(string(receipt.Payload), "Older") {
+					t.Fatalf("missing original mandatory receipt: %v", err)
+				}
+				return
+			}
 			if tt.competingCharge {
-				charge.id = op.ID
 				job := &river.Job[service.ProviderFetchOperationArgs]{
 					JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: 1},
 					Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
 				}
-				err := worker.Work(ctx, job)
-				var snooze *river.JobSnoozeError
-				if !charge.fired || charge.err != nil || !errors.As(err, &snooze) || requests != 0 {
-					t.Fatalf("charge fired=%v writer=%v worker=%v HTTP=%d", charge.fired, charge.err, err, requests)
+				err := runProviderDelivery(t, ctx, db, client, worker, job)
+				if !charged || !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) || requests != 0 {
+					t.Fatalf("charge fired=%v worker=%v HTTP=%d", charged, err, requests)
 				}
 				var pending bool
 				if err := db.NewRaw(`SELECT o.state='running' AND o.mandatory_artist_search_attempts=1
@@ -215,11 +255,11 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 				}
 			}
 			if len(tt.statuses) == 0 || tt.changeTarget {
-				verifyStaleMandatoryArtistSearch(t, ctx, db, repository, worker, runID, op, len(tt.statuses), tt.changeBeforeReserve, func() int { return requests })
+				verifyStaleMandatoryArtistSearch(t, ctx, db, client, repository, worker, runID, op, len(tt.statuses), tt.changeBeforeReserve, func() int { return requests })
 				return
 			}
 			foreignID := insertForeignArtistSearchEdge(t, ctx, db, runID, op.ID, *op.ProviderCacheKey)
-			verifyMandatoryArtistSearchRetries(t, ctx, db, repository, worker, runID, op, tt.statuses, func() int { return requests }, advanceGate, tt.deferFailures, tt.reservationFailures)
+			verifyMandatoryArtistSearchRetries(t, ctx, db, client, repository, worker, runID, op, tt.statuses, func() int { return requests }, advanceGate, tt.deferFailures, tt.reservationFailures)
 			var pending bool
 			var wakes int
 			if err := db.NewRaw(`SELECT terminal_outcome IS NULL AND accepted_artist_response IS NULL,
@@ -254,7 +294,7 @@ func insertForeignArtistSearchEdge(t *testing.T, ctx context.Context, db *bun.DB
 	return id
 }
 
-func verifyStaleMandatoryArtistSearch(t *testing.T, ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, worker *ProviderFetchWorker, runID uuid.UUID, op *persistence.Operation, wantRequests int, claimedBeforeStale bool, requests func() int) {
+func verifyStaleMandatoryArtistSearch(t *testing.T, ctx context.Context, db *bun.DB, client *river.Client[*sql.Tx], repository *persistence.SetupManagerRepository, worker *ProviderFetchWorker, runID uuid.UUID, op *persistence.Operation, wantRequests int, claimedBeforeStale bool, requests func() int) {
 	t.Helper()
 	before, err := repository.GetOperation(ctx, op.ID)
 	if err != nil {
@@ -264,7 +304,7 @@ func verifyStaleMandatoryArtistSearch(t *testing.T, ctx context.Context, db *bun
 		JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: 1},
 		Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
 	}
-	err = worker.Work(ctx, job)
+	err = runProviderDelivery(t, ctx, db, client, worker, job)
 	var cancel *river.JobCancelError
 	facts, _ := safeDeliveryError(ctx, err)
 	if !errors.As(err, &cancel) || facts.HTTPStatus != 0 || facts.Reason != "cancelled" {
@@ -387,10 +427,9 @@ func failArtistSearchJournalWrites(t *testing.T, ctx context.Context, db *bun.DB
 	}
 }
 
-func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *bun.DB, repository *persistence.SetupManagerRepository, worker *ProviderFetchWorker, runID uuid.UUID, op *persistence.Operation, statuses []int, requests func() int, advanceGate func(), deferFailures, reservationFailures int) {
+func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *bun.DB, client *river.Client[*sql.Tx], repository *persistence.SetupManagerRepository, worker *ProviderFetchWorker, runID uuid.UUID, op *persistence.Operation, statuses []int, requests func() int, advanceGate func(), deferFailures, reservationFailures int) {
 	t.Helper()
 	job := &river.Job[service.ProviderFetchOperationArgs]{
-		// The River attempt and ID remain unchanged when River snoozes the job.
 		JobRow: &rivertype.JobRow{ID: *op.RiverJobID, Attempt: 1, MaxAttempts: 1},
 		Args:   service.ProviderFetchOperationArgs{OperationID: op.ID},
 	}
@@ -424,7 +463,7 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		}
 		wantClaim := len(claimHeld) == 1 && claimHeld[0]
 		if wantOutcome == "" && (current.State != "running" || current.SafeError != nil || (current.ProviderDeliveryClaimedAt != nil) != wantClaim) {
-			t.Fatalf("unexpected operation state after snooze (want claim held=%t): %+v", wantClaim, current)
+			t.Fatalf("unexpected operation state after handoff (want claim held=%t): %+v", wantClaim, current)
 		}
 		if wantOutcome != "" && current.State != wantOutcome {
 			t.Fatalf("terminal operation state=%s; want %s", current.State, wantOutcome)
@@ -433,45 +472,38 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 			t.Fatalf("unsanitized provider diagnostic: %s", *current.SafeError)
 		}
 	}
-	assertSnooze := func(err error, status int, wantReason string) {
+	assertHandoff := func(err error, wantReason string) {
 		t.Helper()
-		var snooze *river.JobSnoozeError
-		if !errors.As(err, &snooze) || snooze.Duration <= 0 {
-			t.Fatalf("worker error = %v; want positive River snooze", err)
+		if !errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+			t.Fatalf("worker error = %v; want committed handoff", err)
 		}
-		facts, safeErr := safeDeliveryError(ctx, err)
-		if facts.Reason != wantReason || facts.HTTPStatus != status || !errors.As(safeErr, &snooze) {
-			t.Fatalf("River retry diagnostic=%+v, %v; want %q/%d with snooze", facts, safeErr, wantReason, status)
+		var next int64
+		var reason string
+		if err := db.NewRaw(`SELECT d.job_id,d.reason FROM provider_musicbrainz_delivery d
+			JOIN river_job j ON (j.metadata->>'mb_successor')::bigint=d.job_id
+			WHERE j.id=? AND d.state='pending' AND d.status=0`, job.ID).Scan(ctx, &next, &reason); err != nil ||
+			next == job.ID || reason != wantReason {
+			t.Fatalf("successor=%d reason=%q want %q err=%v", next, reason, wantReason, err)
 		}
-		switch wantReason {
-		case "http_deadline":
-			if facts.DurationMS == nil || *facts.DurationMS < int(artistSearchFakeDeadline.Milliseconds()) ||
-				*facts.DurationMS >= int(musicbrainz.RequestTimeout.Milliseconds()) ||
-				facts.DurationBasis != deliverydiagnostic.DurationBasisHTTPExchange {
-				t.Fatalf("River timeout diagnostic did not retain the measured exchange: %+v", facts)
-			}
-		case "provider_cooldown", "database_error":
-			if facts.DurationMS != nil || facts.DurationBasis != "" {
-				t.Fatalf("unrelated deferral retained an exchange duration: %+v", facts)
-			}
+		if err := worker.Work(ctx, job); err != nil {
+			t.Fatalf("lost ACK on superseded job: %v", err)
 		}
+		job.ID = next
 	}
-
 	makeRetryDue := func() {
 		t.Helper()
+		makeProviderDeliveryDue(t, ctx, db, job.ID)
 		if _, err := db.ExecContext(ctx, `UPDATE operation SET mandatory_artist_search_retry_at=clock_timestamp()-interval '1 second' WHERE id=?`, op.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
 	recoverUncertainClaim := func(err error, attempts int) {
 		t.Helper()
-		assertSnooze(err, 0, "database_error")
-		var snooze *river.JobSnoozeError
-		if !errors.As(err, &snooze) || snooze.Duration < 5*time.Minute {
-			t.Fatalf("journal recovery should wait for the lease: %v", err)
+		if !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+			t.Fatalf("journal recovery lost its cause: %v", err)
 		}
 		assertState(attempts, "", 0, true)
-		if err := worker.Work(ctx, job); err == nil {
+		if err := runProviderDelivery(t, ctx, db, client, worker, job); err == nil {
 			t.Fatal("live claim redelivery was erroneously acknowledged")
 		}
 		assertState(attempts, "", 0, true)
@@ -480,19 +512,21 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		}
 	}
 	if advanceGate != nil {
-		assertSnooze(worker.Work(ctx, job), 0, "provider_cooldown")
+		assertHandoff(runProviderDelivery(t, ctx, db, client, worker, job), "cooldown")
 		assertState(0, "", 0)
 		_, retryAt := readBudget()
 		if retryAt == nil || time.Until(*retryAt) < time.Minute {
 			t.Fatalf("server-directed cooldown deadline = %v; want remaining cooldown", retryAt)
 		}
-		assertSnooze(worker.Work(ctx, job), 0, "provider_cooldown")
+		if err := runProviderDelivery(t, ctx, db, client, worker, job); !errors.Is(err, persistence.ErrMandatoryArtistSearchTooEarly) {
+			t.Fatalf("early delivery returned %v", err)
+		}
 		assertState(0, "", 0)
 		advanceGate()
 		makeRetryDue()
 	}
 	if reservationFailures == 7 {
-		recoverUncertainClaim(worker.Work(ctx, job), 0)
+		recoverUncertainClaim(runProviderDelivery(t, ctx, db, client, worker, job), 0)
 	}
 	for i, status := range statuses {
 		before := time.Now()
@@ -510,7 +544,7 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 			}
 			workCtx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
 		}
-		err := worker.Work(workCtx, job)
+		err := runProviderDelivery(t, workCtx, db, client, worker, job)
 		if i == 0 && reservationFailures > 0 {
 			var writes int
 			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != reservationFailures+1 {
@@ -519,12 +553,15 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		}
 		if i == 0 && deferFailures > 0 {
 			var writes int
-			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != 2 {
-				t.Fatalf("expected exactly two journal attempts; got %d: %v", writes, err)
+			if err := db.NewRaw(`SELECT last_value FROM test_artist_journal_writes`).Scan(ctx, &writes); err != nil || writes != min(deferFailures+1, 7) {
+				t.Fatalf("unexpected journal attempts: %d: %v", writes, err)
 			}
-			if deferFailures == 2 {
+			if deferFailures == 7 {
 				recoverUncertainClaim(err, 1)
-				continue
+				if err := runProviderDelivery(t, ctx, db, client, worker, job); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) || requests() != 1 {
+					t.Fatalf("unresolved reservation allowed another dispatch: %v", err)
+				}
+				return
 			}
 		}
 		if i == len(statuses)-1 {
@@ -569,15 +606,11 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 			return
 		}
 
-		reason := "http_status"
-		diagnosticStatus := status
-		switch status {
-		case 0:
-			reason, diagnosticStatus = "network_error", 0
-		case -1:
-			reason, diagnosticStatus = "http_deadline", 0
+		reason := "network_failure"
+		if status == -1 {
+			reason = "http_deadline"
 		}
-		assertSnooze(err, diagnosticStatus, reason)
+		assertHandoff(err, reason)
 		assertState(i+1, "", 0)
 		_, retryAt := readBudget()
 		minimum, jitterCap := 5*time.Second, 500*time.Millisecond
@@ -589,7 +622,9 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 			retryAt.After(time.Now().Add(minimum+jitterCap+time.Millisecond)) {
 			t.Fatalf("retry %d at %v; want %s plus up to %s jitter", i+1, retryAt, minimum, jitterCap)
 		}
-		assertSnooze(worker.Work(ctx, job), 0, "provider_cooldown")
+		if err := runProviderDelivery(t, ctx, db, client, worker, job); !errors.Is(err, persistence.ErrMandatoryArtistSearchTooEarly) {
+			t.Fatalf("early delivery returned %v", err)
+		}
 		assertState(i+1, "", 0)
 		if _, unchanged := readBudget(); unchanged == nil || !unchanged.Equal(*retryAt) {
 			t.Fatalf("early redelivery moved persisted retry deadline: %v -> %v", retryAt, unchanged)
