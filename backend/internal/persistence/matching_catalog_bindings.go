@@ -185,7 +185,12 @@ func (edition secondaryEdition) bind(ctx context.Context, tx bun.Tx, receipt cat
 		return err
 	}
 	album.Snapshot = edition.snapshot
-	result, err := score(ctx, args.Code, album)
+	attempt, ok := ctx.Value(secondaryAttemptKey{}).(*editionAttempt)
+	if !ok || attempt.outer == nil || attempt.outer.group != edition.decision.GroupID ||
+		attempt.outer.winner != receipt.ProviderReleaseID || attempt.outer.generation != receipt.Generation {
+		return ErrSecondaryCatalogBusy
+	}
+	result, err := attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, score)
 	if err != nil {
 		return err
 	}
@@ -363,8 +368,10 @@ func (repository *SetupManagerRepository) linkMusicBrainz(ctx context.Context, t
 }
 
 func (edition secondaryEdition) link(ctx context.Context, tx bun.Tx, receipt catalogApplyReceipt, score PublishedChangeScorer) error {
-	err := tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return edition.bind(ctx, tx, receipt, score)
+	// Bun supplies the parent transaction's lifetime to the callback.
+	// Keep the caller's admission, cancellation and deadline on the savepoint.
+	err := tx.RunInTx(ctx, nil, func(_ context.Context, nested bun.Tx) error {
+		return edition.bind(ctx, nested, receipt, score)
 	})
 	if secondaryBusy(err) {
 		return ErrSecondaryCatalogBusy

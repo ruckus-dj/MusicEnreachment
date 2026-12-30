@@ -252,9 +252,7 @@ func (repository *SourceInventoryRepository) settleNormalizedSourceAnalysisOpera
 			diagnostic.facts = delivery.Failure
 			switch stage {
 			case "source_changed":
-				if diagnostic.facts.Reason != "inputs_changed" || diagnostic.facts.Role != deliverydiagnostic.RoleSourceFile {
-					diagnostic.facts = sourceAnalysisChangedDiagnostic()
-				}
+				diagnostic.facts = sourceAnalysisChangedDiagnostic(diagnostic.facts)
 			case "incomplete":
 				diagnostic.facts = deliverydiagnostic.Facts{
 					Action: deliverydiagnostic.ActionPersistResult,
@@ -307,13 +305,18 @@ func (diagnostic sourceAnalysisTerminalDiagnostic) report(ctx context.Context) {
 	}
 }
 
-func sourceAnalysisChangedDiagnostic() deliverydiagnostic.Facts {
-	return deliverydiagnostic.Facts{
-		Reason:         "inputs_changed",
+func sourceAnalysisChangedDiagnostic(facts deliverydiagnostic.Facts) deliverydiagnostic.Facts {
+	// Invalidation alone does not establish a version mismatch.
+	if facts.Reason != "" && facts.Reason != "reason_unknown" {
+		return facts
+	}
+	facts.FillMissing(deliverydiagnostic.Facts{
+		Reason:         "reason_unknown",
 		Action:         deliverydiagnostic.ActionAnalyzeSource,
 		Stage:          deliverydiagnostic.StageAnalyzingSource,
 		Role:           deliverydiagnostic.RoleSourceFile,
 		RetryCondition: deliverydiagnostic.RetryInputsRefreshed,
 		NextStep:       deliverydiagnostic.NextCheckInputs,
-	}
+	})
+	return facts
 }

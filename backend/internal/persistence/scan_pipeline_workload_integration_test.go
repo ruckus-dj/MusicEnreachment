@@ -103,6 +103,28 @@ func TestScanPipelineAttemptSnapshotMixedMatchingWorkload(t *testing.T) {
 		}
 	}
 	assertWorkload(ScanPipelineWorkload{Active: 1, Ready: 1, WaitingDependency: 1, Delayed: 1, Blocked: 1, Failed: 1})
+	// A lost delivery without a resumable request is not a Local wait.
+	apply, group := uuid.New(), uuid.New()
+	exec(`INSERT INTO operation(id,kind,state,stage,input_snapshot) VALUES(?,'matching_apply_v1','running','waiting_local','{}')`, apply)
+	rows, _, _, err := NewSetupManagerRepository(db).ListCurrentOperationsWithIssueCount(ctx, CurrentOperationsFilter{Kind: "matching", Status: "attention"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, row := range rows {
+		if row.ID == apply {
+			found = row.DisplayState == "unconfirmed"
+		}
+	}
+	if !found {
+		t.Fatal("missing Apply request must remain unconfirmed")
+	}
+	exec(`INSERT INTO matching_apply_request(group_id,parent_run_id,evaluation_revision,apply_operation_id,schema_version)
+		VALUES(?,?,'current',?,3)`, group, waiting, apply)
+	assertWorkload(ScanPipelineWorkload{Active: 1, Ready: 1, WaitingDependency: 2, Delayed: 1, Blocked: 1, Failed: 1})
+	exec(`INSERT INTO matching_apply_receipt(apply_operation_id,group_id,outcome) VALUES(?,?,'stale')`, apply, group)
+	assertWorkload(ScanPipelineWorkload{Active: 1, Ready: 1, WaitingDependency: 1, Delayed: 1, Blocked: 2, Failed: 1})
+	exec(`UPDATE operation SET state='succeeded', stage='stale', finished_at=now() WHERE id=?`, apply)
 	checkRetry := func(jobID int64, operationID uuid.UUID, kind string) {
 		t.Helper()
 		snapshot, err := inventory.ReadScanPipelineAttemptSnapshot(ctx, scan.ScanID, 1)

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 )
@@ -103,6 +104,7 @@ func (pool *IncomingGroupingPool) RefreshIfNeeded(ctx context.Context) error {
 	case <-pool.stopped:
 		return context.Canceled
 	case <-pass.done:
+		deliverydiagnostic.ReportGroupingChange(ctx, pass.err)
 		return pass.err
 	}
 }

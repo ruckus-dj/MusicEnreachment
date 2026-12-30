@@ -48,7 +48,8 @@ func newLiveProbe(ctx context.Context, registry *settings.Registry, cache *persi
 	if err != nil || config.Identity == "" || config.VerifiedAt == nil {
 		return nil, errors.New("no verified MusicBrainz configuration")
 	}
-	factory := service.NewProviderFactory(registry, nil, new(musicbrainz.SelfHostedRateGate), nil, nil)
+	client := musicbrainz.NewCatalogHTTPClientWithCooldown(musicbrainz.NewPublicRateGate(), nil, nil, cache)
+	factory := service.NewProviderFactory(registry, nil, new(musicbrainz.SelfHostedRateGate), client, nil)
 	provider, err := factory.MusicBrainzForConfig(ctx, config)
 	if err != nil {
 		return nil, err

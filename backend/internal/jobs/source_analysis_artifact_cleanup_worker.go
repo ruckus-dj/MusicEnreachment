@@ -59,6 +59,7 @@ func (worker *SourceAnalysisArtifactCleanupWorker) Work(ctx context.Context, job
 		case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged) && missingVersion:
 			facts.Reason = deliverydiagnostic.ReasonFileVersionUnavailable
 		case errors.Is(err, sourcefs.ErrRegisteredArtifactChanged):
+			deliverydiagnostic.ReportInputDifference(ctx, "artifact_version", true, true, true)
 			facts.Reason = "inputs_changed"
 			facts.NextStep = deliverydiagnostic.NextCheckInputs
 		}

@@ -296,7 +296,7 @@ func recoverInterruptedNormalizedSourceAnalysis(
 		if strictFence {
 			diagnostic.facts = delivery.Failure
 			if invalidated {
-				diagnostic.facts = sourceAnalysisChangedDiagnostic()
+				diagnostic.facts = sourceAnalysisChangedDiagnostic(diagnostic.facts)
 			}
 			if err := diagnostic.write(ctx, tx.Tx, operationID, delivery); err != nil {
 				return err

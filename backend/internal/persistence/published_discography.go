@@ -223,6 +223,7 @@ func (repository *ProviderCacheRepository) reviewArtistAlbum(ctx context.Context
 				return rememberArtist(ctx, tx, source, id, delta.ListMBID)
 			}
 			occupied = result.Target
+			attempt.keepPairs = len(delta.Keys) != 0
 		}
 		if len(delta.Keys) == 0 {
 			return rememberArtist(ctx, tx, source, id, delta.ListMBID)
@@ -257,6 +258,7 @@ func rememberArtist(ctx context.Context, tx bun.Tx, source AutomaticFallbackProv
 		ON CONFLICT (release_id,code) DO UPDATE SET source_id=excluded.source_id,
 		configuration_identity=excluded.configuration_identity,
 		delivery_id=CASE WHEN s.edition_reserved THEN s.delivery_id END,
+		mb_river_job_id=NULL,
 		retry_after=CASE WHEN s.edition_reserved THEN s.retry_after END,
 		reviewed_artist_keys=CASE WHEN s.source_id=excluded.source_id AND s.configuration_identity=excluded.configuration_identity
 			THEN array_append(array_remove(s.reviewed_artist_keys,?::text),?::text)

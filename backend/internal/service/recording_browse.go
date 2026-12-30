@@ -239,6 +239,9 @@ func (service *ProviderFetchService) probeRecording(ctx context.Context, scope p
 		if ready {
 			return ErrMusicBrainzMetadataFresh
 		}
+		if musicbrainz.HasDelivery(ctx) {
+			return nil
+		}
 		var claimed bool
 		probe, claimed, err = service.cache.RecordingProbe(ctx, scope, manual, id)
 		if err != nil {
@@ -249,6 +252,9 @@ func (service *ProviderFetchService) probeRecording(ctx context.Context, scope p
 		}
 		return nil
 	})
+	if !recovering && musicbrainz.HasDelivery(ctx) {
+		wire = persistence.WithRecordingProbeReservation(wire, scope, manual, id, &probe)
+	}
 	result, err := provider.LookupRecording(wire, id)
 	if err != nil {
 		return err

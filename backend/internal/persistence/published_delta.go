@@ -210,6 +210,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 					return ErrIncomingMatchConflict
 				}
 				committed = after[0]
+				attempt.keepPairs = committed.CurrentKey == current.CurrentKey
 				if err := tx.NewRaw(`SELECT (`+matchingEditionWitnessSQL+`)::text FROM (VALUES (?::uuid)) d(release_id)`, releaseID).Scan(ctx, &album.editionInputs); err != nil {
 					return err
 				}
@@ -248,6 +249,7 @@ func (repository *SetupManagerRepository) ApplyPublishedEditions(ctx context.Con
 				return ErrIncomingMatchConflict
 			}
 			committed = after[0]
+			attempt.keepPairs = committed.CurrentKey == current.CurrentKey
 			return nil
 		})
 		if err != nil {

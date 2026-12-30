@@ -69,9 +69,8 @@ func durableLookupRetries(ctx context.Context) bool {
 	return durable || scheduled
 }
 
-// LookupCooldownError means the public gate deferred an exact lookup or
-// mandatory artist search before dispatch. A durable worker can schedule the
-// same attempt after Remaining.
+// LookupCooldownError means the server deferred admission before dispatch.
+// A durable request can be scheduled without consuming a network attempt.
 type LookupCooldownError struct{ Remaining time.Duration }
 
 func (*LookupCooldownError) Error() string { return "MusicBrainz is in a server-directed cooldown." }
@@ -108,12 +107,14 @@ type responseCollector struct {
 
 	mandatoryArtistSearch bool
 	retryAfter            time.Time
+	serverSHA256          [32]byte
 	networkCause          error
 }
 
 type preWireTransport struct {
 	base         http.RoundTripper
 	checkCatalog func(context.Context) error
+	checkServer  func(context.Context) error
 	wireContext  func() context.Context
 }
 
@@ -126,10 +127,13 @@ func (t preWireTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// Do not reserve a request-specific attempt for a disabled catalog.
 	requestCheck, _ := ctx.Value(preWireCheckKey{}).(func(context.Context) error)
 	background, _ := ctx.Value(backgroundCheckKey{}).(func(context.Context) error)
-	checks := []func(context.Context) error{t.checkCatalog}
+	checks := []func(context.Context) error{t.checkCatalog, t.checkServer}
 	if background != nil || requestCheck != nil {
 		// A reservation can wait on locks while the catalog is disabled.
 		checks = append(checks, background, requestCheck, t.checkCatalog)
+	}
+	if t.checkServer != nil && (background != nil || requestCheck != nil) {
+		checks = append(checks, t.checkServer)
 	}
 	for _, check := range checks {
 		if check == nil {
@@ -524,6 +528,7 @@ func (g *PublicRateGate) observeRetryAfter(until, now time.Time) {
 }
 
 type governedTransport struct {
+	servers          *serverCooldowns
 	base             http.RoundTripper
 	gate             *PublicRateGate
 	selfHosted       *selfHostedGate
@@ -532,9 +537,28 @@ type governedTransport struct {
 	selfHostedPool   *providerpool.Pool
 }
 
+type backgroundDeliveryKey struct{}
+
+// WithBackgroundDelivery applies to every worker queue, including jobs that
+// may read the catalog cache but have no authority to dispatch a request.
+func WithBackgroundDelivery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundDeliveryKey{}, true)
+}
+
+var errMissingDelivery = errors.New("background MusicBrainz request requires a delivery journal")
+
 func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response, resultErr error) {
 	parent := req.Context()
 	collector, _ := parent.Value(requestCollectorKey{}).(*responseCollector)
+	if parent.Value(backgroundDeliveryKey{}) != nil && (collector == nil || collector.delivery == nil) {
+		closeRequestBody(req)
+		if collector != nil {
+			collector.mu.Lock()
+			collector.preWireError = errMissingDelivery
+			collector.mu.Unlock()
+		}
+		return nil, errMissingDelivery
+	}
 	probe, _ := parent.Value(probeExchangeKey{}).(*probeExchange)
 	exchange := &httpExchange{id: nextExchangeID.Add(1), started: time.Now()}
 	mandatory := collector != nil && collector.mandatoryArtistSearch
@@ -586,6 +610,28 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		}
 		exchange.log(admissionCtx, resultErr)
 	}()
+	public := IsPublicHost(req.URL.Hostname())
+	var server [32]byte
+	var checkServer func(context.Context) error
+	if !public && t.servers != nil {
+		server = serverDigest(req.URL)
+		if collector != nil && collector.delivery != nil {
+			collector.delivery.request.ServerSHA256 = server
+			collector.delivery.request.servers = t.servers
+		}
+		checkServer = func(ctx context.Context) error { return t.servers.check(ctx, server, false) }
+		// Avoid entering a busy pool during cooldown. Recheck after the
+		// limiters and any slow reservations, before charging a dispatch.
+		if err := t.servers.check(admissionCtx, server, true); err != nil {
+			if collector != nil {
+				collector.mu.Lock()
+				collector.preWireError = err
+				collector.mu.Unlock()
+			}
+			closeRequestBody(req)
+			return nil, err
+		}
+	}
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
@@ -605,8 +651,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		base = isolated
 	}
 	base = provideractivity.ObserveTransportStages(exchangeTransport{base: base, exchange: exchange})
-	base = preWireTransport{base: base, wireContext: startWire, checkCatalog: t.checkCatalog}
-	public := IsPublicHost(req.URL.Hostname())
+	base = preWireTransport{base: base, wireContext: startWire, checkCatalog: t.checkCatalog, checkServer: checkServer}
 	requestTransport := base
 	if !public {
 		if t.selfHosted != nil || t.sharedSelfHosted != nil {
@@ -648,15 +693,14 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 		if response == nil {
 			return nil, roundTripErr
 		}
-		publicCooldown := public && t.gate != nil &&
-			(response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable)
+		serverCooldown := response.StatusCode == http.StatusTooManyRequests || response.StatusCode == http.StatusServiceUnavailable
 		scopedFailure := (mandatory || collector != nil && collector.delivery != nil) && (response.StatusCode < 200 || response.StatusCode >= 300)
-		if publicCooldown || scopedFailure {
+		if serverCooldown || scopedFailure {
 			now := time.Now()
 			if public && t.gate != nil {
 				now = t.gate.now()
 			}
-			until := parseRetryAfter(response.Header.Get("Retry-After"), now, !mandatory)
+			until := parseRetryAfter(response.Header.Get("Retry-After"), now, public && !mandatory)
 			if scopedFailure {
 				collector.mu.Lock()
 				collector.retryAfter = until
@@ -664,8 +708,27 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 			}
 			// Observe the server-directed cooldown before the dispatch permit is
 			// released so the next dispatch is admitted against it.
-			if publicCooldown {
-				t.gate.observeRetryAfter(until, now)
+			if serverCooldown {
+				if public && t.gate != nil {
+					t.gate.observeRetryAfter(until, now)
+				} else if !public && t.servers != nil && until.After(now) {
+					deadline := t.servers.remember(server, until)
+					if scopedFailure {
+						collector.mu.Lock()
+						collector.serverSHA256 = server
+						collector.mu.Unlock()
+					}
+					// The error body cannot affect classification. Release the
+					// pool permit before waiting for the durable write.
+					if roundTripErr == nil && response.Body != nil && (collector != nil || probe != nil) {
+						_ = response.Body.Close()
+						response.Body = http.NoBody
+					}
+					syncCall := collector == nil || collector.delivery == nil
+					if err := t.servers.persist(parent, server, deadline, syncCall); err != nil && syncCall {
+						return nil, err
+					}
+				}
 			}
 		}
 		if roundTripErr != nil {
@@ -704,7 +767,7 @@ func (t *governedTransport) RoundTrip(req *http.Request) (result *http.Response,
 			var cooldown *LookupCooldownError
 			if errors.As(err, &cooldown) {
 				collector.mu.Lock()
-				if mandatory {
+				if mandatory || !public {
 					collector.preWireError = err
 				} else {
 					collector.preWireError = cooldown
@@ -784,7 +847,7 @@ func (t selfHostedThrottleTransport) RoundTrip(req *http.Request) (*http.Respons
 // IsPublicHost reports whether host belongs to the public MusicBrainz service.
 // Self-hosted addresses must never consume the public request budget.
 func IsPublicHost(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	host = serverHost(host)
 	return host == "musicbrainz.org" || strings.HasSuffix(host, ".musicbrainz.org")
 }
 
@@ -873,8 +936,14 @@ func SelfHostedHTTPLimit(backgroundJobs int) int {
 
 // NewCatalogHTTPClient checks the live catalog policy after queue and rate admission.
 func NewCatalogHTTPClient(gate *PublicRateGate, pool *providerpool.Pool, check func(context.Context) error) *http.Client {
+	return NewCatalogHTTPClientWithCooldown(gate, pool, check, nil)
+}
+
+// NewCatalogHTTPClientWithCooldown shares server deadlines across all clients
+// using this transport, including connectivity probes without a collector.
+func NewCatalogHTTPClientWithCooldown(gate *PublicRateGate, pool *providerpool.Pool, check func(context.Context) error, store ServerCooldownStore) *http.Client {
 	return &http.Client{
-		Transport: &governedTransport{base: http.DefaultTransport, gate: gate, selfHostedPool: pool, checkCatalog: check},
+		Transport: &governedTransport{base: http.DefaultTransport, gate: gate, selfHostedPool: pool, checkCatalog: check, servers: &serverCooldowns{store: store}},
 		Timeout:   RequestTimeout,
 	}
 }

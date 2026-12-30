@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
@@ -20,6 +21,13 @@ var ErrIncomingGroupingConflict = errors.New("incoming grouping changed")
 // ErrIncomingGroupingInvalidated is returned by automatic refresh only when
 // committed revisions invalidate its optimistic publication attempts.
 var ErrIncomingGroupingInvalidated = fmt.Errorf("automatic grouping invalidated during refresh: %w", ErrIncomingGroupingConflict)
+
+type groupingRevisionConflict struct {
+	before, after int64
+}
+
+func (groupingRevisionConflict) Error() string { return errIncomingGroupingSnapshotChanged.Error() }
+func (groupingRevisionConflict) Unwrap() error { return errIncomingGroupingSnapshotChanged }
 
 var errIncomingGroupingSnapshotChanged = errors.New("incoming grouping snapshot changed")
 
@@ -518,6 +526,7 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 	if compute == nil {
 		return fmt.Errorf("incoming grouping computation is required")
 	}
+	var last error
 	for range 3 {
 		partition, err := repository.ReadPartition(ctx)
 		if err != nil {
@@ -530,11 +539,16 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 		if !errors.Is(err, errIncomingGroupingSnapshotChanged) {
 			return err
 		}
+		var conflict groupingRevisionConflict
+		last = ErrIncomingGroupingInvalidated
+		if errors.As(err, &conflict) {
+			last = deliverydiagnostic.GroupingRevisionChange(ctx, last, conflict.before, conflict.after)
+		}
 	}
 	// Leave the durable dirty revision for the next wake instead of escalating
 	// to an exclusive source gate and computing with all source rows locked.
 	if onlyIfDirty {
-		return ErrIncomingGroupingInvalidated
+		return last
 	}
 	return ErrIncomingGroupingConflict
 }
@@ -558,7 +572,7 @@ func (repository *IncomingGroupingRepository) publishGroupingPartition(
 			return nil // Another writer covered this refresh.
 		}
 		if state.Revision != partition.State.Revision {
-			return errIncomingGroupingSnapshotChanged
+			return groupingRevisionConflict{partition.State.Revision, state.Revision}
 		}
 		if manualCorrection {
 			// Materializing a match can hide members without rewriting their

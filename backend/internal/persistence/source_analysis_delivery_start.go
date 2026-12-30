@@ -98,7 +98,11 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			return fmt.Errorf("start source analysis delivery: lock source root: %w", err)
 		}
 		if root.Stale() || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {
-			return fmt.Errorf("start source analysis delivery: %w", ErrSourceAnalysisStale)
+			cause := ErrSourceAnalysisStale
+			if root.InventoryPath != nil {
+				cause = changedSourcePath(ctx, "configured_path", *root.InventoryPath, root.ConfiguredPath)
+			}
+			return fmt.Errorf("start source analysis delivery: %w", cause)
 		}
 		type heldWork struct {
 			WorkID     uuid.UUID `bun:"work_id,type:uuid"`
@@ -126,11 +130,20 @@ func (repository *SourceInventoryRepository) StartNormalizedSourceAnalysisDelive
 			if err := tx.NewRaw(`SELECT * FROM source_analysis_work WHERE id=? AND source_root_id=? FOR UPDATE`, work.WorkID, root.ID).Scan(ctx, lockedWork); err != nil {
 				return fmt.Errorf("start source analysis delivery: lock source work: %w", err)
 			}
-			if lockedWork.InvalidatedAt != nil || lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID ||
-				*lockedWork.CurrentLocationID != location.ID || lockedWork.ConfiguredPath != root.ConfiguredPath ||
-				lockedWork.InventoryPath != *root.InventoryPath || lockedWork.RelativePath != location.RelativePath ||
-				!fileversion.Same(lockedWork.SizeBytes, lockedWork.Mtime, location.SizeBytes, location.Mtime) {
-				return fmt.Errorf("start source analysis delivery: %w", ErrSourceAnalysisStale)
+			var stale error
+			switch {
+			case lockedWork.InvalidatedAt != nil || lockedWork.CurrentLocationID == nil || *lockedWork.CurrentLocationID != lockedWork.LocationID ||
+				*lockedWork.CurrentLocationID != location.ID:
+				stale = ErrSourceAnalysisStale
+			case lockedWork.ConfiguredPath != root.ConfiguredPath:
+				stale = changedSourcePath(ctx, "configured_path", lockedWork.ConfiguredPath, root.ConfiguredPath)
+			case lockedWork.InventoryPath != *root.InventoryPath:
+				stale = changedSourcePath(ctx, "inventory_path", lockedWork.InventoryPath, *root.InventoryPath)
+			case lockedWork.RelativePath != location.RelativePath || !fileversion.Same(lockedWork.SizeBytes, lockedWork.Mtime, location.SizeBytes, location.Mtime):
+				stale = staleSourceLocation(ctx, lockedWork.RelativePath, lockedWork.SizeBytes, lockedWork.Mtime, location)
+			}
+			if stale != nil {
+				return fmt.Errorf("start source analysis delivery: %w", stale)
 			}
 		}
 		locked := new(Operation)

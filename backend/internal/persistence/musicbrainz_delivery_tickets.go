@@ -22,6 +22,9 @@ type musicBrainzTickets struct {
 	Orders         map[string][2]int64
 	DiscoveryOrder int64
 	ChargedEpoch   int64
+	Discography    string `json:",omitempty"`
+	Priority       int    `json:",omitempty"`
+	claim          *ArtistDiscographyClaim
 	obligation     string
 	fingerprint    string
 	fetched        time.Time
@@ -35,6 +38,33 @@ func WithMusicBrainzTickets(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, musicBrainzTicketsKey{}, &musicBrainzTickets{Orders: make(map[string][2]int64)})
+}
+
+// Inline catalog walks have no provider operation ID. Use the fenced
+// obligation and artist to resume only this walk across River successors.
+func InlineDiscographyOwner(ctx context.Context, source uuid.UUID, artist string) (*ArtistDiscographyOwner, error) {
+	job, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
+	if job == nil {
+		return &ArtistDiscographyOwner{Inline: uuid.New()}, nil
+	}
+	// Keep the lease fence independent of the provider's mutable request state.
+	d := &musicBrainzDelivery{db: job.db, job: job.job, args: job.args}
+	if err := d.transaction(ctx, false, func(bun.Tx) error { return nil }); err != nil {
+		return nil, err
+	}
+	id := uuid.NewSHA1(source, []byte(d.owner.scope+":"+artist))
+	return &ArtistDiscographyOwner{Inline: id, delivery: d}, nil
+}
+
+func WithDiscographyTickets(ctx context.Context, owner ArtistDiscographyOwner, claim *ArtistDiscographyClaim) context.Context {
+	ctx = WithMusicBrainzTickets(ctx)
+	if t := deliveryTickets(ctx); t != nil {
+		t.claim = claim
+		if owner.delivery != nil {
+			t.Discography = owner.Inline.String()
+		}
+	}
+	return ctx
 }
 
 func WithRecordingBrowseTickets(ctx context.Context, release string, revision int64) context.Context {
@@ -95,7 +125,7 @@ func (t *musicBrainzTickets) restore(data []byte, fetched time.Time) error {
 		}
 		t.Revision, t.Layout = saved.Revision, saved.Layout
 	}
-	if saved.Revision != t.Revision || saved.Layout != t.Layout {
+	if saved.Revision != t.Revision || saved.Layout != t.Layout || saved.Discography != t.Discography {
 		return ErrMatchingCanonicalDependenciesStale
 	}
 	t.DiscoveryOrder, t.ChargedEpoch = saved.DiscoveryOrder, saved.ChargedEpoch

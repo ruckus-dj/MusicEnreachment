@@ -483,9 +483,9 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 			return ErrPublicationAssetInputsChanged
 		}
 		prepared.InputDigest = PublicationFirstLyricsInputDigest(current)
-		if prepared.InputDigest != PublicationFirstLyricsInputDigest(observed) ||
+		if prior := PublicationFirstLyricsInputDigest(observed); prepared.InputDigest != prior ||
 			prepared.Source != "manual" && prepared.Lyrics != "" && !lrclib.AllowedFormat(current.LyricsMode, lrclib.LyricsFormat(prepared.Lyrics)) {
-			return ErrPublicationAssetInputsChanged
+			return deliverydiagnostic.InputChange(ctx, ErrPublicationAssetInputsChanged, "lyrics_input", true, true, prepared.InputDigest != prior)
 		}
 		encoded, err := json.Marshal(prepared)
 		if err != nil {
@@ -548,7 +548,7 @@ func (repository *SetupManagerRepository) CommitPublicationAssetPreparation(ctx 
 			return err
 		}
 		if prepared.InputDigest != PublicationFirstLyricsInputDigest(latest) {
-			return ErrPublicationAssetInputsChanged
+			return deliverydiagnostic.InputChange(ctx, ErrPublicationAssetInputsChanged, "lyrics_input", true, true, true)
 		}
 		changed = true
 		return nil

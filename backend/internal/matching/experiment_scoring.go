@@ -27,6 +27,15 @@ type ExperimentTrack struct {
 	Number, Disc                          *int
 }
 
+// EffectiveDuration falls back to the recording only for an absent track
+// length. Whether the chosen value is usable is up to the duration factor.
+func (track ExperimentTrack) EffectiveDuration() *float64 {
+	if track.Duration != nil {
+		return track.Duration
+	}
+	return track.RecordingDuration
+}
+
 type ExperimentScore struct {
 	Value  float64
 	Weight int // zero means no comparable data
@@ -92,10 +101,6 @@ func ScoreTrack(file ExperimentFile, track ExperimentTrack, factors *[]MatchingF
 	if err != nil {
 		return ExperimentScore{}, err
 	}
-	duration := track.Duration
-	if duration == nil {
-		duration = track.RecordingDuration
-	}
 	number, _ := PositionAndTotal(tags["TRACKNUMBER"], nil)
 	disc, _ := PositionAndTotal(tags["DISCNUMBER"], nil)
 	var mean albumMean
@@ -110,7 +115,7 @@ func ScoreTrack(file ExperimentFile, track ExperimentTrack, factors *[]MatchingF
 	add(title, 4)
 	add(artist, 4)
 	add(acoustic, 4)
-	add(matchingDurationFactor(MatchingRecordingDuration, file.Duration, duration), 2)
+	add(matchingDurationFactor(MatchingRecordingDuration, file.Duration, track.EffectiveDuration()), 2)
 	add(matchingPositionFactor(MatchingTrackNumber, number, track.Number, "track"), 2)
 	add(matchingPositionFactor(MatchingDiscNumber, disc, track.Disc, "disc"), 1)
 	score := mean.score()

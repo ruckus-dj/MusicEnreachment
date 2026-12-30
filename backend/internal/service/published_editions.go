@@ -83,15 +83,21 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 	if album.AdmitEdition != nil {
 		cards := make([]matching.TrialRelease, len(rows))
 		found := album.CurrentKey == ""
+		hasTracks := false
 		for i := range rows {
 			cards[i], err = cardAt(i)
 			if err != nil {
 				return uuid.Nil, nil, err
 			}
 			found = found || cards[i].ID == album.CurrentKey
+			hasTracks = hasTracks || len(rows[i].Tracks) != 0
 		}
 		if !found {
 			return uuid.Nil, nil, catalog.ErrIncomplete
+		}
+		if !hasTracks {
+			// A valid empty discovery may complete, but no trial ran.
+			return uuid.Nil, nil, ctx.Err()
 		}
 		digest, err := editionScoreDigest(album.CurrentKey, album.Threshold, sources, cards)
 		if err != nil {

@@ -111,7 +111,19 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 		return false, fmt.Errorf("read current artist apply receipt: %w", err)
 	}
 	if outcome == "" {
-		input, current, err := verifyMatchingApply(ctx, tx, intent, &check)
+		input, current, err := repository.verifyMatchingApply(ctx, tx, intent, &check)
+		if err == ErrMatchingApplyWaitingLocal {
+			// The generation row is still locked. A concurrent Local commit
+			// either preceded selection or will see this parked operation.
+			if err := wakeCurrentIncomingMatchingReconciliationWith(ctx, tx); err != nil {
+				return false, err
+			}
+			_, err := execOperationUpdate(ctx, tx, tx.NewUpdate().Model(operation).
+				Set("state = 'running', stage = ?", matchingApplyWaitingLocal).
+				Set("river_job_id = NULL, provider_delivery_claimed_at = NULL").
+				Set("provider_execution_epoch = provider_execution_epoch + 1, updated_at = now()").WherePK())
+			return err == nil, err
+		}
 		if err != nil {
 			return false, err
 		}
@@ -143,8 +155,10 @@ func (repository *SetupManagerRepository) applyCurrentArtistOperationTx(ctx cont
 				if err := markCatalogApplied(ctx, tx, intent.GroupID, receipt); err != nil {
 					return false, err
 				}
-				if err := receipt.linkSavedLocal(ctx, tx, intent.GroupID, check.local); err != nil {
-					return false, err
+				if len(check.local.Evidence) > 0 {
+					if err := receipt.linkSavedLocal(ctx, tx, intent.GroupID, check.local); err != nil {
+						return false, err
+					}
 				}
 			}
 			if err := repository.requestAutoAlbumPublication(ctx, tx, operation.ID, intent.ParentRunID, intent.GroupID); err != nil {

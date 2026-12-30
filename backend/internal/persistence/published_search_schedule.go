@@ -96,7 +96,7 @@ const publishedArtistLinked = `EXISTS (SELECT FROM release_artist a JOIN provide
 const publishedSearchEligible = publishedSearchScope + ` AND ` + noPublishedBinding + ` AND NOT ` + publishedArtistLinked
 
 const publishedSearchDue = publishedSearchEligible + `
-	AND COALESCE(s.last_success_at,s.first_seen_at)
+	AND GREATEST(COALESCE(s.last_success_at,s.first_seen_at),(s.edition_score_outcomes->>'wait:search')::timestamptz)
 		<= ?::timestamptz - COALESCE(policy.search_interval_hours,720)*interval '1 hour'`
 
 func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.Context, client RiverInserter, code string, source *AutomaticFallbackProviderSource, now time.Time) error {
@@ -132,12 +132,14 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		err := tx.NewRaw(`SELECT s.release_id,changes.due AND pairs.event IS NULL,COALESCE(pairs.event,?::uuid)
 			FROM catalog_search_schedule s JOIN provider p ON p.code=s.code LEFT JOIN catalog_policy policy ON policy.code=p.code
 			LEFT JOIN LATERAL (SELECT s.edition_event AS event`+publishedEditionPairsFrom+`
+				AND COALESCE((s.edition_score_outcomes->>'wait:pairs')::timestamptz <= ?::timestamptz - interval '15 minutes',true)
 				AND (p.code='local' OR (s.edition_source_id=? AND s.edition_configuration=? AND EXISTS (
 					SELECT FROM provider_source_entity e WHERE e.provider_source_id=s.edition_source_id
 					AND e.entity_kind='release' AND e.provider_key=b.binding_provider_key
 					AND e.content_revision=s.edition_revision AND `+directReleaseTracksSQL+`
 					AND NOT `+missingPublishedRecordingsSQL+`)))) pairs ON true
 			CROSS JOIN LATERAL (SELECT p.code='local' AND COALESCE(policy.enabled,true) AND
+				COALESCE((s.edition_score_outcomes->>'wait:changes')::timestamptz <= ?::timestamptz - interval '15 minutes',true) AND
 				(s.pending_local_editions<>'{}'::jsonb OR EXISTS (
 					SELECT 1`+publishedLocalArtistsFrom+` AND `+noManualPublishedBinding+`
 					AND d.release_id=s.release_id AND NOT (b.provider_artist_id::text=ANY(s.reviewed_artist_keys))
@@ -149,8 +151,10 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 			AND NOT EXISTS (SELECT FROM catalog_search_schedule busy
 				WHERE busy.release_id IS NOT NULL AND busy.code=p.code
 				AND busy.delivery_id IS NOT NULL AND busy.retry_after>?)
-			ORDER BY COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),s.release_id
-			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, uuid.Nil, sourceID, identity, code, code, now, now, now).
+			ORDER BY GREATEST(COALESCE(s.retry_after,s.last_success_at,s.first_seen_at),
+				(s.edition_score_outcomes->>CASE WHEN pairs.event IS NOT NULL THEN 'wait:pairs'
+					WHEN changes.due THEN 'wait:changes' ELSE 'wait:search' END)::timestamptz),s.release_id
+			LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, uuid.Nil, now, sourceID, identity, now, code, code, now, now, now).
 			Scan(ctx, &args.ReleaseID, &args.LocalChanges, &args.EditionEvent)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
@@ -160,19 +164,26 @@ func (repository *ProviderCacheRepository) SchedulePublishedSearch(ctx context.C
 		}
 		// An edition event has its own source. Preserve the scope of artist reviews.
 		pairs := args.EditionEvent != uuid.Nil
-		if err := writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
-			`UPDATE catalog_search_schedule SET delivery_id=?,retry_after=?,edition_reserved=?,
+		opts := args.InsertOpts()
+		insert, err := client.InsertTx(ctx, tx.Tx, args, &opts)
+		if err != nil {
+			return err
+		}
+		var owner *int64
+		if code == "musicbrainz" && !pairs {
+			if insert == nil || insert.UniqueSkippedAsDuplicate || insert.Job == nil || insert.Job.ID <= 0 {
+				return ErrMusicBrainzDeliveryJournal
+			}
+			owner = &insert.Job.ID
+		}
+		return writeCurrentMatchingRow(ctx, tx, "reserve published catalog search",
+			`UPDATE catalog_search_schedule SET delivery_id=?,mb_river_job_id=?,retry_after=?,edition_reserved=?,
 			source_id=CASE WHEN ? THEN source_id ELSE ? END,
 			configuration_identity=CASE WHEN ? THEN configuration_identity ELSE ? END,
 			reviewed_artist_keys=CASE WHEN ? THEN reviewed_artist_keys ELSE ARRAY[]::text[] END
-			WHERE release_id=? AND code=?`, args.DeliveryID, now.Add(15*time.Minute), pairs,
+			WHERE release_id=? AND code=?`, args.DeliveryID, owner, now.Add(15*time.Minute), pairs,
 			pairs, sourceID, pairs, identity,
-			pairs || args.LocalChanges, args.ReleaseID, code); err != nil {
-			return err
-		}
-		opts := args.InsertOpts()
-		_, err = client.InsertTx(ctx, tx.Tx, args, &opts)
-		return err
+			pairs || args.LocalChanges, args.ReleaseID, code)
 	})
 }
 
@@ -185,13 +196,18 @@ func lockPublishedSearch(ctx context.Context, tx bun.Tx, args PublishedSearchArg
 	}
 	var providerID uuid.UUID
 	sourceID, identity := args.sourceFields()
+	var owner *int64
+	if job, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery); job != nil && args.Code == "musicbrainz" {
+		owner = &job.job.ID
+	}
 	err := tx.NewRaw(`SELECT p.id`+publishedSearchFrom+`
 		JOIN catalog_search_schedule s ON s.release_id=d.release_id AND s.code=p.code
 		`+publishedSearchDue+`
 		AND s.pending_local_editions='{}'::jsonb
 		AND d.release_id=? AND s.delivery_id=? AND s.retry_after>?
 		AND s.source_id IS NOT DISTINCT FROM ?
-		AND s.configuration_identity IS NOT DISTINCT FROM ?`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity).Scan(ctx, &providerID)
+		AND s.configuration_identity IS NOT DISTINCT FROM ?
+		AND (?::bigint IS NULL OR s.mb_river_job_id=?)`, args.Code, now, args.ReleaseID, args.DeliveryID, now, sourceID, identity, owner, owner).Scan(ctx, &providerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return uuid.Nil, ErrIncomingMatchConflict
 	}

@@ -17,6 +17,15 @@ func (service *ProviderFetchService) LookupArtistURLRelationsForConfig(ctx conte
 	if !validProviderMBID(id) {
 		return nil, errors.New("invalid MusicBrainz artist id")
 	}
+	if raw, handled, err := persistence.MediaLookupResult(ctx, config.Identity, "artist", id); handled {
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) == 0 {
+			return nil, musicbrainz.ErrTemporarilyUnavailable
+		}
+		return musicbrainz.LookupURLRelations(raw)
+	}
 	source, err := service.cache.ResolveMusicBrainzSource(ctx, musicBrainzEndpoint(config), config.Identity)
 	if err != nil {
 		return nil, err

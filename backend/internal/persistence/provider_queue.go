@@ -12,7 +12,8 @@ const MusicBrainzTTLBackgroundJobKind = "musicbrainz_ttl_fetch_v1"
 // MusicBrainzForegroundJobKinds may claim the protected slot and interrupt
 // optional discography work at its next durable page boundary.
 func MusicBrainzForegroundJobKinds() []string {
-	return []string{"provider_fetch_v1", "operation_v1", "matching_local_recheck_fetch_v1", (FallbackArtistCatalogArgs{}).Kind()}
+	return []string{"provider_fetch_v1", "operation_v1", (MatchingEvaluationWakeArgs{}).Kind(),
+		MatchingLocalRecheckFetchJobKind, (FallbackArtistCatalogArgs{}).Kind()}
 }
 
 // MusicBrainzFetchOpts routes all MusicBrainz work to the same physical queue.

@@ -157,6 +157,9 @@ func (repository *ProviderCacheRepository) AcknowledgeEditionDelta(ctx context.C
 				}
 			}
 		}
+		if err := clearPendingScores(ctx, tx, source.ID, source.ConfigurationIdentity, delta.Kind+":"+delta.ListMBID); err != nil {
+			return err
+		}
 		table, key := delta.tableAndKey()
 		return writeCurrentMatchingRow(ctx, tx, "acknowledge edition delta",
 			`UPDATE ? SET pending_release_mbids='[]'::jsonb

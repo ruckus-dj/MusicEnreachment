@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/uptrace/bun"
 )
 
@@ -291,7 +292,7 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 		if err != nil {
 			return nil, fmt.Errorf("advance written catalog edges: %w", err)
 		}
-		if err := checkCatalogWriteRevisions(result, len(edgeIDs), "catalog edge"); err != nil {
+		if err := checkCatalogWriteRevisions(ctx, result, len(edgeIDs), "catalog edge"); err != nil {
 			return nil, err
 		}
 	}
@@ -304,7 +305,7 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 		if err != nil {
 			return nil, fmt.Errorf("advance written track editions: %w", err)
 		}
-		if err := checkCatalogWriteRevisions(result, len(trackIDs), "track edition"); err != nil {
+		if err := checkCatalogWriteRevisions(ctx, result, len(trackIDs), "track edition"); err != nil {
 			return nil, err
 		}
 	}
@@ -326,7 +327,7 @@ func writeCatalogEdges(ctx context.Context, tx bun.Tx, mutation catalogEdgeMutat
 	return ids, nil
 }
 
-func checkCatalogWriteRevisions(result sql.Result, expected int, kind string) error {
+func checkCatalogWriteRevisions(ctx context.Context, result sql.Result, expected int, kind string) error {
 	n, err := result.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("count %s revisions: %w", kind, err)
@@ -334,6 +335,7 @@ func checkCatalogWriteRevisions(result sql.Result, expected int, kind string) er
 	if n != int64(expected) {
 		// Keep the previous serialization-failure classification so callers
 		// roll back and use the same retry path as a stale database writer.
+		deliverydiagnostic.ReportConflictSQLState(ctx, "40001", true)
 		return &pgconn.PgError{Severity: "ERROR", Code: "40001", Message: fmt.Sprintf("matched %d of %d %s revisions", n, expected, kind)}
 	}
 	return nil

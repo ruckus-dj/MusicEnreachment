@@ -40,6 +40,37 @@ func TestPublishedSearchBindingTargets(t *testing.T) {
 	winner := &album.Snapshot.Releases[1]
 	winner.ProviderKey, winner.Fields = uuid.NewString(), []byte("{}")
 	winner.Tracks = []catalogdb.MatchingReleaseTrack{{ID: track, RecordingProviderKey: recording}}
+	digest := func() string {
+		t.Helper()
+		value, err := editionInputs(PublishedSearchArgs{}, album, "same trial")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	initial := digest()
+	for _, mutate := range []func(){
+		func() { winner.Tracks[0].Medium++ },
+		func() { winner.Tracks[0].Position++ },
+		func() { winner.Tracks[0].ID = uuid.New() },
+		func() { winner.ProviderKey = uuid.NewString() },
+		func() { winner.ID = uuid.New() },
+		func() { album.Positions[position] = second },
+	} {
+		saved := *winner
+		saved.Tracks = append([]catalogdb.MatchingReleaseTrack(nil), winner.Tracks...)
+		mutate()
+		if digest() == initial {
+			t.Fatal("changed translation reused a previous pair")
+		}
+		*winner, album.Positions[position] = saved, first
+	}
+	rows := album.Snapshot.Releases
+	rows[0], rows[1] = rows[1], rows[0]
+	if digest() != initial {
+		t.Fatal("candidate order changed score identity")
+	}
+	rows[0], rows[1] = rows[1], rows[0]
 	for _, id := range []string{recording, uuid.NewString(), ""} {
 		field := librarymetadata.ManualFieldValue(librarymetadata.StateValue, id, true)
 		if id == "" {

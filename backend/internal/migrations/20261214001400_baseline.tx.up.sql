@@ -523,6 +523,7 @@ CREATE TABLE public.incoming_matching_generation (
     group_id uuid NOT NULL,
     identification_pending jsonb,
     local_catalog_result jsonb,
+    failed_local_comparisons jsonb DEFAULT '{}' NOT NULL CHECK (jsonb_typeof(failed_local_comparisons) = 'object'),
     pending_local_editions jsonb DEFAULT '{}' NOT NULL CHECK (jsonb_typeof(pending_local_editions) = 'object'),
     catalog_apply_receipt jsonb,
     high_water bigint DEFAULT 0 NOT NULL,
@@ -532,6 +533,7 @@ CREATE TABLE public.incoming_matching_generation (
     reconciled_generation bigint DEFAULT 0 NOT NULL,
     review_member_ids bytea[] DEFAULT '{}' NOT NULL,
     committed_current_artist_order bigint DEFAULT 0 CONSTRAINT incoming_matching_generatio_committed_current_artist_o_not_null NOT NULL,
+    blocked_mb_scores jsonb DEFAULT '{}' NOT NULL CHECK (jsonb_typeof(blocked_mb_scores) = 'object'),
     CONSTRAINT incoming_matching_generation_artist_order_check CHECK ((committed_current_artist_order >= 0)),
     CONSTRAINT incoming_matching_generation_high_water_check CHECK ((high_water >= 0)),
     CONSTRAINT incoming_matching_generation_reconciled_generation_check CHECK ((reconciled_generation >= 0)),
@@ -623,6 +625,27 @@ CREATE TABLE public.library_artwork_delivery (
     committed_attempted_at timestamp with time zone,
     continuation_owed boolean DEFAULT false NOT NULL,
     next_wake_at timestamp with time zone,
+    mb_operation_id uuid,
+    mb_attempt integer,
+    mb_checkpoint jsonb,
+    CONSTRAINT library_artwork_delivery_media_check CHECK ((
+        (mb_checkpoint IS NULL AND mb_operation_id IS NULL AND mb_attempt IS NULL)
+        OR (jsonb_typeof(mb_checkpoint) = 'object'
+            AND mb_checkpoint - ARRAY['stage','outcome','version','config','policy','front','caa','original','remaining'] = '{}'::jsonb
+            AND mb_checkpoint->>'config' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'policy' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'front' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'caa' IN ('unvisited','absent','unresolved')
+            AND (mb_checkpoint->>'original' = '' OR mb_checkpoint->>'original' ~ '^[0-9a-f]{64}$')
+            AND jsonb_typeof(mb_checkpoint->'remaining') = 'number'
+            AND mb_checkpoint->>'remaining' ~ '^[1-9][0-9]{0,4}$'
+            AND job_args->'gallery_retry' IS NULL
+            AND mb_operation_id IS NOT NULL AND mb_attempt > 0
+            AND ((mb_checkpoint->>'stage' = 'waiting' AND mb_checkpoint->>'outcome' = 'pending' AND mb_checkpoint->>'version' = '')
+                OR (mb_checkpoint->>'stage' IN ('ready','resume','done')
+                    AND ((mb_checkpoint->>'outcome' = 'failure' AND mb_checkpoint->>'version' = '')
+                        OR (mb_checkpoint->>'outcome' = 'success' AND mb_checkpoint->>'version' ~ '^[0-9a-f]{64}$')))))
+    ) IS TRUE),
     CONSTRAINT library_artwork_delivery_job_kind_check CHECK ((job_kind = ANY (ARRAY['library_artist_photo_v1'::text, 'library_edition_artwork_v1'::text]))),
     CONSTRAINT library_artwork_delivery_priority_check CHECK (((priority >= 1) AND (priority <= 4))),
     CONSTRAINT library_artwork_front_preparation CHECK (((NOT front_prepared) OR front_attempted)),
@@ -931,6 +954,9 @@ CREATE TABLE public.matching_apply_receipt (
 --
 
 CREATE TABLE public.matching_apply_request (
+    recheck_job_id bigint,
+    recheck_claimed boolean DEFAULT false NOT NULL,
+    CONSTRAINT matching_apply_recheck_owner CHECK (NOT recheck_claimed OR recheck_job_id IS NOT NULL),
     group_id uuid NOT NULL,
     parent_run_id uuid,
     evaluation_revision text NOT NULL,
@@ -940,6 +966,8 @@ CREATE TABLE public.matching_apply_request (
     CONSTRAINT matching_apply_request_evaluation_revision_check CHECK ((evaluation_revision <> ''::text)),
     CONSTRAINT matching_apply_request_schema_version CHECK ((schema_version = 3))
 );
+
+CREATE UNIQUE INDEX matching_apply_recheck_job ON public.matching_apply_request (recheck_job_id) WHERE recheck_job_id IS NOT NULL;
 
 
 --
@@ -1947,6 +1975,16 @@ CREATE TABLE public.provider_musicbrainz_enrichment (
 
 
 --
+-- Name: provider_musicbrainz_server_cooldown; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.provider_musicbrainz_server_cooldown (
+    server_sha256 bytea PRIMARY KEY CHECK (octet_length(server_sha256) = 32),
+    retry_after timestamptz NOT NULL
+);
+
+
+--
 -- Name: provider_musicbrainz_ttl_cooldown; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -2249,6 +2287,27 @@ CREATE TABLE public.publication_automatic_album_cover_demand (
     exhausted boolean DEFAULT false NOT NULL,
     fallback boolean DEFAULT false NOT NULL,
     planner_wake_generation uuid,
+    mb_operation_id uuid,
+    mb_attempt integer,
+    mb_checkpoint jsonb,
+    CONSTRAINT publication_automatic_album_cover_demand_media_check CHECK ((
+        (mb_checkpoint IS NULL AND mb_operation_id IS NULL AND mb_attempt IS NULL)
+        OR (jsonb_typeof(mb_checkpoint) = 'object'
+            AND mb_checkpoint - ARRAY['stage','outcome','version','config','policy','front','caa','original','remaining'] = '{}'::jsonb
+            AND mb_checkpoint->>'config' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'policy' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'front' ~ '^[0-9a-f]{64}$'
+            AND mb_checkpoint->>'caa' IN ('unvisited','absent','unresolved')
+            AND (mb_checkpoint->>'original' = '' OR mb_checkpoint->>'original' ~ '^[0-9a-f]{64}$')
+            AND jsonb_typeof(mb_checkpoint->'remaining') = 'number'
+            AND mb_checkpoint->>'remaining' ~ '^[1-9][0-9]{0,4}$'
+            AND job_id IS NOT NULL AND NOT exhausted AND NOT fallback
+            AND mb_operation_id IS NOT NULL AND mb_attempt > 0
+            AND ((mb_checkpoint->>'stage' = 'waiting' AND mb_checkpoint->>'outcome' = 'pending' AND mb_checkpoint->>'version' = '')
+                OR (mb_checkpoint->>'stage' IN ('ready','resume')
+                    AND ((mb_checkpoint->>'outcome' = 'failure' AND mb_checkpoint->>'version' = '')
+                        OR (mb_checkpoint->>'outcome' = 'success' AND mb_checkpoint->>'version' ~ '^[0-9a-f]{64}$')))))
+    ) IS TRUE),
     CONSTRAINT publication_automatic_album_cover_demand_job_id_check CHECK (((job_id IS NULL) OR (job_id > 0)))
 );
 
@@ -6014,6 +6073,9 @@ CREATE INDEX operation_active_source_root_idx ON public.operation USING btree (t
 
 CREATE INDEX operation_active_updated_at_idx ON public.operation USING btree (updated_at) WHERE (state = ANY (ARRAY['queued'::text, 'running'::text, 'failed'::text]));
 
+CREATE INDEX operation_matching_apply_waiting_local_idx ON public.operation (id)
+    WHERE kind='matching_apply_v1' AND state='running' AND stage='waiting_local' AND river_job_id IS NULL;
+
 
 --
 -- Name: operation_one_active_installation; Type: INDEX; Schema: public; Owner: -
@@ -6168,6 +6230,9 @@ CREATE INDEX provider_source_release_track_provider_release_idx ON public.provid
 --
 -- Name: publication_automatic_album_cover_demand_job_idx; Type: INDEX; Schema: public; Owner: -
 --
+
+CREATE INDEX library_artwork_media_wait_idx ON public.library_artwork_delivery (mb_operation_id, mb_attempt) WHERE mb_checkpoint->>'stage' = 'waiting';
+CREATE INDEX publication_cover_media_wait_idx ON public.publication_automatic_album_cover_demand (mb_operation_id, mb_attempt) WHERE mb_checkpoint->>'stage' = 'waiting';
 
 CREATE INDEX publication_automatic_album_cover_demand_job_idx ON public.publication_automatic_album_cover_demand USING btree (job_id) WHERE (NOT exhausted);
 
@@ -8300,7 +8365,7 @@ CREATE TABLE public.catalog_search_schedule (
             ((code='local' AND num_nonnulls(edition_source_id,edition_configuration,edition_revision)=0)
             OR (code='musicbrainz' AND edition_source_id IS NOT NULL AND edition_configuration IS NOT NULL
                 AND edition_revision IS NOT NULL AND edition_revision>0)))),
-    failed_edition_inputs jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(failed_edition_inputs)='object'),
+    edition_score_outcomes jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(edition_score_outcomes)='object'),
     reviewed_artist_keys text[] NOT NULL DEFAULT ARRAY[]::text[],
     pending_local_editions jsonb NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(pending_local_editions)='object'),
     code text NOT NULL CHECK (code IN ('musicbrainz','local')),
@@ -8313,6 +8378,8 @@ CREATE TABLE public.catalog_search_schedule (
     last_success_at timestamptz,
     retry_after timestamptz,
     delivery_id uuid,
+    mb_river_job_id bigint CHECK (mb_river_job_id IS NULL OR
+        (mb_river_job_id > 0 AND code = 'musicbrainz' AND release_id IS NOT NULL AND delivery_id IS NOT NULL)),
     generation bigint,
     source_id uuid,
     configuration_identity text,

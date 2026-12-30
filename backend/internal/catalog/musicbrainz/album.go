@@ -126,9 +126,11 @@ func (service *Catalog) retrieveLocalAlbumFirstStage(
 		err     error
 	)
 	if kind == "provider_release_lookup" {
-		payload, err = service.lookupRelease(ctx, scope, stage.Query, true)
+		lookup, acceptMiss := persistence.WithPublishedReleaseLookup(ctx)
+		payload, err = service.lookupRelease(lookup, scope, stage.Query, true)
 		if errors.Is(err, musicbrainz.ErrEntityNotFound) {
 			payload, err = persistence.MatchingFallbackReleaseLookupMiss(stage.Query), nil
+			acceptMiss()
 		}
 		if err != nil {
 			return AlbumReceipt{}, err

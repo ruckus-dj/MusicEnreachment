@@ -11,8 +11,12 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 )
 
+func newConnectivityTestClient() *musicbrainz.Client {
+	return musicbrainz.NewClientWithHTTPClient(musicbrainz.NewGovernedHTTPClient(musicbrainz.NewPublicRateGate()))
+}
+
 func TestCheckConnectivity_SelfHosted_InvalidURL(t *testing.T) {
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", "not-a-url")
 	if result.Success {
 		t.Error("expected failure for invalid URL")
@@ -23,7 +27,7 @@ func TestCheckConnectivity_SelfHosted_InvalidURL(t *testing.T) {
 }
 
 func TestCheckConnectivity_SelfHosted_EmptyURL(t *testing.T) {
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", "")
 	if result.Success {
 		t.Error("expected failure when base URL is empty in self-hosted mode")
@@ -39,7 +43,7 @@ func TestCheckConnectivity_Timeout(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
 
@@ -53,7 +57,7 @@ func TestCheckConnectivity_Timeout(t *testing.T) {
 }
 
 func TestCheckConnectivity_NonHTTPS_SelfHosted(t *testing.T) {
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", "ftp://example.com")
 	if result.Success {
 		t.Error("expected failure for non-HTTP(S) URL")
@@ -61,7 +65,7 @@ func TestCheckConnectivity_NonHTTPS_SelfHosted(t *testing.T) {
 }
 
 func TestCheckConnectivity_RejectsAPIPathInSelfHostedWebsiteAddress(t *testing.T) {
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	for _, value := range []string{
 		"https://mb.example.test/ws/2",
 		"https://mb.example.test/music/ws/2/",
@@ -85,7 +89,7 @@ func TestCheckConnectivity_UsesWebsitePathPrefixPlusAPISegment(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result := musicbrainz.NewClient().CheckConnectivity(context.Background(), "self-hosted", server.URL+"/musicbrainz/")
+	result := newConnectivityTestClient().CheckConnectivity(context.Background(), "self-hosted", server.URL+"/musicbrainz/")
 	if !result.Success {
 		t.Fatalf("connectivity check failed: %s", result.Error)
 	}
@@ -105,7 +109,7 @@ func TestCheckConnectivity_RequiresFinalBaseURL(t *testing.T) {
 		http.Redirect(w, r, "/target", http.StatusMovedPermanently)
 	}))
 	defer server.Close()
-	result := musicbrainz.NewClient().CheckConnectivity(t.Context(), "self-hosted", server.URL)
+	result := newConnectivityTestClient().CheckConnectivity(t.Context(), "self-hosted", server.URL)
 	if result.Success || result.Error != "MusicBrainz redirected the request; use its final base URL" {
 		t.Fatalf("check result: %+v", result)
 	}
@@ -118,7 +122,7 @@ func TestCheckConnectivity_InvalidJSON(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", server.URL)
 	if result.Success {
 		t.Error("expected failure for invalid JSON")
@@ -135,7 +139,7 @@ func TestCheckConnectivity_MissingID(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", server.URL)
 	if result.Success {
 		t.Error("expected failure when response is missing ID field")
@@ -151,7 +155,7 @@ func TestCheckConnectivity_RejectsUnrelatedArtist(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result := musicbrainz.NewClient().CheckConnectivity(context.Background(), "self-hosted", server.URL)
+	result := newConnectivityTestClient().CheckConnectivity(context.Background(), "self-hosted", server.URL)
 	if result.Success {
 		t.Fatal("unrelated MusicBrainz artist was accepted")
 	}
@@ -166,7 +170,7 @@ func TestCheckConnectivity_OversizedResponse(t *testing.T) {
 	}))
 	defer server.Close()
 
-	result := musicbrainz.NewClient().CheckConnectivity(context.Background(), "self-hosted", server.URL)
+	result := newConnectivityTestClient().CheckConnectivity(context.Background(), "self-hosted", server.URL)
 	if result.Success || result.Error != "response exceeds size limit" {
 		t.Fatalf("oversized response result = %#v", result)
 	}
@@ -178,7 +182,7 @@ func TestCheckConnectivity_Non200Status(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := musicbrainz.NewClient()
+	client := newConnectivityTestClient()
 	result := client.CheckConnectivity(context.Background(), "self-hosted", server.URL)
 	if result.Success {
 		t.Error("expected failure for non-200 status")

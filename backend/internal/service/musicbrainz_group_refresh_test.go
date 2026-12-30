@@ -62,76 +62,82 @@ func (m *groupRefreshMemory) SaveGroupList(_ context.Context, args persistence.M
 	return nil
 }
 
-func TestGroupListRefreshPartialFailureThenFullRetry(t *testing.T) {
-	t.Parallel()
+func TestGroupListRefresh(t *testing.T) {
 	const size = mbcatalog.ArtistDiscographyPageSize
-	m := newGroupRefreshMemory()
-	previous := m.verified
-	now := previous.Add(24 * time.Hour)
-	refresh := groupListRefresh{store: m, registry: m, now: func() time.Time { return now }}
 	failure := errors.New("second page unavailable")
-	var offsets []int
-	var want []string
-	refresh.browse = func(_ context.Context, group string, offset, limit int) (musicbrainz.SearchResult, error) {
-		offsets = append(offsets, offset)
-		if group != m.args.GroupMBID || limit != size || len(offsets) > 4 || offset != (len(offsets)-1)%2*size {
-			t.Fatalf("unexpected browse %s limit %d offsets %v", group, limit, offsets)
-		}
-		if len(offsets) == 2 {
-			return musicbrainz.SearchResult{}, failure
-		}
-		page := musicbrainz.SearchResult{Count: size + 1, Offset: offset}
-		for i := offset; i < min(offset+limit, page.Count); i++ {
-			id := fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", page.Count-i)
-			if len(offsets) == 1 {
-				id = fmt.Sprintf("bbbbbbbb-bbbb-4bbb-8bbb-%012d", i)
-			} else {
-				want = append(want, id)
+	var partial, complete []string
+	for i := range size + 1 {
+		partial = append(partial, fmt.Sprintf("bbbbbbbb-bbbb-4bbb-8bbb-%012d", i))
+		complete = append(complete, fmt.Sprintf("aaaaaaaa-aaaa-4aaa-8aaa-%012d", size+1-i))
+	}
+	type step struct {
+		name          string
+		hours         int
+		keys          []string
+		secondPageErr error
+		disableDuring bool
+		reenable      bool
+		wantOffsets   []int
+		wantErr       error
+	}
+	for _, test := range []struct {
+		name  string
+		ttl   int
+		steps []step
+	}{
+		{"PartialFailureThenFullRetry", 24, []step{
+			{name: "partial walk", hours: 24, keys: partial, secondPageErr: failure, wantOffsets: []int{0, size}, wantErr: failure},
+			{name: "retry", hours: 25, keys: complete, wantOffsets: []int{0, size}},
+		}},
+		{"TTLAndReenable", 48, []step{
+			{name: "fresh", hours: 24, wantErr: ErrMusicBrainzMetadataFresh},
+			{name: "disabled in flight", hours: 48, disableDuring: true, wantOffsets: []int{0}, wantErr: ErrMusicBrainzMetadataFresh},
+			{name: "disabled", hours: 48, wantErr: ErrMusicBrainzMetadataFresh},
+			{name: "reenabled", hours: 48, reenable: true, wantOffsets: []int{0}},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			m := newGroupRefreshMemory()
+			m.ttl = test.ttl
+			start := m.verified
+			now := start
+			refresh := groupListRefresh{store: m, registry: m, now: func() time.Time { return now }}
+			for _, step := range test.steps {
+				now = start.Add(time.Duration(step.hours) * time.Hour)
+				if step.reenable {
+					m.disabled = false
+				}
+				var offsets []int
+				refresh.browse = func(_ context.Context, group string, offset, limit int) (musicbrainz.SearchResult, error) {
+					offsets = append(offsets, offset)
+					if group != m.args.GroupMBID || limit != size || len(offsets) > len(step.wantOffsets) || offset != step.wantOffsets[len(offsets)-1] {
+						t.Fatalf("%s: unexpected browse %s limit %d offsets %v", step.name, group, limit, offsets)
+					}
+					if step.disableDuring {
+						m.disabled = true
+					}
+					if offset == size && step.secondPageErr != nil {
+						return musicbrainz.SearchResult{}, step.secondPageErr
+					}
+					page := musicbrainz.SearchResult{Count: len(step.keys), Offset: offset}
+					for _, id := range step.keys[offset:min(offset+limit, len(step.keys))] {
+						page.Items = append(page.Items, musicbrainz.Entity{ID: id})
+					}
+					return page, nil
+				}
+				wantSaves, wantVerified, wantKeys := m.saves, m.verified, slices.Clone(m.keys)
+				if step.wantErr == nil {
+					wantSaves++
+					wantVerified, wantKeys = now, slices.Clone(step.keys)
+					slices.Sort(wantKeys)
+				}
+				err := refresh.run(t.Context(), m.args)
+				if !errors.Is(err, step.wantErr) || !slices.Equal(offsets, step.wantOffsets) || m.saves != wantSaves ||
+					!m.verified.Equal(wantVerified) || !slices.Equal(m.keys, wantKeys) {
+					t.Fatalf("%s: err=%v offsets=%v saves=%d verified=%v keys=%v", step.name, err, offsets, m.saves, m.verified, m.keys)
+				}
 			}
-			page.Items = append(page.Items, musicbrainz.Entity{ID: id})
-		}
-		return page, nil
-	}
-	if err := refresh.run(t.Context(), m.args); !errors.Is(err, failure) || m.saves != 0 || !m.verified.Equal(previous) {
-		t.Fatalf("partial walk: err=%v saves=%d verified=%v", err, m.saves, m.verified)
-	}
-	now = now.Add(time.Hour)
-	if err := refresh.run(t.Context(), m.args); err != nil {
-		t.Fatal(err)
-	}
-	slices.Sort(want)
-	if len(want) != size+1 || m.saves != 1 || !m.verified.Equal(now) || !slices.Equal(m.keys, want) {
-		t.Fatalf("retry: offsets=%v saves=%d verified=%v keys=%v", offsets, m.saves, m.verified, m.keys)
-	}
-}
-
-func TestGroupListRefreshTTLAndReenable(t *testing.T) {
-	t.Parallel()
-	m := newGroupRefreshMemory()
-	now := m.verified.Add(24 * time.Hour)
-	refresh := groupListRefresh{store: m, registry: m, now: func() time.Time { return now }}
-	calls := 0
-	refresh.browse = func(context.Context, string, int, int) (musicbrainz.SearchResult, error) {
-		calls++
-		if calls == 1 {
-			m.disabled = true
-		}
-		return musicbrainz.SearchResult{}, nil
-	}
-	skip := func(wantCalls int) {
-		t.Helper()
-		err := refresh.run(t.Context(), m.args)
-		if !errors.Is(err, ErrMusicBrainzMetadataFresh) || calls != wantCalls || m.saves != 0 {
-			t.Fatalf("err=%v calls=%d saves=%d", err, calls, m.saves)
-		}
-	}
-	m.ttl = 48
-	skip(0)
-	now = now.Add(24 * time.Hour)
-	skip(1) // Disabled while the response was in flight.
-	skip(1)
-	m.disabled = false
-	if err := refresh.run(t.Context(), m.args); err != nil || calls != 2 || m.saves != 1 || len(m.keys) != 0 || !m.verified.Equal(now) {
-		t.Fatalf("reenabled: err=%v calls=%d saves=%d keys=%v verified=%v", err, calls, m.saves, m.keys, m.verified)
+		})
 	}
 }

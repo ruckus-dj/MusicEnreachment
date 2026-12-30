@@ -435,7 +435,7 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	result = calculateUnique(driftStart)
 	publish(drift, driftStart, claim, true, nil)
 	assertCommitted(drift, driftStart)
-	checkArtistApplyThresholdDrift(t, db, setup, drift.runID, fixture.group.ID)
+	checkArtistApplyThresholdDrift(t, db, setup, inserter, drift.runID, fixture.group.ID)
 
 	// Admit the requested recalculation under the new threshold.
 	last := newDelivery("automatic")
@@ -493,8 +493,8 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	if err != nil || !commit.done || commit.err != nil || !during.SameSnapshot(selected) {
 		t.Fatalf("inconsistent control during receipt commit: read=%v committed=%t err=%v", err, commit.done, commit.err)
 	}
-	// The stale threshold receipt and the newly committed review both count.
-	if selected.SameSnapshot(control("write_rejected", 2)) {
+	// Two threshold changes, the changed target and the committed review.
+	if selected.SameSnapshot(control("write_rejected", 4)) {
 		t.Fatal("next snapshot missed committed receipt")
 	}
 	checkReview := func(changed bool) {
@@ -667,7 +667,7 @@ func runCurrentArtistApplyJobs(t *testing.T, db *bun.DB, setup *persistence.Setu
 			child.ID).Scan(ctx, &outcome, &albums); err != nil || outcome != want || albums != wantAlbums {
 			t.Fatalf("child settlement: outcome=%q album edges=%d err=%v, want %q/%d", outcome, albums, err, want, wantAlbums)
 		}
-		if changed, err := setup.ApplyMatchingOperation(ctx, child.ID, child.JobID, 1, service.RecalculateMatchingApply); err != nil || changed {
+		if changed, err := setup.ApplyMatchingOperation(ctx, child.ID, child.JobID, 1, service.MatchingApplyKey); err != nil || changed {
 			t.Fatalf("apply replay: changed=%v err=%v", changed, err)
 		}
 		if child.ParentID == currentRun {
@@ -711,7 +711,8 @@ func claimAcknowledgedMatchingApply(t *testing.T, db *bun.DB, setup *persistence
 	if err := db.NewRaw(`SELECT o.id,o.river_job_id,o.attempt,g.requested_generation
 		FROM matching_apply_request r JOIN operation o ON o.id=r.apply_operation_id
 		JOIN incoming_matching_generation g ON g.group_id=r.group_id
-		WHERE r.parent_run_id=? AND r.group_id=? AND g.requested_generation=g.reconciled_generation`,
+		WHERE r.parent_run_id=? AND r.group_id=? AND g.requested_generation=g.reconciled_generation
+		AND NOT EXISTS (SELECT FROM matching_apply_receipt WHERE apply_operation_id=o.id)`,
 		runID, groupID).Scan(ctx, &id, &jobID, &attempt, &before); err != nil {
 		t.Fatal(err)
 	}
@@ -725,43 +726,175 @@ func claimAcknowledgedMatchingApply(t *testing.T, db *bun.DB, setup *persistence
 	return id, jobID, epoch, before
 }
 
-func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, runID, groupID uuid.UUID) {
+func checkArtistApplyThresholdDrift(t *testing.T, db *bun.DB, setup *persistence.SetupManagerRepository, client persistence.RiverInserter, runID, groupID uuid.UUID) {
 	t.Helper()
 	ctx := t.Context()
-	id, jobID, epoch, before := claimAcknowledgedMatchingApply(t, db, setup, runID, groupID)
-	calls := 0
-	calculate := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
-		calls++
-		evidence, err := service.RecalculateMatchingApply(ctx, input, header)
-		if err != nil {
-			return nil, err
-		}
-		saved, err := service.DecodeMatchingDecision(header.EvaluationEvidence)
-		if err != nil {
-			return nil, err
-		}
-		fresh, err := service.DecodeMatchingDecision(evidence)
-		if err != nil || !reflect.DeepEqual(saved, fresh) || input.PairThreshold != 0.8 {
-			t.Fatalf("unexpected decision before threshold change: saved=%+v fresh=%+v threshold=%v err=%v", saved, fresh, input.PairThreshold, err)
-		}
-		_, err = db.ExecContext(ctx, `UPDATE app_setting SET setting_value='0.7' WHERE setting_name='matching_pair_threshold'`)
-		return evidence, err
-	}
-	for _, wantChange := range []bool{true, false} {
-		changed, err := setup.ApplyMatchingOperation(ctx, id, jobID, epoch, calculate)
-		if err != nil || changed != wantChange || calls != 1 {
-			t.Fatalf("threshold drift: changed=%v want=%v calculations=%d err=%v", changed, wantChange, calls, err)
-		}
-		var outcome string
-		var requested, reconciled int64
-		var linked bool
-		if err := db.NewRaw(`SELECT r.outcome,g.requested_generation,g.reconciled_generation,EXISTS(SELECT 1 FROM track_source)
-			FROM matching_apply_receipt r JOIN incoming_matching_generation g USING(group_id)
-			WHERE r.apply_operation_id=? AND r.group_id=?`, id, groupID).Scan(ctx, &outcome, &requested, &reconciled, &linked); err != nil {
+	set := func(value string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value=? WHERE setting_name='matching_pair_threshold'`, value); err != nil {
 			t.Fatal(err)
 		}
-		if outcome != "stale" || requested != before+1 || reconciled != before || linked {
-			t.Fatalf("threshold drift: outcome=%q requested=%d reconciled=%d before=%d linked=%v", outcome, requested, reconciled, before, linked)
+	}
+	// The first change races the locked read. The second precedes Apply.
+	// Finally change both the threshold and the discovery target.
+	for i, threshold := range []float64{.7, .8, .7} {
+		id, jobID, epoch, before := claimAcknowledgedMatchingApply(t, db, setup, runID, groupID)
+		switch i {
+		case 0:
+			set("0.800")
+		case 1:
+			set("0.8000")
+		case 2:
+			set("0.7")
+			if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["other"]}'::jsonb`); err != nil {
+				t.Fatal(err)
+			}
+		}
+		calls := 0
+		project := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (string, error) {
+			calls++
+			key, err := service.MatchingApplyKey(ctx, input, header)
+			if i == 0 && calls == 1 {
+				var saved struct {
+					Key string `json:"automatic_score_key"`
+				}
+				if err != nil || json.Unmarshal(header.EvaluationEvidence, &saved) != nil || saved.Key != key || input.PairThreshold != .8 {
+					t.Fatalf("equivalent threshold changed projection: %v", err)
+				}
+				set("0.7")
+			}
+			return key, err
+		}
+		if i == 1 {
+			// A failed handoff must not commit even the stale receipt.
+			setup.SetRiverInserter(nil)
+			if _, err := setup.ApplyMatchingOperation(ctx, id, jobID, epoch, project); err == nil {
+				t.Fatal("lost cache-only handoff")
+			}
+			setup.SetRiverInserter(client)
+			calls = 0
+		}
+		for _, wantChange := range []bool{true, false} {
+			changed, err := setup.ApplyMatchingOperation(ctx, id, jobID, epoch, project)
+			if err != nil || changed != wantChange || calls != 2-i {
+				t.Fatalf("threshold drift %d: changed=%v want=%v projections=%d err=%v", i, changed, wantChange, calls, err)
+			}
+		}
+		var outcome string
+		var requested, reconciled, next int64
+		var linked bool
+		if err := db.NewRaw(`SELECT r.outcome,g.requested_generation,g.reconciled_generation,EXISTS(SELECT 1 FROM track_source),
+			COALESCE(a.recheck_job_id,0)
+			FROM matching_apply_receipt r JOIN incoming_matching_generation g USING(group_id)
+			JOIN matching_apply_request a USING(apply_operation_id,group_id)
+			WHERE r.apply_operation_id=? AND r.group_id=?`, id, groupID).Scan(ctx, &outcome, &requested, &reconciled, &linked, &next); err != nil {
+			t.Fatal(err)
+		}
+		if outcome != "stale" || reconciled != before || linked || (i == 2) != (next == 0) {
+			t.Fatalf("threshold drift: outcome=%q requested=%d reconciled=%d before=%d linked=%v next=%d", outcome, requested, reconciled, before, linked, next)
+		}
+		if i == 2 {
+			if requested != before+1 {
+				t.Fatal("changed target did not request exactly one new search")
+			}
+			if _, err := db.ExecContext(ctx, `UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["Fixture Album"]}'::jsonb`); err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+		if requested != before {
+			t.Fatal("threshold-only drift admitted an external search")
+		}
+		if i == 0 {
+			if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, next); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := setup.RecoverMatchingRuntimeForTerminalJob(ctx, nil, next); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var replacement int64
+			if err := db.NewRaw(`SELECT recheck_job_id FROM matching_apply_request WHERE apply_operation_id=?`, id).Scan(ctx, &replacement); err != nil || replacement == next {
+				t.Fatalf("missing recheck not recovered: %v", err)
+			}
+			next = replacement
+		}
+		var count int
+		if err := db.NewRaw(`SELECT count(*) FROM river_job WHERE kind=? AND args->>'operation_id'=? AND state='available' AND max_attempts=1`,
+			(persistence.CurrentArtistCalculationJobArgs{}).Kind(), id.String()).Scan(ctx, &count); err != nil || count != 1 {
+			t.Fatalf("expected one cache-only calculation: %d %v", count, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running',attempt=1,attempted_at=now() WHERE id=?`, next); err != nil {
+			t.Fatal(err)
+		}
+		scores := 0
+		score := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
+			scores++
+			if input.PairThreshold != threshold {
+				t.Fatalf("recheck used stale threshold: %v", input.PairThreshold)
+			}
+			key, err := service.MatchingApplyKey(ctx, input, header)
+			if err != nil || !errors.Is(setup.ReserveAutomaticScore(ctx, groupID, key, jobID), persistence.ErrAutomaticScoreBlocked) {
+				t.Fatalf("competing admission crossed the score fence: %v", err)
+			}
+			if i == 0 {
+				// Competing dispatchers share a durable veto even if the winner
+				// exits without publishing. B must not evict failed A.
+				other := input
+				other.PairThreshold = .73
+				a, err := service.MatchingApplyKey(ctx, other, header)
+				if err != nil {
+					t.Fatal(err)
+				}
+				start := make(chan struct{})
+				results := make(chan error, 2)
+				for _, owner := range []int64{next + 1000, next + 1001} {
+					go func() {
+						<-start
+						results <- setup.ReserveAutomaticScore(ctx, groupID, a, owner)
+					}()
+				}
+				close(start)
+				first, second := <-results, <-results
+				if first != nil {
+					first, second = second, first
+				}
+				if first != nil || !errors.Is(second, persistence.ErrAutomaticScoreBlocked) {
+					t.Fatalf("score reservation race: %v / %v", first, second)
+				}
+				other.PairThreshold = .74
+				b, err := service.MatchingApplyKey(ctx, other, header)
+				if err != nil || b == a {
+					t.Fatalf("changed threshold: %v", err)
+				}
+				if err := setup.ReserveAutomaticScore(ctx, groupID, b, next+1002); err != nil {
+					t.Fatal(err)
+				}
+				if err := setup.ReleaseAutomaticScore(ctx, groupID, next+1002); err != nil {
+					t.Fatal(err)
+				}
+				other.PairThreshold = .73
+				if _, err := service.ScoreAutomaticArtist(ctx, setup, jobID, other, 0); !errors.Is(err, persistence.ErrAutomaticScoreBlocked) {
+					t.Fatalf("A after B was scored again: %v", err)
+				}
+			}
+			evidence, err := service.ReevaluateCurrentMatching(ctx, input, header)
+			if i == 0 && err == nil {
+				setup.CheckRecheckPublicationForTest(t, id, next, input, header, evidence, service.MatchingApplyKey)
+			}
+			return evidence, err
+		}
+		for range 2 {
+			if err := setup.ReevaluateMatching(ctx, id, next, 1, service.MatchingApplyKey, score); err != nil || scores != 1 {
+				t.Fatalf("recheck: scores=%d err=%v", scores, err)
+			}
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='completed',finalized_at=now() WHERE id=?`, next); err != nil {
+			t.Fatal(err)
+		}
+		if err := setup.RecoverMatchingRuntimeForTerminalJob(ctx, nil, next); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

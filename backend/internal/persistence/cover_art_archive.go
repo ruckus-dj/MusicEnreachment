@@ -40,6 +40,7 @@ var ErrCoverArtArchiveImageNotFound = errors.New("cover art archive image not fo
 // whether that listing is fully downloaded and definitive.
 type CoverArtArchiveRelease struct {
 	frontVersion          string
+	frontCheckpoint       string
 	policyVersion         string
 	policyCovers          string
 	ReleaseMBID           string
@@ -512,7 +513,10 @@ func (repository *LibraryRepository) RecordCoverArtArchiveFrontError(ctx context
 		if err := guardFrontWrite(ctx, tx, mbid); err != nil {
 			return err
 		}
-		return writeNegativeFront(ctx, tx, mbid, "front_error=?", message)
+		if err := writeNegativeFront(ctx, tx, mbid, "front_error=?", message); err != nil {
+			return err
+		}
+		return advanceMediaFront(ctx, tx, mbid)
 	})
 }
 
@@ -656,13 +660,13 @@ func (repository *LibraryRepository) ReadCoverArtArchiveRelease(ctx context.Cont
 		var checked json.RawMessage
 		err := tx.NewRaw(`SELECT COALESCE(front_status, 'unchecked'), front_image_id, front_checked_at, front_error, front_absence_providers,
 			COALESCE(gallery_status, 'unchecked'), gallery_listed_at, gallery_checked_at, gallery_error,
-			`+frontVersionSQL+`, COALESCE(p.xmin::text, ''), COALESCE((p.setting_value::jsonb->'covers')::text, '')
+			`+frontVersionSQL+`, `+frontCheckpointSQL+`, COALESCE(p.xmin::text, ''), COALESCE((p.setting_value::jsonb->'covers')::text, '')
 			FROM (VALUES (?::uuid)) AS edition(id)
 			LEFT JOIN cover_art_archive_release r ON r.release_mbid=edition.id
 			LEFT JOIN app_setting p ON p.setting_name='media_provider_policy'`, mbid).
 			Scan(ctx, &result.FrontStatus, &result.FrontImageID, &result.FrontCheckedAt, &result.FrontError, &checked,
 				&result.GalleryStatus, &result.GalleryListedAt, &result.GalleryCheckedAt, &result.GalleryError,
-				&result.frontVersion, &result.policyVersion, &result.policyCovers)
+				&result.frontVersion, &result.frontCheckpoint, &result.policyVersion, &result.policyCovers)
 		if err != nil {
 			return err
 		}

@@ -14,6 +14,10 @@ import (
 )
 
 type reconcileOutageFallbackStub struct {
+	failed        map[string]bool
+	comparisons   int
+	healthy       uuid.UUID
+	healthyVisits int
 	resumed       uuid.UUID
 	changes       *persistence.LocalEditionChanges
 	finalist      *catalogdb.MatchingRelease
@@ -35,7 +39,26 @@ type reconcileOutageFallbackStub struct {
 	settlements   []persistence.AutomaticLocalFallbackSettlement
 }
 
-func (stub *reconcileOutageFallbackStub) ReadLocalEditionChanges(context.Context, uuid.UUID, int64, bool) (*persistence.LocalEditionChanges, error) {
+func (stub *reconcileOutageFallbackStub) CompareIncomingLocal(_ context.Context, _ uuid.UUID, _ int64, key string, compare func() error) (bool, error) {
+	if stub.failed[key] {
+		return true, nil
+	}
+	stub.comparisons++
+	if err := compare(); err != nil {
+		if stub.failed == nil {
+			stub.failed = make(map[string]bool)
+		}
+		stub.failed[key] = true
+		return true, nil
+	}
+	return false, nil
+}
+
+func (stub *reconcileOutageFallbackStub) ReadLocalEditionChanges(_ context.Context, groupID uuid.UUID, _ int64, _ bool) (*persistence.LocalEditionChanges, error) {
+	if groupID == stub.healthy && groupID != uuid.Nil {
+		stub.healthyVisits++
+		return nil, nil
+	}
 	return stub.changes, nil
 }
 
@@ -121,7 +144,7 @@ type reconcileLocalLayoutStub struct {
 	layout MatchingLocalLayoutStage
 }
 
-func (stub reconcileLocalLayoutStub) CalculateLayout(context.Context, []persistence.IncomingGroupingCapture, float64) (MatchingLocalLayoutStage, error) {
+func (stub reconcileLocalLayoutStub) CalculateLayout(context.Context, []persistence.IncomingGroupingCapture, float64, *localComparison) (MatchingLocalLayoutStage, error) {
 	return stub.layout, nil
 }
 
@@ -170,7 +193,7 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 			Captures: []persistence.IncomingGroupingCapture{matchingLayoutIncomingCapture(memberID, uuid.New(), 1)},
 		}
 		stub := &reconcileOutageFallbackStub{target: target, changes: changes}
-		layout, err := scoreLocalEditions(t.Context(), target, changes.Layouts.Releases)
+		layout, err := scoreLocalEditions(t.Context(), target, changes.Layouts.Releases, nil)
 		if err != nil || layout.Stage.ProviderReleaseID == nil || *layout.Stage.ProviderReleaseID != winner.ID {
 			t.Fatalf("changed editions: %+v, %v", layout, err)
 		}
@@ -214,6 +237,35 @@ func TestCurrentReconciliationHandlesOutageLocalFallbackBeforeArtistAdmission(t 
 		}
 		if len(provider.queries) != 0 || len(admission.groups) != 0 || len(requests.acked) != 0 || stub.resolutions != 0 {
 			t.Fatal("Local-only review reopened a settled generation")
+		}
+
+		// The winner cannot be projected with a missing position ID. A
+		// terminal failure must neither snooze this event nor hide the next group.
+		stub.healthy = uuid.MustParse("ffffffff-ffff-ffff-ffff-ffffffffffff")
+		reconciler.snapshots = reconcileSnapshotStub{reconcileTestSnapshot(t, map[uuid.UUID]string{groupID: "Artist", stub.healthy: "Other"}, nil)}
+		requests.requests = append(requests.requests, persistence.IncomingMatchingCurrentRequest{
+			GroupID: stub.healthy, RequestedGeneration: 1, ReconciledGeneration: 1, LocalOnly: true,
+		})
+		changes.Layouts.Releases = []catalogdb.MatchingRelease{winner}
+		winner.Tracks[0].ID = uuid.Nil
+		before := stub.comparisons
+		for i, threshold := range []float64{.7, .6, .7} {
+			stub.target.Threshold = threshold
+			if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil || stub.localResult.Failure == nil ||
+				len(stub.localResult.Evidence) != 0 || stub.healthyVisits != i+1 {
+				t.Fatalf("failed Local stage %d: visits=%d result=%+v err=%v", i, stub.healthyVisits, stub.localResult, err)
+			}
+		}
+		if stub.comparisons != before+2 || len(requests.acked) != 0 || len(stub.failed) != 2 {
+			t.Fatalf("Local comparison replay: calls=%d failures=%d ack=%v", stub.comparisons-before, len(stub.failed), requests.acked)
+		}
+		stub.generation, stub.runID = 8, uuid.New()
+		requests.requests = requests.requests[:1]
+		requests.requests[0].LocalOnly, requests.requests[0].ReconciledGeneration = false, 7
+		if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil || len(stub.settlements) != 1 ||
+			stub.settlements[0].Failure == nil || len(stub.settlements[0].Evidence) != 0 ||
+			stub.settlements[0].OutageRunID != stub.runID || stub.comparisons != before+2 || len(admission.groups) != 0 {
+			t.Fatalf("outage did not settle the failed graph as review: %+v, %v", stub.settlements, err)
 		}
 	})
 

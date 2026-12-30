@@ -33,6 +33,22 @@ func (err AutomaticAlbumPositionBusy) Error() string { return err.Unwrap().Error
 
 func (err AutomaticAlbumPositionBusy) Unwrap() error { return ErrAutomaticAlbumCurrentPositionBusy }
 
+func albumGrantChange(ctx context.Context, row *automaticAlbumPrerequisiteRow, request PublicationAutoAlbumRequest, size int) error {
+	field := "local_layout"
+	switch {
+	case row.OutputEpoch != request.OutputEpoch:
+		field = "output_epoch"
+	case row.ReleaseID != request.ReleaseID:
+		field = "album_release"
+	case size != len(request.Scope):
+		field = "scope_size"
+	default:
+		return deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, field,
+			len(request.LocalLayout) != 0, len(row.LocalLayout) != 0, !bytes.Equal(row.LocalLayout, request.LocalLayout))
+	}
+	return deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, field, true, true, true)
+}
+
 // DispatchCurrentAutomaticAlbum records only delivery ownership, not the
 // inputs that made the positions runnable.
 func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx context.Context, request PublicationAutoAlbumRequest, positions []uuid.UUID, client RiverInserter) (bool, error) {
@@ -53,11 +69,12 @@ func (repository *SetupManagerRepository) DispatchCurrentAutomaticAlbum(ctx cont
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) ||
 			!bytes.Equal(row.LocalLayout, request.LocalLayout) {
-			return automaticAlbumDispatchConflict("position_dispatch_grant_changed", ErrPublicationAdmissionInputsChanged)
+			return automaticAlbumDispatchConflict("position_dispatch_grant_changed", albumGrantChange(ctx, row, request, len(scope)))
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("position_dispatch_scope_changed", ErrPublicationAdmissionInputsChanged)
+				return automaticAlbumDispatchConflict("position_dispatch_scope_changed",
+					deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "album_scope", true, true, true))
 			}
 		}
 		for _, position := range scope {
@@ -270,7 +287,7 @@ func recheckAutomaticAlbumDemandAuthority(ctx context.Context, tx bun.Tx, grant 
 		return fmt.Errorf("recheck automatic album demand grant: %w", err)
 	}
 	if !sameGrant {
-		return automaticAlbumDispatchConflict(conflictReason, ErrPublicationAdmissionInputsChanged)
+		return automaticAlbumDispatchConflict(conflictReason, deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "dispatch_grant", true, true, !sameGrant))
 	}
 	return ErrPublicationAlbumDeliveryStale
 }

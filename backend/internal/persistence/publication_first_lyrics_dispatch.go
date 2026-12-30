@@ -41,11 +41,12 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstLyrics(ctx c
 			return ErrPublicationAlbumDeliveryStale
 		}
 		if row.OutputEpoch != request.OutputEpoch || row.ReleaseID != request.ReleaseID || len(scope) != len(request.Scope) {
-			return automaticAlbumDispatchConflict("lyrics_demand_grant_changed", ErrPublicationAdmissionInputsChanged)
+			return automaticAlbumDispatchConflict("lyrics_demand_grant_changed", albumGrantChange(ctx, row, request, len(scope)))
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("lyrics_demand_scope_changed", ErrPublicationAdmissionInputsChanged)
+				return automaticAlbumDispatchConflict("lyrics_demand_scope_changed",
+					deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "album_scope", true, true, true))
 			}
 		}
 		for _, position := range scope {

@@ -215,7 +215,9 @@ const scanPipelinePublicationWorkloadCTEs = `
 					'lyrics', lyrics_job.state, lyrics_job.scheduled_at, lyrics_job.id),
 				(3, cover.job_id IS NOT NULL AND NOT cover.exhausted,
 					CASE WHEN cover.position_id=pos.position_id THEN 'cover' ELSE 'cover_dependency' END,
-					cover_job.state,cover_job.scheduled_at,cover_job.id),
+					CASE WHEN cover.mb_checkpoint->>'stage' IN ('waiting','ready') THEN 'pending' ELSE cover_job.state END,
+					cover_job.scheduled_at,CASE WHEN cover.mb_checkpoint->>'stage' NOT IN ('waiting','ready')
+						OR cover.mb_checkpoint IS NULL THEN cover_job.id END),
 				(4, true, 'planner', planner.state, planner.scheduled_at, planner.id)
 			) AS candidates(priority,owned,role,state,scheduled_at,job_id)
 			WHERE candidates.owned ORDER BY candidates.priority LIMIT 1
@@ -258,6 +260,7 @@ const scanPipelinePublicationWorkloadCTEs = `
 		UNION
 		SELECT scan_operation_id,scan_attempt,output_epoch,position_id,
 			CASE
+				WHEN role IN ('cover','cover_dependency') AND state='pending' THEN 'waiting_dependency'
 				WHEN role='cover_dependency' AND state IN ('running','available','scheduled','retryable') THEN 'waiting_dependency'
 				WHEN role='cover_dependency' THEN 'blocked'
 				WHEN state='running' THEN 'active'

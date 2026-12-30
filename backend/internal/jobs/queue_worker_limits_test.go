@@ -3,16 +3,44 @@ package jobs
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
 
 func TestQueueWorkerLimitsExposeUserFacingPools(t *testing.T) {
+	// A restored job bypasses insertion middleware. It must still be refused
+	// before any unregistered worker can dispatch on the provider queue.
+	row := &rivertype.JobRow{ID: 1, Queue: persistence.MusicBrainzFetchQueue, Kind: (service.ScanSourceJobArgs{}).Kind(),
+		Attempt: 1, AttemptedAt: new(time.Time), EncodedArgs: []byte("{}")}
+	if _, err := WithMusicBrainzDelivery(t.Context(), nil, nil, row); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		t.Fatalf("unregistered MusicBrainz execution: %v", err)
+	}
+	for _, args := range []river.JobArgs{
+		service.ProviderFetchOperationArgs{}, service.MusicBrainzTTLBackgroundArgs{}, service.MatchingEvaluationOperationArgs{},
+		persistence.FallbackArtistCatalogArgs{}, persistence.MatchingLocalRecheckFetchArgs{}, persistence.GenreCatalogRefreshArgs{},
+		persistence.MusicBrainzGroupArgs{}, persistence.MusicBrainzArtistCardArgs{}, persistence.MusicBrainzCatalogEntityArgs{},
+		persistence.PublishedSearchArgs{},
+	} {
+		if got := musicBrainzDeliveryArgs(args.Kind()); got == nil || got.Kind() != args.Kind() {
+			t.Fatalf("missing MusicBrainz decoder for %s", args.Kind())
+		}
+	}
+	protected := persistence.MusicBrainzForegroundJobKinds()
+	if !slices.Contains(protected, (service.MatchingEvaluationOperationArgs{}).Kind()) ||
+		!slices.Contains(protected, (service.OperationJobArgs{}).Kind()) ||
+		slices.Contains(protected, (persistence.PublishedSearchArgs{}).Kind()) ||
+		slices.Contains(protected, persistence.MusicBrainzTTLBackgroundJobKind) {
+		t.Fatalf("unexpected protected kinds: %v", protected)
+	}
 	limits := NewQueueWorkerLimits(WorkerCapacity{
 		SourceAnalysis:        3,
 		MusicBrainzSelfHosted: 5,

@@ -17,15 +17,15 @@ import (
 const CurrentFirstPublicationReturnedStage = "returned_to_dispatcher"
 
 var publicationReturnDiagnostic = deliverydiagnostic.Facts{
-	Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+	Reason: "reason_unknown", Stage: deliverydiagnostic.StageReadingState,
 	Impact: deliverydiagnostic.ImpactFailed, RetryCondition: deliverydiagnostic.RetryInputsRefreshed,
 	NextStep: deliverydiagnostic.NextCheckInputs,
 }
 
-func writePublicationReturnDiagnosticTx(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard) (bool, error) {
+func writePublicationReturnDiagnosticTx(ctx context.Context, tx bun.Tx, guard PublicationDeliveryGuard, facts deliverydiagnostic.Facts) (bool, error) {
 	return writeTerminalOperationDiagnosticTx(ctx, tx.Tx,
 		OperationDiagnosticOwner{OperationID: guard.OperationID, OperationAttempt: guard.ApplicationAttempt},
-		guard.RiverJobID, publicationReturnDiagnostic)
+		guard.RiverJobID, facts)
 }
 
 func returnCurrentFirstStartTx(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot,

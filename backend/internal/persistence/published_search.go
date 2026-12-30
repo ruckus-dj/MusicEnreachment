@@ -21,7 +21,7 @@ type PublishedSearchResult struct {
 	Evidence []MatchingProviderLayoutEvidence
 }
 
-// Provider retrieval and scoring take place outside both transactions.
+// Release the read transaction before retrieving candidates.
 func (repository *ProviderCacheRepository) ReadPublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time) (PublishedAlbum, error) {
 	var album PublishedAlbum
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
@@ -65,6 +65,37 @@ func (result PublishedSearchResult) validate(ctx context.Context, tx bun.Tx, arg
 	return nil
 }
 
+// The provider call has finished. Revalidate its evidence before admitting
+// a trial. CompletePublishedSearch still repeats all live application checks.
+func (repository *ProviderCacheRepository) ScorePublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time,
+	album PublishedAlbum, evidence PublishedSearchResult, score PublishedChangeScorer,
+) (PublishedSearchResult, error) {
+	var result PublishedSearchResult
+	err := runEditionTx(ctx, repository.db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+			return err
+		}
+		provider, err := lockPublishedSearch(ctx, tx, args, now)
+		if err != nil {
+			return err
+		}
+		if err := evidence.validate(ctx, tx, args, provider); err != nil {
+			return err
+		}
+		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, album); err != nil {
+			return err
+		}
+		if _, err := lockPublishedExecution(ctx, tx, args); err != nil {
+			return err
+		}
+		attempt.now = now
+		attempt.pending = "{}"
+		result, err = attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, score)
+		return err
+	})
+	return result, err
+}
+
 func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time, expected PublishedAlbum, result PublishedSearchResult) error {
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -87,12 +118,21 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, expected); err != nil {
 			return err
 		}
+		owner, err := lockPublishedExecution(ctx, tx, args)
+		if err != nil {
+			return err
+		}
 		if err := addPublishedBindings(ctx, tx, args, provider, expected, result); err != nil {
 			return err
 		}
-		return writeCurrentMatchingRow(ctx, tx, "finish published catalog search",
-			`UPDATE catalog_search_schedule SET delivery_id=NULL,retry_after=NULL,last_success_at=?
-				WHERE release_id=? AND code=? AND delivery_id=? AND pending_local_editions='{}'::jsonb`, now, args.ReleaseID, args.Code, args.DeliveryID)
+		err = writeCurrentMatchingRow(ctx, tx, "finish published catalog search",
+			`UPDATE catalog_search_schedule SET delivery_id=NULL,mb_river_job_id=NULL,retry_after=NULL,last_success_at=?
+				WHERE release_id=? AND code=? AND delivery_id=? AND pending_local_editions='{}'::jsonb
+				AND (?::bigint IS NULL OR mb_river_job_id=?)`, now, args.ReleaseID, args.Code, args.DeliveryID, owner, owner)
+		if owner != nil && errors.Is(err, errMatchingClaimLost) {
+			return ErrIncomingMatchConflict
+		}
+		return err
 	})
 }
 

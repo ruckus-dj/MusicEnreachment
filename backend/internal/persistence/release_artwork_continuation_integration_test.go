@@ -63,6 +63,9 @@ func TestReleaseArtworkContinuationRecoveryPostgreSQL(t *testing.T) {
 	t.Parallel()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	client := openPublicationRiver(t, db)
+	t.Run("shared provider result after River loss", func(t *testing.T) {
+		checkMediaProviderRecovery(t, db, client)
+	})
 	for _, tt := range []struct {
 		name        string
 		disposition string

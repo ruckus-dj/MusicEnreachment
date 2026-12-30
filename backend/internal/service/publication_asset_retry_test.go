@@ -278,39 +278,46 @@ func TestPrepareAutomaticLyricsRetryUsesExactCurrentDurationAndStripsLyrics(t *t
 	}
 }
 
-func TestPrepareAutomaticLyricsRetryReturnsAbsenceOnProviderMiss(t *testing.T) {
-	fixture := newAutomaticLyricsRetryFixture(t)
-	fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupNotFound}
-	match := fixture.repository.capture.Current.LyricsMatch
-	match.Duration = 183.375
-	fixture.expectPrepared(t, persistence.PublicationPreparedLyrics{
-		Mode: "synced", Source: "none", MeasuredDuration: match.Duration, LookupKey: persistence.PublicationLyricsKey(match, "synced"),
-	}, 1, 1)
-}
-
-func TestAutomaticLyricsRetryDoesNotHandOffUnconfirmedAbsence(t *testing.T) {
-	for _, name := range []string{"disabled", "changed tags", "changed lyrics", "missing duration", "network failure", "empty reply", "unknown fallback"} {
-		t.Run(name, func(t *testing.T) {
+func TestAutomaticLyricsRetryAbsence(t *testing.T) {
+	const unconfirmed = "DoesNotHandOffUnconfirmedAbsence/"
+	for _, test := range []struct {
+		name  string
+		calls int
+	}{
+		{"ReturnsAbsenceOnProviderMiss", 1},
+		{unconfirmed + "disabled", 0},
+		{unconfirmed + "changed tags", 0},
+		{unconfirmed + "changed lyrics", 0},
+		{unconfirmed + "missing duration", 0},
+		{unconfirmed + "network failure", 1},
+		{unconfirmed + "empty reply", 1},
+		{unconfirmed + "unknown fallback", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			fixture := newAutomaticLyricsRetryFixture(t)
 			capture := fixture.repository.capture
-			capture.MaxAttempts = capture.Guard.RiverAttempt
-			calls := 0
-			switch name {
-			case "disabled":
+			var want *persistence.PublicationPreparedLyrics
+			switch test.name {
+			case "ReturnsAbsenceOnProviderMiss":
+				fixture.lookup.result = lrclib.LookupResult{Outcome: lrclib.LookupNotFound}
+				match := capture.Current.LyricsMatch
+				match.Duration = 183.375
+				want = &persistence.PublicationPreparedLyrics{
+					Mode: "synced", Source: "none", MeasuredDuration: match.Duration, LookupKey: persistence.PublicationLyricsKey(match, "synced"),
+				}
+			case unconfirmed + "disabled":
 				capture.Current.LRCLIBEnabled = false
-			case "changed tags":
+			case unconfirmed + "changed tags":
 				capture.Input.DesiredTags["TITLE"] = []string{"changed"}
-			case "changed lyrics":
+			case unconfirmed + "changed lyrics":
 				capture.Input.AutomaticLyricsRetry.CurrentAssets.Lyrics.SHA256 = strings.Repeat("a", 64)
-			case "missing duration":
+			case unconfirmed + "missing duration":
 				fixture.commands.probeOutput = []byte(`{"format":{"duration":"N/A"}}`)
-			case "network failure":
+			case unconfirmed + "network failure":
 				fixture.lookup.err = errors.New("offline")
-				calls = 1
-			case "empty reply":
+			case unconfirmed + "empty reply":
 				fixture.lookup.result = lrclib.LookupResult{}
-				calls = 1
-			case "unknown fallback":
+			case unconfirmed + "unknown fallback":
 				match := &capture.Current.LyricsMatch
 				match.Artist, match.FallbackArtist = "Current; Artist", match.Artist
 				fixture.service.lyrics.provider.Load = func(ctx context.Context, query lrclib.Metadata, _ domain.CatalogMode) (lrclib.LookupResult, error) {
@@ -320,10 +327,17 @@ func TestAutomaticLyricsRetryDoesNotHandOffUnconfirmedAbsence(t *testing.T) {
 					}
 					return fixture.lookup.Lookup(ctx, query)
 				}
-				calls = 2
 			}
-			if err := fixture.prepareAssets(); err == nil || fixture.repository.prepared != nil || fixture.lookup.callCount() != calls {
-				t.Fatalf("receipt=%+v, calls=%d, err=%v", fixture.repository.prepared, fixture.lookup.callCount(), err)
+			if want == nil {
+				capture.MaxAttempts = capture.Guard.RiverAttempt
+			}
+			err := fixture.prepareAssets()
+			got := fixture.repository.prepared
+			if (err != nil) != (want == nil) || (got == nil) != (want == nil) || fixture.lookup.callCount() != test.calls {
+				t.Fatalf("receipt=%+v, calls=%d, err=%v", got, fixture.lookup.callCount(), err)
+			}
+			if want != nil && (*got != *want || fixture.commands.probeCalls != 1) {
+				t.Fatalf("receipt=%+v, want %+v, probes=%d", got, want, fixture.commands.probeCalls)
 			}
 		})
 	}
@@ -349,28 +363,33 @@ func TestPrepareAutomaticLyricsRetryRejectsChangedCurrentWitness(t *testing.T) {
 	}
 }
 
-func TestPrepareAutomaticLyricsRetryTreatsProbeFailureAsLocalError(t *testing.T) {
-	fixture := newAutomaticLyricsRetryFixture(t)
-	fixture.commands.probeErr = errors.New("probe unavailable")
-	_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
-	if err == nil || !strings.Contains(err.Error(), "probe current publication duration") {
-		t.Fatalf("probe failure error = %v", err)
-	}
-	if fixture.lookup.callCount() != 0 {
-		t.Fatal("provider was consulted after a local probe failure")
-	}
-}
-
-func TestPrepareAutomaticLyricsRetryTreatsUnknownProbeQuiescenceAsLocalError(t *testing.T) {
-	fixture := newAutomaticLyricsRetryFixture(t)
-	unknown := false
-	fixture.commands.probeQuiescence = &unknown
-	_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
-	if err == nil || !strings.Contains(err.Error(), "duration probe quiescence") {
-		t.Fatalf("unknown probe quiescence error = %v", err)
-	}
-	if fixture.lookup.callCount() != 0 {
-		t.Fatal("provider was consulted without established probe quiescence")
+func TestPrepareAutomaticLyricsRetryLocalProbeErrors(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		probeErr        error
+		probeQuiescence *bool
+		wantErr         string
+	}{
+		{
+			name:     "TreatsProbeFailureAsLocalError",
+			probeErr: errors.New("probe unavailable"),
+			wantErr:  "probe current publication duration",
+		},
+		{
+			name:            "TreatsUnknownProbeQuiescenceAsLocalError",
+			probeQuiescence: new(false),
+			wantErr:         "duration probe quiescence",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newAutomaticLyricsRetryFixture(t)
+			fixture.commands.probeErr = test.probeErr
+			fixture.commands.probeQuiescence = test.probeQuiescence
+			_, err := fixture.service.prepareAutomaticLyricsRetry(context.Background(), fixture.repository.capture)
+			if err == nil || !strings.Contains(err.Error(), test.wantErr) || fixture.lookup.callCount() != 0 {
+				t.Fatalf("probe error = %v, want containing %q, provider calls = %d", err, test.wantErr, fixture.lookup.callCount())
+			}
+		})
 	}
 }
 

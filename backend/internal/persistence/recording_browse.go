@@ -132,6 +132,24 @@ type RecordingProbe struct {
 	registration int64
 }
 
+type recordingProbeReservationKey struct{}
+
+// A deferred probe must not consume its one-shot claim.
+func WithRecordingProbeReservation(ctx context.Context, scope MatchingCanonicalScope, manual bool, mbid string, result *RecordingProbe) context.Context {
+	return context.WithValue(ctx, recordingProbeReservationKey{}, func(tx bun.Tx) error {
+		cache := ProviderCacheRepository{db: tx}
+		probe, claimed, err := cache.RecordingProbe(ctx, scope, manual, mbid)
+		if err != nil {
+			return err
+		}
+		if !claimed {
+			return musicbrainz.ErrTemporarilyUnavailable
+		}
+		*result = probe
+		return nil
+	})
+}
+
 func (repository *ProviderCacheRepository) RecordingProbe(ctx context.Context, scope MatchingCanonicalScope, manual bool, mbid string) (RecordingProbe, bool, error) {
 	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
 	if !ok || !stamp.Valid() || !validCanonicalScope(scope) || mbid != "" && !validCanonicalID(mbid) {

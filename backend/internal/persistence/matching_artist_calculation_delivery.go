@@ -27,6 +27,7 @@ const currentArtistMaxInputDisplacements = 3
 // and the inputs that exist at its own calculation start.
 type CurrentArtistCalculationJobArgs struct {
 	OperationID uuid.UUID `json:"operation_id"`
+	Recheck     bool      `json:"recheck,omitempty"`
 }
 
 func (CurrentArtistCalculationJobArgs) Kind() string { return "matching_artist_calculation_v1" }
@@ -151,7 +152,11 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 			if err != nil {
 				return fmt.Errorf("park current artist delivery: decode wait: %w", err)
 			}
-			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, true)
+			origin := artistPreScore
+			if started {
+				origin = artistPostScore
+			}
+			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, origin, cause)
 		}
 		if err := route.transition(ctx, tx, client, next, now); err != nil {
 			return err
@@ -386,7 +391,7 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 			if route.extraWake() {
 				return route.consumeIncompleteExtraWake(ctx, tx, now)
 			}
-			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, false)
+			next = reconsiderCurrentArtistDelivery(runID, selection, wait, now, artistDispatch, inputErr)
 		case errors.Is(inputErr, errArtistIdentificationChanged):
 			generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, phase.GroupID)
 			if err != nil {
@@ -523,8 +528,27 @@ func (phase currentArtistDeliveryPhase) calculationWait() (currentArtistWait, er
 	return wait, nil
 }
 
+type artistReconsideration uint8
+
+const (
+	artistDispatch artistReconsideration = iota
+	artistPreScore
+	artistPostScore
+)
+
+func artistDisplacementReason(cause error) string {
+	switch {
+	case currentArtistInputIncomplete(cause):
+		return "dependency_pending"
+	case deliverydiagnostic.HasInputChange(cause):
+		return "inputs_changed"
+	default:
+		return "reason_unknown"
+	}
+}
+
 func reconsiderCurrentArtistDelivery(
-	runID uuid.UUID, selection currentArtistSelection, wait currentArtistWait, now time.Time, fromCompute bool,
+	runID uuid.UUID, selection currentArtistSelection, wait currentArtistWait, now time.Time, origin artistReconsideration, cause error,
 ) currentArtistTransition {
 	firstWait := wait.Deadline == nil
 	if wait.Deadline == nil {
@@ -537,17 +561,19 @@ func reconsiderCurrentArtistDelivery(
 			facts: deliverydiagnostic.Facts{Reason: "retry_window_expired", RetryCondition: deliverydiagnostic.RetryDependencyReady, NextStep: deliverydiagnostic.NextCheckInputs},
 		}
 	}
-	if fromCompute {
+	// Both compute handoffs wake the dispatcher immediately. Only a result
+	// displaced after scoring spends the displacement budget.
+	if origin == artistPostScore {
 		if wait.InputDisplacements >= currentArtistMaxInputDisplacements {
 			return currentArtistTransition{
 				state: "failed", failure: "Current matching inputs kept changing. Retry to evaluate them again.",
-				facts: deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs},
+				facts: deliverydiagnostic.Facts{Reason: artistDisplacementReason(cause), RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs},
 			}
 		}
 		wait.InputDisplacements++
 	}
 	next := now
-	if !fromCompute {
+	if origin == artistDispatch {
 		next = now.Add(time.Minute)
 		if next.After(*wait.Deadline) {
 			next = *wait.Deadline
@@ -557,7 +583,7 @@ func reconsiderCurrentArtistDelivery(
 		state: "waiting_provider", stage: "waiting_provider", job: MatchingEvaluationWakeArgs{OperationID: runID},
 		opts: &river.InsertOpts{Queue: MatchingLocalQueue, ScheduledAt: next},
 	}
-	if firstWait || fromCompute {
+	if firstWait || origin != artistDispatch {
 		transition.phase, transition.selection = &wait, selection
 	}
 	return transition

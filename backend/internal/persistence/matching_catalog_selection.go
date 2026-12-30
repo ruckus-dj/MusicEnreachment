@@ -19,14 +19,21 @@ func (repository *SetupManagerRepository) SetLocalAlbumScorer(scorer Publication
 // ResolveCatalogSelection resumes after Local is durable and MB has been
 // admitted (or disabled). The MB publisher runs the same choice when it finishes.
 func (repository *IncomingMatchCandidateRepository) ResolveCatalogSelection(ctx context.Context, groupID uuid.UUID, generation int64) error {
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	return runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		locked, err := repository.lockCatalogSelection(ctx, tx, groupID, generation)
 		if err != nil {
 			return err
 		}
+		secondaryCtx := ctx
+		if locked.CurrentRunID != nil {
+			secondaryCtx, err = attempt.beginSecondary(ctx, tx, groupID, "musicbrainz")
+			if err != nil {
+				return err
+			}
+		}
 		setup := NewSetupManagerRepository(repository.db)
 		setup.SetRiverInserter(repository.riverInserter)
-		if err := setup.resolveCatalogSelectionTx(ctx, tx, repository, groupID, locked, true); err != nil {
+		if err := setup.resolveCatalogSelectionTx(secondaryCtx, tx, repository, groupID, locked, true); err != nil {
 			return err
 		}
 		if err := NewSourceInventoryRepository(repository.db).AcknowledgeCurrentRequestWith(ctx, tx, groupID, generation); err != nil {
@@ -102,11 +109,15 @@ func readCatalogSelection(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (ca
 		if err := json.Unmarshal([]byte(raw), &choice.local); err != nil {
 			return choice, err
 		}
-		outcome, err := decodeMatchingApplyOutcome(choice.local.Evidence)
-		if err != nil || outcome.GroupID != groupID {
-			return choice, ErrIncomingMatchConflict
+		if choice.local.Failure != nil {
+			local.Failed = true
+		} else {
+			outcome, err := decodeMatchingApplyOutcome(choice.local.Evidence)
+			if err != nil || outcome.GroupID != groupID {
+				return choice, ErrIncomingMatchConflict
+			}
+			local.Outcome = outcome.Outcome
 		}
-		local.Outcome = outcome.Outcome
 	}
 	choice.selectCatalog(policies, publication, local, changed, active)
 	if choice.pending && !active && !changed && local.Outcome == "unique" && publication.outcome == "" {
@@ -136,11 +147,7 @@ func readCatalogSelection(ctx context.Context, tx bun.Tx, groupID uuid.UUID) (ca
 	}
 	if choice.code == "musicbrainz" {
 		if _, waits := publication.catalogChoice(policies, CatalogOutcome{}); waits {
-			// A lower-priority MB result depends on a still valid Local miss.
-			if _, err := RecheckMatchingLayoutTargetTx(ctx, tx, groupID, choice.local.LayoutTarget); err != nil {
-				return choice, err
-			}
-			if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, choice.local.HeaderDigest, choice.local.ReleaseIDs, choice.local.LayoutDigest); err != nil {
+			if err := choice.local.validateBeforeMusicBrainz(ctx, tx, groupID); err != nil {
 				return choice, err
 			}
 		}
@@ -239,7 +246,7 @@ func (candidates *IncomingMatchCandidateRepository) applySelectedLocal(ctx conte
 	}
 	// Keep both search results when a publication or manual binding wins
 	// the race. Roll back even the candidate operation and its queued work.
-	return tx.RunInTx(ctx, nil, func(ctx context.Context, nested bun.Tx) error {
+	return tx.RunInTx(ctx, nil, func(_ context.Context, nested bun.Tx) error {
 		return candidates.applyLocalCatalogTx(ctx, nested, commit, generation, &AutomaticLocalFallbackResult{})
 	})
 }
@@ -247,8 +254,11 @@ func (candidates *IncomingMatchCandidateRepository) applySelectedLocal(ctx conte
 func (repository *SetupManagerRepository) enqueueCatalogWinner(ctx context.Context, tx bun.Tx, groupID uuid.UUID, choice catalogSelection) error {
 	var queued bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_apply_request WHERE group_id=? AND evaluation_revision=?)`,
-		groupID, choice.revision).Scan(ctx, &queued); err != nil || queued {
+		groupID, choice.revision).Scan(ctx, &queued); err != nil {
 		return err
+	}
+	if queued {
+		return resumeLocalAppliesTx(ctx, tx, repository.riverInserter, groupID)
 	}
 	return repository.enqueueCurrentMatchingApplyTx(ctx, tx, choice.runID, groupID, choice.revision, choice.kind)
 }
@@ -256,12 +266,15 @@ func (repository *SetupManagerRepository) enqueueCatalogWinner(ctx context.Conte
 // New candidates invalidate a still-running Local calculation. On an
 // acknowledged generation only a proved miss can be reconsidered.
 func (choice *catalogSelection) selectCatalog(policies []CatalogPolicy, publication currentMatchingPublication, local CatalogOutcome, changed, active bool) {
-	if changed && (active || local.Outcome == "infeasible") {
+	if changed && (active || local.Failed || local.Outcome == "infeasible") {
 		if _, waits := publication.catalogChoice(policies, CatalogOutcome{}); waits {
 			for _, policy := range policies {
 				if policy.Code == "local" && policy.Enabled {
 					choice.changedLocal = true
-					choice.waitingLocal = publication.outcome == "unique" && local.Outcome == "infeasible"
+					// Only park an existing apply if MB would still be the
+					// winner without the new Local edit (including policy).
+					previous, _ := publication.catalogChoice(policies, local)
+					choice.waitingLocal = previous == "musicbrainz"
 					local = CatalogOutcome{}
 				}
 			}

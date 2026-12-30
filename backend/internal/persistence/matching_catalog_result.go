@@ -16,27 +16,35 @@ import (
 var ErrLateLocalTargetChanged = fmt.Errorf("late Local target changed: %w", ErrIncomingMatchConflict)
 
 type LocalCatalogResult struct {
-	OutageRunID  *uuid.UUID           `json:"outage_run_id,omitempty"`
-	Changes      *LocalEditionChanges `json:"-"`
-	LayoutTarget json.RawMessage      `json:"layout_target"`
-	Evidence     json.RawMessage      `json:"evidence"`
-	HeaderDigest string               `json:"header_digest"`
-	ReleaseIDs   []uuid.UUID          `json:"release_ids"`
-	LayoutDigest string               `json:"layout_digest"`
+	Failure      *LocalComparisonFailure `json:"failure,omitempty"`
+	OutageRunID  *uuid.UUID              `json:"outage_run_id,omitempty"`
+	Changes      *LocalEditionChanges    `json:"-"`
+	LayoutTarget json.RawMessage         `json:"layout_target"`
+	Evidence     json.RawMessage         `json:"evidence,omitempty"`
+	HeaderDigest string                  `json:"header_digest"`
+	ReleaseIDs   []uuid.UUID             `json:"release_ids"`
+	LayoutDigest string                  `json:"layout_digest"`
 }
 
 // SaveLocalCatalogResult records evidence without selecting an edition or acknowledging the request.
 func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, result LocalCatalogResult,
 ) error {
+	if result.Failure != nil && len(result.Evidence) != 0 {
+		return ErrIncomingMatchConflict
+	}
 	if result.Changes != nil {
 		return repository.commitLocalEditionChanges(ctx, groupID, generation, result)
 	}
-	outcome, err := decodeMatchingApplyOutcome(result.Evidence)
-	if err != nil || outcome.GroupID != groupID {
-		return ErrIncomingMatchConflict
+	var unique bool
+	if result.Failure == nil {
+		outcome, err := decodeMatchingApplyOutcome(result.Evidence)
+		if err != nil || outcome.GroupID != groupID {
+			return ErrIncomingMatchConflict
+		}
+		unique = outcome.Outcome == "unique"
 	}
-	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	return runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		// A concurrent MB apply can turn this delivery into a binding write.
 		// Take the output and source fences before serializing on generation.
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -44,6 +52,14 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		}
 		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{groupID}, true, false); err != nil {
 			return err
+		}
+		secondaryCtx := ctx
+		if unique {
+			var err error
+			secondaryCtx, err = attempt.beginSecondary(ctx, tx, groupID, "local")
+			if err != nil {
+				return err
+			}
 		}
 		if err := writeLocalCatalogResult(ctx, tx, groupID, generation, result); err != nil {
 			return err
@@ -80,7 +96,10 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest); err != nil {
 			return err
 		}
-		return receipt.linkLocal(ctx, tx, groupID, result, repository.secondaryScorer)
+		if result.Failure != nil {
+			return result.Failure.validate(ctx, tx, groupID)
+		}
+		return receipt.linkLocal(secondaryCtx, tx, groupID, result, repository.secondaryScorer)
 	})
 }
 
@@ -103,6 +122,12 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 		}
 		if err := json.Unmarshal([]byte(raw), &result); err != nil {
 			return fmt.Errorf("decode Local catalog result: %w", err)
+		}
+		if result.Failure != nil {
+			// Rebuild the graph before consulting the history. A changed
+			// target may be eligible even within the same generation.
+			result = LocalCatalogResult{}
+			return nil
 		}
 		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest)
 	})
@@ -183,6 +208,16 @@ func writeLocalCatalogResult(ctx context.Context, tx bun.Tx, groupID uuid.UUID, 
 		return err
 	} else if n != 1 {
 		return ErrIncomingMatchConflict
+	}
+	if result.Failure != nil {
+		// Finish this reservation only. Failure never advances last_success_at.
+		if result.Changes != nil && result.Changes.scheduled != uuid.Nil {
+			_, err := tx.ExecContext(ctx, `UPDATE catalog_search_schedule SET delivery_id=NULL
+				WHERE group_id=? AND code='local' AND generation=? AND delivery_id=?`,
+				groupID, generation, result.Changes.scheduled)
+			return err
+		}
+		return nil
 	}
 	if result.Changes == nil || !result.Changes.settled || result.Changes.scheduled != uuid.Nil {
 		return catalogSearchSucceededTx(ctx, tx, groupID, "local", nil, nil, uuid.Nil)

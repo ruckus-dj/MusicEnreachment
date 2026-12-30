@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"path/filepath"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -65,6 +66,9 @@ func (executor *PublicationExecutor) planCurrentFirstExecution(ctx context.Conte
 	}
 	selected := firstPublicationSourceForChoice(&track, choice)
 	if selected == nil || selected.AssociationID != scope.AssociationID || !selected.Selected {
+		if selected != nil && selected.Selected && selected.AssociationID != [16]byte{} && scope.AssociationID != [16]byte{} {
+			deliverydiagnostic.ReportInputDifference(ctx, "source_association", true, true, selected.AssociationID != scope.AssociationID)
+		}
 		return nil, nil
 	}
 	var installation *persistence.ToolInstallation

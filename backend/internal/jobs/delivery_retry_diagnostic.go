@@ -60,7 +60,7 @@ func describeDeliveryCause(err error) deliverydiagnostic.Facts {
 			cause.Reason = facts.Reason
 		}
 		cause.FillMissing(facts)
-		return cause.Safe()
+		return deliveryCauseFacts(cause)
 	}
 	providerReason, status := deliveryProviderFailure(err)
 	facts.FillMissing(deliverydiagnostic.Facts{
@@ -81,7 +81,18 @@ func describeDeliveryCause(err error) deliverydiagnostic.Facts {
 	if facts.Reason == "" {
 		facts.Reason = "reason_unknown"
 	}
-	return facts.Safe()
+	return deliveryCauseFacts(facts)
+}
+
+func deliveryCauseFacts(facts deliverydiagnostic.Facts) deliverydiagnostic.Facts {
+	facts = facts.Safe()
+	if facts.SQLState != "" && facts.Reason == "inputs_changed" {
+		facts.Reason = "database_error"
+		if deliverydiagnostic.IsContentionSQLState(facts.SQLState) {
+			facts.Reason = "database_contention"
+		}
+	}
+	return facts
 }
 
 func deliveryProviderFailure(err error) (code string, status int) {
@@ -145,18 +156,9 @@ func deliveryDomainReason(err error) string {
 	case errors.Is(err, persistence.ErrPublicationSlotClaimLost):
 		// The position must replan, but the slot also checks ownership.
 		return "reason_unknown"
-	case errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh),
-		errors.Is(err, persistence.ErrMatchingArtistHeaderInputsChanged),
-		errors.Is(err, persistence.ErrCurrentArtistWakeInputsChanged),
-		errors.Is(err, persistence.ErrIncomingGroupingConflict),
-		errors.Is(err, persistence.ErrIncomingMatchConflict),
-		errors.Is(err, service.ErrMatchingGroupingDirty),
-		errors.Is(err, service.ErrAutomaticAlbumCurrentInputsChanged),
-		errors.Is(err, persistence.ErrPublicationAdmissionInputsChanged),
-		errors.Is(err, persistence.ErrPublicationAssetInputsChanged),
-		errors.Is(err, persistence.ErrPublicationAlbumArtworkChanged),
-		errors.Is(err, persistence.ErrSourceAnalysisStale),
-		errors.Is(err, service.ErrSourceAnalysisInputChanged):
+	case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
+		return service.IncomingMatchingConflictReason(err)
+	case deliverydiagnostic.HasInputChange(err):
 		return "inputs_changed"
 	case errors.Is(err, service.ErrIncomingMatchingReconciliationDeferred),
 		errors.Is(err, service.ErrAutomaticAlbumCurrentSourcePending),

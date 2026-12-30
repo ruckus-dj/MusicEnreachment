@@ -3,11 +3,14 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
@@ -41,9 +44,27 @@ func NewMusicBrainzDelivery(db *bun.DB, client RiverInserter, job *rivertype.Job
 	return &musicBrainzDelivery{db: db, client: client, job: job, args: args}
 }
 
-func (d *musicBrainzDelivery) transaction(ctx context.Context, apply func(bun.Tx) error) error {
+type musicBrainzJobKey struct{}
+
+// Only the recovery job can outlive the dispatch deadline. ReserveAttempt
+// independently enforces the replay-only marker from the locked River row.
+func MusicBrainzReplayOnly(ctx context.Context) bool {
+	d, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
+	var metadata struct {
+		ReplayOnly bool `json:"mb_replay_only"`
+	}
+	return d != nil && json.Unmarshal(d.job.Metadata, &metadata) == nil && metadata.ReplayOnly
+}
+
+func MusicBrainzDeliveryContext(ctx context.Context, db *bun.DB, client RiverInserter, job *rivertype.JobRow, args river.JobArgs) context.Context {
+	d := NewMusicBrainzDelivery(db, client, job, args)
+	ctx = context.WithValue(ctx, musicBrainzJobKey{}, d)
+	return musicbrainz.WithDelivery(ctx, d, musicbrainz.DeliveryOptions{Scope: job.Kind})
+}
+
+func (d *musicBrainzDelivery) transaction(ctx context.Context, admission bool, apply func(bun.Tx) error) error {
 	err := d.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		if err := d.lock(ctx, tx); err != nil {
+		if err := d.lock(ctx, tx, admission); err != nil {
 			return err
 		}
 		return apply(tx)
@@ -57,7 +78,7 @@ func (d *musicBrainzDelivery) transaction(ctx context.Context, apply func(bun.Tx
 func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.DeliveryRequest) (*musicbrainz.DeliveryOutcome, error) {
 	var result *musicbrainz.DeliveryOutcome
 	t := deliveryTickets(ctx)
-	err := d.transaction(ctx, func(tx bun.Tx) error {
+	err := d.transaction(ctx, false, func(tx bun.Tx) error {
 		var out musicbrainz.DeliveryOutcome
 		var state string
 		var due bool
@@ -69,6 +90,9 @@ func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.Delive
 			d.owner.scope, req.Fingerprint).Scan(ctx, &state, &out.Attempt, &out.Reason, &out.Status, &out.Payload,
 			&out.Replacement, &retryAfter, &out.Unavailable, &authority, &fetched, &due)
 		if errors.Is(err, sql.ErrNoRows) {
+			if d.owner.replayOnly {
+				return ErrMusicBrainzDeliveryJournal
+			}
 			return nil
 		}
 		if err != nil {
@@ -101,13 +125,20 @@ func (d *musicBrainzDelivery) Replay(ctx context.Context, req musicbrainz.Delive
 		}
 		t.obligation, t.fingerprint = d.owner.scope, req.Fingerprint
 	}
+	if fp, _ := ctx.Value(publishedReleaseKey{}).(*string); fp != nil && req.Kind == "release_lookup" {
+		*fp = req.Fingerprint
+	}
+	if result != nil {
+		d.logOutcome(ctx, "replay", result.Attempt, 0, nil)
+	}
 	return result, nil
 }
 
 func (d *musicBrainzDelivery) ReserveAttempt(ctx context.Context, req musicbrainz.DeliveryRequest) (int, error) {
 	var attempt int
-	err := d.transaction(ctx, func(tx bun.Tx) error {
-		if req.MaxAttempts < 1 || req.MaxAttempts > MusicBrainzLookupAttemptLimit {
+	var refused error
+	err := d.transaction(ctx, true, func(tx bun.Tx) error {
+		if d.owner.replayOnly || req.MaxAttempts < 1 || req.MaxAttempts > MusicBrainzLookupAttemptLimit {
 			return ErrMusicBrainzDeliveryJournal
 		}
 		initial := 1
@@ -127,6 +158,7 @@ func (d *musicBrainzDelivery) ReserveAttempt(ctx context.Context, req musicbrain
 		}
 		t := deliveryTickets(ctx)
 		if t != nil {
+			t.Priority = d.job.Priority
 			if t.probeReleases != nil {
 				return ErrMusicBrainzDeliveryJournal
 			}
@@ -169,11 +201,38 @@ func (d *musicBrainzDelivery) ReserveAttempt(ctx context.Context, req musicbrain
 				return err
 			}
 		}
+		if reserve, ok := ctx.Value(recordingProbeReservationKey{}).(func(bun.Tx) error); ok {
+			if err := reserve(tx); err != nil {
+				return err
+			}
+		}
+		if req.ServerSHA256 != ([32]byte{}) {
+			if err := lockMusicBrainzServer(ctx, tx, req.ServerSHA256); err != nil {
+				return err
+			}
+			cache := ProviderCacheRepository{db: tx}
+			until, err := cache.MusicBrainzServerCooldown(ctx, req.ServerSHA256)
+			if err != nil {
+				return err
+			}
+			if err := req.CheckServerCooldown(until); err != nil {
+				// RunInTx discards rollback errors. Only advertise a safe
+				// deferral after confirming every debit was rolled back.
+				if rollbackErr := tx.Rollback(); rollbackErr != nil {
+					return rollbackErr
+				}
+				refused = err
+				return err
+			}
+		}
 		if !req.Deadline.IsZero() && !time.Now().Before(req.Deadline) {
 			return musicbrainz.ErrDeliveryDeadline
 		}
 		return ctx.Err()
 	})
+	if refused != nil {
+		return 0, refused
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -206,8 +265,8 @@ func (d *musicBrainzDelivery) finish(ctx context.Context, req musicbrainz.Delive
 		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 	}
-	return d.transaction(ctx, func(tx bun.Tx) error {
-		var next int64
+	var next int64
+	err := d.transaction(ctx, false, func(tx bun.Tx) error {
 		if at != nil {
 			id, err := d.handoff(ctx, tx, *at)
 			if err != nil {
@@ -221,11 +280,19 @@ func (d *musicBrainzDelivery) finish(ctx context.Context, req musicbrainz.Delive
 			}
 			return writeCurrentMatchingRow(ctx, tx, "schedule unsent request",
 				`INSERT INTO provider_musicbrainz_delivery AS j
-				(obligation,fingerprint,job_id,river_attempt,attempted_at,attempts,state,reason,scheduled_at)
-				VALUES (?,?,?,?,?,0,'pending',?,?)
+				(obligation,fingerprint,job_id,river_attempt,attempted_at,attempts,state,reason,scheduled_at,authority)
+				VALUES (?,?,?,?,?,0,'pending',?,?,jsonb_build_object('Priority',?::int))
 				ON CONFLICT (obligation,fingerprint) DO UPDATE SET job_id=excluded.job_id,
 					reason=excluded.reason,scheduled_at=GREATEST(j.scheduled_at,excluded.scheduled_at)
-				WHERE j.state='pending'`, d.owner.scope, req.Fingerprint, next, d.job.Attempt, d.job.AttemptedAt, out.Reason, at)
+				WHERE j.state='pending'`, d.owner.scope, req.Fingerprint, next, d.job.Attempt, d.job.AttemptedAt, out.Reason, at, d.job.Priority)
+		}
+		// ACK may compact the journal. Make a self-hosted server deadline
+		// durable with the outcome even if the transport's write failed.
+		if out.ServerSHA256 != ([32]byte{}) && !out.RetryAfter.IsZero() {
+			cache := ProviderCacheRepository{db: tx}
+			if err := cache.ExtendMusicBrainzServerCooldown(ctx, out.ServerSHA256, out.RetryAfter); err != nil {
+				return err
+			}
 		}
 		var retryAfter *time.Time
 		if !out.RetryAfter.IsZero() {
@@ -245,4 +312,32 @@ func (d *musicBrainzDelivery) finish(ctx context.Context, req musicbrainz.Delive
 		}
 		return err
 	})
+	if err == nil {
+		kind := "outcome"
+		switch {
+		case at != nil && out.Attempt > 0:
+			kind = "retry"
+		case at != nil && out.Reason == "cooldown":
+			kind = "cooldown"
+		case at != nil:
+			kind = "continuation"
+		}
+		d.logOutcome(ctx, kind, out.Attempt, next, at)
+	}
+	return err
+}
+
+func (d *musicBrainzDelivery) logOutcome(ctx context.Context, kind string, attempt int, next int64, at *time.Time) {
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok || stamp.JobID != d.job.ID || stamp.Attempt != d.job.Attempt || d.job.AttemptedAt == nil || !stamp.AttemptedAt.Equal(*d.job.AttemptedAt) {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String("diagnostic_ref", stamp.Reference()), slog.Int64("river_job_id", stamp.JobID),
+		slog.Int("river_attempt", stamp.Attempt), slog.String("delivery_kind", kind), slog.Int("request_attempt", attempt),
+	}
+	if at != nil {
+		attrs = append(attrs, slog.Int64("successor_job_id", next), slog.Int64("delay_ms", max(time.Until(*at), 0).Milliseconds()))
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "MusicBrainz delivery journal", attrs...)
 }

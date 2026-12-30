@@ -25,6 +25,7 @@ func RankCurrentFallbackReleases(_ []persistence.IncomingGroupingCapture, releas
 }
 
 type CurrentFallbackLayout struct {
+	ScoreKey   string
 	StageIndex int
 	Layout     MatchingLayoutStage
 }
@@ -32,6 +33,10 @@ type CurrentFallbackLayout struct {
 // CalculateCurrentFallbackLayout scores each distinct release once, after
 // exhausting the accepted query plan. A stage is provenance, not a rank.
 func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput) (CurrentFallbackLayout, error) {
+	return calculateCurrentFallbackLayout(ctx, input, nil)
+}
+
+func calculateCurrentFallbackLayout(ctx context.Context, input persistence.CurrentFallbackCalculationInput, reserve func(string) error) (CurrentFallbackLayout, error) {
 	result := CurrentFallbackLayout{
 		StageIndex: -1,
 		Layout: MatchingLayoutStage{PairThreshold: input.Target.PairThreshold,
@@ -56,6 +61,15 @@ func CalculateCurrentFallbackLayout(ctx context.Context, input persistence.Curre
 	}
 	firstStage := candidates.FirstStage
 	captures, threshold := input.Target.ScoringCaptures, input.Target.PairThreshold
+	result.ScoreKey, err = automaticScoreKey(captures, candidates, threshold)
+	if err != nil {
+		return result, err
+	}
+	if reserve != nil && result.ScoreKey != "" && len(candidates.Layouts) > 0 {
+		if err := reserve(result.ScoreKey); err != nil {
+			return result, err
+		}
+	}
 	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, threshold)
 	if err != nil {
 		return result, err
@@ -123,7 +137,8 @@ func CurrentFallbackTerminalResult(input persistence.CurrentFallbackCalculationI
 		}
 	}
 	result.Evidence, err = json.Marshal(map[string]any{
-		"schema_version": 1, "group_decision": core.Decision, "decision_reason": core.Reason,
+		"automatic_score_key": scored.ScoreKey,
+		"schema_version":      1, "group_decision": core.Decision, "decision_reason": core.Reason,
 		"selected_release_key": layout.Decision.ReleaseID, "evaluation_decision": decision,
 	})
 	return result, err

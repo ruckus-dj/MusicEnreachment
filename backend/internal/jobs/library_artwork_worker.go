@@ -178,6 +178,9 @@ func (worker *LibraryEditionArtworkWorker) Work(ctx context.Context, job *river.
 		}
 	}
 	frontErr := worker.prepareFront(ctx, releaseMBID, ensureFront)
+	if errors.Is(frontErr, persistence.ErrMediaHandoff) || errors.Is(frontErr, persistence.ErrMediaStorage) {
+		return frontErr
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -241,6 +244,9 @@ func (worker *LibraryEditionArtworkWorker) workTurn(ctx context.Context, mbid st
 	}
 	if !prepared && !attempted {
 		frontErr = prepare()
+		if errors.Is(frontErr, persistence.ErrMediaHandoff) || errors.Is(frontErr, persistence.ErrMediaStorage) {
+			return frontErr
+		}
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

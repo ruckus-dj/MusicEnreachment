@@ -29,6 +29,7 @@ type currentFallbackRuntimeRepository interface {
 }
 
 type CurrentFallbackPublisher interface {
+	AutomaticScoreStore
 	PublishCurrentFallbackCalculationForDelivery(context.Context, uuid.UUID, persistence.CurrentFallbackCalculationDelivery, persistence.CurrentFallbackCalculationStart, persistence.CurrentFallbackCalculationResult) (bool, error)
 }
 
@@ -223,9 +224,10 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if publisher == nil {
 		return false, fmt.Errorf("current fallback terminal publisher is unavailable")
 	}
-	layout, err := CalculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput)
+	guard := automaticScoreGuard{store: publisher, group: start.Target.GroupID, job: jobID}
+	layout, err := calculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput, guard.reserve(ctx))
 	if err != nil {
-		return false, err
+		return false, guard.interrupted(ctx, err)
 	}
 	if layout.Layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
 		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, jobID, delivery.Claim,
@@ -236,9 +238,20 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 	if err != nil {
 		return false, err
 	}
+	if err := ctx.Err(); err != nil {
+		return false, guard.interrupted(ctx, err)
+	}
 	changed, err := publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
 	if err != nil {
+		if errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			if clearErr := publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID); clearErr != nil {
+				return false, errors.Join(err, clearErr)
+			}
+		}
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
+	}
+	if !changed {
+		return false, publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID)
 	}
 	return changed, nil
 }

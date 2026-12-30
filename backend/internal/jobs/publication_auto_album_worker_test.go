@@ -198,7 +198,7 @@ func TestPublicationAutoAlbumWorkerKeepsTransientDependencyAtFinalAttempt(t *tes
 				current.OutputEpoch = uuid.New()
 			}
 			if admitter.request.OutputEpoch != current.OutputEpoch {
-				return persistence.ErrPublicationAdmissionInputsChanged
+				return deliverydiagnostic.InputChange(t.Context(), persistence.ErrPublicationAdmissionInputsChanged, "output_epoch", true, true, true)
 			}
 			return nil
 		}

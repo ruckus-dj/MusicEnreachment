@@ -234,9 +234,9 @@ func (worker *MatchingEvaluationWorker) Work(ctx context.Context, job *river.Job
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale),
 				len(runFence.LayoutTarget) != 0 && errors.Is(err, persistence.ErrIncomingMatchConflict):
-				err = deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
-					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,
-				})
+				facts := describeDeliveryCause(err)
+				facts.RetryCondition, facts.NextStep = deliverydiagnostic.RetryInputsRefreshed, deliverydiagnostic.NextCheckInputs
+				err = deliverydiagnostic.WithFacts(err, facts)
 				return worker.refreshStaleArtistDelivery(ctx, operation, claim, job.ID, runFence.GroupID, "advance_acquisition", err)
 			case musicbrainz.TerminalRequestFailure(err):
 				safeError = "MusicBrainz could not supply the required matching data."
@@ -328,7 +328,13 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 		return err
 	}
 	if !exists || snapshot.RunID != operation.ID || snapshot.GroupID != input.GroupID || snapshot.LookupOperationID != input.LookupID || snapshot.SelectedReleaseMBID != input.ReleaseMBID || snapshot.GroupRevision != input.GroupRevision || !manualRevisionMatches(snapshot.ExpectedEvaluationRevision, input.Evaluation) {
-		return fail(deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
+		cause := persistence.ErrIncomingMatchConflict
+		if exists && snapshot.RunID == operation.ID && snapshot.GroupID == input.GroupID {
+			cause = deliverydiagnostic.InputChange(ctx, cause, "group_revision", true, snapshot.GroupRevision != "", snapshot.GroupRevision != input.GroupRevision)
+			cause = deliverydiagnostic.InputChange(ctx, cause, "evaluation_revision", input.Evaluation != nil, snapshot.ExpectedEvaluationRevision != nil,
+				!manualRevisionMatches(snapshot.ExpectedEvaluationRevision, input.Evaluation))
+		}
+		return fail(deliverydiagnostic.Facts{Reason: describeDeliveryCause(cause).Reason, RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
 	}
 	if snapshot.Pending {
 		consumed, err := worker.repository.ConsumePendingMatchingDelivery(ctx, operation.ID, operation.Attempt, jobID, claim)
@@ -350,7 +356,9 @@ func (worker *MatchingEvaluationWorker) workManualReleaseLookup(ctx context.Cont
 	changed, err := worker.evaluator.PublishForDelivery(ctx, worker.repository, prepared, operation.ID, operation.Attempt, jobID, claim.ExecutionEpoch)
 	if err != nil {
 		if errors.Is(err, persistence.ErrMatchingCanonicalDependenciesStale) {
-			return fail(deliverydiagnostic.Facts{Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs})
+			facts := describeDeliveryCause(err)
+			facts.RetryCondition, facts.NextStep = deliverydiagnostic.RetryInputsRefreshed, deliverydiagnostic.NextCheckInputs
+			return fail(facts)
 		}
 		return err
 	}

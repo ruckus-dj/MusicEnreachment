@@ -3,6 +3,7 @@ package persistence
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -103,10 +104,11 @@ func (repository *SourceInventoryRepository) RecoverMatchingReconciliationForTer
 	return repository.dispatchMatchingReconciliations(ctx, client, nil, true, jobID, 0)
 }
 
-// DispatchNewMatchingReconciliations dispatches only new outbox
-// events. Delivery replacement is startup/periodic recovery work.
+// DispatchNewMatchingReconciliations dispatches new outbox events and
+// releases obsolete Local waits. It does not replace existing deliveries.
 func (repository *SourceInventoryRepository) DispatchNewMatchingReconciliations(ctx context.Context, client RiverInserter) error {
-	return repository.dispatchMatchingReconciliations(ctx, client, nil, false, 0, 0)
+	return errors.Join(repository.dispatchMatchingReconciliations(ctx, client, nil, false, 0, 0),
+		recoverReleasedLocalApplies(ctx, repository.db, client))
 }
 
 func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx context.Context, client RiverInserter, logger *slog.Logger, recoverDeliveries bool, jobID int64, limit int) error {

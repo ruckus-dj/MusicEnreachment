@@ -177,6 +177,9 @@ func (repository *ProviderCacheRepository) SaveGroupList(ctx context.Context, ar
 			return fmt.Errorf("save MusicBrainz group: %w", err)
 		}
 		if !pending {
+			if len(old.Pending) != 0 {
+				return clearPendingScores(ctx, tx, args.SourceID, args.ConfigurationIdentity, "release_group:"+group.String())
+			}
 			return nil
 		}
 		accepted, err := upsertMusicBrainzEnrichmentIntentTx(ctx, tx, args.SourceID, args.ConfigurationIdentity,

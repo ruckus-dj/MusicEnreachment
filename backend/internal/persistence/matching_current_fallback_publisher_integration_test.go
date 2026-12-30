@@ -289,6 +289,116 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				}
 			}
 			assertCurrentFallbackPublished(t, f, start, selected)
+			if tc.full {
+				// Local changes after MB admission. Park under the generation
+				// lock, then lose the old job before Local records a fresh miss.
+				groupID := start.Target.GroupID
+				id, old, epoch, generation := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, groupID)
+				exec(`UPDATE incoming_matching_generation SET pending_local_editions=jsonb_build_object(?::text,?::text)
+					WHERE group_id=?`, uuid.NewString(), uuid.NewString(), groupID)
+				if changed, err := f.repository.ApplyMatchingOperation(ctx, id, old, epoch, service.MatchingApplyKey); err != nil || !changed {
+					t.Fatalf("park late Local: changed=%v err=%v", changed, err)
+				}
+				exec(`UPDATE river_job SET state='completed', finalized_at=now() WHERE id=?`, old)
+				if err := f.repository.RecoverMatchingApplyForTerminalJob(ctx, inserter, old); err != nil {
+					t.Fatal(err)
+				}
+				exec(`DELETE FROM river_job WHERE id=?`, old)
+				if err := f.repository.RecoverUndeliveredMatchingApplies(ctx, inserter); err != nil {
+					t.Fatal(err)
+				}
+				parked, err := f.repository.GetOperation(ctx, id)
+				if err != nil || parked.RiverJobID != nil || parked.ProviderDeliveryClaimedAt != nil ||
+					parked.Stage != "waiting_local" || parked.ProviderExecutionEpoch <= epoch {
+					t.Fatalf("premature recovery: %+v, %v", parked, err)
+				}
+				expectApply := func(status, display, stage string) {
+					t.Helper()
+					rows, _, _, err := f.repository.ListCurrentOperationsWithIssueCount(ctx, persistence.CurrentOperationsFilter{Kind: "matching", Status: status})
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, row := range rows {
+						if row.ID != id {
+							continue
+						}
+						if display == "" || row.DisplayState != display || row.Stage != stage || row.RetryScheduledAt != nil {
+							t.Fatalf("apply under %s: display=%q stage=%q retry=%v", status, row.DisplayState, row.Stage, row.RetryScheduledAt)
+						}
+						if display == "waiting_dependency" && (row.State != "running" || row.RiverJobID != nil ||
+							row.RiverAttempt != nil || row.DeliveryDiagnostic != nil || row.DeliveryReason != nil) {
+							t.Fatal("parked Apply must have no delivery")
+						}
+						return
+					}
+					if display != "" {
+						t.Fatalf("missing Apply under %s", status)
+					}
+				}
+				expectApply("queued", "waiting_dependency", "waiting_local")
+				expectApply("running", "", "")
+				expectApply("attention", "", "")
+				// Changing priority can release the wait before Local finishes.
+				// A repeated signal must not create another delivery, even if
+				// the original priority is restored before the new claim.
+				if err := f.repository.SetCatalogPolicy(ctx, "local", 20, true); err != nil {
+					t.Fatal(err)
+				}
+				inventory := persistence.NewSourceInventoryRepository(f.db)
+				for range 2 {
+					if err := inventory.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := f.repository.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
+					t.Fatal(err)
+				}
+				expectApply("queued", "queued", "queued")
+				nextID, next, nextEpoch, _ := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, groupID)
+				expectApply("running", "running", "queued")
+				if nextID != id || next == old || nextEpoch <= parked.ProviderExecutionEpoch {
+					t.Fatalf("priority wake replaced the request or lost its fence: %v, %d, %d", nextID, next, nextEpoch)
+				}
+				if changed, err := f.repository.ApplyMatchingOperation(ctx, id, next, nextEpoch, service.MatchingApplyKey); err != nil || !changed {
+					t.Fatalf("recheck restored priority: changed=%v err=%v", changed, err)
+				}
+				exec(`DELETE FROM river_job WHERE id=?`, next)
+				local := persistence.NewIncomingMatchCandidateRepository(f.db)
+				var raw string
+				if err := f.db.NewRaw(`SELECT local_catalog_result::text FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &raw); err != nil {
+					t.Fatal(err)
+				}
+				var miss persistence.LocalCatalogResult
+				if err := json.Unmarshal([]byte(raw), &miss); err != nil {
+					t.Fatal(err)
+				}
+				miss.Changes, err = local.ReadLocalEditionChanges(ctx, groupID, generation, true)
+				if err != nil || miss.Changes == nil || !miss.Changes.RefreshMiss {
+					t.Fatalf("read late Local changes: %+v, %v", miss.Changes, err)
+				}
+				// Missing River inserter must roll back consumption of this batch.
+				if err := local.SaveLocalCatalogResult(ctx, groupID, generation, miss); err == nil {
+					t.Fatal("Local consumed its wake without a delivery")
+				}
+				local.WithRiverInserter(inserter)
+				if err := local.SaveLocalCatalogResult(ctx, groupID, generation, miss); err != nil {
+					t.Fatal(err)
+				}
+				if err := local.ResolveCatalogSelection(ctx, groupID, generation); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := f.repository.ApplyMatchingOperation(ctx, id, old, epoch, service.MatchingApplyKey); err != nil || changed {
+					t.Fatalf("superseded delivery: changed=%v err=%v", changed, err)
+				}
+				var resumed bool
+				if err := f.db.NewRaw(`SELECT op.state='queued' AND op.attempt=? AND op.river_job_id<>?
+					AND (SELECT count(*)=1 AND bool_and(j.id=op.river_job_id AND j.state='available')
+						FROM river_job j WHERE j.kind=op.kind AND j.args->>'operation_id'=op.id::text)
+					AND NOT EXISTS (SELECT FROM matching_apply_receipt WHERE apply_operation_id=op.id)
+					FROM operation op WHERE op.id=?`, parked.Attempt, old, id).Scan(ctx, &resumed); err != nil || !resumed {
+					t.Fatalf("expected one resumed delivery without receipt: %v, %v", resumed, err)
+				}
+			}
 			if selected {
 				var used, independent, truthful bool
 				if err := f.db.NewRaw(`SELECT current_calculation_recording_used,
@@ -385,14 +495,14 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					}
 				}
 				id, job, epoch, before := claimAcknowledgedMatchingApply(t, f.db, f.repository, f.runID, start.Target.GroupID)
-				calculate := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (json.RawMessage, error) {
+				project := func(ctx context.Context, input persistence.CurrentArtistCalculationInput, header persistence.IncomingMatchEvaluationHeader) (string, error) {
 					if tc.partial {
 						t.Fatal("obsolete fallback plan reached scoring with the old candidates")
 					}
-					return service.RecalculateMatchingApply(ctx, input, header)
+					return service.MatchingApplyKey(ctx, input, header)
 				}
 				for _, wantChange := range []bool{true, false} {
-					changed, err := f.repository.ApplyMatchingOperation(ctx, id, job, epoch, calculate)
+					changed, err := f.repository.ApplyMatchingOperation(ctx, id, job, epoch, project)
 					if err != nil || changed != wantChange {
 						t.Fatalf("late fallback delivery changed=%v want=%v err=%v", changed, wantChange, err)
 					}
@@ -530,7 +640,7 @@ func applyPreferredLocalEdition(t *testing.T, f fallbackSQLRun, inserter persist
 	calculator := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
 		Repository: persistence.NewMatchingLocalCatalogRepository(f.db),
 	})
-	layout, err := calculator.CalculateLayout(ctx, target.Captures, target.Threshold)
+	layout, err := calculator.CalculateLayout(ctx, target.Captures, target.Threshold, nil)
 	if err != nil || layout.Stage.ProviderReleaseID == nil || *layout.Stage.ProviderReleaseID != edition.ID || len(layout.Assignments) != 1 {
 		t.Fatalf("Local layout: %+v, %v", layout.Stage, err)
 	}

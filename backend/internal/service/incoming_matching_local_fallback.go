@@ -12,6 +12,7 @@ import (
 )
 
 type incomingMatchingOutageFallbackRepository interface {
+	CompareIncomingLocal(context.Context, uuid.UUID, int64, string, func() error) (bool, error)
 	ResumeScheduledLocal(context.Context, uuid.UUID, int64, uuid.UUID) error
 	ReadLocalEditionChanges(context.Context, uuid.UUID, int64, bool) (*persistence.LocalEditionChanges, error)
 	UnpublishableLocalEditions(context.Context, []uuid.UUID) (map[uuid.UUID]bool, error)
@@ -29,7 +30,7 @@ type incomingMatchingOutageFallbackRepository interface {
 // incomingMatchingLocalLayoutCalculator is the shared whole-layout calculation
 // over the read-only Local catalog. It never writes or grants authority.
 type incomingMatchingLocalLayoutCalculator interface {
-	CalculateLayout(context.Context, []persistence.IncomingGroupingCapture, float64) (MatchingLocalLayoutStage, error)
+	CalculateLayout(context.Context, []persistence.IncomingGroupingCapture, float64, *localComparison) (MatchingLocalLayoutStage, error)
 }
 
 // WithLocalFallback registers Local search and its fenced publication path.
@@ -64,6 +65,7 @@ func (service *IncomingMatchingReconciliation) settleLocalSearch(ctx context.Con
 		GroupID:                   groupID,
 		OutageRunID:               outageRunID,
 		Changes:                   local.Changes,
+		Failure:                   local.Failure,
 		ObservedRequestGeneration: requestedGeneration,
 		Evidence:                  local.Evidence,
 		LayoutTarget:              local.LayoutTarget,

@@ -57,6 +57,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			return err
 		}
 		if root.ConfiguredPath != apply.ExpectedConfiguredPath {
+			deliverydiagnostic.ReportInputDifference(ctx, "configured_path", apply.ExpectedConfiguredPath != "", root.ConfiguredPath != "", true)
 			return deliverydiagnostic.WithFacts(fmt.Errorf("apply source enumeration: configured path changed since traversal"),
 				deliverydiagnostic.Facts{
 					Reason: "inputs_changed", RetryCondition: deliverydiagnostic.RetryInputsRefreshed, NextStep: deliverydiagnostic.NextCheckInputs,

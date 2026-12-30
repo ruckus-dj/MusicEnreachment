@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -156,7 +157,7 @@ func TestOutputProbeSerializesConcurrentSetupOperations(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	setup, registry, _ := filesystemCompletionFixture(t, server.URL)
+	setup, registry, _ := filesystemCompletionFixture(t, server)
 	config, err := registry.GetMusicBrainzConfig(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -340,7 +341,7 @@ func (f filesystemInstallations) ListInstallations(_ context.Context, _, _, _ st
 	}
 	return items, nil
 }
-func filesystemCompletionFixture(t *testing.T, endpoint string) (*service.SetupService, *settings.Registry, *filesystemCompletionStore) {
+func filesystemCompletionFixture(t *testing.T, endpoint *httptest.Server) (*service.SetupService, *settings.Registry, *filesystemCompletionStore) {
 	t.Helper()
 	ctx := t.Context()
 	store := &filesystemCompletionStore{synchronizedSettingsStore{memoryStore: memoryStore{data: make(map[string]string)}}}
@@ -359,7 +360,7 @@ func filesystemCompletionFixture(t *testing.T, endpoint string) (*service.SetupS
 	if err := store.Set(ctx, settings.PublicationFormatKey, "mka"); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint.URL); err != nil {
 		t.Fatal(err)
 	}
 	if err := registry.MarkMusicBrainzVerified(ctx); err != nil {
@@ -372,7 +373,7 @@ func filesystemCompletionFixture(t *testing.T, endpoint string) (*service.SetupS
 		ffmpegID: {ID: ffmpegID, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64", State: "ready", VerifiedAt: new(time.Time), ExecutableVerificationOutput: []byte(`{"ffmpeg":"ffmpeg version 8.0","ffprobe":"ffprobe version 8.0"}`)},
 		fpcalcID: {ID: fpcalcID, PackageKind: "fpcalc", PlatformGOOS: "linux", PlatformGOARCH: "amd64", State: "ready", VerifiedAt: new(time.Time), ExecutableVerificationOutput: []byte(`{"fpcalc":"fpcalc version 1.6.1"}`)},
 	}}
-	return service.NewSetup(store, registry, platform, installations, nil), registry, store
+	return service.NewSetup(store, registry, platform, installations, musicbrainz.NewClientWithHTTPClient(endpoint.Client())), registry, store
 }
 
 type filesystemManagedPaths struct{ tools string }

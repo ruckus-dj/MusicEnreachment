@@ -997,9 +997,12 @@ func TestCurrentFallbackRegisteredWorkerExhaustsExactStages(t *testing.T) {
 	t.Parallel()
 	for _, status := range []int{http.StatusUnauthorized, http.StatusServiceUnavailable, http.StatusOK} {
 		t.Run(fmt.Sprintf("artist catalog HTTP %d", status), func(t *testing.T) {
-			runFallbackArtistCatalog(t, status)
+			runFallbackArtistCatalog(t, status, false)
 		})
 	}
+	t.Run("artist catalog checkpoint rollback then inconsistent total", func(t *testing.T) {
+		runFallbackArtistCatalog(t, http.StatusOK, true)
+	})
 	f := seedFallbackSQLRun(t, true)
 	ctx := f.ctx
 	snapshot, ok, err := f.repository.GetMatchingAcquisition(ctx, f.runID)
@@ -1093,7 +1096,7 @@ func TestCurrentFallbackRegisteredWorkerExhaustsExactStages(t *testing.T) {
 
 // River owns the artist deliveries. Keep the fixture's dispatcher and earlier
 // search jobs out of the worker pool so we can inspect each durable handoff.
-func runFallbackArtistCatalog(t *testing.T, status int) {
+func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 	t.Helper()
 	f := seedFallbackSQLRun(t, true, map[string][]string{
 		"ARTIST":              {"Fixture Artist"},
@@ -1105,7 +1108,21 @@ func runFallbackArtistCatalog(t *testing.T, status int) {
 	client := openScanEnqueueRiver(t, f.db)
 	f.repository.SetRiverInserter(client)
 	artist := uuid.NewString()
-	var searches, lookups atomic.Int32
+	var searches, lookups, pages atomic.Int32
+	if inconsistent {
+		// Sequence advances survive rollback. Fail the first page acceptance
+		// after HTTP commit, then count only actual checkpoint writes.
+		if _, err := f.db.ExecContext(ctx, `CREATE SEQUENCE checkpoint_writes;
+			CREATE FUNCTION reject_first_page() RETURNS trigger LANGUAGE plpgsql AS $$
+			BEGIN
+				IF nextval('checkpoint_writes')=1 THEN RAISE EXCEPTION 'fixture rollback'; END IF;
+				RETURN NEW;
+			END $$;
+			CREATE TRIGGER inject_checkpoint_rollback BEFORE INSERT OR UPDATE ON artist_discography_checkpoint
+			FOR EACH ROW WHEN (NEW.owner_kind='inline') EXECUTE FUNCTION reject_first_page()`); err != nil {
+			t.Fatal(err)
+		}
+	}
 	transport := func(req *http.Request) (*http.Response, error) {
 		code := http.StatusOK
 		var body string
@@ -1114,11 +1131,29 @@ func runFallbackArtistCatalog(t *testing.T, status int) {
 			searches.Add(1)
 			body = fmt.Sprintf(`{"count":1,"offset":0,"created":"2026-01-01T00:00:00Z","artists":[{"id":%q,"name":"Fixture Artist"}]}`, artist)
 		case "/ws/2/artist/" + artist:
-			if lookups.Add(1) == 1 && status == http.StatusOK {
+			if lookups.Add(1) == 1 && status == http.StatusOK && !inconsistent {
 				return nil, context.DeadlineExceeded
 			}
 			code = status
 			body = fmt.Sprintf(`{"id":%q,"name":"Completely Different Performer","sort-name":"Completely Different Performer","genres":[]}`, artist)
+			if inconsistent {
+				body = fmt.Sprintf(`{"id":%q,"name":"Fixture Artist","sort-name":"Fixture Artist","genres":[]}`, artist)
+			}
+		case "/ws/2/release":
+			offset := (int(pages.Add(1)) - 1) * 100
+			query := req.URL.Query()
+			if !inconsistent || offset > 200 || query.Get("artist") != artist || query.Get("offset") != fmt.Sprint(offset) {
+				return nil, errors.New("unexpected discography page")
+			}
+			total := 201
+			if offset == 200 {
+				total++ // Individually valid page, inconsistent with the prefix.
+			}
+			var items []string
+			for i := offset; i < min(offset+100, total); i++ {
+				items = append(items, fmt.Sprintf(`{"id":"%08x-0000-4000-8000-000000000000","title":"Release"}`, i+1))
+			}
+			body = fmt.Sprintf(`{"release-count":%d,"release-offset":%d,"releases":[%s]}`, total, offset, strings.Join(items, ","))
 		default:
 			return nil, fmt.Errorf("unexpected artist request %s", req.URL.Path)
 		}
@@ -1196,7 +1231,14 @@ func runFallbackArtistCatalog(t *testing.T, status int) {
 				}
 				continue
 			}
-			if id == first && state == "completed" && attempt == 1 && next > 0 && next != first {
+			if inconsistent && state == "retryable" && attempt == 1 && pages.Load() == 1 {
+				if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='available',scheduled_at=clock_timestamp()
+					WHERE id=? AND state='retryable'`, id); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			if (id == first || inconsistent) && state == "completed" && (attempt == 1 || inconsistent && attempt == 2) && next > 0 && next != id {
 				id = next
 				continue
 			}
@@ -1209,7 +1251,21 @@ func runFallbackArtistCatalog(t *testing.T, status int) {
 	var terminal int64
 	wantLookups := 1
 	wantFact := ""
-	if status == http.StatusOK {
+	extraJobs := 0
+	if inconsistent {
+		terminal = run(first, "cancelled", false)
+		// Page 1 replays on the same job after rollback. It can dispatch
+		// page 2 there. Page 3 has its own job and must stop on attempt one.
+		extraJobs = 2
+		var clean bool
+		if err := f.db.NewRaw(`SELECT last_value=3
+			AND NOT EXISTS (SELECT FROM artist_discography_checkpoint WHERE artist_mbid=?)
+			AND NOT EXISTS (SELECT FROM provider_artist_discography WHERE artist_mbid=?)
+			AND NOT EXISTS (SELECT FROM matching_fallback_stage_fact WHERE run_id=? AND stage_index=?)
+			FROM checkpoint_writes`, artist, artist, f.runID, last).Scan(ctx, &clean); err != nil || !clean || pages.Load() != 3 {
+			t.Fatalf("inconsistent walk: clean=%t requests=%d err=%v", clean, pages.Load(), err)
+		}
+	} else if status == http.StatusOK {
 		previous := run(first, "completed", true)
 		var saved bool
 		if err := f.db.NewRaw(`SELECT EXISTS (SELECT FROM provider_musicbrainz_delivery search
@@ -1238,14 +1294,14 @@ func runFallbackArtistCatalog(t *testing.T, status int) {
 		AND CASE WHEN fact.run_id IS NULL THEN '' ELSE fact.fact->'artist'->>'reason' END=?
 		FROM matching_acquisition_phase p JOIN matching_acquisition a ON a.run_id=p.run_id AND a.revision=p.revision
 		LEFT JOIN matching_fallback_stage_fact fact ON fact.run_id=p.run_id AND fact.stage_index=?
-		WHERE p.run_id=?`, terminal, (persistence.FallbackArtistCatalogArgs{}).Kind(), 1+wantLookups,
+		WHERE p.run_id=?`, terminal, (persistence.FallbackArtistCatalogArgs{}).Kind(), 1+wantLookups+extraJobs,
 		first, terminal, wantFact, last, f.runID).Scan(ctx, &exact); err != nil || !exact ||
 		searches.Load() != 1 || int(lookups.Load()) != wantLookups {
 		t.Fatalf("artist chain: job=%d searches=%d lookups=%d exact=%t err=%v", terminal, searches.Load(), lookups.Load(), exact, err)
 	}
 	wake()
 	state := readQuiescedMatchingGraph(t, f)
-	if status == http.StatusOK {
+	if status == http.StatusOK && !inconsistent {
 		if state.Phase != persistence.MatchingAcquisitionCurrentFallbackCalculation {
 			t.Fatalf("artist retry did not reach scoring: %+v", state)
 		}

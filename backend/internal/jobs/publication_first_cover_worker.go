@@ -50,6 +50,9 @@ func (worker *AutomaticAlbumFirstCoverWorker) Work(ctx context.Context, job *riv
 	front, cancel := context.WithTimeout(ctx, libraryEditionArtworkFrontTimeout)
 	err := worker.preparer.PrepareAutomaticAlbumFirstCover(front, job.Args)
 	cancel()
+	if errors.Is(err, persistence.ErrMediaHandoff) || errors.Is(err, persistence.ErrMediaStorage) {
+		return err
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

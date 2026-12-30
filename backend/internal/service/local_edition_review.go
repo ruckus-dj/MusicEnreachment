@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"slices"
 
 	"github.com/google/uuid"
@@ -21,7 +22,11 @@ func (service *IncomingMatchingReconciliation) reviewLocalEditions(ctx context.C
 	if err != nil {
 		return err
 	}
-	layout, err := service.changedLocalLayout(ctx, target, changes, true)
+	attempt := localComparison{store: service.localFallback, group: groupID, generation: generation}
+	layout, err := service.changedLocalLayout(ctx, target, changes, true, &attempt)
+	if err == errLocalScoreFailed {
+		return attempt.saveFailure(ctx, target, changes)
+	}
 	if err != nil {
 		return err
 	}
@@ -36,7 +41,7 @@ func (service *IncomingMatchingReconciliation) reviewLocalEditions(ctx context.C
 	return service.localFallback.SaveLocalCatalogResult(ctx, groupID, generation, result)
 }
 
-func scoreLocalEditions(ctx context.Context, target persistence.MatchingLayoutTarget, rows []catalogdb.MatchingRelease) (MatchingLocalLayoutStage, error) {
+func scoreLocalEditions(ctx context.Context, target persistence.MatchingLayoutTarget, rows []catalogdb.MatchingRelease, attempt *localComparison) (MatchingLocalLayoutStage, error) {
 	if len(rows) == 0 {
 		return MatchingLocalLayoutStage{Stage: MatchingLayoutStage{Decision: MatchingLayoutSelection{Status: MatchingLayoutSelectionNone}}}, nil
 	}
@@ -48,7 +53,7 @@ func scoreLocalEditions(ctx context.Context, target persistence.MatchingLayoutTa
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
-	stage, err := CalculateMatchingLayoutStage(ctx, target.Captures, candidates, nil, target.Threshold)
+	stage, err := attempt.score(ctx, target, candidates)
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
@@ -56,14 +61,14 @@ func scoreLocalEditions(ctx context.Context, target persistence.MatchingLayoutTa
 }
 
 func (service *IncomingMatchingReconciliation) changedLocalLayout(ctx context.Context, target persistence.MatchingLayoutTarget,
-	changes *persistence.LocalEditionChanges, settled bool,
+	changes *persistence.LocalEditionChanges, settled bool, attempt *localComparison,
 ) (MatchingLocalLayoutStage, error) {
 	var challenger *uuid.UUID
 	if changes != nil && len(changes.Layouts.Releases) == 0 && settled && !changes.RefreshMiss {
 		return MatchingLocalLayoutStage{}, nil
 	}
 	if changes != nil && len(changes.Layouts.Releases) > 0 {
-		changed, err := scoreLocalEditions(ctx, target, publishableLocalRows(changes.Unpublishable, changes.Layouts.Releases))
+		changed, err := scoreLocalEditions(ctx, target, publishableLocalRows(changes.Unpublishable, changes.Layouts.Releases), attempt)
 		if err != nil {
 			return changed, err
 		}
@@ -75,7 +80,7 @@ func (service *IncomingMatchingReconciliation) changedLocalLayout(ctx context.Co
 			return changed, nil
 		}
 	}
-	ordinary, err := service.localCatalog.CalculateLayout(ctx, target.Captures, target.Threshold)
+	ordinary, err := service.localCatalog.CalculateLayout(ctx, target.Captures, target.Threshold, attempt)
 	if err != nil || changes == nil {
 		return ordinary, err
 	}
@@ -93,7 +98,7 @@ func (service *IncomingMatchingReconciliation) changedLocalLayout(ctx context.Co
 		if selection.HeaderDigest != ordinary.HeaderDigest || selection.Layouts.Digest != ordinary.LayoutDigest {
 			return ordinary, persistence.ErrIncomingMatchConflict
 		}
-		valid, err := scoreLocalEditions(ctx, target, publishableLocalRows(changes.Excluded, selection.Layouts.Releases))
+		valid, err := scoreLocalEditions(ctx, target, publishableLocalRows(changes.Excluded, selection.Layouts.Releases), attempt)
 		if err != nil {
 			return ordinary, err
 		}
@@ -119,7 +124,8 @@ func (service *IncomingMatchingReconciliation) changedLocalLayout(ctx context.Co
 		return MatchingLocalLayoutStage{}, persistence.ErrIncomingMatchConflict
 	}
 	changes.Ordinary = &persistence.LocalCatalogResult{HeaderDigest: ordinary.HeaderDigest, ReleaseIDs: ordinary.ReleaseIDs, LayoutDigest: ordinary.LayoutDigest}
-	layout, err := scoreLocalEditions(ctx, target, finalists.Layouts.Releases)
+	attempt.selection = persistence.LocalCatalogResult{HeaderDigest: finalists.HeaderDigest, ReleaseIDs: ids, LayoutDigest: finalists.Layouts.Digest}
+	layout, err := scoreLocalEditions(ctx, target, finalists.Layouts.Releases, attempt)
 	if err != nil {
 		return layout, err
 	}
@@ -134,4 +140,68 @@ func publishableLocalRows(excluded map[uuid.UUID]bool, rows []catalogdb.Matching
 	return slices.DeleteFunc(slices.Clone(rows), func(row catalogdb.MatchingRelease) bool {
 		return excluded[row.ID]
 	})
+}
+
+var errLocalScoreFailed = errors.New("local scoring failed on these inputs")
+
+// One comparison history follows the group across ordinary searches, edits,
+// eligible subsets and finalists. Only the active result needs a write fence.
+type localComparison struct {
+	store      incomingMatchingOutageFallbackRepository
+	group      uuid.UUID
+	generation int64
+	selection  persistence.LocalCatalogResult
+}
+
+func (a *localComparison) score(ctx context.Context, target persistence.MatchingLayoutTarget, candidates catalog.Candidates) (MatchingLayoutStage, error) {
+	calculate := func() (MatchingLayoutStage, error) {
+		return CalculateMatchingLayoutStage(ctx, target.Captures, candidates, nil, target.Threshold)
+	}
+	if a == nil || len(candidates.Layouts) == 0 {
+		return calculate()
+	}
+	view, conflicts, err := matchingLayoutStageFiles(target.Captures)
+	if err != nil {
+		return MatchingLayoutStage{}, err
+	}
+	key, err := layoutComparisonKey(target.Captures, view.Files, conflicts, candidates, nil, target.Threshold)
+	if err != nil {
+		return MatchingLayoutStage{}, err
+	}
+	if key == "" {
+		// Preserve the pre-scoring review decision for conflicting
+		// fingerprints. Such a graph never enters the failure history.
+		stage, err := validateMatchingLayout(conflicts, candidates.Shortlist, candidates.Layouts, target.Threshold)
+		if err != nil || stage.Decision.Status == MatchingLayoutSelectionIndeterminate {
+			return stage, err
+		}
+		return MatchingLayoutStage{}, persistence.ErrMatchingTargetNeedsRefresh
+	}
+	if candidates.Local.HeaderDigest != "" {
+		a.selection = persistence.LocalCatalogResult{HeaderDigest: candidates.Local.HeaderDigest,
+			ReleaseIDs: candidates.Local.ReleaseIDs, LayoutDigest: candidates.Local.LayoutDigest}
+	}
+	var stage MatchingLayoutStage
+	failed, err := a.store.CompareIncomingLocal(ctx, a.group, a.generation, key, func() error {
+		var scoreErr error
+		stage, scoreErr = calculate()
+		if scoreErr == context.Canceled && ctx.Err() == context.Canceled {
+			return persistence.ErrEditionInterrupted
+		}
+		return scoreErr
+	})
+	if err != nil {
+		return MatchingLayoutStage{}, err
+	}
+	if failed {
+		a.selection.Failure = &persistence.LocalComparisonFailure{Digest: key}
+		return MatchingLayoutStage{}, errLocalScoreFailed
+	}
+	return stage, nil
+}
+
+func (a *localComparison) saveFailure(ctx context.Context, target persistence.MatchingLayoutTarget, changes *persistence.LocalEditionChanges) error {
+	a.selection.LayoutTarget = target.Evidence
+	a.selection.Changes = changes
+	return a.store.SaveLocalCatalogResult(ctx, a.group, a.generation, a.selection)
 }

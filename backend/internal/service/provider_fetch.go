@@ -104,11 +104,12 @@ func (MusicBrainzTTLBackgroundArgs) InsertOpts() river.InsertOpts {
 }
 
 type providerFetchIntent struct {
-	SchemaVersion int    `json:"schema_version"`
-	Query         string `json:"query,omitempty"`
-	MBID          string `json:"mbid,omitempty"`
-	Offset        int    `json:"offset,omitempty"`
-	Limit         int    `json:"limit,omitempty"`
+	MediaCutoff   *time.Time `json:"media_cutoff,omitempty"`
+	SchemaVersion int        `json:"schema_version"`
+	Query         string     `json:"query,omitempty"`
+	MBID          string     `json:"mbid,omitempty"`
+	Offset        int        `json:"offset,omitempty"`
+	Limit         int        `json:"limit,omitempty"`
 	// Discography marks the compound artist-release browse that records the
 	// complete discography instead of caching one page. It reuses the artist
 	// release browse operation kind so no new River or operation schema exists.
@@ -636,13 +637,24 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 			return succeed("provider_result_reused")
 		}
 	}
-	if !fallbackReleaseLookup && !intent.TTLRefresh && !intent.InitialAcquisition && !requireFreshCard &&
+	if !persistence.MusicBrainzReplayOnly(ctx) && !fallbackReleaseLookup && !intent.TTLRefresh && !intent.InitialAcquisition && !requireFreshCard &&
 		!mbcatalog.IsDiscoveryKey(*operation.ProviderCacheKey) {
 		response, err := service.cache.GetCurrentCachedResponse(ctx, *operation.ProviderSourceID, *operation.ProviderCacheKey, *operation.ProviderConfigurationIdentity)
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
 		}
 		cacheUsable := response != nil && len(response.Payload) != 0 && !operation.ProviderExplicitRefresh
+		if cacheUsable && intent.MediaCutoff != nil {
+			checked, err := service.cache.MusicBrainzCardCheckedAt(ctx, *operation.ProviderSourceID, config.Identity, rematchKind, intent.MBID)
+			if err != nil {
+				return err
+			}
+			var fields struct {
+				Relations []json.RawMessage `json:"relations"`
+			}
+			cacheUsable = checked != nil && checked.After(*intent.MediaCutoff) &&
+				json.Unmarshal(response.Payload, &fields) == nil && fields.Relations != nil
+		}
 		if cacheUsable {
 			switch operation.Kind {
 			case "provider_release_lookup":
@@ -693,7 +705,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 	}
 	fetchKey := providerFetchKey{source.ID, config.Identity, *operation.ProviderCacheKey}
 	var lookupDeadline, notBefore time.Time
-	if boundedLookup {
+	if boundedLookup && !persistence.MusicBrainzReplayOnly(ctx) {
 		started := operations.now()
 		if operation.StartedAt != nil {
 			started = *operation.StartedAt
@@ -770,7 +782,7 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		requestCtx = musicbrainz.WithDurableLookupRetries(ctx)
 		riverMaxAttempts = 1
 	}
-	if boundedLookup {
+	if boundedLookup && !persistence.MusicBrainzReplayOnly(ctx) {
 		var cancel context.CancelFunc
 		limited := musicbrainz.WithRequestLimits(ctx, riverMaxAttempts, lookupDeadline, notBefore)
 		requestCtx, cancel = context.WithDeadlineCause(musicbrainz.WithDurableLookupRetries(limited), lookupDeadline, errMusicBrainzLookupDeadline)
@@ -956,7 +968,7 @@ func (service *ProviderFetchService) failProviderOperation(ctx context.Context, 
 		stage, code = "provider_entity_replaced", "provider_result_replaced"
 		safe = "MusicBrainz redirected the selected recording. No replacement was applied."
 	case errors.Is(cause, persistence.ErrRecordingIdentityBlocked), errors.Is(cause, persistence.ErrRecordingIdentityStale):
-		code, safe = "inputs_changed", "The recording selection could not be verified. Request a new preview."
+		code, safe = "reason_unknown", "The recording selection could not be verified. Request a new preview."
 	case errors.Is(cause, persistence.ErrMusicBrainzTTLCooling):
 		code, safe = "provider_cooldown", "MusicBrainz lookup is cooling down. Try again later."
 	case errors.Is(cause, persistence.ErrCatalogMatchStale):
@@ -1092,9 +1104,14 @@ func (service *ProviderFetchService) executeArtistDiscographyOperation(ctx conte
 		return operations.SucceedForProviderDelivery(ctx, operation, epoch, "provider_cache_fresh")
 	}
 	if err != nil {
-		if errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, errArtistDiscographyYield) {
+		recoverSave := musicbrainz.HasDelivery(ctx) && errors.Is(err, errProviderResultSave)
+		if recoverSave || errors.Is(err, persistence.ErrArtistDiscographyBusy) || errors.Is(err, errArtistDiscographyYield) {
 			if _, releaseErr := service.cache.ReleaseBusyArtistDiscographyDelivery(ctx, *owner.Operation, mbcatalog.ArtistDiscographyKey(artistID)); releaseErr != nil {
 				return releaseErr
+			}
+			if recoverSave {
+				// River can reapply the committed page or complete its checkpoint.
+				return providerRetryError{cause: err, code: "provider_result_save_failed", safe: "The MusicBrainz result could not be saved."}
 			}
 			return providerRetryError{
 				cause: river.JobSnooze(time.Second), code: "resource_busy", safe: "Artist discography retrieval is already active.",
@@ -1240,7 +1257,11 @@ func (service *ProviderFetchService) ensureArtistDiscographyForConfigTTL(ctx con
 
 func (service *ProviderFetchService) loadDiscography(ctx context.Context, config settings.MusicBrainzConfig, source persistence.ProviderSource, artistID string, owner *persistence.ArtistDiscographyOwner, ttlRefresh bool, force bool) error {
 	if owner == nil {
-		owner = &persistence.ArtistDiscographyOwner{Inline: uuid.New()}
+		var err error
+		owner, err = persistence.InlineDiscographyOwner(ctx, source.ID, artistID)
+		if err != nil {
+			return err
+		}
 	}
 	key := persistence.ArtistDiscographyKey{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity, ArtistMBID: artistID}
 	var verifiedAfter time.Time
@@ -1311,7 +1332,7 @@ func (service *ProviderFetchService) loadDiscography(ctx context.Context, config
 	}
 	for !resumedComplete {
 		provideractivity.MarkStage(ctx, provideractivity.StageReadingCache)
-		pageCtx := persistence.WithMusicBrainzTickets(ctx)
+		pageCtx := persistence.WithDiscographyTickets(ctx, *owner, claim)
 		var result musicbrainz.SearchResult
 		var graph persistence.ProviderGraph
 		if err = service.cache.RenewArtistDiscographyClaim(ctx, claim, *owner); err == nil {
@@ -1479,7 +1500,29 @@ func (service *ProviderFetchService) LookupReleaseURLRelations(ctx context.Conte
 	if !validProviderMBID(id) {
 		return nil, errors.New("invalid MusicBrainz release id")
 	}
+	if persistence.MediaDeliveryID(ctx) != 0 {
+		config, err := service.registry.GetMusicBrainzConfig(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if raw, handled, err := persistence.MediaLookupResult(ctx, config.Identity, "release", id); handled {
+			if err != nil {
+				return nil, err
+			}
+			if len(raw) == 0 {
+				return nil, musicbrainz.ErrTemporarilyUnavailable
+			}
+			return musicbrainz.LookupURLRelations(raw)
+		}
+	}
 	return releaseURLRelations(ctx, id, service.CachedResponse, service.LookupRelease)
+}
+
+func hasLookupRelations(raw []byte) bool {
+	var fields struct {
+		Relations json.RawMessage `json:"relations"`
+	}
+	return json.Unmarshal(raw, &fields) == nil && len(fields.Relations) > 0
 }
 
 func releaseURLRelations(
@@ -1492,7 +1535,7 @@ func releaseURLRelations(
 	if err != nil {
 		return nil, err
 	}
-	if cached != nil && cached.FetchedAt != nil && len(cached.Payload) > 0 {
+	if cached != nil && cached.FetchedAt != nil && hasLookupRelations(cached.Payload) {
 		return musicbrainz.LookupURLRelations(cached.Payload)
 	}
 	result, err := lookup(ctx, mbid)
@@ -1657,6 +1700,7 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 		return zero, err
 	}
 	defer release()
+	var cutoff time.Time
 	if mode == providerReadMissingOnly {
 		kind, mbid, ok := mbcatalog.CutLookupKey(cacheKey)
 		if !ok || (kind != "artist" && kind != "release" && kind != "recording") {
@@ -1687,12 +1731,13 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 		if err != nil {
 			return zero, err
 		}
-		if checked != nil {
+		if checked != nil || persistence.MediaDeliveryID(ctx) != 0 {
 			hours, err := service.registry.GetMusicBrainzMetadataTTLHours(ctx)
 			if err != nil {
 				return zero, err
 			}
-			if checked.After(service.now().Add(-time.Duration(hours) * time.Hour)) {
+			cutoff = service.now().Add(-time.Duration(hours) * time.Hour)
+			if checked != nil && checked.After(cutoff) {
 				result, found, err := reuseMusicBrainzLookup[T](service, ctx, config, source, cacheKey, acceptedPayload)
 				if err != nil {
 					return zero, err
@@ -1722,6 +1767,13 @@ func fetchProviderResponsePinnedWithMode[T any](service *ProviderFetchService, c
 		}
 		// Consult the journal before the cooldown can mask a settled failure.
 		ctx = musicbrainz.WithRequestLimits(ctx, 0, time.Time{}, service.now().Add(delay))
+	}
+	if persistence.MediaDeliveryID(ctx) != 0 {
+		kind, id, valid := mbcatalog.CutLookupKey(cacheKey)
+		if !valid || mode != providerReadReuse {
+			return zero, persistence.ErrMediaStorage
+		}
+		return zero, persistence.DeferMediaLookup(ctx, source.ID, config.Identity, kind, id, cutoff)
 	}
 	var ticket persistence.ProviderRefreshTicket
 	ctx = musicbrainz.WithTicketReservation(ctx, func(ctx context.Context) error {
@@ -1776,6 +1828,9 @@ func reuseMusicBrainzLookup[T any](service *ProviderFetchService, ctx context.Co
 	}
 	result, err := musicbrainz.ProjectAcceptedLookup(kind, mbid, cached.Payload)
 	if err != nil {
+		return zero, false, nil
+	}
+	if persistence.MediaDeliveryID(ctx) != 0 && !hasLookupRelations(result.Raw) {
 		return zero, false, nil
 	}
 	shared, ok := any(result).(T)

@@ -3,7 +3,6 @@ package jobs
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"time"
 
@@ -16,7 +15,7 @@ import (
 type matchingApplyWorkerRepository interface {
 	GetOperation(context.Context, uuid.UUID) (*persistence.Operation, error)
 	ClaimProviderOperationDelivery(context.Context, uuid.UUID, int, int64) (int64, bool, error)
-	ApplyMatchingOperation(context.Context, uuid.UUID, int64, int64, persistence.MatchingApplyCalculator) (bool, error)
+	ApplyMatchingOperation(context.Context, uuid.UUID, int64, int64, persistence.MatchingApplyKey) (bool, error)
 	ReleaseMatchingApplyDelivery(context.Context, uuid.UUID, int, int64, int64) error
 }
 
@@ -57,7 +56,16 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 		return err
 	}
 	if !claimed {
-		// A refused claim can also be stale. It does not confirm contention.
+		// A concurrent claimant may already have parked the operation
+		// or transferred it to a successor. Do not snooze the former job.
+		current, err := worker.repository.GetOperation(ctx, operation.ID)
+		if err != nil {
+			return err
+		}
+		if current.RiverJobID == nil || *current.RiverJobID != job.ID ||
+			current.Attempt != operation.Attempt || (current.State != "queued" && current.State != "running") {
+			return nil
+		}
 		return river.JobSnooze(time.Second)
 	}
 	changed, err := worker.repository.ApplyMatchingOperation(
@@ -65,20 +73,13 @@ func (worker *MatchingApplyWorker) Work(ctx context.Context, job *river.Job[pers
 		operation.ID,
 		int64(job.ID),
 		epoch,
-		service.RecalculateMatchingApply,
+		service.MatchingApplyKey,
 	)
 	if err != nil {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if releaseErr := worker.repository.ReleaseMatchingApplyDelivery(releaseCtx, operation.ID, operation.Attempt, int64(job.ID), epoch); releaseErr != nil {
 			return fmt.Errorf("release failed matching apply delivery: %v: %w", releaseErr, err)
-		}
-		if errors.Is(err, persistence.ErrMatchingApplyWaitingLocal) &&
-			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			return river.JobSnooze(time.Second)
 		}
 		return err
 	}

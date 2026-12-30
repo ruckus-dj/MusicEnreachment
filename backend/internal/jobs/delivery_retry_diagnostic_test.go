@@ -25,7 +25,11 @@ func TestPublicationRetryReportsStaleInputs(t *testing.T) {
 		want string
 	}{
 		{cause, "reason_unknown"},
-		{persistence.ErrPublicationAdmissionInputsChanged, "inputs_changed"},
+		{persistence.ErrPublicationAdmissionInputsChanged, "reason_unknown"},
+		{deliverydiagnostic.InputChange(t.Context(), persistence.ErrPublicationAdmissionInputsChanged, "output_epoch", true, true, true), "inputs_changed"},
+		{deliverydiagnostic.InputChange(t.Context(), persistence.ErrPublicationAdmissionInputsChanged, "output_epoch", true, true, false), "reason_unknown"},
+		{deliverydiagnostic.InputChange(t.Context(), persistence.ErrPublicationAdmissionInputsChanged, "private", true, true, true), "reason_unknown"},
+		{deliverydiagnostic.WithFacts(cause, deliverydiagnostic.Facts{Reason: "inputs_changed", SQLState: "40001"}), "database_contention"},
 		{persistence.ErrAutomaticAlbumInvalidLookup, "invalid_input"},
 		{persistence.ErrPublicationAdmissionBusy, "resource_busy"},
 		{errors.Join(errors.New("read recheck"), cause), "reason_unknown"},
@@ -37,6 +41,12 @@ func TestPublicationRetryReportsStaleInputs(t *testing.T) {
 		if facts.Reason != tt.want || !errors.Is(safeErr, persistence.ErrPublicationAdmissionConflict) ||
 			safeErr.Error() != "delivery:"+tt.want {
 			t.Fatalf("retry diagnostic = (%q, %v), want a safe %s reason", facts.Reason, safeErr, tt.want)
+		}
+	}
+
+	for _, stale := range []error{persistence.ErrSourceAnalysisStale, service.ErrSourceAnalysisInputChanged} {
+		if facts := describeDeliveryCause(stale); facts.Reason != "reason_unknown" {
+			t.Fatalf("unproven source change: %+v", facts)
 		}
 	}
 

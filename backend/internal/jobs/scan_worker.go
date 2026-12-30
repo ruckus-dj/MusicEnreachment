@@ -131,6 +131,7 @@ func (worker *SourceScanWorker) Work(ctx context.Context, job *river.Job[service
 	stopRead(err)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			deliverydiagnostic.ReportInputDifference(ctx, "source_root", true, false, true)
 			logSourceScanStage(ctx, operation, job.Attempt, "reading_state", "root_missing", started)
 			return worker.fail(ctx, operation, service.SourceScanStageQueued, scanSafeRootGone, deliverydiagnostic.Facts{
 				Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState, NextStep: deliverydiagnostic.NextCheckInputs,

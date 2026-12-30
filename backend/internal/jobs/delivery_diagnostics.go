@@ -54,9 +54,10 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 		ctx, settledOutcome := deliverydiagnostic.WithOutcome(ctx)
 		// ScheduledAt is eligibility time, not the creation time. Don't include
 		// the time before a scheduled job is due in its worker queue wait.
-		queueWait := slog.Int64("duration_ms", max(start.Sub(job.ScheduledAt), 0).Milliseconds())
+		queueWait := max(start.Sub(job.ScheduledAt), 0).Milliseconds()
 		logger.LogAttrs(ctx, slog.LevelDebug, "background delivery", append(attrs,
-			slog.String("stage", "worker_queue"), queueWait)...)
+			slog.String("stage", "worker_queue"), slog.Int64("duration_ms", queueWait))...)
+		attrs = append(attrs, slog.Int64("queue_wait_ms", queueWait))
 		recordOutput := func(diagnostic deliveryDiagnostic) error {
 			writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deliveryDiagnosticWriteTimeout)
 			defer cancel()
@@ -72,7 +73,7 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 				if facts.Stage == "" {
 					facts.Stage = deliverydiagnostic.StageReadingState
 				}
-				logDeliveryExecution(ctx, logger, attrs, start, facts, err)
+				logDeliveryExecution(ctx, logger, attrs, job.Queue, start, facts, err)
 				_ = recordOutput(deliveryDiagnostic{Facts: facts})
 				return safeErr
 			}
@@ -94,7 +95,7 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 				// Let River retain its normal panic recovery, but not the value
 				// supplied by the worker (which could contain credentials).
 				facts := executionFacts(ctx, deliverydiagnostic.Facts{Reason: "worker_panic", Impact: deliverydiagnostic.ImpactFailed})
-				logDeliveryExecution(ctx, logger, attrs, start, facts, nil)
+				logDeliveryExecution(ctx, logger, attrs, job.Queue, start, facts, nil)
 				_, _ = persistOperation(facts, false) // The failure to persist is logged; it cannot replace the panic.
 				_ = recordOutput(deliveryDiagnostic{Facts: facts})
 				panic(deliveryErrorPrefix + "worker_panic")
@@ -128,7 +129,7 @@ func diagnoseDelivery(logger *slog.Logger, operationDiagnostics operationDiagnos
 				}
 			}
 		}
-		logDeliveryExecution(ctx, logger, attrs, start, facts, err)
+		logDeliveryExecution(ctx, logger, attrs, job.Queue, start, facts, err)
 		if err != nil {
 			var cancelled *river.JobCancelError
 			if !deliverydiagnostic.FailureWasPersisted(ctx) {
@@ -188,7 +189,11 @@ func acknowledgeChildFailure(ctx context.Context, err error) {
 	deliverydiagnostic.ReportFailure(ctx, describeDeliveryCause(err))
 }
 
-func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, start time.Time, facts deliverydiagnostic.Facts, err error) {
+func detailedDeliveryQueue(queue string) bool {
+	return queue == persistence.MatchingLocalQueue || queue == persistence.MusicBrainzFetchQueue
+}
+
+func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog.Attr, queue string, start time.Time, facts deliverydiagnostic.Facts, err error) {
 	// Count only the selected execution failure, never an intermediate
 	// stage failure or its later River settlement event.
 	failed := facts.Impact == deliverydiagnostic.ImpactFailed || facts.Impact == deliverydiagnostic.ImpactFallback
@@ -198,7 +203,7 @@ func logDeliveryExecution(ctx context.Context, logger *slog.Logger, attrs []slog
 		attrs = append(attrs, slog.Bool("unclassified_failure", true))
 	}
 	level := slog.LevelDebug
-	if facts.Reason != "acknowledged" {
+	if facts.Reason != "acknowledged" || detailedDeliveryQueue(queue) {
 		level = slog.LevelInfo
 	}
 	attrs = append(attrs,
@@ -449,7 +454,7 @@ func logDeliverySettlement(ctx context.Context, logger *slog.Logger, event *rive
 		attrs = append(attrs, slog.Time("next_retry_at", job.ScheduledAt))
 	}
 	level := slog.LevelInfo
-	if event.Kind == river.EventKindJobCompleted && reason == "acknowledged" {
+	if event.Kind == river.EventKindJobCompleted && reason == "acknowledged" && !detailedDeliveryQueue(job.Queue) {
 		level = slog.LevelDebug
 	}
 	logger.LogAttrs(ctx, level, "background delivery", appendDiagnosticAttrs(attrs, facts)...)

@@ -35,6 +35,7 @@ type ArtistDiscographyCompletion struct {
 type ArtistDiscographyOwner struct {
 	Operation *ProviderDeliveryFence
 	Inline    uuid.UUID
+	delivery  *musicBrainzDelivery
 }
 
 var ErrArtistDiscographyOwnerStale = errors.New("artist discography: owner delivery is stale")
@@ -331,6 +332,9 @@ func observeArtistDiscographyOwner(ctx context.Context, tx bun.Tx, owner ArtistD
 // Record progress only for the delivery making the lease or checkpoint write.
 // The operation's retry clock is independent of the artist lease.
 func confirmArtistDiscographyOwner(ctx context.Context, tx bun.Tx, sourceID uuid.UUID, identity, artist string, owner ArtistDiscographyOwner) error {
+	if owner.delivery != nil {
+		return owner.delivery.lock(ctx, tx, false)
+	}
 	args, err := discographyOperationArgs(owner, sourceID, identity, artist)
 	if err != nil || args == nil {
 		return err
@@ -570,6 +574,11 @@ func saveDiscographyMembership(ctx context.Context, tx bun.Tx, completion Artist
 		pending = pendingReleaseMBIDs(old.Keys, old.Pending, sortedKeys)
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return 0, fmt.Errorf("read previous discography: %w", err)
+	}
+	if len(old.Pending) != 0 && len(pending) == 0 {
+		if err := clearPendingScores(ctx, tx, completion.ProviderSourceID, completion.ConfigurationIdentity, "artist:"+artist.String()); err != nil {
+			return 0, err
+		}
 	}
 	rawPending, err := json.Marshal(pending)
 	if err != nil {

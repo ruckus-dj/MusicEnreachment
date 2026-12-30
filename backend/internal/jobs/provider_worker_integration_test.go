@@ -1319,6 +1319,18 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	artistID := "33333333-3333-4333-8333-333333333333"
 	releaseID := "44444444-4444-4444-8444-444444444444"
+	// Roll back the list replacement once, after its only page was accepted.
+	// Recovery must consume the complete checkpoint without a second HTTP call.
+	if _, err := db.ExecContext(ctx, `CREATE SEQUENCE discography_completions;
+		CREATE FUNCTION fail_first_completion() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('discography_completions')=1 THEN RAISE EXCEPTION 'fixture rollback'; END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER inject_completion_rollback BEFORE INSERT ON provider_artist_discography
+		FOR EACH ROW EXECUTE FUNCTION fail_first_completion()`); err != nil {
+		t.Fatal(err)
+	}
 	var requests atomic.Int32
 	var artistRequests atomic.Int32
 	started := make(chan struct{}, 1)
@@ -1432,7 +1444,10 @@ func TestProviderFetchWorkerCompletesArtistDiscographyPostgreSQL(t *testing.T) {
 	if err != nil || snapshot == nil || len(snapshot.ReleaseKeys) != 1 || snapshot.ReleaseKeys[0] != releaseID {
 		t.Fatalf("completed artist discography = %+v, %v; want release %s", snapshot, err, releaseID)
 	}
-	if requests.Load() != 1 {
-		t.Fatalf("discography HTTP requests = %d, want exactly one accepted page", requests.Load())
+	var recovered bool
+	if err := db.NewRaw(`SELECT last_value=2 AND NOT EXISTS (
+		SELECT FROM artist_discography_checkpoint WHERE owner_kind='operation' AND owner_id=?)
+		FROM discography_completions`, first.ID).Scan(ctx, &recovered); err != nil || !recovered || requests.Load() != 1 {
+		t.Fatalf("discography HTTP requests=%d recovered=%v err=%v", requests.Load(), recovered, err)
 	}
 }

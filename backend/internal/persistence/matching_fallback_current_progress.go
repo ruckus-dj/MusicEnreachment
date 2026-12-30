@@ -86,6 +86,7 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		len(start.Stages) != 1 || (child.Operation == nil) != (start.NextStage.Kind == policy.ArtistCatalogStage) {
 		return false, errors.New("advance current fallback search: invalid nonterminal input")
 	}
+	var observation fallbackObservation
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -172,6 +173,7 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 		}
 		// created_at uses transaction time. Roll back even a fully registered
 		// admission if waiting on locks carried it across the parent cutoff.
+		observation.transition(owner.operation, next)
 		err = owner.transition(ctx, tx, client, next, now)
 		if err == nil && fallbackWindowClosed(owner.operation) {
 			return CurrentFallbackProviderFailure{RetryWindowExpired: true}
@@ -181,6 +183,9 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 	})
 	if errors.Is(err, errMatchingClaimLost) {
 		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
 	}
 	return changed && err == nil, err
 }
@@ -222,6 +227,7 @@ func parkCurrentFallbackUntil(runID uuid.UUID, deadline time.Time) currentArtist
 func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx context.Context, client RiverInserter, runID uuid.UUID,
 	delivery CurrentFallbackCalculationDelivery, observed CurrentFallbackCalculationStart, missing CurrentFallbackInputMissing, children []MatchingProviderRequest,
 ) (bool, error) {
+	var observation fallbackObservation
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -281,6 +287,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 		if err := validateCurrentFallbackStillMissing(ctx, tx, runID, source, target.ScoringCaptures, missing); err != nil {
 			return err
 		}
+		observation.observeMissing(missing)
 		if len(missing.Recordings) > 0 && owner.operation.StartedAt != nil && route.Phase == MatchingAcquisitionCurrentFallbackWait {
 			changed, err = owner.failRequiredRecordingOutage(ctx, tx, client, route.GroupID, source.ID,
 				missing.Recordings, &missing.StageIndex, owner.operation.StartedAt.Add(matchingRecordingHydrationTimeout))
@@ -288,6 +295,9 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 				return CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: true}
 			}
 			if changed || err != nil {
+				if changed && err == nil {
+					observation.decide(owner.operation, "outage")
+				}
 				return err
 			}
 		}
@@ -299,6 +309,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 			if startedAt == nil || time.Since(*startedAt) >= matchingRecordingHydrationTimeout {
 				return CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: startedAt != nil}
 			}
+			observation.decide(owner.operation, "queued")
 			err = recordingBrowseTransition(ctx, tx, client, owner, source)
 			if err == nil && fallbackWindowClosed(owner.operation) {
 				return CurrentFallbackProviderFailure{Recording: true, RetryWindowExpired: true}
@@ -334,6 +345,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 						})
 					},
 				}
+				observation.transition(owner.operation, next)
 				if err := owner.transition(ctx, tx, client, next, time.Now().UTC()); err != nil {
 					return err
 				}
@@ -366,6 +378,7 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 					map[string]any{"stage_index": missing.StageIndex, "recording_lookups": out})
 			}
 		}
+		observation.transition(owner.operation, next)
 		err = owner.transition(ctx, tx, client, next, now)
 		if err == nil && fallbackWindowClosed(owner.operation) {
 			return CurrentFallbackProviderFailure{RetryWindowExpired: true}
@@ -375,6 +388,9 @@ func (repository *SetupManagerRepository) WaitForCurrentFallbackInputs(ctx conte
 	})
 	if errors.Is(err, errMatchingClaimLost) {
 		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
 	}
 	return changed && err == nil, err
 }
@@ -536,6 +552,7 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 	if !expired && !recheck && !scopeChanged && !errors.Is(cause, ErrIncomingMatchConflict) {
 		return false, cause
 	}
+	var observation fallbackObservation
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -565,6 +582,9 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 		}
 		now := time.Now().UTC()
 		next := currentArtistTransition{state: "succeeded"}
+		if errors.As(cause, &missing) {
+			observation.observeMissing(missing)
+		}
 		owns := authority.Mode == "automatic" && generation.Owned && !generation.Superseded && (order < 1 || order > generation.Committed)
 		if generation.PendingUnbound && fallbackWindowClosed(owner.operation) {
 			owns = false
@@ -604,12 +624,16 @@ func (repository *SetupManagerRepository) ReconsiderCurrentFallbackDelivery(ctx 
 				return err
 			}
 		}
+		observation.transition(owner.operation, next)
 		err = owner.transition(ctx, tx, client, next, now)
 		changed = err == nil
 		return err
 	})
 	if errors.Is(err, errMatchingClaimLost) {
 		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
 	}
 	return changed && err == nil, err
 }

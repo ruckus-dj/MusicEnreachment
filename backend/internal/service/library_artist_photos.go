@@ -434,6 +434,13 @@ func (service *LibraryArtistPhotos) resolve(ctx context.Context, config settings
 		return libraryArtistPhotoResult{}
 	}
 	key := config.Identity + "\x00" + mbid + "\x00" + strings.Join(order, ",")
+	if err := persistence.MediaPolicy(ctx, order); err != nil {
+		return libraryArtistPhotoResult{err: err}
+	}
+	if persistence.MediaDeliveryID(ctx) != 0 {
+		// Share the result cache and capacity, never another owner's ACK.
+		return service.load(ctx, config, mbid, key, order)
+	}
 	if result, ok := service.cache.get(key, service.now()); ok {
 		return result
 	}
@@ -485,6 +492,9 @@ func (service *LibraryArtistPhotos) load(ctx context.Context, config settings.Mu
 		return result
 	}
 	relations, err := service.providers.LookupArtistURLRelationsForConfig(ctx, config, mbid)
+	if errors.Is(err, persistence.ErrMediaHandoff) || errors.Is(err, persistence.ErrMediaStorage) || errors.Is(err, persistence.ErrCoverFrontStale) {
+		return libraryArtistPhotoResult{err: err}
+	}
 	if err == nil {
 		var failure error
 		for i, code := range order {

@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -170,12 +171,18 @@ func (service *ProviderArtwork) EnsureFront(ctx context.Context, mbid string) er
 // edition artwork delivery. It is not a cache or a durable resume checkpoint.
 type EditionArtworkFrontAttempts struct {
 	originals []coverart.CanonicalOriginal
+	previous  string
+}
+
+func originalFingerprint(original coverart.CanonicalOriginal) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(original.ReleaseMBID+"\x00"+original.ID+"\x00"+original.MIME)))
 }
 
 // EnsureEditionFront returns the body attempts made by this delivery's front
 // phase. Waiters on another delivery's front receive no witness.
 func (service *ProviderArtwork) EnsureEditionFront(ctx context.Context, mbid string) (EditionArtworkFrontAttempts, error) {
 	var attempts EditionArtworkFrontAttempts
+	_, attempts.previous = persistence.MediaArchiveResult(ctx)
 	err := service.ensureFront(ctx, mbid, domain.Default, func(original coverart.CanonicalOriginal) {
 		attempts.originals = append(attempts.originals, original)
 	})
@@ -193,7 +200,11 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 	}
 	service.cleanupArtworkResumes(ctx)
 	refresh := mode == domain.ForceRefresh
-	return service.once(ctx, "front:"+mbid, mode, func() error {
+	key := "front:" + mbid
+	if id := persistence.MediaDeliveryID(ctx); id != 0 {
+		key += fmt.Sprintf(":%d", id)
+	}
+	return service.once(ctx, key, mode, func() error {
 		state, err := service.store.ReadCoverArtArchiveRelease(ctx, mbid)
 		hadFront := state.FrontStatus == persistence.CoverArtArchiveFrontPresent
 		if err != nil || !refresh && hadFront {
@@ -207,6 +218,9 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 		if err != nil {
 			return err
 		}
+		if err := persistence.MediaPolicy(ctx, order); err != nil {
+			return err
+		}
 		var unresolved error
 		for _, code := range order {
 			if err := ctx.Err(); err != nil {
@@ -218,7 +232,24 @@ func (service *ProviderArtwork) ensureFront(ctx context.Context, mbid string, mo
 			case "apple_music":
 				found, lookupErr, err = service.ensureAppleMusicFront(ctx, mbid, mode)
 			case "caa":
-				found, lookupErr, err = service.ensureArchiveFront(ctx, mbid, hadFront, observe)
+				previous, _ := persistence.MediaArchiveResult(ctx)
+				switch previous {
+				case "absent":
+					continue
+				case "unresolved":
+					lookupErr = errors.New("prior archive front check failed")
+				default:
+					var witness string
+					found, lookupErr, err = service.ensureArchiveFront(ctx, mbid, hadFront, func(original coverart.CanonicalOriginal) {
+						witness = originalFingerprint(original)
+						if observe != nil {
+							observe(original)
+						}
+					})
+					if !found && err == nil {
+						err = persistence.RecordMediaArchive(ctx, lookupErr != nil, witness)
+					}
+				}
 			default:
 				return errors.New("unknown cover provider")
 			}
@@ -878,9 +909,9 @@ func (service *ProviderArtwork) downloadImage(
 
 func (service *ProviderArtwork) galleryArtworkOptions(mbid string, attempts EditionArtworkFrontAttempts) coverart.Options {
 	options := service.artworkOptions(mbid)
-	if len(attempts.originals) != 0 {
+	if len(attempts.originals) != 0 || attempts.previous != "" {
 		options.DeferOriginal = func(original coverart.CanonicalOriginal) bool {
-			return slices.Contains(attempts.originals, original)
+			return slices.Contains(attempts.originals, original) || attempts.previous == originalFingerprint(original)
 		}
 	}
 	return options

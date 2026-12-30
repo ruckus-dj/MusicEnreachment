@@ -23,22 +23,25 @@ var (
 // DeliveryRequest identifies a request within the executor's fenced operation.
 // Fingerprint includes the configuration, scope, request variant and page.
 type DeliveryRequest struct {
-	Fingerprint string
-	Kind        string
-	MaxAttempts int
-	Deadline    time.Time
+	Fingerprint  string
+	Kind         string
+	MaxAttempts  int
+	Deadline     time.Time
+	ServerSHA256 [32]byte
+	servers      *serverCooldowns
 }
 
 // DeliveryOutcome is a private checkpoint, never a log entry. Payload holds
 // only a validated successful page. Reason is a fixed code, never error text.
 type DeliveryOutcome struct {
-	Attempt     int
-	Status      int
-	Reason      string
-	Payload     []byte
-	Replacement string
-	RetryAfter  time.Time
-	Unavailable bool
+	Attempt      int
+	Status       int
+	Reason       string
+	Payload      []byte
+	Replacement  string
+	RetryAfter   time.Time
+	Unavailable  bool
+	ServerSHA256 [32]byte
 }
 
 // DeliveryExecutor fences every method against stale deliveries. Replay returns
@@ -188,8 +191,12 @@ func (p *Provider) prepareDelivery(ctx context.Context, state *deliveryState, c 
 			}
 		}
 		if saved.Reason != "ok" {
-			if IsPublicHost(endpointHost(p.endpoint)) && (saved.Status == 429 || saved.Status == 503) {
-				p.gate.observeRetryAfter(saved.RetryAfter, p.gate.now())
+			if saved.Status == http.StatusTooManyRequests || saved.Status == http.StatusServiceUnavailable {
+				if IsPublicHost(endpointHost(p.endpoint)) {
+					p.gate.observeRetryAfter(saved.RetryAfter, p.gate.now())
+				} else if endpoint, err := url.Parse(p.endpoint); err == nil && p.servers != nil {
+					p.servers.remember(serverDigest(endpoint), saved.RetryAfter)
+				}
 			}
 			return 0, true, saved.failure(path, limit)
 		}
@@ -273,6 +280,11 @@ func finishDelivery[T any](ctx context.Context, c *responseCollector, output *T,
 
 func (d *deliveryRequest) finish(ctx context.Context, c *responseCollector, failure error) error {
 	if d.reserveErr != nil {
+		var blocked *ServerCooldownError
+		if errors.As(d.reserveErr, &blocked) {
+			// The executor rolled back the reservation, including any probe.
+			return d.cooldown(ctx, blocked.Until)
+		}
 		// An admission deadline must not hide an uncertain journal commit.
 		return d.reserveErr
 	}
@@ -290,7 +302,7 @@ func (d *deliveryRequest) finish(ctx context.Context, c *responseCollector, fail
 		}
 		return failure
 	}
-	outcome := DeliveryOutcome{Attempt: d.attempt, Status: c.lastStatus, RetryAfter: c.retryAfter}
+	outcome := DeliveryOutcome{Attempt: d.attempt, Status: c.lastStatus, RetryAfter: c.retryAfter, ServerSHA256: c.serverSHA256}
 	if failure == nil {
 		outcome.Reason = "ok"
 		outcome.Payload = c.last()

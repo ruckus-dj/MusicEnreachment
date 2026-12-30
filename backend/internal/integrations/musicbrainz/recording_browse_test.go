@@ -116,10 +116,11 @@ func TestBrowseRecordingsByReleaseWholeCopy(t *testing.T) {
 
 // A new delivery sees only durable outcomes and attempt counters.
 type browseJournal struct {
-	saved    map[string]DeliveryOutcome
-	attempts map[string]int
-	pending  DeliveryOutcome
-	at       time.Time
+	blockUntil time.Time
+	saved      map[string]DeliveryOutcome
+	attempts   map[string]int
+	pending    DeliveryOutcome
+	at         time.Time
 }
 
 func (j *browseJournal) Replay(_ context.Context, req DeliveryRequest) (*DeliveryOutcome, error) {
@@ -131,6 +132,9 @@ func (j *browseJournal) Replay(_ context.Context, req DeliveryRequest) (*Deliver
 }
 
 func (j *browseJournal) ReserveAttempt(_ context.Context, req DeliveryRequest) (int, error) {
+	if err := req.CheckServerCooldown(j.blockUntil); err != nil {
+		return 0, err
+	}
 	j.attempts[req.Fingerprint]++
 	return j.attempts[req.Fingerprint], nil
 }

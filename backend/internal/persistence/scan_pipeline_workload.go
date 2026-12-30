@@ -159,6 +159,7 @@ const scanPipelineScanMatchingWorkloadSQL = `
 	),
 	matching_workload_delivery_buckets AS (
 		SELECT CASE
+			WHEN ` + currentApplyWaitingLocal + ` THEN 'waiting_dependency'
 			WHEN delivery.state='running' AND delivery.attempt>0 AND op.provider_execution_epoch>0
 				AND op.provider_delivery_claimed_at>=delivery.attempted_at THEN 'active'
 			WHEN delivery.state IN ('discarded','cancelled') THEN 'failed'

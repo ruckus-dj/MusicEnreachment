@@ -37,7 +37,8 @@ func (fixture *automaticAlbumPositionWorkerFixture) CompleteAutomaticAlbumReadyP
 func TestAutomaticAlbumPositionWorkerReplansChangedInputs(t *testing.T) {
 	t.Parallel()
 	for _, retry := range []albumRetryCase{
-		{service.ErrAutomaticAlbumCurrentInputsChanged, "inputs_changed", "", publicationAutoAlbumTransientSnooze},
+		{service.ErrAutomaticAlbumCurrentInputsChanged, "reason_unknown", "", publicationAutoAlbumTransientSnooze},
+		{deliverydiagnostic.InputChange(t.Context(), service.ErrAutomaticAlbumCurrentInputsChanged, "rendered_path", true, true, true), "inputs_changed", "", publicationAutoAlbumTransientSnooze},
 		{errors.Join(service.ErrAutomaticAlbumCurrentInputsChanged, persistence.ErrPublicationSlotClaimLost), "reason_unknown", "", publicationAutoAlbumTransientSnooze},
 		{service.AutomaticAlbumPositionBusy{OwnerOperationID: uuid.New()}, "album_position_busy", "", time.Minute},
 		{persistence.ErrPublicationAdmissionBusy, "resource_busy", "", 0},

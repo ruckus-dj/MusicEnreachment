@@ -278,11 +278,15 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	requiredStarted := make(chan pipelineDelivery, 1)
+	matchingStarted := make(chan pipelineDelivery, 1)
+	matchingRelease := make(chan struct{})
 	catalogStarted := make(chan pipelineDelivery, 4)
 	release := make(chan struct{})
 	limits := NewQueueWorkerLimits(WorkerCapacity{SourceAnalysis: 1, MusicBrainzSelfHosted: 3, MusicBrainzUsesSelfHosted: true})
 	client, listener, err := PrepareWithWorkerLimits(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, &pipelineQueueProbe[service.ProviderFetchOperationArgs]{started: requiredStarted, release: release})
+		river.AddWorker(workers, &pipelineQueueProbe[service.MatchingEvaluationOperationArgs]{started: matchingStarted, release: matchingRelease})
+		river.AddWorker(workers, &pipelineQueueProbe[persistence.PublishedSearchArgs]{started: catalogStarted, release: release})
 		river.AddWorker(workers, &pipelineQueueProbe[persistence.MusicBrainzCatalogEntityArgs]{started: catalogStarted, release: release})
 	}, limits)
 	if err != nil {
@@ -290,15 +294,11 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	}
 	defer listener.Close()
 	sourceID := uuid.New()
-	for range 4 {
-		if _, err := client.Insert(ctx, persistence.MusicBrainzCatalogEntityArgs{
-			SourceID: sourceID, ConfigurationIdentity: "test", EntityKind: "recording", MBID: uuid.NewString(),
-		}, nil); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := client.Insert(ctx, service.MusicBrainzTTLBackgroundArgs{OperationID: uuid.New()}, nil); err != nil {
-		t.Fatal(err)
+	published := persistence.PublishedSearchArgs{Code: "musicbrainz", ReleaseID: uuid.New(), DeliveryID: uuid.New(),
+		SourceID: sourceID, ConfigurationIdentity: "test"}
+	background, err := client.Insert(ctx, published, nil)
+	if err != nil || background.Job.Queue != persistence.MusicBrainzFetchQueue || background.Job.Priority != 4 {
+		t.Fatalf("published search routing: %+v %v", background, err)
 	}
 	events, unsubscribe := client.Subscribe(river.EventKindJobCompleted)
 	defer unsubscribe()
@@ -308,7 +308,35 @@ func TestMusicBrainzQueueReservesSlotForRequiredLookup(t *testing.T) {
 	defer stopRiverClient(t, client)
 	defer close(release)
 
-	waitForQueueStarts(t, ctx, catalogStarted, persistence.MusicBrainzFetchQueue, 2)
+	defer close(matchingRelease)
+	waitForQueueStarts(t, ctx, catalogStarted, persistence.MusicBrainzFetchQueue, 1)
+	for range 3 {
+		if _, err := client.Insert(ctx, persistence.MusicBrainzCatalogEntityArgs{
+			SourceID: sourceID, ConfigurationIdentity: "test", EntityKind: "recording", MBID: uuid.NewString(),
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.Insert(ctx, service.MusicBrainzTTLBackgroundArgs{OperationID: uuid.New()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForQueueStarts(t, ctx, catalogStarted, persistence.MusicBrainzFetchQueue, 1)
+	// Recording hydration uses the matching wake kind on the provider queue.
+	wake, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: uuid.New()}, persistence.MusicBrainzFetchOpts("", nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case delivery := <-matchingStarted:
+		if delivery.id != wake.Job.ID || delivery.queue != persistence.MusicBrainzFetchQueue {
+			t.Fatalf("wrong protected matching wake: %+v", delivery)
+		}
+	case <-catalogStarted:
+		t.Fatal("background work occupied the protected matching slot")
+	case <-ctx.Done():
+		t.Fatal("matching wake blocked behind the catalog")
+	}
+	completeQueueJob(t, ctx, matchingRelease, events, persistence.MusicBrainzFetchQueue)
 	required, err := client.Insert(ctx, service.ProviderFetchOperationArgs{OperationID: uuid.New()}, nil)
 	if err != nil {
 		t.Fatal(err)

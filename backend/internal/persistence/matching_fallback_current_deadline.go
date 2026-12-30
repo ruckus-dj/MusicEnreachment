@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"time"
 
 	"github.com/google/uuid"
@@ -13,6 +14,65 @@ import (
 	"github.com/uptrace/bun"
 	"github.com/uptrace/bun/dialect/pgdialect"
 )
+
+// Only scalar observations cross the commit boundary. A failed read does not
+// imply any particular missing input.
+type fallbackObservation struct {
+	decision string
+	fields   []slog.Attr
+}
+
+func (o *fallbackObservation) observeMissing(missing CurrentFallbackInputMissing) {
+	kind, searches := "", 0
+	switch {
+	case missing.Search:
+		kind, searches = "search", 1
+	case len(missing.Releases) > 0:
+		kind = "release"
+	case len(missing.Recordings) > 0:
+		kind = "recording"
+	default:
+		return
+	}
+	o.fields = append(o.fields, slog.Int("missing_stage", missing.StageIndex), slog.String("missing_kind", kind),
+		slog.Int("missing_search_count", searches), slog.Int("missing_release_count", len(missing.Releases)),
+		slog.Int("missing_recording_count", len(missing.Recordings)))
+}
+
+func (o *fallbackObservation) decide(op Operation, decision string) {
+	o.decision = decision
+	if op.StartedAt != nil {
+		remaining := time.Until(op.StartedAt.Add(matchingRecordingHydrationTimeout))
+		o.fields = append(o.fields, slog.Int64("cutoff_remaining_ms", remaining.Milliseconds()))
+	}
+}
+
+func (o *fallbackObservation) transition(op Operation, next currentArtistTransition) {
+	switch next.state {
+	case "waiting_provider":
+		o.decide(op, "park")
+	case "failed":
+		switch next.facts.Reason {
+		case "retry_window_expired":
+			o.decide(op, "expired")
+		case "provider_unavailable":
+			o.decide(op, "outage")
+		}
+	case "queued":
+		o.decide(op, "ready")
+	case "succeeded":
+		o.decide(op, "superseded")
+	}
+}
+
+func (o fallbackObservation) log(ctx context.Context) {
+	stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx)
+	if !ok || o.decision == "" {
+		return
+	}
+	slog.LogAttrs(ctx, slog.LevelInfo, "matching fallback decision", append(o.fields,
+		slog.String("diagnostic_ref", stamp.Reference()), slog.String("decision", o.decision))...)
+}
 
 func fallbackWindowClosed(op Operation) bool {
 	return op.StartedAt != nil && time.Since(*op.StartedAt) >= matchingRecordingHydrationTimeout
@@ -25,6 +85,7 @@ func (repository *SetupManagerRepository) FinishCurrentFallbackWake(ctx context.
 	delivery CurrentFallbackCalculationDelivery, rank CurrentFallbackRanker,
 ) (bool, error) {
 	for {
+		var observation fallbackObservation
 		changed := false
 		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -45,10 +106,11 @@ func (repository *SetupManagerRepository) FinishCurrentFallbackWake(ctx context.
 				return errors.New("current fallback acquisition window is still open")
 			}
 			owner.retryWake = true
-			next, err := expiredFallbackTransition(ctx, tx, owner, route, rank)
+			next, err := expiredFallbackTransition(ctx, tx, owner, route, rank, &observation)
 			if err != nil {
 				return err
 			}
+			observation.transition(owner.operation, next)
 			err = owner.transition(ctx, tx, client, next, time.Now().UTC())
 			changed = err == nil
 			return err
@@ -59,12 +121,15 @@ func (repository *SetupManagerRepository) FinishCurrentFallbackWake(ctx context.
 		if errors.Is(err, errMatchingClaimLost) {
 			return false, nil
 		}
+		if changed && err == nil {
+			observation.log(ctx)
+		}
 		return changed && err == nil, err
 	}
 }
 
 func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArtistRoute, route currentFallbackCalculationRoute,
-	rank CurrentFallbackRanker,
+	rank CurrentFallbackRanker, observation *fallbackObservation,
 ) (currentArtistTransition, error) {
 	runID := owner.operation.ID
 	// If a timer expires during the read, schedule the already-due wake.
@@ -75,6 +140,9 @@ func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArt
 	var failure CurrentFallbackProviderFailure
 	if inputErr != nil && !errors.As(inputErr, &missing) && !errors.As(inputErr, &failure) {
 		return currentArtistTransition{}, inputErr
+	}
+	if errors.As(inputErr, &missing) {
+		observation.observeMissing(missing)
 	}
 	generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, route.GroupID)
 	if err != nil {
@@ -87,6 +155,8 @@ func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArt
 		cutoff := owner.operation.StartedAt.Add(matchingRecordingHydrationTimeout)
 		if err := validateFallbackReadyAtDeadline(ctx, tx, runID, cutoff, live); err != nil {
 			if errors.As(err, &failure) {
+				// Ready now, but timely availability was not established.
+				observation.fields = append(observation.fields, slog.String("expiry_basis", "ready_not_verified_by_cutoff"))
 				return expiredFallbackFailure(failure.Recording), nil
 			}
 			return currentArtistTransition{}, err
@@ -97,6 +167,9 @@ func expiredFallbackTransition(ctx context.Context, tx bun.Tx, owner *currentArt
 		deadline, err := pendingFallbackDeadline(ctx, tx, owner.operation, route, live.Target.Projection.Source, missing)
 		if err != nil {
 			return currentArtistTransition{}, err
+		}
+		if !deadline.IsZero() {
+			observation.fields = append(observation.fields, slog.Int64("lookup_remaining_ms", deadline.Sub(observedAt).Milliseconds()))
 		}
 		if observedAt.Before(deadline) {
 			return parkCurrentFallbackUntil(runID, deadline), nil

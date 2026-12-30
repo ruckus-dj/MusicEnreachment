@@ -15,6 +15,8 @@ export interface OperationsScreenCopy extends OperationsListCopy {
   running: string;
   waitingForRetry: string;
   waitingForDependency: string;
+  waitingForLocalCheck: string;
+  localEditionCheck: string;
   unconfirmedExecution: string;
   noConfirmedDelivery: string;
   waitingToStart: string;
@@ -75,6 +77,8 @@ export const operationsScreenCopy = {
     running: "Running",
     waitingForRetry: "Waiting for retry",
     waitingForDependency: "Waiting for provider data",
+    waitingForLocalCheck: "Waiting for Local check results",
+    localEditionCheck: "Checking for edition changes in Local",
     unconfirmedExecution: "Execution unconfirmed",
     noConfirmedDelivery: "No active delivery has been confirmed.",
     waitingToStart: "Waiting to start",
@@ -133,6 +137,8 @@ export const operationsScreenCopy = {
     running: "Выполняется",
     waitingForRetry: "Ожидает повтора",
     waitingForDependency: "Ожидает данных провайдера",
+    waitingForLocalCheck: "Ожидает результата проверки Local",
+    localEditionCheck: "Проверка изменений изданий в Local",
     unconfirmedExecution: "Выполнение не подтверждено",
     noConfirmedDelivery: "Активная попытка не подтверждена.",
     waitingToStart: "Ожидает запуска",

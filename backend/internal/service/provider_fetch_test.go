@@ -39,7 +39,7 @@ func TestReleaseURLRelationsReusesLookup(t *testing.T) {
 	}{
 		{name: "present", cached: &persistence.ProviderCachedResponse{FetchedAt: &now, Payload: json.RawMessage(`{"relations":[{"type":"streaming","url":{"resource":"https://example.org/album"}}]}`)}, wantURL: "https://example.org/album"},
 		{name: "empty", cached: &persistence.ProviderCachedResponse{FetchedAt: &now, Payload: json.RawMessage(`{"relations":[]}`)}},
-		{name: "omitted", cached: &persistence.ProviderCachedResponse{FetchedAt: &now, Payload: json.RawMessage(`{"id":"id"}`)}},
+		{name: "omitted", cached: &persistence.ProviderCachedResponse{FetchedAt: &now, Payload: json.RawMessage(`{"id":"id"}`)}, wantLookups: 1, wantURL: "https://example.org/album"},
 		{name: "in flight", cached: &persistence.ProviderCachedResponse{}, wantLookups: 1, wantURL: "https://example.org/album"},
 		{name: "missing response", wantLookups: 1, wantURL: "https://example.org/album"},
 	}

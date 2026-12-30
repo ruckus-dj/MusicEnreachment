@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 )
 
 func TestMatchingRecordingWaitState(t *testing.T) {
@@ -53,11 +54,53 @@ func TestArtistRecordingDeadlineSurvivesBrowseAndHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := reconsiderCurrentArtistDelivery(uuid.Nil, currentArtistSelection{}, wait, want.Add(-time.Second), false)
-	if next.opts == nil || !next.opts.ScheduledAt.Equal(want) {
+	runID := uuid.New()
+	selection := currentArtistSelection{ReleaseIDs: []string{"release"}}
+	now := want.Add(-time.Second)
+	drift := deliverydiagnostic.InputChange(t.Context(), ErrCurrentArtistCalculationInputsChanged, "artist_target", true, true, true)
+	for used := 0; used <= currentArtistMaxInputDisplacements; used++ {
+		for range 4 {
+			next := reconsiderCurrentArtistDelivery(runID, selection, wait, now, artistPreScore, ErrMatchingRecordingCardsUnavailable)
+			wake, ok := next.job.(MatchingEvaluationWakeArgs)
+			if next.state != "waiting_provider" || !ok || wake.OperationID != runID || next.opts == nil ||
+				next.opts.Queue != MatchingLocalQueue || !next.opts.ScheduledAt.Equal(now) ||
+				next.phase == nil || next.phase.InputDisplacements != used || next.phase.Deadline == nil || !next.phase.Deadline.Equal(want) ||
+				len(next.selection.ReleaseIDs) != 1 || next.selection.ReleaseIDs[0] != selection.ReleaseIDs[0] {
+				t.Fatalf("pre-score handoff after %d displacements: %+v", used, next)
+			}
+			wait = *next.phase
+		}
+		if used == currentArtistMaxInputDisplacements {
+			break
+		}
+		next := reconsiderCurrentArtistDelivery(runID, selection, wait, now, artistPostScore, drift)
+		if next.phase == nil || next.phase.InputDisplacements != used+1 || next.phase.Deadline == nil || !next.phase.Deadline.Equal(want) ||
+			next.opts == nil || !next.opts.ScheduledAt.Equal(now) {
+			t.Fatalf("post-score drift after %d displacements: %+v", used, next)
+		}
+		wait = *next.phase
+	}
+	for _, tc := range []struct {
+		cause  error
+		reason string
+	}{
+		{ErrMatchingCanonicalGraphUnavailable, "dependency_pending"},
+		{ErrCurrentArtistCalculationInputsChanged, "reason_unknown"},
+		{drift, "inputs_changed"},
+	} {
+		result := reconsiderCurrentArtistDelivery(runID, selection, wait, now, artistPostScore, tc.cause)
+		if result.state != "failed" || result.facts.Reason != tc.reason {
+			t.Fatalf("exhausted displacement: %+v, want %s", result, tc.reason)
+		}
+	}
+	next := reconsiderCurrentArtistDelivery(runID, selection, wait, now, artistDispatch, ErrMatchingRecordingCardsUnavailable)
+	if next.opts == nil || !next.opts.ScheduledAt.Equal(want) || next.phase != nil {
 		t.Fatalf("handoff wake = %+v, want %v", next.opts, want)
 	}
-	if next := reconsiderCurrentArtistDelivery(uuid.Nil, currentArtistSelection{}, wait, want, true); next.state != "failed" {
-		t.Fatalf("displaced calculation at deadline = %s, want failed", next.state)
+	for _, origin := range []artistReconsideration{artistDispatch, artistPreScore, artistPostScore} {
+		next := reconsiderCurrentArtistDelivery(runID, selection, wait, want, origin, drift)
+		if next.state != "failed" || next.facts.Reason != "retry_window_expired" || next.job != nil {
+			t.Fatalf("origin %d at deadline: %+v", origin, next)
+		}
 	}
 }

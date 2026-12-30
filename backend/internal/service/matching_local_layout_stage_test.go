@@ -129,9 +129,14 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	}
 	provider := localcatalog.Catalog{Repository: repository}
 	service := NewMatchingLocalCatalogSnapshotService(provider)
-	stage, err := service.CalculateLayout(t.Context(), captures, 0.99)
+	store := &reconcileOutageFallbackStub{}
+	attempt := &localComparison{store: store, group: uuid.New(), generation: 1}
+	stage, err := service.CalculateLayout(t.Context(), captures, 0.99, attempt)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if store.comparisons != 1 {
+		t.Fatal("ordinary shortlist bypassed comparison admission")
 	}
 	if repository.hydrateCalls != 1 {
 		t.Fatalf("hydration calls = %d, want 1", repository.hydrateCalls)
@@ -197,6 +202,34 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 			}
 		}
 	}
+	// The same malformed winner must stay blocked when the shortlist
+	// reaches the changed-edition comparison under a new generation.
+	layouts[rankedReleaseIDs[0]].Tracks[0].ID = uuid.Nil
+	if _, err := service.CalculateLayout(t.Context(), captures, .99, attempt); err != errLocalScoreFailed {
+		t.Fatalf("ordinary comparison failure: %v", err)
+	}
+	rows := make([]catalogdb.MatchingRelease, 0, len(rankedReleaseIDs))
+	for _, id := range rankedReleaseIDs {
+		rows = append(rows, layouts[id])
+	}
+	slices.Reverse(rows)
+	next := &localComparison{store: store, group: attempt.group, generation: 2}
+	target := persistence.MatchingLayoutTarget{Captures: captures, Threshold: .99}
+	if _, err := scoreLocalEditions(t.Context(), target, rows, next); err != errLocalScoreFailed || store.comparisons != 2 {
+		t.Fatalf("role change repeated scoring: %v, calls=%d", err, store.comparisons)
+	}
+	layouts[rankedReleaseIDs[0]].Tracks[0].ID = firstTrack
+	if _, err := scoreLocalEditions(t.Context(), target, rows, next); err != nil || store.comparisons != 3 {
+		t.Fatalf("lost corrected projection: %v, calls=%d", err, store.comparisons)
+	}
+	duplicate := captures[0]
+	duplicate.WorkID, duplicate.LocationID = uuid.New(), uuid.New()
+	duplicate.RelativePath, duplicate.Fingerprint = "duplicate.flac", new("different")
+	target.Captures = append(slices.Clone(captures), duplicate)
+	conflict, err := scoreLocalEditions(t.Context(), target, rows, next)
+	if err != nil || conflict.Stage.Decision.Status != MatchingLayoutSelectionIndeterminate || store.comparisons != 3 {
+		t.Fatalf("conflicting fingerprints reached scoring: %+v, %v", conflict, err)
+	}
 	disabled := provider
 	disabled.CheckEnabled = func(context.Context) error { return persistence.ErrCatalogDisabled }
 	beforeDisabled := repository.hydrateCalls
@@ -225,16 +258,17 @@ func TestMatchingLocalCatalogSnapshotServiceCalculateLayoutHydratesOnlyShortlist
 	}
 
 	t.Run("empty catalogue hydrates nothing", func(t *testing.T) {
+		before := store.comparisons
 		empty := &matchingLocalLayoutStageRepository{
 			headers: catalogdb.MatchingLocalSelectionCatalog{Digest: "empty-header-digest"},
 			layouts: map[uuid.UUID]catalogdb.MatchingRelease{},
 		}
 		provider.Repository = empty
-		stage, err := NewMatchingLocalCatalogSnapshotService(provider).CalculateLayout(t.Context(), captures, 0.99)
+		stage, err := NewMatchingLocalCatalogSnapshotService(provider).CalculateLayout(t.Context(), captures, 0.99, attempt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if empty.hydrateCalls != 0 || len(stage.ReleaseIDs) != 0 || stage.HeaderDigest != empty.headers.Digest ||
+		if store.comparisons != before || empty.hydrateCalls != 0 || len(stage.ReleaseIDs) != 0 || stage.HeaderDigest != empty.headers.Digest ||
 			stage.LayoutDigest != "" || stage.Stage.Decision.Status != MatchingLayoutSelectionNone {
 			t.Fatalf("empty catalogue = %+v (hydrated %v)", stage, empty.hydrated)
 		}

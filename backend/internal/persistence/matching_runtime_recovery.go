@@ -49,6 +49,9 @@ func (repository *SetupManagerRepository) recoverMatchingRuntime(ctx context.Con
 	if client == nil {
 		return fmt.Errorf("recover matching runtime: River client is required")
 	}
+	if err := recoverMatchingRechecks(ctx, repository.db, client, jobID); err != nil {
+		return err
+	}
 	if jobID == 0 {
 		if err := repository.QuiesceObsoleteAutomaticMatchingRuns(ctx); err != nil {
 			return fmt.Errorf("recover matching runtime: quiesce obsolete automatic runs: %w", err)
@@ -245,10 +248,112 @@ func (repository *SetupManagerRepository) recoverEarlyMatchingDelivery(
 
 const matchingApplyDeferredByToolInstall = "deferred:tool_installation"
 
+const matchingApplyWaitingLocal = "waiting_local"
+
+// Matches operation_matching_apply_waiting_local_idx. A parked operation owns
+// no River delivery. A terminal notification for its former job is harmless.
+const parkedApplySQL = `SELECT op.id, op.provider_execution_epoch
+	FROM operation op JOIN matching_apply_request r ON r.apply_operation_id=op.id
+	WHERE op.kind='matching_apply_v1' AND op.state='running' AND op.stage='` + matchingApplyWaitingLocal + `'
+	AND op.river_job_id IS NULL AND op.provider_delivery_claimed_at IS NULL
+	AND NOT EXISTS (SELECT FROM matching_apply_receipt WHERE apply_operation_id=op.id)`
+
+// Local commits normally resume their own group. On startup and incoming
+// change notifications also release waits whose owner, generation or priority
+// changed. This is a delivery hint only. Apply must validate all rights again.
+const releasedApplySQL = parkedApplySQL + `
+	AND NOT EXISTS (
+		SELECT FROM incoming_matching_generation g
+		JOIN incoming_group i ON i.id=g.group_id AND NOT i.manual
+		JOIN matching_run_target t ON t.group_id=g.group_id AND t.run_id=g.current_run_id
+			AND t.reconciliation_generation=g.requested_generation
+		JOIN incoming_match_evaluation e ON e.group_id=g.group_id AND e.target_run_id=t.run_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.group_id
+		WHERE g.group_id=r.group_id AND t.run_id=r.parent_run_id AND e.evaluation_revision=r.evaluation_revision
+		AND COALESCE(a.mode,'automatic')='automatic' AND COALESCE(a.revision,0)=e.matching_authority_revision
+		AND g.pending_local_editions<>'{}'::jsonb
+		AND g.catalog_apply_receipt->>'generation' IS DISTINCT FROM g.requested_generation::text
+		AND EXISTS (SELECT FROM (` + catalogPoliciesSQL + `) l, (` + catalogPoliciesSQL + `) m
+			WHERE l.code='local' AND m.code='musicbrainz' AND l.enabled AND m.enabled AND l.priority<m.priority)
+	)`
+
+type parkedApply struct {
+	ID    uuid.UUID
+	Epoch int64 `bun:"provider_execution_epoch"`
+}
+
+func recoverReleasedLocalApplies(ctx context.Context, db bun.IDB, client RiverInserter) error {
+	var ready []parkedApply
+	if err := db.NewRaw(releasedApplySQL).Scan(ctx, &ready); err != nil {
+		return err
+	}
+	for _, delivery := range ready {
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
+				return err
+			}
+			return delivery.resume(ctx, tx, client, true)
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Caller holds the generation lock. The transaction also owns the change
+// that resolved or superseded the outstanding Local check.
+func resumeLocalAppliesTx(ctx context.Context, tx bun.Tx, client RiverInserter, groupID uuid.UUID) error {
+	var ready []parkedApply
+	if err := tx.NewRaw(parkedApplySQL+" AND r.group_id=? ORDER BY op.id", groupID).Scan(ctx, &ready); err != nil {
+		return err
+	}
+	for _, delivery := range ready {
+		if err := delivery.resume(ctx, tx, client, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (delivery parkedApply) resume(ctx context.Context, tx bun.Tx, client RiverInserter, recovery bool) error {
+	query := parkedApplySQL
+	if recovery {
+		query = releasedApplySQL
+	}
+	var locked parkedApply
+	err := tx.NewRaw(query+" AND op.id=? AND op.provider_execution_epoch=? FOR UPDATE OF op",
+		delivery.ID, delivery.Epoch).Scan(ctx, &locked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if client == nil {
+		return fmt.Errorf("resume matching apply: River client is required")
+	}
+	next, err := client.InsertTx(ctx, tx.Tx, MatchingApplyOperationArgs{OperationID: locked.ID}, nil)
+	if err != nil {
+		return fmt.Errorf("resume matching apply: %w", err)
+	}
+	if next == nil || next.Job == nil || next.Job.ID < 1 || next.Job.State != "available" {
+		return fmt.Errorf("resume matching apply: invalid River delivery")
+	}
+	_, err = tx.NewRaw(operationWriteSQL(`UPDATE operation SET state='queued', stage='queued',
+		river_job_id=?, updated_at=now() WHERE id=?`), next.Job.ID, locked.ID).Exec(ctx)
+	return err
+}
+
 // RecoverUndeliveredMatchingApplies replaces missing deliveries and rearms
 // terminal deliveries deferred by tool installation. Other deliveries that
 // exhausted their attempts settle failed and may be explicitly retried.
 func (repository *SetupManagerRepository) RecoverUndeliveredMatchingApplies(ctx context.Context, client RiverInserter) error {
+	if client == nil {
+		client = repository.riverInserter
+	}
+	if err := recoverReleasedLocalApplies(ctx, repository.db, client); err != nil {
+		return err
+	}
 	return repository.recoverUndeliveredMatchingApplies(ctx, client, 0)
 }
 

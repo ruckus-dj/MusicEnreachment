@@ -120,6 +120,10 @@ func (repository *SetupManagerRepository) failInterruptedMusicBrainzTTL(
 			return fmt.Errorf("recover provider operation: lock configuration: %w", err)
 		}
 		// River can discard the only attempt after acceptance committed.
+		if recovered, err := recoverMediaProvider(ctx, tx, repository.riverInserter, expected, terminal); recovered || err != nil {
+			changed = recovered
+			return err
+		}
 		// Decide from the locked row, since the ACK can race candidate discovery.
 		const acknowledged = `kind='provider_release_lookup' AND provider_explicit_refresh
 			AND input_snapshot->>'catalog_match_refresh' IS NOT NULL

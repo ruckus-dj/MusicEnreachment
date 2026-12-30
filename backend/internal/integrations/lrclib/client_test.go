@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -36,45 +37,66 @@ func testClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Serv
 	return client, server
 }
 
-func TestLookupUsesExactMetadataAndPreservesSyncedLyrics(t *testing.T) {
-	want := "[00:01.23]line one\n[00:02.34]line two\n"
-	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/get" {
-			t.Errorf("path = %q", r.URL.Path)
-		}
-		wantQuery := url.Values{"artist_name": {"Artist & Co"}, "track_name": {"Title"}, "album_name": {"Album"}, "duration": {"123"}}
-		if r.URL.Query().Encode() != wantQuery.Encode() {
-			t.Errorf("query = %v", r.URL.Query())
-		}
-		if got := r.UserAgent(); got != UserAgent {
-			t.Errorf("user-agent = %q", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"id":42,"trackName":"Title","artistName":"Artist & Co","albumName":"Album","duration":123,"syncedLyrics":"[00:01.23]line one\n[00:02.34]line two\n","plainLyrics":"must not replace synced"}`)
-	})
-	result, err := client.Lookup(context.Background(), Metadata{Artist: "Artist & Co", Title: "Title", Album: "Album", Duration: 123})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Found || result.Lyrics != want {
-		t.Fatalf("result = %#v", result)
-	}
-}
-
-func TestLookupSendsExactFractionalDuration(t *testing.T) {
-	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("duration"); got != "123.456" {
-			t.Errorf("duration = %q, want exact seconds 123.456", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"syncedLyrics":"[00:01.00]line"}`)
-	})
-	result, err := client.Lookup(context.Background(), Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123.456})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Found || result.Lyrics != "[00:01.00]line" {
-		t.Fatalf("result = %#v", result)
+func TestLookupExactRequest(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		metadata   Metadata
+		duration   string
+		body       string
+		wantSynced string
+		wantPlain  string
+		jsonHeader bool
+	}{
+		{
+			name:       "UsesExactMetadataAndPreservesSyncedLyrics",
+			metadata:   Metadata{Artist: "Artist & Co", Title: "Title", Album: "Album", Duration: 123},
+			duration:   "123",
+			body:       `{"id":42,"trackName":"Title","artistName":"Artist & Co","albumName":"Album","duration":123,"syncedLyrics":"[00:01.23]line one\n[00:02.34]line two\n","plainLyrics":"must not replace synced"}`,
+			wantSynced: "[00:01.23]line one\n[00:02.34]line two\n",
+			jsonHeader: true,
+		},
+		{
+			name:       "SendsExactFractionalDuration",
+			metadata:   Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123.456},
+			duration:   "123.456",
+			body:       `{"syncedLyrics":"[00:01.00]line"}`,
+			wantSynced: "[00:01.00]line",
+			jsonHeader: true,
+		},
+		{
+			name:      "PlainOnlyUsesOneExactRequest",
+			metadata:  Metadata{Artist: "Artist", Title: "Track", Duration: 123},
+			duration:  "123",
+			body:      `{"id":42,"trackName":"Track","artistName":"Artist","duration":123,"plainLyrics":"first line\nsecond line"}`,
+			wantPlain: "first line\nsecond line",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				wantQuery := url.Values{
+					"artist_name": {test.metadata.Artist},
+					"track_name":  {test.metadata.Title},
+					"album_name":  {test.metadata.Album},
+					"duration":    {test.duration},
+				}
+				if r.URL.Path != "/api/get" || r.URL.Query().Encode() != wantQuery.Encode() || r.UserAgent() != UserAgent {
+					t.Errorf("unexpected request %s user-agent=%q", r.URL, r.UserAgent())
+				}
+				if test.jsonHeader {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				_, _ = io.WriteString(w, test.body)
+			})
+			result, err := client.Lookup(t.Context(), test.metadata)
+			if err != nil || requests.Load() != 1 || result.Found != (test.wantSynced != "") || result.Lyrics != test.wantSynced {
+				t.Fatalf("requests=%d result=%#v err=%v", requests.Load(), result, err)
+			}
+			if test.wantPlain != "" && (result.Outcome != LookupNoSyncedLyrics || result.Track.PlainLyrics != test.wantPlain) {
+				t.Fatalf("plain result = %#v", result)
+			}
+		})
 	}
 }
 
@@ -84,83 +106,49 @@ const (
 	completeInstrumental = `{"id":43,"trackName":"Title","artistName":"Artist","albumName":"Album","duration":123,"instrumental":true,"plainLyrics":null,"syncedLyrics":null}`
 )
 
-func TestLookupAbsenceCases(t *testing.T) {
-	for name, testCase := range map[string]struct {
-		status  int
-		body    string
-		outcome LookupOutcome
-		wantErr bool
+func TestLookupAbsence(t *testing.T) {
+	metadata := Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123}
+	for _, test := range []struct {
+		name      string
+		metadata  Metadata
+		status    int
+		body      string
+		outcome   LookupOutcome
+		wantTrack bool
 	}{
-		"plain only":   {http.StatusOK, completePlainTrack, LookupNoSyncedLyrics, false},
-		"sync absent":  {http.StatusOK, completeAbsentTrack, LookupNoSyncedLyrics, false},
-		"instrumental": {http.StatusOK, completeInstrumental, LookupInstrumental, false},
-		"not found":    {http.StatusNotFound, `not json`, LookupNotFound, false},
-		"unknown":      {http.StatusOK, `{}`, "", true},
+		{"AbsenceCases/plain only", Metadata{}, http.StatusOK, completePlainTrack, LookupNoSyncedLyrics, false},
+		{"AbsenceCases/sync absent", Metadata{}, http.StatusOK, completeAbsentTrack, LookupNoSyncedLyrics, false},
+		{"AbsenceCases/instrumental", Metadata{}, http.StatusOK, completeInstrumental, LookupInstrumental, false},
+		{"AbsenceCases/not found", Metadata{}, http.StatusNotFound, `not json`, LookupNotFound, false},
+		{"PersistsCompleteAbsentTrack/no synced lyrics", metadata, http.StatusOK, completeAbsentTrack, LookupNoSyncedLyrics, true},
+		{"PersistsCompleteAbsentTrack/plain only", metadata, http.StatusOK, completePlainTrack, LookupNoSyncedLyrics, true},
+		{"PersistsCompleteAbsentTrack/instrumental", metadata, http.StatusOK, completeInstrumental, LookupInstrumental, true},
+		// Incomplete matches must not become durable no-synced-lyrics answers.
+		{"AbsenceCases/unknown + RejectsIncompleteAbsencePayload/empty object", Metadata{}, http.StatusOK, `{}`, "", false},
+		{"RejectsIncompleteAbsencePayload/null synced lyrics", Metadata{}, http.StatusOK, `{"syncedLyrics":null}`, "", false},
+		{"RejectsIncompleteAbsencePayload/id only", Metadata{}, http.StatusOK, `{"id":42,"syncedLyrics":null}`, "", false},
+		{"RejectsIncompleteAbsencePayload/plain only no track", Metadata{}, http.StatusOK, `{"plainLyrics":"plain text"}`, "", false},
+		{"RejectsIncompleteAbsencePayload/instrumental no track", Metadata{}, http.StatusOK, `{"instrumental":true}`, "", false},
+		{"RejectsIncompleteAbsencePayload/missing duration", Metadata{}, http.StatusOK, `{"id":42,"trackName":"Title","artistName":"Artist","syncedLyrics":null}`, "", false},
+		{"RejectsIncompleteAbsencePayload/missing synced field", Metadata{}, http.StatusOK, `{"id":42,"trackName":"Title","artistName":"Artist","duration":123}`, "", false},
+		{"RejectsIncompleteAbsencePayload/missing artist", Metadata{}, http.StatusOK, `{"id":42,"trackName":"Title","duration":123,"syncedLyrics":null}`, "", false},
+		{"RejectsIncompleteAbsencePayload/missing title", Metadata{}, http.StatusOK, `{"id":42,"artistName":"Artist","duration":123,"syncedLyrics":null}`, "", false},
+		{"RejectsIncompleteAbsencePayload/zero id", Metadata{}, http.StatusOK, `{"id":0,"trackName":"Title","artistName":"Artist","duration":123,"syncedLyrics":null}`, "", false},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(test.name, func(t *testing.T) {
 			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(testCase.status)
-				_, _ = io.WriteString(w, testCase.body)
+				w.WriteHeader(test.status)
+				_, _ = io.WriteString(w, test.body)
 			})
-			result, err := client.Lookup(context.Background(), Metadata{})
-			if testCase.wantErr {
-				if err == nil || result.Outcome != "" || result.Found || result.Lyrics != "" {
-					t.Fatalf("result=%#v err=%v, want error", result, err)
+			result, err := client.Lookup(t.Context(), test.metadata)
+			if test.outcome == "" {
+				if err == nil || err.Error() != "invalid lrclib response" {
+					t.Fatalf("result=%#v err=%v, want invalid response", result, err)
 				}
-				return
-			}
-			if err != nil || result.Found || result.Lyrics != "" || result.Outcome != testCase.outcome {
-				t.Fatalf("result=%#v err=%v", result, err)
-			}
-		})
-	}
-}
-
-func TestLookupRejectsIncompleteAbsencePayload(t *testing.T) {
-	// A 200 response that lacks the identity LRCLIB guarantees for every matched
-	// record must not become a durable no-synced-lyrics answer.
-	for name, body := range map[string]string{
-		"empty object":          `{}`,
-		"null synced lyrics":    `{"syncedLyrics":null}`,
-		"id only":               `{"id":42,"syncedLyrics":null}`,
-		"plain only no track":   `{"plainLyrics":"plain text"}`,
-		"instrumental no track": `{"instrumental":true}`,
-		"missing duration":      `{"id":42,"trackName":"Title","artistName":"Artist","syncedLyrics":null}`,
-		"missing synced field":  `{"id":42,"trackName":"Title","artistName":"Artist","duration":123}`,
-		"missing artist":        `{"id":42,"trackName":"Title","duration":123,"syncedLyrics":null}`,
-		"missing title":         `{"id":42,"artistName":"Artist","duration":123,"syncedLyrics":null}`,
-		"zero id":               `{"id":0,"trackName":"Title","artistName":"Artist","duration":123,"syncedLyrics":null}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = io.WriteString(w, body)
-			})
-			result, err := client.Lookup(context.Background(), Metadata{})
-			if err == nil || err.Error() != "invalid lrclib response" {
-				t.Fatalf("result=%#v err=%v", result, err)
-			}
-		})
-	}
-}
-
-func TestLookupPersistsCompleteAbsentTrack(t *testing.T) {
-	for name, testCase := range map[string]struct {
-		body    string
-		outcome LookupOutcome
-	}{
-		"no synced lyrics": {completeAbsentTrack, LookupNoSyncedLyrics},
-		"plain only":       {completePlainTrack, LookupNoSyncedLyrics},
-		"instrumental":     {completeInstrumental, LookupInstrumental},
-	} {
-		t.Run(name, func(t *testing.T) {
-			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = io.WriteString(w, testCase.body)
-			})
-			result, err := client.Lookup(context.Background(), Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123})
-			if err != nil {
+			} else if err != nil {
 				t.Fatal(err)
 			}
-			if result.Found || result.Lyrics != "" || result.Outcome != testCase.outcome || result.Track.ID == 0 {
+			if result.Found || result.Lyrics != "" || result.Outcome != test.outcome || test.wantTrack && result.Track.ID == 0 {
 				t.Fatalf("result=%#v", result)
 			}
 		})
@@ -224,33 +212,38 @@ func TestParseRetryAfterSecondsIsDeterministicAndGuardsOverflow(t *testing.T) {
 	}
 }
 
-func TestLookupAcceptsMetadataHourTimestampsAndMultipleTags(t *testing.T) {
-	want := "[ar:Artist]\n[ti:Title]\n[offset:0]\n[00:12.00]line one\n[01:02:03.45][01:02:05.00]shared line\n"
-	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"syncedLyrics":`+strconv.Quote(want)+`}`)
-	})
-	result, err := client.Lookup(context.Background(), Metadata{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Found || result.Lyrics != want {
-		t.Fatalf("result = %#v", result)
-	}
-}
-
-func TestLookupAllowsLiteralBracketLyricAfterTimestamp(t *testing.T) {
-	want := "[00:12.00][Chorus]sing along\n[00:15.00]plain line\n"
-	client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"syncedLyrics":`+strconv.Quote(want)+`}`)
-	})
-	result, err := client.Lookup(context.Background(), Metadata{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !result.Found || result.Lyrics != want {
-		t.Fatalf("result = %#v", result)
+func TestLookupSyncedLyrics(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		lyrics  string
+		wantErr bool
+	}{
+		{"AcceptsMetadataHourTimestampsAndMultipleTags", "[ar:Artist]\n[ti:Title]\n[offset:0]\n[00:12.00]line one\n[01:02:03.45][01:02:05.00]shared line\n", false},
+		{"AllowsLiteralBracketLyricAfterTimestamp", "[00:12.00][Chorus]sing along\n[00:15.00]plain line\n", false},
+		{"DoesNotAcceptMalformedSyncedLyrics/no timestamp", "no timestamp", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/metadata only", "[ar:Artist]", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/negative seconds", "[00:-1]line", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/seconds out of range", "[00:60.00]line", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/too many fraction digits", "[00:01.2345]line", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/missing colon", "[00.00]line", true},
+		{"DoesNotAcceptMalformedSyncedLyrics/leading bracket text", "[Chorus]sing", true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
+				if !test.wantErr {
+					w.Header().Set("Content-Type", "application/json")
+				}
+				_, _ = io.WriteString(w, `{"syncedLyrics":`+strconv.Quote(test.lyrics)+`}`)
+			})
+			result, err := client.Lookup(t.Context(), Metadata{})
+			if test.wantErr {
+				if err == nil || err.Error() != "invalid lrclib synced lyrics" {
+					t.Fatalf("error = %v", err)
+				}
+			} else if err != nil || !result.Found || result.Lyrics != test.lyrics {
+				t.Fatalf("result = %#v, err = %v", result, err)
+			}
+		})
 	}
 }
 
@@ -261,43 +254,6 @@ func TestMalformedResponsesDoNotExposeBody(t *testing.T) {
 		if err == nil || strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "provider") {
 			t.Fatalf("error = %v", err)
 		}
-	}
-}
-
-func TestLookupPlainOnlyUsesOneExactRequest(t *testing.T) {
-	requests := 0
-	client, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		if r.URL.Path != "/api/get" || r.URL.Query().Get("artist_name") != "Artist" || r.URL.Query().Get("track_name") != "Track" {
-			t.Errorf("unexpected request %s", r.URL)
-		}
-		_, _ = io.WriteString(w, `{"id":42,"trackName":"Track","artistName":"Artist","duration":123,"plainLyrics":"first line\nsecond line"}`)
-	})
-	reply, err := client.Lookup(t.Context(), Metadata{Artist: "Artist", Title: "Track", Duration: 123})
-	if err != nil || requests != 1 || reply.Outcome != LookupNoSyncedLyrics || reply.Track.PlainLyrics != "first line\nsecond line" {
-		t.Fatalf("requests=%d result=%+v err=%v", requests, reply, err)
-	}
-}
-
-func TestLookupDoesNotAcceptMalformedSyncedLyrics(t *testing.T) {
-	for name, lyrics := range map[string]string{
-		"no timestamp":             "no timestamp",
-		"metadata only":            "[ar:Artist]",
-		"negative seconds":         "[00:-1]line",
-		"seconds out of range":     "[00:60.00]line",
-		"too many fraction digits": "[00:01.2345]line",
-		"missing colon":            "[00.00]line",
-		"leading bracket text":     "[Chorus]sing",
-	} {
-		t.Run(name, func(t *testing.T) {
-			client, _ := testClient(t, func(w http.ResponseWriter, _ *http.Request) {
-				_, _ = io.WriteString(w, `{"syncedLyrics":`+strconv.Quote(lyrics)+`}`)
-			})
-			_, err := client.Lookup(context.Background(), Metadata{})
-			if err == nil || err.Error() != "invalid lrclib synced lyrics" {
-				t.Fatalf("error = %v", err)
-			}
-		})
 	}
 }
 

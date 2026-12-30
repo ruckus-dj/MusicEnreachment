@@ -189,6 +189,26 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		Pairs:  []MatchingLayoutDecisionAssignment{{FileMemberID: album.Positions[f.position], ProviderTrackID: track}},
 		Local:  domain.LocalSelectionEvidence{HeaderDigest: selection.HeaderDigest, ReleaseIDs: ids, LayoutDigest: selection.Layouts.Digest},
 	}
+	// Keep provider discovery independent. Lose the first delivery after
+	// scoring, then obtain the same trial under a different reservation.
+	searchCalls := 0
+	searchMiss := func(args PublishedSearchArgs, at time.Time, input PublishedAlbum) {
+		t.Helper()
+		input.Snapshot.Releases = selection.Layouts.Releases
+		evidence := PublishedSearchResult{Local: result.Local}
+		got, err := NewProviderCacheRepository(db).ScorePublishedSearch(ctx, args, at, input, evidence,
+			func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+				if err := album.AdmitEdition("planned trial"); err != nil {
+					return evidence, err
+				}
+				searchCalls++
+				return evidence, nil
+			})
+		if err != nil || searchCalls != 1 || got.Target != uuid.Nil || got.Local.LayoutDigest != evidence.Local.LayoutDigest {
+			t.Fatalf("planned miss: calls=%d, result=%+v, err=%v", searchCalls, got, err)
+		}
+	}
+	searchMiss(first, due, album)
 	now := due.Add(time.Hour)
 	schedule(now, 2)
 	current := latest("local")
@@ -205,6 +225,8 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	searchMiss(current, now, album)
+	checkSecondaryAttempts(t, f, PublishedSearchArgs{Code: "local"}, selection.Layouts.Releases[0])
 	stale := album
 	stale.Generations = map[uuid.UUID]uuid.UUID{f.position: uuid.New()}
 	if err := f.cache.CompletePublishedSearch(ctx, current, now, stale, result); !errors.Is(err, ErrIncomingMatchConflict) {
@@ -240,7 +262,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		t.Fatal("conflict changed the edition, source authority or CURRENT")
 	}
 	var intact bool
-	if err := db.NewRaw(`SELECT delivery_id=? AND last_success_at IS NULL
+	if err := db.NewRaw(`SELECT delivery_id=? AND mb_river_job_id IS NULL AND last_success_at IS NULL
 		AND NOT EXISTS (SELECT FROM provider_local_release WHERE provider_id=? AND local_release_id=?)
 		AND NOT EXISTS (SELECT FROM provider_local_track WHERE provider_id=? AND provider_track_id=?)
 		FROM catalog_search_schedule WHERE release_id=? AND code='local'`,
@@ -332,6 +354,9 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, second)
 	calls := 0
 	score := func(_ context.Context, code string, input PublishedAlbum) (PublishedSearchResult, error) {
+		if err := input.AdmitEdition("local changes"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		calls++
 		releases := input.Snapshot.Releases
 		if code != "local" || input.Snapshot.Source.ProviderID != localProviderID || len(releases) != 1 || releases[0].ID != local {
@@ -342,6 +367,24 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 		}
 		return result, nil
 	}
+	// A failed secondary trial is also terminal on the Local change route.
+	err = f.cache.ReviewPublishedLocalChanges(ctx, changes, reviewAt, func(_ context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
+		if err := input.AdmitEdition("A"); err != nil {
+			return PublishedSearchResult{}, err
+		}
+		t.Fatal("same trial admitted under a different role")
+		return PublishedSearchResult{}, nil
+	})
+	if !errors.Is(err, ErrEditionScoreBlocked) {
+		t.Fatalf("cross-role failure: %v", err)
+	}
+	schedule(reviewAt, 3)
+	if pending := request(local); pending[second] != both[second] {
+		t.Fatalf("failure consumed unrelated pending revisions: %v", pending)
+	}
+	priorSearches++
+	schedule(reviewAt, 3)
+	changes = latest("local")
 	wrong := changes
 	wrong.DeliveryID = current.DeliveryID
 	if err := f.cache.ReviewPublishedLocalChanges(ctx, wrong, reviewAt, score); !errors.Is(err, ErrIncomingMatchConflict) || calls != 0 {
@@ -372,6 +415,9 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	// previous edges were removed. The same delivery must still be usable.
 	destination := uuid.New()
 	replace := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := album.AdmitEdition("local replacement"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		rows := album.Snapshot.Releases
 		if len(rows) != 2 || !slices.ContainsFunc(rows, func(row catalogdb.MatchingRelease) bool {
 			return row.ID == local && row.ProviderKey == album.CurrentKey
@@ -495,6 +541,9 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	}
 	comparisons := 0
 	promote := func(ctx context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
+		if err := input.AdmitEdition("local promotion"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		comparisons++
 		if len(input.Positions) != 1 || len(input.Captures) != 1 || len(input.Snapshot.Releases) != 2 {
 			t.Fatal("expected one CURRENT and two Local editions")
@@ -572,6 +621,17 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	album, err = f.cache.ReadPublishedSearch(ctx, job, now)
 	if err != nil {
 		t.Fatal(err)
+	}
+	checkPublishedDelivery(t, db, client, job, album, now, source.Endpoint)
+	now = now.Add(15 * time.Minute)
+	if err := f.cache.SchedulePublishedSearch(ctx, client, "musicbrainz", &source, now); err != nil {
+		t.Fatal(err)
+	}
+	failedDelivery := job.DeliveryID
+	job = latest("musicbrainz")
+	album, err = f.cache.ReadPublishedSearch(ctx, job, now)
+	if err != nil || job.DeliveryID == failedDelivery {
+		t.Fatalf("independent search after failed reservation: %v", err)
 	}
 	keys := []string{f.releaseKey}
 	lookups := []string{"release-lookup:" + f.releaseKey}
@@ -767,10 +827,14 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	seedList(artist.ProviderKey, f.releaseKey)
 	needs(false)
-	// Synthetic scorer uses just the threshold. Production trial projection
+	// Synthetic scorer uses captures and threshold. Production trial projection
 	// and both admission callbacks are covered in TestComparePublishedEditions.
 	admit := func(album PublishedAlbum) error {
-		return album.AdmitEdition(strconv.FormatFloat(album.Threshold, 'g', -1, 64))
+		capture, err := matchingLocalRecheckCaptureDigest(album.Captures)
+		if err != nil {
+			return err
+		}
+		return album.AdmitEdition(capture + strconv.FormatFloat(album.Threshold, 'g', -1, 64))
 	}
 	calls := 0
 	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
@@ -800,6 +864,15 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	initial(0, 0) // Release alone cannot substitute for the Recording.
 	seedPublishedRecording(t, f)
+	var accepted ProviderMatchingSnapshot
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		var err error
+		accepted, err = readCanonicalMatchingProjection(ctx, tx, source.Endpoint, source.ConfigurationIdentity, []string{f.releaseKey}, nil, true, false)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkSecondaryAttempts(t, f, PublishedSearchArgs{Code: "musicbrainz", SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}, accepted.Releases[0])
 	// Expire the transaction's caller inside the admitted scorer, then
 	// repeat discovery through a new repository over the same database.
 	timeout, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -974,7 +1047,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if err := ack(2, f.releaseKey); err != nil {
 		t.Fatal(err)
 	}
-	checkLate(true, 2, 0)
+	checkLate(true, 1, 0)
 	initial(1, 3)
 	c = edition()
 	// A proven owner is a settled exclusion, not a transient lock conflict.
@@ -1017,7 +1090,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	if err := ack(3, c.ProviderKey); err != nil {
 		t.Fatal(err)
 	}
-	checkLate(true, 2, 2)
+	checkLate(true, 1, 1)
 
 	addEdition(key, f.releaseKey)
 	initial(1, 3)
@@ -1141,8 +1214,8 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 					t.Fatalf("secondary attempts=%d, err=%v", failed, err)
 				}
 			}
-			// A second artist can fail independently with the very same
-			// synthetic inputs. Both keys must survive until inputs change.
+			// A different candidate set can fail independently. Neither
+			// failure may evict the earlier timeout for this album.
 			seedList(pendingGuest, a.ProviderKey)
 			bindGuest(pendingGuest, 3)
 			coincident, cancelParent := context.WithCancel(ctx)
@@ -1159,9 +1232,8 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 				t.Fatalf("independent artist attempts=%d, err=%v", failed, err)
 			}
 			var both bool
-			if err := db.NewRaw(`SELECT jsonb_exists_all(failed_edition_inputs,ARRAY[?,?]::text[])
-				FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
-				"artist:"+key, "artist:"+pendingGuest, f.release).Scan(ctx, &both); err != nil || !both {
+			if err := db.NewRaw(`SELECT (SELECT count(*) FROM jsonb_object_keys(edition_score_outcomes) k WHERE starts_with(k,'failed:'))=5
+				FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`, f.release).Scan(ctx, &both); err != nil || !both {
 				t.Fatalf("failed artist markers = %v, %v", both, err)
 			}
 			exec(`UPDATE app_setting SET setting_value='0.79' WHERE setting_name='matching_pair_threshold'`)
@@ -1219,10 +1291,10 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	compareSecondary(key)
 	var retained bool
-	if err := db.NewRaw(`SELECT NOT jsonb_exists(failed_edition_inputs,?) AND jsonb_exists(failed_edition_inputs,?)
-		FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`,
-		"artist:"+key, "artist:"+pendingGuest, f.release).Scan(ctx, &retained); err != nil || !retained {
-		t.Fatalf("changed inputs must clear only their own failure: %v, %v", retained, err)
+	if err := db.NewRaw(`SELECT NOT jsonb_exists(edition_score_outcomes,?)
+		AND (SELECT count(*) FROM jsonb_object_keys(edition_score_outcomes) k WHERE starts_with(k,'failed:'))=5
+		FROM catalog_search_schedule WHERE release_id=? AND code='musicbrainz'`, "artist:"+key, f.release).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("ACK must retire only the pending winner: %v, %v", retained, err)
 	}
 	addEdition(pendingGuest, c.ProviderKey)
 	compareSecondary(pendingGuest)
@@ -1315,6 +1387,41 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		t.Fatalf("unchanged compilation produced another delta: %+v, %v", next, err)
 	}
 
+	// Reuse both CURRENT rows for a synthetic shared list. Only the
+	// per-album transaction boundary and durable replay require PostgreSQL.
+	sharedList := MusicBrainzEditionDelta{Kind: "artist", ListMBID: uuid.NewString(), Keys: []string{f.releaseKey}}
+	missCalls, failureCalls := 0, 0
+	for pass, order := range [][]uuid.UUID{{f.release, otherAlbum}, {otherAlbum, f.release}} {
+		var visited []uuid.UUID
+		err := processPublishedAlbums(ctx, order, func(id uuid.UUID) error {
+			return runEditionTx(ctx, db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+				position := f.position
+				if id == otherAlbum {
+					position = otherPosition
+				}
+				album := PublishedAlbum{Snapshot: accepted, Positions: map[uuid.UUID]domain.MediaVariantID{position: {1}}}
+				args := PublishedSearchArgs{ReleaseID: id, Code: "musicbrainz", SourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+				_, err := attempt.score(ctx, tx, args, sharedList, album, func(_ context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
+					visited = append(visited, id)
+					if err := input.AdmitEdition("shared artist trial"); err != nil {
+						return PublishedSearchResult{}, err
+					}
+					if id == otherAlbum {
+						failureCalls++
+						return PublishedSearchResult{}, sql.ErrConnDone
+					}
+					missCalls++
+					return PublishedSearchResult{}, nil
+				})
+				return err
+			})
+		})
+		if !errors.Is(err, ErrEditionScoreBlocked) || errors.Is(err, sql.ErrConnDone) != (pass == 0) ||
+			!slices.Equal(visited, order) || missCalls != 1 || failureCalls != 1 {
+			t.Fatalf("shared list pass %d: visited=%v misses=%d failures=%d err=%v", pass, visited, missCalls, failureCalls, err)
+		}
+	}
+
 	// One CURRENT remains. The replacement now covers it and the new
 	// binding is itself the only pending ID. ACK must use the new witness.
 	exec(`DELETE FROM track_publication WHERE position_id IN
@@ -1323,6 +1430,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 		`DELETE FROM provider_local_release WHERE local_release_id=? AND provider_release_id=?`, owner, c.ID); err != nil {
 		t.Fatal(err)
 	}
+	winnerCalls := 0
 	applyWinner := func(delta *MusicBrainzEditionDelta, incumbent string, winner ProviderRelease) error {
 		t.Helper()
 		return NewSetupManagerRepository(db).ApplyPublishedEditions(ctx, source.ID, source.ConfigurationIdentity, delta,
@@ -1330,6 +1438,7 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 				if err := admit(album); err != nil {
 					return uuid.Nil, nil, err
 				}
+				winnerCalls++
 				checkCandidates(album, incumbent, winner.ProviderKey)
 				for _, row := range album.Snapshot.Releases {
 					if row.ID == winner.ID {
@@ -1390,6 +1499,9 @@ func checkPublishedArtistLists(t *testing.T, f pendingGraphFixture, source Autom
 	}
 	before = publication()
 	err = applyWinner(delta, a.ProviderKey, c)
+	if winnerCalls != 2 {
+		t.Fatalf("manual permissions alone repeated the comparison: %d", winnerCalls)
+	}
 	if err != nil || len(delta.incumbentInputs) != 1 || delta.secondary[f.release].CurrentKey != c.ProviderKey {
 		t.Fatalf("missing post-replacement evidence: %v", err)
 	}
@@ -1499,7 +1611,7 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 	exec(`INSERT INTO local_artist(id,name) VALUES (?,'Guest')`, libraryGuest)
 	exec(`INSERT INTO release_artist(release_id,position,artist_id) VALUES (?,7,?)`, f.release, libraryGuest)
 	var added, hidden uuid.UUID
-	calls := 0
+	calls, trials := 0, 0
 	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
 		calls++
 		rows := album.Snapshot.Releases
@@ -1521,8 +1633,8 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 			t.Fatalf("Local comparison %d received %v", calls, ids)
 		}
 		if calls == 1 {
-			// A second connection must be able to append its revision while
-			// the first connection is scoring the original album.
+			// A concurrent Save can append a revision during preparation.
+			// Admission must reject the obsolete batch before the trial.
 			writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
 			err := native.RunInTx(writeCtx, func(ctx context.Context, tx bun.Tx) error {
@@ -1535,6 +1647,10 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 				return PublishedSearchResult{}, err
 			}
 		}
+		if err := album.AdmitEdition("local artist"); err != nil {
+			return PublishedSearchResult{}, err
+		}
+		trials++
 		return PublishedSearchResult{}, nil
 	}
 	state := func(n int, pending bool) {
@@ -1611,8 +1727,8 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 	must(f.cache.ReviewPublishedLocalChanges(ctx, latest("local"), now, score))
 	state(2, false)
 	schedule(now.Add(time.Hour), 3)
-	if calls != 5 {
-		t.Fatalf("unexpected Local comparisons: %d", calls)
+	if calls != 5 || trials != 3 {
+		t.Fatalf("Local preparation=%d, trials=%d", calls, trials)
 	}
 	// A secondary binding may already exist before the first schedule row.
 	exec(testpostgres.BindingSQL("release", `VALUES (?,?,?,'automatic','matching')`), localProviderID, edition, f.release)
@@ -1645,4 +1761,130 @@ func checkInitialLocalArtists(t *testing.T, f pendingGraphFixture, edition uuid.
 	exec(`DELETE FROM provider_local_release WHERE provider_id=? AND provider_release_id=?`, localProviderID, edition)
 	exec(`UPDATE provider_release_artist_credit SET present=false WHERE release_id=?`, added)
 	exec(`DELETE FROM release_artist WHERE release_id=? AND artist_id=?`, f.release, libraryGuest)
+}
+
+// Two distinct generation rows can target one CURRENT album. Exercise the
+// transaction boundary with real row locks, nested rollback and cancellation.
+func checkSecondaryAttempts(t *testing.T, f pendingGraphFixture, args PublishedSearchArgs, row catalogdb.MatchingRelease) {
+	t.Helper()
+	ctx, db := t.Context(), f.f.db
+	exec := musicBrainzMergeTestExec(t, ctx, db)
+	member := domain.MediaVariantID{9}
+	winner, provider := "musicbrainz", localProviderID
+	if args.Code == "musicbrainz" {
+		winner, provider = "local", f.source.ProviderID
+	}
+	var incumbent uuid.UUID
+	if err := db.NewRaw(`SELECT provider_release_id FROM metadata_edition WHERE release_id=? AND position_id IS NULL`, f.release).Scan(ctx, &incumbent); err != nil {
+		t.Fatal(err)
+	}
+	receipt := catalogApplyReceipt{Generation: 1, Digest: "secondary", Code: winner, OperationID: uuid.New(), ProviderReleaseID: incumbent, LocalReleaseID: f.release,
+		Positions: map[domain.MediaVariantID]catalogPosition{member: {f.position, uuid.New()}}}
+	groups := []uuid.UUID{uuid.New(), uuid.New()}
+	for _, group := range groups {
+		exec(`INSERT INTO incoming_group(id,revision) VALUES (?,?)`, group, group.String())
+		if winner == "local" {
+			// Resolve can materialize the receipt after the outer savepoint.
+			var key string
+			if err := db.NewRaw(`SELECT provider_key FROM provider_release WHERE id=?`, incumbent).Scan(ctx, &key); err != nil {
+				t.Fatal(err)
+			}
+			raw := mustJSON(map[string]any{"generation": 1, "evidence": map[string]any{"evaluation_decision": map[string]any{
+				"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
+				"selected_release": map[string]any{"provider_release_id": incumbent, "provider_release_key": key},
+				"assignments":      []FrozenMatchingAssignment{{FileMemberID: member, ProviderTrackID: uuid.New(), Medium: 1, Position: 1}},
+			}}})
+			exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,local_catalog_result) VALUES (?,1,?::jsonb)`, group, string(raw))
+		} else {
+			exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,catalog_apply_receipt) VALUES (?,1,?::jsonb)`,
+				group, string(mustJSON(receipt)))
+		}
+	}
+	defer exec(`DELETE FROM incoming_group WHERE id IN (?)`, bun.List(groups))
+	calls := 0
+	run := func(group uuid.UUID, digest string) error {
+		scoring, stop := context.WithTimeout(ctx, 10*time.Second)
+		defer stop()
+		return runEditionTx(scoring, db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+			if err := AcquireOutputAdmissionGate(scoring, tx); err != nil {
+				return err
+			}
+			input, err := attempt.beginSecondary(scoring, tx, group, args.Code)
+			if err != nil {
+				return err
+			}
+			if winner == "local" {
+				if err := markCatalogApplied(input, tx, group, receipt); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.ExecContext(input, `UPDATE incoming_matching_generation SET reconciled_generation=1 WHERE group_id=?`, group); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(input, `UPDATE provider_local_release SET method='automatic',decision_origin='matching' WHERE provider_release_id=?`, incumbent); err != nil {
+				return err
+			}
+			result := LocalCatalogResult{ReleaseIDs: []uuid.UUID{row.ID}, Evidence: mustJSON(map[string]any{"evaluation_decision": map[string]any{
+				"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
+				"selected_release": map[string]any{"provider_release_id": row.ID, "provider_release_key": row.ProviderKey},
+				"assignments":      []FrozenMatchingAssignment{{FileMemberID: member, ProviderTrackID: row.Tracks[0].ID, Medium: row.Tracks[0].Medium + 1, Position: row.Tracks[0].Position + 1}},
+			}})}
+			score := func(trial context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+				want, _ := scoring.Deadline()
+				if deadline, ok := trial.Deadline(); !ok || !deadline.Equal(want) || trial.Done() != scoring.Done() {
+					t.Fatal("secondary savepoint lost the caller's deadline or cancellation")
+				}
+				if err := album.AdmitEdition(digest); err != nil {
+					return PublishedSearchResult{}, err
+				}
+				calls++
+				err := db.RunInTx(ctx, nil, func(ctx context.Context, other bun.Tx) error {
+					var competitor editionAttempt
+					otherGroup := groups[1]
+					if group == otherGroup {
+						otherGroup = groups[0]
+					}
+					_, err := competitor.beginSecondary(ctx, other, otherGroup, args.Code)
+					return err
+				})
+				if !errors.Is(err, ErrSecondaryCatalogBusy) {
+					t.Fatalf("concurrent group during scoring: %v", err)
+				}
+				stop()
+				if trial.Err() != context.Canceled {
+					t.Fatal("secondary scorer did not observe caller cancellation")
+				}
+				return PublishedSearchResult{}, ErrIncomingMatchConflict
+			}
+			if args.Code == "local" {
+				return receipt.linkLocal(input, tx, group, result, score)
+			}
+			decision, err := decodePersistedMatchingDecision(result.Evidence)
+			if err != nil {
+				return err
+			}
+			edition := secondaryEdition{args: args, provider: provider, decision: decision}
+			edition.snapshot.Releases = []catalogdb.MatchingRelease{row}
+			return edition.link(input, tx, receipt, score)
+		})
+	}
+	err := db.RunInTx(ctx, nil, func(ctx context.Context, other bun.Tx) error {
+		if _, err := other.ExecContext(ctx, `SELECT release_id FROM catalog_search_schedule WHERE release_id=? AND code=? FOR UPDATE`, f.release, args.Code); err != nil {
+			return err
+		}
+		return run(groups[0], "A")
+	})
+	if !errors.Is(err, ErrSecondaryCatalogBusy) || calls != 0 {
+		t.Fatalf("writer first: %v, calls=%d", err, calls)
+	}
+	for i, digest := range []string{"A", "B", "A"} {
+		if err := run(groups[i/2], digest); !errors.Is(err, ErrEditionScoreBlocked) || calls != min(i+1, 2) {
+			t.Fatalf("secondary %s: %v, calls=%d", digest, err, calls)
+		}
+	}
+	var clean bool
+	if err := db.NewRaw(`SELECT bool_and(reconciled_generation=0 AND (catalog_apply_receipt IS NULL)=?) FROM incoming_matching_generation WHERE group_id IN (?)`,
+		winner == "local", bun.List(groups)).Scan(ctx, &clean); err != nil || !clean {
+		t.Fatalf("failed secondary committed publisher changes: %v, %v", clean, err)
+	}
 }

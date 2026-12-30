@@ -14,14 +14,17 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// ErrMatchingApplyWaitingLocal leaves a current MB delivery available
-// while an independent reconciliation checks a higher-priority Local write.
+// ErrMatchingApplyWaitingLocal parks the operation in the current transaction.
+// Local settlement will register a fresh delivery of the same operation.
 var ErrMatchingApplyWaitingLocal = errors.New("matching apply waiting for Local reconciliation")
 
-// MatchingApplyCalculator scores a detached snapshot without holding write locks.
-type MatchingApplyCalculator func(context.Context, CurrentArtistCalculationInput, IncomingMatchEvaluationHeader) (json.RawMessage, error)
+// MatchingApplyKey computes a projection, never a choice or an assignment.
+type MatchingApplyKey func(context.Context, CurrentArtistCalculationInput, IncomingMatchEvaluationHeader) (string, error)
 
 type matchingApplyCheck struct {
+	key        string
+	project    MatchingApplyKey
+	recheck    bool
 	local      LocalCatalogResult
 	generation int64
 	header     IncomingMatchEvaluationHeader
@@ -67,13 +70,13 @@ func applyInputsUnavailable(err error) bool {
 	return errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingCanonicalGraphUnavailable) || errors.Is(err, ErrMatchingRecordingCardsUnavailable) || errors.Is(err, ErrMatchingTargetNeedsRefresh) || errors.Is(err, ErrIncomingMatchingTargetInactive)
 }
 
-func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context, intent currentArtistApplyIntent, calculate MatchingApplyCalculator) (matchingApplyCheck, error) {
-	var check matchingApplyCheck
+func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context, intent currentArtistApplyIntent, project MatchingApplyKey, recheck bool) (matchingApplyCheck, error) {
+	check := matchingApplyCheck{project: project, recheck: recheck}
 	var input CurrentArtistCalculationInput
-	var decision persistedMatchingDecision
+
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead}, func(ctx context.Context, tx bun.Tx) error {
 		var settled bool
-		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?)`, intent.ApplyOperationID, intent.GroupID).Scan(ctx, &settled); err != nil || settled {
+		if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM matching_apply_receipt WHERE apply_operation_id=? AND group_id=?)`, intent.ApplyOperationID, intent.GroupID).Scan(ctx, &settled); err != nil || settled != recheck {
 			return err
 		}
 		header, err := readIncomingMatchEvaluationHeader(ctx, tx, intent.GroupID)
@@ -87,7 +90,7 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 			return nil
 		}
 		check.header = header
-		decision, err = currentAutomaticApplyDecision(header)
+		_, err = currentAutomaticApplyDecision(header)
 		if err != nil {
 			return ErrIncomingMatchConflict
 		}
@@ -105,33 +108,54 @@ func (repository *SetupManagerRepository) checkMatchingApply(ctx context.Context
 	if input.AuthorityRevision != header.MatchingAuthorityRevision || source.ID != header.ProviderSourceID || source.ProviderID != header.ProviderID || source.ConfigurationIdentity != header.ProviderConfigurationIdentity || source.Endpoint != header.ProviderEndpoint {
 		return check, nil
 	}
-	// Changes to the target may also change search scope. A new search belongs
-	// to reconciliation, whereas graph-only changes can preserve the winner.
-	if header.CurrentArtistInput != nil && header.CurrentArtistInput.TargetSHA256 != input.Witness.TargetSHA256 ||
-		header.CurrentFallbackInput != nil && header.CurrentFallbackInput.TargetSHA256 != input.Witness.TargetSHA256 {
-		return check, nil
+	// A threshold change affects scoring but cannot change discovery.
+	compatible, err := sameMatchingSearchTarget(header, input)
+	if err != nil || !compatible {
+		return check, err
 	}
 	check.witness = input.Witness
 	check.cards = applyCardKeys(input)
-	raw, err := calculate(ctx, input, header)
+	check.key, err = project(ctx, input, header)
 	if err != nil {
 		return check, err
 	}
-	outcome, err := decodeMatchingApplyOutcome(raw)
-	if err != nil || outcome.Outcome != "unique" {
-		return check, err
-	}
-	fresh, err := decodePersistedMatchingDecision(raw)
-	if err != nil {
-		return check, err
-	}
-	check.confirmed = reflect.DeepEqual(fresh, decision)
+	check.confirmed = validSHA256(check.key)
 	return check, nil
+}
+
+func sameMatchingSearchTarget(header IncomingMatchEvaluationHeader, input CurrentArtistCalculationInput) (bool, error) {
+	var target string
+	if header.CurrentArtistInput != nil {
+		target = header.CurrentArtistInput.TargetSHA256
+	} else {
+		target = header.CurrentFallbackInput.TargetSHA256
+	}
+	if target == input.Witness.TargetSHA256 {
+		return true, nil
+	}
+	var saved struct {
+		Threshold string `json:"layout_pair_threshold"`
+	}
+	if json.Unmarshal(header.EvaluationEvidence, &saved) != nil || saved.Threshold == "" {
+		return false, nil
+	}
+	previous, _, err := projectCurrentArtistTarget(input, saved.Threshold)
+	return target == previous, err
+}
+
+func savedAutomaticScoreKey(header IncomingMatchEvaluationHeader) string {
+	var evidence struct {
+		Key string `json:"automatic_score_key"`
+	}
+	if json.Unmarshal(header.EvaluationEvidence, &evidence) != nil {
+		return ""
+	}
+	return evidence.Key
 }
 
 // Re-read all competitors under the same source, settings and catalog fences
 // as publication. Hold the generation lock until the receipt commits.
-func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent, check *matchingApplyCheck) (CurrentArtistCalculationInput, bool, error) {
+func (repository *SetupManagerRepository) verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApplyIntent, check *matchingApplyCheck) (CurrentArtistCalculationInput, bool, error) {
 	var input CurrentArtistCalculationInput
 	var err error
 	if check.confirmed {
@@ -158,7 +182,7 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 		return input, false, nil
 	}
 	current := err == nil && check.confirmed && input.AuthorityRevision == check.header.MatchingAuthorityRevision &&
-		maps.Equal(check.cards, applyCardKeys(input)) && input.Witness.TargetSHA256 == check.witness.TargetSHA256 && input.Witness.EffectiveGraphSHA256 == check.witness.EffectiveGraphSHA256 &&
+		maps.Equal(check.cards, applyCardKeys(input)) &&
 		input.Projection.Source.ID == check.header.ProviderSourceID && input.Projection.Source.ConfigurationIdentity == check.header.ProviderConfigurationIdentity
 	var generation struct {
 		Applied   bool
@@ -204,7 +228,23 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 	if !current || !reflect.DeepEqual(header.CurrentArtistInput, check.header.CurrentArtistInput) || !reflect.DeepEqual(header.CurrentFallbackInput, check.header.CurrentFallbackInput) || !slices.Equal(header.EvaluationEvidence, check.header.EvaluationEvidence) {
 		return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 	}
-	if sameRequest {
+	if input.Witness.TargetSHA256 != check.witness.TargetSHA256 {
+		compatible, err := sameMatchingSearchTarget(header, input)
+		if err != nil {
+			return input, false, err
+		}
+		if !compatible {
+			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
+		}
+	}
+	if check.recheck || input.Witness.TargetSHA256 != check.witness.TargetSHA256 || input.Witness.EffectiveGraphSHA256 != check.witness.EffectiveGraphSHA256 {
+		check.key, err = check.project(ctx, input, header)
+		check.witness = input.Witness
+		if err != nil {
+			return input, false, err
+		}
+	}
+	if sameRequest && !check.recheck {
 		choice, err := readCatalogSelection(ctx, tx, intent.GroupID)
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
 			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
@@ -213,23 +253,18 @@ func verifyMatchingApply(ctx context.Context, tx bun.Tx, intent currentArtistApp
 			return input, false, err
 		}
 		if choice.waitingLocal && choice.runID == intent.ParentRunID && choice.revision == intent.EvaluationRevision {
-			var live bool
-			if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_reconcile_event e
-				LEFT JOIN river_job j ON j.id=e.registered_job_id
-				WHERE e.reason='current' AND (e.state='pending' OR
-					(e.state='dispatched' AND j.state IN ('available','running','scheduled','retryable'))))`).Scan(ctx, &live); err != nil {
-				return input, false, err
-			}
-			if live {
-				return input, false, ErrMatchingApplyWaitingLocal
-			}
-			return input, false, ErrIncomingMatchConflict
+			return input, false, ErrMatchingApplyWaitingLocal
 		}
 		if choice.code != "musicbrainz" || choice.runID != intent.ParentRunID || choice.revision != intent.EvaluationRevision {
 			return input, false, refreshCatalogChoiceTx(ctx, tx, intent.ParentRunID, intent.GroupID)
 		}
-		check.generation = generation.Requested
 		check.local = choice.local
+	}
+	if sameRequest {
+		check.generation = generation.Requested
+	}
+	if !check.recheck && check.key != savedAutomaticScoreKey(header) {
+		return input, false, repository.dispatchMatchingRecheck(ctx, tx, intent, check.key)
 	}
 	return input, true, nil
 }

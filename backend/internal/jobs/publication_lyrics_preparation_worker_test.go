@@ -30,49 +30,46 @@ func (preparer *failingLyricsPreparation) FailPublicationLyrics(_ context.Contex
 	return nil
 }
 
-func TestPublicationLyricsPreparationWorkerRetriesThenSettlesFailure(t *testing.T) {
-	t.Parallel()
-	job := func(attempt, maxAttempts int) *river.Job[publication.LyricsPreparationArgs] {
-		return &river.Job[publication.LyricsPreparationArgs]{
-			JobRow: &rivertype.JobRow{ID: 7, Attempt: attempt, MaxAttempts: maxAttempts},
-			Args:   publication.LyricsPreparationArgs{OperationID: uuid.New()},
-		}
+func TestPublicationLyricsPreparationWorker(t *testing.T) {
+	type step struct {
+		attempt   int
+		wantErr   bool
+		failCalls int
 	}
-	preparer := &failingLyricsPreparation{prepareErr: &lrclib.RequestError{StatusCode: 503}}
-	worker := NewPublicationLyricsPreparationWorker(preparer, nil)
-	if err := worker.Work(t.Context(), job(1, 3)); err == nil {
-		t.Fatal("transient lookup failure was swallowed")
-	}
-	if preparer.failCalls != 0 {
-		t.Fatalf("transient lookup failure settled early: calls=%d", preparer.failCalls)
-	}
-	ctx, reported := deliverydiagnostic.WithOutcome(t.Context())
-	if err := worker.Work(ctx, job(3, 3)); err != nil {
-		t.Fatalf("final lookup failure should settle the operation: %v", err)
-	}
-	if preparer.failCalls != 1 || preparer.failSafe != "lyrics_lookup_failed" {
-		t.Fatalf("final failure settlement = calls=%d safe=%q", preparer.failCalls, preparer.failSafe)
-	}
-	if want := (deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 503, Impact: deliverydiagnostic.ImpactFailed}); preparer.failFacts != want {
-		t.Fatalf("final failure facts = %+v, want %+v", preparer.failFacts, want)
-	}
-	if facts, ok := reported(); ok {
-		t.Fatalf("worker reported facts without a repository commit: %+v", facts)
-	}
-}
-
-func TestPublicationLyricsPreparationWorkerSucceedsWithoutSettlement(t *testing.T) {
-	t.Parallel()
-	preparer := &failingLyricsPreparation{}
-	worker := NewPublicationLyricsPreparationWorker(preparer, nil)
-	job := &river.Job[publication.LyricsPreparationArgs]{
-		JobRow: &rivertype.JobRow{ID: 8, Attempt: 1, MaxAttempts: 3},
-		Args:   publication.LyricsPreparationArgs{OperationID: uuid.New()},
-	}
-	if err := worker.Work(t.Context(), job); err != nil {
-		t.Fatalf("successful lookup = %v", err)
-	}
-	if preparer.failCalls != 0 {
-		t.Fatalf("successful lookup settled failure: calls=%d", preparer.failCalls)
+	for _, test := range []struct {
+		name       string
+		jobID      int64
+		prepareErr error
+		steps      []step
+	}{
+		{"RetriesThenSettlesFailure", 7, &lrclib.RequestError{StatusCode: 503}, []step{{1, true, 0}, {3, false, 1}}},
+		{"SucceedsWithoutSettlement", 8, nil, []step{{1, false, 0}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			preparer := &failingLyricsPreparation{prepareErr: test.prepareErr}
+			worker := NewPublicationLyricsPreparationWorker(preparer, nil)
+			for _, step := range test.steps {
+				job := &river.Job[publication.LyricsPreparationArgs]{
+					JobRow: &rivertype.JobRow{ID: test.jobID, Attempt: step.attempt, MaxAttempts: 3},
+					Args:   publication.LyricsPreparationArgs{OperationID: uuid.New()},
+				}
+				ctx, reported := deliverydiagnostic.WithOutcome(t.Context())
+				err := worker.Work(ctx, job)
+				if (err != nil) != step.wantErr || preparer.failCalls != step.failCalls {
+					t.Fatalf("attempt %d: err=%v failCalls=%d", step.attempt, err, preparer.failCalls)
+				}
+				if step.failCalls == 0 {
+					continue
+				}
+				want := deliverydiagnostic.Facts{Reason: "http_status", HTTPStatus: 503, Impact: deliverydiagnostic.ImpactFailed}
+				if preparer.failSafe != "lyrics_lookup_failed" || preparer.failFacts != want {
+					t.Fatalf("final failure safe=%q facts=%+v, want %+v", preparer.failSafe, preparer.failFacts, want)
+				}
+				if facts, ok := reported(); ok {
+					t.Fatalf("worker reported facts without a repository commit: %+v", facts)
+				}
+			}
+		})
 	}
 }

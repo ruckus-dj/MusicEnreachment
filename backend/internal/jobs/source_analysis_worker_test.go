@@ -497,7 +497,7 @@ func TestSourceAnalysisWorkerInvalidatesChangedInputWithoutFailingStep(t *testin
 	sourcePath = filepath.Join(*repo.root.InventoryPath, repo.work.RelativePath)
 
 	err := worker.runWorkGroup(context.Background(), operation, snapshot, 9, executions)
-	if !errors.Is(err, service.ErrSourceAnalysisInputChanged) {
+	if !errors.Is(err, service.ErrSourceAnalysisInputChanged) || describeDeliveryCause(err).Reason != "inputs_changed" {
 		t.Fatalf("run work group error = %v, want input changed", err)
 	}
 	if len(repo.invalidations) != 1 {

@@ -187,6 +187,9 @@ func (service *IncomingMatchingReconciliation) searchCurrentCatalogs(ctx context
 		return localErr
 	}
 	if outage != uuid.Nil {
+		if local.Failure != nil {
+			return service.settleLocalSearch(ctx, groupID, generation, outage, local, MatchingDecisionReview)
+		}
 		code, state := chooseMatchingCatalog(groupID, policies, results)
 		if _, enabled := results["local"]; !enabled {
 			return service.currentRequests.AcknowledgeCurrentRequest(ctx, groupID, generation)
@@ -233,7 +236,17 @@ func (service *IncomingMatchingReconciliation) searchLocalCatalog(ctx context.Co
 			return result, &decision, nil
 		}
 	}
-	layout, err := service.changedLocalLayout(ctx, target, changes, false)
+	attempt := localComparison{store: service.localFallback, group: groupID, generation: generation}
+	layout, err := service.changedLocalLayout(ctx, target, changes, false, &attempt)
+	if err == errLocalScoreFailed {
+		if !persist {
+			// The outage branch cannot settle a failed calculation as a Local miss.
+			attempt.selection.LayoutTarget, attempt.selection.Changes = target.Evidence, changes
+			return attempt.selection, nil, nil
+		}
+		err = attempt.saveFailure(ctx, target, changes)
+		return attempt.selection, nil, err
+	}
 	if err != nil {
 		return result, nil, err
 	}

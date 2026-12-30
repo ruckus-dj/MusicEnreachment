@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/api"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
@@ -16,7 +17,7 @@ import (
 
 const setupCompletionArtistID = "5b11f4ce-a62d-471e-81fc-a69a8278c7da"
 
-func mockCompletionFixture(t *testing.T, endpoint string) (*service.SetupService, *settings.Registry, *mockSettingsStore) {
+func mockCompletionFixture(t *testing.T, endpoint *httptest.Server) (*service.SetupService, *settings.Registry, *mockSettingsStore) {
 	t.Helper()
 	ctx := t.Context()
 	store := newMockStore()
@@ -35,7 +36,7 @@ func mockCompletionFixture(t *testing.T, endpoint string) (*service.SetupService
 	if err := store.Set(ctx, settings.PublicationFormatKey, "mka"); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint); err != nil {
+	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", endpoint.URL); err != nil {
 		t.Fatal(err)
 	}
 	if err := registry.MarkMusicBrainzVerified(ctx); err != nil {
@@ -48,7 +49,7 @@ func mockCompletionFixture(t *testing.T, endpoint string) (*service.SetupService
 		ffmpegID: {ID: ffmpegID, PackageKind: "ffmpeg", PlatformGOOS: "linux", PlatformGOARCH: "amd64", State: "ready", VerifiedAt: new(time.Time), ExecutableVerificationOutput: []byte(`{"ffmpeg":"ffmpeg version 8.0","ffprobe":"ffprobe version 8.0"}`)},
 		fpcalcID: {ID: fpcalcID, PackageKind: "fpcalc", PlatformGOOS: "linux", PlatformGOARCH: "amd64", State: "ready", VerifiedAt: new(time.Time), ExecutableVerificationOutput: []byte(`{"fpcalc":"fpcalc version 1.6.1"}`)},
 	}}
-	return service.NewSetup(store, registry, platform, installations, nil), registry, store
+	return service.NewSetup(store, registry, platform, installations, musicbrainz.NewClientWithHTTPClient(endpoint.Client())), registry, store
 }
 
 func TestCompleteHTTPRequiresCurrentMusicBrainzResponse(t *testing.T) {
@@ -69,7 +70,7 @@ func TestCompleteHTTPRequiresCurrentMusicBrainzResponse(t *testing.T) {
 				}
 			}))
 			defer upstream.Close()
-			setup, registry, store := mockCompletionFixture(t, upstream.URL)
+			setup, registry, store := mockCompletionFixture(t, upstream)
 			config, err := registry.GetMusicBrainzConfig(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -106,7 +107,7 @@ func TestCompletePreservesOriginalTimestamp(t *testing.T) {
 		}
 	}))
 	defer upstream.Close()
-	setup, registry, store := mockCompletionFixture(t, upstream.URL)
+	setup, registry, store := mockCompletionFixture(t, upstream)
 	config, err := registry.GetMusicBrainzConfig(t.Context())
 	if err != nil {
 		t.Fatal(err)

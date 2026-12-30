@@ -32,9 +32,19 @@ func editionScoreDigest(current string, threshold float64, sources []matching.Tr
 	}
 	sources = slices.Clone(sources)
 	slices.SortFunc(sources, func(a, b matching.TrialSource) int { return cmp.Compare(a.ID, b.ID) })
-	for _, source := range sources {
-		folders := slices.Clone(source.Folders)
-		slices.Sort(folders)
+	sourceIDs := make(map[string]bool, len(sources))
+	for i, source := range sources {
+		sourceIDs[source.ID] = true
+		// Encode each edge exactly once, without retaining an adjacency matrix.
+		for j := range i {
+			if slices.ContainsFunc(source.Folders, func(folder string) bool {
+				return slices.Contains(sources[j].Folders, folder)
+			}) {
+				if err := encode([2]int{j, i}); err != nil {
+					return "", err
+				}
+			}
+		}
 		file := source.File
 		tags := file.Tags
 		title := tags["TITLE"]
@@ -50,7 +60,7 @@ func editionScoreDigest(current string, threshold float64, sources []matching.Tr
 		if multi {
 			freeDisc = matching.UnambiguousDisc(tags["DISCNUMBER"])
 		}
-		if err := encode([]any{source.ID, slices.Compact(folders), file.Duration, title, tags["ALBUM"],
+		if err := encode([]any{source.ID, file.Duration, title, tags["ALBUM"],
 			textnorm.ArtistValues(tags["ARTIST"], tags["ALBUMARTIST"]), textnorm.ArtistValues(tags["ALBUMARTIST"], tags["ARTIST"]),
 			matching.ReleaseYear(tags["DATE"]), track, disc, tracks, discs, freeDisc}); err != nil {
 			return "", err
@@ -70,17 +80,18 @@ func editionScoreDigest(current string, threshold float64, sources []matching.Tr
 		})
 		for _, position := range positions {
 			track := position.Track
-			duration := track.Duration
-			if duration == nil {
-				duration = track.RecordingDuration
-			}
-			acoustic := position.AcousticByFile
-			if len(acoustic) == 0 {
-				acoustic = nil
+			var acoustic map[string]float64
+			for id, value := range position.AcousticByFile {
+				if sourceIDs[id] {
+					if acoustic == nil {
+						acoustic = make(map[string]float64)
+					}
+					acoustic[id] = value
+				}
 			}
 			display, canonical := matching.ArtistCandidates(track.Credits)
 			if err := encode([]any{position.Medium, position.Ordinal, track.Title, display, canonical,
-				duration, track.Number, track.Disc, acoustic}); err != nil {
+				track.EffectiveDuration(), track.Number, track.Disc, acoustic}); err != nil {
 				return "", err
 			}
 		}

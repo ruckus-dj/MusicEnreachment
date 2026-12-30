@@ -112,7 +112,9 @@ func schedulePublishedEditionPairs(ctx context.Context, tx bun.Tx, id uuid.UUID,
 			(p.code='local' AND b.provider_release_id=?) OR (p.code='musicbrainz' AND b.binding_provider_key=?))
 		ON CONFLICT (release_id,code) DO UPDATE SET
 			delivery_id=CASE WHEN NOT s.edition_reserved THEN s.delivery_id END,
+			mb_river_job_id=CASE WHEN NOT s.edition_reserved THEN s.mb_river_job_id END,
 			retry_after=CASE WHEN NOT s.edition_reserved THEN s.retry_after END,
+			edition_score_outcomes=s.edition_score_outcomes-'wait:pairs',
 			edition_reserved=false,edition_event=excluded.edition_event,
 			edition_id=excluded.edition_id,edition_source_id=excluded.edition_source_id,
 			edition_configuration=excluded.edition_configuration,edition_revision=excluded.edition_revision`,
@@ -195,7 +197,8 @@ func (change publishedEditionChange) snapshot(ctx context.Context, tx bun.Tx, ar
 // Lock evidence before CURRENT and take the schedule lock last. A later
 // edition revision invalidates the entire write, including its acknowledgement.
 func (repository *ProviderCacheRepository) ReviewPublishedEditionPairs(ctx context.Context, args PublishedSearchArgs, now time.Time, score PublishedChangeScorer) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return runEditionTx(ctx, repository.db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+		attempt.now = now
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -221,7 +224,7 @@ func (repository *ProviderCacheRepository) ReviewPublishedEditionPairs(ctx conte
 			return err
 		}
 		album.Snapshot = snapshot
-		result, err := score(ctx, args.Code, album)
+		result, err := attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, score)
 		if err != nil {
 			return err
 		}
@@ -259,7 +262,7 @@ func (repository *ProviderCacheRepository) ReviewPublishedEditionPairs(ctx conte
 			}
 		}
 		err = writeCurrentMatchingRow(ctx, tx, "consume published edition change",
-			`UPDATE catalog_search_schedule SET delivery_id=NULL,retry_after=NULL,edition_reserved=false,edition_event=NULL,
+			`UPDATE catalog_search_schedule SET delivery_id=NULL,mb_river_job_id=NULL,retry_after=NULL,edition_reserved=false,edition_event=NULL,
 			edition_id=NULL,edition_source_id=NULL,edition_configuration=NULL,edition_revision=NULL
 			WHERE release_id=? AND code=? AND delivery_id=? AND edition_event=?`,
 			args.ReleaseID, args.Code, args.DeliveryID, args.EditionEvent)

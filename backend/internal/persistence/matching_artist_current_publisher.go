@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -71,7 +72,7 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		return false, err
 	}
 	changed := false
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current artist calculation: lock output gate: %w", err)
 		}
@@ -100,7 +101,10 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		}
 		if start.Witness.TargetSHA256 != live.Witness.TargetSHA256 ||
 			start.Witness.EffectiveGraphSHA256 != live.Witness.EffectiveGraphSHA256 {
-			return ErrCurrentArtistCalculationInputsChanged
+			cause := deliverydiagnostic.InputChange(ctx, ErrCurrentArtistCalculationInputsChanged, "artist_target",
+				start.Witness.TargetSHA256 != "", live.Witness.TargetSHA256 != "", start.Witness.TargetSHA256 != live.Witness.TargetSHA256)
+			return deliverydiagnostic.InputChange(ctx, cause, "effective_graph",
+				start.Witness.EffectiveGraphSHA256 != "", live.Witness.EffectiveGraphSHA256 != "", start.Witness.EffectiveGraphSHA256 != live.Witness.EffectiveGraphSHA256)
 		}
 		phase, err := readCurrentArtistDeliveryPhase(ctx, tx, runID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -139,7 +143,7 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 			reviewOnly: reviewOnly, outcome: outcome.Outcome,
 			recordingUse: []currentMatchingRecordingUse{{phase: MatchingAcquisitionArtistRecordingHydration, ids: slices.Sorted(maps.Keys(live.RecordingIDs))}},
 		}
-		if err := repository.commitCurrentMatchingResult(ctx, tx, operation, riverJobID, claim, publication); err != nil {
+		if err := repository.commitCurrentMatchingResult(ctx, tx, attempt, operation, riverJobID, claim, publication); err != nil {
 			return err
 		}
 		changed = true
@@ -319,6 +323,7 @@ func lockCurrentMatchingPublicationResult(ctx context.Context, tx bun.Tx, groupI
 }
 
 type currentMatchingPublication struct {
+	recheck         bool
 	kind            string
 	order           int64
 	live            CurrentArtistCalculationInput
@@ -337,29 +342,47 @@ type currentMatchingRecordingUse struct {
 	ids        []string
 }
 
-func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx context.Context, tx bun.Tx, operation *Operation,
+func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx context.Context, tx bun.Tx, attempt *editionAttempt, operation *Operation,
 	riverJobID int64, claim MatchingDeliveryClaim, publication currentMatchingPublication,
 ) error {
-	revision := uuid.NewString()
-	if err := persistCurrentMatchingResult(ctx, tx, operation.ID, revision, publication); err != nil {
-		return err
-	}
 	groupID := publication.live.GroupID
-	if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`,
-		publication.order, groupID).Exec(ctx); err != nil {
-		return fmt.Errorf("publish current matching calculation: update committed order: %w", err)
-	}
 	var admitted int64
 	if err := tx.NewRaw(`SELECT COALESCE(reconciliation_generation,0) FROM matching_run_target
 		WHERE run_id=? AND group_id=?`, operation.ID, groupID).Scan(ctx, &admitted); err != nil {
 		return err
+	}
+	if admitted > 0 && publication.outcome == "unique" && !publication.reviewOnly {
+		var err error
+		ctx, err = attempt.beginSecondary(ctx, tx, groupID, "musicbrainz")
+		if err != nil {
+			return err
+		}
+	}
+	if err := releaseAutomaticScore(ctx, tx, groupID, riverJobID); err != nil {
+		return err
+	}
+	if err := repository.storeCurrentMatchingResult(ctx, tx, operation.ID, admitted, publication); err != nil {
+		return err
+	}
+	return settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, claim.ExecutionEpoch, "succeeded")
+}
+
+func (repository *SetupManagerRepository) storeCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUID, admitted int64, publication currentMatchingPublication) error {
+	groupID := publication.live.GroupID
+	revision := uuid.NewString()
+	if err := persistCurrentMatchingResult(ctx, tx, runID, revision, publication); err != nil {
+		return err
+	}
+	if _, err := artistSearchWrite(tx, artistSearchGenerationMutation, `UPDATE incoming_matching_generation SET committed_current_artist_order=? WHERE group_id=?`,
+		publication.order, groupID).Exec(ctx); err != nil {
+		return fmt.Errorf("publish current matching calculation: update committed order: %w", err)
 	}
 	if admitted > 0 {
 		generation, err := lockAutomaticLocalFallbackGeneration(ctx, tx, "publish matching result", groupID, admitted)
 		if err != nil {
 			return err
 		}
-		if generation.CurrentRunID == nil || *generation.CurrentRunID != operation.ID {
+		if generation.CurrentRunID == nil || *generation.CurrentRunID != runID {
 			return ErrIncomingMatchConflict
 		}
 		candidates := NewIncomingMatchCandidateRepository(repository.db).WithRiverInserter(repository.riverInserter).
@@ -369,31 +392,31 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 		if errors.Is(err, ErrIncomingMatchConflict) || errors.Is(err, ErrMatchingTargetNeedsRefresh) {
 			// Local evidence changed after admission. Keep the MB result and
 			// arrange a fresh decision even if the request was already ACKed.
-			err = refreshCatalogChoiceTx(ctx, tx, operation.ID, groupID)
+			err = refreshCatalogChoiceTx(ctx, tx, runID, groupID)
 		}
 		if err != nil {
 			return err
 		}
-		if !publication.reviewOnly {
+		if !publication.reviewOnly && !publication.recheck {
 			source := publication.live.Projection.Source
-			if err := catalogSearchSucceededTx(ctx, tx, groupID, "musicbrainz", &source.ID, &source.ConfigurationIdentity, operation.ID); err != nil {
+			if err := catalogSearchSucceededTx(ctx, tx, groupID, "musicbrainz", &source.ID, &source.ConfigurationIdentity, runID); err != nil {
 				return err
 			}
 		}
 	} else if !publication.reviewOnly && publication.outcome == "unique" {
 		// Explicit refreshes have no reconciliation generation or Local branch.
-		if err := repository.enqueueCurrentMatchingApplyTx(ctx, tx, operation.ID, groupID, revision, publication.kind); err != nil {
+		if err := repository.enqueueCurrentMatchingApplyTx(ctx, tx, runID, groupID, revision, publication.kind); err != nil {
 			return err
 		}
-	} else if err := recordScanPipelineMatchingReview(ctx, tx, operation.ID, groupID); err != nil {
+	} else if err := recordScanPipelineMatchingReview(ctx, tx, runID, groupID); err != nil {
 		return err
 	}
 	for _, use := range publication.recordingUse {
-		if err := recordCurrentMatchingRecordingUse(ctx, tx, operation.ID, publication.live.Projection.Source, use); err != nil {
+		if err := recordCurrentMatchingRecordingUse(ctx, tx, runID, publication.live.Projection.Source, use); err != nil {
 			return err
 		}
 	}
-	return settleMatchingEvaluationDelivery(ctx, tx, operation, riverJobID, claim.ExecutionEpoch, "succeeded")
+	return nil
 }
 
 func persistCurrentMatchingResult(ctx context.Context, tx bun.Tx, runID uuid.UUID, revision string, publication currentMatchingPublication) error {

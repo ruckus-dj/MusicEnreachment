@@ -56,7 +56,8 @@ func TestLookupDiagnosticsDoNotExposeRequestOrResponse(t *testing.T) {
 		if events[0]["body_read_us"] != nil {
 			t.Error("durable lookup logged a body read for a status-only response")
 		}
-		if events[3]["basic_attached"] != true || events[3]["basic_challenge"] != true ||
+		if events[3]["level"] != "WARN" || events[3]["transport_entered"] != true || events[3]["response_received"] != true ||
+			events[3]["basic_attached"] != true || events[3]["basic_challenge"] != true ||
 			events[3]["status"] != float64(http.StatusUnauthorized) {
 			t.Error("missing redacted authentication diagnostics")
 		}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/uptrace/bun"
 )
@@ -155,6 +156,29 @@ func (repository *SourceInventoryRepository) ListSourceScanIdentityTargets(ctx c
 	return rows, nil
 }
 
+func changedSourcePath(ctx context.Context, field, before, after string) error {
+	if before == "" || after == "" {
+		return ErrSourceAnalysisStale
+	}
+	return deliverydiagnostic.InputChange(ctx, ErrSourceAnalysisStale, field, true, true, before != after)
+}
+
+// Both observations must refer to the same location.
+func staleSourceLocation(ctx context.Context, path string, size int64, mtime time.Time, location *SourceLocation) error {
+	if path != location.RelativePath {
+		return changedSourcePath(ctx, "relative_path", path, location.RelativePath)
+	}
+	before := fileversion.Stamp{SizeBytes: size, MTime: mtime}
+	after := fileversion.Stamp{SizeBytes: location.SizeBytes, MTime: location.Mtime}
+	if !before.Valid() || !after.Valid() {
+		return ErrSourceAnalysisStale
+	}
+	if size != location.SizeBytes {
+		return deliverydiagnostic.InputChange(ctx, ErrSourceAnalysisStale, "source_size", true, true, true)
+	}
+	return deliverydiagnostic.InputChange(ctx, ErrSourceAnalysisStale, "source_mtime", true, true, !fileversion.SameMTime(mtime, location.Mtime))
+}
+
 // ObserveChangedSourceFile revokes prior work when the exact scan delivery
 // confirms that a target now has changed size or mtime.
 func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx context.Context, observation SourceChangedFileObservation) error {
@@ -171,7 +195,10 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 			return fmt.Errorf("observe changed source file: lock root: %w", err)
 		}
 		if root.ConfiguredPath != fence.ExpectedConfiguredPath || root.InventoryPath == nil || *root.InventoryPath != root.ConfiguredPath {
-			return ErrSourceAnalysisStale
+			if root.ConfiguredPath == fence.ExpectedConfiguredPath && root.InventoryPath != nil {
+				return changedSourcePath(ctx, "inventory_path", fence.ExpectedConfiguredPath, *root.InventoryPath)
+			}
+			return changedSourcePath(ctx, "configured_path", fence.ExpectedConfiguredPath, root.ConfiguredPath)
 		}
 		location := new(SourceLocation)
 		if err := tx.NewRaw(`SELECT * FROM source_location WHERE id=? AND source_root_id=? FOR UPDATE`, target.LocationID, fence.RootID).Scan(ctx, location); err != nil {
@@ -179,7 +206,7 @@ func (repository *SourceInventoryRepository) ObserveChangedSourceFile(ctx contex
 		}
 		if location.RelativePath != target.RelativePath ||
 			!fileversion.Same(location.SizeBytes, location.Mtime, target.SizeBytes, target.Mtime) {
-			return ErrSourceAnalysisStale
+			return staleSourceLocation(ctx, target.RelativePath, target.SizeBytes, target.Mtime, location)
 		}
 		work := new(SourceAnalysisWork)
 		if target.WorkID == nil {

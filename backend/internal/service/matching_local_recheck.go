@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"time"
 
 	"github.com/google/uuid"
@@ -348,37 +349,62 @@ func localComparisonKey(input MatchingLayoutRecheckInput) (string, error) {
 	if err != nil || matchingLayoutRecheckLocalPairs(view.Files, input.CurrentLocal, input.CurrentLocalAssignments) != "" {
 		return "", nil
 	}
-	stage, err := validateMatchingLayout(conflicts, mb.Shortlist, mb.Layouts, input.Threshold)
+	return layoutComparisonKey(input.Captures, view.Files, conflicts, mb, input.MusicBrainzAcoustIDScores, input.Threshold)
+}
+
+// Only the scored graph and the identities needed to project and validate its
+// winner are shared across roles. Eligibility is checked by each caller.
+func layoutComparisonKey(captures []persistence.IncomingGroupingCapture, files []IncomingFile, conflicts map[domain.MediaVariantID]bool,
+	candidates catalog.Candidates, scores map[MatchingAcoustIDKey]float64, threshold float64,
+) (string, error) {
+	if len(candidates.Layouts) == 0 || len(candidates.Releases) != len(candidates.Layouts) || len(candidates.Shortlist) != len(candidates.Layouts) {
+		return "", nil
+	}
+	stage, err := validateMatchingLayout(conflicts, candidates.Shortlist, candidates.Layouts, threshold)
 	if err != nil || stage.Decision.Status == MatchingLayoutSelectionIndeterminate {
 		return "", nil
 	}
-	// Hash the scorer's effective inputs and the IDs used to project the
-	// decision. Delivery, observation times and field authority are fences,
-	// not new scoring inputs. Local only establishes the incumbent identities.
-	sources, err := matchingSources(view.Files, input.Captures, false)
+	sources, err := matchingSources(files, captures, false)
 	if err != nil || len(sources) == 0 {
 		return "", err
 	}
 	type edition struct {
 		ID     uuid.UUID
-		Tracks []uuid.UUID
-		Card   matching.TrialRelease
+		Tracks map[string]uuid.UUID
 	}
-	editions := make(map[string]edition, len(mb.Layouts))
-	acoustic := acousticByRecording(input.Captures, input.MusicBrainzAcoustIDScores)
-	for i, layout := range mb.Layouts {
-		card, err := matchingEdition(mb.Releases[i], layout, acoustic)
+	cards := make([]matching.TrialRelease, 0, len(candidates.Layouts))
+	editions := make(map[string]edition, len(candidates.Layouts))
+	acoustic := acousticByRecording(captures, scores)
+	if len(acoustic) > 0 {
+		members := make(map[string]bool, len(sources))
+		for _, source := range sources {
+			members[source.ID] = true
+		}
+		for _, scores := range acoustic {
+			maps.DeleteFunc(scores, func(id string, _ float64) bool { return !members[id] })
+		}
+	}
+	for i, layout := range candidates.Layouts {
+		card, err := matchingEdition(candidates.Releases[i], layout, acoustic)
 		if err != nil {
 			return "", err
 		}
-		value := edition{ID: layout.ID, Card: card}
+		if card.ID != layout.ProviderKey {
+			return "", catalog.ErrIncomplete
+		}
+		cards = append(cards, card)
+		value := edition{ID: layout.ID, Tracks: make(map[string]uuid.UUID, len(layout.Tracks))}
 		for _, track := range layout.Tracks {
-			value.Tracks = append(value.Tracks, track.ID)
+			value.Tracks[matchingLayoutChoiceID(layout.ProviderKey, track.Medium, track.Position)] = track.ID
 		}
 		editions[layout.ProviderKey] = value
 	}
+	score, err := editionScoreDigest("", threshold, sources, cards)
+	if err != nil {
+		return "", err
+	}
 	hash := sha256.New()
-	err = json.NewEncoder(hash).Encode([]any{input.Threshold, sources, input.CurrentLocal.ID, input.CurrentLocalAssignments, editions})
+	err = json.NewEncoder(hash).Encode([]any{score, editions})
 	if err != nil {
 		return "", err
 	}

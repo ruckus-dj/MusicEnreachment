@@ -3566,17 +3566,21 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
       "No source selected. Linked catalogues are disabled.",
     ),
   ).toBeVisible();
-  fireEvent.click(screen.getByText(/Linked editions · 1/));
+  const linked = screen.getByText(/Linked editions · 1/);
+  const section = linked.closest("section");
+  if (!section) throw new Error("Missing metadata source section");
+  const source = within(section);
+  fireEvent.click(linked);
   expect(
     screen.getByText(/Catalogue disabled, saved data · Linked tracks: 1 of 2/),
   ).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Add track pin" }));
+  fireEvent.click(source.getByRole("button", { name: "Add track pin" }));
   const search = "Title, disc or track number";
   const tracks = { name: /Unpinned tracks/ };
   fireEvent.change(screen.getByLabelText(search), {
     target: { value: "Position" },
   });
-  const select = screen.getByRole("combobox", tracks);
+  const select = source.getByRole("combobox", tracks);
   fireEvent.change(select, { target: { value: "position-2" } });
   expect(openPinChoice(/No exact match for this track/)).toBeDisabled();
   fireEvent.change(select, { target: { value: positionID } });
@@ -3656,17 +3660,17 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(writes).toHaveBeenCalledOnce();
   await waitFor(() => expect(model().album.busy).toBe(false));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
-  await screen.findByRole("button", {
+  await source.findByRole("button", {
     name: "Remove pin · 2.2 · Position Two",
   });
   expect(screen.getByLabelText(search)).toHaveValue("Position");
-  expect(screen.getByRole("combobox", tracks)).toHaveValue(positionID);
+  expect(source.getByRole("combobox", tracks)).toHaveValue(positionID);
   expect(screen.queryByRole("option", { name: /Position Two/ })).toBeNull();
   expect(pin).toBeVisible();
   await waitFor(() => expect(pin).toBeEnabled());
   expect(read).toHaveBeenCalledTimes(2);
   fireEvent.click(
-    screen.getByRole("button", { name: "Resume source selection" }),
+    source.getByRole("button", { name: "Resume source selection" }),
   );
   fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
   await waitFor(() => expect(model().preview?.stale).toBe(false));
@@ -3681,7 +3685,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   act(() => model().preview?.fullReplacement?.change(true));
   act(() => model().preview?.confirm());
 
-  const retryReceipt = await screen.findByRole("button", {
+  const retryReceipt = await source.findByRole("button", {
     name: "Read receipt",
   });
   const requestId = result(1).request_id;
@@ -3716,7 +3720,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(sessionStorage.getItem(storageKey)).toBeNull();
   expect(screen.queryByRole("button", { name: "Read receipt" })).toBeNull();
   const remove = { name: "Remove pin · 1.1 · Position One" };
-  const button = await screen.findByRole("button", remove);
+  const button = await source.findByRole("button", remove);
   await waitFor(() => expect(button).toBeEnabled());
   expect(model().feedback).toBe("saved");
   expect(screen.queryByLabelText(search)).toBeNull();
@@ -3732,7 +3736,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(receipts).toHaveBeenCalledTimes(2);
   expect(writes).toHaveBeenCalledTimes(2);
   expect(matching).not.toHaveBeenCalled();
-  fireEvent.click(screen.getByRole("button", { name: "Go to album review" }));
+  fireEvent.click(source.getByRole("button", { name: "Go to album review" }));
   const panel = within(await screen.findByRole("region", reviewPanel));
   await panel.findByRole("combobox");
   fireEvent.click(panel.getByText("Confirm matching"));
@@ -3752,7 +3756,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(writes).toHaveBeenCalledTimes(2);
   await waitFor(() => expect(read).toHaveBeenCalledTimes(5));
   await waitFor(() => expect(model().album.busy).toBe(false));
-  fireEvent.click(screen.getByRole("button", { name: "Preview installation" }));
+  fireEvent.click(source.getByRole("button", { name: "Preview installation" }));
   await waitFor(() => expect(model().preview?.installation).toBe(true));
   expect(model().preview?.rows[0].change).toMatchObject({
     before: { pinned: true },
@@ -3765,7 +3769,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(model().preview?.fullReplacement?.accepted).toBe(false);
   act(() => model().preview?.cancel());
   expect(model().receipt).toMatchObject(savedReceipt);
-  const pinnedTrack = screen
+  const pinnedTrack = source
     .getByRole("button", remove)
     .closest("div")?.parentElement;
   if (!pinnedTrack) throw new Error("Missing pinned track");
@@ -3781,7 +3785,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   await waitFor(() => expect(model().preview?.pin).toBe(true));
   expect(writes).toHaveBeenCalledTimes(2);
   act(() => model().preview?.cancel());
-  fireEvent.click(screen.getByRole("button", remove));
+  fireEvent.click(source.getByRole("button", remove));
   await waitFor(() => expect(model().preview?.pin).toBe(false));
   expect(model().preview?.fullReplacement).toBeUndefined();
   expect(writes).toHaveBeenCalledTimes(2);
@@ -3810,7 +3814,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(read).toHaveBeenCalledTimes(6);
   await waitFor(() => expect(model().review?.status).toBe("waiting"));
   expect(reviewReads).toHaveBeenCalledTimes(7);
-  fireEvent.click(screen.getByRole("button", { name: "Go to album review" }));
+  fireEvent.click(source.getByRole("button", { name: "Go to album review" }));
   expect(
     screen.getByRole("region", { name: "Review album matching" }),
   ).toBeVisible();
@@ -3914,6 +3918,8 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(sessionStorage.getItem(storageKey)).toBeNull();
 
   // Return to the release while the previous screen's POST is still in flight.
+  const preview = vi.spyOn(api, "previewMetadataSource");
+  onTestFinished(() => preview.mockRestore());
   const recovery = vi.spyOn(api, "getMetadataSourceReceipt");
   onTestFinished(() => recovery.mockRestore());
   for (const [index, refusal] of [
@@ -3921,6 +3927,10 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     undefined,
     undefined,
   ].entries()) {
+    let receivedPost!: () => void;
+    const posted = new Promise<void>((resolve) => {
+      receivedPost = resolve;
+    });
     let finishPost!: () => void;
     let finishGet!: () => void;
     const post = new Promise<void>((resolve) => {
@@ -3935,6 +3945,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
         async ({ request }) => {
           const body = await request.json();
           albumWrites(body);
+          receivedPost();
           await post;
           if (refusal)
             return HttpResponse.json(
@@ -3956,11 +3967,19 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
       }),
     );
     await waitFor(() => expect(model().album.busy).toBe(false));
-    act(() => model().album.choose(savedEdition.provider_release_id, saved));
-    await waitFor(() => expect(model().preview?.stale).toBe(false));
+    // Wait for this preview and the handler receiving this POST, keeping
+    // its response blocked until the next screen has started recovery.
+    await act(async () => {
+      model().album.choose(savedEdition.provider_release_id, saved);
+      await preview.mock.results[index].value;
+    });
+    expect(model().preview?.stale).toBe(false);
     act(() => model().preview?.fullReplacement?.change(true));
-    act(() => model().preview?.confirm());
-    await waitFor(() => expect(albumWrites).toHaveBeenCalledTimes(4 + index));
+    await act(async () => {
+      model().preview?.confirm();
+      await posted;
+    });
+    expect(albumWrites).toHaveBeenCalledTimes(4 + index);
     const id = albumWrites.mock.calls.at(-1)?.[0].request_id;
     view.unmount();
     const receiptFirst = index % 2 === 0;

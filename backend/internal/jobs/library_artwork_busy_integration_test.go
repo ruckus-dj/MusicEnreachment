@@ -83,10 +83,6 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 			defer listener.Close()
 			events, unsubscribe := client.Subscribe(river.EventKindJobSnoozed, river.EventKindJobCompleted, river.EventKindJobFailed)
 			defer unsubscribe()
-			if err := client.Start(ctx); err != nil {
-				t.Fatal(err)
-			}
-			defer stopRiverClient(t, client)
 			queue := service.LibraryReleaseCoversQueue
 			if worker.independent {
 				queue = persistence.LibraryFirstCoversQueue
@@ -95,6 +91,18 @@ func TestArtworkWorkersSnoozeLostOriginalClaimPostgreSQL(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if a, ok := args.(persistence.AutomaticAlbumFirstCoverArgs); ok {
+				if _, err := db.ExecContext(ctx, `UPDATE publication_automatic_album SET scope=jsonb_build_array(jsonb_build_object('position_id',?::text))
+					WHERE apply_operation_id=?;
+					INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id,job_id)
+					VALUES (?,?,?,?,?)`, a.PositionID, a.ApplyOperationID, a.ApplyOperationID, a.Delivery, a.PositionID, edition, insert.Job.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := client.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer stopRiverClient(t, client)
 			receive := func(want river.EventKind) *rivertype.JobRow {
 				t.Helper()
 				select {

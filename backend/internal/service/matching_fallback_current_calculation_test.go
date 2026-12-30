@@ -286,15 +286,27 @@ func TestCurrentFallbackRequiresExhaustion(t *testing.T) {
 		}
 		// The stored winner is unchanged, but a competitor from the first
 		// stage now has exact coverage. Rebuild from the witness alone.
+		input.Target.Projection.Releases = append([]catalogdb.MatchingRelease{partial, early}, crowded...)
+		addDirectRecordings(&input.Target.Projection)
+		header := persistence.IncomingMatchEvaluationHeader{ResultKind: persistence.MatchingFallbackCurrentResultKind, CurrentFallbackInput: &terminal.Witness}
+		unchanged, err := MatchingApplyKey(t.Context(), input.Target, header)
+		if err != nil || unchanged == "" || unchanged != result.ScoreKey {
+			t.Fatalf("accepted union changed without new inputs: %v", err)
+		}
 		competitor := partial
 		competitor.Tracks = competitor.Tracks[:1]
 		input.Target.GroupID = uuid.New()
+		input.Target.Projection.ProjectionEntities = nil
 		input.Target.Projection.Releases = append([]catalogdb.MatchingRelease{competitor, early}, crowded...)
 		addDirectRecordings(&input.Target.Projection)
 		terminal.Witness.ScoredStages = append(terminal.Witness.ScoredStages, persistence.CurrentFallbackScoredStageV1{
 			StageIndex: len(input.Stages), RankedReleaseIDs: []string{}, StageFactSHA256: fmt.Sprintf("%064x", 1),
 		})
-		raw, err := RecalculateMatchingApply(t.Context(), input.Target, persistence.IncomingMatchEvaluationHeader{
+		changed, err := MatchingApplyKey(t.Context(), input.Target, header)
+		if err != nil || changed == unchanged {
+			t.Fatalf("losing competitor was omitted from the apply projection: %v", err)
+		}
+		raw, err := ReevaluateCurrentMatching(t.Context(), input.Target, persistence.IncomingMatchEvaluationHeader{
 			ResultKind: persistence.MatchingFallbackCurrentResultKind, CurrentFallbackInput: &terminal.Witness,
 		})
 		if err != nil {

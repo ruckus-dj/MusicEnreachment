@@ -121,7 +121,7 @@ func TestComparePublishedEditions(t *testing.T) {
 		return value
 	}
 	last := key()
-	position.AcousticByFile = map[string]float64{}
+	position.AcousticByFile = map[string]float64{"unrelated": .9}
 	position.Track.RecordingDuration = new(7.0)
 	if key() != last {
 		t.Fatal("empty acoustics or shadowed duration reopened scoring")
@@ -138,6 +138,15 @@ func TestComparePublishedEditions(t *testing.T) {
 	changed("ambiguous disc")
 	position.AcousticByFile["file"] = 0
 	changed("measured zero")
+	sources[0].Folders = []string{"original"}
+	sources = append(sources, matching.TrialSource{ID: "other", Folders: []string{"original"}})
+	last = key()
+	sources[0].Folders, sources[1].Folders = []string{"renamed"}, []string{"renamed"}
+	if key() != last {
+		t.Fatal("folder rename changed the overlap graph")
+	}
+	sources[1].Folders = nil
+	changed("removed overlap")
 	position.Track.Credits[0].EmbeddedName = "new embedded"
 	changed("canonical artist candidate")
 	position.Track.Credits[0].Name = "new display"

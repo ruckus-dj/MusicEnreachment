@@ -111,7 +111,7 @@ func readAlbumFirst(dsn string) (report albumFirstReport) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
-	probe, err := newLiveProbe(ctx, registry, nil)
+	probe, err := newLiveProbe(ctx, registry, persistence.NewProviderCacheRepository(db))
 	if err != nil {
 		report.ProviderErrors++
 	}

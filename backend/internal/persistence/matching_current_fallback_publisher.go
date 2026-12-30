@@ -82,7 +82,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 		return false, err
 	}
 	changed := false
-	err = repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+	err = runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current fallback calculation: lock output gate: %w", err)
 		}
@@ -142,7 +142,7 @@ func (repository *SetupManagerRepository) PublishCurrentFallbackCalculationForDe
 				ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
 			})
 		}
-		if err := repository.commitCurrentMatchingResult(ctx, tx, operation, delivery.JobID, claim, publication); err != nil {
+		if err := repository.commitCurrentMatchingResult(ctx, tx, attempt, operation, delivery.JobID, claim, publication); err != nil {
 			return err
 		}
 		changed = true

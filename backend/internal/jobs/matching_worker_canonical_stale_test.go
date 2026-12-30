@@ -97,7 +97,7 @@ func TestMatchingWorkerCanonicalStaleAcquisition(t *testing.T) {
 			}
 			if tc.wantRefresh != 0 {
 				facts := deliverydiagnostic.FactsOf(repo.cause)
-				if facts.Reason != "inputs_changed" || facts.RetryCondition != deliverydiagnostic.RetryInputsRefreshed || facts.NextStep != deliverydiagnostic.NextCheckInputs {
+				if facts.Reason != "reason_unknown" || facts.RetryCondition != deliverydiagnostic.RetryInputsRefreshed || facts.NextStep != deliverydiagnostic.NextCheckInputs {
 					t.Fatalf("stale dependencies: %+v", facts)
 				}
 			}

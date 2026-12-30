@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
@@ -161,7 +162,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 				return fmt.Errorf("automatic artist matching admission: read request generation: %w", err)
 			}
 			if requested != admission.RequestGeneration {
-				return ErrIncomingMatchingAdmissionInputsChanged
+				return deliverydiagnostic.GenerationChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, admission.RequestGeneration, requested)
 			}
 		}
 		var group struct {
@@ -187,8 +188,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		// The admission fence binds the exact active-ready subset. The raw group
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
-		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
-			return ErrIncomingMatchingAdmissionInputsChanged
+		if active := IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)); active != admission.ExpectedGroupRevision {
+			return deliverydiagnostic.InputChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, "active_group_revision", true, active != "", true)
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)
 		if err != nil {
@@ -213,7 +214,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticArtistMatchingRun(ctx co
 		}
 		_, artist := policy.PlanIdentifiedQueries(tagSets, metadataCapture)
 		if expected := policy.PlanArtistQuery(tagSets); !artist || expected == "" || expected != request.Query {
-			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w", ErrIncomingMatchingAdmissionInputsChanged)
+			return fmt.Errorf("automatic artist matching query differs from captured metadata: %w",
+				deliverydiagnostic.InputChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, "artist_query", request.Query != "", expected != "", request.Query != expected))
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadataCapture)
 		if err != nil {

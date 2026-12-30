@@ -112,7 +112,7 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			return runner.returnInterrupted(ctx, guard, nil, err)
 		}
 		return runner.retireIfUnstarted(ctx, guard, "Source cleanup inputs changed before source removal could start.", deliverydiagnostic.Facts{
-			Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+			Reason: "reason_unknown", Stage: deliverydiagnostic.StageReadingState,
 			Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
 			NextStep: deliverydiagnostic.NextCheckInputs,
 		})
@@ -125,7 +125,7 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			if err == nil && outcome != sourcefs.SourceRemovalRemoved {
 				err = fmt.Errorf("native source remover reported unsuccessful outcome %d", outcome)
 			}
-			facts := describeNativePublicationSourceCleanupFailure(outcome, err)
+			facts := describeNativePublicationSourceCleanupFailure(ctx, outcome, err)
 			native := publicationSourceCleanupNativeOutcome(outcome)
 			nativeMayHaveRemoved = native == persistence.PublicationSourceCleanupNativeRemoved || native == persistence.PublicationSourceCleanupNativeUnresolved
 			return native, classifyPublicationSourceRemoval(native, deliverydiagnostic.WithFacts(err, facts))
@@ -143,7 +143,7 @@ func (runner *PublicationSourceCleanupRunner) ExecutePublicationSourceCleanupDel
 			facts := describePublicationSourceCleanupFailure(removeErr)
 			if proof != nil && removeErr == nil {
 				facts = deliverydiagnostic.Facts{
-					Reason: "inputs_changed", Stage: deliverydiagnostic.StageReadingState,
+					Reason: "reason_unknown", Stage: deliverydiagnostic.StageReadingState,
 					Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
 					NextStep: deliverydiagnostic.NextCheckInputs,
 				}
@@ -266,7 +266,7 @@ func publicationSourceCleanupNativeOutcome(outcome sourcefs.SourceRemovalOutcome
 	}
 }
 
-func describeNativePublicationSourceCleanupFailure(outcome sourcefs.SourceRemovalOutcome, err error) deliverydiagnostic.Facts {
+func describeNativePublicationSourceCleanupFailure(ctx context.Context, outcome sourcefs.SourceRemovalOutcome, err error) deliverydiagnostic.Facts {
 	facts := deliverydiagnostic.Facts{
 		Stage: deliverydiagnostic.StageCleaningUp, Action: deliverydiagnostic.ActionRemoveSourceFile, Role: deliverydiagnostic.RoleSourceFile,
 	}
@@ -278,7 +278,11 @@ func describeNativePublicationSourceCleanupFailure(outcome sourcefs.SourceRemova
 		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonPermissionDenied, deliverydiagnostic.NextCheckPermissions
 	case errors.Is(err, sourcefs.ErrSourcePathUnavailable):
 		facts.Reason, facts.NextStep = deliverydiagnostic.ReasonSourcePathUnavailable, deliverydiagnostic.NextCheckInputs
-	case outcome == sourcefs.SourceRemovalMissingLeaf, errors.Is(err, sourcefs.ErrSourceChanged):
+	case outcome == sourcefs.SourceRemovalMissingLeaf:
+		deliverydiagnostic.ReportInputDifference(ctx, "source_file", true, false, true)
+		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
+	case errors.Is(err, sourcefs.ErrSourceChanged):
+		deliverydiagnostic.ReportInputDifference(ctx, "source_version", true, true, true)
 		facts.Reason, facts.NextStep = "inputs_changed", deliverydiagnostic.NextCheckInputs
 	}
 	return facts

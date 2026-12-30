@@ -406,8 +406,6 @@ func failedAnalysisStep(message string, err error, fallback string, role deliver
 			facts.Reason = "cancelled"
 		case errors.Is(err, context.DeadlineExceeded):
 			facts.Reason = "deadline_exceeded"
-		case errors.Is(err, persistence.ErrSourceAnalysisStale):
-			facts.Reason = "inputs_changed"
 		case errors.Is(err, fs.ErrPermission):
 			facts.Reason = deliverydiagnostic.ReasonPermissionDenied
 			facts.NextStep = deliverydiagnostic.NextCheckPermissions
@@ -415,6 +413,10 @@ func failedAnalysisStep(message string, err error, fallback string, role deliver
 			facts.Reason = "database_contention"
 		case facts.SQLState != "":
 			facts.Reason = "database_error"
+		case deliverydiagnostic.HasInputChange(err):
+			facts.Reason = "inputs_changed"
+		case errors.Is(err, persistence.ErrSourceAnalysisStale):
+			facts.Reason = "reason_unknown"
 		case errors.Is(err, fs.ErrNotExist), facts.OSCode != 0:
 			facts.Reason = "filesystem_error"
 		default:

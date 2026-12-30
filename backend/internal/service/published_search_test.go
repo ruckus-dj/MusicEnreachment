@@ -33,6 +33,11 @@ func (p publishedCatalogStub) Candidates(_ context.Context, members []domain.Cat
 }
 
 func TestPublishedSearchFromCurrent(t *testing.T) {
+	for _, outcome := range []error{persistence.ErrEditionOutcomeWrite, persistence.ErrEditionScoreBlocked} {
+		if err := publishedSearchError(errors.Join(outcome, persistence.ErrIncomingMatchConflict)); !errors.Is(err, outcome) {
+			t.Fatalf("hidden scoring outcome: %v", err)
+		}
+	}
 	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	album := persistence.PublishedAlbum{
 		Positions: map[uuid.UUID]domain.MediaVariantID{uuid.New(): first, uuid.New(): second},
@@ -54,7 +59,7 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 		Local: domain.LocalSelectionEvidence{HeaderDigest: "headers", LayoutDigest: "layout", ReleaseIDs: []uuid.UUID{card.ID}},
 	}}
 	album.Captures[0].Fingerprint = nil
-	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
 		t.Fatalf("missing fingerprint = %v", err)
 	}
 	album.Snapshot.Releases = []catalogdb.MatchingRelease{other}
@@ -79,32 +84,48 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 			t.Fatalf("%s after title correction = %+v, %v", code, change, err)
 		}
 	}
-	result, err := searchPublishedCatalog(ctx, album, provider)
+	album.AdmitEdition = func(string) error { return persistence.ErrEditionScoreBlocked }
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, persistence.ErrEditionScoreBlocked) {
+		t.Fatalf("scheduled search bypassed admission: %v", err)
+	}
+	album.AdmitEdition = nil
+	result, err := searchWithoutSchedule(ctx, album, provider)
 	if err != nil || result.Target != card.ID || len(result.Pairs) != 2 || result.Local.LayoutDigest != "layout" {
 		t.Fatalf("local result=%+v err=%v", result, err)
 	}
 	empty := matchingLayoutIncomingRelease("empty", 0, "{}")
+	album.AdmitEdition = func(string) error { return persistence.ErrEditionScoreBlocked }
+	provider.candidates.Shortlist = []string{"empty"}
+	provider.candidates.Layouts = []catalogdb.MatchingRelease{empty}
+	if result, err := searchWithoutSchedule(ctx, album, provider); err != nil || result.Target != uuid.Nil || result.Local.LayoutDigest != "layout" {
+		t.Fatalf("empty Local edition entered scoring or lost evidence: %+v %v", result, err)
+	}
+	provider.candidates.Layouts[0].Complete = false
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+		t.Fatalf("incomplete Local edition completed as empty: %v", err)
+	}
+	album.AdmitEdition = nil
 	provider.candidates.Shortlist = []string{"empty", "a"}
 	provider.candidates.Layouts = []catalogdb.MatchingRelease{empty, card}
-	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != card.ID {
+	if result, err := searchWithoutSchedule(ctx, album, provider); err != nil || result.Target != card.ID {
 		t.Fatalf("empty Local edition hid the winner: %+v %v", result, err)
 	}
 	provider.candidates.Shortlist = []string{"a"}
 	provider.candidates.Layouts = []catalogdb.MatchingRelease{card}
 	provider.code = "musicbrainz"
-	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
 		t.Fatalf("accepted no MusicBrainz evidence: %v", err)
 	}
 	source := uuid.New()
 	provider.candidates.Evidence = []domain.MatchingProviderLayoutEvidence{{ProviderSourceID: source}}
-	result, err = searchPublishedCatalog(ctx, album, provider)
+	result, err = searchWithoutSchedule(ctx, album, provider)
 	if err != nil || result.Target != card.ID || len(result.Evidence) != 1 || result.Evidence[0].ProviderSourceID != source {
 		t.Fatalf("MusicBrainz result=%+v err=%v", result, err)
 	}
 	provider.candidates.Recovery = &catalog.Recovery{}
 	provider.candidates.Shortlist = []string{"b", "a"}
 	provider.candidates.Layouts = []catalogdb.MatchingRelease{other, card}
-	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != card.ID {
+	if result, err := searchWithoutSchedule(ctx, album, provider); err != nil || result.Target != card.ID {
 		t.Fatalf("stable recovery result=%+v err=%v", result, err)
 	}
 	provider.candidates.Shortlist = []string{"a"}
@@ -115,26 +136,33 @@ func TestPublishedSearchFromCurrent(t *testing.T) {
 		partial := album
 		partial.Captures = slices.Clone(album.Captures)
 		partial.Captures[1].Tags = json.RawMessage(`{"TITLE":["ZZZZZZZ"]}`)
-		result, err := searchPublishedCatalog(ctx, partial, search)
+		result, err := searchWithoutSchedule(ctx, partial, search)
 		if err != nil || result.Target != card.ID || len(result.Pairs) != 1 ||
 			result.Pairs[0].FileMemberID != first || result.Pairs[0].ProviderTrackID != card.Tracks[0].ID {
 			t.Fatalf("%s partial match = %+v, %v", code, result, err)
 		}
 		partial.Captures[0].Tags = json.RawMessage(`{"TITLE":["YYYYYYY"]}`)
-		if result, err := searchPublishedCatalog(ctx, partial, search); err != nil || result.Target != uuid.Nil || len(result.Pairs) != 0 {
+		if result, err := searchWithoutSchedule(ctx, partial, search); err != nil || result.Target != uuid.Nil || len(result.Pairs) != 0 {
 			t.Fatalf("%s no usable pair = %+v, %v", code, result, err)
 		}
 	}
+	album.AdmitEdition = func(string) error { return persistence.ErrEditionScoreBlocked }
 	provider.candidates = catalog.Candidates{NoResult: true, Evidence: provider.candidates.Evidence}
-	if result, err := searchPublishedCatalog(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Evidence) == 0 {
+	if result, err := searchWithoutSchedule(ctx, album, provider); err != nil || result.Target != uuid.Nil || len(result.Evidence) == 0 {
 		t.Fatalf("accepted empty search result=%+v err=%v", result, err)
 	}
 	provider.candidates.Recovery = &catalog.Recovery{Truncated: true}
-	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, catalog.ErrIncomplete) {
 		t.Fatalf("truncated recovery completed: %v", err)
 	}
 	provider.err = errors.New("catalog unavailable")
-	if _, err := searchPublishedCatalog(ctx, album, provider); !errors.Is(err, provider.err) {
+	if _, err := searchWithoutSchedule(ctx, album, provider); !errors.Is(err, provider.err) {
 		t.Fatalf("lost retrieval failure: %v", err)
 	}
+}
+
+func searchWithoutSchedule(ctx context.Context, album persistence.PublishedAlbum, provider catalog.CatalogProvider) (persistence.PublishedSearchResult, error) {
+	return searchPublishedCatalog(ctx, album, provider, func(input persistence.PublishedAlbum, _ persistence.PublishedSearchResult, score persistence.PublishedChangeScorer) (persistence.PublishedSearchResult, error) {
+		return score(ctx, provider.Code(), input)
+	})
 }

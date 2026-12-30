@@ -22,7 +22,7 @@ type MatchingLocalLayoutStage struct {
 
 // CalculateLayout scores candidates after the provider closes its snapshot.
 func (service *MatchingLocalCatalogSnapshotService) CalculateLayout(
-	ctx context.Context, captures []persistence.IncomingGroupingCapture, threshold float64,
+	ctx context.Context, captures []persistence.IncomingGroupingCapture, threshold float64, attempt *localComparison,
 ) (MatchingLocalLayoutStage, error) {
 	if service == nil || service.provider == nil {
 		return MatchingLocalLayoutStage{}, errors.New("local matching selection is unavailable")
@@ -35,9 +35,7 @@ func (service *MatchingLocalCatalogSnapshotService) CalculateLayout(
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}
-	stage, err := CalculateMatchingLayoutStage(
-		ctx, captures, candidates, nil, threshold,
-	)
+	stage, err := attempt.score(ctx, persistence.MatchingLayoutTarget{Captures: captures, Threshold: threshold}, candidates)
 	if err != nil {
 		return MatchingLocalLayoutStage{}, err
 	}

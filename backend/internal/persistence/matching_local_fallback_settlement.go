@@ -18,6 +18,7 @@ import (
 // acknowledges the observed generation as manual review.
 type AutomaticLocalFallbackSettlement struct {
 	Changes                   *LocalEditionChanges
+	Failure                   *LocalComparisonFailure
 	GroupID                   uuid.UUID
 	OutageRunID               uuid.UUID
 	ObservedRequestGeneration int64
@@ -31,7 +32,7 @@ type AutomaticLocalFallbackSettlement struct {
 func (settlement AutomaticLocalFallbackSettlement) validate() error {
 	if settlement.GroupID == uuid.Nil || settlement.OutageRunID == uuid.Nil ||
 		settlement.ObservedRequestGeneration < 1 || len(settlement.LayoutTarget) == 0 ||
-		settlement.HeaderDigest == "" {
+		(settlement.HeaderDigest == "" && (settlement.Failure == nil || settlement.Changes == nil || len(settlement.Changes.IDs) == 0)) {
 		return errors.New("automatic Local fallback settlement is incomplete")
 	}
 	if len(settlement.ReleaseIDs) == 0 {
@@ -75,9 +76,15 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 	if err := settlement.validate(); err != nil {
 		return err
 	}
-	miss, err := localCatalogMiss(settlement.GroupID, settlement.Evidence)
-	if err != nil {
-		return err
+	var miss bool
+	if settlement.Failure == nil {
+		var err error
+		miss, err = localCatalogMiss(settlement.GroupID, settlement.Evidence)
+		if err != nil {
+			return err
+		}
+	} else if len(settlement.Evidence) != 0 {
+		return ErrIncomingMatchConflict
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		generation, err := lockAutomaticLocalFallbackEvidence(ctx, tx, "settle automatic Local fallback",
@@ -101,14 +108,27 @@ func (repository *IncomingMatchCandidateRepository) SettleAutomaticLocalFallback
 		if err := requireAutomaticLocalFallbackActiveMembers(activity, matchingCaptureMembers(captures)); err != nil {
 			return fmt.Errorf("settle automatic Local fallback: %w", err)
 		}
-		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, settlement.HeaderDigest, settlement.ReleaseIDs, settlement.LayoutDigest); err != nil {
+		if settlement.HeaderDigest != "" {
+			if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, settlement.HeaderDigest, settlement.ReleaseIDs, settlement.LayoutDigest); err != nil {
+				return err
+			}
+		} else if err := CheckCatalogEnabled(ctx, tx, "local"); err != nil {
 			return err
 		}
 		if err := generation.consumeOutageChanges(ctx, tx, settlement.GroupID, settlement.Changes); err != nil {
 			return err
 		}
-		if miss {
+		if failure := settlement.Failure; failure != nil {
+			if settlement.Changes != nil {
+				failure.remember(settlement.Changes)
+			}
+			if err := failure.validate(ctx, tx, settlement.GroupID); err != nil {
+				return err
+			}
+		}
+		if miss || settlement.Failure != nil {
 			result := LocalCatalogResult{
+				Failure:     settlement.Failure,
 				OutageRunID: &settlement.OutageRunID, Evidence: settlement.Evidence,
 				LayoutTarget: settlement.LayoutTarget, HeaderDigest: settlement.HeaderDigest,
 				ReleaseIDs: settlement.ReleaseIDs, LayoutDigest: settlement.LayoutDigest,

@@ -62,6 +62,7 @@ func requestPublishedLocalChanges(ctx context.Context, tx bun.Tx, id uuid.UUID) 
 		FROM (SELECT ?::uuid AS release_id) c CROSS JOIN LATERAL (`+publishedLocalTargetsSQL+`) target
 		ORDER BY target.release_id
 		ON CONFLICT (release_id,code) DO UPDATE SET
+		edition_score_outcomes=catalog_search_schedule.edition_score_outcomes-'wait:changes',
 		pending_local_editions=catalog_search_schedule.pending_local_editions || excluded.pending_local_editions`,
 		id.String(), uuid.NewString(), id)
 	return err
@@ -152,7 +153,8 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 	if args.Code != "local" || !args.LocalChanges || args.EditionEvent != uuid.Nil {
 		return ErrIncomingMatchConflict
 	}
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	return runEditionTx(ctx, repository.db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+		attempt.now = now
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -163,6 +165,7 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 		if err != nil {
 			return err
 		}
+		attempt.pending = batch.Pending
 		ids := batch.IDs
 		if len(ids) != 0 && batch.Incumbent != uuid.Nil {
 			ids = append(slices.Clone(ids), batch.Incumbent)
@@ -189,7 +192,7 @@ func (repository *ProviderCacheRepository) ReviewPublishedLocalChanges(ctx conte
 					album.CurrentKey = row.ProviderKey
 				}
 			}
-			result, err = score(ctx, args.Code, album)
+			result, err = attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, score)
 			if err != nil {
 				return err
 			}

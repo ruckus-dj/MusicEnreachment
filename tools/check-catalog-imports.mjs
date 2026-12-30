@@ -1,9 +1,12 @@
 import { execFileSync } from "node:child_process";
+import { goCacheDir } from "./run-go-tests.mjs";
+
+const env = { ...process.env, GOCACHE: goCacheDir() };
 
 // Production graph only. External integration tests also assemble repositories.
 const graph = execFileSync("go", [
-  "list", "-f", '{{.Module.Path}}/internal/|{{.ImportPath}}|{{join .Imports " "}}|{{join .Deps " "}}', "./internal/...",
-], { cwd: "backend", encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+  "list", "-f", '{{.Module.Path}}/internal/|{{.ImportPath}}|{{join .Imports " "}}|{{join .Deps " "}}|{{.Dir}}|{{join .GoFiles " "}} {{join .CgoFiles " "}}', "./internal/...", "./cmd/...",
+], { cwd: "backend", env, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
 
 const providers = ["providers/local", "providers/musicbrainz"];
 const catalogs = ["catalog/local", "catalog/musicbrainz"];
@@ -16,8 +19,13 @@ const required = new Map([
   ...providers.map(name => [name, ["domain"]]),
 ]);
 
+const files = [];
 for (const line of graph.trim().split(/\r?\n/)) {
-  const [root, path, imports, dependencies] = line.split("|");
+  const [root, path, imports, dependencies, dir, sources] = line.split("|");
+  const pkg = path.slice(root.length - "internal/".length);
+  for (const file of sources.split(" ").filter(Boolean)) {
+    files.push({ pkg, path: dir + "/" + file });
+  }
   const name = path.slice(root.length);
   const direct = new Set(imports.split(" "));
   for (const target of required.get(name) ?? []) {
@@ -72,3 +80,10 @@ for (const line of graph.trim().split(/\r?\n/)) {
   }
 }
 if (required.size) throw new Error(`Missing packages: ${[...required.keys()].join(", ")}`);
+
+execFileSync("go", ["run", "../tools/check-catalog-entrypoints.go"], {
+  cwd: "backend",
+  env,
+  input: JSON.stringify(files),
+  stdio: ["pipe", "inherit", "inherit"],
+});

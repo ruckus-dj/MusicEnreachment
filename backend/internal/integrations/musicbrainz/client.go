@@ -86,14 +86,6 @@ type Checker interface {
 	CheckConnectivity(context.Context, string, string) CheckResult
 }
 
-func NewClient() *Client {
-	return NewClientWithGate(NewPublicRateGate())
-}
-
-func NewClientWithGate(gate *PublicRateGate) *Client {
-	return NewClientWithHTTPClient(NewGovernedHTTPClient(gate))
-}
-
 // NewClientWithHTTPClient lets the application share the same governed
 // transport with the MusicBrainz catalogue client.
 func NewClientWithHTTPClient(httpClient *http.Client) *Client {
@@ -101,8 +93,8 @@ func NewClientWithHTTPClient(httpClient *http.Client) *Client {
 		httpClient = &http.Client{}
 	}
 	client := *httpClient
-	if _, native := client.Transport.(*http.Transport); client.Transport == nil || native {
-		client.Transport = &governedTransport{base: client.Transport}
+	if _, governed := client.Transport.(*governedTransport); !governed {
+		client.Transport = &governedTransport{base: client.Transport, servers: &serverCooldowns{}}
 	}
 	client.Timeout = RequestTimeout
 	previousRedirect := client.CheckRedirect
@@ -170,6 +162,9 @@ func (c *Client) CheckConnectivityWithBasicAuth(ctx context.Context, mode, baseU
 	}
 	resp, err := probeClient.Do(req)
 	if err != nil {
+		if errors.Is(err, errCooldownWrite) {
+			return CheckResult{Error: errCooldownWrite.Error()}
+		}
 		if ctx.Err() != nil {
 			return CheckResult{Success: false, Error: "request timeout"}
 		}

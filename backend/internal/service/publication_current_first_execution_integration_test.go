@@ -568,12 +568,16 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		if _, err := fixture.db.ExecContext(fixture.ctx, `UPDATE river_job SET attempted_at=? WHERE id=?`, stamp.AttemptedAt, stamp.JobID); err != nil {
 			t.Fatal(err)
 		}
+		wantReason := "inputs_changed"
+		if revoked {
+			wantReason = "reason_unknown"
+		}
 		for i := 0; i < 2; i++ {
 			ctx, outcome := deliverydiagnostic.WithOutcome(deliverydiagnostic.WithExecutionStamp(fixture.ctx, stamp))
 			if err := executor.ExecutePublicationPreparationDelivery(ctx, fixture.operationID, stamp.JobID, stamp.Attempt); err != nil {
 				t.Fatalf("return superseded worker to dispatcher: %v", err)
 			}
-			if facts, ok := outcome(); i == 0 && (!ok || facts.Reason != "inputs_changed" || !deliverydiagnostic.FailureWasPersisted(ctx)) ||
+			if facts, ok := outcome(); i == 0 && (!ok || facts.Reason != wantReason || !deliverydiagnostic.FailureWasPersisted(ctx)) ||
 				i == 1 && ok {
 				t.Fatalf("delivery %d reported %+v (present %t, persisted %t)", i, facts, ok, deliverydiagnostic.FailureWasPersisted(ctx))
 			}
@@ -610,8 +614,8 @@ func testCurrentFirstAlbumHandback(t *testing.T, manual, revoked bool) {
 		if err := fixture.db.NewRaw(`SELECT EXISTS (
 			SELECT 1 FROM operation_delivery_diagnostic WHERE operation_id=? AND operation_attempt=?
 				AND river_job_id=? AND river_attempt=? AND river_attempted_at=? AND business_failed AND terminal_failure
-				AND facts->>'delivery_reason'='inputs_changed'
-		)`, old.ID, old.Attempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(fixture.ctx, &saved); err != nil || !saved {
+				AND facts->>'delivery_reason'=?
+		)`, old.ID, old.Attempt, stamp.JobID, stamp.Attempt, stamp.AttemptedAt, wantReason).Scan(fixture.ctx, &saved); err != nil || !saved {
 			t.Fatalf("returned publication diagnostic saved = %t, %v", saved, err)
 		}
 		var superseded bool

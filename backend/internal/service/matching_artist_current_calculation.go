@@ -25,6 +25,10 @@ func CalculateCurrentArtistResult(ctx context.Context, input persistence.Current
 
 // CalculateArtistDeliveryResult uses the same ranking for normal and recovery searches.
 func CalculateArtistDeliveryResult(ctx context.Context, input persistence.CurrentArtistCalculationInput, recoveryVersion int) (persistence.CurrentArtistCalculationResult, error) {
+	return calculateArtist(ctx, input, recoveryVersion, nil)
+}
+
+func calculateArtist(ctx context.Context, input persistence.CurrentArtistCalculationInput, recoveryVersion int, reserve func(string) error) (persistence.CurrentArtistCalculationResult, error) {
 	var result persistence.CurrentArtistCalculationResult
 	if recoveryVersion != 0 && recoveryVersion != policy.RecoveryPlanVersion {
 		return result, fmt.Errorf("unsupported recovery version")
@@ -38,6 +42,15 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 	candidates, err := (mbcatalog.Catalog{Artist: &accepted}).Candidates(ctx, membersForCatalog, domain.CacheOnly)
 	if err != nil {
 		return result, err
+	}
+	key, err := automaticScoreKey(captures, candidates, input.PairThreshold)
+	if err != nil {
+		return result, err
+	}
+	if reserve != nil && key != "" && len(candidates.Layouts) > 0 {
+		if err := reserve(key); err != nil {
+			return result, err
+		}
 	}
 	layout, err := CalculateMatchingLayoutStage(ctx, captures, candidates, nil, input.PairThreshold)
 	if err != nil {
@@ -70,7 +83,8 @@ func CalculateArtistDeliveryResult(ctx context.Context, input persistence.Curren
 		}
 	}
 	evidence, err := json.Marshal(map[string]any{
-		"schema_version": 1, "group_decision": core.Decision, "decision_reason": core.Reason,
+		"automatic_score_key": key,
+		"schema_version":      1, "group_decision": core.Decision, "decision_reason": core.Reason,
 		"selected_release_key": layout.Decision.ReleaseID, "evaluation_decision": decision,
 		"review_proposal": makeMatchingReviewProposal(MatchingEvaluationSnapshot{
 			Grouping: IncomingGroupingSnapshot{Files: view.Files}, Provider: projection,

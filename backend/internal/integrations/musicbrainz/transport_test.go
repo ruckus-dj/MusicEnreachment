@@ -287,7 +287,160 @@ func TestCanceledQueuedDispatchReleasesPermitWithoutHTTP(t *testing.T) {
 	}
 }
 
+type cooldownStoreFixture struct {
+	deadlines   map[[32]byte]time.Time
+	failWrite   bool
+	expireFirst bool
+	writes      int
+}
+
+func (s *cooldownStoreFixture) MusicBrainzServerCooldown(_ context.Context, key [32]byte) (time.Time, error) {
+	return s.deadlines[key], nil
+}
+
+func (s *cooldownStoreFixture) ExtendMusicBrainzServerCooldown(ctx context.Context, key [32]byte, until time.Time) error {
+	s.writes++
+	if s.expireFirst && s.writes == 1 {
+		<-ctx.Done()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.failWrite {
+		return errors.New("write unavailable")
+	}
+	if until.After(s.deadlines[key]) {
+		s.deadlines[key] = until
+	}
+	return nil
+}
+
 func TestObservedRetryAfterCooldownBlocksNextDispatch(t *testing.T) {
+	for _, format := range []string{"seconds", "HTTP-date", "repair synchronous write", "first write timeout", "429"} {
+		t.Run(format, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				start := time.Now()
+				until := start.Add(120 * time.Second)
+				hint := "120"
+				statusCode := 503
+				if format == "429" {
+					statusCode = 429
+				}
+				if format == "HTTP-date" {
+					hint = until.UTC().Format(http.TimeFormat)
+				}
+				store := &cooldownStoreFixture{deadlines: make(map[[32]byte]time.Time), failWrite: format == "repair synchronous write"}
+				store.expireFirst = format == "first write timeout"
+				pool := providerpool.New(1, 0)
+				var calls int
+				newClient := func() *http.Client {
+					client := NewCatalogHTTPClientWithCooldown(NewPublicRateGate(), pool, nil, store)
+					client.Transport.(*governedTransport).base = musicBrainzTestRoundTripper(func(req *http.Request) (*http.Response, error) {
+						calls++
+						if calls == 1 {
+							if req.URL.Query().Get("release") != browseReleaseID {
+								t.Fatal("expected a recording browse")
+							}
+							return &http.Response{StatusCode: statusCode, Header: http.Header{"Retry-After": {hint}}, Body: http.NoBody}, nil
+						}
+						if !strings.HasSuffix(req.URL.Path, "/recording/"+browseTrackA) {
+							t.Fatal("unexpected request during cooldown")
+						}
+						return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}},
+							Body: io.NopCloser(strings.NewReader(`{"id":"` + browseTrackA + `","title":"Track","releases":[]}`))}, nil
+					})
+					return client
+				}
+				client := newClient()
+				p, err := NewProvider(ProviderOptions{BaseURL: "https://Example.test:443/private", HTTPClient: client,
+					BasicAuth: BasicAuth{Username: "test", Password: "secret"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				journal := &browseJournal{saved: make(map[string]DeliveryOutcome), attempts: make(map[string]int)}
+				if _, err := p.LookupRecording(WithBackgroundDelivery(ctx), browseTrackA); !errors.Is(err, errMissingDelivery) || calls != 0 {
+					t.Fatalf("unguarded background request: %v", err)
+				}
+				journal.blockUntil = until
+				late := WithDelivery(WithRecordingProbe(ctx), journal, DeliveryOptions{})
+				if _, err := p.LookupRecording(late, browseTrackA); !errors.Is(err, ErrDeliveryDeferred) ||
+					!journal.at.Equal(until) || len(journal.attempts) != 0 || calls != 0 {
+					t.Fatalf("cooldown during reservation: %v", err)
+				}
+				journal.blockUntil = time.Time{}
+				browseCtx := ctx
+				if !store.failWrite && !store.expireFirst {
+					browseCtx = WithDelivery(ctx, journal, DeliveryOptions{})
+				}
+				_, err = p.BrowseRecordingsByRelease(browseCtx, browseReleaseID, []string{browseTrackA, browseTrackB})
+				if _, status, _ := FailureDiagnostic(err); status != statusCode || calls != 1 || DeliveryDeferred(browseCtx) {
+					t.Fatalf("browse calls=%d err=%v", calls, err)
+				}
+				key := serverDigest(mustRequest(t, "https://example.test/other").URL)
+				if key == serverDigest(mustRequest(t, "http://example.test:443/").URL) ||
+					key == serverDigest(mustRequest(t, "https://other.test/").URL) {
+					t.Fatal("distinct origins share a cooldown")
+				}
+				if store.expireFirst && (store.writes != 2 || errors.Is(err, errCooldownWrite) || time.Since(start) != 2500*time.Millisecond) {
+					t.Fatalf("second write after timeout: writes=%d elapsed=%v err=%v", store.writes, time.Since(start), err)
+				}
+				if !store.failWrite && !store.expireFirst && len(journal.saved) != 1 {
+					t.Fatal("missing terminal browse outcome")
+				}
+				for _, out := range journal.saved {
+					if out.ServerSHA256 != key || !out.RetryAfter.Equal(until) {
+						t.Fatal("journal lacks the server deadline")
+					}
+				}
+				if store.failWrite {
+					if !errors.Is(err, errCooldownWrite) || store.writes != 2 {
+						t.Fatalf("unreported persistence failure: %v", err)
+					}
+					store.failWrite = false
+					if _, err := p.LookupRecording(ctx, browseTrackA); err == nil || calls != 1 || store.writes != 3 {
+						t.Fatalf("unconfirmed deadline was not repaired: %v", err)
+					}
+				}
+				if !store.deadlines[key].Equal(until) || len(store.deadlines) != 1 {
+					t.Fatal("server deadline missing")
+				}
+				// Recreate the transport, gates and provider. Only the store survives.
+				client = newClient()
+				p, err = NewProvider(ProviderOptions{BaseURL: "https://example.test/other", HTTPClient: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(119*time.Second - time.Since(start))
+				if _, err := p.LookupRecording(ctx, browseTrackA); !MandatoryArtistSearchRetryAfter(err).Equal(until) {
+					t.Fatalf("direct lookup bypassed cooldown: %v", err)
+				}
+				probe := WithDelivery(WithRecordingProbe(ctx), journal, DeliveryOptions{Scope: "other queue"})
+				if _, err := p.LookupRecording(probe, browseTrackA); !errors.Is(err, ErrDeliveryDeferred) ||
+					journal.pending.Attempt != 0 || !journal.at.Equal(until) {
+					t.Fatalf("probe was not deferred without debit: %v", err)
+				}
+				if NewClientWithHTTPClient(client).CheckConnectivity(ctx, "self-hosted", "https://example.test").Success || calls != 1 {
+					t.Fatal("connectivity bypassed cooldown")
+				}
+				if busy, _, waiting := pool.Usage(); busy != 0 || waiting != 0 || time.Since(start) != 119*time.Second {
+					t.Fatal("cooldown waited or held a permit")
+				}
+				other, err := NewProvider(ProviderOptions{BaseURL: "https://example.test:444", HTTPClient: client})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := other.LookupRecording(ctx, browseTrackA); err != nil || calls != 2 {
+					t.Fatalf("unrelated origin blocked: %v", err)
+				}
+				time.Sleep(time.Second)
+				if _, err := p.LookupRecording(ctx, browseTrackA); err != nil || calls != 3 || time.Since(start) != 120*time.Second {
+					t.Fatalf("independent direct request at expiry: calls=%d err=%v", calls, err)
+				}
+			})
+		})
+	}
+
 	gate := NewPublicRateGateWithWaiter(rate.NewLimiter(1000, 1), time.Now)
 	var calls atomic.Int32
 	transport := &governedTransport{

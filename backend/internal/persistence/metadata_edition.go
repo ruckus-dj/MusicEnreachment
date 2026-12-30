@@ -32,7 +32,8 @@ func (repository *SetupManagerRepository) SetCatalogPolicy(ctx context.Context, 
 
 func setCatalogPolicy(ctx context.Context, db bun.IDB, policy CatalogPolicy) error {
 	_, err := db.ExecContext(ctx, `INSERT INTO catalog_policy(code,priority,enabled) VALUES (?,?,?)
-		ON CONFLICT (code) DO UPDATE SET priority=excluded.priority, enabled=excluded.enabled`, policy.Code, policy.Priority, policy.Enabled)
+		ON CONFLICT (code) DO UPDATE SET priority=excluded.priority, enabled=excluded.enabled
+		RETURNING pg_notify(?, '')`, policy.Code, policy.Priority, policy.Enabled, IncomingMatchingWakeChannel)
 	if err != nil {
 		return fmt.Errorf("set catalog policy: %w", err)
 	}

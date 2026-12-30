@@ -345,9 +345,18 @@ export function presentOperationRow(
   ) => void,
 ): OperationsListRow {
   const copy = operationsScreenCopy[locale];
-  const retrySchedule = operationRetrySchedule(row, locale);
+  const waitingForLocal =
+    row.kind === "matching_apply_v1" &&
+    row.state === "running" &&
+    row.stage === "waiting_local" &&
+    row.displayState === "waiting_dependency";
+  const retrySchedule = waitingForLocal
+    ? undefined
+    : operationRetrySchedule(row, locale);
   const displayState = operationPresentationState(row);
-  const state = operationDisplayLabel(displayState, locale);
+  const state = waitingForLocal
+    ? copy.waitingForLocalCheck
+    : operationDisplayLabel(displayState, locale);
   const failed = row.state === "failed";
   const succeeded = row.state === "succeeded" || displayState === "succeeded";
   const showFailure =
@@ -373,8 +382,9 @@ export function presentOperationRow(
     child?.label ??
     (delivery && mandatoryArtistSearchTimeout(row, locale)) ??
     (delivery?.settingsLabel ? delivery.label : undefined);
-  const stage =
-    showDeliveryStage && !specificSummary
+  const stage = waitingForLocal
+    ? copy.localEditionCheck
+    : showDeliveryStage && !specificSummary
       ? delivery?.label
       : operationDisplayDetail(row, displayState, locale);
   const safeFailureText =

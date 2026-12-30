@@ -88,6 +88,9 @@ func promoteIncomingGroupMatchingManual(ctx context.Context, tx bun.Tx, groupID 
 		return 0, fmt.Errorf("promote incoming group matching authority: %w", err)
 	}
 	if changed {
+		if err := notifyIncomingMatchingOnCommit(ctx, tx); err != nil {
+			return 0, err
+		}
 		if err := notifyIncomingGroups(ctx, tx, false, false, groupID); err != nil {
 			return 0, err
 		}

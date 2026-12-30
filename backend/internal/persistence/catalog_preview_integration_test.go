@@ -148,15 +148,35 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	row := layout.Releases[0]
 	member := domain.MediaVariantID{9}
-	receipt := catalogApplyReceipt{Code: "musicbrainz", OperationID: uuid.New(), ProviderReleaseID: mb, LocalReleaseID: f.release,
+	receipt := catalogApplyReceipt{Generation: 1, Digest: "preview", Code: "musicbrainz", OperationID: uuid.New(), ProviderReleaseID: mb, LocalReleaseID: f.release,
 		Positions: map[domain.MediaVariantID]catalogPosition{member: {f.position, uuid.New()}}}
 	group := uuid.New()
+	write(`INSERT INTO incoming_group(id,revision) VALUES (?,?)`, group, group.String())
+	write(`INSERT INTO incoming_matching_generation(group_id,requested_generation,catalog_apply_receipt) VALUES (?,1,?::jsonb)`,
+		group, string(mustJSON(receipt)))
+	protectedSecondary := func(run func(context.Context, bun.Tx) error) error {
+		return runEditionTx(ctx, tx, nil, func(nested bun.Tx, attempt *editionAttempt) error {
+			input, err := attempt.beginSecondary(ctx, nested, group, "local")
+			if err != nil {
+				return err
+			}
+			return run(input, nested)
+		})
+	}
 	result := LocalCatalogResult{ReleaseIDs: []uuid.UUID{local}, Evidence: mustJSON(map[string]any{"evaluation_decision": map[string]any{
 		"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
 		"selected_release": map[string]any{"provider_release_id": local, "provider_release_key": row.ProviderKey},
 		"assignments":      []FrozenMatchingAssignment{{FileMemberID: member, ProviderTrackID: row.Tracks[0].ID, Medium: 1, Position: 1}},
 	}})}
+	link := func(score PublishedChangeScorer) error {
+		return protectedSecondary(func(input context.Context, nested bun.Tx) error {
+			return receipt.linkLocal(input, nested, group, result, score)
+		})
+	}
 	score := func(_ context.Context, code string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := album.AdmitEdition("accepted Local"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		if code != "local" || album.Generations[f.position] != base.guard.CandidateGeneration || album.Snapshot.Releases[0].ID != local {
 			t.Fatal("late result did not score the CURRENT album and accepted edition")
 		}
@@ -165,7 +185,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		}}, nil
 	}
 	// A CURRENT miss must still reach the receipt guard for an unpublished
-	// member. This synthetic group has no generation authorizing the write.
+	// member. The stored receipt does not authorize the fabricated position.
 	decision, err := decodePersistedMatchingDecision(result.Evidence)
 	if err != nil {
 		t.Fatal(err)
@@ -174,13 +194,26 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	secondary.snapshot.Releases = layout.Releases
 	unpublished := receipt
 	unpublished.Positions = map[domain.MediaVariantID]catalogPosition{member: {uuid.New(), uuid.New()}}
-	for _, target := range []uuid.UUID{uuid.Nil, local} {
-		miss := func(context.Context, string, PublishedAlbum) (PublishedSearchResult, error) {
+	if err := secondary.bind(ctx, tx, unpublished, score); !errors.Is(err, ErrSecondaryCatalogBusy) {
+		t.Fatalf("unguarded secondary: %v", err)
+	}
+	misses := 0
+	for _, target := range []uuid.UUID{uuid.Nil, uuid.Nil, local} {
+		miss := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+			if err := album.AdmitEdition(target.String()); err != nil {
+				return PublishedSearchResult{}, err
+			}
+			misses++
 			return PublishedSearchResult{Target: target}, nil
 		}
-		if err := secondary.bind(ctx, tx, unpublished, miss); !errors.Is(err, ErrIncomingMatchConflict) {
+		if err := protectedSecondary(func(input context.Context, nested bun.Tx) error {
+			return secondary.bind(input, nested, unpublished, miss)
+		}); !errors.Is(err, ErrIncomingMatchConflict) {
 			t.Fatalf("CURRENT miss bypassed unpublished receipt validation: %v", err)
 		}
+	}
+	if misses != 2 {
+		t.Fatalf("publisher rollback repeated a negative trial: %d", misses)
 	}
 	// A shared track conflicts after release insertion. The savepoint
 	// must leave neither a binding nor a publication request behind.
@@ -194,7 +227,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	unchanged := state(tx)
-	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+	if err := link(score); err != nil {
 		t.Fatal(err)
 	}
 	var linked bool
@@ -207,7 +240,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		if fill {
 			write(`DELETE FROM provider_local_track WHERE binding_release_id=?`, local)
 		}
-		if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+		if err := link(score); err != nil {
 			t.Fatal(err)
 		}
 		source, err := readMetadataSource(ctx, tx, f.release)
@@ -239,6 +272,9 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		changes.DeliveryID, reviewAt.Add(time.Minute), f.release)
 	cache := ProviderCacheRepository{db: tx}
 	replace := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := album.AdmitEdition("replace Local"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		if album.CurrentKey != row.ProviderKey || len(album.Snapshot.Releases) != 2 {
 			return PublishedSearchResult{}, errors.New("Local review did not compare the incumbent and new edition")
 		}
@@ -269,7 +305,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	}
 	// Both late delivery and replay still name the displaced edition.
 	for range 2 {
-		if err := receipt.linkLocal(ctx, tx, group, result, noScore); err != nil {
+		if err := link(noScore); err != nil {
 			t.Fatal(err)
 		}
 		assertReplacement()
@@ -306,7 +342,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 			t.Fatalf("Local pair already present before delivery with MusicBrainz pin %v", position)
 		}
 		for attempt := range 2 {
-			if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+			if err := link(score); err != nil {
 				t.Fatal(err)
 			}
 			after, linkedPair := bindings()
@@ -321,7 +357,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		write(`ROLLBACK TO SAVEPOINT pinned_musicbrainz`)
 		write(`RELEASE SAVEPOINT pinned_musicbrainz`)
 	}
-	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil {
+	if err := link(score); err != nil {
 		t.Fatal(err)
 	}
 	var promoted bool
@@ -333,7 +369,7 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 		t.Fatalf("late Local promotion = %v, %v", promoted, err)
 	}
 	afterPromotion := state(tx)
-	if err := receipt.linkLocal(ctx, tx, group, result, score); err != nil || state(tx) != afterPromotion {
+	if err := link(score); err != nil || state(tx) != afterPromotion {
 		t.Fatalf("replay after Local promotion changed publication or job state: %v", err)
 	}
 	if err := tx.Rollback(); err != nil {

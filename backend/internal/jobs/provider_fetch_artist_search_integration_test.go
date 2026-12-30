@@ -68,7 +68,11 @@ func TestMandatoryArtistSearchRetriesPostgreSQL(t *testing.T) {
 			ctx := t.Context()
 			db, registry, client := sharedDB, sharedRegistry, sharedClient
 			public := tt.publicCool || tt.changeBeforeReserve || tt.competingCharge
-			if public || tt.replay || tt.deferFailures > 0 || tt.reservationFailures > 0 || (len(tt.statuses) == 0 && !tt.changeTarget) {
+			// A self-hosted 429 persists Retry-After for the entire origin.
+			// Its deadline must not defer parallel scenarios on the shared server.
+			serverCooldown := len(tt.statuses) > 0 && tt.statuses[0] == http.StatusTooManyRequests
+			if serverCooldown || public || tt.replay || tt.deferFailures > 0 || tt.reservationFailures > 0 ||
+				(len(tt.statuses) == 0 && !tt.changeTarget) {
 				db, registry, client = newProviderRetryStore(t, public)
 			}
 			repository := persistence.NewSetupManagerRepository(db)
@@ -479,11 +483,12 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		}
 		var next int64
 		var reason string
-		if err := db.NewRaw(`SELECT d.job_id,d.reason FROM provider_musicbrainz_delivery d
+		var attempts int
+		if err := db.NewRaw(`SELECT d.job_id,d.reason,d.attempts FROM provider_musicbrainz_delivery d
 			JOIN river_job j ON (j.metadata->>'mb_successor')::bigint=d.job_id
-			WHERE j.id=? AND d.state='pending' AND d.status=0`, job.ID).Scan(ctx, &next, &reason); err != nil ||
-			next == job.ID || reason != wantReason {
-			t.Fatalf("successor=%d reason=%q want %q err=%v", next, reason, wantReason, err)
+			WHERE j.id=? AND d.state='pending' AND d.status=0`, job.ID).Scan(ctx, &next, &reason, &attempts); err != nil ||
+			next == job.ID || reason != wantReason || attempts != requests() {
+			t.Fatalf("successor=%d reason=%q want %q attempts=%d HTTP=%d err=%v", next, reason, wantReason, attempts, requests(), err)
 		}
 		if err := worker.Work(ctx, job); err != nil {
 			t.Fatalf("lost ACK on superseded job: %v", err)
@@ -566,7 +571,8 @@ func verifyMandatoryArtistSearchRetries(t *testing.T, ctx context.Context, db *b
 		}
 		if i == len(statuses)-1 {
 			if err != nil {
-				t.Fatalf("terminal delivery returned %v", err)
+				attempts, retryAt := readBudget()
+				t.Fatalf("terminal delivery returned %v: HTTP=%d want %d attempts=%d retryAt=%v", err, requests(), i+1, attempts, retryAt)
 			}
 			outcome := "failed"
 			if status == http.StatusOK {

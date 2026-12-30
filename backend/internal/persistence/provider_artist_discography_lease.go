@@ -27,8 +27,9 @@ type ArtistDiscographySnapshot struct {
 }
 
 type ArtistDiscographyClaim struct {
-	Key   ArtistDiscographyKey
-	Token uuid.UUID
+	Key       ArtistDiscographyKey
+	Token     uuid.UUID
+	journaled bool
 }
 
 var ErrArtistDiscographyBusy = errors.New("artist discography: lease busy")
@@ -178,7 +179,7 @@ func (repository *ProviderCacheRepository) ClaimArtistDiscography(ctx context.Co
 			return checkDiscographyLeaseWrite(result, err, "release unused artist discography lease", ErrArtistDiscographyClaimStale)
 		}
 		snapshot = nil
-		claim = &ArtistDiscographyClaim{Key: key, Token: token}
+		claim = &ArtistDiscographyClaim{Key: key, Token: token, journaled: owner.delivery != nil}
 		return nil
 	})
 	if err != nil {
@@ -285,7 +286,7 @@ func (repository *ProviderCacheRepository) ReleaseArtistDiscographyClaim(ctx con
 		if err != nil {
 			return fmt.Errorf("release artist discography claim: %w", err)
 		}
-		if kind == "inline" {
+		if kind == "inline" && !claim.journaled {
 			return deleteInlineDiscographyCheckpoint(ctx, tx, claim.Key, ownerID)
 		}
 		return nil
@@ -294,7 +295,9 @@ func (repository *ProviderCacheRepository) ReleaseArtistDiscographyClaim(ctx con
 
 func deleteInlineDiscographyCheckpoint(ctx context.Context, tx bun.Tx, key ArtistDiscographyKey, ownerID uuid.UUID) error {
 	_, err := tx.NewRaw(`DELETE FROM artist_discography_checkpoint
-		WHERE owner_kind='inline' AND owner_id=? AND provider_source_id=? AND configuration_identity=? AND artist_mbid=?`,
+		WHERE owner_kind='inline' AND owner_id=? AND provider_source_id=? AND configuration_identity=? AND artist_mbid=?
+		AND NOT EXISTS (SELECT FROM provider_musicbrainz_delivery d
+			WHERE d.authority->>'Discography'=artist_discography_checkpoint.owner_id::text)`,
 		ownerID, key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID).Exec(ctx)
 	if err != nil {
 		return fmt.Errorf("discard inline artist discography checkpoint: %w", err)

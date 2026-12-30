@@ -6,7 +6,6 @@ import (
 	"maps"
 	"net/http"
 	"path"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,7 +16,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-func TestPlanRecordingRequestsUniqueSavings(t *testing.T) {
+func TestPlanRecordingRequests(t *testing.T) {
 	incomplete := planRelease("partial", "a", "b", "c", "d", "e", "f", "g", "h")
 	incomplete.Complete = false
 	releases := []catalogdb.MatchingRelease{
@@ -32,26 +31,41 @@ func TestPlanRecordingRequestsUniqueSavings(t *testing.T) {
 		{releaseMBID: "Z", positions: []string{"d", "c", "b", "a"}, targets: []string{"a", "b", "c", "d"}},
 		{releaseMBID: "A", positions: []string{"f", "a", "fresh", "e", "f"}, targets: []string{"e", "f"}},
 	}
-	for range 2 {
-		browse, direct := planRecordingRequests(releases, needed)
-		if !reflect.DeepEqual(browse, want) || !slices.Equal(direct, []string{"g", "h"}) {
-			t.Fatalf("browse = %+v, direct = %v", browse, direct)
-		}
-		slices.Reverse(releases)
-		slices.Reverse(needed)
-	}
-}
-
-func TestPlanRecordingRequestsPageBoundary(t *testing.T) {
+	reversedReleases, reversedNeeded := slices.Clone(releases), slices.Clone(needed)
+	slices.Reverse(reversedReleases)
+	slices.Reverse(reversedNeeded)
 	positions := append([]string{"b", "a"}, slices.Repeat([]string{"fresh"}, 99)...)
-	needed := []string{"a", "b"}
-	browse, direct := planRecordingRequests([]catalogdb.MatchingRelease{planRelease("R", positions[:100]...)}, needed)
-	if len(browse) != 1 || !slices.Equal(browse[0].targets, needed) || len(direct) != 0 {
-		t.Fatalf("100 positions: browse = %+v, direct = %v", browse, direct)
-	}
-	browse, direct = planRecordingRequests([]catalogdb.MatchingRelease{planRelease("R", positions...)}, needed)
-	if len(browse) != 0 || !slices.Equal(direct, needed) {
-		t.Fatalf("101 positions: browse = %+v, direct = %v", browse, direct)
+	for _, test := range []struct {
+		name       string
+		releases   []catalogdb.MatchingRelease
+		needed     []string
+		wantBrowse []recordingBrowse
+		wantDirect []string
+	}{
+		{"UniqueSavings", releases, needed, want, []string{"g", "h"}},
+		{"UniqueSavings/reversed", reversedReleases, reversedNeeded, want, []string{"g", "h"}},
+		{
+			name:       "PageBoundary/100",
+			releases:   []catalogdb.MatchingRelease{planRelease("R", positions[:100]...)},
+			needed:     []string{"a", "b"},
+			wantBrowse: []recordingBrowse{{releaseMBID: "R", positions: positions[:100], targets: []string{"a", "b"}}},
+		},
+		{
+			name:       "PageBoundary/101",
+			releases:   []catalogdb.MatchingRelease{planRelease("R", positions...)},
+			needed:     []string{"a", "b"},
+			wantDirect: []string{"a", "b"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			browse, direct := planRecordingRequests(test.releases, test.needed)
+			browseMatches := slices.EqualFunc(browse, test.wantBrowse, func(a, b recordingBrowse) bool {
+				return a.releaseMBID == b.releaseMBID && slices.Equal(a.positions, b.positions) && slices.Equal(a.targets, b.targets)
+			})
+			if !browseMatches || !slices.Equal(direct, test.wantDirect) {
+				t.Fatalf("browse = %+v, direct = %v", browse, direct)
+			}
+		})
 	}
 }
 

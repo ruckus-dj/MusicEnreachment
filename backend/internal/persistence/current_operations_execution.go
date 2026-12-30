@@ -132,6 +132,12 @@ var currentOperationPersistedEvidence = deliveryDiagnosticEvidenceSQL(
 	"diagnostic.river_attempted_at", "diagnostic.river_attempted_at",
 )
 
+// Use the recovery predicate in both read models. A stage label alone does
+// not prove that a Local result can resume this operation.
+const currentApplyWaitingLocal = `op.kind='matching_apply_v1' AND op.river_job_id IS NULL AND EXISTS (
+	SELECT FROM (` + parkedApplySQL + `) parked WHERE parked.id=op.id
+)`
+
 // currentOperationExecution projects dispatch facts, not workflow state. A
 // matching wake can be registered before it becomes the run's current claimed
 // job; only the fenced claim is execution. A track installation likewise must
@@ -170,6 +176,7 @@ var currentOperationExecution = `
 			WHEN matching_delivery.executing THEN 'running'
 			WHEN matching_delivery.retry_at IS NOT NULL THEN 'waiting_retry'
 			WHEN matching_delivery.state IS NOT NULL THEN 'queued'
+			WHEN ` + currentApplyWaitingLocal + ` THEN 'waiting_dependency'
 			WHEN delivery_run.state='waiting_provider' AND EXISTS (
 				SELECT 1 FROM matching_provider_dependency dependency
 				WHERE dependency.parent_run_id=delivery_run.id AND dependency.terminal_outcome IS NULL

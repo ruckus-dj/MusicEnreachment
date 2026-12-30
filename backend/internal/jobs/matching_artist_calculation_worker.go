@@ -12,6 +12,8 @@ import (
 )
 
 type currentArtistCalculationRepository interface {
+	service.AutomaticScoreStore
+	ReevaluateMatching(context.Context, uuid.UUID, int64, int, persistence.MatchingApplyKey, persistence.MatchingReevaluation) error
 	ClaimCurrentArtistCalculationDelivery(context.Context, uuid.UUID, int64, int) (*persistence.CurrentArtistCalculationDelivery, error)
 	ReadCurrentArtistCalculationStart(context.Context, uuid.UUID, uuid.UUID, []string) (persistence.CurrentArtistCalculationStart, error)
 	PublishCurrentArtistCalculationForDelivery(context.Context, uuid.UUID, int, int64, persistence.MatchingDeliveryClaim, persistence.CurrentArtistCalculationStart, persistence.CurrentArtistCalculationResult) (bool, error)
@@ -35,6 +37,9 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 		return errors.New("current artist calculation worker is not configured")
 	}
 	runID := job.Args.OperationID
+	if job.Args.Recheck {
+		return worker.repository.ReevaluateMatching(ctx, runID, job.ID, job.Attempt, service.MatchingApplyKey, service.ReevaluateCurrentMatching)
+	}
 	delivery, err := worker.repository.ClaimCurrentArtistCalculationDelivery(ctx, runID, job.ID, job.Attempt)
 	if err != nil || delivery == nil {
 		return err
@@ -43,17 +48,23 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 	if err != nil {
 		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, false)
 	}
-	result, err := service.CalculateArtistDeliveryResult(ctx, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
+	result, err := service.ScoreAutomaticArtist(ctx, worker.repository, job.ID, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
 	if err != nil {
 		return fmt.Errorf("score current artist calculation: %w", err)
 	}
 	changed, err := worker.repository.PublishCurrentArtistCalculationForDelivery(ctx, runID, delivery.Attempt, job.ID, delivery.Claim, start, result)
 	if err != nil {
+		if errors.Is(err, persistence.ErrCurrentArtistCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			if clearErr := worker.repository.ReleaseAutomaticScore(ctx, start.GroupID, job.ID); clearErr != nil {
+				return errors.Join(err, clearErr)
+			}
+		}
 		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, true)
 	}
-	if changed {
-		worker.operations.Notify(runID)
+	if !changed {
+		return worker.repository.ReleaseAutomaticScore(ctx, start.GroupID, job.ID)
 	}
+	worker.operations.Notify(runID)
 	return nil
 }
 

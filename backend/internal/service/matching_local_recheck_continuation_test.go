@@ -410,6 +410,13 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		next.Captures[0].MetadataObservedAt = &next.Next
 		broken.Layouts[0].FetchOrder++
 		broken.Layouts[0].Tracks[0].Authority++
+		// A fresh Recording length cannot reopen a failure while the
+		// release supplies the track length. Rebuild the graph as on resume.
+		broken.Layouts[0].Tracks[0].RecordingLengthMS = new(int64(220000))
+		broken, err = broken.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		next.HasFailedComparisons = true
 		witness, err := matchingLocalRecheckWitness(next)
 		if err != nil {
@@ -428,6 +435,55 @@ func TestLocalArtistlessCanonicalWitness(t *testing.T) {
 		if err := restarted.dispatch(t.Context(), &next); err != nil || cache.resumes != 1 ||
 			probe.comparisons != 1 || probe.postponed || probe.applied != nil || probe.retained {
 			t.Fatalf("replayed failed comparison: %+v, %v", probe, err)
+		}
+		key := func(in MatchingLayoutRecheckInput) string {
+			t.Helper()
+			in.MusicBrainz, err = in.MusicBrainz.Prepare(mbcatalog.Catalog{}, uuid.Nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			value, err := localComparisonKey(in)
+			if err != nil || value == "" {
+				t.Fatalf("missing comparison key: %v", err)
+			}
+			return value
+		}
+		variant := input
+		variant.MusicBrainz = broken
+		variant.CurrentLocal.ID = uuid.New()
+		variant.CurrentLocalAssignments = slices.Clone(input.CurrentLocalAssignments)
+		slices.Reverse(variant.CurrentLocalAssignments)
+		position := &variant.MusicBrainz.Layouts[0].Tracks[0]
+		signal := MatchingAcoustIDKey{FileID: domain.MediaVariantID{99}, RecordingID: position.RecordingProviderKey}
+		variant.MusicBrainzAcoustIDScores = map[MatchingAcoustIDKey]float64{signal: 1}
+		if key(variant) != probe.failedKey {
+			t.Fatal("Local eligibility or unrelated acoustics reopened scoring")
+		}
+		signal.FileID = first
+		variant.MusicBrainzAcoustIDScores[signal] = 0
+		if key(variant) == probe.failedKey {
+			t.Fatal("measured zero treated as missing acoustic evidence")
+		}
+		variant.MusicBrainzAcoustIDScores = nil
+		position.ReleaseLengthMS, position.TrackLengthMS = nil, new(int64(200000))
+		if key(variant) != probe.failedKey {
+			t.Fatal("equivalent track length reopened scoring")
+		}
+		position.TrackLengthMS = nil
+		recordingKey := key(variant)
+		position.RecordingLengthMS = new(int64(200000))
+		if recordingKey == probe.failedKey || key(variant) != probe.failedKey {
+			t.Fatal("recording fallback must key on the effective length")
+		}
+		position.RecordingLengthMS = nil
+		if key(variant) == probe.failedKey {
+			t.Fatal("lost duration did not change the comparison")
+		}
+		position.ReleaseLengthMS = new(int64(0))
+		zero := key(variant)
+		position.RecordingLengthMS = new(int64(200000))
+		if zero == probe.failedKey || key(variant) != zero {
+			t.Fatal("explicit zero must not fall back to the recording")
 		}
 		if err := NewMatchingLocalRecheckService(probe, nil).settle(t.Context(), &next, fallback); err != nil ||
 			probe.comparisons != 2 || probe.applied == nil {

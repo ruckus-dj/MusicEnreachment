@@ -64,6 +64,9 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 	scored := 0
 	var scoredLength *int64
 	score := func(_ context.Context, catalog string, album PublishedAlbum) (PublishedSearchResult, error) {
+		if err := album.AdmitEdition("eligible pair"); err != nil {
+			return PublishedSearchResult{}, err
+		}
 		scored++
 		if catalog != code || len(album.Snapshot.Releases) != 1 || album.Snapshot.Releases[0].ID != result.Target {
 			t.Fatalf("unexpected %s pair candidate: %+v", catalog, album.Snapshot.Releases)
@@ -115,6 +118,105 @@ func checkPublishedEditionPairs(t *testing.T, f pendingGraphFixture, source *Aut
 			t.Helper()
 			editLocal()
 			return schedule(true)
+		}
+		// Independent dimensions: the last completed miss and all failed
+		// inputs. Replacing the delivery changes neither trial identity.
+		trials := 0
+		var candidate PublishedAlbum
+		miss := func(args PublishedSearchArgs, digest string, interrupt bool) error {
+			scoring, cancel := context.WithCancel(ctx)
+			defer cancel()
+			return NewProviderCacheRepository(db).ReviewPublishedEditionPairs(scoring, args, now,
+				func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+					if err := album.AdmitEdition(digest); err != nil {
+						return PublishedSearchResult{}, err
+					}
+					trials++
+					candidate = album
+					candidate.AdmitEdition = nil
+					if interrupt {
+						cancel()
+					}
+					return PublishedSearchResult{}, nil
+				})
+		}
+		pending := request()
+		if err := miss(pending, "miss A", true); !errors.Is(err, context.Canceled) || trials != 1 {
+			t.Fatalf("cancel after miss: %d, %v", trials, err)
+		}
+		var reserved bool
+		if err := db.NewRaw(`SELECT edition_event=? AND edition_reserved AND delivery_id=?
+			FROM catalog_search_schedule WHERE release_id=? AND code='local'`,
+			pending.EditionEvent, pending.DeliveryID, f.release).Scan(ctx, &reserved); err != nil || !reserved {
+			t.Fatalf("canceled miss consumed delivery: %v, %v", reserved, err)
+		}
+		failed := 0
+		for i := range 2 {
+			args := request()
+			err := NewProviderCacheRepository(db).ReviewPublishedEditionPairs(ctx, args, now, func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+				if err := album.AdmitEdition("failed pair"); err != nil {
+					return PublishedSearchResult{}, err
+				}
+				failed++
+				return PublishedSearchResult{}, context.DeadlineExceeded
+			})
+			if !errors.Is(err, ErrEditionScoreBlocked) || failed != 1 {
+				t.Fatalf("failed pair calls=%d: %v", failed, err)
+			}
+			var intact bool
+			if err := db.NewRaw(`SELECT edition_event=? AND NOT edition_reserved AND delivery_id IS NULL AND retry_after IS NULL
+				FROM catalog_search_schedule WHERE release_id=? AND code='local'`, args.EditionEvent, f.release).Scan(ctx, &intact); err != nil || !intact {
+				t.Fatalf("failed event was acknowledged or retained delivery: %v, %v", intact, err)
+			}
+			if err := review(args); !errors.Is(err, ErrIncomingMatchConflict) {
+				t.Fatalf("duplicate failed delivery: %v", err)
+			}
+			schedule(false)
+			if i == 0 {
+				if err := miss(request(), "miss A", false); err != nil || trials != 1 {
+					t.Fatalf("failure evicted miss A: %d, %v", trials, err)
+				}
+				// Reject the ACK after scoring. Persist only the new miss.
+				next := request()
+				exec(`ALTER TABLE catalog_search_schedule ADD CONSTRAINT reject_miss_ack
+					CHECK (code <> 'local' OR release_id <> ? OR edition_event IS NOT NULL)`, f.release)
+				if err := miss(next, "miss B", false); err == nil || !strings.Contains(err.Error(), "reject_miss_ack") || trials != 2 {
+					t.Fatalf("miss B ACK: %d, %v", trials, err)
+				}
+				exec(`ALTER TABLE catalog_search_schedule DROP CONSTRAINT reject_miss_ack`)
+				if err := miss(next, "miss B", false); err != nil || trials != 2 {
+					t.Fatalf("failed application lost miss B: %d, %v", trials, err)
+				}
+			}
+		}
+		if err := miss(request(), "miss A", false); err != nil || trials != 3 {
+			t.Fatalf("only the latest miss should survive: %d, %v", trials, err)
+		}
+		// Once the first transaction releases the schedule before CURRENT,
+		// another delivery can finish. Recovery must not replace its score.
+		older := request()
+		err := runEditionTx(ctx, db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
+			_, err := attempt.score(ctx, tx, older, MusicBrainzEditionDelta{}, candidate,
+				func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {
+					return PublishedSearchResult{}, album.AdmitEdition("superseded miss")
+				})
+			if err != nil {
+				return err
+			}
+			if err := miss(request(), "newer miss", false); err != nil {
+				return err
+			}
+			// Restore the original digest under a new version (ABA).
+			if err := miss(request(), "miss A", false); err != nil {
+				return err
+			}
+			return ErrIncomingMatchConflict
+		})
+		if !errors.Is(err, ErrEditionOutcomeWrite) || !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("stale miss overwrote a newer result: %v", err)
+		}
+		if err := miss(request(), "miss A", false); err != nil || trials != 5 {
+			t.Fatalf("newer miss lost to stale recovery: %d, %v", trials, err)
 		}
 		checkProtectedPublishedPairs(t, f, track, request, review, publication)
 		// An edit with full coverage must retire the reservation even if the pair is later freed.

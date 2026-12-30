@@ -119,6 +119,9 @@ func enqueueLibraryReleaseArtworkTx(ctx context.Context, tx bun.Tx, client River
 
 func insertLibraryArtistPhotoJobTx(ctx context.Context, tx bun.Tx, client RiverInserter, args LibraryArtistPhotoArgs) error {
 	opts := LibraryArtistPhotoInsertOpts()
+	if joined, err := joinMediaDemand(ctx, tx, args, opts.Priority); err != nil || joined {
+		return err
+	}
 	result, err := client.InsertTx(ctx, tx.Tx, args, opts)
 	if err != nil {
 		return err

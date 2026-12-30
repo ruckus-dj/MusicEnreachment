@@ -17,22 +17,29 @@ import (
 )
 
 type musicBrainzOwner struct {
-	scope     string
-	id        uuid.UUID
-	attempt   int
-	epoch     int64
-	mandatory bool
-	revision  int64
-	root      int64
+	replayOnly bool
+	scope      string
+	id         uuid.UUID
+	attempt    int
+	epoch      int64
+	mandatory  bool
+	revision   int64
+	root       int64
 }
 
 // Every observation, reservation and settlement locks the same execution.
 // The stable key excludes the changing River ID and execution epoch. A new
 // application attempt, input, configuration or acquisition phase is distinct.
-func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx) error {
+func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx, admission bool) error {
 	j := d.job
 	if j == nil || j.AttemptedAt == nil || j.Queue != MusicBrainzFetchQueue || j.Kind != d.args.Kind() {
 		return ErrMusicBrainzDeliveryJournal
+	}
+	published, isPublished := d.args.(*PublishedSearchArgs)
+	if isPublished {
+		if err := lockPublishedDelivery(ctx, tx, *published, j.ID, admission); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock_shared(hashtext(?))", "musicbrainz-config"); err != nil {
 		return err
@@ -45,10 +52,11 @@ func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx) error {
 	var prior, digest string
 	var moved bool
 	err := tx.NewRaw(`SELECT COALESCE((metadata->>'mb_root')::bigint,id),COALESCE(metadata->>'mb_scope',''),
-		jsonb_exists(metadata,'mb_successor'),encode(sha256(convert_to(args::text,'UTF8')),'hex')
+		jsonb_exists(metadata,'mb_successor'),encode(sha256(convert_to(args::text,'UTF8')),'hex'),
+		COALESCE((metadata->>'mb_replay_only')::boolean,false)
 		FROM river_job WHERE id=? AND queue=? AND kind=? AND args=?::jsonb AND state='running'
 		AND attempt=? AND attempted_at=? AND NOT jsonb_exists(metadata,'cancel_attempted_at') FOR UPDATE`,
-		j.ID, j.Queue, j.Kind, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &owner.root, &prior, &moved, &digest)
+		j.ID, j.Queue, j.Kind, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &owner.root, &prior, &moved, &digest, &owner.replayOnly)
 	if errors.Is(err, sql.ErrNoRows) || moved {
 		return musicbrainz.ErrDeliveryDeferred
 	}
@@ -57,6 +65,13 @@ func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx) error {
 	}
 	key := strconv.FormatInt(owner.root, 10)
 	switch a := d.args.(type) {
+	case *PublishedSearchArgs:
+		owner.id = a.DeliveryID
+		input, _ := ctx.Value(publishedInputsKey{}).(publishedInputs)
+		key = input.digest
+		if key == "" {
+			return ErrMusicBrainzDeliveryJournal
+		}
 	case *MusicBrainzCatalogEntityArgs:
 		err = lockMusicBrainzSource(ctx, tx, a.SourceID, identity, a.ConfigurationIdentity)
 	case *MusicBrainzArtistCardArgs:
@@ -123,7 +138,26 @@ func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx) error {
 	if err != nil {
 		return err
 	}
-	owner.scope = fmt.Sprintf("%x", sha256.Sum256([]byte(j.Kind+"\x00"+digest+"\x00"+identity+"\x00"+key)))
+	owner.scope = musicBrainzScope(j.Kind, digest, identity, key)
+	if isPublished && prior != "" && prior != owner.scope {
+		return ErrIncomingMatchConflict
+	}
+	if isPublished && admission {
+		// After a lost ACK, replay of the failed fingerprint is valid. A
+		// different request (e.g. after cache changes) cannot spend the same
+		// physical reservation once the provider has settled a refusal.
+		input, _ := ctx.Value(publishedInputsKey{}).(publishedInputs)
+		var failed []string
+		if err := tx.NewRaw(`SELECT CASE WHEN reason='not_found' AND status=404 THEN fingerprint ELSE '' END
+			FROM provider_musicbrainz_delivery WHERE obligation=? AND state='failed'`, owner.scope).Scan(ctx, &failed); err != nil {
+			return err
+		}
+		for _, fingerprint := range failed {
+			if !input.releaseMisses[fingerprint] {
+				return ErrIncomingMatchConflict
+			}
+		}
+	}
 	if prior != "" && prior != owner.scope || d.owner.scope != "" && d.owner != owner {
 		return ErrMusicBrainzDeliveryJournal
 	}
@@ -134,6 +168,10 @@ func (d *musicBrainzDelivery) lock(ctx context.Context, tx bun.Tx) error {
 	}
 	d.owner = owner
 	return nil
+}
+
+func musicBrainzScope(kind, digest, identity, key string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+digest+"\x00"+identity+"\x00"+key)))
 }
 
 func lockMusicBrainzSource(ctx context.Context, tx bun.Tx, id uuid.UUID, identity, expected string) error {
@@ -171,7 +209,7 @@ func AdmitMusicBrainzDelivery(ctx context.Context, db *bun.DB, job *rivertype.Jo
 		return nil
 	}
 	// The application can explicitly reuse a River ID for a newer attempt.
-	result, err := db.ExecContext(ctx, `UPDATE river_job j SET metadata=j.metadata-'mb_scope'-'mb_root'-'mb_application_attempt'-'mb_terminal'
+	result, err := db.ExecContext(ctx, `UPDATE river_job j SET metadata=j.metadata-'mb_scope'-'mb_root'-'mb_application_attempt'-'mb_terminal'-'mb_replay_only'
 		FROM operation op WHERE j.id=? AND j.state='running' AND j.attempt=? AND j.attempted_at=?
 		AND op.river_job_id=j.id AND op.id::text=j.args->>'operation_id' AND op.state IN ('queued','running')
 		AND op.attempt>(j.metadata->>'mb_application_attempt')::integer`, job.ID, job.Attempt, job.AttemptedAt)
@@ -194,5 +232,12 @@ const CompactMusicBrainzDeliverySQL = `WITH closed AS (
 	UPDATE river_job j SET metadata=jsonb_set(j.metadata,'{mb_terminal}',to_jsonb(j.state::text))
 	WHERE j.id=$1 AND j.attempt=$2 AND j.attempted_at=$3 AND j.state IN ('completed','cancelled','discarded')
 	AND jsonb_exists(j.metadata,'mb_scope') AND NOT jsonb_exists(j.metadata,'mb_successor')
+	AND NOT EXISTS (SELECT FROM operation op WHERE op.id::text=j.args->>'operation_id'
+		AND op.kind IN ('provider_artist_lookup','provider_release_lookup')
+		AND (op.river_job_id<>j.id OR op.state IN ('queued','running')))
 	RETURNING j.metadata->>'mb_scope' AS obligation
-) DELETE FROM provider_musicbrainz_delivery d USING closed WHERE d.obligation=closed.obligation`
+), cleared AS (
+	DELETE FROM provider_musicbrainz_delivery d USING closed WHERE d.obligation=closed.obligation
+	RETURNING d.authority->>'Discography' AS checkpoint
+) DELETE FROM artist_discography_checkpoint c USING cleared
+	WHERE c.owner_kind='inline' AND c.owner_id=cleared.checkpoint::uuid`

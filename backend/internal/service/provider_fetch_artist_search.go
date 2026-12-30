@@ -173,5 +173,5 @@ func (service *ProviderFetchService) pauseMusicBrainzDelivery(ctx context.Contex
 		return mandatoryArtistSearchJournalError(err)
 	}
 	provideractivity.MarkDeferredRetry(ctx, retryAt)
-	return providerRetryError{cause: river.JobSnooze(time.Second), code: "inputs_changed", safe: "MusicBrainz is disabled. The request will resume when enabled."}
+	return providerRetryError{cause: river.JobSnooze(time.Second), code: "provider_unavailable", safe: "MusicBrainz is disabled. The request will resume when enabled."}
 }

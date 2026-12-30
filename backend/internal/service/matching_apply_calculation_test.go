@@ -23,9 +23,30 @@ func TestMatchingApplyRecoverySelectsStableIDWithoutRunHistory(t *testing.T) {
 	}
 	addDirectRecordings(&input.Projection)
 	header := persistence.IncomingMatchEvaluationHeader{ResultKind: persistence.MatchingArtistCurrentResultKind, CurrentArtistInput: &input.Witness}
+	// Stage provenance does not authorize another attempt at the same layout.
+	fallback := persistence.IncomingMatchEvaluationHeader{ResultKind: persistence.MatchingFallbackCurrentResultKind,
+		CurrentFallbackInput: &persistence.CurrentFallbackInputV1{ScoredStages: []persistence.CurrentFallbackScoredStageV1{
+			{StageIndex: 2, RankedReleaseIDs: []string{"b"}}, {StageIndex: 3, RankedReleaseIDs: []string{"a"}},
+		}},
+	}
+	key, err := MatchingApplyKey(t.Context(), input, header)
+	if err != nil || key == "" {
+		t.Fatal("missing Artist projection", err)
+	}
+	same, err := MatchingApplyKey(t.Context(), input, fallback)
+	if err != nil || same != key {
+		t.Fatalf("the same graph acquired two score keys: %v", err)
+	}
+	loser := &input.Projection.Releases[1].Tracks[0]
+	prior := loser.ID
+	loser.ID = uuid.New()
+	if different, err := MatchingApplyKey(t.Context(), input, fallback); err != nil || different == key {
+		t.Fatalf("changed losing position binding escaped the projection: %v", err)
+	}
+	loser.ID = prior
 	for _, recovery := range []bool{false, true} {
 		header.CurrentArtistInput.Recovery = recovery
-		raw, err := RecalculateMatchingApply(t.Context(), input, header)
+		raw, err := ReevaluateCurrentMatching(t.Context(), input, header)
 		if err != nil {
 			t.Fatal(err)
 		}

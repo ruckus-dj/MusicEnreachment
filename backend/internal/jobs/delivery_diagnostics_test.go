@@ -131,6 +131,20 @@ func TestDeliveryDiagnosticsTracksTransportWithoutOperation(t *testing.T) {
 	t.Parallel()
 	started := time.Now().UTC()
 	job := &rivertype.JobRow{ID: 73, Attempt: 2, AttemptedAt: &started, ScheduledAt: started}
+	for _, queue := range []string{"matching-local", "provider-musicbrainz"} {
+		job.Queue = queue
+		var logs bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&logs, nil))
+		if err := diagnoseDelivery(logger, nil)(t.Context(), job, func(context.Context) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		logDeliverySettlement(t.Context(), logger, &river.Event{Kind: river.EventKindJobCompleted, Job: job})
+		ref := (deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt, AttemptedAt: started}).Reference()
+		if strings.Count(logs.String(), ref) != 2 || !strings.Contains(logs.String(), "\"queue_wait_ms\":") ||
+			!strings.Contains(logs.String(), "\"duration_ms\":") || !strings.Contains(logs.String(), "delivery_settlement") {
+			t.Fatalf("successful %s timing: %s", queue, logs.String())
+		}
+	}
 	delivery := provideractivity.JobDelivery(job.ID, job.Attempt, started)
 	var endWait func(error)
 	if err := diagnoseDelivery(slog.Default(), nil)(t.Context(), job, func(ctx context.Context) error {

@@ -74,6 +74,17 @@ func (d *musicBrainzDelivery) handoff(ctx context.Context, tx bun.Tx, at time.Ti
 	if err := d.transfer(ctx, tx, next, at); err != nil {
 		return 0, err
 	}
+	// A continuation may start before the old worker's deferred cleanup.
+	// Release just its lease, retaining the already accepted page prefix.
+	if t := deliveryTickets(ctx); t != nil && t.claim != nil {
+		key := t.claim.Key
+		if err := writeCurrentMatchingRow(ctx, tx, "release discography delivery lease",
+			`DELETE FROM provider_artist_discography_lease WHERE provider_source_id=?
+			AND configuration_identity=? AND artist_mbid=? AND token=?`,
+			key.ProviderSourceID, key.ConfigurationIdentity, key.ArtistMBID, t.claim.Token); err != nil {
+			return 0, err
+		}
+	}
 	if scope != nil {
 		if err := scope.confirmDelivery(ctx, tx); err != nil {
 			return 0, err
@@ -85,6 +96,15 @@ func (d *musicBrainzDelivery) handoff(ctx context.Context, tx bun.Tx, at time.Ti
 func (d *musicBrainzDelivery) transfer(ctx context.Context, tx bun.Tx, next int64, at time.Time) error {
 	old, o := d.job.ID, d.owner
 	switch a := d.args.(type) {
+	case *PublishedSearchArgs:
+		// The schedule owns the logical delivery UUID. Its physical successor
+		// is linked on the locked predecessor in this transaction.
+		return writeCurrentMatchingRow(ctx, tx, "transfer published search",
+			`UPDATE catalog_search_schedule SET mb_river_job_id=n.id,retry_after=GREATEST(retry_after,n.scheduled_at+interval '15 minutes')
+			FROM river_job n
+			WHERE release_id=? AND code='musicbrainz' AND delivery_id=? AND source_id=?
+			AND configuration_identity=? AND retry_after>clock_timestamp() AND NOT edition_reserved AND mb_river_job_id=? AND n.id=?`,
+			a.ReleaseID, o.id, a.SourceID, a.ConfigurationIdentity, old, next)
 	case *FallbackArtistCatalogArgs:
 		return writeCurrentMatchingAuthorityRow(ctx, tx, artistSearchRunChildMutation, "move fallback artist job",
 			`UPDATE matching_acquisition_phase SET input=jsonb_set(input,'{artist_job_id}',to_jsonb(?::bigint))

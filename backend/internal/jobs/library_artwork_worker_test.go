@@ -224,6 +224,12 @@ func TestLibraryEditionArtworkWorkerUsesDeliveryPhasesWithoutHidingFrontFailure(
 		len(artwork.front)+len(artwork.gallery)+len(artwork.defaults) != 0 {
 		t.Fatalf("wrong provider phases: %+v", artwork)
 	}
+	for _, stop := range []error{persistence.ErrMediaHandoff, persistence.ErrMediaStorage} {
+		artwork.err = stop
+		if err := worker.Work(t.Context(), job); !errors.Is(err, stop) || len(artwork.deliveryGallery) != 1 || len(artwork.defaults) != 0 {
+			t.Fatalf("media checkpoint advanced business phases: %v", err)
+		}
+	}
 }
 
 type editionArtworkTurnFixture struct {

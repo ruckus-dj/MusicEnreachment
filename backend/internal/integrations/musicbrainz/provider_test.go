@@ -750,7 +750,7 @@ func TestProviderAppendsAPISegmentToWebsitePathPrefix(t *testing.T) {
 
 func TestGovernedHTTPClientHasSharedRateGate(t *testing.T) {
 	gate := musicbrainz.NewPublicRateGate()
-	first := musicbrainz.NewClientWithGate(gate)
+	first := musicbrainz.NewClientWithHTTPClient(musicbrainz.NewGovernedHTTPClient(gate))
 	second, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{PublicGate: gate})
 	if err != nil {
 		t.Fatal(err)

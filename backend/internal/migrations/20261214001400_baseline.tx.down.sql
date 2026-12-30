@@ -48,6 +48,7 @@ DECLARE
         'provider', 'provider_artist', 'provider_artist_card_delivery',
         'provider_artist_discography', 'provider_artist_discography_lease', 'provider_local_artist',
         'provider_local_recording', 'provider_local_release', 'provider_local_track',
+        'provider_musicbrainz_server_cooldown',
         'provider_recording_ttl_browse', 'provider_musicbrainz_delivery', 'provider_musicbrainz_enrichment', 'provider_musicbrainz_ttl_cooldown', 'provider_recording',
         'provider_release', 'provider_release_artist_credit', 'provider_release_group_list', 'provider_release_track',
         'provider_response_cache', 'provider_source', 'provider_source_entity',

@@ -14,36 +14,45 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// Preserve the actual kind, including the TTL alias, and its River uniqueness
-// policy. Other queues (especially AcoustID's provider_fetch_v1) are untouched.
-func WithMusicBrainzDelivery(ctx context.Context, db *bun.DB, client persistence.RiverInserter, job *rivertype.JobRow) (context.Context, error) {
-	if job.Queue != persistence.MusicBrainzFetchQueue {
-		return ctx, nil
-	}
-	var args river.JobArgs
-	switch job.Kind {
+// Both insertion and execution require a registered decoder. Preserve the
+// actual kind (including TTL aliases) and its InsertOpts across handoffs.
+func musicBrainzDeliveryArgs(kind string) river.JobArgs {
+	switch kind {
 	case (service.ProviderFetchOperationArgs{}).Kind():
-		args = &service.ProviderFetchOperationArgs{}
+		return &service.ProviderFetchOperationArgs{}
 	case persistence.MusicBrainzTTLBackgroundJobKind:
-		args = &service.MusicBrainzTTLBackgroundArgs{}
+		return &service.MusicBrainzTTLBackgroundArgs{}
 	case (service.MatchingEvaluationOperationArgs{}).Kind():
-		args = &service.MatchingEvaluationOperationArgs{}
+		return &service.MatchingEvaluationOperationArgs{}
 	case (persistence.FallbackArtistCatalogArgs{}).Kind():
-		args = &persistence.FallbackArtistCatalogArgs{}
+		return &persistence.FallbackArtistCatalogArgs{}
 	case persistence.MatchingLocalRecheckFetchJobKind:
-		args = &persistence.MatchingLocalRecheckFetchArgs{}
+		return &persistence.MatchingLocalRecheckFetchArgs{}
 	case (persistence.GenreCatalogRefreshArgs{}).Kind():
-		args = &persistence.GenreCatalogRefreshArgs{}
+		return &persistence.GenreCatalogRefreshArgs{}
 	case (persistence.MusicBrainzGroupArgs{}).Kind():
-		args = &persistence.MusicBrainzGroupArgs{}
+		return &persistence.MusicBrainzGroupArgs{}
 	case (persistence.MusicBrainzArtistCardArgs{}).Kind():
-		args = &persistence.MusicBrainzArtistCardArgs{}
+		return &persistence.MusicBrainzArtistCardArgs{}
 	case (persistence.MusicBrainzCatalogEntityArgs{}).Kind():
-		args = &persistence.MusicBrainzCatalogEntityArgs{}
+		return &persistence.MusicBrainzCatalogEntityArgs{}
+	case (persistence.PublishedSearchArgs{}).Kind():
+		return &persistence.PublishedSearchArgs{}
 	default:
-		return ctx, nil
+		return nil
 	}
-	if job.AttemptedAt == nil || job.ID < 1 || job.Attempt < 1 || json.Unmarshal(job.EncodedArgs, args) != nil {
+}
+
+func WithMusicBrainzDelivery(ctx context.Context, db *bun.DB, client persistence.RiverInserter, job *rivertype.JobRow) (context.Context, error) {
+	ctx = musicbrainz.WithBackgroundDelivery(ctx)
+	if job.Queue != persistence.MusicBrainzFetchQueue {
+		return persistence.WithMediaDelivery(ctx, db, client, job)
+	}
+	args := musicBrainzDeliveryArgs(job.Kind)
+	if args == nil || job.AttemptedAt == nil || job.ID < 1 || job.Attempt < 1 || json.Unmarshal(job.EncodedArgs, args) != nil {
+		return ctx, persistence.ErrMusicBrainzDeliveryJournal
+	}
+	if published, ok := args.(*persistence.PublishedSearchArgs); ok && published.Code != "musicbrainz" {
 		return ctx, persistence.ErrMusicBrainzDeliveryJournal
 	}
 	if err := persistence.AdmitMusicBrainzDelivery(ctx, db, job); err != nil {
@@ -51,22 +60,34 @@ func WithMusicBrainzDelivery(ctx context.Context, db *bun.DB, client persistence
 	}
 	stamp := deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt}
 	ctx = deliverydiagnostic.WithExecutionStamp(ctx, stamp)
-	executor := persistence.NewMusicBrainzDelivery(db, client, job, args)
-	return musicbrainz.WithDelivery(ctx, executor, musicbrainz.DeliveryOptions{Scope: job.Kind}), nil
+	return persistence.MusicBrainzDeliveryContext(ctx, db, client, job, args), nil
 }
 
 func musicBrainzDeliveryMiddleware(db *bun.DB, client func() persistence.RiverInserter) river.WorkerMiddlewareFunc {
 	return func(ctx context.Context, job *rivertype.JobRow, work func(context.Context) error) error {
 		ctx, err := WithMusicBrainzDelivery(ctx, db, client(), job)
-		if errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
+		if errors.Is(err, musicbrainz.ErrDeliveryDeferred) || errors.Is(err, persistence.ErrMediaHandoff) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
 		err = work(ctx)
-		if musicbrainz.DeliveryDeferred(ctx) {
+		if musicbrainz.DeliveryDeferred(ctx) || persistence.MediaTransferred(ctx) {
 			return nil
+		}
+		if err == nil {
+			err = persistence.FinishMediaDelivery(ctx)
+			if err == nil {
+				return nil
+			}
+		}
+		var snooze *river.JobSnoozeError
+		var cancelled *river.JobCancelError
+		if !errors.As(err, &snooze) && !errors.As(err, &cancelled) {
+			if saveErr := persistence.FailMediaDelivery(ctx); saveErr != nil {
+				return errors.Join(err, persistence.ErrMediaStorage, saveErr)
+			}
 		}
 		return err
 	}

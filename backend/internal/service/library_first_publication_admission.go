@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -352,7 +353,18 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 			changed := func(reason, message string) error {
 				cause := fmt.Errorf("%s: %w", message, inputChanged)
 				if currentAlbum {
-					return automaticAlbumInputChange{cause: cause, reason: reason}
+					field := strings.TrimSuffix(reason, "_changed")
+					switch reason {
+					case "path_witness_changed":
+						field = "rendered_path"
+					case "tags_changed":
+						field = "desired_tags"
+					case "frozen_inputs_changed":
+						field = "publication_inputs"
+					}
+					return automaticAlbumInputChange{
+						cause: deliverydiagnostic.InputChange(ctx, cause, field, true, true, true), reason: reason,
+					}
 				}
 				return cause
 			}
@@ -492,6 +504,9 @@ func (service *LibraryPublications) admitFirstWithReceipt(ctx context.Context, r
 				(currentAlbum && transactionSettings.OutputDirectory != runtimeSettings.OutputDirectory) {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
+				}
+				if currentAlbum && err != nil {
+					return nil, automaticAlbumInputChange{cause: fmt.Errorf("first publication namespace changed: %w", inputChanged), reason: "output_root_changed"}
 				}
 				return nil, changed("output_root_changed", "first publication namespace changed")
 			}

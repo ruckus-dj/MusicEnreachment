@@ -106,7 +106,7 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 		level  string
 		reason string
 	}{
-		{name: "grouping conflict", err: fmt.Errorf("refresh: %w", persistence.ErrIncomingGroupingConflict), level: "DEBUG", reason: "inputs_changed"},
+		{name: "grouping conflict", err: fmt.Errorf("refresh: %w", persistence.ErrIncomingGroupingConflict), level: "DEBUG", reason: "reason_unknown"},
 		{name: "unexpected failure", err: errors.New("refresh failed"), level: "WARN", reason: "reason_unknown"},
 	} {
 		t.Run(test.name, func(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/applemusic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
 type releaseArtworkURLReader interface {
@@ -41,6 +42,9 @@ func (service *ProviderArtwork) ensureAppleMusicFront(ctx context.Context, mbid 
 	lookupCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	relations, err := service.releaseURLs.LookupReleaseURLRelations(lookupCtx, mbid)
+	if errors.Is(err, persistence.ErrMediaHandoff) || errors.Is(err, persistence.ErrMediaStorage) || errors.Is(err, persistence.ErrCoverFrontStale) {
+		return false, nil, err
+	}
 	if err != nil {
 		return false, fmt.Errorf("check exact edition Apple Music link: %w", err), nil
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/acoustid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 )
@@ -54,6 +55,16 @@ func TestSetupCanOnlyCompleteWithRequiredSettings(t *testing.T) {
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", upstream.URL); err != nil {
 		t.Fatal(err)
 	}
+	for _, checker := range []musicbrainz.Checker{nil, (*musicbrainz.Client)(nil)} {
+		unconfigured := NewSetup(store, registry, platform, installations, checker)
+		if err := unconfigured.CheckMusicBrainz(ctx); err == nil || err.Error() != "MusicBrainz connectivity checker is unavailable" {
+			t.Fatalf("missing checker: %v", err)
+		}
+		if store.data[settings.MusicBrainzVerifiedAtKey] != "" {
+			t.Fatal("verified without a checker")
+		}
+	}
+	setup = NewSetup(store, registry, platform, installations, musicbrainz.NewClientWithHTTPClient(upstream.Client()))
 	if err := registry.MarkMusicBrainzVerified(ctx); err != nil {
 		t.Fatal(err)
 	}

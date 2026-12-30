@@ -251,8 +251,13 @@ func (repository *SourceInventoryRepository) DeleteSourceScanCandidatesForRootDe
 		if err != nil {
 			return err
 		}
-		if operation.State != "running" || operation.TargetSourceRootID == nil || *operation.TargetSourceRootID != rootID || root.ConfiguredPath != configuredPath {
-			return fmt.Errorf("delete root-fenced source scan candidates: delivery target changed: %w", ErrSourceAnalysisStale)
+		owned := operation.State == "running" && operation.TargetSourceRootID != nil && *operation.TargetSourceRootID == rootID
+		if !owned || root.ConfiguredPath != configuredPath {
+			cause := ErrSourceAnalysisStale
+			if owned {
+				cause = changedSourcePath(ctx, "configured_path", configuredPath, root.ConfiguredPath)
+			}
+			return fmt.Errorf("delete root-fenced source scan candidates: delivery target changed: %w", cause)
 		}
 		if _, err := tx.NewDelete().Model((*SourceScanCandidate)(nil)).Where("operation_id = ?", operationID).Exec(ctx); err != nil {
 			return fmt.Errorf("delete root-fenced source scan candidates: %w", err)

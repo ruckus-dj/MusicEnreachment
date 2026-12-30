@@ -34,6 +34,9 @@ type AutomaticAlbumFirstCoverArgs struct {
 func (AutomaticAlbumFirstCoverArgs) Kind() string { return "automatic_album_first_cover_v1" }
 
 type automaticFirstCoverDemand struct {
+	MediaStage string    `bun:"media_stage"`
+	MediaOp    uuid.UUID `bun:"mb_operation_id"`
+	MediaTry   int       `bun:"mb_attempt"`
 	EditionID  uuid.UUID `bun:"edition_id"`
 	PositionID uuid.UUID `bun:"position_id"`
 	JobID      int64     `bun:"job_id"`
@@ -67,14 +70,15 @@ func (repository *SetupManagerRepository) EnqueueAutomaticAlbumFirstCover(ctx co
 			return ErrPublicationAlbumDeliveryStale
 		}
 		if len(scope) != len(request.Scope) || row.ReleaseID != request.ReleaseID || row.OutputEpoch != request.OutputEpoch {
-			return automaticAlbumDispatchConflict("cover_demand_grant_changed", ErrPublicationAdmissionInputsChanged)
+			return automaticAlbumDispatchConflict("cover_demand_grant_changed", albumGrantChange(ctx, row, request, len(scope)))
 		}
 		if len(scope) == 0 {
 			return automaticAlbumDispatchConflict("cover_demand_grant_changed", ErrPublicationAdmissionConflict)
 		}
 		for i, position := range scope {
 			if !reflect.DeepEqual(position.PublicationAutoAlbumPosition, request.Scope[i]) {
-				return automaticAlbumDispatchConflict("cover_demand_scope_changed", ErrPublicationAdmissionInputsChanged)
+				return automaticAlbumDispatchConflict("cover_demand_scope_changed",
+					deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "album_scope", true, true, true))
 			}
 		}
 		grant = row
@@ -180,7 +184,8 @@ func planAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automati
 		return plan, err
 	}
 	if current.Library.ActiveEpoch != row.OutputEpoch {
-		return plan, automaticAlbumDispatchConflict("cover_demand_epoch_changed", ErrPublicationAdmissionInputsChanged)
+		return plan, automaticAlbumDispatchConflict("cover_demand_epoch_changed",
+			deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "output_epoch", true, true, true))
 	}
 	if current.ArtworkEditionMBID != editionID {
 		return plan, automaticAlbumDispatchConflict("cover_demand_edition_changed", ErrPublicationAlbumEditionChanged)
@@ -222,16 +227,24 @@ func replaceAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *autom
 		return checkAutomaticAlbumDispatchWrite(result, err, "register automatic first cover demand")
 	}
 	result, err := tx.NewRaw(`UPDATE publication_automatic_album_cover_demand demand
-		SET position_id=d.position_id,edition_id=?,job_id=NULLIF(?,0),exhausted=?,fallback=?
+		SET position_id=d.position_id,edition_id=?,job_id=NULLIF(?,0),exhausted=?,fallback=?,
+			mb_operation_id=NULL,mb_attempt=NULL,mb_checkpoint=NULL
 		FROM (VALUES (?::uuid,?::uuid,?::uuid)) d(apply_operation_id,album_delivery,position_id)
 		JOIN publication_automatic_album album USING (apply_operation_id,album_delivery)
 		WHERE demand.apply_operation_id=d.apply_operation_id AND demand.album_delivery=d.album_delivery
 			AND album.release_id=? AND album.output_epoch=? AND demand.position_id=? AND demand.edition_id=?
 			AND demand.job_id IS NOT DISTINCT FROM NULLIF(?,0) AND demand.exhausted=? AND demand.fallback=?
+			AND COALESCE(demand.mb_checkpoint->>'stage','')=?
 			AND `+automaticAlbumDispatchPositionAvailableSQL, next.EditionID, next.JobID, next.Exhausted, next.Fallback,
 		row.ApplyOperationID, row.Delivery, next.PositionID, row.ReleaseID, row.OutputEpoch, old.PositionID, old.EditionID,
-		old.JobID, old.Exhausted, old.Fallback).Exec(ctx)
-	return checkAutomaticAlbumDispatchWrite(result, err, "replace automatic first cover demand")
+		old.JobID, old.Exhausted, old.Fallback, old.MediaStage).Exec(ctx)
+	if err := checkAutomaticAlbumDispatchWrite(result, err, "replace automatic first cover demand"); err != nil {
+		return err
+	}
+	if old.MediaStage != "" {
+		return CleanupMediaLookupTx(ctx, tx, old.MediaOp, old.MediaTry)
+	}
+	return nil
 }
 
 func nextAutomaticFirstCoverDelivery(state string, demand *automaticFirstCoverDemand) (fallback, exhausted bool) {
@@ -252,6 +265,9 @@ func automaticFirstCoverDeliveryActive(state string) bool {
 }
 
 func automaticFirstCoverDeliveryState(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow, demand *automaticFirstCoverDemand) (string, error) {
+	if demand.MediaStage == "waiting" || demand.MediaStage == "ready" {
+		return "waiting_for_lookup", nil
+	}
 	var state string
 	err := tx.NewRaw(`SELECT state FROM river_job WHERE id=? AND kind=? AND queue IN `+automaticFirstCoverQueuesSQL+`
 		AND args->>'apply_operation_id'=? AND args->>'delivery'=? AND args->>'release_id'=? AND args->>'edition_id'=?
@@ -259,6 +275,9 @@ func automaticFirstCoverDeliveryState(ctx context.Context, tx bun.Tx, row *autom
 		demand.JobID, (AutomaticAlbumFirstCoverArgs{}).Kind(),
 		row.ApplyOperationID.String(), row.Delivery.String(), row.ReleaseID.String(), demand.EditionID.String(), demand.PositionID.String(), demand.Fallback).Scan(ctx, &state)
 	if errors.Is(err, sql.ErrNoRows) {
+		if demand.MediaStage == "resume" {
+			return "awaiting_recovery", nil
+		}
 		err = nil
 	}
 	return state, err
@@ -300,6 +319,11 @@ func (repository *SetupManagerRepository) RecoverAutomaticFirstCoverDeliveries(c
 			demand := row.FirstCoverDemand
 			if demand == nil || demand.JobID <= 0 || demand.Exhausted || jobID != 0 && demand.JobID != jobID {
 				return nil
+			}
+			if demand.MediaStage != "" {
+				if handled, err := albumMedia.wake(ctx, tx, client, demand.JobID); err != nil || handled {
+					return err
+				}
 			}
 			state, err := automaticFirstCoverDeliveryState(ctx, tx, row, demand)
 			if err != nil || automaticFirstCoverDeliveryActive(state) {
@@ -369,16 +393,22 @@ func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx con
 	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		writeArgs := []any{exhausted, exhausted, args.ApplyOperationID, args.Delivery, args.ReleaseID,
 			args.EditionID, args.PositionID, args.Fallback, execution.ID}
+		// Release exactly the projection detached by the successful CAS.
+		var versionOwner *uuid.UUID
+		var versionAttempt int
 		var positionID uuid.UUID
 		err := tx.NewRaw(`UPDATE publication_automatic_album_cover_demand d
-			SET exhausted=?,job_id=CASE WHEN ? THEN d.job_id END
+			SET exhausted=?,job_id=CASE WHEN ? THEN d.job_id END,
+				mb_operation_id=NULL,mb_attempt=NULL,mb_checkpoint=NULL
 			FROM publication_automatic_album album
 			WHERE d.apply_operation_id=album.apply_operation_id AND d.album_delivery=album.album_delivery
 			AND d.apply_operation_id=? AND d.album_delivery=? AND album.release_id=?
 			AND d.edition_id=? AND d.position_id=? AND d.fallback=? AND d.job_id=? AND NOT d.exhausted
+			AND (d.mb_checkpoint IS NULL OR d.mb_checkpoint->>'stage'='resume')
 			AND `+automaticAlbumDispatchPositionAvailableSQL+`
 			AND EXISTS (`+jobMatch+`)
-			RETURNING d.position_id`, append(writeArgs, jobArgs...)...).Scan(ctx, &positionID)
+			RETURNING d.position_id,old.mb_operation_id,COALESCE(old.mb_attempt,0)`, append(writeArgs, jobArgs...)...).
+			Scan(ctx, &positionID, &versionOwner, &versionAttempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -387,6 +417,11 @@ func (repository *SetupManagerRepository) FinishAutomaticAlbumFirstCover(ctx con
 		}
 		if err := recheckAutomaticAlbumAssetExecution(ctx, tx, jobMatch, jobArgs); err != nil {
 			return err
+		}
+		if versionOwner != nil {
+			if err := CleanupMediaLookupTx(ctx, tx, *versionOwner, versionAttempt); err != nil {
+				return err
+			}
 		}
 		if diagnostic != nil {
 			output := *diagnostic
@@ -556,6 +591,31 @@ func (key automaticFirstCoverDemandKey) demandFilter() (string, any) {
 // Wake producers never reserve album rows. Publish the exact outstanding
 // demand generations in apply order when a fact covers multiple albums.
 func (repository *LibraryRepository) wakeAutomaticFirstCoverDemandTx(ctx context.Context, tx bun.Tx, key automaticFirstCoverDemandKey) error {
+	if key.releaseID != uuid.Nil {
+		// A manual choice supersedes the acquisition, even while the old
+		// media job still awaits its ACK. Keep the demand for the planner.
+		var owners []struct {
+			Op      uuid.UUID `bun:"mb_operation_id"`
+			Attempt int       `bun:"mb_attempt"`
+		}
+		if err := tx.NewRaw(`WITH detached AS (
+			UPDATE publication_automatic_album_cover_demand d SET
+				job_id=NULL,mb_operation_id=NULL,mb_attempt=NULL,mb_checkpoint=NULL
+			FROM publication_automatic_album album
+			JOIN release_publication_cover c ON c.release_id=album.release_id AND c.mode='manual'
+			WHERE album.release_id=? AND d.apply_operation_id=album.apply_operation_id
+				AND d.album_delivery=album.album_delivery AND d.job_id IS NOT NULL AND d.mb_operation_id IS NOT NULL
+			RETURNING old.mb_operation_id,old.mb_attempt
+		) SELECT DISTINCT mb_operation_id,mb_attempt FROM detached ORDER BY mb_operation_id,mb_attempt`, key.releaseID).
+			Scan(ctx, &owners); err != nil {
+			return err
+		}
+		for _, owner := range owners {
+			if err := CleanupMediaLookupTx(ctx, tx, owner.Op, owner.Attempt); err != nil {
+				return err
+			}
+		}
+	}
 	if repository.firstCoverWakes == nil {
 		return nil
 	}

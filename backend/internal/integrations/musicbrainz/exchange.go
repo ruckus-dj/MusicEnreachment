@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/provideractivity"
 )
 
@@ -92,6 +93,7 @@ type httpExchange struct {
 	wireEnd        time.Time
 	wireCtx        context.Context
 	wireReturnErr  error
+	responseSeen   bool
 	responseUnseen bool
 	failedResponse *http.Response
 	status         int
@@ -163,6 +165,7 @@ func (t exchangeTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 			}
 		}
 	}
+	e.responseSeen = resp != nil
 	e.responseUnseen = resp != nil && (e.wireReturnErr != nil || err != nil)
 	e.trace = trace.freeze()
 	// Bound the duration by the snapshot so every included callback falls within it.
@@ -218,9 +221,48 @@ func (e *httpExchange) log(ctx context.Context, err error) {
 	}
 
 	attrs := []any{
-		"correlation_id", e.id, "started_at", e.started.UTC(), "request_kind", e.kind.label(),
-		"reason", reason,
+		"correlation_id", e.id, "request_kind", e.kind.label(), "reason", reason,
+		"transport_entered", !e.wireStart.IsZero(), "response_received", e.responseSeen,
+		"response_late", e.responseSeen && e.wireReturnErr != nil,
+		"duration_us", time.Since(e.started).Microseconds(),
 	}
+	if stamp, ok := deliverydiagnostic.ExecutionStampFromContext(ctx); ok {
+		attrs = append(attrs, "diagnostic_ref", stamp.Reference())
+	}
+	// WroteRequest observes local writes, including buffered writes. It cannot
+	// establish that the server received the request.
+	if e.trace.wroteRequest.count == 0 {
+		attrs = append(attrs, "wrote_request_trace", "unknown")
+	} else {
+		attrs = append(attrs, "wrote_request_trace", "observed",
+			"wrote_request_success_count", e.trace.writeSuccesses,
+			"wrote_request_error_count", e.trace.wroteRequest.count-e.trace.writeSuccesses)
+	}
+	if e.trace.firstHeaderByte.count > 0 {
+		attrs = append(attrs, "first_response_header_byte_count", e.trace.firstHeaderByte.count)
+	}
+	if e.status >= 100 && e.status <= 599 {
+		attrs = append(attrs, "status", e.status)
+	}
+	if duration, observed := e.wireDuration(); observed {
+		attrs = append(attrs, "wire_duration_us", duration.Microseconds())
+	}
+	logger := slog.Default()
+	if logger.Enabled(ctx, slog.LevelDebug) {
+		attrs = e.debugAttrs(ctx, attrs)
+	}
+	level := slog.LevelInfo
+	if e.status == http.StatusUnauthorized {
+		level = slog.LevelWarn
+		// Never log the header, challenge realm, URL or response body.
+		attrs = append(attrs, "basic_attached", e.basicAttached, "basic_challenge", e.basicChallenge,
+			"auth_header_events", e.trace.authHeader.count, "http_major", e.responseProto)
+	}
+	logger.Log(ctx, level, "musicbrainz HTTP exchange completed", attrs...)
+}
+
+func (e *httpExchange) debugAttrs(ctx context.Context, attrs []any) []any {
+	attrs = append(attrs, "started_at", e.started.UTC())
 	if delivery, ok := provideractivity.DeliveryFromContext(ctx); ok {
 		attrs = append(attrs, "job_id", delivery.RiverJobID, "attempt", delivery.Attempt)
 		if delivery.OperationID != uuid.Nil {
@@ -241,28 +283,16 @@ func (e *httpExchange) log(ctx context.Context, err error) {
 			attrs = append(attrs, wait.field, wait.value.elapsed.Microseconds())
 		}
 	}
-	if e.status != 0 {
-		attrs = append(attrs, "status", e.status)
-	}
 	if !e.wireStart.IsZero() {
 		attrs = append(attrs, "stage", string(provideractivity.StageHTTPRequest))
 	}
-	if duration, observed := e.wireDuration(); observed {
+	if _, observed := e.wireDuration(); observed {
 		if !e.bodyEnd.IsZero() {
 			attrs = append(attrs, "body_read_us", e.bodyEnd.Sub(e.bodyStart).Microseconds())
 		}
-		attrs = append(attrs, "wire_duration_us", duration.Microseconds())
 		attrs = e.trace.appendAttrs(attrs, e.wireStart)
 	}
-	if e.status == http.StatusUnauthorized {
-		// Header hooks observe encoding, not receipt by a proxy or origin.
-		// Never log the header, challenge realm, URL or response body.
-		attrs = append(attrs, "basic_attached", e.basicAttached, "basic_challenge", e.basicChallenge,
-			"auth_header_events", e.trace.authHeader.count, "http_major", e.responseProto)
-		slog.WarnContext(ctx, "musicbrainz HTTP exchange completed", attrs...)
-		return
-	}
-	slog.DebugContext(ctx, "musicbrainz HTTP exchange completed", attrs...)
+	return attrs
 }
 
 // Keep only the first timestamp and a count for each hook. We don't keep
@@ -283,6 +313,7 @@ type exchangePhases struct {
 	dnsStart, dnsDone, connectStart, connectDone, tlsStart, tlsDone traceEvent
 	gotConn, wroteRequest, firstHeaderByte                          traceEvent
 	authHeader                                                      traceEvent
+	writeSuccesses                                                  uint64
 	reused, writeOK                                                 bool
 }
 
@@ -301,6 +332,9 @@ func (t *exchangeTrace) record(event *traceEvent, flag *bool, value bool) {
 		return
 	}
 	event.record(now)
+	if event == &t.phases.wroteRequest && value {
+		t.phases.writeSuccesses++
+	}
 	if flag != nil {
 		*flag = value
 	}
@@ -363,14 +397,11 @@ func (p exchangePhases) appendAttrs(attrs []any, wireStart time.Time) []any {
 			attrs = append(attrs, "wrote_request_us", p.wroteRequest.at.Sub(wireStart).Microseconds(), "wrote_request_ok", p.writeOK)
 		}
 	}
-	if p.firstHeaderByte.count > 0 {
-		attrs = append(attrs, "first_response_header_byte_count", p.firstHeaderByte.count)
-		if !replay {
-			// Can be an interim HTTP/1 response or HTTP/2 header assembly.
-			attrs = append(attrs, "first_response_header_byte_us", p.firstHeaderByte.at.Sub(wireStart).Microseconds())
-			if p.wroteRequest.count == 1 && p.writeOK && !p.firstHeaderByte.at.Before(p.wroteRequest.at) {
-				attrs = append(attrs, "wrote_request_to_first_response_header_byte_us", p.firstHeaderByte.at.Sub(p.wroteRequest.at).Microseconds())
-			}
+	if p.firstHeaderByte.count > 0 && !replay {
+		// Can be an interim HTTP/1 response or HTTP/2 header assembly.
+		attrs = append(attrs, "first_response_header_byte_us", p.firstHeaderByte.at.Sub(wireStart).Microseconds())
+		if p.wroteRequest.count == 1 && p.writeOK && !p.firstHeaderByte.at.Before(p.wroteRequest.at) {
+			attrs = append(attrs, "wrote_request_to_first_response_header_byte_us", p.firstHeaderByte.at.Sub(p.wroteRequest.at).Microseconds())
 		}
 	}
 	return attrs

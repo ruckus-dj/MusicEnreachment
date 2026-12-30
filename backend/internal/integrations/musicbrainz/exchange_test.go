@@ -241,13 +241,19 @@ func TestExchangeNativeTLSAndIsolatedConnections(t *testing.T) {
 }
 
 func TestExchangeStatusObservationAtWireDeadline(t *testing.T) {
-	for _, scenario := range []string{"late status", "body deadline", "no response"} {
+	for _, scenario := range []string{"late status", "late status with error", "body deadline", "no response"} {
 		t.Run(scenario, func(t *testing.T) {
 			logs := captureExchangeLogs(t)
+			if scenario == "no response" {
+				slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+			}
 			synctest.Test(t, func(t *testing.T) {
 				ctx := context.WithValue(t.Context(), requestCollectorKey{}, &responseCollector{kind: requestArtistSearch})
 				transport := &governedTransport{base: musicBrainzTestRoundTripper(func(req *http.Request) (*http.Response, error) {
 					switch scenario {
+					case "late status with error":
+						<-req.Context().Done()
+						return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, req.Context().Err()
 					case "late status":
 						<-req.Context().Done()
 						return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
@@ -257,6 +263,7 @@ func TestExchangeStatusObservationAtWireDeadline(t *testing.T) {
 							return 0, req.Context().Err()
 						}))}, nil
 					default:
+						httptrace.ContextClientTrace(req.Context()).GotFirstResponseByte()
 						<-req.Context().Done()
 						return nil, req.Context().Err()
 					}
@@ -271,7 +278,13 @@ func TestExchangeStatusObservationAtWireDeadline(t *testing.T) {
 					t.Fatalf("transport did not preserve deadline, got %v", err)
 				}
 				event := readExchangeLogs(t, logs, 1)[0]
-				requireExchangeFields(t, event, map[string]any{"reason": "http_deadline"}, "wrote_request_us", "connection_reused", "dns_us", "first_response_header_byte_us")
+				requireExchangeFields(t, event, map[string]any{
+					"reason": "http_deadline", "response_received": scenario != "no response",
+					"response_late": strings.HasPrefix(scenario, "late status"), "wrote_request_trace": "unknown",
+				}, "wrote_request_us", "connection_reused", "dns_us", "first_response_header_byte_us")
+				if scenario == "no response" {
+					requireExchangeFields(t, event, map[string]any{"level": "INFO", "first_response_header_byte_count": float64(1)})
+				}
 				if scenario == "body deadline" {
 					requireExchangeFields(t, event, map[string]any{"status": float64(200), "body_read_us": float64(RequestTimeout.Microseconds())})
 				} else {
@@ -518,12 +531,22 @@ func TestExchangeReportsNon200SuccessfulClassStatus(t *testing.T) {
 	}
 	// Search accepts a valid page on another 2xx. The HTTP diagnostic records
 	// the non-200 status without changing that business outcome.
-	if _, err := provider.SearchArtists(t.Context(), "artist", 0, 25); err != nil {
+	slog.SetDefault(slog.New(slog.NewJSONHandler(logs, nil)))
+	stamp := deliverydiagnostic.ExecutionStamp{JobID: 73, Attempt: 2, AttemptedAt: time.Unix(100, 1)}
+	ctx := deliverydiagnostic.WithExecutionStamp(t.Context(), stamp)
+	if _, err := provider.SearchArtists(ctx, "artist", 0, 25); err != nil {
 		t.Fatalf("search rejected valid HTTP 201 page: %v", err)
 	}
 	events := readExchangeLogs(t, logs, 2)
 	requireExchangeFields(t, events[0], map[string]any{"request_kind": "connectivity", "reason": "http_status", "status": float64(201)}, "body_read_us")
-	requireExchangeFields(t, events[1], map[string]any{"request_kind": "artist_search", "reason": "http_status", "status": float64(201)})
+	requireExchangeFields(t, events[1], map[string]any{
+		"level": "INFO", "request_kind": "artist_search", "reason": "http_status", "status": float64(201),
+		"diagnostic_ref": stamp.Reference(), "transport_entered": true, "response_received": true,
+		"response_late": false, "wrote_request_trace": "unknown",
+	}, "started_at", "body_read_us", "wrote_request_success_count", "wrote_request_error_count")
+	if events[1]["correlation_id"] == nil || events[1]["wire_duration_us"] == nil || events[1]["duration_us"] == nil {
+		t.Fatal("missing exchange identity or timing")
+	}
 }
 
 func TestExchangeRedirectAndAmbiguousTrace(t *testing.T) {
@@ -540,7 +563,11 @@ func TestExchangeRedirectAndAmbiguousTrace(t *testing.T) {
 				trace.GotConn(httptrace.GotConnInfo{Reused: reused})
 				trace.ConnectStart("tcp", "private-address")
 				trace.ConnectDone("tcp", "private-address", nil)
-				trace.WroteRequest(httptrace.WroteRequestInfo{})
+				var writeErr error
+				if reused {
+					writeErr = errors.New("private-redirect")
+				}
+				trace.WroteRequest(httptrace.WroteRequestInfo{Err: writeErr})
 			}
 			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"/private-redirect"}},
 				Body: http.NoBody}, nil
@@ -558,6 +585,7 @@ func TestExchangeRedirectAndAmbiguousTrace(t *testing.T) {
 	}
 	events := readExchangeLogs(t, logs, 2)
 	requireExchangeFields(t, events[0], map[string]any{"request_kind": "release_search", "status": float64(302),
+		"wrote_request_success_count": float64(1), "wrote_request_error_count": float64(1),
 		"connect_starts": float64(2), "connect_dones": float64(2), "got_conn_count": float64(2), "wrote_request_count": float64(2)},
 		"connect_us", "connection_reused", "wrote_request_us")
 	requireExchangeFields(t, events[1], map[string]any{"request_kind": "release_search", "status": float64(200)},
@@ -574,14 +602,16 @@ func TestExchangeTraceFreezeWithConcurrentHooks(t *testing.T) {
 	var workers sync.WaitGroup
 	for range 20 {
 		workers.Go(func() {
+			hooks.WroteRequest(httptrace.WroteRequestInfo{})
 			hooks.ConnectStart("tcp", "address")
 			hooks.ConnectDone("tcp", "address", nil)
 		})
 	}
 	frozen := trace.freeze()
 	workers.Wait()
+	hooks.WroteRequest(httptrace.WroteRequestInfo{})
 	hooks.ConnectDone("tcp", "late-address", nil)
-	if after := trace.freeze(); after != frozen || frozen.connectStart.count == 0 {
+	if after := trace.freeze(); after != frozen || frozen.connectStart.count == 0 || frozen.writeSuccesses != frozen.wroteRequest.count {
 		t.Fatal("callback mutated a frozen snapshot")
 	}
 }

@@ -143,13 +143,32 @@ func TestPublicationLyricsResolverDoesNotChooseAmbiguousSourceText(t *testing.T)
 	}
 }
 
-func TestPublicationLyricsResolverPropagatesOperationCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	lookup := &publicationLyricsLookupFixture{cancel: cancel, err: context.Canceled}
-	resolver := NewPublicationLyricsResolver(&publicationLyricsSettingsFixture{enabled: true}, lookup)
-	result, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{Metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123}})
-	if !errors.Is(err, context.Canceled) || result.Lyrics != "" || result.WarningCode != "" {
-		t.Fatalf("operation cancellation became an optional warning: %+v, %v", result, err)
+func TestPublicationLyricsResolverCancellation(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		metadata       lrclib.Metadata
+		cancelSettings bool
+		wantLookups    int
+	}{
+		{"PropagatesOperationCancellation", lrclib.Metadata{Artist: "Artist", Title: "Title", Album: "Album", Duration: 123}, false, 1},
+		{"StopsIfSettingsReadIsCanceled", lrclib.Metadata{Artist: "Artist", Title: "Title", Duration: 123}, true, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			settings := &publicationLyricsSettingsFixture{enabled: true}
+			lookup := &publicationLyricsLookupFixture{}
+			if test.cancelSettings {
+				settings.cancel = cancel
+			} else {
+				lookup.cancel, lookup.err = cancel, context.Canceled
+			}
+			resolver := NewPublicationLyricsResolver(settings, lookup)
+			result, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{Metadata: test.metadata})
+			if !errors.Is(err, context.Canceled) || result.Lyrics != "" || result.WarningCode != "" || len(lookup.metadata) != test.wantLookups {
+				t.Fatalf("cancellation: result=%+v err=%v lookups=%v", result, err, lookup.metadata)
+			}
+		})
 	}
 }
 
@@ -180,17 +199,6 @@ func TestPublicationLyricsResolverHandlesUnavailableDependencies(t *testing.T) {
 				t.Fatalf("unavailable dependency resolution = %+v, %v", result, err)
 			}
 		})
-	}
-}
-
-func TestPublicationLyricsResolverStopsIfSettingsReadIsCanceled(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	settings := &publicationLyricsSettingsFixture{enabled: true, cancel: cancel}
-	lookup := &publicationLyricsLookupFixture{}
-	resolver := NewPublicationLyricsResolver(settings, lookup)
-	result, err := resolver.Resolve(ctx, PublicationLyricsResolutionRequest{Metadata: lrclib.Metadata{Artist: "Artist", Title: "Title", Duration: 123}})
-	if !errors.Is(err, context.Canceled) || len(lookup.metadata) != 0 || result.WarningCode != "" {
-		t.Fatalf("settings cancellation became optional absence: %+v, %v", result, err)
 	}
 }
 

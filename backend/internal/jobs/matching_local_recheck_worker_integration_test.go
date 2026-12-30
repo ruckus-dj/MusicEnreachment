@@ -2274,13 +2274,19 @@ func verifyLocalComparisonRecovery(t *testing.T, ctx context.Context, db *bun.DB
 	if ran || err != nil {
 		t.Fatalf("stale provider comparison: ran=%v err=%v", ran, err)
 	}
-	stale := claim
-	stale.Threshold = 0.9
-	ran, err = repository.CompareMatchingLocalRecheck(ctx, stale, evidence, "changed", func() error {
-		return errors.New("compared a stale threshold")
-	})
-	if ran || err != nil {
-		t.Fatalf("stale comparison: ran=%v err=%v", ran, err)
+	// Incumbent identities gate admission independently of the score key.
+	threshold, local, pairs := claim, claim, claim
+	threshold.Threshold = 0.9
+	local.LocalDigest = "stale"
+	pairs.Assignments = slices.Clone(claim.Assignments)
+	pairs.Assignments[0].ProviderTrackID = uuid.New()
+	for _, stale := range []persistence.MatchingLocalRecheckTarget{threshold, local, pairs} {
+		ran, err = repository.CompareMatchingLocalRecheck(ctx, stale, evidence, "changed", func() error {
+			return errors.New("compared a stale target")
+		})
+		if ran || err != nil {
+			t.Fatalf("stale comparison: ran=%v err=%v", ran, err)
+		}
 	}
 	// A parent interruption during scoring does not exhaust this input.
 	parent, interrupt := context.WithCancel(ctx)

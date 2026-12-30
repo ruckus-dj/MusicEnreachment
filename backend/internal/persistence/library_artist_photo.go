@@ -85,6 +85,9 @@ func (repository *LibraryRepository) SaveLibraryArtistPhoto(ctx context.Context,
 		originalSizeBytes = int64(len(normalized.OriginalData))
 	}
 	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := guardMediaWrite(ctx, tx); err != nil {
+			return err
+		}
 		var changed bool
 		err := tx.NewRaw(`INSERT INTO library_artist_photo
 		(config_identity, artist_mbid, provider, image_url, source_url, author, license, license_url,

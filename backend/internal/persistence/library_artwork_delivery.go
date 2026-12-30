@@ -80,6 +80,9 @@ func (repository *LibraryRepository) recoverLibraryArtworkDelivery(ctx context.C
 				return err
 			}
 		}
+		if handled, err := libraryMedia.wake(ctx, tx, client, id); err != nil || handled {
+			return err
+		}
 		var kind string
 		var payload json.RawMessage
 		var priority int

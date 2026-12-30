@@ -25,8 +25,8 @@ func TestProviderOutcomeNormalizesOnlySafeDiagnosticCodes(t *testing.T) {
 	}{
 		{"provider_result_save_failed", 0, "database_error", 0},
 		{"save_failed", 0, "database_error", 0},
-		{"provider_configuration_changed", 0, "inputs_changed", 0},
-		{"configuration_unavailable", 0, "inputs_changed", 0},
+		{"provider_configuration_changed", 0, "reason_unknown", 0},
+		{"configuration_unavailable", 0, "provider_unavailable", 0},
 		{"network_failure", 0, "network_error", 0},
 		{"deadline", 0, "deadline_exceeded", 0},
 		{"retry_window_expired", 0, "retry_window_expired", 0},

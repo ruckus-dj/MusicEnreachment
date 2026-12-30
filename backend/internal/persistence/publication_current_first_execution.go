@@ -153,6 +153,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	var snapshot *currentFirstPlanSnapshot
 	returned := false
 	diagnosticSaved := false
+	returnFacts := publicationReturnDiagnostic
 	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "start current first publication")
@@ -178,7 +179,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 	}
 	attempt := &delivery.Attempt
 	explicit := attempt.CurrentFirstScope.ExplicitReleaseID != uuid.Nil
-	start, planErr := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard)
+	start, planErr := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard, &returnFacts)
 	needsLyrics := errors.Is(planErr, ErrCurrentFirstPublicationLyricsNeedPreparation) && explicit
 	manualTakeover := errors.Is(planErr, ErrCurrentFirstPublicationManualTakeover)
 	if planErr != nil && !needsLyrics && !manualTakeover {
@@ -240,7 +241,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 			if err := returnCurrentFirstStartTx(ctx, tx, delivery, hold, toolHold, client, manualTakeover); err != nil {
 				return err
 			}
-			diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+			diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard, returnFacts)
 			if err != nil {
 				return err
 			}
@@ -270,7 +271,7 @@ func (repository *SetupManagerRepository) StartCurrentFirstPublication(ctx conte
 		return nil, false, currentFirstPublicationStartError(err)
 	}
 	if diagnosticSaved {
-		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
+		deliverydiagnostic.ReportCommittedFailure(ctx, returnFacts)
 	}
 	if returned {
 		return nil, true, nil
@@ -301,7 +302,7 @@ func checkCurrentFirstPlan(ctx context.Context, tx bun.Tx, attempt *TrackPublica
 	if err != nil {
 		return nil, err
 	}
-	start, err := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard)
+	start, err := planCurrentFirstSnapshot(ctx, snapshot, attempt, guard, nil)
 	if err != nil || start == nil {
 		return start, err
 	}
@@ -389,7 +390,7 @@ func readPublicationPlanningSettings(ctx context.Context, tx bun.Tx, snapshot *F
 		Where("package_kind='ffmpeg' AND state='ready'").Order("id").Scan(ctx)
 }
 
-func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSnapshot, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard) (*CurrentFirstPublicationStart, error) {
+func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSnapshot, attempt *TrackPublicationAttempt, guard PublicationDeliveryGuard, facts *deliverydiagnostic.Facts) (*CurrentFirstPublicationStart, error) {
 	if snapshot == nil {
 		return nil, nil
 	}
@@ -398,6 +399,9 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 	admitted := snapshot.admitted
 	source := snapshot.library.Context.metadataSource()
 	if source != admitted.MetadataSource {
+		if facts != nil && deliverydiagnostic.ReportInputDifference(ctx, "metadata_source", admitted.MetadataSource != (PublicationMetadataSource{}), source != (PublicationMetadataSource{}), true) {
+			facts.Reason = "inputs_changed"
+		}
 		return nil, nil
 	}
 	intent := CurrentFirstPublicationIntent{
@@ -414,6 +418,19 @@ func planCurrentFirstSnapshot(ctx context.Context, snapshot *currentFirstPlanSna
 		return nil, nil
 	}
 	plan.Inputs.MetadataSource = source
+	if facts != nil {
+		switch {
+		case scope.Namespace.OutputRoot != plan.Namespace.OutputRoot:
+			deliverydiagnostic.ReportInputDifference(ctx, "output_root", scope.Namespace.OutputRoot != "", plan.Namespace.OutputRoot != "", true)
+			facts.Reason = "inputs_changed"
+		case !reflect.DeepEqual(scope.Namespace.Rendered, plan.Namespace.Rendered):
+			deliverydiagnostic.ReportInputDifference(ctx, "rendered_path", scope.Namespace.Rendered != nil, plan.Namespace.Rendered != nil, true)
+			facts.Reason = "inputs_changed"
+		case !explicit && !samePublicationTools(admitted.Tools, plan.Inputs.Tools):
+			deliverydiagnostic.ReportInputDifference(ctx, "tool_selection", admitted.Tools != nil, plan.Inputs.Tools != nil, true)
+			facts.Reason = "inputs_changed"
+		}
+	}
 	if !publicationFirstAudioCandidateInput(attempt, plan.Inputs) ||
 		plan.Inputs.SourceAuthorityMode != admitted.SourceAuthorityMode || plan.Lyrics.Validate() != nil ||
 		!reflect.DeepEqual(scope.Namespace, plan.Namespace) ||

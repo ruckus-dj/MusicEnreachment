@@ -25,7 +25,9 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/coverart"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
+	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
 
 func TestAutomaticFirstCoverGetsNextSharedCAAPermit(t *testing.T) {
@@ -136,9 +138,21 @@ func TestAutomaticFirstCoverGetsNextSharedCAAPermit(t *testing.T) {
 				ordinaryResult <- err
 			}()
 			waitForPool(1)
-			firstCover, err := client.Insert(ctx, persistence.AutomaticAlbumFirstCoverArgs{
-				ApplyOperationID: apply, Delivery: delivery, ReleaseID: releaseID, EditionID: edition, PositionID: uuid.New(),
-			}, &river.InsertOpts{Queue: persistence.LibraryFirstCoversQueue, MaxAttempts: 5, Priority: 1})
+			position := uuid.New()
+			var firstCover *rivertype.JobInsertResult
+			err = db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+				firstCover, err = client.InsertTx(ctx, tx.Tx, persistence.AutomaticAlbumFirstCoverArgs{
+					ApplyOperationID: apply, Delivery: delivery, ReleaseID: releaseID, EditionID: edition, PositionID: position,
+				}, &river.InsertOpts{Queue: persistence.LibraryFirstCoversQueue, MaxAttempts: 5, Priority: 1})
+				if err != nil {
+					return err
+				}
+				_, err = tx.ExecContext(ctx, `UPDATE publication_automatic_album SET scope=jsonb_build_array(jsonb_build_object('position_id',?::text))
+					WHERE apply_operation_id=?;
+					INSERT INTO publication_automatic_album_cover_demand(apply_operation_id,album_delivery,position_id,edition_id,job_id)
+					VALUES (?,?,?,?,?)`, position, apply, apply, delivery, position, edition, firstCover.Job.ID)
+				return err
+			})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -197,6 +211,8 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 		legacy bool
 	}{
 		{name: "a different writer repairs the current decision before settlement", repair: true},
+		{name: "manual choice supersedes detached lookup", orphan: "manual"},
+		{name: "last failed resume owes only fallback after pruning", orphan: "resume"},
 		{name: "exhausted missing front is actionable but never absence"},
 		{name: "cancelled provider delivery hands off fallback", orphan: "cancelled"},
 		{name: "deleted provider delivery is replaced without claiming exhaustion", orphan: "pruned"},
@@ -210,6 +226,7 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			ctx := t.Context()
 			db := testpostgres.OpenMigratedWithRiver(t)
 			client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
+				river.AddWorker(workers, &ttlDiscardWorker{})
 				river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.AutomaticAlbumFirstCoverArgs]) error { return nil }))
 				river.AddWorker(workers, river.WorkFunc(func(context.Context, *river.Job[persistence.PublicationAutoAlbumArgs]) error { return nil }))
 			})
@@ -312,6 +329,121 @@ func TestAutomaticFirstCoverDurableProofPostgreSQL(t *testing.T) {
 			if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
 				WHERE id=? RETURNING attempt,attempted_at`, execution.ID).Scan(ctx, &execution.Attempt, &execution.AttemptedAt); err != nil {
 				t.Fatal(err)
+			}
+			if scenario.orphan == "manual" || scenario.orphan == "resume" {
+				// Exercise the real demand through the gap between handoff and ACK.
+				registry := settings.New(persistence.NewSettingsRepository(db), nil)
+				if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", "https://provider.invalid"); err != nil {
+					t.Fatal(err)
+				}
+				row, err := client.JobGet(ctx, execution.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				work, err := WithMusicBrainzDelivery(ctx, db, client, row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				manager.SetRiverInserter(client)
+				fetch := service.NewProviderFetchService(registry, nil, persistence.NewProviderCacheRepository(db)).
+					WithDurableOperations(manager, client)
+				state, err := library.ReadCoverArtArchiveRelease(ctx, editionID.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				order := []string{"apple_music", "caa"}
+				work, err = state.WithFrontGuard(work, order, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := persistence.MediaPolicy(work, order); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := fetch.LookupReleaseURLRelations(work, editionID.String()); !errors.Is(err, persistence.ErrMediaHandoff) {
+					t.Fatalf("missing media handoff: %v", err)
+				}
+				if err := manager.FinishAutomaticAlbumFirstCover(ctx, args, execution, true, client, nil); err != nil {
+					t.Fatal(err)
+				}
+				var op uuid.UUID
+				var attempt int
+				if err := db.NewRaw(`SELECT mb_operation_id,mb_attempt FROM publication_automatic_album_cover_demand
+					WHERE job_id=? AND NOT exhausted AND NOT fallback AND mb_checkpoint->>'stage'='waiting'
+					AND planner_wake_generation IS NULL`, execution.ID).Scan(ctx, &op, &attempt); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, execution.ID); err != nil {
+					t.Fatal(err)
+				}
+				if err := manager.RecoverAutomaticFirstCoverDeliveries(ctx, execution.ID, client); err != nil {
+					t.Fatal(err)
+				}
+				if ok, err := manager.EnqueueAutomaticAlbumFirstCover(ctx, request, positionID, editionID, client); err != nil || !ok {
+					t.Fatalf("waiting cover lost its demand: %t, %v", ok, err)
+				}
+				if scenario.orphan == "resume" {
+					if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+						return persistence.ResolveMediaLookupTx(ctx, tx, client, op, attempt, "failure", "")
+					}); err != nil {
+						t.Fatal(err)
+					}
+					var id int64
+					if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=max_attempts,attempted_at=clock_timestamp()
+						WHERE kind=? AND state='available' RETURNING id`, args.Kind()).Scan(ctx, &id); err != nil {
+						t.Fatal(err)
+					}
+					last, err := client.JobGet(ctx, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					middleware := musicBrainzDeliveryMiddleware(db, func() persistence.RiverInserter { return client })
+					var snooze *river.JobSnoozeError
+					if err := middleware(ctx, last, func(context.Context) error { return river.JobSnooze(time.Second) }); !errors.As(err, &snooze) {
+						t.Fatalf("snooze spent final attempt: %v", err)
+					}
+					if err := middleware(ctx, last, func(context.Context) error { return persistence.ErrMediaStorage }); err != persistence.ErrMediaStorage {
+						t.Fatalf("last resume failure: %v", err)
+					}
+					if _, err := db.ExecContext(ctx, `DELETE FROM river_job WHERE id=?`, id); err != nil {
+						t.Fatal(err)
+					}
+					if err := manager.RecoverAutomaticFirstCoverDeliveries(ctx, 0, client); err != nil {
+						t.Fatal(err)
+					}
+					var fallback bool
+					if err := db.NewRaw(`SELECT d.fallback AND NOT d.exhausted AND d.mb_checkpoint IS NULL
+						AND j.args->>'fallback'='true' AND (SELECT count(*) FROM river_job WHERE kind=?)=1
+						FROM publication_automatic_album_cover_demand d JOIN river_job j ON j.id=d.job_id
+						WHERE d.apply_operation_id=?`, args.Kind(), applyID).Scan(ctx, &fallback); err != nil || !fallback {
+						t.Fatalf("spent provider budget restored: %v", err)
+					}
+					return
+				}
+				var data bytes.Buffer
+				if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
+					t.Fatal(err)
+				}
+				generation := uuid.New()
+				if _, err := library.SetPendingReleaseCover(ctx, releaseID, 1, generation, data.Bytes(), "image/png"); err != nil {
+					t.Fatal(err)
+				}
+				if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					return persistence.ResolveMediaLookupTx(ctx, tx, client, op, attempt, "failure", "")
+				}); err != nil {
+					t.Fatal(err)
+				}
+				var detached bool
+				if err := db.NewRaw(`SELECT job_id IS NULL AND mb_operation_id IS NULL AND mb_attempt IS NULL AND mb_checkpoint IS NULL
+					AND NOT exhausted AND NOT fallback AND NOT EXISTS (SELECT 1 FROM river_job WHERE kind=?)
+					FROM publication_automatic_album_cover_demand WHERE apply_operation_id=?`, args.Kind(), applyID).
+					Scan(ctx, &detached); err != nil || !detached {
+					t.Fatalf("superseded media resumed: %v", err)
+				}
+				cover, err := library.ReadReleaseCover(ctx, releaseID)
+				if err != nil || cover.Mode != "manual" || cover.PendingGeneration == nil || *cover.PendingGeneration != generation {
+					t.Fatalf("manual choice lost: %v", err)
+				}
+				return
 			}
 			if scenario.legacy {
 				if _, err := db.ExecContext(ctx, `UPDATE river_job SET queue=? WHERE id=?`, persistence.LibraryReleaseCoversQueue, execution.ID); err != nil {

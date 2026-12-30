@@ -117,6 +117,9 @@ func requireConfiguredQueue(queues map[string]river.QueueConfig) river.JobInsert
 			if _, ok := queues[job.Queue]; !ok {
 				return nil, fmt.Errorf("no River worker pool for job %q in queue %q", job.Kind, job.Queue)
 			}
+			if job.Queue == persistence.MusicBrainzFetchQueue && musicBrainzDeliveryArgs(job.Kind) == nil {
+				return nil, persistence.ErrMusicBrainzDeliveryJournal
+			}
 		}
 		return insert(ctx)
 	}

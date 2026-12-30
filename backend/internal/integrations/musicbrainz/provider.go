@@ -44,6 +44,7 @@ type Provider struct {
 	httpClient *http.Client
 	endpoint   string
 	gate       *PublicRateGate
+	servers    *serverCooldowns
 }
 
 // Entity is an application-owned projection. Raw preserves unknown fields and
@@ -119,7 +120,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 				copyClient.Transport = &cloned
 			}
 		} else {
-			copyClient.Transport = &governedTransport{base: baseTransport, gate: gate}
+			copyClient.Transport = &governedTransport{base: baseTransport, servers: &serverCooldowns{}, gate: gate}
 		}
 		httpClient = &copyClient
 	}
@@ -138,11 +139,12 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 			cloned.selfHosted, cloned.sharedSelfHosted = selfHostGate, options.SelfHostedRateGate
 			copyClient.Transport = &cloned
 		} else {
-			copyClient.Transport = &governedTransport{base: baseTransport, gate: gate, selfHosted: selfHostGate, sharedSelfHosted: options.SelfHostedRateGate}
+			copyClient.Transport = &governedTransport{base: baseTransport, servers: &serverCooldowns{}, gate: gate, selfHosted: selfHostGate, sharedSelfHosted: options.SelfHostedRateGate}
 		}
 		httpClient = &copyClient
 	}
 	httpClient = NewClientWithHTTPClient(httpClient).httpClient
+	transport := httpClient.Transport.(*governedTransport)
 	httpClient, err := withBasicAuth(httpClient, endpoint, options.BasicAuth)
 	if err != nil {
 		return nil, err
@@ -167,7 +169,7 @@ func NewProvider(options ProviderOptions) (*Provider, error) {
 		return nil
 	}
 	httpClient = &copyClient
-	return &Provider{identity: options.ConfigurationIdentity, httpClient: httpClient, endpoint: endpoint, gate: gate}, nil
+	return &Provider{identity: options.ConfigurationIdentity, httpClient: httpClient, endpoint: endpoint, gate: gate, servers: transport.servers}, nil
 }
 
 func endpointHost(endpoint string) string {
@@ -580,6 +582,9 @@ func (p *Provider) lookup(ctx context.Context, collector *responseCollector, kin
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if errors.Is(err, errCooldownWrite) {
+		return err
+	}
 	if statusErr := p.lookupStatus(collector, kind, id); statusErr != nil {
 		return statusErr
 	}
@@ -623,6 +628,9 @@ func (p *Provider) get(ctx context.Context, path string, query url.Values) (int,
 	}
 	response, err := p.httpClient.Do(request)
 	if err != nil {
+		if errors.Is(err, errCooldownWrite) {
+			return 0, errors.Join(errCooldownWrite, safeProviderError(ctx))
+		}
 		return 0, safeProviderError(ctx)
 	}
 	// The governed transport has already read and closed the upstream body.

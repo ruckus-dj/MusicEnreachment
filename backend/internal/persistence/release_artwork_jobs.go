@@ -63,6 +63,11 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 	var predecessor, active int64
 	var previous string
 	edition, isEdition := args.(LibraryEditionArtworkArgs)
+	if isEdition && edition.GalleryRetry == nil {
+		if joined, err := joinMediaDemand(ctx, tx, args, opts.Priority); err != nil || joined {
+			return nil, err
+		}
+	}
 	var retryScope *string
 	var retryOwner *string
 	if (edition.GalleryRetry == nil) != (edition.GalleryRetryReleaseID == nil) {
@@ -95,6 +100,7 @@ func insertReleaseArtworkJobTx(ctx context.Context, tx bun.Tx, client RiverInser
 			FROM library_artwork_delivery d
 			LEFT JOIN river_job j ON j.id=d.river_job_id
 			WHERE d.job_kind='library_edition_artwork_v1' AND d.job_args->>'release_mbid'=?
+				AND d.mb_checkpoint IS NULL
 				AND COALESCE(d.job_args->>'front_only', 'false')='false'
 				AND (d.job_args->'gallery_retry') IS NOT DISTINCT FROM ?::jsonb
 				AND (d.job_args->>'gallery_retry_release_id') IS NOT DISTINCT FROM ?

@@ -320,6 +320,60 @@ it("uses the current projection instead of suggesting a dormant phase is running
     state: "Waiting for provider data",
     stage: undefined,
   });
+
+  const apply: OperationsScreenRow = {
+    id: "apply",
+    kind: "matching_apply_v1",
+    state: "running",
+    stage: "waiting_local",
+    displayState: "waiting_dependency",
+  };
+  for (const locale of ["ru", "en"] as const) {
+    const ru = locale === "ru";
+    expect(
+      presentOperationRow(
+        { ...apply, retryScheduledAt: Date.UTC(2026, 11, 8, 12, 15) },
+        locale,
+      ),
+    ).toMatchObject({
+      state: ru
+        ? "Ожидает результата проверки Local"
+        : "Waiting for Local check results",
+      stage: ru
+        ? "Проверка изменений изданий в Local"
+        : "Checking for edition changes in Local",
+      stateTone: "neutral",
+      retrySchedule: undefined,
+      progress: undefined,
+    });
+    const resumed: OperationsScreenRow = {
+      ...apply,
+      state: "queued",
+      stage: "queued",
+      displayState: "queued",
+    };
+    expect(presentOperationRow(resumed, locale)).toMatchObject({
+      state: ru ? "В очереди" : "Queued",
+      stage: ru ? "Ожидает запуска" : "Waiting to start",
+      stateTone: "info",
+    });
+    // River claims the delivery without changing the stored state or stage.
+    expect(
+      presentOperationRow({ ...resumed, displayState: "running" }, locale),
+    ).toMatchObject({
+      state: ru ? "Выполняется" : "Running",
+      stage: undefined,
+      stateTone: "info",
+    });
+    expect(
+      presentOperationRow({ ...apply, displayState: "unconfirmed" }, locale),
+    ).toMatchObject({
+      state: ru ? "Выполнение не подтверждено" : "Execution unconfirmed",
+      stage: ru
+        ? "Активная попытка не подтверждена."
+        : "No active delivery has been confirmed.",
+    });
+  }
 });
 
 it("omits unmeasurable or stale progress and does not display raw codes", () => {

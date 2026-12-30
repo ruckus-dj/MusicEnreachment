@@ -31,6 +31,10 @@ func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, arg
 	case "local":
 		provider = local.provider
 	case "musicbrainz":
+		ctx, err = persistence.WithPublishedSearchInputs(ctx, album)
+		if err != nil {
+			return err
+		}
 		if err := fetch.checkPublishedSearchPriority(ctx); err != nil {
 			return publishedSearchError(err)
 		}
@@ -50,7 +54,9 @@ func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, arg
 	default:
 		return catalog.ErrIncomplete
 	}
-	result, err := searchPublishedCatalog(ctx, album, provider)
+	result, err := searchPublishedCatalog(ctx, album, provider, func(input persistence.PublishedAlbum, evidence persistence.PublishedSearchResult, score persistence.PublishedChangeScorer) (persistence.PublishedSearchResult, error) {
+		return fetch.cache.ScorePublishedSearch(ctx, args, fetch.now().UTC(), input, evidence, score)
+	})
 	if err != nil {
 		return publishedSearchError(err)
 	}
@@ -73,13 +79,18 @@ func (fetch *ProviderFetchService) checkPublishedSearchPriority(ctx context.Cont
 // A stale delivery must not retry against new inputs. Its reservation expires
 // independently of River, with the previous successful clock intact.
 func publishedSearchError(err error) error {
+	if errors.Is(err, persistence.ErrEditionScoreBlocked) || errors.Is(err, persistence.ErrEditionOutcomeWrite) {
+		return err
+	}
 	if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrMatchingAlbumReview) || errors.Is(err, errPublishedSearchYield) {
 		return nil
 	}
 	return err
 }
 
-func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbum, provider catalog.CatalogProvider) (persistence.PublishedSearchResult, error) {
+func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbum, provider catalog.CatalogProvider,
+	run func(persistence.PublishedAlbum, persistence.PublishedSearchResult, persistence.PublishedChangeScorer) (persistence.PublishedSearchResult, error),
+) (persistence.PublishedSearchResult, error) {
 	var result persistence.PublishedSearchResult
 	// CURRENT can outlive every location of its original file.
 	members := persistence.MatchingMembersFromCaptures(album.Captures)
@@ -114,8 +125,11 @@ func searchPublishedCatalog(ctx context.Context, album persistence.PublishedAlbu
 			return result, catalog.ErrIncomplete
 		}
 	}
-	result.Target, result.Pairs, err = rankPublishedEditions(ctx, album, candidates.Layouts, candidates.Releases)
-	return result, err
+	album.Snapshot.Releases = candidates.Layouts
+	return run(album, result, func(ctx context.Context, _ string, input persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
+		result.Target, result.Pairs, err = rankPublishedEditions(ctx, input, candidates.Layouts, candidates.Releases)
+		return result, err
+	})
 }
 
 // Score only the supplied artist list or changed secondary edition. Never

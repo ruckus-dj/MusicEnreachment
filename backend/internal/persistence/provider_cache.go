@@ -250,6 +250,9 @@ func (repository *ProviderCacheRepository) BeginRefresh(ctx context.Context, sou
 }
 
 func (repository *ProviderCacheRepository) GetCachedResponse(ctx context.Context, sourceID uuid.UUID, cacheKey string) (*ProviderCachedResponse, error) {
+	if strings.HasPrefix(cacheKey, mediaVersionPrefix) {
+		return nil, nil
+	}
 	if sourceID != officialAcoustIDSourceID() {
 		response := new(ProviderCachedResponse)
 		err := repository.db.NewRaw(`SELECT provider_source_id, provider_id, cache_key, payload, fetched_at, revision, generation, fetch_order
@@ -909,8 +912,9 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 				if response.ReleaseURLRelationsIncluded {
 					if _, err := tx.NewRaw(`INSERT INTO provider_response_cache
 					(provider_source_id,provider_id,cache_key,payload,fetched_at,generation,fetch_order)
-					VALUES (?,?,?,jsonb_build_object('relations', COALESCE(NULLIF(?::jsonb->'relations', 'null'::jsonb), '[]'::jsonb)),?,?,?)`, ticket.ProviderSourceID, ticket.ProviderID, artworkKey,
-						string(response.Payload), response.FetchedAt, ticket.Generation, ticket.FetchOrder).Exec(ctx); err != nil {
+					SELECT ?,?,?,jsonb_build_object('relations', links),?,?,?
+					FROM (SELECT ?::jsonb->'relations' AS links) p WHERE jsonb_typeof(links)='array'`, ticket.ProviderSourceID, ticket.ProviderID, artworkKey,
+						response.FetchedAt, ticket.Generation, ticket.FetchOrder, string(response.Payload)).Exec(ctx); err != nil {
 						return fmt.Errorf("apply successful provider response: save artwork lookup: %w", err)
 					}
 				}
@@ -1051,6 +1055,22 @@ func (repository *ProviderCacheRepository) applyProviderResponse(ctx context.Con
 			}
 			if err := delivery.save(ctx, tx, ticket, "response", response.Payload); err != nil {
 				return err
+			}
+			if delivery.kind == "provider_artist_lookup" || delivery.kind == "provider_release_lookup" {
+				// delivery.save owns the operation lock through commit. Pin
+				// effective links before a newer independent response can win.
+				waiting, err := waitingMediaLookup(ctx, tx, delivery.fence.OperationID, delivery.fence.Attempt)
+				if err != nil {
+					return err
+				}
+				if waiting {
+					op := &Operation{ID: delivery.fence.OperationID, Attempt: delivery.fence.Attempt, Kind: delivery.kind,
+						ProviderSourceID: &ticket.ProviderSourceID, ProviderCacheKey: &ticket.CacheKey,
+						ProviderConfigurationIdentity: &ticket.ConfigurationIdentity}
+					if _, err := pinMediaVersion(ctx, tx, op, true); err != nil {
+						return err
+					}
+				}
 			}
 			if err := captureMatchingArtistResponse(ctx, tx, *response.Delivery, source, ticket.CacheKey,
 				response.Payload, nullablePointer(response.Revision)); err != nil {

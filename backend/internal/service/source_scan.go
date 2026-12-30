@@ -78,6 +78,7 @@ func (s *SourceScan) EnumerateObserved(
 		return nil, fmt.Errorf("enumerate source root: %w", err)
 	}
 	if request.ExpectedConfiguredPath != "" && request.ExpectedConfiguredPath != root.ConfiguredPath {
+		deliverydiagnostic.ReportInputDifference(ctx, "configured_path", true, root.ConfiguredPath != "", true)
 		return nil, deliverydiagnostic.WithFacts(fmt.Errorf("enumerate source root: its configured path changed"), sourceScanInputsChangedFacts())
 	}
 	if err := sourcefs.ValidateRootPathSupport(root.ConfiguredPath); err != nil {
@@ -177,6 +178,11 @@ func sourceScanConfirmNamespace(ctx context.Context, opener sourcefs.Opener, roo
 		}
 		version := fileversion.Stamp{SizeBytes: entry.SizeBytes, MTime: entry.Mtime}
 		if !version.Matches(info) {
+			if _, valid := fileversion.Observe(info); !valid || !version.Valid() {
+				return deliverydiagnostic.WithFacts(fmt.Errorf("source file version changed while it was being scanned"),
+					deliverydiagnostic.Facts{Reason: deliverydiagnostic.ReasonFileVersionUnavailable, NextStep: deliverydiagnostic.NextCheckInputs})
+			}
+			deliverydiagnostic.ReportInputDifference(ctx, "source_version", true, true, true)
 			return deliverydiagnostic.WithFacts(fmt.Errorf("source file version changed while it was being scanned"), sourceScanInputsChangedFacts())
 		}
 	}
@@ -217,6 +223,7 @@ func (s *SourceScan) confirmMissingTargets(ctx context.Context, rootPath string,
 				return err
 			}
 			if exact {
+				deliverydiagnostic.ReportInputDifference(ctx, "source_file", false, true, true)
 				return deliverydiagnostic.WithFacts(fmt.Errorf("a missing source path reappeared during the scan"), sourceScanInputsChangedFacts())
 			}
 		}

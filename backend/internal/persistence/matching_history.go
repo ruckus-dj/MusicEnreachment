@@ -9,6 +9,9 @@ const matchingAutomaticIntentsSQL = `(` + matchingArtistIntentSQL + ` OR ` + mat
 // their delivery authority. Automatic fallback graphs have their own age, scan and
 // River checks in retireAutomaticFallbackProof.
 const matchingHistoryDeletionAllowedSQL = `
+	NOT EXISTS (SELECT FROM matching_apply_request request
+		WHERE request.recheck_job_id IS NOT NULL AND operation.id IN (request.apply_operation_id, request.parent_run_id))
+	AND
 	NOT EXISTS (SELECT FROM matching_run run WHERE run.operation_id=operation.id AND (
 		operation.state<>'succeeded' OR run.state<>'succeeded' OR run.active_river_job_id IS NOT NULL
 		OR EXISTS (SELECT FROM matching_acquisition acquisition WHERE acquisition.run_id=run.id AND ` + matchingFallbackIntentSQL + `)

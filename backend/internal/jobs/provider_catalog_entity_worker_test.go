@@ -28,6 +28,19 @@ func (f catalogEntityExecutorFunc) ExecuteCatalogEntity(ctx context.Context, arg
 }
 
 func TestProviderCatalogEntityWorker(t *testing.T) {
+	var cancelled *river.JobCancelError
+	if !errors.As(artistCatalogDeliveryError(t.Context(), service.ErrInvalidArtistDiscographyEvidence), &cancelled) {
+		t.Fatal("inconsistent accepted pages must terminate the artist walk")
+	}
+	journal := errors.Join(persistence.ErrMusicBrainzDeliveryJournal, musicbrainz.ErrInvalidResponse)
+	if got := artistCatalogDeliveryError(t.Context(), journal); got != journal {
+		t.Fatalf("journal failure was settled as an invalid response: %v", got)
+	}
+	if err := (&PublishedSearchWorker{}).Work(t.Context(), &river.Job[persistence.PublishedSearchArgs]{
+		Args: persistence.PublishedSearchArgs{Code: "musicbrainz"},
+	}); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		t.Fatalf("published search without delivery: %v", err)
+	}
 	const id = "11111111-1111-4111-8111-111111111111"
 	for _, tc := range []struct {
 		name   string

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -123,6 +124,31 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 	})
 
 	t.Run("rejects a later request generation", func(t *testing.T) {
+		// The failure set survives the real generation UPSERT and restart.
+		// Neither cancelling an unfinished attempt nor an application rollback
+		// after success can consume the input.
+		a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		group, generation := settlement.GroupID, settlement.ObservedRequestGeneration
+		parent, cancel := context.WithCancel(run.ctx)
+		defer cancel()
+		failed, err := candidates.CompareIncomingLocal(parent, group, generation, a, func() error {
+			cancel()
+			return persistence.ErrEditionInterrupted
+		})
+		if failed || err != persistence.ErrEditionInterrupted {
+			t.Fatalf("parent interruption: %v, %v", failed, err)
+		}
+		for _, key := range []string{a, b} {
+			ctx, stop := context.WithCancel(run.ctx)
+			failed, err = candidates.CompareIncomingLocal(ctx, group, generation, key, func() error {
+				stop()
+				return context.DeadlineExceeded
+			})
+			stop()
+			if !failed || err != nil {
+				t.Fatalf("record terminal comparison: %v, %v", failed, err)
+			}
+		}
 		if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{settlement.GroupID})
 		}); err != nil {
@@ -130,6 +156,26 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 		}
 		restore(t, `UPDATE incoming_matching_generation SET requested_generation=? WHERE group_id=?`,
 			settlement.ObservedRequestGeneration, settlement.GroupID)
+		failed, err = restarted.CompareIncomingLocal(run.ctx, group, generation+1, a, func() error {
+			t.Fatal("replayed A after B and a new generation")
+			return nil
+		})
+		if !failed || err != nil {
+			t.Fatalf("restored failure: %v, %v", failed, err)
+		}
+		calls := 0
+		for range 2 {
+			failed, err = restarted.CompareIncomingLocal(run.ctx, group, generation+1, strings.Repeat("c", 64), func() error {
+				calls++
+				return nil
+			})
+			if failed || err != nil {
+				t.Fatalf("new input: %v, %v", failed, err)
+			}
+		}
+		if calls != 2 {
+			t.Fatal("lost uncommitted success")
+		}
 		if err := save(); !errors.Is(err, persistence.ErrIncomingMatchConflict) || resume(settlement.ObservedRequestGeneration+1) != nil {
 			t.Fatalf("Local result crossed generation: %v", err)
 		}
@@ -277,6 +323,70 @@ func TestAutomaticLocalFallbackManualSettlementFencesEvidencePostgreSQL(t *testi
 				readOnePendingEdition(t, run, restarted, generation) // A stale proof must leave the edition pending.
 			})
 		}
+		// A failed edit must preserve the outage ACK for the next edit.
+		key := strings.Repeat("d", 64)
+		failed, err := restarted.CompareIncomingLocal(ctx, groupID, generation, key, func() error { return context.DeadlineExceeded })
+		if !failed || err != nil {
+			t.Fatalf("record Local failure: %v, %v", failed, err)
+		}
+		probe := result
+		probe.Evidence, probe.Failure = nil, &persistence.LocalComparisonFailure{Digest: key}
+		if err := restarted.SaveLocalCatalogResult(ctx, groupID, generation, probe); err != nil {
+			t.Fatal(err)
+		}
+		var encoded string
+		if err := run.db.NewRaw(`SELECT local_catalog_result::text FROM incoming_matching_generation
+			WHERE group_id=? AND pending_local_editions='{}' AND requested_generation=reconciled_generation`, groupID).Scan(ctx, &encoded); err != nil {
+			t.Fatal(err)
+		}
+		var saved persistence.LocalCatalogResult
+		if err := json.Unmarshal([]byte(encoded), &saved); err != nil || saved.Failure == nil || saved.Failure.Digest != key || len(saved.Evidence) != 0 {
+			t.Fatalf("Local failure became a miss: %v", err)
+		}
+		if err := restarted.ValidateLocalBeforeMusicBrainzForTest(ctx, groupID, saved); err != nil {
+			t.Fatal(err)
+		}
+		saved.Failure.ChangedDigest = "stale"
+		if err := restarted.ValidateLocalBeforeMusicBrainzForTest(ctx, groupID, saved); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("stale Local failure released MB: %v", err)
+		}
+		if saved.OutageRunID == nil || *saved.OutageRunID != settlement.OutageRunID {
+			t.Fatalf("failed edit lost outage receipt: %v", saved.OutageRunID)
+		}
+		// Change the candidate without rewriting the group's saved result.
+		edit := func(title string) {
+			t.Helper()
+			if _, err := run.db.NewRaw(`WITH edited AS (
+				UPDATE provider_release SET title=? WHERE id=? RETURNING id
+			) UPDATE incoming_matching_generation SET pending_local_editions=
+				jsonb_build_object(edited.id::text, ?::text) FROM edited WHERE group_id=?`,
+				title, result.ReleaseIDs[0], uuid.NewString(), groupID).Exec(ctx); err != nil {
+				t.Fatal(err)
+			}
+			result.Changes = readOnePendingEdition(t, run, restarted, generation)
+			selection, err := restarted.LocalEditionFinalists(ctx, result.Changes.IDs)
+			if err != nil || selection.HeaderDigest == result.HeaderDigest {
+				t.Fatalf("expected a changed Local edition: %v", err)
+			}
+			result.HeaderDigest, result.LayoutDigest = selection.HeaderDigest, selection.Layouts.Digest
+		}
+		edit("Unrelated Edition")
+		if !result.Changes.RefreshMiss {
+			t.Fatal("failed Local comparison did not request fresh evidence")
+		}
+		miss := result
+		miss.Evidence = evidence
+		if err := restarted.SaveLocalCatalogResult(ctx, groupID, generation, miss); err != nil {
+			t.Fatal(err)
+		}
+		var consumed bool
+		if err := run.db.NewRaw(`SELECT pending_local_editions='{}' AND local_catalog_result->>'outage_run_id'=?::text
+			AND local_catalog_result->'evidence'=?::jsonb AND NOT jsonb_exists(local_catalog_result, 'failure')
+			FROM incoming_matching_generation WHERE group_id=?`, settlement.OutageRunID, string(evidence), groupID).Scan(ctx, &consumed); err != nil || !consumed {
+			t.Fatalf("miss after failure left a pending edit or lost outage receipt: %v", err)
+		}
+		edit("Edited Fixture Album")
+		commit.HeaderDigest, commit.LayoutDigest = result.HeaderDigest, result.LayoutDigest
 		if err := restarted.SaveLocalCatalogResult(ctx, groupID, generation, result); err != nil {
 			t.Fatal(err)
 		}

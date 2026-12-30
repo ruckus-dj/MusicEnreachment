@@ -147,6 +147,7 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		delivery.Claim.RiverAttempt < 1 || delivery.Revision != ready.Revision {
 		return false, errors.New("dispatch current fallback calculation: invalid delivery")
 	}
+	var observation fallbackObservation
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -186,12 +187,16 @@ func (repository *SetupManagerRepository) DispatchCurrentFallbackCalculationForD
 		if err != nil {
 			return err
 		}
+		observation.transition(owner.operation, next)
 		err = owner.transition(ctx, tx, client, next, time.Now().UTC())
 		changed = err == nil
 		return err
 	})
 	if errors.Is(err, errMatchingClaimLost) {
 		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
 	}
 	return changed && err == nil, err
 }

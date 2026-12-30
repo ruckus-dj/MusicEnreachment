@@ -1213,6 +1213,9 @@ type matchingDependencyWake struct {
 }
 
 func settleMatchingProviderDependencies(ctx context.Context, tx bun.Tx, client RiverInserter, operation *Operation) error {
+	if err := settleMediaProvider(ctx, tx, client, operation, false); err != nil {
+		return err
+	}
 	if operation.MandatoryArtistSearch {
 		return errors.New("mandatory artist search requires exact dependency settlement")
 	}
@@ -2272,6 +2275,7 @@ func obsoleteQuiescedMatchingRunRetirementEligible(ctx context.Context, tx bun.T
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request
 		    JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id
 		    WHERE request.parent_run_id=run.id)
+		  AND NOT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=run.id AND recheck_job_id IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request LEFT JOIN operation child ON child.id=request.apply_operation_id
 		    LEFT JOIN river_job job ON job.id=child.river_job_id WHERE request.parent_run_id=run.id AND
 		      (child.id IS NULL OR child.state NOT IN ('succeeded','failed') OR child.finished_at IS NULL
@@ -2365,6 +2369,13 @@ func lockMatchingProofRetirement(ctx context.Context, tx bun.Tx, runID uuid.UUID
 // in this transaction. Keep applied decisions keyed by group and revision,
 // without retaining the retired run as a replay authority.
 func deleteRetiredMatchingProof(ctx context.Context, tx bun.Tx, runID uuid.UUID, parentStates []string) error {
+	var pending bool
+	if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=? AND recheck_job_id IS NOT NULL)`, runID).Scan(ctx, &pending); err != nil {
+		return err
+	}
+	if pending {
+		return ErrIncomingMatchConflict
+	}
 	statements := []struct{ name, sql string }{
 		{"settled apply links", `UPDATE matching_apply_request request SET parent_run_id=NULL WHERE parent_run_id=? AND EXISTS (SELECT FROM matching_apply_receipt receipt WHERE receipt.apply_operation_id=request.apply_operation_id)`},
 		{"apply requests", `DELETE FROM matching_apply_request WHERE parent_run_id=?`},
@@ -2407,6 +2418,7 @@ func fallbackRunRetirementEligible(ctx context.Context, tx bun.Tx, runID uuid.UU
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request
 		    JOIN publication_automatic_album album ON album.receipt_operation_id=request.apply_operation_id
 		    WHERE request.parent_run_id=run.id)
+		  AND NOT EXISTS (SELECT FROM matching_apply_request WHERE parent_run_id=run.id AND recheck_job_id IS NOT NULL)
 		  AND NOT EXISTS (SELECT 1 FROM matching_apply_request request JOIN operation child ON child.id=request.apply_operation_id
 		    LEFT JOIN river_job job ON job.id=child.river_job_id WHERE request.parent_run_id=run.id AND
 			      (child.state <> 'succeeded' OR child.finished_at IS NULL OR child.finished_at >= LEAST(?::timestamptz, transaction_timestamp() - interval '24 hours')

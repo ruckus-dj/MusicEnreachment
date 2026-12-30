@@ -135,14 +135,14 @@ func replacePublishedEdition(ctx context.Context, tx bun.Tx, releaseID uuid.UUID
 	}
 	if len(blocked) == 0 {
 		// Roll back even the first changed binding if the last one conflicts.
-		err = tx.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			if err := guardMatchingAlbumAuthority(ctx, tx, []uuid.UUID{releaseID}); err != nil {
+		err = tx.RunInTx(ctx, nil, func(_ context.Context, nested bun.Tx) error {
+			if err := guardMatchingAlbumAuthority(ctx, nested, []uuid.UUID{releaseID}); err != nil {
 				return err
 			}
-			if err := movePublishedEdition(ctx, tx, releaseID, album, target, tracks, &blocked); err != nil {
+			if err := movePublishedEdition(ctx, nested, releaseID, album, target, tracks, &blocked); err != nil {
 				return err
 			}
-			return reconcileConfirmedAlbum(ctx, tx, releaseID, albumAutomaticRefresh)
+			return reconcileConfirmedAlbum(ctx, nested, releaseID, albumAutomaticRefresh)
 		})
 		if !errors.Is(err, ErrMatchingAlbumReview) {
 			return err

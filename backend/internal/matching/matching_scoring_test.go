@@ -193,6 +193,10 @@ func TestExperimentTrack(t *testing.T) {
 	delete(file.Tags, "TITLE")
 	check(ExperimentTrack{Title: "03 Song", RecordingDuration: new(199.5)}, 6, 2.0/6)
 	check(ExperimentTrack{AcoustID: new(0.0), Duration: new(0.0)}, 4, 0)
+	check(ExperimentTrack{RecordingDuration: file.Duration}, 2, 1)
+	for _, length := range []float64{0, -1, math.NaN(), math.Inf(1)} {
+		check(ExperimentTrack{Duration: &length, RecordingDuration: file.Duration}, 0, 0)
+	}
 
 	file.Tags["TITLE"] = []string{"SONG!"}
 	file.Tags["ARTIST"] = []string{"Slim feat. Rihanna"}

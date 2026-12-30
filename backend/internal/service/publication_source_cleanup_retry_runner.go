@@ -105,7 +105,7 @@ func (runner *PublicationSourceCleanupExplicitRetryRunner) ExecutePublicationSou
 			if native == persistence.PublicationSourceCleanupNativeUnresolved {
 				outcome = sourcefs.SourceRemovalUncertain
 			}
-			err = classifyPublicationSourceRemoval(native, deliverydiagnostic.WithFacts(err, describeNativePublicationSourceCleanupFailure(outcome, err)))
+			err = classifyPublicationSourceRemoval(native, deliverydiagnostic.WithFacts(err, describeNativePublicationSourceCleanupFailure(ctx, outcome, err)))
 			nativeDecision = filedecision.KindOf(err)
 			return native, err
 		})

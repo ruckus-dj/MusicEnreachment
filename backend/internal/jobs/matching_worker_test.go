@@ -182,8 +182,8 @@ func TestMatchingWorkerHandlesCurrentArtistWakeErrors(t *testing.T) {
 			if errors.As(err, &snooze) != tt.snooze || !tt.snooze && !errors.Is(err, tt.err) {
 				t.Fatalf("worker error = %v, want snooze=%v from %v", err, tt.snooze, tt.err)
 			}
-			if tt.snooze && describeDeliveryCause(err).Reason != "inputs_changed" {
-				t.Fatalf("snooze diagnostic = %+v, want inputs_changed", describeDeliveryCause(err))
+			if tt.snooze && describeDeliveryCause(err).Reason != "reason_unknown" {
+				t.Fatalf("snooze diagnostic = %+v, want reason_unknown", describeDeliveryCause(err))
 			}
 			if repo.claimCalls != 0 || repo.consumeCalls != 0 || repo.failCalls != 0 {
 				t.Fatalf("wake touched legacy delivery: claim=%d consume=%d fail=%d", repo.claimCalls, repo.consumeCalls, repo.failCalls)

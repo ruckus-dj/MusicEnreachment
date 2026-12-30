@@ -356,7 +356,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	logSourceAnalysisStep(ctx, fence, "", 0, "prepare_input", prepareStarted, maintenanceReason(err), err != nil)
 	if err != nil {
 		if errors.Is(err, service.ErrSourceAnalysisInputChanged) || digest != nil && errors.Is(err, service.ErrSourceAnalysisInputMissing) {
-			err := worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+			err := worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, err)
 			return deliverydiagnostic.WithFacts(err, deliverydiagnostic.Facts{
 				Action: deliverydiagnostic.ActionPrepareFile,
 				Stage:  deliverydiagnostic.StagePreparingFile,
@@ -395,7 +395,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		logSourceAnalysisComputation(ctx, fence, persistence.SourceStepSHA256, attempt, started, prepared.SHA256.State)
 		if err := input.Validate(ctx); err != nil {
 			if errors.Is(err, service.ErrSourceAnalysisInputChanged) {
-				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, err)
 			}
 			return worker.failClaimedSteps(ctx, operation, jobID, executions, claims,
 				safeAnalysisReadFailure(err, "The source file could not be checked before saving the digest."), analysisInputDiagnostic(err, deliverydiagnostic.StageAnalyzingSource))
@@ -423,7 +423,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 	if _, hashed := byStep[persistence.SourceStepSHA256]; hashed && len(steps) > 0 {
 		if err := input.Validate(ctx); err != nil {
 			if errors.Is(err, service.ErrSourceAnalysisInputChanged) || errors.Is(err, service.ErrSourceAnalysisInputMissing) {
-				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims)
+				return worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, err)
 			}
 			return worker.failClaimedSteps(ctx, operation, jobID, executions, claims, safeAnalysisReadFailure(err, "The source file could not be checked before analysis."), analysisInputDiagnostic(err, deliverydiagnostic.StageAnalyzingSource))
 		}
@@ -514,7 +514,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		if errors.Is(outcome.err, service.ErrSourceAnalysisInputChanged) || errors.Is(outcome.err, service.ErrSourceAnalysisInputMissing) {
 			inputChanged = true
 			cancelRunners()
-			invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.step)
+			invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.err, outcome.step)
 			continue
 		}
 		if outcome.err != nil {
@@ -526,7 +526,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 			if errors.Is(err, service.ErrSourceAnalysisInputChanged) || errors.Is(err, service.ErrSourceAnalysisInputMissing) {
 				inputChanged = true
 				cancelRunners()
-				invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, outcome.step)
+				invalidationErr = worker.invalidateChangedInput(ctx, operation, jobID, executions, claims, err, outcome.step)
 				continue
 			}
 			failures = append(failures, worker.failStep(ctx, operation, byStep[outcome.step], outcome.step, claims[outcome.step], jobID,
@@ -539,7 +539,7 @@ func (worker *SourceAnalysisWorker) runWorkGroup(ctx context.Context, operation 
 		}
 	}
 	if inputChanged {
-		if invalidationErr != nil && !errors.Is(invalidationErr, service.ErrSourceAnalysisInputChanged) {
+		if invalidationErr != nil {
 			return invalidationErr
 		}
 		return service.ErrSourceAnalysisInputChanged
@@ -579,7 +579,7 @@ func (worker *SourceAnalysisWorker) retireStagedArtifact(ctx context.Context, fe
 	}
 }
 
-func (worker *SourceAnalysisWorker) invalidateChangedInput(ctx context.Context, operation *persistence.Operation, jobID int64, executions []persistence.SourceAnalysisExecution, claims map[persistence.SourceStepName]int, changedSteps ...persistence.SourceStepName) error {
+func (worker *SourceAnalysisWorker) invalidateChangedInput(ctx context.Context, operation *persistence.Operation, jobID int64, executions []persistence.SourceAnalysisExecution, claims map[persistence.SourceStepName]int, cause error, changedSteps ...persistence.SourceStepName) error {
 	step := persistence.SourceStepName("")
 	if len(changedSteps) != 0 {
 		step = changedSteps[0]
@@ -599,6 +599,15 @@ func (worker *SourceAnalysisWorker) invalidateChangedInput(ctx context.Context, 
 		WorkID: executions[0].Work.ID, OperationID: operation.ID, OperationAttempt: operation.Attempt, JobID: jobID, Step: step,
 	}, claims[step]); err != nil {
 		return fmt.Errorf("invalidate changed source analysis work: %w", err)
+	}
+	if facts := deliverydiagnostic.FactsOf(cause); facts.Reason == deliverydiagnostic.ReasonFileVersionUnavailable {
+		return deliverydiagnostic.WithFacts(service.ErrSourceAnalysisInputChanged, facts)
+	}
+	if deliverydiagnostic.HasInputChange(cause) {
+		return deliverydiagnostic.WithFacts(service.ErrSourceAnalysisInputChanged, deliverydiagnostic.Facts{Reason: "inputs_changed"})
+	}
+	if errors.Is(cause, service.ErrSourceAnalysisInputMissing) {
+		return deliverydiagnostic.WithFacts(service.ErrSourceAnalysisInputChanged, deliverydiagnostic.Facts{Reason: deliverydiagnostic.ReasonSourcePathUnavailable})
 	}
 	return service.ErrSourceAnalysisInputChanged
 }

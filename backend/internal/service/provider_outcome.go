@@ -68,8 +68,10 @@ func providerReason(code string) string {
 		code = "provider_result_missing"
 	case "provider_result_save_failed", "save_failed", "refresh_reservation_failed":
 		code = "database_error"
-	case "provider_configuration_changed", "configuration_changed", "configuration_unavailable", "source_changed":
-		code = "inputs_changed"
+	case "configuration_unavailable":
+		code = "provider_unavailable"
+	case "provider_configuration_changed", "configuration_changed", "source_changed":
+		code = "reason_unknown"
 	}
 	return code
 }

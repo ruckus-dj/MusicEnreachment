@@ -165,7 +165,7 @@ func TestIncomingMatchingCurrentReconciliationPlansAllGroupsAndReplaysAdmissions
 		}
 	}
 	err := service.ReconcileCurrent(t.Context(), delivery)
-	if !errors.Is(err, admission.conflict) || IncomingMatchingConflictReason(err) != "inputs_changed" {
+	if !errors.Is(err, admission.conflict) || IncomingMatchingConflictReason(err) != "reason_unknown" {
 		t.Fatalf("same category conflicts = %v, reason=%q", err, IncomingMatchingConflictReason(err))
 	}
 

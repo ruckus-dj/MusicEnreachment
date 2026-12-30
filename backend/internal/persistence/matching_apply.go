@@ -93,7 +93,7 @@ func rejectManualOnlyMatchingEvaluation(evidence json.RawMessage) error {
 
 // ApplyMatchingOperation applies one immutable automatic group intent and
 // settles the child operation with its receipt in the same transaction.
-func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Context, operationID uuid.UUID, riverJobID int64, executionEpoch int64, calculate MatchingApplyCalculator) (bool, error) {
+func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Context, operationID uuid.UUID, riverJobID int64, executionEpoch int64, project MatchingApplyKey) (bool, error) {
 	observed, err := repository.GetOperation(ctx, operationID)
 	if err != nil || !matchingApplyOwnsDelivery(observed, riverJobID, executionEpoch) {
 		return false, err
@@ -102,7 +102,7 @@ func (repository *SetupManagerRepository) ApplyMatchingOperation(ctx context.Con
 	if err != nil {
 		return false, err
 	}
-	check, err := repository.checkMatchingApply(ctx, intent, calculate)
+	check, err := repository.checkMatchingApply(ctx, intent, project, false)
 	if err != nil {
 		return false, err
 	}

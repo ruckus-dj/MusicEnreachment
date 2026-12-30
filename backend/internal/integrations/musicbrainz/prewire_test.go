@@ -69,7 +69,7 @@ func TestPreWireCheckRunsAfterPublicAdmission(t *testing.T) {
 		t.Fatalf("provider error lost pre-wire sentinel: %v", err)
 	}
 	event := readExchangeLogs(t, logs, 1)[0]
-	requireExchangeFields(t, event, map[string]any{"reason": "not_dispatched"}, "stage", "status", "wire_duration_us", "body_read_us",
+	requireExchangeFields(t, event, map[string]any{"reason": "not_dispatched", "transport_entered": false, "wrote_request_trace": "unknown"}, "stage", "status", "wire_duration_us", "body_read_us",
 		"wrote_request_us", "first_response_header_byte_us", "connection_reused", "dns_us", "connect_us", "tls_us")
 	if event["rate_admission_us"] == nil {
 		t.Fatal("pre-wire denial omitted an observed rate admission")

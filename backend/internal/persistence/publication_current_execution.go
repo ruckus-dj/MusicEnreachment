@@ -50,6 +50,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 	var delivery *publicationDeliverySnapshot
 	var snapshot *currentExecutionSnapshot
 	diagnosticSaved := false
+	returnFacts := publicationReturnDiagnostic
 	err := repository.db.RunInTx(ctx, publicationStartSnapshotOptions(), func(ctx context.Context, tx bun.Tx) error {
 		var err error
 		delivery, err = readPublicationStartDelivery(ctx, tx, guard, "plan current publication execution")
@@ -60,7 +61,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 			delivery.Attempt.PreparedCandidate != nil || delivery.Attempt.CurrentFirstScope != nil {
 			return ErrPublicationAdmissionConflict
 		}
-		snapshot, err = readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput)
+		snapshot, err = readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput, &returnFacts)
 		return err
 	})
 	if err != nil {
@@ -106,7 +107,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 				return err
 			}
 		}
-		current, err := readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput)
+		current, err := readCurrentExecutionSnapshot(ctx, tx, delivery, openedOutput, nil)
 		if err != nil {
 			return err
 		}
@@ -120,7 +121,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 				return err
 			}
 			if !unchanged {
-				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard)
+				diagnosticSaved, err = writePublicationReturnDiagnosticTx(ctx, tx, guard, returnFacts)
 			}
 			return err
 		case "lyrics_unchanged":
@@ -158,7 +159,7 @@ func (repository *SetupManagerRepository) StartCurrentPublicationExecution(ctx c
 		return nil, err
 	}
 	if diagnosticSaved {
-		deliverydiagnostic.ReportCommittedFailure(ctx, publicationReturnDiagnostic)
+		deliverydiagnostic.ReportCommittedFailure(ctx, returnFacts)
 	}
 	if snapshot.disposition != "" {
 		return nil, nil
@@ -186,7 +187,7 @@ type currentMoveQuality struct {
 	format    publication.AudioPublicationFormat
 }
 
-func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, openedOutput string) (*currentExecutionSnapshot, error) {
+func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publicationDeliverySnapshot, openedOutput string, facts *deliverydiagnostic.Facts) (*currentExecutionSnapshot, error) {
 	attempt := delivery.Attempt
 	input, err := DecodePublicationInputs(attempt.FrozenInputs)
 	if err != nil {
@@ -246,6 +247,9 @@ func readCurrentExecutionSnapshot(ctx context.Context, tx bun.Tx, delivery *publ
 			// A refresh may have acquired a different title while the assets job ran.
 			// Return it for planning against that delta instead of reusing the old key.
 			if input.ProviderTags.Refresh != nil && !sameLyricsTags(admittedTags, input.DesiredTags) {
+				if facts != nil && deliverydiagnostic.ReportInputDifference(ctx, "lyrics_tags", admittedTags != nil, input.DesiredTags != nil, true) {
+					facts.Reason = "inputs_changed"
+				}
 				snapshot.disposition = "returned"
 			} else {
 				fresh, err := validateAutomaticLyricsRetryCurrentAuthority(ctx, tx, &attempt, input)

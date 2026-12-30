@@ -42,9 +42,7 @@ func IncomingMatchingConflictReason(err error) string {
 		return "reason_unknown"
 	case errors.Is(err, ErrIncomingMatchingSearchBusy), errors.Is(err, persistence.ErrSecondaryCatalogBusy):
 		return "resource_busy"
-	case errors.Is(err, persistence.ErrIncomingGroupingInvalidated),
-		errors.Is(err, persistence.ErrIncomingMatchingGroupingDirty),
-		errors.Is(err, persistence.ErrIncomingMatchingAdmissionInputsChanged):
+	case deliverydiagnostic.HasInputChange(err):
 		return "inputs_changed"
 	case errors.Is(err, persistence.ErrIncomingGroupingConflict), errors.Is(err, persistence.ErrIncomingMatchConflict):
 		return "reason_unknown"
@@ -189,7 +187,8 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 	var conflict error
 	var conflictSQLState string
 	var mixed bool
-	for _, request := range requests {
+	for i, request := range requests {
+		ctx := deliverydiagnostic.WithRequestOrdinal(ctx, i+1, request.RequestedGeneration)
 		groupID := request.GroupID
 		group, exists := groups[groupID]
 		if request.LocalOnly && (!exists || group.Authority.Mode != "automatic" || len(group.Group.UnreadyMembers) != 0) {
@@ -293,21 +292,33 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		} else {
 			err = service.searchCurrentCatalogs(ctx, group, captures, delivery, request.RequestedGeneration)
 		}
-		if request.ScheduledCatalog != "" && (errors.Is(err, persistence.ErrIncomingMatchConflict) ||
-			errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || errors.Is(err, persistence.ErrMatchingLocalCatalogLocked)) {
+		matchConflict := errors.Is(err, persistence.ErrIncomingMatchConflict)
+		skipScheduled := request.ScheduledCatalog != "" && (matchConflict ||
+			errors.Is(err, ErrIncomingMatchingReconciliationDeferred) || errors.Is(err, persistence.ErrMatchingLocalCatalogLocked))
+		var state string
+		if matchConflict || skipScheduled {
+			state = deliverydiagnostic.SQLStateOf(err)
+			if state == "" {
+				state = deliverydiagnostic.FactsOf(err).SQLState
+			}
+			if state != "" {
+				deliverydiagnostic.ReportConflictSQLState(ctx, state, false)
+			}
+		}
+		if skipScheduled {
 			continue
 		}
 		if request.LocalOnly && (errors.Is(err, persistence.ErrIncomingMatchingTargetInactive) ||
 			errors.Is(err, persistence.ErrCatalogDisabled) || errors.Is(err, persistence.ErrMatchingTargetNeedsRefresh)) {
 			continue
 		}
-		if errors.Is(err, persistence.ErrIncomingMatchConflict) {
+		if matchConflict {
 			// A competing delivery can finish immediately. Keep processing
 			// other groups and preserve the worker's short conflict retry.
 			if conflict != nil && IncomingMatchingConflictReason(conflict) != IncomingMatchingConflictReason(err) {
 				mixed = true
 			}
-			if state := deliverydiagnostic.SQLStateOf(err); state != "" {
+			if state != "" {
 				conflictSQLState = state
 			}
 			conflict = err

@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/tools"
@@ -483,7 +484,8 @@ func (repository *SetupManagerRepository) admitPublicationTx(ctx context.Context
 		if currentAlbum {
 			return uuid.Nil, ErrAutomaticAlbumPositionSuperseded
 		}
-		return uuid.Nil, fmt.Errorf("admit publication: output epoch changed: %w", ErrPublicationAdmissionInputsChanged)
+		return uuid.Nil, fmt.Errorf("admit publication: output epoch changed: %w",
+			deliverydiagnostic.InputChange(ctx, ErrPublicationAdmissionInputsChanged, "output_epoch", true, true, true))
 	}
 	// Observe the slot before checking CURRENT and any matching bridge.
 	// Its revision is independent of producer demand and catalog writes.

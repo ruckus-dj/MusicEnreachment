@@ -34,7 +34,8 @@ func readAutomaticAlbumAssetDemands(ctx context.Context, tx bun.Tx, row *automat
 
 func readAutomaticFirstCoverDemand(ctx context.Context, tx bun.Tx, row *automaticAlbumPrerequisiteRow) (*automaticFirstCoverDemand, error) {
 	var cover automaticFirstCoverDemand
-	err := tx.NewRaw(`SELECT position_id,edition_id,COALESCE(job_id,0) AS job_id,exhausted,fallback
+	err := tx.NewRaw(`SELECT position_id,edition_id,COALESCE(job_id,0) AS job_id,exhausted,fallback,
+		COALESCE(mb_checkpoint->>'stage','') AS media_stage,mb_operation_id,mb_attempt
 		FROM publication_automatic_album_cover_demand WHERE apply_operation_id=? AND album_delivery=?`,
 		row.ApplyOperationID, row.Delivery).Scan(ctx, &cover)
 	if errors.Is(err, sql.ErrNoRows) {

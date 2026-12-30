@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/uptrace/bun"
@@ -144,7 +145,7 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 				return fmt.Errorf("automatic fallback matching admission: read request generation: %w", err)
 			}
 			if requested != admission.RequestGeneration {
-				return ErrIncomingMatchingAdmissionInputsChanged
+				return deliverydiagnostic.GenerationChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, admission.RequestGeneration, requested)
 			}
 		}
 		var group struct {
@@ -170,8 +171,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 		// The admission fence binds the exact active-ready subset. The raw group
 		// revision stays in the capture and matching_run_target for seals and
 		// historical Local album/recheck evidence.
-		if IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)) != admission.ExpectedGroupRevision {
-			return ErrIncomingMatchingAdmissionInputsChanged
+		if active := IncomingActiveRevision(group.Revision, activity.ReadyCount, domain.MediaMembers(activity.ActiveReady)); active != admission.ExpectedGroupRevision {
+			return deliverydiagnostic.InputChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, "active_group_revision", true, active != "", true)
 		}
 		capture, err := captureAutomaticArtistTarget(ctx, tx, admission.GroupID, group.Revision, authorityRevision, activity.ActiveReady, activity.ReadyCount)
 		if err != nil {
@@ -198,7 +199,8 @@ func (repository *SetupManagerRepository) AdmitAutomaticFallbackMatchingRun(ctx 
 			return fmt.Errorf("automatic fallback matching captured plan is invalid: %w", err)
 		}
 		if artistBearing || !bytes.Equal(planBytes, expectedBytes) {
-			return fmt.Errorf("automatic fallback matching plan differs from captured metadata: %w", ErrIncomingMatchingAdmissionInputsChanged)
+			return fmt.Errorf("automatic fallback matching plan differs from captured metadata: %w",
+				deliverydiagnostic.InputChange(ctx, ErrIncomingMatchingAdmissionInputsChanged, "fallback_plan", len(planBytes) != 0, len(expectedBytes) != 0, !bytes.Equal(planBytes, expectedBytes)))
 		}
 		metadataDigest, err := matchingMetadataCaptureDigest(metadata)
 		if err != nil {

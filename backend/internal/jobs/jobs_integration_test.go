@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/publication"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -148,6 +149,14 @@ func TestRiverRejectsUnconfiguredQueuesWithoutPartialBatch(t *testing.T) {
 	}
 	defer listener.Close()
 
+	// Refuse a mixed batch before the first insert.
+	if _, err := client.InsertMany(ctx, []river.InsertManyParams{
+		{Args: service.ScanSourceJobArgs{OperationID: uuid.New()}},
+		{Args: service.ScanSourceJobArgs{OperationID: uuid.New()}, InsertOpts: &river.InsertOpts{Queue: persistence.MusicBrainzFetchQueue}},
+	}); !errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
+		t.Fatalf("unregistered MusicBrainz insertion: %v", err)
+	}
+
 	cases := []struct {
 		queue   string
 		options *river.InsertOpts
@@ -193,6 +202,9 @@ type pipelineQueueProbe[T river.JobArgs] struct {
 }
 
 func (worker *pipelineQueueProbe[T]) Work(ctx context.Context, job *river.Job[T]) error {
+	if musicbrainz.HasDelivery(ctx) != (job.Queue == persistence.MusicBrainzFetchQueue) {
+		return errors.New("wrong delivery context for queue")
+	}
 	worker.started <- pipelineDelivery{id: job.ID, queue: job.Queue, kind: job.Kind}
 	select {
 	case <-worker.release:

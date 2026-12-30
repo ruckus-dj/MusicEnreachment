@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/sourcefs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -128,7 +129,12 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 		work.SourceRootID != root.ID || location.SourceRootID != root.ID ||
 		location.RelativePath != work.RelativePath ||
 		!fileversion.Same(location.SizeBytes, location.Mtime, work.SizeBytes, work.Mtime) {
-		return nil, fmt.Errorf("prepare source analysis input: source work identity is stale: %w", persistence.ErrSourceAnalysisStale)
+		cause := persistence.ErrSourceAnalysisStale
+		if work.SourceRootID == root.ID && location.SourceRootID == root.ID {
+			cause = deliverydiagnostic.InputChange(ctx, cause, "configured_path", work.ConfiguredPath != "", root.ConfiguredPath != "", work.ConfiguredPath != root.ConfiguredPath)
+			cause = deliverydiagnostic.InputChange(ctx, cause, "relative_path", work.RelativePath != "", location.RelativePath != "", work.RelativePath != location.RelativePath)
+		}
+		return nil, fmt.Errorf("prepare source analysis input: source work identity is stale: %w", cause)
 	}
 	if mode == "in_place" {
 		pinnedRoot, openErr := preparer.sourceOpen.OpenRoot(ctx, work.InventoryPath)
@@ -285,8 +291,10 @@ func (preparer *SourceAnalysisInputPreparer) PrepareMode(ctx context.Context, fe
 	}
 	copied, err := copySourceOnce(ctx, sourceFile, outputFile, work.SizeBytes)
 	if err != nil {
-		if ctx.Err() == nil && errors.Is(preparer.verifySourceFileVersion(ctx, work, sourceFile), ErrSourceAnalysisInputChanged) {
-			err = errors.Join(err, ErrSourceAnalysisInputChanged)
+		if ctx.Err() == nil {
+			if versionErr := preparer.verifySourceFileVersion(ctx, work, sourceFile); errors.Is(versionErr, ErrSourceAnalysisInputChanged) {
+				err = errors.Join(err, versionErr)
+			}
 		}
 		return failAcquisition(fmt.Errorf("copy source into staged artifact: %w", err))
 	}
@@ -516,7 +524,7 @@ func (preparer *SourceAnalysisInputPreparer) verifyCurrentSourceVersion(ctx cont
 	if err != nil {
 		return sourceInputOpenError("stat source analysis input", err)
 	}
-	return checkSourceAnalysisVersion(work, info)
+	return checkSourceAnalysisVersion(ctx, work, info)
 }
 
 func (preparer *SourceAnalysisInputPreparer) invalidateMissingRetained(
@@ -601,19 +609,26 @@ func (preparer *SourceAnalysisInputPreparer) verifySourceFileVersion(ctx context
 	if err != nil {
 		return err
 	}
-	if err := checkSourceAnalysisVersion(work, info); err != nil {
+	if err := checkSourceAnalysisVersion(ctx, work, info); err != nil {
 		return err
 	}
 	return preparer.verifyCurrentSourceVersion(ctx, work)
 }
 
-func checkSourceAnalysisVersion(work *persistence.SourceAnalysisWork, info fs.FileInfo) error {
+func checkSourceAnalysisVersion(ctx context.Context, work *persistence.SourceAnalysisWork, info fs.FileInfo) error {
 	if info == nil || !info.Mode().IsRegular() {
 		return sourcefs.ErrNotRegular
 	}
 	expected := fileversion.Stamp{SizeBytes: work.SizeBytes, MTime: work.Mtime}
 	if !expected.Matches(info) {
-		return ErrSourceAnalysisInputChanged
+		if _, valid := fileversion.Observe(info); !valid || !expected.Valid() {
+			return deliverydiagnostic.WithFacts(ErrSourceAnalysisInputChanged, deliverydiagnostic.Facts{Reason: deliverydiagnostic.ReasonFileVersionUnavailable})
+		}
+		field := "source_mtime"
+		if info.Size() != work.SizeBytes {
+			field = "source_size"
+		}
+		return deliverydiagnostic.InputChange(ctx, ErrSourceAnalysisInputChanged, field, true, true, true)
 	}
 	return nil
 }

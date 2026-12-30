@@ -404,6 +404,33 @@ func TestRecordingQueuePostgreSQL(t *testing.T) {
 				next := insertManual()
 				delivery := startStampedPublicationTestDelivery(t, ctx, db, next, 1)
 				scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: config.Identity}
+				// A 503 may land between the transport check and the SQL
+				// reservation. Both the probe claim and debit must roll back.
+				row, err := client.JobGet(ctx, next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				server := [32]byte{1}
+				until := time.Now().Add(120 * time.Second).Truncate(time.Microsecond)
+				if err := fetch.cache.ExtendMusicBrainzServerCooldown(ctx, server, until); err != nil {
+					t.Fatal(err)
+				}
+				var blocked persistence.RecordingProbe
+				wire := persistence.WithRecordingProbeReservation(delivery, scope, true, ids[0], &blocked)
+				executor := persistence.NewMusicBrainzDelivery(db, client, row, &args)
+				n, err := executor.ReserveAttempt(wire, musicbrainz.DeliveryRequest{
+					Fingerprint: strings.Repeat("a", 64), ServerSHA256: server, MaxAttempts: 1,
+				})
+				var cooldown *musicbrainz.ServerCooldownError
+				var untouched bool
+				if !errors.As(err, &cooldown) || !cooldown.Until.Equal(until) || n != 0 {
+					t.Fatalf("late server deadline: attempt=%d err=%v", n, err)
+				}
+				if err := db.NewRaw(`SELECT NOT jsonb_exists(metadata,'recording_probe_mbid')
+					AND NOT EXISTS (SELECT FROM provider_musicbrainz_delivery WHERE job_id=?) FROM river_job WHERE id=?`,
+					next, next).Scan(ctx, &untouched); err != nil || !untouched {
+					t.Fatalf("probe consumed during cooldown: untouched=%v err=%v", untouched, err)
+				}
 				var wg sync.WaitGroup
 				var claimed [2]bool
 				var probes [2]string

@@ -64,6 +64,18 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalEditionChanges(ctx 
 				return err
 			}
 		}
+		if settled {
+			var prior struct {
+				Generation int64                   `json:"generation"`
+				Failure    *LocalComparisonFailure `json:"failure"`
+			}
+			if err := json.Unmarshal([]byte(batch.previous), &prior); err != nil {
+				return err
+			}
+			if prior.Generation == generation && prior.Failure != nil {
+				batch.RefreshMiss = true
+			}
+		}
 		if len(batch.IDs) != 0 {
 			batch.Layouts, err = readMatchingLocalSelectionSnapshotTx(ctx, tx, batch.IDs)
 			if err == nil {
@@ -154,7 +166,10 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 		if err := CheckCatalogEnabled(ctx, tx, "local"); err != nil {
 			return err
 		}
-		if len(result.Evidence) != 0 {
+		if result.Failure != nil && result.HeaderDigest == "" && len(batch.IDs) == 0 {
+			return ErrIncomingMatchConflict
+		}
+		if len(result.Evidence) != 0 || (result.Failure != nil && result.HeaderDigest != "") {
 			if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest); err != nil {
 				return err
 			}
@@ -167,7 +182,17 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 		if err := batch.consumeTx(ctx, tx, groupID); err != nil {
 			return err
 		}
-		if len(result.Evidence) == 0 {
+		// Commit the delivery with the Local disposition, including a
+		// superseding Local winner. On rollback neither is visible.
+		if err := resumeLocalAppliesTx(ctx, tx, repository.riverInserter, groupID); err != nil {
+			return err
+		}
+		if failure := result.Failure; failure != nil {
+			failure.remember(batch)
+			if err := failure.validate(ctx, tx, groupID); err != nil {
+				return err
+			}
+		} else if len(result.Evidence) == 0 {
 			if batch.runID != nil {
 				refresh, err := needsCurrentLocalMiss(ctx, tx, groupID, generation, *batch.runID)
 				if err != nil {
@@ -187,14 +212,17 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 			if err := json.Unmarshal([]byte(batch.previous), &previous); err != nil {
 				return err
 			}
-			miss, err := localCatalogMiss(groupID, previous.Evidence)
+			replaceable := previous.Failure != nil
+			if !replaceable {
+				replaceable, err = localCatalogMiss(groupID, previous.Evidence)
+			}
 			if err != nil || previous.Generation != generation {
 				return errAwaitCatalogEvidence
 			}
-			if !miss {
+			if !replaceable {
 				// An edit can supersede an unapplied saved winner between an
 				// isolated outage and its wake. Never replace a review decision.
-				if batch.runID == nil || !batch.RefreshMiss {
+				if result.Failure != nil || batch.runID == nil || !batch.RefreshMiss {
 					return errAwaitCatalogEvidence
 				}
 				if _, err := previous.LocalIntent(groupID); err != nil {
@@ -244,7 +272,10 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 		if err := writeLocalCatalogResult(ctx, tx, groupID, generation, result); err != nil || !batch.settled {
 			return err
 		}
-		if result.OutageRunID != nil && batch.scheduled != uuid.Nil {
+		if result.OutageRunID != nil {
+			if result.Failure != nil {
+				return nil
+			}
 			outcome, err := decodeMatchingApplyOutcome(result.Evidence)
 			if err != nil || outcome.GroupID != groupID {
 				return ErrIncomingMatchConflict
@@ -264,7 +295,7 @@ func (repository *IncomingMatchCandidateRepository) commitLocalEditionChanges(ct
 				return setup.enqueueCatalogWinner(ctx, tx, groupID, choice)
 			}
 			if choice.pending {
-				if batch.scheduled != uuid.Nil {
+				if batch.scheduled != uuid.Nil || result.Failure != nil {
 					return nil
 				}
 				if miss, _ := localCatalogMiss(groupID, result.Evidence); miss {
@@ -324,6 +355,10 @@ func (batch *LocalEditionChanges) consumeTx(ctx context.Context, tx bun.Tx, grou
 	} else if n != 1 {
 		return ErrIncomingMatchConflict
 	}
+	return batch.validateInputs(ctx, tx)
+}
+
+func (batch *LocalEditionChanges) validateInputs(ctx context.Context, tx bun.Tx) error {
 	if len(batch.IDs) > 0 {
 		if err := lockMatchingLocalCatalogEvidenceTx(ctx, tx, batch.IDs, false); err != nil {
 			return err

@@ -226,7 +226,8 @@ func Run(ctx context.Context, config Config) error {
 	checkMusicBrainz := func(ctx context.Context) error {
 		return persistence.CheckCatalogEnabled(ctx, db, "musicbrainz")
 	}
-	governedHTTPClient := musicbrainz.NewCatalogHTTPClient(musicBrainzGate, selfHostedPool, checkMusicBrainz)
+	providerCache := persistence.NewProviderCacheRepository(db)
+	governedHTTPClient := musicbrainz.NewCatalogHTTPClientWithCooldown(musicBrainzGate, selfHostedPool, checkMusicBrainz, providerCache)
 	connectivityChecker := musicbrainz.NewClientWithHTTPClient(governedHTTPClient)
 	acoustIDHTTPClient := &http.Client{Transport: acoustid.NewPublicTransport(nil), Timeout: acoustid.RequestTimeout}
 	acoustIDVerifier := acoustid.NewClient(acoustIDHTTPClient, nil)
@@ -258,7 +259,7 @@ func Run(ctx context.Context, config Config) error {
 	)
 	operationService, apiOperations, riverSlot := newOperationServices(setupManagerRepository, riverSlot, sourceAnalysis)
 	genreCatalog.WithOperations(operationService)
-	providerCache := persistence.NewProviderCacheRepository(db).WithLibraryArtworkJobs(riverSlot)
+	providerCache.WithLibraryArtworkJobs(riverSlot)
 	providerCache.SetPublicationMatchingScorer(service.ScorePublicationMatchingCapture)
 	providerFetch := service.NewProviderFetchService(registry, providerFactory, providerCache).WithDurableOperations(setupManagerRepository, riverSlot)
 	matchingReconcileDispatcher := incomingMatchingReconcileDispatcher{

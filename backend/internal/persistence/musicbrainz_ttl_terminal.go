@@ -116,5 +116,8 @@ func (repository *SetupManagerRepository) RecoverTerminalMusicBrainzTTL(ctx cont
 			changedIDs = append(changedIDs, operation.ID)
 		}
 	}
+	if jobID == nil {
+		mandatoryErr = errors.Join(mandatoryErr, cleanupOrphanedMediaVersions(ctx, repository.db))
+	}
 	return changedIDs, mandatoryErr
 }

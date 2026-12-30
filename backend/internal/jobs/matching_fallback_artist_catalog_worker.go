@@ -27,13 +27,18 @@ func (worker *FallbackArtistCatalogWorker) Work(ctx context.Context, job *river.
 	err := worker.Acquisition.FetchFallbackArtistCatalog(ctx, persistence.FallbackArtistDelivery{
 		FallbackArtistCatalogArgs: job.Args, JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt,
 	})
+	return artistCatalogDeliveryError(ctx, err)
+}
+
+func artistCatalogDeliveryError(ctx context.Context, err error) error {
 	if musicbrainz.DeliveryDeferred(ctx) || errors.Is(err, musicbrainz.ErrDeliveryDeferred) {
 		return musicbrainz.ErrDeliveryDeferred
 	}
 	if errors.Is(err, persistence.ErrMusicBrainzDeliveryJournal) {
 		return err
 	}
-	if musicbrainz.TerminalRequestFailure(err) || errors.Is(err, musicbrainz.ErrDeliveryDeadline) {
+	if musicbrainz.TerminalRequestFailure(err) || errors.Is(err, musicbrainz.ErrDeliveryDeadline) ||
+		errors.Is(err, service.ErrInvalidArtistDiscographyEvidence) {
 		return river.JobCancel(err)
 	}
 	return err

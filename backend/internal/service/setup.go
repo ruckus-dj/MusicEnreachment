@@ -163,9 +163,6 @@ type InstallationLookup interface {
 }
 
 func NewSetup(store settings.Store, registry *settings.Registry, platform settings.PlatformState, installations InstallationLookup, checker musicbrainz.Checker) *SetupService {
-	if checker == nil {
-		checker = musicbrainz.NewClient()
-	}
 	return &SetupService{
 		store:             store,
 		registry:          registry,
@@ -688,6 +685,9 @@ func (s *SetupService) checkMusicBrainz(ctx context.Context, config settings.Mus
 }
 
 func (s *SetupService) checkMusicBrainzConnectivity(ctx context.Context, config settings.MusicBrainzConfig) (musicbrainz.CheckResult, error) {
+	if client, ok := s.musicbrainzClient.(*musicbrainz.Client); s.musicbrainzClient == nil || (ok && client == nil) {
+		return musicbrainz.CheckResult{}, errors.New("MusicBrainz connectivity checker is unavailable")
+	}
 	auth, err := s.registry.ReadMusicBrainzBasicAuth(ctx, config)
 	if err != nil {
 		return musicbrainz.CheckResult{}, fmt.Errorf("read MusicBrainz credentials: %w", err)
