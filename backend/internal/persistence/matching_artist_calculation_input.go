@@ -42,7 +42,8 @@ type CurrentArtistCalculationInput struct {
 // The publisher must independently validate delivery ownership and current input.
 type CurrentArtistCalculationStart struct {
 	CurrentArtistCalculationInput
-	Order int64
+	Order       int64
+	Publication *ArtistCalculationPublication `json:"-"`
 }
 
 // ReadCurrentArtistCalculationStart reads a coherent snapshot for scoring.

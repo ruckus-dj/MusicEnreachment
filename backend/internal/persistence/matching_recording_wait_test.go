@@ -2,11 +2,15 @@ package persistence
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/uptrace/bun"
 )
 
 func TestMatchingRecordingWaitState(t *testing.T) {
@@ -103,4 +107,117 @@ func TestArtistRecordingDeadlineSurvivesBrowseAndHandoff(t *testing.T) {
 			t.Fatalf("origin %d at deadline: %+v", origin, next)
 		}
 	}
+
+	t.Run("pending artist decision belongs to one handoff", func(t *testing.T) {
+		group, release, track := uuid.New(), uuid.New(), uuid.New()
+		member := domain.MediaVariantID{1}
+		assignment := domain.MatchingAssignment{FileMemberID: member, ProviderTrackID: track, Medium: 1, Position: 1}
+		d := pendingArtistDecision{
+			Version: 1, RunID: runID, GroupID: group, Attempt: 2, Authority: 3, Generation: 4, Revision: 5, Order: 1<<54 + 1,
+			ArtistScoreDecision: ArtistScoreDecision{
+				Key: strings.Repeat("a", 64), Outcome: "unique", GroupDecision: "selected", Reason: "qualifying edition",
+				ReleaseID: &release, Assignments: []domain.MatchingAssignment{assignment},
+			},
+		}
+		current := currentArtistDeliveryPhase{Name: MatchingAcquisitionCurrentArtistCalculation, GroupID: group, Authority: 3, Generation: 4, Revision: 5}
+		current.Pending, err = json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(current.Pending, &fields) != nil || len(fields) != 15 {
+			t.Fatal("unexpected pending decision envelope")
+		}
+		for _, k := range []string{"version", "run_id", "group_id", "attempt", "authority_revision", "generation", "phase_revision",
+			"calculation_order", "recovery_version", "automatic_score_key", "group_decision", "decision_reason", "outcome", "release_id", "assignments"} {
+			if fields[k] == nil {
+				t.Fatalf("missing compact field %s", k)
+			}
+		}
+		got, err := current.pendingDecision(runID, 2, selection)
+		if err != nil || got == nil || got.Order != d.Order || len(got.Assignments) != 1 || got.Assignments[0] != assignment {
+			t.Fatal("pending decision did not round-trip")
+		}
+		for k, value := range map[string]string{
+			"version": "2", "run_id": `"` + uuid.NewString() + `"`, "group_id": `"` + uuid.NewString() + `"`,
+			"attempt": "1", "authority_revision": "4", "generation": "5", "phase_revision": "4", "recovery_version": "1",
+			"automatic_score_key": `""`, "review_proposal": "{}", "assignments": "null", "decision_reason": `"no qualifying edition"`,
+		} {
+			old := fields[k]
+			fields[k] = json.RawMessage(value)
+			current.Pending, err = json.Marshal(fields)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := current.pendingDecision(runID, 2, selection); err == nil {
+				t.Fatalf("accepted invalid %s", k)
+			}
+			if old == nil {
+				delete(fields, k)
+			} else {
+				fields[k] = old
+			}
+		}
+		// A newer admission alone cannot veto an unbound decision.
+		current.SourceID, current.Identity = uuid.New(), "current"
+		live := CurrentArtistCalculationInput{AuthorityMode: "automatic", AuthorityRevision: current.Authority}
+		checkAuthority := func(g currentFallbackGeneration, cause error, want bool) {
+			t.Helper()
+			ok, err := current.authorized(t.Context(), bun.Tx{}, live, cause, selection, g, d.Order)
+			if err != nil || ok != want {
+				t.Fatalf("artist authority=%t, want %t: %v", ok, want, err)
+			}
+		}
+		checkAuthority(currentFallbackGeneration{}, ErrMatchingTargetNeedsRefresh, true)
+		checkAuthority(currentFallbackGeneration{}, ErrMatchingCanonicalGraphUnavailable, true)
+		checkAuthority(currentFallbackGeneration{Committed: d.Order}, ErrMatchingTargetNeedsRefresh, false)
+		live.Projection.Source.ConfigurationIdentity = "replaced"
+		checkAuthority(currentFallbackGeneration{}, ErrMatchingCanonicalGraphUnavailable, false)
+		live.Projection.Source = ProviderSource{ID: current.SourceID, ConfigurationIdentity: current.Identity}
+		live.Witness.ReleaseIDs = selection.ReleaseIDs
+		checkAuthority(currentFallbackGeneration{}, nil, true)
+		current.Bound = true
+		checkAuthority(currentFallbackGeneration{CurrentRequest: true}, nil, false)
+		checkAuthority(currentFallbackGeneration{Owned: true}, nil, false)
+		checkAuthority(currentFallbackGeneration{Owned: true, CurrentRequest: true}, nil, true)
+		live.AuthorityRevision++
+		checkAuthority(currentFallbackGeneration{Owned: true, CurrentRequest: true}, ErrMatchingTargetNeedsRefresh, false)
+
+		input := CurrentArtistCalculationInput{GroupID: group, Captures: []IncomingGroupingCapture{{VariantID: &member}},
+			Projection: ProviderMatchingSnapshot{Releases: []catalogdb.MatchingRelease{{
+				ID: release, ProviderKey: "release", Complete: true, Tracks: []catalogdb.MatchingReleaseTrack{{ID: track}},
+			}}},
+		}
+		validate := func(a domain.MatchingAssignment) error {
+			raw, err := json.Marshal(map[string]any{"evaluation_decision": map[string]any{
+				"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
+				"selected_release": map[string]any{"provider_release_id": release, "provider_release_key": "release"},
+				"assignments":      []domain.MatchingAssignment{a},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = artistPublication(input, d.Order, CurrentArtistCalculationResult{MemberIDs: []domain.MediaVariantID{member}, Evidence: raw})
+			return err
+		}
+		if err := validate(assignment); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 4 {
+			bad := assignment
+			switch i {
+			case 0:
+				bad.FileMemberID[0]++
+			case 1:
+				bad.ProviderTrackID = uuid.New()
+			case 2:
+				bad.Medium++
+			case 3:
+				bad.Position++
+			}
+			if validate(bad) == nil {
+				t.Fatal("accepted assignment outside the live projection")
+			}
+		}
+	})
 }

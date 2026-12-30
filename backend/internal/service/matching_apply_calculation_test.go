@@ -1,7 +1,10 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/google/uuid"
@@ -37,11 +40,30 @@ func TestMatchingApplyRecoverySelectsStableIDWithoutRunHistory(t *testing.T) {
 	if err != nil || same != key {
 		t.Fatalf("the same graph acquired two score keys: %v", err)
 	}
+	reservations := 0
+	reserve := func(k string) error {
+		if k == "" {
+			t.Fatal("reserved an empty projection")
+		}
+		reservations++
+		return nil
+	}
+	scored, err := calculateArtist(t.Context(), input, 0, reserve)
+	if err != nil || reservations != 1 || scored.Scored == nil || scored.Scored.Key != key || scored.Scored.Outcome != "unique" {
+		t.Fatal("expected a single reserved selection")
+	}
+	rebuilt, actual, err := RebuildArtistEvidence(t.Context(), input, 0, *scored.Scored)
+	if err != nil || actual != key || !bytes.Equal(rebuilt.Evidence, scored.Evidence) {
+		t.Fatal("restored selection differs from the scorer")
+	}
 	loser := &input.Projection.Releases[1].Tracks[0]
 	prior := loser.ID
 	loser.ID = uuid.New()
 	if different, err := MatchingApplyKey(t.Context(), input, fallback); err != nil || different == key {
 		t.Fatalf("changed losing position binding escaped the projection: %v", err)
+	}
+	if stale, changed, err := RebuildArtistEvidence(t.Context(), input, 0, *scored.Scored); err != nil || changed == "" || changed == key || len(stale.Evidence) != 0 {
+		t.Fatal("restored a selection after a losing binding changed")
 	}
 	loser.ID = prior
 	for _, recovery := range []bool{false, true} {
@@ -56,6 +78,42 @@ func TestMatchingApplyRecoverySelectsStableIDWithoutRunHistory(t *testing.T) {
 			decision.Assignments[0].ProviderTrackID != input.Projection.Releases[0].Tracks[0].ID {
 			t.Fatalf("recovery=%t: decision=%+v, err=%v", recovery, decision, err)
 		}
+	}
+
+	negative := input
+	negative.PairThreshold = 1
+	negative.ScoringCaptures = []persistence.IncomingGroupingCapture{input.ScoringCaptures[0]}
+	negative.ScoringCaptures[0].Tags = json.RawMessage(`{"TITLE":["unrelated"],"ALBUM":["different"]}`)
+	rejected, err := calculateArtist(t.Context(), negative, 0, reserve)
+	if err != nil || reservations != 2 || rejected.Scored == nil || rejected.Scored.Outcome != "infeasible" ||
+		rejected.Scored.ReleaseID != nil || len(rejected.Scored.Assignments) != 0 {
+		t.Fatal("a completed negative score must be reusable")
+	}
+	restored, actual, err := RebuildArtistEvidence(t.Context(), negative, 0, *rejected.Scored)
+	if err != nil || actual != rejected.Scored.Key || !bytes.Equal(restored.Evidence, rejected.Evidence) {
+		t.Fatal("negative decision was not preserved")
+	}
+	conflict := input
+	duplicate := input.ScoringCaptures[0]
+	duplicate.WorkID, duplicate.LocationID, duplicate.Fingerprint = uuid.New(), uuid.New(), new("another")
+	duplicate.RelativePath = "copy/another.flac"
+	conflict.ScoringCaptures = []persistence.IncomingGroupingCapture{input.ScoringCaptures[0], duplicate}
+	indeterminate, err := calculateArtist(t.Context(), conflict, 0, reserve)
+	if err != nil || indeterminate.Scored != nil || reservations != 2 {
+		t.Fatal("fingerprint conflict obtained a score")
+	}
+	if stale, current, err := RebuildArtistEvidence(t.Context(), conflict, 0, *scored.Scored); err != nil || current != "" || len(stale.Evidence) != 0 {
+		t.Fatal("indeterminate projection treated as a comparable key")
+	}
+	incomplete := input
+	incomplete.Projection.ProjectionEntities = nil
+	if result, err := calculateArtist(t.Context(), incomplete, 0, reserve); err == nil || result.Scored != nil || reservations != 2 {
+		t.Fatal("missing cards reached reservation")
+	}
+	if result, err := calculateArtist(t.Context(), input, 0, func(string) error {
+		return persistence.ErrAutomaticScoreBlocked
+	}); !errors.Is(err, persistence.ErrAutomaticScoreBlocked) || result.Scored != nil || len(result.Evidence) != 0 {
+		t.Fatal("failed reservation became a negative result")
 	}
 }
 

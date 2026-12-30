@@ -44,6 +44,12 @@ type currentArtistSelection struct {
 }
 
 type currentArtistDeliveryPhase struct {
+	Bound                  bool            `bun:"bound"`
+	Pending                json.RawMessage `bun:"pending_artist_decision"`
+	Generation             int64           `bun:"target_generation"`
+	Authority              int64           `bun:"authority_revision"`
+	SourceID               uuid.UUID       `bun:"provider_source_id"`
+	Identity               string          `bun:"provider_configuration_identity"`
 	ProviderWakeGeneration int64           `bun:"provider_wake_generation"`
 	GroupID                uuid.UUID       `bun:"group_id"`
 	Name                   string          `bun:"phase"`
@@ -62,6 +68,9 @@ type currentArtistWait struct {
 // CurrentArtistCalculationDelivery is the logical selection for one exact
 // compute claim, not a snapshot of its calculation inputs.
 type CurrentArtistCalculationDelivery struct {
+	PendingOrder    int64
+	Revision        int64
+	Generation      int64
 	RecoveryVersion int
 	GroupID         uuid.UUID
 	ReleaseIDs      []string
@@ -96,7 +105,17 @@ func (repository *SetupManagerRepository) ClaimCurrentArtistCalculationDelivery(
 		if err != nil {
 			return err
 		}
-		delivery = &CurrentArtistCalculationDelivery{GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs, Attempt: observed.attempt, Claim: claim, RecoveryVersion: selection.RecoveryVersion}
+		pending, err := phase.pendingDecision(runID, observed.attempt, selection)
+		if err != nil {
+			return err
+		}
+		delivery = &CurrentArtistCalculationDelivery{
+			Revision: phase.Revision, Generation: phase.Generation, GroupID: phase.GroupID, ReleaseIDs: selection.ReleaseIDs,
+			Attempt: observed.attempt, Claim: claim, RecoveryVersion: selection.RecoveryVersion,
+		}
+		if pending != nil {
+			delivery.PendingOrder = pending.Order
+		}
 		return nil
 	})
 	if errors.Is(err, errMatchingClaimLost) {
@@ -137,6 +156,9 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 		if err != nil {
 			return fmt.Errorf("settle current artist delivery: read phase: %w", err)
 		}
+		if len(phase.Pending) != 0 {
+			return errors.New("pending artist decision requires fenced publication")
+		}
 		route.cursor = currentMatchingCursor{phase: phase.Name, revision: phase.Revision}
 		next := currentArtistTransition{state: "succeeded"}
 		now := time.Now().UTC()
@@ -172,7 +194,8 @@ func (repository *SetupManagerRepository) SettleCurrentArtistCalculationWithoutR
 
 func readCurrentArtistDeliveryPhase(ctx context.Context, tx bun.Tx, runID uuid.UUID) (currentArtistDeliveryPhase, error) {
 	var phase currentArtistDeliveryPhase
-	err := tx.NewRaw(`SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output, run.provider_wake_generation
+	err := tx.NewRaw(`SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output, run.provider_wake_generation,
+			target.reconciliation_generation IS NOT NULL AS bound, run.pending_artist_decision, target.target_generation, target.authority_revision, run.provider_source_id, run.provider_configuration_identity
 		FROM matching_acquisition acquisition
 		JOIN matching_run run ON run.id=acquisition.run_id
 		JOIN matching_acquisition_phase phase ON phase.run_id=run.id AND phase.revision=acquisition.revision AND phase.phase=acquisition.current_phase
@@ -298,15 +321,27 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 	if client == nil {
 		return false, errors.New("dispatch current artist calculation: River client is required")
 	}
+	var observation artistDecisionObservation
 	changed := false
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
-		if err := lockMatchingRunSources(ctx, tx, runID); err != nil {
-			return err
-		}
 		fromHydration := dispatch.Claim != nil
+		scopeErr := lockMatchingRunSources(ctx, tx, runID)
+		if scopeErr != nil {
+			if scopeErr != ErrMatchingTargetNeedsRefresh || fromHydration {
+				return scopeErr
+			}
+			var pending bool
+			if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM matching_run
+				WHERE id=? AND pending_artist_decision IS NOT NULL)`, runID).Scan(ctx, &pending); err != nil {
+				return err
+			}
+			if !pending {
+				return scopeErr
+			}
+		}
 		kind := (MatchingEvaluationWakeArgs{}).Kind()
 		if dispatch.Recovery {
 			kind = "" // Either of the artist route's two kinds can need recovery.
@@ -350,14 +385,60 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		if err != nil {
 			return fmt.Errorf("dispatch current artist calculation: decode wait: %w", err)
 		}
+		route.decision, err = phase.pendingDecision(runID, route.operation.Attempt, selection)
+		if err != nil {
+			return err
+		}
+		if scopeErr != nil {
+			if route.decision == nil {
+				return scopeErr
+			}
+			// This phase has exactly one target. Do not lock generation
+			// until the authority and configuration fences below.
+			if err := lockMatchingGroupRows(ctx, tx, []uuid.UUID{phase.GroupID}); err != nil {
+				return err
+			}
+		}
+		// A terminal recovery needs no provider data. A replacement wake
+		// carrying a decision must still prove authority before transfer.
+		terminal := dispatch.Recovery && (route.run.State != "waiting_provider" || route.jobKind == (CurrentArtistCalculationJobArgs{}).Kind() ||
+			route.jobState == "discarded" || route.jobState == "cancelled" || wait.InterruptedWakeReused)
+		live := CurrentArtistCalculationInput{GroupID: phase.GroupID}
+		var inputErr error
+		if scopeErr != nil && !terminal {
+			inputErr = scopeErr
+		} else if !dispatch.Recovery || !terminal && route.decision != nil {
+			live, inputErr = readCurrentArtistCalculationInput(ctx, tx, runID, phase.GroupID, selection.ReleaseIDs, true)
+		}
+		if route.decision != nil {
+			if err := lockArtistDecisionAuthority(ctx, tx, &live, inputErr); err != nil {
+				return err
+			}
+			generation, err := lockCurrentFallbackGeneration(ctx, tx, runID, phase.GroupID)
+			if err != nil {
+				return err
+			}
+			if !terminal {
+				authorized, err := phase.authorized(ctx, tx, live, inputErr, selection, generation, route.decision.Order)
+				if err != nil {
+					return err
+				}
+				if !authorized || currentArtistTargetStale(inputErr) {
+					if generation.Owned && errors.Is(inputErr, errArtistIdentificationChanged) {
+						if err := followUpObsoleteMatchingDelivery(ctx, tx, runID); err != nil {
+							return err
+						}
+					}
+					observation = artistDecisionObservation{artistInputReason(inputErr, live), "stale"}
+					err = route.transition(ctx, tx, client, currentArtistTransition{state: "succeeded"}, time.Now().UTC())
+					changed = err == nil
+					return err
+				}
+			}
+		}
 		if dispatch.Recovery {
-			// Both deliveries share a phase. After River prunes the job,
-			// only waiting_provider identifies a dispatcher wake.
-			var next currentArtistTransition
-			if route.run.State != "waiting_provider" || route.jobKind == (CurrentArtistCalculationJobArgs{}).Kind() ||
-				route.jobState == "discarded" || route.jobState == "cancelled" || wait.InterruptedWakeReused {
-				next = currentArtistTransition{state: "failed", failure: matchingInterrupted}
-			} else {
+			next := currentArtistTransition{state: "failed", failure: matchingInterrupted}
+			if !terminal {
 				// Replace a lost dispatcher wake at most once per attempt.
 				wait.InterruptedWakeReused = true
 				next = currentArtistTransition{
@@ -365,18 +446,21 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 					phase: &wait, selection: selection,
 				}
 			}
+			if route.decision != nil {
+				observation = artistDecisionObservation{"interrupted", next.state}
+			}
 			err := route.transition(ctx, tx, client, next, time.Now().UTC())
 			changed = err == nil
 			return err
 		}
-		// Keep input locks in publication order, before making owner writes.
-		// Retain the locks through the enqueue; discard all read values.
-		live, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, phase.GroupID, selection.ReleaseIDs, true)
 		now := time.Now().UTC()
 		var unavailable currentArtistRecordingUnavailable
 		if errors.As(inputErr, &unavailable) && wait.Deadline != nil && wait.RecordingWave != nil {
 			changed, err = route.failRequiredRecordingOutage(ctx, tx, client, phase.GroupID, live.Projection.Source.ID,
 				unavailable.missing, nil, *wait.Deadline)
+			if changed && route.decision != nil {
+				observation = artistDecisionObservation{"provider_unavailable", "failed"}
+			}
 			if changed || err != nil {
 				return err
 			}
@@ -415,12 +499,24 @@ func (repository *SetupManagerRepository) tryDispatchCurrentArtistCalculation(
 		if fromHydration && next.job != nil && next.phase == nil {
 			next.phase, next.selection = &wait, selection
 		}
+		if route.decision != nil {
+			observation = artistDecisionObservation{"dependency_ready", "queued"}
+			switch next.state {
+			case "waiting_provider":
+				observation = artistDecisionObservation{artistInputReason(inputErr, live), "park"}
+			case "failed":
+				observation = artistDecisionObservation{"retry_window_expired", "failed"}
+			}
+		}
 		err = route.transition(ctx, tx, client, next, now)
 		changed = err == nil
 		return err
 	})
 	if errors.Is(err, errMatchingClaimLost) {
 		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
 	}
 	return changed && err == nil, err
 }

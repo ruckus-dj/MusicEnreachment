@@ -1239,6 +1239,14 @@ CREATE TABLE public.matching_run (
     fence_version integer DEFAULT 1 NOT NULL,
     quiesced_at timestamp with time zone,
     provider_wake_generation bigint DEFAULT 0 NOT NULL,
+    pending_artist_decision jsonb,
+    CONSTRAINT matching_run_pending_artist_decision_check CHECK (pending_artist_decision IS NULL OR (
+        state IN ('queued','running','waiting_provider') AND quiesced_at IS NULL AND current_river_job_id IS NOT NULL
+        AND jsonb_typeof(pending_artist_decision)='object'
+        AND pending_artist_decision @> '{"version":1}'::jsonb
+        AND jsonb_exists_all(pending_artist_decision, ARRAY['run_id','group_id','attempt','generation','phase_revision','authority_revision','recovery_version',
+            'calculation_order','automatic_score_key','outcome','group_decision','decision_reason','assignments'])
+    )),
     CONSTRAINT matching_run_active_claim_complete CHECK ((((active_river_job_id IS NULL) AND (active_river_attempt IS NULL) AND (active_execution_epoch IS NULL)) OR ((active_river_job_id IS NOT NULL) AND (active_river_attempt IS NOT NULL) AND (active_execution_epoch IS NOT NULL)))),
     CONSTRAINT matching_run_execution_epoch_check CHECK ((execution_epoch >= 0)),
     CONSTRAINT matching_run_fence_version_check CHECK ((fence_version = ANY (ARRAY[1, 2]))),

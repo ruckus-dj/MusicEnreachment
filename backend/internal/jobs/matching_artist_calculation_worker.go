@@ -44,32 +44,36 @@ func (worker *CurrentArtistCalculationWorker) Work(ctx context.Context, job *riv
 	if err != nil || delivery == nil {
 		return err
 	}
-	start, err := worker.repository.ReadCurrentArtistCalculationStart(ctx, runID, delivery.GroupID, delivery.ReleaseIDs)
-	if err != nil {
-		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, false)
+	var start persistence.CurrentArtistCalculationStart
+	var result persistence.CurrentArtistCalculationResult
+	if delivery.PendingOrder != 0 {
+		// The original scorer owns the order. Re-read only under the
+		// publisher's fences, without allocating a new order or scoring.
+		start.Order, start.GroupID, start.Witness.ReleaseIDs = delivery.PendingOrder, delivery.GroupID, delivery.ReleaseIDs
+		result.GroupID, result.ReleaseIDs, result.RecoveryVersion = delivery.GroupID, delivery.ReleaseIDs, delivery.RecoveryVersion
+	} else {
+		start, err = worker.repository.ReadCurrentArtistCalculationStart(ctx, runID, delivery.GroupID, delivery.ReleaseIDs)
+		if err != nil {
+			return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err)
+		}
+		result, err = service.ScoreAutomaticArtist(ctx, worker.repository, job.ID, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
+		if err != nil {
+			return fmt.Errorf("score current artist calculation: %w", err)
+		}
 	}
-	result, err := service.ScoreAutomaticArtist(ctx, worker.repository, job.ID, start.CurrentArtistCalculationInput, delivery.RecoveryVersion)
-	if err != nil {
-		return fmt.Errorf("score current artist calculation: %w", err)
+	start.Publication = &persistence.ArtistCalculationPublication{
+		Client: worker.client, Delivery: *delivery, Rebuild: service.RebuildArtistEvidence,
 	}
 	changed, err := worker.repository.PublishCurrentArtistCalculationForDelivery(ctx, runID, delivery.Attempt, job.ID, delivery.Claim, start, result)
-	if err != nil {
-		if errors.Is(err, persistence.ErrCurrentArtistCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
-			if clearErr := worker.repository.ReleaseAutomaticScore(ctx, start.GroupID, job.ID); clearErr != nil {
-				return errors.Join(err, clearErr)
-			}
-		}
-		return worker.settleWithoutResult(ctx, runID, job.ID, *delivery, err, true)
-	}
-	if !changed {
-		return worker.repository.ReleaseAutomaticScore(ctx, start.GroupID, job.ID)
+	if err != nil || !changed {
+		return err
 	}
 	worker.operations.Notify(runID)
 	return nil
 }
 
-func (worker *CurrentArtistCalculationWorker) settleWithoutResult(ctx context.Context, runID uuid.UUID, jobID int64, delivery persistence.CurrentArtistCalculationDelivery, cause error, started bool) error {
-	changed, err := worker.repository.SettleCurrentArtistCalculationWithoutResult(ctx, worker.client, runID, jobID, delivery, cause, started)
+func (worker *CurrentArtistCalculationWorker) settleWithoutResult(ctx context.Context, runID uuid.UUID, jobID int64, delivery persistence.CurrentArtistCalculationDelivery, cause error) error {
+	changed, err := worker.repository.SettleCurrentArtistCalculationWithoutResult(ctx, worker.client, runID, jobID, delivery, cause, false)
 	if changed {
 		worker.operations.Notify(runID)
 	}

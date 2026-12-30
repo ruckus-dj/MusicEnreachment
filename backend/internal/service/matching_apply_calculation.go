@@ -188,11 +188,9 @@ func (g automaticScoreGuard) interrupted(ctx context.Context, cause error) error
 func ScoreAutomaticArtist(ctx context.Context, store AutomaticScoreStore, job int64, input persistence.CurrentArtistCalculationInput, recoveryVersion int) (persistence.CurrentArtistCalculationResult, error) {
 	guard := automaticScoreGuard{store: store, group: input.GroupID, job: job}
 	result, err := calculateArtist(ctx, input, recoveryVersion, guard.reserve(ctx))
-	if err == nil {
-		err = ctx.Err()
-	}
 	if err != nil {
-		return result, guard.interrupted(ctx, err)
+		return result, err
 	}
-	return result, nil
+	// Cancellation after reservation cannot prove the scorer did not run.
+	return result, ctx.Err()
 }

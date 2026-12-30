@@ -68,7 +68,7 @@ func ReportInputDifference(ctx context.Context, field string, beforePresent, aft
 		"lyrics_tags", "source_file", "source_version", "source_association", "lyrics_receipt", "cover_receipt", "metadata_source",
 		"album_release", "scope_size", "local_layout", "album_scope", "dispatch_grant",
 		"source_witness", "source_selection", "active_tools", "active_group_revision", "artist_query", "fallback_plan",
-		"group_revision", "evaluation_revision", "artist_target", "effective_graph",
+		"group_revision", "evaluation_revision", "artist_target", "effective_graph", "automatic_score_projection",
 		"output_epoch", "lyrics_input", "output_root", "rendered_path", "desired_tags",
 		"publication_inputs", "edition", "cover_choice", "lyrics_authority", "tool_selection":
 	default:

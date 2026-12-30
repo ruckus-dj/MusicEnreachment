@@ -24,6 +24,7 @@ var ErrCurrentArtistCalculationInputsChanged = fmt.Errorf("current artist calcul
 // CurrentArtistCalculationResult is the scorer's result over one detached input.
 // The scope includes members and releases with no candidate edges.
 type CurrentArtistCalculationResult struct {
+	Scored          *ArtistScoreDecision `json:"-"`
 	RecoveryVersion int
 	GroupID         uuid.UUID
 	ReleaseIDs      []string
@@ -33,8 +34,8 @@ type CurrentArtistCalculationResult struct {
 
 // PublishCurrentArtistCalculationForDelivery persists a current artist result
 // and consumes its own delivery atomically. An obsolete claim is a no-op;
-// changed input returns ErrCurrentArtistCalculationInputsChanged, while a
-// superseding commit or authority conflict returns ErrIncomingMatchConflict.
+// a worker can also settle a stale result or hand its decision to a wake.
+// Direct callers retain the input-change and authority-conflict errors.
 // A uniquely qualified result admits its automatic apply in the same commit.
 func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDelivery(
 	ctx context.Context,
@@ -50,20 +51,10 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		!slices.Equal(result.ReleaseIDs, start.Witness.ReleaseIDs) {
 		return false, errors.New("publish current artist calculation: incomplete delivery or mismatched result scope")
 	}
-	outcome, err := decodeMatchingApplyOutcome(result.Evidence)
-	if err != nil {
-		return false, fmt.Errorf("publish current artist calculation: %w", err)
+	if start.Publication == nil && result.Scored != nil {
+		return false, errors.New("reserved artist result requires delivery settlement")
 	}
-	if outcome.GroupID != start.GroupID {
-		return false, errors.New("publish current artist calculation: mismatched outcome identity")
-	}
-	if err := rejectManualOnlyMatchingEvaluation(result.Evidence); err != nil {
-		return false, fmt.Errorf("publish current artist calculation: %w", err)
-	}
-	reviewOnly, err := matchingProviderRefreshReviewOnly(result.Evidence)
-	if err != nil {
-		return false, fmt.Errorf("publish current artist calculation: %w", err)
-	}
+	var observation artistDecisionObservation
 	// A replay of an already-consumed delivery does not depend on the target
 	// still existing. This is only a fast refusal; the transaction rechecks
 	// and locks the exact owner before it can write.
@@ -71,15 +62,48 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 	if err != nil || !current {
 		return false, err
 	}
+	// The first score already discovered its complete card set. A resumed
+	// decision deliberately retains no graph, so discover only that graph
+	// in a detached snapshot without allocating another calculation order.
+	discovered := start.CurrentArtistCalculationInput
+	if start.Publication != nil && start.Publication.Delivery.PendingOrder != 0 {
+		discovered = CurrentArtistCalculationInput{}
+		err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
+			return readCurrentArtistCalculationGraph(ctx, tx, &discovered, result.ReleaseIDs, false)
+		})
+		if err != nil {
+			if !currentArtistInputIncomplete(err) {
+				return false, err
+			}
+			discovered = CurrentArtistCalculationInput{}
+		}
+	}
 	changed := false
 	err = runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return fmt.Errorf("publish current artist calculation: lock output gate: %w", err)
 		}
-		if err := lockMatchingGroupSources(ctx, tx, []uuid.UUID{start.GroupID}, true, false); err != nil {
+		groups := []uuid.UUID{start.GroupID}
+		live := CurrentArtistCalculationInput{GroupID: start.GroupID}
+		inputErr := lockMatchingGroupSources(ctx, tx, groups, true, false)
+		switch {
+		case inputErr == nil:
+			live, inputErr = readArtistPublicationInput(ctx, tx, runID, start.GroupID, start.Witness.ReleaseIDs, discovered)
+		case inputErr == ErrMatchingTargetNeedsRefresh && start.Publication != nil &&
+			(result.Scored != nil || start.Publication.Delivery.PendingOrder != 0):
+			// The grouping fence is held, but the new membership is not.
+			// Finish the group lock order and settle without reading it.
+			if err := lockMatchingGroupRows(ctx, tx, groups); err != nil {
+				return err
+			}
+		default:
+			return inputErr
+		}
+		if start.Publication != nil {
+			changed, err = repository.finishArtistCalculation(ctx, tx, attempt, runID, operationAttempt, riverJobID, claim,
+				start, result, live, inputErr, &observation)
 			return err
 		}
-		live, inputErr := readCurrentArtistCalculationInput(ctx, tx, runID, start.GroupID, start.Witness.ReleaseIDs, true)
 		inputUnavailable := errors.Is(inputErr, ErrMatchingCanonicalGraphUnavailable) || errors.Is(inputErr, ErrMatchingRecordingCardsUnavailable) ||
 			(live.AuthorityMode == "automatic" && errors.Is(inputErr, ErrIncomingMatchConflict))
 		if errors.Is(inputErr, ErrMatchingTargetNeedsRefresh) {
@@ -110,6 +134,9 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		if len(phase.Pending) != 0 {
+			return errors.New("pending artist decision requires delivery settlement")
+		}
 		var selection currentArtistSelection
 		if phase.Name == MatchingAcquisitionCurrentArtistCalculation || result.RecoveryVersion != 0 {
 			selection, err = phase.selection(false)
@@ -128,20 +155,12 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 				return err
 			}
 		}
-		members, err := validateCurrentArtistResult(live, result, outcome)
+		if len(result.ReleaseIDs) != 0 && savedAutomaticScoreKey(IncomingMatchEvaluationHeader{EvaluationEvidence: result.Evidence}) == "" {
+			return ErrIncomingMatchConflict
+		}
+		publication, err := artistPublication(live, start.Order, result)
 		if err != nil {
 			return err
-		}
-		live.Witness.Recovery = result.RecoveryVersion != 0
-		witness, err := json.Marshal(live.Witness)
-		if err != nil {
-			return fmt.Errorf("publish current artist calculation: encode witness: %w", err)
-		}
-		publication := currentMatchingPublication{
-			kind: MatchingArtistCurrentResultKind, order: start.Order, live: live, members: members,
-			evidence: result.Evidence, artistWitness: witness,
-			reviewOnly: reviewOnly, outcome: outcome.Outcome,
-			recordingUse: []currentMatchingRecordingUse{{phase: MatchingAcquisitionArtistRecordingHydration, ids: slices.Sorted(maps.Keys(live.RecordingIDs))}},
 		}
 		if err := repository.commitCurrentMatchingResult(ctx, tx, attempt, operation, riverJobID, claim, publication); err != nil {
 			return err
@@ -149,7 +168,73 @@ func (repository *SetupManagerRepository) PublishCurrentArtistCalculationForDeli
 		changed = true
 		return nil
 	})
+	if errors.Is(err, errMatchingClaimLost) {
+		return false, nil
+	}
+	if changed && err == nil {
+		observation.log(ctx)
+	}
 	return changed && err == nil, err
+}
+
+// Keep target and late-catalog ownership checks in the publication
+// transaction. Never extend the sorted lock set after the fresh graph read.
+func readArtistPublicationInput(ctx context.Context, tx bun.Tx, runID, groupID uuid.UUID, ids []string, discovered CurrentArtistCalculationInput) (CurrentArtistCalculationInput, error) {
+	if !validMatchingReleaseIDs(ids) || len(ids) > MatchingReleaseShortlistLimit {
+		return CurrentArtistCalculationInput{}, errors.New("invalid publication shortlist")
+	}
+	live, err := readCurrentMatchingCalculationTargetTx(ctx, tx, runID, groupID)
+	if err != nil {
+		return live, err
+	}
+	if err := (currentSearchScope{}).validate(live.Captures); err != nil {
+		return live, err
+	}
+	cards := applyCardKeys(discovered)
+	sourceID := discovered.Projection.Source.ID
+	if err := lockMatchingCards(ctx, tx, sourceID, cards, true); err != nil {
+		return live, err
+	}
+	if err := readCurrentArtistCalculationGraph(ctx, tx, &live, ids, true); err != nil {
+		return live, err
+	}
+	if live.Projection.Source.ID != sourceID || !maps.Equal(cards, applyCardKeys(live)) {
+		return live, ErrMatchingCanonicalGraphUnavailable
+	}
+	return live, nil
+}
+
+func artistPublication(live CurrentArtistCalculationInput, order int64, result CurrentArtistCalculationResult) (currentMatchingPublication, error) {
+	outcome, err := decodeMatchingApplyOutcome(result.Evidence)
+	if err != nil {
+		return currentMatchingPublication{}, fmt.Errorf("publish current artist calculation: %w", err)
+	}
+	if outcome.GroupID != live.GroupID {
+		return currentMatchingPublication{}, errors.New("publish current artist calculation: mismatched outcome identity")
+	}
+	if err := rejectManualOnlyMatchingEvaluation(result.Evidence); err != nil {
+		return currentMatchingPublication{}, fmt.Errorf("publish current artist calculation: %w", err)
+	}
+	reviewOnly, err := matchingProviderRefreshReviewOnly(result.Evidence)
+	if err != nil {
+		return currentMatchingPublication{}, fmt.Errorf("publish current artist calculation: %w", err)
+	}
+	members, err := validateCurrentArtistResult(live, result, outcome)
+	if err != nil {
+		return currentMatchingPublication{}, err
+	}
+	live.Witness.Recovery = result.RecoveryVersion != 0
+	witness, err := json.Marshal(live.Witness)
+	if err != nil {
+		return currentMatchingPublication{}, fmt.Errorf("publish current artist calculation: encode witness: %w", err)
+	}
+	publication := currentMatchingPublication{
+		kind: MatchingArtistCurrentResultKind, order: order, live: live, members: members,
+		evidence: result.Evidence, artistWitness: witness,
+		reviewOnly: reviewOnly, outcome: outcome.Outcome,
+		recordingUse: []currentMatchingRecordingUse{{phase: MatchingAcquisitionArtistRecordingHydration, ids: slices.Sorted(maps.Keys(live.RecordingIDs))}},
+	}
+	return publication, nil
 }
 
 // Mark which manifest requests sought a recording actually consumed by this
@@ -323,6 +408,8 @@ func lockCurrentMatchingPublicationResult(ctx context.Context, tx bun.Tx, groupI
 }
 
 type currentMatchingPublication struct {
+	artistScoreKey  string
+	artistResumed   bool
 	recheck         bool
 	kind            string
 	order           int64
@@ -358,8 +445,23 @@ func (repository *SetupManagerRepository) commitCurrentMatchingResult(ctx contex
 			return err
 		}
 	}
-	if err := releaseAutomaticScore(ctx, tx, groupID, riverJobID); err != nil {
-		return err
+	if publication.artistScoreKey != "" {
+		if err := clearAutomaticScore(ctx, tx, groupID, publication.artistScoreKey, riverJobID); err != nil {
+			return err
+		}
+		if publication.artistResumed {
+			// The run is already locked. Its settlement below owns the
+			// revision bump, and both writes follow the secondary savepoint.
+			if err := writeCurrentMatchingRow(ctx, tx, "clear published artist decision",
+				`UPDATE matching_run SET pending_artist_decision=NULL
+				WHERE id=? AND current_river_job_id=? AND pending_artist_decision IS NOT NULL`, operation.ID, riverJobID); err != nil {
+				return err
+			}
+		}
+	} else if publication.kind == MatchingFallbackCurrentResultKind {
+		if err := releaseAutomaticScore(ctx, tx, groupID, riverJobID); err != nil {
+			return err
+		}
 	}
 	if err := repository.storeCurrentMatchingResult(ctx, tx, operation.ID, admitted, publication); err != nil {
 		return err

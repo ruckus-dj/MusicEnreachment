@@ -76,6 +76,10 @@ func lockMatchingGroupSources(ctx context.Context, tx bun.Tx, groupIDs []uuid.UU
 	if err != nil {
 		return err
 	}
+	return lockMatchingGroupRows(ctx, tx, groupIDs)
+}
+
+func lockMatchingGroupRows(ctx context.Context, tx bun.Tx, groupIDs []uuid.UUID) error {
 	// All later authority/evaluation/generation work is ordered by the owned
 	// group row. Keep different groups independent, including when both have
 	// no authority/evaluation row yet.

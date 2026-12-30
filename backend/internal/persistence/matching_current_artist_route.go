@@ -25,6 +25,7 @@ type currentMatchingCursor struct {
 }
 
 type currentArtistRoute struct {
+	decision          *pendingArtistDecision
 	operation         Operation
 	run               matchingClaimRun
 	cursor            currentMatchingCursor
@@ -145,6 +146,7 @@ func sameCurrentArtistStart(a, b *time.Time) bool {
 }
 
 type currentArtistTransition struct {
+	discard       bool
 	state, stage  string
 	job           river.JobArgs
 	opts          *river.InsertOpts
@@ -180,7 +182,7 @@ func (o *currentArtistRoute) transition(
 	if err := o.updateOperation(ctx, tx, next, newJobID, now); err != nil {
 		return err
 	}
-	if err := o.updateRun(ctx, tx, next.state, newJobID, now); err != nil {
+	if err := o.updateRun(ctx, tx, next, newJobID, now); err != nil {
 		return err
 	}
 
@@ -268,11 +270,20 @@ func (o *currentArtistRoute) runOwnerArgs() []any {
 		o.run.ActiveRiverJobID, o.run.ActiveRiverAttempt, o.run.ActiveEpoch}
 }
 
-func (o *currentArtistRoute) updateRun(ctx context.Context, tx bun.Tx, state string, newJobID int64, now time.Time) error {
-	args := append([]any{state, newJobID, now}, o.runOwnerArgs()...)
+func (o *currentArtistRoute) updateRun(ctx context.Context, tx bun.Tx, next currentArtistTransition, newJobID int64, now time.Time) error {
+	args := []any{next.state, newJobID, now}
 	query := `UPDATE matching_run SET state=?,current_river_job_id=?,active_river_job_id=NULL,
-		active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=?
-		WHERE ` + currentArtistRunOwner
+		active_river_attempt=NULL,active_execution_epoch=NULL,updated_at=?`
+	if o.decision != nil {
+		pending, err := o.transferDecision(ctx, tx, next, newJobID)
+		if err != nil {
+			return err
+		}
+		query += ",pending_artist_decision=?::jsonb"
+		args = append(args, pending)
+	}
+	query += " WHERE " + currentArtistRunOwner
+	args = append(args, o.runOwnerArgs()...)
 	// Only live dispatch consumes an input observation. Recovery and
 	// parking a displaced calculation neither use nor reset the wake
 	// generation. A concurrent wake must not strand their existing owner.

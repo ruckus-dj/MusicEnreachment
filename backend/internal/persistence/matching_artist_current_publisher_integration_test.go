@@ -282,6 +282,11 @@ func TestPublishCurrentArtistCalculationForDeliveryPostgreSQL(t *testing.T) {
 	newerStart := read()
 	publish(old, olderStart, persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 2}, false, nil)
 	assertScanFailures(3)
+	// A stale discovery-only dependency must not survive the fresh graph
+	// read merely because the detached scoring witness still matches.
+	changedSet := olderStart
+	changedSet.RecordingIDs = map[string]uuid.UUID{usedRecording: olderStart.RecordingIDs[usedRecording], otherRecording: uuid.New()}
+	publish(old, changedSet, claim, false, persistence.ErrCurrentArtistCalculationInputsChanged)
 	publish(old, olderStart, claim, true, nil)
 	oldRevision := assertCommitted(old, olderStart)
 	assertScanFailures(2)

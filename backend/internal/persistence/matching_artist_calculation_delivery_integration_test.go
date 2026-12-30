@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
@@ -198,13 +199,15 @@ func TestClaimCurrentArtistCalculationDeliveryRacingWriterPostgreSQL(t *testing.
 }
 
 type currentArtistWakeGenerationHook struct {
-	db       *sql.DB
-	runID    uuid.UUID
-	jobID    int64
-	mutation string
-	enabled  bool
-	seen     int
-	err      error
+	afterScope func()
+	db         *sql.DB
+	runID      uuid.UUID
+	jobID      int64
+	mutation   string
+	writes     int
+	enabled    bool
+	seen       int
+	err        error
 }
 
 func (*currentArtistWakeGenerationHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
@@ -212,6 +215,14 @@ func (*currentArtistWakeGenerationHook) BeforeQuery(ctx context.Context, _ *bun.
 }
 
 func (hook *currentArtistWakeGenerationHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if hook.afterScope != nil && event.Err == nil && strings.Contains(event.Query, "incoming_group_location_execution") {
+		change := hook.afterScope
+		hook.afterScope = nil
+		change()
+	}
+	if event.Err == nil && strings.HasPrefix(strings.TrimSpace(event.Query), "INSERT INTO incoming_match_evaluation\n") {
+		hook.writes++
+	}
 	anchor := "SELECT target.group_id, phase.phase, phase.revision, phase.input, phase.output"
 	if hook.mutation == "recovery cursor" {
 		anchor = "SELECT run.id AS run_id, operation.attempt AS operation_attempt"
@@ -279,6 +290,68 @@ func (publisher driftingCurrentArtistPublisher) PublishCurrentArtistCalculationF
 	return publisher.SetupManagerRepository.PublishCurrentArtistCalculationForDelivery(ctx, runID, attempt, jobID, claim, start, result)
 }
 
+// Observe the real reservation and the completed scorer separately. A
+// resume enters the publisher without either of them.
+type artistScoreObserver struct {
+	*persistence.SetupManagerRepository
+	t              *testing.T
+	group          uuid.UUID
+	beforePublish  func()
+	indeterminate  bool
+	key            string
+	job, order     int64
+	reserved, done int
+	resumes        int
+}
+
+func (o *artistScoreObserver) ReserveAutomaticScore(ctx context.Context, group uuid.UUID, key string, job int64) error {
+	if err := o.SetupManagerRepository.ReserveAutomaticScore(ctx, group, key, job); err != nil {
+		return err
+	}
+	if group != o.group || key == "" || job == o.job || o.done != o.reserved {
+		o.t.Fatal("unexpected artist score reservation")
+	}
+	o.key, o.job = key, job
+	o.reserved++
+	return nil
+}
+
+func (o *artistScoreObserver) PublishCurrentArtistCalculationForDelivery(
+	ctx context.Context, runID uuid.UUID, attempt int, jobID int64, claim persistence.MatchingDeliveryClaim,
+	start persistence.CurrentArtistCalculationStart, result persistence.CurrentArtistCalculationResult,
+) (bool, error) {
+	if result.Scored != nil {
+		if o.reserved != o.done+1 || o.job != jobID || result.Scored.Key != o.key || start.Order <= o.order ||
+			len(start.Projection.Releases) != 1 || !start.Projection.Releases[0].Complete || len(start.Projection.Releases[0].Tracks) == 0 {
+			o.t.Fatal("expected a complete scored layout for this reservation")
+		}
+		o.order = start.Order
+		o.done++
+		if o.done == 1 {
+			o.beforePublish()
+		}
+	} else {
+		if o.done != 1 || jobID == o.job || start.Order != o.order || start.Publication == nil || start.Publication.Delivery.PendingOrder != o.order {
+			o.t.Fatal("resume lost the original calculation order")
+		}
+		o.resumes++
+		if o.indeterminate && o.resumes == 1 {
+			// Exercise the real key projection with a conflicting duplicate
+			// without replacing the fixture's persisted grouping.
+			rebuild := start.Publication.Rebuild
+			start.Publication.Rebuild = func(ctx context.Context, input persistence.CurrentArtistCalculationInput, version int, saved persistence.ArtistScoreDecision) (persistence.CurrentArtistCalculationResult, string, error) {
+				duplicate := input.ScoringCaptures[0]
+				duplicate.WorkID, duplicate.LocationID, duplicate.Fingerprint = uuid.New(), uuid.New(), new("another")
+				duplicate.FingerprintResultID = nil
+				duplicate.RelativePath = "copy/another.flac"
+				input.ScoringCaptures = append(input.ScoringCaptures, duplicate)
+				return rebuild(ctx, input, version, saved)
+			}
+		}
+	}
+	return o.SetupManagerRepository.PublishCurrentArtistCalculationForDelivery(ctx, runID, attempt, jobID, claim, start, result)
+}
+
 func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 	t.Parallel()
 	shared := testpostgres.OpenMigratedWithRiver(t)
@@ -295,8 +368,14 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 		inputDrift  bool
 		expiredWait bool
 		race        string
+		post        string
 	}{
-		{name: "missing inputs park and recover using the same operation"},
+		{name: "missing inputs park and recover using the same operation", post: "reuse"},
+		{name: "scope replaced before grouping lock at publication and wake", post: "scope"},
+		{name: "dirty and indeterminate inputs retain the original score", post: "uncertain"},
+		{name: "pending score displaced by a changed competitor input", post: "drift"},
+		{name: "pending publication rollback then cancellation and retry", post: "rollback", failedState: "cancelled"},
+		{name: "pending score expires with missing recording", post: "expiry"},
 		{name: "wake start changes after observation", race: "start"},
 		{name: "wake consumed after observation", race: "consumed"},
 		{name: "wake snoozes after three generation changes then dispatches", race: "generation exhaustion"},
@@ -418,6 +497,10 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			fastStart := tt.post != "" && tt.post != "reuse"
+			if fastStart {
+				writeCard("at actual worker start", 4)
+			}
 			claim := persistence.MatchingDeliveryClaim{ExecutionEpoch: 1, RiverAttempt: 1}
 			changed, err := repository.DispatchCurrentArtistCalculationForHydration(ctx, client, runID, 1, hydrationID, claim, 0)
 			if err != nil || !changed {
@@ -433,27 +516,31 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					t.Fatalf("continue wake handled=%v changed=%v: %v", handled, changed, err)
 				}
 			}
-			if !tt.empty {
+			expire := func(wakeID int64) {
+				t.Helper()
+				// Move the persisted deadline into the past without sleeping.
+				if _, err := db.NewRaw(`UPDATE matching_acquisition_phase phase
+					SET output=phase.output || jsonb_build_object('reconsider_until', now()-interval '1 minute')
+					FROM matching_acquisition acquisition WHERE phase.run_id=acquisition.run_id
+					AND phase.revision=acquisition.revision AND acquisition.run_id=?`, runID).Exec(ctx); err != nil {
+					t.Fatal(err)
+				}
+				stamp := deliverydiagnostic.ExecutionStamp{JobID: wakeID, Attempt: 1}
+				if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+					WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
+					t.Fatal(err)
+				}
+				handled, changed, err := repository.ContinueCurrentArtistCalculationForWake(
+					deliverydiagnostic.WithExecutionStamp(ctx, stamp), client, runID, wakeID, 1)
+				if err != nil || !handled || !changed {
+					t.Fatalf("expire artist wake: handled=%t changed=%t err=%v", handled, changed, err)
+				}
+				assertMatchingTerminalDiagnostic(t, ctx, db, runID, wakeID, stamp.AttemptedAt, "retry_window_expired")
+			}
+			if !tt.empty && !fastStart {
 				wakeID := jobFor(wakeKind, "waiting_provider")
 				if tt.expiredWait {
-					// Move the persisted deadline into the past without sleeping.
-					if _, err := db.NewRaw(`UPDATE matching_acquisition_phase phase
-						SET output=phase.output || jsonb_build_object('reconsider_until', now()-interval '1 minute')
-						FROM matching_acquisition acquisition WHERE phase.run_id=acquisition.run_id
-						AND phase.revision=acquisition.revision AND acquisition.run_id=?`, runID).Exec(ctx); err != nil {
-						t.Fatal(err)
-					}
-					stamp := deliverydiagnostic.ExecutionStamp{JobID: wakeID, Attempt: 1}
-					if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
-						WHERE id=? RETURNING attempted_at`, wakeID).Scan(ctx, &stamp.AttemptedAt); err != nil {
-						t.Fatal(err)
-					}
-					handled, changed, err := repository.ContinueCurrentArtistCalculationForWake(
-						deliverydiagnostic.WithExecutionStamp(ctx, stamp), client, runID, wakeID, 1)
-					if err != nil || !handled || !changed {
-						t.Fatalf("expire artist wake: handled=%t changed=%t err=%v", handled, changed, err)
-					}
-					assertMatchingTerminalDiagnostic(t, ctx, db, runID, wakeID, stamp.AttemptedAt, "retry_window_expired")
+					expire(wakeID)
 					return
 				}
 				writeCard("before first dispatch", 2)
@@ -640,6 +727,157 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 				writeCard("at actual worker start", 4)
 			}
 			jobID := jobFor(computeKind, "evaluation_queued")
+			var observer *artistScoreObserver
+			var firstKey string
+			var before int
+			// Check the parked owner, not just the incoming River job. A
+			// rollback must restore both the decision and its exact veto.
+			assertOwner := func(owner int64, state string, pending bool, displacements int) {
+				t.Helper()
+				var exact bool
+				var key string
+				err := db.NewRaw(`SELECT r.current_river_job_id=? AND op.river_job_id=r.current_river_job_id AND r.state=?
+					AND COALESCE((p.output->>'input_displacements')::int,0)=?
+					AND CASE WHEN ? THEN
+						(r.pending_artist_decision->>'phase_revision')::bigint=a.revision
+						AND (r.pending_artist_decision->>'calculation_order')::bigint=?
+						AND g.blocked_mb_scores=jsonb_build_object(r.pending_artist_decision->>'automatic_score_key',r.current_river_job_id)
+					ELSE r.pending_artist_decision IS NULL AND g.blocked_mb_scores='{}'::jsonb END
+					AND (SELECT count(*) FROM matching_delivery WHERE run_id=r.id AND consumed_at IS NULL)=
+						CASE WHEN r.state IN ('failed','succeeded') THEN 0 ELSE 1 END
+					AND (r.state IN ('failed','succeeded') OR EXISTS (SELECT 1 FROM matching_delivery d
+						WHERE d.run_id=r.id AND d.operation_attempt=op.attempt AND d.river_job_id=r.current_river_job_id AND d.consumed_at IS NULL))
+					AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE parent_run_id=r.id)
+					AND NOT EXISTS (SELECT 1 FROM river_job WHERE queue=?)
+					AND NOT EXISTS (SELECT 1 FROM provider_musicbrainz_delivery)
+					AND (SELECT count(*) FROM incoming_match_evaluation WHERE group_id=g.group_id)=
+						CASE WHEN r.state='succeeded' THEN 1 ELSE 0 END,
+					COALESCE(r.pending_artist_decision->>'automatic_score_key','')
+					FROM matching_run r JOIN operation op ON op.id=r.id JOIN matching_acquisition a ON a.run_id=r.id
+					JOIN matching_acquisition_phase p ON p.run_id=r.id AND p.revision=a.revision
+					JOIN incoming_matching_generation g ON g.group_id=? WHERE r.id=?`,
+					owner, state, displacements, pending, observer.order, persistence.MusicBrainzFetchQueue, fixture.group.ID, runID).
+					Scan(ctx, &exact, &key)
+				if err != nil || !exact || pending && key != observer.key {
+					t.Fatalf("artist ownership, reservation, publication or provider work at %s: %v", state, err)
+				}
+			}
+			if tt.post != "" {
+				observer = &artistScoreObserver{SetupManagerRepository: repository, t: t, group: fixture.group.ID, beforePublish: removeCard}
+				if tt.post == "scope" {
+					// The execution view falls back to location_id when the
+					// grouped file version no longer matches the current work.
+					observer.beforePublish = func() {
+						hook.afterScope = func() {
+							exec(`UPDATE incoming_group_member_location SET size_bytes=size_bytes+1 WHERE group_id=?`, fixture.group.ID)
+						}
+					}
+					defer exec(`UPDATE incoming_group_member_location m SET size_bytes=l.size_bytes
+						FROM source_location l WHERE m.group_id=? AND m.location_id=l.id`, fixture.group.ID)
+				}
+				if tt.post == "uncertain" {
+					observer.indeterminate = true
+					observer.beforePublish = func() { exec(`UPDATE incoming_grouping_state SET needs_refresh=true WHERE singleton`) }
+					defer exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
+				}
+				worker = jobs.NewCurrentArtistCalculationWorker(observer, client, service.NewOperations(repository))
+				var deadline string
+				if err := db.NewRaw(`SELECT COALESCE((p.output->>'input_displacements')::int,0),COALESCE(p.output->>'reconsider_until','')
+					FROM matching_acquisition a JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision
+					WHERE a.run_id=?`, runID).Scan(ctx, &before, &deadline); err != nil {
+					t.Fatal(err)
+				}
+				original := jobID
+				exec(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, original)
+				compute(original, 1)
+				firstKey = observer.key
+				wakeID := jobFor(wakeKind, "waiting_provider")
+				var exact bool
+				if err := db.NewRaw(`SELECT j.queue=? AND j.state IN ('available','scheduled') AND j.scheduled_at<=clock_timestamp()
+					AND d.consumed_at IS NOT NULL AND op.attempt=1 AND op.state='queued'
+					AND p.output->>'reconsider_until' IS NOT NULL AND (?='' OR p.output->>'reconsider_until'=?)
+					FROM operation op JOIN river_job j ON j.id=op.river_job_id JOIN matching_delivery d ON d.run_id=op.id
+					JOIN matching_acquisition a ON a.run_id=op.id JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision
+					WHERE op.id=? AND d.river_job_id=?`, persistence.MatchingLocalQueue, deadline, deadline, runID, original).
+					Scan(ctx, &exact); err != nil || !exact || observer.done != 1 || observer.reserved != 1 || hook.writes != 0 {
+					t.Fatalf("incomplete input did not park a completed score on an immediate wake: %v", err)
+				}
+				assertOwner(wakeID, "waiting_provider", true, before)
+				if tt.post == "scope" {
+					if hook.afterScope != nil {
+						t.Fatal("publication did not observe the source replacement")
+					}
+					hook.afterScope = func() {
+						exec(`UPDATE incoming_group_member_location SET size_bytes=size_bytes-1 WHERE group_id=?`, fixture.group.ID)
+					}
+					runWake(wakeID)
+					next := jobFor(wakeKind, "waiting_provider")
+					if hook.afterScope != nil || next == wakeID {
+						t.Fatal("wake did not defer the unfenced membership")
+					}
+					wakeID = next
+					assertOwner(wakeID, "waiting_provider", true, before)
+				}
+				if tt.post == "expiry" {
+					expire(wakeID)
+					assertOwner(wakeID, "failed", false, before)
+					return
+				}
+				if tt.post == "uncertain" {
+					runWake(wakeID) // Still dirty at dispatch.
+					wakeID = jobFor(wakeKind, "waiting_provider")
+					assertOwner(wakeID, "waiting_provider", true, before)
+					exec(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton`)
+					func() {
+						exec(`DELETE FROM app_setting WHERE setting_name='musicbrainz_base_url'`)
+						defer exec(`INSERT INTO app_setting(setting_name,setting_value) VALUES ('musicbrainz_base_url','https://musicbrainz.example')`)
+						runWake(wakeID)
+					}()
+					wakeID = jobFor(wakeKind, "waiting_provider")
+					assertOwner(wakeID, "waiting_provider", true, before)
+				}
+				writeCard("at actual worker start", 5)
+				runWake(wakeID)
+				jobID = jobFor(computeKind, "evaluation_queued")
+				if jobID == original || jobID == wakeID {
+					t.Fatal("expected a fresh compute owner")
+				}
+				compute(original, 1)
+				assertOwner(jobID, "queued", true, before)
+				switch tt.post {
+				case "uncertain":
+					exec(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID)
+					compute(jobID, 1)
+					wakeID = jobFor(wakeKind, "waiting_provider")
+					assertOwner(wakeID, "waiting_provider", true, before)
+					var delayed bool
+					if err := db.NewRaw(`SELECT j.scheduled_at>clock_timestamp() AND
+						j.scheduled_at<=(p.output->>'reconsider_until')::timestamptz
+						FROM river_job j JOIN matching_acquisition a ON a.run_id=?
+						JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision
+						WHERE j.id=?`, runID, wakeID).Scan(ctx, &delayed); err != nil || !delayed {
+						t.Fatalf("indeterminate projection did not defer within deadline: %v", err)
+					}
+					runWake(wakeID)
+					jobID = jobFor(computeKind, "evaluation_queued")
+				case "reuse":
+					// Raw review evidence changes while the D projection stays fixed.
+					exec(`UPDATE media_metadata_result SET observed_tags=observed_tags || '{"GENRE":["post-score"]}'::jsonb`)
+					defer exec(`UPDATE media_metadata_result SET observed_tags=observed_tags-'GENRE'`)
+				case "drift":
+					exec(`UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["different"]}'::jsonb`)
+					defer exec(`UPDATE media_metadata_result SET observed_tags=observed_tags || '{"ALBUM":["Fixture Album"]}'::jsonb`)
+					exec(`UPDATE river_job SET state='running',attempt=1 WHERE id=?`, jobID)
+					compute(jobID, 1)
+					wakeID = jobFor(wakeKind, "waiting_provider")
+					assertOwner(wakeID, "waiting_provider", false, before+1)
+					if observer.done != 1 || observer.reserved != 1 || observer.resumes != 1 {
+						t.Fatal("drift scored before redispatch")
+					}
+					runWake(wakeID)
+					jobID = jobFor(computeKind, "evaluation_queued")
+				}
+			}
 			var displacedHash, expectedHash string
 			if tt.inputDrift {
 				driftingWorker := jobs.NewCurrentArtistCalculationWorker(driftingCurrentArtistPublisher{
@@ -684,6 +922,12 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					wantRemainingJobs = 0
 				} else {
 					flaky := jobs.NewCurrentArtistCalculationWorker(failingCurrentArtistPublisher{repository}, client, service.NewOperations(repository))
+					if tt.post == "rollback" {
+						// Fail the real INSERT after clearing pending and its reservation.
+						exec(`ALTER TABLE incoming_match_evaluation ADD CONSTRAINT reject_artist_insert CHECK (false) NOT VALID`)
+						flaky = worker
+						wantRemainingJobs++
+					}
 					var maxAttempts int
 					if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1 WHERE id=? RETURNING max_attempts`, jobID).Scan(ctx, &maxAttempts); err != nil || maxAttempts != 1 {
 						t.Fatalf("local artist calculation max_attempts=%d err=%v", maxAttempts, err)
@@ -692,7 +936,14 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 						JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1, MaxAttempts: maxAttempts},
 						Args:   persistence.CurrentArtistCalculationJobArgs{OperationID: runID},
 					})
-					if !errors.Is(err, errCurrentArtistTestPublication) {
+					if tt.post == "rollback" {
+						exec(`ALTER TABLE incoming_match_evaluation DROP CONSTRAINT reject_artist_insert`)
+						var sqlErr *pgconn.PgError
+						if !errors.As(err, &sqlErr) || sqlErr.Code != "23514" || sqlErr.ConstraintName != "reject_artist_insert" {
+							t.Fatal("expected the injected evaluation write failure")
+						}
+						assertOwner(jobID, "running", true, before)
+					} else if !errors.Is(err, errCurrentArtistTestPublication) {
 						t.Fatalf("worker hid persistent failure: %v", err)
 					}
 					exec(`UPDATE river_job SET state=?,finalized_at=now() WHERE id=?`, tt.failedState, jobID)
@@ -740,6 +991,9 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 					failed.SafeError == nil || *failed.SafeError != "Matching was interrupted before completion. Retry to evaluate the current inputs." {
 					t.Fatalf("terminal recovery did not settle the same operation: %+v err=%v", failed, err)
 				}
+				if tt.post == "rollback" {
+					assertOwner(jobID, "failed", false, before)
+				}
 				retried, err := repository.RetryMatchingEvaluationOperationAndEnqueue(ctx, runID, client, persistence.MatchingEvaluationWakeArgs{OperationID: runID}, nil)
 				if err != nil || retried.ID != runID || retried.Attempt != failed.Attempt+1 {
 					t.Fatalf("explicit retry did not retain the operation: %+v err=%v", retried, err)
@@ -762,7 +1016,39 @@ func TestCurrentArtistCalculationDeliveryPostgreSQL(t *testing.T) {
 			header, _ := mustIncomingMatchResult(t, ctx, persistence.NewIncomingMatchCandidateRepository(db), fixture.group.ID)
 			if header.TargetRunID != runID || header.ResultKind != persistence.MatchingArtistCurrentResultKind ||
 				header.CurrentArtistInput == nil || !reflect.DeepEqual(header.CurrentArtistInput.ReleaseIDs, releases) {
-				t.Fatalf("unexpected result for logical selection %v: %#v", releases, header)
+				t.Fatal("unexpected run, result kind or logical shortlist")
+			}
+			if observer != nil {
+				want, used, resumes := 1, before, 1
+				if tt.post == "uncertain" {
+					resumes++
+				}
+				if tt.post == "drift" {
+					want, used = 2, before+1
+				} else if tt.post == "rollback" {
+					want, used = 2, 0 // Explicit retry starts a new operation attempt.
+				}
+				assertOwner(jobID, "succeeded", false, used)
+				if observer.done != want || observer.reserved != want || observer.resumes != resumes || hook.writes != 1 ||
+					header.CalcOrder == nil || *header.CalcOrder != observer.order || (observer.key != firstKey) != (tt.post == "drift") {
+					t.Fatalf("reservations=%d scores=%d resumes=%d publishes=%d", observer.reserved, observer.done, observer.resumes, hook.writes)
+				}
+				var evidence struct {
+					Key    string `json:"automatic_score_key"`
+					Review struct {
+						Files []struct {
+							Tags map[string][]string `json:"raw_tags"`
+						} `json:"files"`
+					} `json:"review_proposal"`
+				}
+				if json.Unmarshal(header.EvaluationEvidence, &evidence) != nil || evidence.Key != observer.key || len(evidence.Review.Files) != 2 {
+					t.Fatal("published decision lost its score binding or review scope")
+				}
+				for _, file := range evidence.Review.Files {
+					if tt.post == "reuse" && !reflect.DeepEqual(file.Tags["GENRE"], []string{"post-score"}) {
+						t.Fatal("published stale review evidence")
+					}
+				}
 			}
 			if tt.inputDrift && header.CurrentArtistInput.TargetSHA256 != expectedHash {
 				t.Fatalf("worker published target hash %q, want current %q", header.CurrentArtistInput.TargetSHA256, expectedHash)
