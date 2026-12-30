@@ -22,10 +22,6 @@
 - [Сократить полный локальный прогон тестов до 60 секунд](todo/test-runtime-budget.md)
   — открыта 30.12.2026. Цель общая для Go, frontend и tools.
 
-- [План 20. Предметная модель, провайдеры и сопоставление](to-decompose/20-domain-and-matching.md)
-  — в работе. [Матрица приёмки плана 20](../reports/20-acceptance.md) ·
-  [Повторная проверка](../reports/20-review-710d04d8.md) · [Журнал решений](to-decompose/domain-and-matching.md).
-
 Из плана 16 в [необязательную проработку](to-decompose/plan16-four-vs-two-slots-q99.md)
 вынесено сравнение задержки читающего API при четырёх и двух слотах подготовки.
 
@@ -38,6 +34,10 @@
 остаётся в [отдельной проработке](to-decompose/replaygain-r128.md).
 
 ## Завершено
+
+- [План 20. Предметная модель, провайдеры и сопоставление](done/20-domain-and-matching.md)
+  — принят 30.12.2026, версия `edc6b02d`. [Отчёт о приёмке](../reports/20-acceptance.md) ·
+  [Повторная проверка](../reports/20-review-710d04d8.md) · [Журнал решений](to-decompose/domain-and-matching.md).
 
 - [План 19. Входящие и поиск пропущенных изданий MusicBrainz](done/19-incoming-matching-recovery.md)
   — закрыт 30.12.2026 по решению владельца без повторной приёмки.
