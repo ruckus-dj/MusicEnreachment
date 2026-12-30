@@ -264,11 +264,23 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if err != nil || running == nil || running.State != "running" {
 		t.Fatalf("interrupted picker: %+v err=%v", running, err)
 	}
-	captured, err := cache.HasCapturedManualPickerSearchResult(ctx, persistence.ProviderDeliveryFence{
+	fence := persistence.ProviderDeliveryFence{
 		OperationID: running.ID, Attempt: running.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: running.ProviderExecutionEpoch,
-	})
+	}
+	captured, err := cache.HasCapturedManualPickerSearchResult(ctx, fence)
 	if err != nil || !captured {
 		t.Fatalf("page before redelivery: captured=%t err=%v", captured, err)
+	}
+	// A historical mismatched receipt is neither reusable nor a cache miss
+	// that authorizes a new HTTP request.
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search SET page_offset=1 WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
+		t.Fatalf("wrong page on recovery: captured=%t err=%v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search SET page_offset=0 WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=?`, operation.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
@@ -306,6 +318,15 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	view, err := searches.Result(ctx, group.ID, operation.ID)
 	if err != nil || view == nil || view.Kind != "artist_search" || view.Payload.Count != 2 || view.Payload.Offset != 0 || view.Payload.Artists == nil {
 		t.Fatalf("read manual artist page: result=%+v err=%v", view, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=payload || '{"error":"failed"}'::jsonb WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if invalid, err := searches.Result(ctx, group.ID, operation.ID); err != nil || invalid != nil {
+		t.Fatalf("exposed error envelope: result=%v err=%v", invalid, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=payload-'error' WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
 	}
 	artists := *view.Payload.Artists
 	if len(artists) != 2 || artists[0].ID != artistA.String() || artists[0].Name != "Artist A" ||

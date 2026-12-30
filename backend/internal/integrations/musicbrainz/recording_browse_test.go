@@ -116,6 +116,8 @@ func TestBrowseRecordingsByReleaseWholeCopy(t *testing.T) {
 
 // A new delivery sees only durable outcomes and attempt counters.
 type browseJournal struct {
+	completes  int
+	failures   int
 	blockUntil time.Time
 	saved      map[string]DeliveryOutcome
 	attempts   map[string]int
@@ -140,12 +142,15 @@ func (j *browseJournal) ReserveAttempt(_ context.Context, req DeliveryRequest) (
 }
 
 func (j *browseJournal) Complete(_ context.Context, req DeliveryRequest, out DeliveryOutcome) error {
+	j.completes++
 	j.saved[req.Fingerprint] = out
 	return nil
 }
 
-func (j *browseJournal) Fail(ctx context.Context, req DeliveryRequest, out DeliveryOutcome) error {
-	return j.Complete(ctx, req, out)
+func (j *browseJournal) Fail(_ context.Context, req DeliveryRequest, out DeliveryOutcome) error {
+	j.failures++
+	j.saved[req.Fingerprint] = out
+	return nil
 }
 
 func (j *browseJournal) Retry(_ context.Context, _ DeliveryRequest, out DeliveryOutcome, at time.Time) error {

@@ -381,7 +381,7 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	projected, err := projectSearch(collector.last(), "releases", result.Count, result.Offset, result.Created, result.Releases)
+	projected, err := projectSearch(collector.last(), "releases", result.Count, result.Offset, offset, result.Created, result.Releases)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -403,7 +403,7 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 	if err := p.getPage(ctx, collector, "/recording/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	projected, err := projectSearch(collector.last(), "recordings", result.Count, result.Offset, result.Created, result.Recordings)
+	projected, err := projectSearch(collector.last(), "recordings", result.Count, result.Offset, offset, result.Created, result.Recordings)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -444,10 +444,7 @@ func ValidateArtistSearchPayload(payload []byte, offset int) error {
 }
 
 func projectArtistSearch(payload []byte, offset int, result mb.SearchArtistsResult) (SearchResult, error) {
-	if result.Offset != offset {
-		return SearchResult{}, errors.New("invalid musicbrainz search offset")
-	}
-	projected, err := projectSearch(payload, "artists", result.Count, result.Offset, result.Created, result.Artists)
+	projected, err := projectSearch(payload, "artists", result.Count, result.Offset, offset, result.Created, result.Artists)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -541,15 +538,16 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (output Gen
 		return GenrePage{}, err
 	}
 	var decoded struct {
-		Count  *int    `json:"genre-count"`
-		Offset *int    `json:"genre-offset"`
-		Genres []Genre `json:"genres"`
+		Error  json.RawMessage `json:"error"`
+		Count  *int            `json:"genre-count"`
+		Offset *int            `json:"genre-offset"`
+		Genres []Genre         `json:"genres"`
 	}
 	if err := json.Unmarshal(collector.last(), &decoded); err != nil {
-		return GenrePage{}, errors.New("invalid musicbrainz genre response")
+		return GenrePage{}, ErrInvalidResponse
 	}
-	if decoded.Count == nil || decoded.Offset == nil || decoded.Genres == nil || *decoded.Count < 0 || *decoded.Offset != offset {
-		return GenrePage{}, errors.New("invalid musicbrainz genre response")
+	if decoded.Error != nil || decoded.Count == nil || decoded.Offset == nil || decoded.Genres == nil || *decoded.Count < 0 || *decoded.Offset != offset {
+		return GenrePage{}, ErrInvalidResponse
 	}
 	return GenrePage{Count: *decoded.Count, Offset: *decoded.Offset, Genres: decoded.Genres}, nil
 }
@@ -734,7 +732,7 @@ func projectedReleaseTitle(title string, fields map[string]json.RawMessage) stri
 
 func projectBrowseReleases(data []byte, count, offset, requestedOffset int, typed []mb.Release) (SearchResult, error) {
 	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(data, &envelope); err != nil || len(envelope) == 0 {
+	if err := json.Unmarshal(data, &envelope); err != nil || len(envelope) == 0 || envelope["error"] != nil {
 		return SearchResult{}, errors.New("invalid musicbrainz release browse response")
 	}
 	var rawCount, rawOffset int
@@ -776,13 +774,10 @@ func isMissingOrNull(raw json.RawMessage) bool {
 	return len(raw) == 0 || strings.TrimSpace(string(raw)) == "null"
 }
 
-func projectSearch[T any](data []byte, key string, count, offset int, created time.Time, typed []T) (SearchResult, error) {
+func projectSearch[T any](data []byte, key string, count, offset, requestedOffset int, created time.Time, typed []T) (SearchResult, error) {
 	var envelope map[string]json.RawMessage
-	if err := json.Unmarshal(data, &envelope); err != nil {
-		return SearchResult{}, errors.New("invalid musicbrainz search response")
-	}
-	if len(envelope) == 0 {
-		return SearchResult{}, errors.New("invalid musicbrainz search response")
+	if offset != requestedOffset || json.Unmarshal(data, &envelope) != nil || len(envelope) == 0 || envelope["error"] != nil {
+		return SearchResult{}, ErrInvalidResponse
 	}
 	if err := validateSearchEnvelope(envelope, count, offset, created); err != nil {
 		return SearchResult{}, err

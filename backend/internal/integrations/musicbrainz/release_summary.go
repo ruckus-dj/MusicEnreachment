@@ -20,13 +20,14 @@ func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output Search
 		return SearchResult{}, err
 	}
 	var release struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
+		ID    string          `json:"id"`
+		Title string          `json:"title"`
+		Error json.RawMessage `json:"error"`
 	}
 	if err := decodeCapturedResponse(collector, &release); err != nil {
 		return SearchResult{}, err
 	}
-	if !strings.EqualFold(release.ID, id) || strings.TrimSpace(release.Title) == "" {
+	if release.Error != nil || !strings.EqualFold(release.ID, id) || strings.TrimSpace(release.Title) == "" {
 		return SearchResult{}, ErrInvalidResponse
 	}
 	raw := cloneRaw(collector.last())

@@ -136,6 +136,12 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 	return returned, nil
 }
 
+// A frozen page can outlive its operation and the provider journal. Apply
+// the same request boundary at capture, redelivery and receipt lookup.
+const manualPickerPageMatchesSQL = `NOT jsonb_exists(result.payload,'error')
+	AND result.payload->(CASE WHEN search.search_kind='artist_release_browse' THEN 'release-offset' ELSE 'offset' END)
+		=to_jsonb(search.page_offset)`
+
 // The live operation takes precedence over any receipt. Match the exact
 // registered kind, group and provider authority in the same snapshot.
 const manualPickerPageSQL = `
@@ -146,6 +152,7 @@ const manualPickerPageSQL = `
 	LEFT JOIN operation live ON live.id=search.operation_id
 	LEFT JOIN operation_completion_receipt receipt ON receipt.operation_id=search.operation_id
 	WHERE search.group_id=? AND search.operation_id=?
+	AND (` + manualPickerPageMatchesSQL + `)
 	AND result.group_id=search.group_id AND result.search_kind=search.search_kind
 	AND result.provider_source_id=search.provider_source_id
 	AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
@@ -184,14 +191,16 @@ func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx c
 	if configurationIdentity != ticket.ConfigurationIdentity || cacheKey != ticket.CacheKey || len(payload) == 0 {
 		return errors.New("manual picker accepted response does not match its registered search")
 	}
-	var payloadObject map[string]json.RawMessage
-	if err := json.Unmarshal(payload, &payloadObject); err != nil || payloadObject == nil {
-		return errors.New("manual picker response is not a JSON object")
-	}
 	// JSONB normalizes whitespace and object-key order. Hash its canonical text
 	// after compacting it, matching the JSON bytes returned by the API.
 	var canonicalPayload string
-	if err := tx.NewRaw(`SELECT ?::jsonb::text`, string(payload)).Scan(ctx, &canonicalPayload); err != nil {
+	err = tx.NewRaw(`SELECT result.payload::text FROM manual_picker_search search
+		CROSS JOIN (SELECT ?::jsonb AS payload) result
+		WHERE search.request_id=? AND `+manualPickerPageMatchesSQL, string(payload), requestID).Scan(ctx, &canonicalPayload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("manual picker page does not match the requested offset or contains an error")
+	}
+	if err != nil {
 		return err
 	}
 	apiPayload, err := json.Marshal(json.RawMessage(canonicalPayload))

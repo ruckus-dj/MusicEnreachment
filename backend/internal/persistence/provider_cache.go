@@ -1309,17 +1309,23 @@ func (repository *ProviderCacheRepository) HasCapturedManualPickerSearchResult(c
 			state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
 			return fmt.Errorf("read captured manual picker result: delivery is stale")
 		}
-		if err := tx.NewRaw(`SELECT EXISTS (
-			SELECT 1 FROM manual_picker_search search
+		err := tx.NewRaw(`SELECT (`+manualPickerPageMatchesSQL+`) IS TRUE FROM manual_picker_search search
 			JOIN manual_picker_search_result result USING(request_id)
 			WHERE search.operation_id=? AND search.provider_source_id=?
 			AND search.configuration_identity=? AND search.cache_key=?
 			AND result.group_id=search.group_id AND result.search_kind=search.search_kind
 			AND result.provider_source_id=search.provider_source_id
 			AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
-			AND 'provider_' || search.search_kind=?)`,
-			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &captured); err != nil {
+			AND 'provider_' || search.search_kind=?`,
+			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &captured)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
+		}
+		if !captured {
+			return errors.New("invalid captured manual picker page")
 		}
 		return nil
 	})

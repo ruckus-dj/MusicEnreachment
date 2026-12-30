@@ -84,9 +84,11 @@ func TestGenreCatalogCommitsFailureDiagnosticOnlyForExactDelivery(t *testing.T) 
 	registry := settings.New(persistence.NewSettingsRepository(db), nil)
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
+		if requests.Add(1) > 2 {
+			_, _ = w.Write([]byte(`{"error":"unavailable","genre-count":0,"genre-offset":0,"genres":[]}`))
+		}
 	}))
 	defer server.Close()
 	if err := registry.SetMusicBrainzConfig(ctx, "self-hosted", server.URL); err != nil {
@@ -170,5 +172,43 @@ func TestGenreCatalogCommitsFailureDiagnosticOnlyForExactDelivery(t *testing.T) 
 	}
 	if _, reported := retryOutcome(); reported || requests.Load() != 2 {
 		t.Fatalf("retry reported=%v, total HTTP requests=%d", reported, requests.Load())
+	}
+
+	// A new refresh owns a real journal entry. Even a syntactically complete
+	// empty page cannot replace the published catalog when it carries an error.
+	if _, err := db.ExecContext(ctx, `UPDATE genre_catalog SET items='["accepted"]'::jsonb WHERE singleton`); err != nil {
+		t.Fatal(err)
+	}
+	if err := repository.EnqueueRefresh(ctx, client); err != nil {
+		t.Fatal(err)
+	}
+	state, err = repository.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request = state.RefreshRequest
+	if _, err := db.ExecContext(ctx, `UPDATE river_job SET state='running', queue=?, attempt=1, attempted_at=clock_timestamp() WHERE id=?`,
+		persistence.MusicBrainzFetchQueue, request.JobID); err != nil {
+		t.Fatal(err)
+	}
+	job, err := client.JobGet(ctx, request.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stamp = deliverydiagnostic.ExecutionStamp{JobID: job.ID, Attempt: job.Attempt, AttemptedAt: *job.AttemptedAt}
+	delivery := persistence.MusicBrainzDeliveryContext(deliverydiagnostic.WithExecutionStamp(ctx, stamp), db, client, job,
+		&persistence.GenreCatalogRefreshArgs{OperationID: request.OperationID})
+	if err := catalog.RefreshDelivery(delivery, request.OperationID, job.ID); !errors.Is(err, musicbrainz.ErrInvalidResponse) {
+		t.Fatalf("error envelope: %v", err)
+	}
+	var failed bool
+	if err := db.NewRaw(`SELECT d.state='failed' AND d.reason='invalid_response' AND d.status=200 AND d.attempts=1
+		AND d.payload IS NULL AND o.state='failed' AND g.refresh_status='finished' AND g.items='["accepted"]'::jsonb
+		FROM provider_musicbrainz_delivery d JOIN operation o ON o.river_job_id=d.job_id
+		JOIN genre_catalog g ON g.refresh_operation_id=o.id WHERE d.job_id=?`, job.ID).Scan(ctx, &failed); err != nil || !failed {
+		t.Fatalf("genre failure did not retain the last catalog: failed=%v err=%v", failed, err)
+	}
+	if err := catalog.RefreshDelivery(ctx, request.OperationID, job.ID); err != nil || requests.Load() != 3 {
+		t.Fatalf("duplicate genre delivery: requests=%d error=%v", requests.Load(), err)
 	}
 }

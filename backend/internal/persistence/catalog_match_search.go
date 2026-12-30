@@ -151,7 +151,6 @@ func catalogMatchPage(ctx context.Context, tx bun.Tx, source catalogdb.Source, r
 		AND search.canonical_digest=? AND search.provider_source_id=? AND search.configuration_identity=?
 		AND (live.id IS NULL OR (live.provider_result_kind='discovery'
 			AND live.provider_result_digest=sha256(convert_to(result.payload::text,'UTF8'))))
-		AND result.payload->>'offset'=search.page_offset::text
 		AND jsonb_array_length(result.payload->'releases')<=search.page_limit
 		AND (?='' OR EXISTS (SELECT FROM jsonb_array_elements(result.payload->'releases') hit
 			WHERE lower(hit->>'id')=?))
