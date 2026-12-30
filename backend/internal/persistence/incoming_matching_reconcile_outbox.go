@@ -239,6 +239,54 @@ func (repository *SourceInventoryRepository) ClaimIncomingMatchingReconciliation
 	return epoch, outcome, err
 }
 
+// CoalesceReadyMatchingWakes transfers notifications, never generations, to
+// the exact running delivery before it reads the current requests. The owner
+// stays dispatched through errors and snoozes. Recovery replaces its job if
+// it disappears or becomes terminal without a fenced completion.
+func (repository *SourceInventoryRepository) CoalesceReadyMatchingWakes(
+	ctx context.Context, eventID uuid.UUID, jobID int64, attempt int, epoch int64, started time.Time,
+) error {
+	// One statement fixes the cut for both eligibility and arrivals. As in
+	// recovery, lock events before jobs. Never wait for a competing owner.
+	// A scheduled Local search can subsume an addressed edit and then skip
+	// a conflict without snoozing. Keep independent wakes in these cases.
+	_, err := repository.db.NewRaw(`WITH events AS MATERIALIZED (
+		SELECT e.id,e.registered_job_id,e.highest_delivery_attempt,e.delivery_claimed
+		FROM incoming_matching_reconcile_event e
+		WHERE e.state='dispatched' AND e.reason IN ('analysis_success','scan_success','current')
+			AND ((e.id=? AND e.registered_job_id=? AND e.highest_delivery_attempt=?
+					AND e.delivery_claimed AND e.delivery_epoch=?) OR NOT e.delivery_claimed)
+			AND EXISTS (SELECT FROM incoming_grouping_state WHERE singleton AND NOT needs_refresh)
+			AND NOT EXISTS (SELECT FROM catalog_search_schedule WHERE group_id IS NOT NULL
+				AND delivery_id IS NOT NULL AND retry_after>now())
+			AND NOT EXISTS (SELECT FROM incoming_matching_generation
+				WHERE pending_local_editions<>'{}'::jsonb AND requested_generation=reconciled_generation
+				AND requested_generation>0 AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
+				AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
+				AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))
+		ORDER BY e.registered_job_id FOR UPDATE OF e SKIP LOCKED
+	), ready AS MATERIALIZED (
+		SELECT e.id,e.delivery_claimed FROM events e JOIN river_job j ON j.id=e.registered_job_id
+		WHERE j.kind=? AND j.queue=? AND j.priority=1 AND j.args=jsonb_build_object('event_id',e.id)
+			AND NOT jsonb_exists(j.metadata,'cancel_attempted_at') AND COALESCE(cardinality(j.errors),0)=0
+			AND ((e.delivery_claimed AND j.state='running' AND j.attempt=e.highest_delivery_attempt
+					AND j.attempted_at=?)
+				OR (NOT e.delivery_claimed AND j.state='available' AND j.scheduled_at<=now() AND (
+					(j.attempted_at IS NULL AND j.attempt=0 AND e.highest_delivery_attempt=0)
+					OR (j.attempted_at IS NOT NULL AND jsonb_exists(j.metadata,'snoozes')
+						AND e.highest_delivery_attempt=j.attempt+1))))
+		ORDER BY j.id FOR UPDATE OF j SKIP LOCKED
+	)
+	UPDATE incoming_matching_reconcile_event e SET state='done',completed_at=now()
+	FROM ready r WHERE e.id=r.id AND NOT r.delivery_claimed
+		AND EXISTS (SELECT FROM ready WHERE delivery_claimed)`,
+		eventID, jobID, attempt, epoch, IncomingMatchingReconcileJobKind, MatchingLocalQueue, started).Exec(ctx)
+	if err != nil {
+		return fmt.Errorf("coalesce ready matching wakes: %w", err)
+	}
+	return nil
+}
+
 // MarkIncomingMatchingReconciliationComplete is a fenced completion hook for
 // the eventual consumer; only successful consumer work should call it.
 func (repository *SourceInventoryRepository) MarkIncomingMatchingReconciliationComplete(ctx context.Context, eventID uuid.UUID, registeredJobID int64, riverAttempt int, epoch int64) (bool, error) {

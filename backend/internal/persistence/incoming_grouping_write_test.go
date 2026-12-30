@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
@@ -84,6 +86,57 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 		got.ConfiguredPath != location.ConfiguredPath || got.InventoryPath != location.InventoryPath ||
 		got.RelativePath != location.RelativePath || got.SizeBytes != location.SizeBytes || got.Mtime != mtime {
 		t.Errorf("location payload = %+v; want %+v with mtime %s", got, location, mtime)
+	}
+	ctx := t.Context()
+	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	for _, limited := range []context.Context{short, deliverydiagnostic.WithGroupingDeadline(ctx, time.Now().Add(10*time.Millisecond))} {
+		observation := newGroupingObservation(limited, time.Millisecond)
+		defer observation.close()
+		if observation.ctx != nil || observation.result() != "unconfirmed" {
+			t.Fatal("optional grouping read consumed the worker reserve")
+		}
+	}
+	c := IncomingGroupingCapture{
+		LocationID: location.LocationID, WorkID: location.WorkID, Mtime: observedMtime, ProbeWinner: new(uuid.New()),
+		CaptureAnalysisID: new(uuid.New()), FingerprintResultID: new(uuid.New()), MetadataObservedAt: &mtime,
+		TagEncoding: json.RawMessage(`{"revision":1}`),
+	}
+	g := IncomingGroupingGroup{ID: groupID, Locations: []IncomingGroupingMemberLocation{location}}
+	after := IncomingGroupingPartition{Captures: []IncomingGroupingCapture{c}, Groups: []IncomingGroupingGroup{g}}
+	input := freezeGroupingInput(ctx, after)
+	after.State.Revision++
+	probe := *c.ProbeWinner
+	*c.ProbeWinner = uuid.New()
+	after.Captures[0].ProbeWinner = &probe
+	after.Captures[0].MetadataObservedAt = new(mtime.In(time.FixedZone("other", 3600)))
+	g.Locations[0].Mtime = mtime
+	if got := input.compare(ctx, after); got != "equal" {
+		t.Fatalf("same SQL inputs with independent pointers and times = %s", got)
+	}
+	ctx = WithGroupingViewComparison(ctx, func(_ context.Context, _ IncomingGroupingPartition, persisted bool) string {
+		if persisted {
+			return "significant"
+		}
+		return "incidental"
+	})
+	c.TagEncoding[len(c.TagEncoding)-2] = '2'
+	if input.compare(ctx, after) != "incidental" {
+		t.Fatal("in-place change to JSON-excluded tag encoding lost")
+	}
+	c.TagEncoding[len(c.TagEncoding)-2] = '1'
+	g.Locations[0].WorkID = uuid.New()
+	if input.compare(ctx, after) != "incidental" {
+		t.Fatal("resolved work was mistaken for a persisted fence change")
+	}
+	g.Locations[0].SizeBytes++
+	if input.compare(ctx, after) != "significant" {
+		t.Fatal("saved fence change masked by resolved work")
+	}
+	canceled, stop := context.WithCancel(ctx)
+	stop()
+	if input.compare(canceled, after) != "unconfirmed" {
+		t.Fatal("canceled comparison retained partial evidence")
 	}
 }
 

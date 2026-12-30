@@ -3,13 +3,16 @@ package jobs
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 )
 
@@ -99,7 +102,63 @@ func TestIncomingGroupingPoolWakesDispatchOnlyAfterSuccessfulRefresh(t *testing.
 }
 
 func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
-	t.Parallel()
+	t.Run("shared comparison uses each waiting stamp", func(t *testing.T) {
+		var records bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&records, nil)))
+		defer slog.SetDefault(previous)
+		synctest.Test(t, func(t *testing.T) {
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			earliest := time.Now().Add(time.Second)
+			pool := NewIncomingGroupingPool(func(ctx context.Context) error {
+				if _, limited := ctx.Deadline(); limited || !deliverydiagnostic.GroupingDeadline(ctx).Equal(earliest) {
+					t.Error("waiter deadlines must limit only the shared diagnostic")
+				}
+				return deliverydiagnostic.GroupingRevisionChange(ctx, fmt.Errorf("private: %w", persistence.ErrIncomingGroupingInvalidated), 8, 9, "incidental")
+			})
+			want := make(map[string]bool)
+			results := make(chan error, 2)
+			for id := range 2 {
+				stamp := deliverydiagnostic.ExecutionStamp{JobID: int64(id + 1), Attempt: 1, AttemptedAt: time.Now()}
+				want[stamp.Reference()] = true
+				waiter, cancel := context.WithDeadline(deliverydiagnostic.WithExecutionStamp(ctx, stamp), earliest.Add(time.Duration(id)*time.Second))
+				defer cancel()
+				go func() { results <- pool.RefreshIfNeeded(waiter) }()
+			}
+			synctest.Wait()
+			go pool.run(ctx, make(chan struct{}, 1), slog.New(slog.DiscardHandler))
+			for range 2 {
+				if err := <-results; !errors.Is(err, persistence.ErrIncomingGroupingInvalidated) || !deliverydiagnostic.HasInputChange(err) {
+					t.Fatal("lost shared invalidation")
+				}
+			}
+			stop()
+			<-pool.stopped
+			if strings.Contains(records.String(), "private") || bytes.Count(records.Bytes(), []byte("\n")) != 2 {
+				t.Fatal("unexpected or unsafe comparison logs")
+			}
+			decoder := json.NewDecoder(&records)
+			for range 2 {
+				var event map[string]any
+				if decoder.Decode(&event) != nil || event["level"] != "INFO" || event["msg"] != "delivery input comparison" ||
+					event["input_field"] != "grouping_revision" || event["before_revision"] != float64(8) || event["after_revision"] != float64(9) ||
+					event["grouping_comparison"] != "incidental" {
+					t.Fatal("missing comparison attributes")
+				}
+				for key := range event {
+					if strings.HasPrefix(key, "grouping_") && key != "grouping_comparison" {
+						t.Fatal("unexpected grouping detail")
+					}
+				}
+				ref, _ := event["diagnostic_ref"].(string)
+				if !want[ref] {
+					t.Fatal("wrong waiting execution")
+				}
+				delete(want, ref)
+			}
+		})
+	})
 	for _, test := range []struct {
 		name   string
 		err    error

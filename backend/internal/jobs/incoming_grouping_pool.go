@@ -29,9 +29,10 @@ type IncomingGroupingPool struct {
 }
 
 type groupingPass struct {
-	done    chan struct{}
-	handoff bool
-	err     error // published by closing done
+	done     chan struct{}
+	handoff  bool
+	deadline time.Time
+	err      error // published by closing done
 }
 
 // NewIncomingGroupingPool creates one pool for RunIncomingMatchingHandoff.
@@ -97,7 +98,8 @@ func (pool *IncomingGroupingPool) RefreshIfNeeded(ctx context.Context) error {
 		return context.Canceled
 	default:
 	}
-	pass := pool.request(false)
+	deadline, _ := ctx.Deadline()
+	pass := pool.enqueue(false, deadline)
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -110,6 +112,10 @@ func (pool *IncomingGroupingPool) RefreshIfNeeded(ctx context.Context) error {
 }
 
 func (pool *IncomingGroupingPool) request(handoff bool) *groupingPass {
+	return pool.enqueue(handoff, time.Time{})
+}
+
+func (pool *IncomingGroupingPool) enqueue(handoff bool, deadline time.Time) *groupingPass {
 	pool.mu.Lock()
 	var notify func()
 	if pool.pending == nil {
@@ -119,6 +125,9 @@ func (pool *IncomingGroupingPool) request(handoff bool) *groupingPass {
 	}
 	pool.pending.handoff = pool.pending.handoff || handoff
 	pass := pool.pending
+	if !deadline.IsZero() && (pass.deadline.IsZero() || deadline.Before(pass.deadline)) {
+		pass.deadline = deadline
+	}
 	pool.mu.Unlock()
 	if notify != nil {
 		notify()
@@ -145,7 +154,7 @@ func (pool *IncomingGroupingPool) run(ctx context.Context, dispatch chan<- struc
 		}
 
 		started := time.Now()
-		pass.err = pool.refresh(ctx)
+		pass.err = pool.refresh(deliverydiagnostic.WithGroupingDeadline(ctx, pass.deadline))
 		level := slog.LevelDebug
 		if pass.err != nil && !errors.Is(pass.err, persistence.ErrIncomingGroupingConflict) {
 			level = slog.LevelWarn

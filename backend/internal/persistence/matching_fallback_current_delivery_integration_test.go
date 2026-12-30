@@ -216,7 +216,7 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 }
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
-	for _, scenario := range []string{"complete", "last recording", "incomplete search", "manual decision",
+	for _, scenario := range []string{"complete", "two cache settlements before run CAS", "last recording", "incomplete search", "manual decision",
 		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
 		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
 	}
@@ -289,10 +289,11 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			t.Fatal(err)
 		}
 	}
-	if scenario != "complete" && scenario != "startup superseded" {
+	settlementRace := scenario == "two cache settlements before run CAS"
+	if !settlementRace && scenario != "complete" && scenario != "startup superseded" {
 		ackFallbackGeneration(t, f)
 	}
-	deadlineCase := scenario != "complete" && scenario != "recording outage"
+	deadlineCase := !settlementRace && scenario != "complete" && scenario != "recording outage"
 	expiry := scenario == "late release success"
 	unrelated := scenario == "unrelated late recording"
 	stage := 0
@@ -317,6 +318,15 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	release := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fixture Album","artist-credit":[],"media":[{"position":1,
 		"track-count":1,"track-offset":0,"tracks":[{"id":%q,"position":1,"number":"1","title":"Fallback Track",
 		"recording":{"id":%q,"title":"Fallback Track"}}]}]}`, releaseID, trackID, recordingID))
+	var secondID string
+	if settlementRace {
+		secondID = uuid.NewString()
+		release = json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Fixture Album","artist-credit":[],"media":[{"position":1,
+			"track-count":2,"track-offset":0,"tracks":[
+			{"id":%q,"position":1,"number":"1","title":"Fallback Track","recording":{"id":%q,"title":"Fallback Track"}},
+			{"id":%q,"position":2,"number":"2","title":"Second","recording":{"id":%q,"title":"Second"}}]}]}`,
+			releaseID, trackID, recordingID, uuid.NewString(), secondID))
+	}
 	graph, err := service.NormalizeMusicBrainzReleaseLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: release}})
 	if err != nil {
 		t.Fatal(err)
@@ -657,6 +667,41 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	if receipt, direct, err := cache.ReplayAutomaticFallbackSearchReceipt(ctx, hydrationFence); err != nil || receipt != nil || direct {
 		t.Fatalf("release hydration is not a fallback retrieval stage: receipt=%+v direct=%t err=%v", receipt, direct, err)
 	}
+	if settlementRace {
+		// Admit the two direct lookups using the actual missing-input witness.
+		// The separate browse planner is not part of this writer-order test.
+		_, claim, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, currentFallbackRunningJob(t, f), 1)
+		if err != nil || claim == nil {
+			t.Fatalf("claim recording admission: %v", err)
+		}
+		input, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+		var missing persistence.CurrentFallbackInputMissing
+		if !errors.As(err, &missing) || len(missing.Recordings) != 2 {
+			t.Fatalf("expected two missing recordings: %v", err)
+		}
+		lookups, err := mbcatalog.PrepareHydration(ctx, provider, nil, missing.Recordings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var children []persistence.MatchingProviderRequest
+		for _, op := range lookups {
+			children = append(children, persistence.MatchingProviderRequest{Operation: op, Args: service.ProviderFetchOperationArgs{OperationID: op.ID}})
+		}
+		if changed, err := f.repository.WaitForCurrentFallbackInputs(ctx, client, f.runID, *claim, input, missing, children); err != nil || !changed {
+			t.Fatalf("admit recording lookups: changed=%t err=%v", changed, err)
+		}
+		saveCard(recordingKey, card, recordingGraph, nil)
+		second := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Second","artist-credit":[],"releases":[]}`, secondID))
+		secondGraph, err := service.NormalizeMusicBrainzRecordingLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: second}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		saveCard("recording-lookup:"+secondID, second, secondGraph, nil)
+		countScorers(0)
+		raceFallbackRecordingSettlements(t, f, client, provider, lookups)
+		countScorers(0)
+		return
+	}
 	if scenario == "recording outage" {
 		wake() // Admit D through the current stage's recording manifest.
 		failCurrentFallbackRecording(t, f, operations, client, recordingID)
@@ -831,6 +876,160 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	if completed.Completion != "exhausted" || completed.Searches != len(plan.Stages) ||
 		completed.Scored != len(plan.Stages) || completed.Selected == nil || *completed.Selected != 0 || completed.AppliedUse != 1 {
 		t.Fatalf("full edition did not finish all queries with first-stage provenance and recording proof: %+v", completed)
+	}
+}
+
+// The synchronous hook holds the parent transaction just before its run CAS.
+// Workers use separate connections and must commit before the hook returns.
+type fallbackRecordingOrder struct {
+	beforeRun func()
+	writes    []string
+}
+
+func (h *fallbackRecordingOrder) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
+	if h.beforeRun != nil && strings.Contains(event.Query, "UPDATE matching_run SET state=") {
+		run := h.beforeRun
+		h.beforeRun = nil
+		run()
+	}
+	return ctx
+}
+
+func (h *fallbackRecordingOrder) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if event.Err != nil {
+		return
+	}
+	switch {
+	case strings.Contains(event.Query, "UPDATE matching_run SET provider_wake_generation="):
+		h.writes = append(h.writes, "wake")
+	case strings.Contains(event.Query, "UPDATE matching_provider_dependency SET terminal_outcome="):
+		h.writes = append(h.writes, "settle")
+	case strings.Contains(event.Query, "UPDATE matching_run SET state="):
+		h.writes = append(h.writes, "run")
+	case strings.Contains(event.Query, "SET current_calculation_recording_used=true"):
+		h.writes = append(h.writes, "use")
+	case strings.Contains(event.Query, "UPDATE matching_acquisition SET current_phase="):
+		h.writes = append(h.writes, "cursor")
+	}
+}
+
+func raceFallbackRecordingSettlements(t *testing.T, f fallbackSQLRun, client *river.Client[*sql.Tx], provider currentFallbackProviderFixture, lookups []*persistence.Operation) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	job := currentFallbackRunningJob(t, f)
+	_, claim, err := f.repository.ClaimCurrentFallbackWake(ctx, f.runID, job, 1)
+	if err != nil || claim == nil {
+		t.Fatalf("claim parent: %v", err)
+	}
+	ready, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases)
+	if err != nil || ready.NextStage == nil || len(ready.Stages) != 1 || len(ready.Stages[0].Target.RecordingIDs) != 2 {
+		t.Fatalf("expected two direct cards before the next search: %v", err)
+	}
+	before := readQuiescedMatchingGraph(t, f)
+	var generation int64
+	if err := f.db.NewRaw(`SELECT provider_wake_generation FROM matching_run WHERE id=?`, f.runID).Scan(ctx, &generation); err != nil {
+		t.Fatal(err)
+	}
+	check := func(settled, used bool) {
+		t.Helper()
+		var exact bool
+		if err := f.db.NewRaw(`SELECT count(*)=2 AND count(DISTINCT d.cache_key)=2 AND bool_and(
+			d.current_calculation_recording_used=? AND
+			CASE WHEN ? THEN d.terminal_outcome IS NOT DISTINCT FROM 'succeeded' AND d.settled_at IS NOT NULL
+				AND op.state='succeeded' AND op.stage='provider_cache_reused'
+			ELSE d.terminal_outcome IS NULL AND d.settled_at IS NULL AND op.state='queued' END)
+			FROM matching_provider_dependency d JOIN operation op ON op.id=d.request_id
+			WHERE d.parent_run_id=? AND op.kind='provider_recording_lookup'`, used, settled, f.runID).Scan(ctx, &exact); err != nil || !exact {
+			t.Fatalf("unexpected recording outcomes or use markers (settled=%t used=%t): %v", settled, used, err)
+		}
+	}
+	check(false, false)
+	hook := new(fallbackRecordingOrder)
+	repo := persistence.NewSetupManagerRepository(f.db.WithQueryHook(hook))
+	advance := func(want bool) {
+		t.Helper()
+		op, err := mbcatalog.PrepareStage(ctx, provider, *ready.NextStage)
+		if err != nil {
+			t.Fatal(err)
+		}
+		child := persistence.MatchingProviderRequest{Operation: op, Args: service.ProviderFetchOperationArgs{OperationID: op.ID}}
+		if changed, err := repo.AdvanceCurrentFallbackSearchForDelivery(ctx, client, f.runID, *claim, ready, child); err != nil || changed != want {
+			t.Fatalf("advance after recording hydration: changed=%t want=%t err=%v", changed, want, err)
+		}
+	}
+	// A refused cursor write must roll back the preceding run CAS, both use
+	// markers and provisional admission, leaving the same claim retryable.
+	if _, err := f.db.ExecContext(ctx, `CREATE FUNCTION refuse_fallback_cursor() RETURNS trigger
+		LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `CREATE TRIGGER refuse_fallback_cursor BEFORE UPDATE OF revision
+		ON matching_acquisition FOR EACH ROW EXECUTE FUNCTION refuse_fallback_cursor()`); err != nil {
+		t.Fatal(err)
+	}
+	advance(false)
+	check(false, false)
+	rolled := readQuiescedMatchingGraph(t, f)
+	if strings.Join(hook.writes, " ") != "run use cursor" || rolled.Revision != before.Revision || rolled.CurrentJob == nil ||
+		*rolled.CurrentJob != job || rolled.Dependencies != before.Dependencies || rolled.Registrations != before.Registrations ||
+		rolled.Deliveries != before.Deliveries || rolled.Jobs != before.Jobs {
+		t.Fatalf("cursor refusal did not roll back ordered writes: %v", hook.writes)
+	}
+	if _, err := f.db.ExecContext(ctx, "DROP TRIGGER refuse_fallback_cursor ON matching_acquisition"); err != nil {
+		t.Fatal(err)
+	}
+	hook.writes = nil
+	hook.beforeRun = func() {
+		if len(hook.writes) != 0 {
+			t.Fatal("parent already touched recording dependencies before the run CAS")
+		}
+		bounded, stop := context.WithTimeout(ctx, 3*time.Second)
+		defer stop()
+		fetch := fallbackFetch(f, client, func(*http.Request) (*http.Response, error) {
+			t.Error("recording cache reuse attempted HTTP")
+			return nil, errors.New("unexpected transport")
+		})
+		worker := jobs.NewProviderFetchWorker(fetch, service.NewOperationsWithRiver(repo, client))
+		for _, lookup := range lookups {
+			if lookup.RiverJobID == nil {
+				t.Fatal("missing recording job")
+			}
+			if _, err := f.db.ExecContext(bounded, `UPDATE river_job SET state='running',attempt=1,attempted_at=clock_timestamp()
+				WHERE id=?`, *lookup.RiverJobID); err != nil {
+				t.Fatal(err)
+			}
+			row, err := client.JobGet(bounded, *lookup.RiverJobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			delivery, err := jobs.WithMusicBrainzDelivery(bounded, f.db, client, row)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := worker.Work(delivery, &river.Job[service.ProviderFetchOperationArgs]{
+				JobRow: row, Args: service.ProviderFetchOperationArgs{OperationID: lookup.ID},
+			}); err != nil {
+				t.Fatalf("recording settlement blocked before parent CAS: %v", err)
+			}
+		}
+		check(true, false)
+	}
+	advance(true)
+	advance(false) // Replay of the original claim cannot advance twice.
+	check(true, true)
+	after := readQuiescedMatchingGraph(t, f)
+	var exact bool
+	if err := f.db.NewRaw(`SELECT r.provider_wake_generation=? AND p.input->>'stage_index'='1'
+		AND d.consumed_at IS NOT NULL AND r.current_river_job_id<>d.river_job_id
+		FROM matching_run r JOIN matching_acquisition a ON a.run_id=r.id
+		JOIN matching_acquisition_phase p ON p.run_id=a.run_id AND p.revision=a.revision
+		JOIN matching_delivery d ON d.run_id=r.id AND d.river_job_id=? WHERE r.id=?`,
+		generation+2, job, f.runID).Scan(ctx, &exact); err != nil || !exact || after.Revision != before.Revision+1 ||
+		after.Dependencies != before.Dependencies+1 || after.Registrations != before.Registrations+1 || after.Evaluations != 0 ||
+		after.Deliveries != before.Deliveries+3 || after.Jobs != before.Jobs+4 ||
+		strings.Join(hook.writes, " ") != "wake settle wake settle run use cursor" {
+		t.Fatalf("expected two committed wakes and one next stage: writes=%v err=%v", hook.writes, err)
 	}
 }
 

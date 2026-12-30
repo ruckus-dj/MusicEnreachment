@@ -27,7 +27,17 @@ type reconcileSnapshotStub struct {
 	snapshot persistence.IncomingMatchingReconcileSnapshot
 }
 
-func (stub reconcileSnapshotStub) MatchingReconcileSnapshot(context.Context) (persistence.IncomingMatchingReconcileSnapshot, error) {
+func (stub reconcileSnapshotStub) MatchingReconcileSnapshot(_ context.Context, ids ...uuid.UUID) (persistence.IncomingMatchingReconcileSnapshot, error) {
+	if len(ids) == 0 {
+		return persistence.IncomingMatchingReconcileSnapshot{}, errors.New("unexpected full reconcile read")
+	}
+	seen := make(map[uuid.UUID]bool)
+	for _, id := range ids {
+		if seen[id] {
+			return persistence.IncomingMatchingReconcileSnapshot{}, errors.New("duplicate group in snapshot scope")
+		}
+		seen[id] = true
+	}
 	return stub.snapshot, nil
 }
 
@@ -312,6 +322,20 @@ func TestIncomingMatchingCurrentReconciliationAcksObservedGenerationOnly(t *test
 	}
 	if len(provider.queries) != 2 || len(admission.groups) != 2 || len(requests.acked) != 3 || requests.acked[2].RequestedGeneration != 9 {
 		t.Fatalf("ineligible audio should settle without admission: %v, %#v", admission.groups, requests.acked)
+	}
+	requests.requests = []persistence.IncomingMatchingCurrentRequest{
+		{GroupID: groupID, RequestedGeneration: 10},
+		{GroupID: groupID, RequestedGeneration: 11},
+	}
+	if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests.acked) != 5 || requests.acked[3].RequestedGeneration != 10 || requests.acked[4].RequestedGeneration != 11 {
+		t.Fatalf("shared snapshot must preserve both obligations: %#v", requests.acked)
+	}
+	requests.requests = nil
+	if err := reconciler.ReconcileCurrent(t.Context(), delivery); err != nil {
+		t.Fatal(err)
 	}
 }
 

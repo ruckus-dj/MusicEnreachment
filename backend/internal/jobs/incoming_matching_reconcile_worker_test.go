@@ -148,7 +148,7 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 		{name: "grouping invalidated", conflict: persistence.ErrIncomingGroupingInvalidated, released: true, reason: "reason_unknown"},
 		{name: "dirty grouping", conflict: persistence.ErrIncomingMatchingGroupingDirty, released: true, reason: "reason_unknown"},
 		{name: "admission changed", conflict: persistence.ErrIncomingMatchingAdmissionInputsChanged, released: true, reason: "reason_unknown"},
-		{name: "group revision pair", conflict: deliverydiagnostic.GroupingRevisionChange(t.Context(), persistence.ErrIncomingGroupingInvalidated, 7, 8), released: true, reason: "inputs_changed"},
+		{name: "group revision pair", conflict: deliverydiagnostic.GroupingRevisionChange(t.Context(), persistence.ErrIncomingGroupingInvalidated, 7, 8, "equal"), released: true, reason: "inputs_changed"},
 		{name: "request generation pair", conflict: deliverydiagnostic.GenerationChange(t.Context(), persistence.ErrIncomingMatchingAdmissionInputsChanged, 3, 4), released: true, reason: "inputs_changed"},
 		{name: "search busy", conflict: errors.Join(service.ErrIncomingMatchingReconciliationDeferred, service.ErrIncomingMatchingSearchBusy), released: true, reason: "resource_busy"},
 		{name: "secondary catalog busy", conflict: persistence.ErrSecondaryCatalogBusy, released: true, reason: "resource_busy"},

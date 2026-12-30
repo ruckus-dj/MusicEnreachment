@@ -5,11 +5,13 @@ package persistence
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 	"github.com/uptrace/bun"
@@ -148,6 +150,92 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 	groups, err := repository.List(ctx)
 	if err != nil || len(groups) != 1 || groups[0].ID != fresh.ID {
 		t.Fatalf("persisted groups = %+v, %v; want fresh group only", groups, err)
+	}
+	invalidate := func(change bool) {
+		t.Helper()
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+				return err
+			}
+			if change {
+				if _, err := tx.NewRaw("UPDATE incoming_group SET revision='later' WHERE id=?", fresh.ID).Exec(ctx); err != nil {
+					return err
+				}
+			}
+			return markIncomingGroupingStale(ctx, tx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invalidate(false)
+	observedCtx := WithGroupingViewComparison(ctx, func(context.Context, IncomingGroupingPartition, bool) string {
+		t.Error("equal or unconfirmed input must not rebuild the grouping view")
+		return "unconfirmed"
+	})
+	for _, mode := range []string{"prepared", "compute error", "invalid replacement", "limited pool"} {
+		hook := &groupingRollbackHook{}
+		want, reads := "unconfirmed", 3
+		switch mode {
+		case "limited pool":
+			db.DB.SetMaxOpenConns(2)
+		case "prepared":
+			// A later writer commits before the diagnostic collection SELECT.
+			// Only the snapshot pinned under FOR UPDATE still sees "fresh".
+			hook.next = func() { invalidate(true) }
+			want, reads = "equal", 4
+		}
+		calls = 0
+		observed := NewIncomingGroupingRepository(db.WithQueryHook(hook))
+		err = observed.RefreshIfNeeded(observedCtx, func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
+			calls++
+			invalidate(false)
+			if len(current) != 1 || current[0].ID != fresh.ID {
+				t.Fatal("lost the original group during invalidation")
+			}
+			current[0].Revision = "callback edit"
+			switch mode {
+			case "compute error":
+				return nil, errors.New("superseded computation")
+			case "invalid replacement":
+				return []IncomingGroupingGroup{{}}, nil
+			}
+			return current, nil
+		})
+		var change interface{ GroupingComparison() string }
+		if calls != 3 || !errors.Is(err, ErrIncomingGroupingInvalidated) || !errors.Is(err, ErrIncomingGroupingConflict) ||
+			!deliverydiagnostic.HasInputChange(err) || !errors.As(err, &change) || change.GroupingComparison() != want ||
+			hook.reads != reads || hook.early || db.DB.Stats().InUse != 0 {
+			t.Fatalf("final conflict lost its snapshot or outcome (%s, calls=%d, reads=%d)", mode, calls, hook.reads)
+		}
+	}
+	state, err = repository.State(ctx)
+	// Three initial revisions, the dirty wake, four sets of three conflicts and the later writer.
+	if err != nil || !state.NeedsRefresh || state.Revision != initial.Revision+17 {
+		t.Fatal("final invalidations must remain dirty for the next wake")
+	}
+}
+
+type groupingRollbackHook struct {
+	next      func()
+	rollbacks int
+	reads     int
+	early     bool
+}
+
+func (*groupingRollbackHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (h *groupingRollbackHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if event.Query == "ROLLBACK" {
+		h.rollbacks++
+		if h.rollbacks == 3 && h.next != nil {
+			h.next()
+		}
+	}
+	if strings.Contains(event.Query, "sha.success_sha_variant_id AS variant_id") {
+		h.reads++
+		h.early = h.early || h.reads == 4 && h.rollbacks < 3
 	}
 }
 

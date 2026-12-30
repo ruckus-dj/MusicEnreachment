@@ -53,7 +53,9 @@ func (worker *IncomingMatchingReconcileWorker) Work(ctx context.Context, job *ri
 	default:
 		return fmt.Errorf("incoming matching reconciliation claim outcome is invalid")
 	}
-	delivery := service.IncomingMatchingReconcileDelivery{EventID: job.Args.EventID, RiverJobID: job.ID, RiverAttempt: job.Attempt, Epoch: epoch}
+	delivery := service.IncomingMatchingReconcileDelivery{
+		EventID: job.Args.EventID, RiverJobID: job.ID, RiverAttempt: job.Attempt, AttemptedAt: job.AttemptedAt, Epoch: epoch,
+	}
 	// Every durable wake, including source-event wakes, reconciles the live
 	// current projection. Source events may describe an older inventory snapshot;
 	// they must not admit a run with generation zero when a newer

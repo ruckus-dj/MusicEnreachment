@@ -1,11 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -23,6 +25,7 @@ type incomingMatchingCurrentRequestRepository interface {
 
 type incomingMatchingGroupingPreparation interface {
 	PrepareIncomingMatchingGrouping(context.Context, uuid.UUID, int64, int, int64) (persistence.IncomingMatchingGroupingDisposition, error)
+	CoalesceReadyMatchingWakes(context.Context, uuid.UUID, int64, int, int64, time.Time) error
 }
 
 // ErrIncomingMatchingDeliverySettled means that no worker completion or claim
@@ -158,11 +161,31 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			return fmt.Errorf("refresh persisted incoming grouping: %w", err)
 		}
 	}
+	// Only this pre-read boundary covers every transferred wake. Later
+	// arrivals must own a separate delivery even while this pass is running.
+	if outbox, ok := service.currentRequests.(incomingMatchingGroupingPreparation); ok && delivery.AttemptedAt != nil {
+		if err := outbox.CoalesceReadyMatchingWakes(ctx, delivery.EventID, delivery.RiverJobID, delivery.RiverAttempt, delivery.Epoch, *delivery.AttemptedAt); err != nil {
+			return err
+		}
+	}
 	requests, err := service.currentRequests.ReadPendingCurrentRequests(ctx)
 	if err != nil {
 		return fmt.Errorf("read current incoming matching requests: %w", err)
 	}
-	snapshot, err := service.snapshots.MatchingReconcileSnapshot(ctx)
+	if len(requests) == 0 {
+		return nil
+	}
+	// Scope only the read. A group can have distinct generations, Local
+	// continuations and scheduled searches in the same delivery.
+	ids := make([]uuid.UUID, 0, len(requests))
+	seen := make(map[uuid.UUID]bool, len(requests))
+	for _, request := range requests {
+		if !seen[request.GroupID] {
+			seen[request.GroupID] = true
+			ids = append(ids, request.GroupID)
+		}
+	}
+	snapshot, err := service.snapshots.MatchingReconcileSnapshot(ctx, ids...)
 	if err != nil {
 		return fmt.Errorf("read persisted incoming matching projection: %w", err)
 	}
@@ -177,7 +200,7 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 			// Publish Local evidence before admitting the asynchronous MB branch.
 			return left.ScheduledCatalog < right.ScheduledCatalog
 		}
-		return left.GroupID.String() < right.GroupID.String()
+		return bytes.Compare(left.GroupID[:], right.GroupID[:]) < 0
 	})
 	groups := make(map[uuid.UUID]persistence.IncomingMatchingReconcileGroup, len(snapshot.Groups))
 	for _, group := range snapshot.Groups {

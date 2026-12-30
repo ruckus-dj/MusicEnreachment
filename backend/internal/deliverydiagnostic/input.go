@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"time"
 )
 
 type requestKey struct{}
@@ -22,26 +23,55 @@ func GenerationChange(ctx context.Context, cause error, before, after int64) err
 	return inputChange{cause}
 }
 
+type groupingDeadlineKey struct{}
+
+// WithGroupingDeadline limits optional diagnostics only, never the shared work.
+func WithGroupingDeadline(ctx context.Context, deadline time.Time) context.Context {
+	if deadline.IsZero() {
+		return ctx
+	}
+	return context.WithValue(ctx, groupingDeadlineKey{}, deadline)
+}
+
+func GroupingDeadline(ctx context.Context) time.Time {
+	waiter, _ := ctx.Value(groupingDeadlineKey{}).(time.Time)
+	if direct, ok := ctx.Deadline(); ok && (waiter.IsZero() || direct.Before(waiter)) {
+		return direct
+	}
+	return waiter
+}
+
 type groupingChange struct {
 	error
 	before, after int64
+	comparison    string
 }
 
-func (e groupingChange) Unwrap() error { return e.error }
+func (e groupingChange) Unwrap() error              { return e.error }
+func (e groupingChange) GroupingComparison() string { return e.comparison }
 
 // Shared grouping passes run outside the waiting worker's context.
 func ReportGroupingChange(ctx context.Context, err error) {
 	var change groupingChange
 	if errors.As(err, &change) {
-		logComparison(ctx, "grouping_revision", true, true, slog.Int64("before_revision", change.before), slog.Int64("after_revision", change.after))
+		attrs := []slog.Attr{slog.Int64("before_revision", change.before), slog.Int64("after_revision", change.after)}
+		if comparison := change.GroupingComparison(); comparison != "" {
+			attrs = append(attrs, slog.String("grouping_comparison", comparison))
+		}
+		logComparison(ctx, "grouping_revision", true, true, attrs...)
 	}
 }
 
-func GroupingRevisionChange(ctx context.Context, cause error, before, after int64) error {
+func GroupingRevisionChange(ctx context.Context, cause error, before, after int64, comparison string) error {
 	if before == after || cause == nil {
 		return cause
 	}
-	err := groupingChange{inputChange{cause}, before, after}
+	switch comparison {
+	case "", "significant", "incidental", "equal", "unconfirmed":
+	default:
+		comparison = "unconfirmed"
+	}
+	err := groupingChange{inputChange{cause}, before, after, comparison}
 	ReportGroupingChange(ctx, err)
 	return err
 }

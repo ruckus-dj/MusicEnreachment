@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"path/filepath"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
@@ -247,7 +249,7 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		}
 		return nil
 	})
-	startMatchingHandoffForTest(t, ctx, testpostgres.URL(t, db), pool, func(ctx context.Context) error {
+	stopHandoff := startMatchingHandoffForTest(t, ctx, testpostgres.URL(t, db), pool, func(ctx context.Context) error {
 		if !drainedOnce {
 			drainedOnce = true
 			close(firstDispatch)
@@ -316,7 +318,8 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	worker := NewIncomingMatchingReconcileWorker(inventory, consumer)
 	const sourceJobs = 8
 	deliveries := make([]*river.Job[persistence.IncomingMatchingReconcileJobArgs], 0, sourceJobs)
-	for index := range sourceJobs {
+	newSource := func(index int) *river.Job[persistence.IncomingMatchingReconcileJobArgs] {
+		t.Helper()
 		args := persistence.IncomingMatchingReconcileJobArgs{EventID: uuid.New()}
 		reason := "analysis_success"
 		if index%2 == 0 {
@@ -336,9 +339,12 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 		}); err != nil {
 			t.Fatal(err)
 		}
-		deliveries = append(deliveries, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+		return &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
 			JobRow: &rivertype.JobRow{ID: jobID, Attempt: 1}, Args: args,
-		})
+		}
+	}
+	for index := range sourceJobs {
+		deliveries = append(deliveries, newSource(index))
 	}
 	staleDelivery := deliveries[0]
 	epoch, claimed, err := inventory.ClaimIncomingMatchingReconciliationDelivery(ctx, staleDelivery.Args.EventID, staleDelivery.ID, 1)
@@ -465,6 +471,192 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	}
 	if requests, err := inventory.ReadPendingCurrentRequests(ctx); err != nil || len(requests) != 0 {
 		t.Fatalf("aggregate successor left pending requests: requests=%+v err=%v", requests, err)
+	}
+	stopHandoff()
+	checkReadyMatchingHandoff(t, ctx, db, newSource)
+}
+
+type handoffReadFailure struct {
+	*persistence.SourceInventoryRepository
+	beforeRead func()
+}
+
+func (r handoffReadFailure) ReadPendingCurrentRequests(context.Context) ([]persistence.IncomingMatchingCurrentRequest, error) {
+	r.beforeRead()
+	return nil, sql.ErrConnDone
+}
+
+// PostgreSQL owns the event/job locks, the transfer boundary and terminal
+// recovery. Drive the existing worker without a live dispatcher racing it.
+func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, newSource func(int) *river.Job[persistence.IncomingMatchingReconcileJobArgs]) {
+	t.Helper()
+	store := persistence.NewSourceInventoryRepository(db)
+	grouping := persistence.NewIncomingGroupingRepository(db)
+	inserter := newMatchingHandoffInserter(t, db)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event := func(id uuid.UUID, state string) *persistence.IncomingMatchingReconcileEvent {
+		t.Helper()
+		e, err := store.GetIncomingMatchingReconciliationEvent(ctx, id)
+		if err != nil || e.State != state || e.RegisteredJobID == nil {
+			t.Fatalf("expected %s event, got %+v err=%v", state, e, err)
+		}
+		return e
+	}
+	start := func(job *river.Job[persistence.IncomingMatchingReconcileJobArgs]) {
+		t.Helper()
+		var at time.Time
+		if err := db.NewRaw(`UPDATE river_job SET state='running',attempt=1,attempted_at=now()
+			WHERE id=? AND state='available' RETURNING attempted_at`, job.ID).Scan(ctx, &at); err != nil {
+			t.Fatal(err)
+		}
+		job.AttemptedAt = &at
+	}
+	owner, fresh, snoozed, future, locked := newSource(1), newSource(2), newSource(3), newSource(4), newSource(5)
+	competing, failed := newSource(6), newSource(7)
+	start(competing)
+	if _, ok, err := store.ClaimIncomingMatchingReconciliationDelivery(ctx, competing.Args.EventID, competing.ID, 1); err != nil || !ok {
+		t.Fatalf("claim concurrent owner: %v %v", ok, err)
+	}
+	exec(`UPDATE river_job SET errors=ARRAY['{"attempt":1,"error":"synthetic"}'::jsonb] WHERE id=?`, failed.ID)
+	exec(`UPDATE river_job SET attempted_at=now(),metadata='{"snoozes":1}' WHERE id IN (?,?)`, snoozed.ID, future.ID)
+	exec(`UPDATE incoming_matching_reconcile_event SET highest_delivery_attempt=1,delivery_epoch=1 WHERE registered_job_id IN (?,?)`, snoozed.ID, future.ID)
+	exec(`UPDATE river_job SET scheduled_at=now()+interval '1 minute',state='scheduled' WHERE id=?`, future.ID)
+	start(owner)
+	epoch, claimed, err := store.ClaimIncomingMatchingReconciliationDelivery(ctx, owner.Args.EventID, owner.ID, 1)
+	if err != nil || !claimed {
+		t.Fatalf("claim owner: %v %v", claimed, err)
+	}
+	transfer := func(epoch int64) {
+		t.Helper()
+		if err := store.CoalesceReadyMatchingWakes(ctx, owner.Args.EventID, owner.ID, 1, epoch, *owner.AttemptedAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	transfer(epoch + 1)
+	event(fresh.Args.EventID, "dispatched")
+	// Force the transfer statement itself to roll back, not the later read.
+	exec(`ALTER TABLE incoming_matching_reconcile_event ADD CONSTRAINT reject_handoff
+		CHECK (id<>? OR state<>'done') NOT VALID`, snoozed.Args.EventID)
+	err = store.CoalesceReadyMatchingWakes(ctx, owner.Args.EventID, owner.ID, 1, epoch, *owner.AttemptedAt)
+	exec(`ALTER TABLE incoming_matching_reconcile_event DROP CONSTRAINT reject_handoff`)
+	if deliverydiagnostic.SQLStateOf(err) != "23514" {
+		t.Fatalf("expected transfer constraint failure, got %v", err)
+	}
+	event(fresh.Args.EventID, "dispatched")
+	event(snoozed.Args.EventID, "dispatched")
+	group := uuid.New()
+	exec(`INSERT INTO incoming_group(id,revision) VALUES (?,'ready')`, group)
+	exec(`INSERT INTO catalog_search_schedule(group_id,code,delivery_id,retry_after,generation)
+		VALUES (?,'local',?,now()+interval '15 minutes',1)`, group, uuid.New())
+	transfer(epoch)
+	event(fresh.Args.EventID, "dispatched")
+	exec(`DELETE FROM catalog_search_schedule WHERE group_id=?`, group)
+	exec(`UPDATE catalog_policy SET enabled=true WHERE code='local'`)
+	exec(`INSERT INTO incoming_matching_generation(group_id,requested_generation,reconciled_generation,pending_local_editions)
+		VALUES (?,1,1,jsonb_build_object(?::text,?::text))`, group, uuid.New(), uuid.New())
+	transfer(epoch)
+	event(fresh.Args.EventID, "dispatched")
+	exec(`DELETE FROM incoming_group WHERE id=?`, group)
+	exec(`UPDATE incoming_matching_generation SET requested_generation=2,pending_local_editions='{}' WHERE group_id=?`, group)
+	if released, err := store.ReleaseIncomingMatchingReconciliationClaim(ctx, owner.Args.EventID, owner.ID, 1, epoch); err != nil || !released {
+		t.Fatalf("release owner: %v %v", released, err)
+	}
+	lock, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Rollback() }()
+	if _, err := lock.ExecContext(ctx, "SELECT id FROM river_job WHERE id=? FOR UPDATE", locked.ID); err != nil {
+		t.Fatal(err)
+	}
+	var late uuid.UUID
+	failure := handoffReadFailure{store, func() {
+		event(fresh.Args.EventID, "done")
+		event(snoozed.Args.EventID, "done")
+		event(future.Args.EventID, "dispatched")
+		event(locked.Args.EventID, "dispatched")
+		if !event(competing.Args.EventID, "dispatched").DeliveryClaimed {
+			t.Fatal("lost competing owner")
+		}
+		event(failed.Args.EventID, "dispatched")
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return persistence.RequestIncomingMatchingReconciliationWith(ctx, tx, []uuid.UUID{group})
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &late); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.DispatchNewMatchingReconciliations(ctx, inserter); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	groups := service.NewIncomingGroups(grouping)
+	setup := persistence.NewSetupManagerRepository(db)
+	consumer := service.NewIncomingMatchingReconciliation(groups, grouping, &service.ProviderFetchService{}, setup, inserter, failure)
+	if err := NewIncomingMatchingReconcileWorker(store, consumer).Work(ctx, owner); !errors.Is(err, sql.ErrConnDone) || late == uuid.Nil {
+		t.Fatalf("read failure after transfer: %v", err)
+	}
+	if err := lock.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	event(late, "dispatched")
+	for _, terminal := range []string{"discarded", "cancelled", "lost"} {
+		old := event(owner.Args.EventID, "dispatched")
+		switch terminal {
+		case "discarded":
+			exec(`UPDATE river_job SET attempt=max_attempts,state='discarded',finalized_at=now() WHERE id=?`, owner.ID)
+		case "cancelled":
+			exec(`UPDATE river_job SET state='cancelled',finalized_at=now() WHERE id=?`, owner.ID)
+		case "lost":
+			exec(`DELETE FROM river_job WHERE id=?`, owner.ID)
+		}
+		if terminal != "lost" {
+			if err := store.RecoverMatchingReconciliationForTerminalJob(ctx, inserter, owner.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+			t.Fatal(err)
+		}
+		next := event(owner.Args.EventID, "dispatched")
+		if *next.RegisteredJobID == owner.ID || next.DeliveryEpoch != old.DeliveryEpoch+1 || next.DeliveryClaimed {
+			t.Fatalf("replacement after %s: %+v", terminal, next)
+		}
+		if ok, err := store.MarkIncomingMatchingReconciliationComplete(ctx, old.ID, owner.ID, 1, old.DeliveryEpoch); ok || err != nil {
+			t.Fatalf("stale completion after %s: %v %v", terminal, ok, err)
+		}
+		if pending, err := store.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 1 || pending[0].GroupID != group || pending[0].RequestedGeneration != 3 {
+			t.Fatalf("lost obligation after %s: %+v %v", terminal, pending, err)
+		}
+		owner.ID = *next.RegisteredJobID
+		start(owner)
+		if terminal != "lost" {
+			if _, claimed, err := store.ClaimIncomingMatchingReconciliationDelivery(ctx, next.ID, owner.ID, 1); err != nil || !claimed {
+				t.Fatalf("claim replacement: %v %v", claimed, err)
+			}
+		}
+	}
+	consumer = service.NewIncomingMatchingReconciliation(groups, grouping, &service.ProviderFetchService{}, setup, inserter, store)
+	worker := NewIncomingMatchingReconcileWorker(store, consumer)
+	if err := worker.Work(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	event(owner.Args.EventID, "done")
+	event(late, "done")
+	event(competing.Args.EventID, "dispatched")
+	event(failed.Args.EventID, "dispatched")
+	event(future.Args.EventID, "dispatched")
+	if pending, err := store.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 0 {
+		t.Fatalf("recovered pass did not settle generation: %+v %v", pending, err)
+	}
+	if err := worker.Work(ctx, fresh); err != nil {
+		t.Fatalf("replayed absorbed delivery: %v", err)
 	}
 }
 

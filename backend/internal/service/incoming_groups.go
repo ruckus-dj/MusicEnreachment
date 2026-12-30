@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sort"
 	"time"
@@ -146,15 +147,88 @@ func (groups *IncomingGroups) Refresh(ctx context.Context) error {
 }
 
 func computeIncomingGroups(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
-	view, err := incomingGroupingCaptureView(captures, persisted)
+	return new(incomingCaptureView).compute(captures, persisted)
+}
+
+func (view *incomingCaptureView) compute(captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+	var err error
+	*view, err = incomingGroupingCaptureView(captures, persisted)
 	if err != nil {
 		return nil, err
 	}
-	merged, err := reconcileIncomingGroups(view, persisted)
+	merged, err := reconcileIncomingGroups(*view, persisted)
 	if err != nil {
 		return nil, err
 	}
 	return persistableIncomingGroups(merged, view.Locations, view.Files)
+}
+
+// Compare the selected inputs, without rerunning reconciliation. Display
+// corrections never enter the raw tags or member revision.
+func (before *incomingCaptureView) compareGroupingView(ctx context.Context, p persistence.IncomingGroupingPartition, persistedChanged bool) string {
+	if before.Ready == nil || ctx.Err() != nil {
+		return "unconfirmed"
+	}
+	after, err := incomingGroupingCaptureViewContext(ctx, p.Captures, p.Groups)
+	if err != nil || ctx.Err() != nil {
+		return "unconfirmed"
+	}
+	if persistedChanged || !maps.Equal(before.Ready, after.Ready) || !maps.Equal(before.Blocked, after.Blocked) ||
+		len(before.Locations) != len(after.Locations) || len(before.Files) != len(after.Files) {
+		return "significant"
+	}
+	// Linked may affect fresh album eligibility without advancing the epoch.
+	uncertain := !maps.Equal(before.Dormant, after.Dormant)
+	for member, locations := range before.Locations {
+		if ctx.Err() != nil {
+			return "unconfirmed"
+		}
+		current := after.Locations[member]
+		if len(locations) != len(current) {
+			return "significant"
+		}
+		byID := make(map[uuid.UUID]IncomingLocation, len(locations))
+		for _, l := range locations {
+			byID[l.LocationID] = l
+		}
+		for _, l := range current {
+			if ctx.Err() != nil {
+				return "unconfirmed"
+			}
+			old, ok := byID[l.LocationID]
+			// Only the physical fence survives for an unready member. A
+			// ready duplicate brings all selected locations into revision.
+			technical := old.WorkID != l.WorkID || old.TechnicalIdentity != l.TechnicalIdentity
+			old.WorkID, old.TechnicalIdentity = l.WorkID, l.TechnicalIdentity
+			if !ok || old != l {
+				return "significant"
+			}
+			if technical && before.Ready[member] {
+				if !before.Blocked[member] {
+					return "significant"
+				}
+				uncertain = true
+			}
+		}
+	}
+	for i, file := range before.Files {
+		if ctx.Err() != nil {
+			return "unconfirmed"
+		}
+		current := after.Files[i]
+		if file.CaptureAnalysisID != current.CaptureAnalysisID || file.CaptureIdentity != current.CaptureIdentity {
+			// Blocked files may supply album context only if a fresh set
+			// exists. Whether they are retained also depends on reconciliation.
+			if !before.Blocked[domain.MediaMember(file.VariantID)] {
+				return "significant"
+			}
+			uncertain = true
+		}
+	}
+	if uncertain {
+		return "unconfirmed"
+	}
+	return "incidental"
 }
 
 // RefreshIfNeeded completes a durable invalidation without doing any source IO.
@@ -166,7 +240,8 @@ func (groups *IncomingGroups) RefreshIfNeeded(ctx context.Context) error {
 	if groups.scheduledRefresh != nil {
 		err = groups.scheduledRefresh(ctx)
 	} else {
-		err = groups.store.RefreshIfNeeded(ctx, computeIncomingGroups)
+		var view incomingCaptureView
+		err = groups.store.RefreshIfNeeded(persistence.WithGroupingViewComparison(ctx, view.compareGroupingView), view.compute)
 	}
 	if err != nil {
 		return err
@@ -312,12 +387,19 @@ type incomingCaptureView struct {
 }
 
 func incomingFilesFromCaptures(captures []persistence.IncomingGroupingCapture) (incomingCaptureView, error) {
-	return buildIncomingCaptureView(captures, pendingIncomingFolders(captures))
+	return buildIncomingCaptureView(context.Background(), captures, pendingIncomingFolders(captures))
 }
 
 func pendingIncomingFolders(captures []persistence.IncomingGroupingCapture) map[incomingAnalysisFolder]bool {
+	return pendingIncomingFoldersContext(context.Background(), captures)
+}
+
+func pendingIncomingFoldersContext(ctx context.Context, captures []persistence.IncomingGroupingCapture) map[incomingAnalysisFolder]bool {
 	pending := make(map[incomingAnalysisFolder]bool)
 	for _, capture := range captures {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if !capture.RootStale && !capture.NonAudioAnalysisSettled && !incomingCaptureReady(capture) {
 			pending[incomingDirectFolder(capture.RootID, capture.RelativePath)] = true
 		}
@@ -334,10 +416,24 @@ func incomingCaptureReady(capture persistence.IncomingGroupingCapture) bool {
 func incomingGroupingCaptureView(
 	captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup,
 ) (incomingCaptureView, error) {
-	pending := pendingIncomingFolders(captures)
+	return incomingGroupingCaptureViewContext(context.Background(), captures, persisted)
+}
+
+// Only the optional diagnostic rebuild has a deadline. The original callers
+// still finish their entire projection independently of the observer.
+func incomingGroupingCaptureViewContext(
+	ctx context.Context, captures []persistence.IncomingGroupingCapture, persisted []persistence.IncomingGroupingGroup,
+) (incomingCaptureView, error) {
+	pending := pendingIncomingFoldersContext(ctx, captures)
+	if err := ctx.Err(); err != nil {
+		return incomingCaptureView{}, err
+	}
 	saved := make(map[domain.IncomingMemberID][]persistence.IncomingGroupingMemberLocation)
 	for _, group := range persisted {
 		for _, location := range group.Locations {
+			if err := ctx.Err(); err != nil {
+				return incomingCaptureView{}, err
+			}
 			saved[location.VariantID] = append(saved[location.VariantID], location)
 		}
 	}
@@ -349,6 +445,9 @@ func incomingGroupingCaptureView(
 	surviving := make(map[domain.IncomingMemberID]bool)
 	protected := make([]bool, len(captures))
 	for i, capture := range captures {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		if capture.RootStale {
 			continue
 		}
@@ -370,6 +469,9 @@ func incomingGroupingCaptureView(
 
 	folders := make(map[domain.IncomingMemberID]incomingAnalysisFolder)
 	for _, capture := range captures {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		if surviving[capture.MemberID()] || capture.RootStale || !incomingCaptureReady(capture) {
 			continue
 		}
@@ -381,12 +483,15 @@ func incomingGroupingCaptureView(
 		}
 	}
 	for i, capture := range captures {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		if folder, selected := folders[capture.MemberID()]; selected && !protected[i] && !capture.RootStale &&
 			folder == incomingDirectFolder(capture.RootID, capture.RelativePath) {
 			scoped = append(scoped, capture)
 		}
 	}
-	return buildIncomingCaptureView(scoped, pending)
+	return buildIncomingCaptureView(ctx, scoped, pending)
 }
 
 func incomingInventoryLocation(capture persistence.IncomingGroupingCapture) IncomingLocation {
@@ -398,7 +503,7 @@ func incomingInventoryLocation(capture persistence.IncomingGroupingCapture) Inco
 }
 
 func buildIncomingCaptureView(
-	captures []persistence.IncomingGroupingCapture, pendingFolders map[incomingAnalysisFolder]bool,
+	ctx context.Context, captures []persistence.IncomingGroupingCapture, pendingFolders map[incomingAnalysisFolder]bool,
 ) (incomingCaptureView, error) {
 	filesByID := make(map[domain.IncomingMemberID]*IncomingFile)
 	locations := make(map[domain.IncomingMemberID][]IncomingLocation)
@@ -406,6 +511,9 @@ func buildIncomingCaptureView(
 	dormant := make(map[domain.IncomingMemberID]bool)
 	blocked := make(map[domain.IncomingMemberID]bool)
 	for _, capture := range captures {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		// A provisional path blocks its folder, but cannot supply content.
 		if capture.VariantID == nil {
 			continue
@@ -432,6 +540,9 @@ func buildIncomingCaptureView(
 		if err := json.Unmarshal(capture.Tags, &tags); err != nil {
 			return incomingCaptureView{}, fmt.Errorf("decode captured incoming tags: %w", err)
 		}
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		identity, err := incomingCaptureIdentity(capture)
 		if err != nil {
 			return incomingCaptureView{}, err
@@ -448,11 +559,20 @@ func buildIncomingCaptureView(
 	}
 	files := make([]IncomingFile, 0, len(filesByID))
 	for variantID, file := range filesByID {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		file.Locations = uniqueIncomingLocations(locations[variantID])
 		files = append(files, *file)
 	}
 	for variant := range locations {
+		if err := ctx.Err(); err != nil {
+			return incomingCaptureView{}, err
+		}
 		locations[variant] = uniqueIncomingLocations(locations[variant])
+	}
+	if err := ctx.Err(); err != nil {
+		return incomingCaptureView{}, err
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].VariantID.String() < files[j].VariantID.String() })
 	return incomingCaptureView{Files: files, Locations: locations, Ready: ready, Blocked: blocked, Dormant: dormant}, nil

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -181,6 +182,19 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	invalidate(uuid.New())
 	assertPendingWake()
 	refresh(first, second)
+	full, err := repository.MatchingReconcileSnapshot(ctx)
+	if err != nil || len(full.Groups) != 2 {
+		t.Fatalf("full snapshot: groups=%d err=%v", len(full.Groups), err)
+	}
+	scoped, err := repository.MatchingReconcileSnapshot(ctx, first.ID, uuid.New(), first.ID)
+	if err != nil || len(scoped.Groups) != 1 || scoped.Groups[0].Group.ID != first.ID {
+		t.Fatalf("scoped snapshot: groups=%d err=%v", len(scoped.Groups), err)
+	}
+	for _, group := range full.Groups {
+		if group.Group.ID == first.ID && !reflect.DeepEqual(group, scoped.Groups[0]) {
+			t.Fatal("scoped snapshot changed affected group")
+		}
+	}
 	firstGeneration, secondGeneration := generation(first.ID), generation(second.ID)
 	invalidate(changed.LocationID)
 	if state, err := repository.State(ctx); err != nil || !state.NeedsRefresh {
@@ -194,6 +208,10 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	}
 	assertPendingWake()
 	refresh(first)
+	removed, err := repository.MatchingReconcileSnapshot(ctx, second.ID)
+	if err != nil || len(removed.Groups) != 0 {
+		t.Fatalf("removed group: groups=%d err=%v", len(removed.Groups), err)
+	}
 	if got := generation(second.ID); got != secondGeneration+1 {
 		t.Errorf("removed group generation = %d, want %d", got, secondGeneration+1)
 	}

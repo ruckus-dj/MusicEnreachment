@@ -160,14 +160,15 @@ func (repository *SetupManagerRepository) AdvanceCurrentFallbackSearchForDeliver
 				return err
 			}
 		}
-		if err := recordCurrentMatchingRecordingUse(ctx, tx, runID, source, currentMatchingRecordingUse{
-			phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index, ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
-		}); err != nil {
-			return err
-		}
 		now := time.Now().UTC()
 		next := parkCurrentFallbackDelivery(runID, now)
 		next.advanceCursor = func(ctx context.Context, tx bun.Tx) error {
+			// Match provider settlement order: the run CAS precedes dependency writes.
+			if err := recordCurrentMatchingRecordingUse(ctx, tx, runID, source, currentMatchingRecordingUse{
+				phase: MatchingAcquisitionCurrentFallbackWait, stageIndex: &stage.Index, ids: slices.Sorted(maps.Keys(stage.Target.RecordingIDs)),
+			}); err != nil {
+				return err
+			}
 			return appendCurrentFallbackPhase(ctx, tx, runID, route, MatchingAcquisitionCurrentFallbackWait,
 				selection, nil)
 		}

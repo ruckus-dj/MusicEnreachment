@@ -647,7 +647,7 @@ describe("source root creation", () => {
     fireEvent.click(staged);
     fireEvent.click(screen.getByRole("button", { name: "Добавить источник" }));
     const rejection = await screen.findByText(/Сервер отклонил каталог/);
-    expect(rejection).toHaveFocus();
+    await waitFor(() => expect(rejection).toHaveFocus());
     expect(window.location.hash).toBe("#/sources");
     expect(screen.getByLabelText("Имя источника")).toHaveValue("  Диск  ");
     expect(screen.getByLabelText("Каталог на сервере")).toHaveValue(

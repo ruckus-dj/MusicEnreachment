@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"reflect"
 	"testing"
@@ -180,7 +181,77 @@ func TestAutomaticGroupWaitsForDirectFolderAnalysis(t *testing.T) {
 	if pending.Variant() != nil {
 		t.Fatal("unanalysed path has a content identity")
 	}
+	compare := func(want string, before, after []persistence.IncomingGroupingCapture, saved []persistence.IncomingGroupingGroup) {
+		t.Helper()
+		var view incomingCaptureView
+		if _, err := view.compute(before, saved); err != nil {
+			t.Fatal(err)
+		}
+		if got := view.compareGroupingView(t.Context(), persistence.IncomingGroupingPartition{Captures: after, Groups: saved}, false); got != want {
+			t.Fatalf("reconcile input comparison = %s, want %s", got, want)
+		}
+	}
+	initial := []persistence.IncomingGroupingCapture{ready, pending}
 	pending.VariantID = &domain.MediaVariantID{14}
+	pending.ProbeWinner = new(uuid.New())
+	compare("incidental", initial, []persistence.IncomingGroupingCapture{ready, pending}, nil)
+	changed := ready
+	changed.FingerprintWinner = new(uuid.New())
+	compare("unconfirmed", initial, []persistence.IncomingGroupingCapture{changed, pending}, nil)
+	compare("significant", initial, []persistence.IncomingGroupingCapture{ready}, nil)
+	otherFolder := pending
+	otherFolder.RelativePath = "elsewhere/b.flac"
+	compare("significant", initial, []persistence.IncomingGroupingCapture{ready, otherFolder}, nil)
+	changed = ready
+	changed.Ready = false
+	compare("significant", []persistence.IncomingGroupingCapture{ready}, []persistence.IncomingGroupingCapture{changed}, nil)
+	changed = ready
+	changed.TagEncoding = []byte(`{}`)
+	compare("incidental", []persistence.IncomingGroupingCapture{ready}, []persistence.IncomingGroupingCapture{changed}, nil)
+	changed.Linked = true
+	compare("unconfirmed", []persistence.IncomingGroupingCapture{ready}, []persistence.IncomingGroupingCapture{changed}, nil)
+	changed.Tags = []byte(`{"ALBUM":["different"]}`)
+	compare("significant", []persistence.IncomingGroupingCapture{ready}, []persistence.IncomingGroupingCapture{changed}, nil)
+	changed.Linked = false
+	compare("unconfirmed", initial, []persistence.IncomingGroupingCapture{changed, pending}, nil)
+	changed.Tags = []byte(`invalid`)
+	var before incomingCaptureView
+	if _, err := before.compute([]persistence.IncomingGroupingCapture{ready}, nil); err != nil {
+		t.Fatal(err)
+	}
+	invalid := persistence.IncomingGroupingPartition{Captures: []persistence.IncomingGroupingCapture{changed}}
+	if before.compareGroupingView(t.Context(), invalid, true) != "unconfirmed" {
+		t.Fatal("broken post-view was masked by a persisted change")
+	}
+
+	// A saved unready location contributes a physical fence only. When the
+	// same variant has a ready sibling, both locations enter its revision.
+	duplicate := ready
+	duplicate.WorkID, duplicate.LocationID, duplicate.RelativePath = uuid.New(), uuid.New(), "album/other.flac"
+	duplicate.Ready = false
+	duplicate.Mtime, duplicate.SizeBytes = time.Unix(100, 0), 42
+	updated := duplicate
+	updated.ProbeWinner = new(uuid.New())
+	member := ready.MemberID()
+	saved := []persistence.IncomingGroupingGroup{{
+		ID: uuid.New(), Revision: "saved", UnreadyMembers: []domain.IncomingMemberID{member},
+		Locations: incomingMemberLocations(member, []IncomingLocation{incomingInventoryLocation(duplicate)}),
+	}}
+	compare("incidental", []persistence.IncomingGroupingCapture{duplicate}, []persistence.IncomingGroupingCapture{updated}, saved)
+	compare("unconfirmed", []persistence.IncomingGroupingCapture{ready, duplicate}, []persistence.IncomingGroupingCapture{updated, ready}, nil)
+	updated = duplicate
+	updated.WorkID = uuid.New()
+	compare("incidental", []persistence.IncomingGroupingCapture{duplicate}, []persistence.IncomingGroupingCapture{updated}, saved)
+	duplicate.Ready, updated.Ready = true, true
+	compare("significant", []persistence.IncomingGroupingCapture{ready, duplicate}, []persistence.IncomingGroupingCapture{updated, ready}, nil)
+	updated = duplicate
+	updated.ProbeWinner = new(uuid.New())
+	compare("significant", []persistence.IncomingGroupingCapture{ready, duplicate}, []persistence.IncomingGroupingCapture{updated, ready}, nil)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := incomingGroupingCaptureViewContext(canceled, initial, saved); err != context.Canceled {
+		t.Fatal("canceled diagnostic rebuilt the capture view")
+	}
 
 	pending.WorkID, pending.CaptureAnalysisID, pending.Tags, pending.Ready = uuid.New(), uuidPointer(uuid.New()), []byte(`{}`), true
 	snapshot, err = buildIncomingSnapshot(0, []persistence.IncomingGroupingCapture{ready, pending}, nil)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -166,7 +167,10 @@ type IncomingMatchingReconcileSnapshot struct {
 	Groups []IncomingMatchingReconcileGroup
 }
 
-type IncomingGroupingRepository struct{ db *bun.DB }
+type IncomingGroupingRepository struct {
+	db         *bun.DB
+	readerSlot sync.Mutex
+}
 
 func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
 	return &IncomingGroupingRepository{db: db}
@@ -320,20 +324,43 @@ func (repository *IncomingGroupingRepository) CurrentCaptures(ctx context.Contex
 
 // MatchingReconcileSnapshot combines saved grouping state, current persisted
 // captures, and authority. It never reads source paths or derives authority from
-// the group's manual-correction bit.
-func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx context.Context) (IncomingMatchingReconcileSnapshot, error) {
+// the group's manual-correction bit. Omitting the scope reads all groups.
+func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx context.Context, groupIDs ...uuid.UUID) (IncomingMatchingReconcileSnapshot, error) {
 	var snapshot IncomingMatchingReconcileSnapshot
+	if groupIDs != nil && len(groupIDs) == 0 {
+		return IncomingMatchingReconcileSnapshot{Groups: []IncomingMatchingReconcileGroup{}}, nil
+	}
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}, func(ctx context.Context, tx bun.Tx) error {
-		groups, err := loadIncomingGroupingGroups(ctx, tx)
+		groups, err := loadIncomingGroupingGroupsForIDs(ctx, tx, groupIDs)
 		if err != nil {
 			return err
 		}
-		captures, err := loadIncomingGroupingCaptures(ctx, tx)
-		if err != nil {
-			return err
+		snapshot.Groups = make([]IncomingMatchingReconcileGroup, 0, len(groups))
+		if len(groups) == 0 {
+			return nil
+		}
+		var locations []uuid.UUID
+		authorityQuery := "SELECT group_id, mode, revision FROM incoming_group_matching_authority"
+		var args []any
+		if groupIDs != nil {
+			authorityQuery += " WHERE group_id IN (?)"
+			args = append(args, bun.List(groupIDs))
+			for _, group := range groups {
+				for _, location := range group.Locations {
+					locations = append(locations, location.LocationID)
+				}
+			}
+		}
+		// An empty location list selects the global inventory in the shared reader.
+		var captures []IncomingGroupingCapture
+		if groupIDs == nil || len(locations) > 0 {
+			captures, err = loadIncomingGroupingCapturesForLocations(ctx, tx, locations)
+			if err != nil {
+				return err
+			}
 		}
 		var rows []IncomingGroupMatchingAuthority
-		if err := tx.NewRaw(`SELECT group_id, mode, revision FROM incoming_group_matching_authority ORDER BY group_id`).Scan(ctx, &rows); err != nil {
+		if err := tx.NewRaw(authorityQuery+" ORDER BY group_id", args...).Scan(ctx, &rows); err != nil {
 			return fmt.Errorf("load incoming group matching authority: %w", err)
 		}
 		authorities := make(map[uuid.UUID]IncomingGroupMatchingAuthority, len(rows))
@@ -344,7 +371,6 @@ func (repository *IncomingGroupingRepository) MatchingReconcileSnapshot(ctx cont
 		for _, capture := range captures {
 			byLocation[capture.LocationID] = capture
 		}
-		snapshot.Groups = make([]IncomingMatchingReconcileGroup, 0, len(groups))
 		for _, group := range groups {
 			authority, ok := authorities[group.ID]
 			if !ok {
@@ -515,7 +541,7 @@ func (repository *IncomingGroupingRepository) Confirm(ctx context.Context, expec
 	if partition.State.Revision != expectedEpoch {
 		return ErrIncomingGroupingConflict
 	}
-	err = repository.publishGroupingPartition(ctx, partition, false, true, compute)
+	err = repository.publishGroupingPartition(ctx, partition, false, true, compute, nil)
 	if errors.Is(err, errIncomingGroupingSnapshotChanged) {
 		return ErrIncomingGroupingConflict
 	}
@@ -527,22 +553,42 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 		return fmt.Errorf("incoming grouping computation is required")
 	}
 	var last error
-	for range 3 {
+	var readTime time.Duration
+	for attempt := range 3 {
+		started := time.Now()
 		partition, err := repository.ReadPartition(ctx)
+		readTime += time.Since(started)
 		if err != nil {
 			return err
 		}
 		if onlyIfDirty && !partition.State.NeedsRefresh {
 			return nil
 		}
-		err = repository.publishGroupingPartition(ctx, partition, onlyIfDirty, false, compute)
+		var observation *groupingObservation
+		finalDirty := onlyIfDirty && attempt == 2
+		if finalDirty && repository.readerSlot.TryLock() {
+			defer repository.readerSlot.Unlock()
+			observation = newGroupingObservation(ctx, readTime)
+			defer observation.close()
+			if observation.ctx != nil {
+				observation.before = freezeGroupingInput(observation.ctx, partition)
+			}
+		}
+		err = repository.publishGroupingPartition(ctx, partition, onlyIfDirty, false, compute, observation)
 		if !errors.Is(err, errIncomingGroupingSnapshotChanged) {
 			return err
 		}
 		var conflict groupingRevisionConflict
 		last = ErrIncomingGroupingInvalidated
 		if errors.As(err, &conflict) {
-			last = deliverydiagnostic.GroupingRevisionChange(ctx, last, conflict.before, conflict.after)
+			var comparison string
+			if finalDirty {
+				comparison = "unconfirmed"
+				if observation != nil {
+					comparison = observation.result()
+				}
+			}
+			last = deliverydiagnostic.GroupingRevisionChange(ctx, last, conflict.before, conflict.after, comparison)
 		}
 	}
 	// Leave the durable dirty revision for the next wake instead of escalating
@@ -554,10 +600,14 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 }
 
 func (repository *IncomingGroupingRepository) publishGroupingPartition(
-	ctx context.Context, partition IncomingGroupingPartition, onlyIfDirty, manualCorrection bool, compute IncomingGroupingCompute,
+	ctx context.Context, partition IncomingGroupingPartition, onlyIfDirty, manualCorrection bool,
+	compute IncomingGroupingCompute, observation *groupingObservation,
 ) error {
 	replacement, computeErr := prepareIncomingGroupingReplacement(partition.Captures, partition.Groups, manualCorrection, compute)
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
+		if observation != nil && computeErr == nil {
+			observation.begin(repository.db)
+		}
 		if err := lockSourceMutationCompatibility(ctx, tx); err != nil {
 			return fmt.Errorf("lock incoming grouping source compatibility: %w", err)
 		}
@@ -572,6 +622,9 @@ func (repository *IncomingGroupingRepository) publishGroupingPartition(
 			return nil // Another writer covered this refresh.
 		}
 		if state.Revision != partition.State.Revision {
+			if observation != nil {
+				observation.pin(state.Revision)
+			}
 			return groupingRevisionConflict{partition.State.Revision, state.Revision}
 		}
 		if manualCorrection {
@@ -884,8 +937,12 @@ type incomingGroupingGroupRow struct {
 // snapshot without per-group reads or locks. Group diagnostics travel only on
 // the first ordered row per group, so JSON is not repeated per location.
 func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]IncomingGroupingGroup, error) {
+	return loadIncomingGroupingGroupsForIDs(ctx, database, nil)
+}
+
+func loadIncomingGroupingGroupsForIDs(ctx context.Context, database bun.IDB, groupIDs []uuid.UUID) ([]IncomingGroupingGroup, error) {
 	rows := make([]incomingGroupingGroupRow, 0)
-	if err := database.NewRaw(`SELECT g.id AS group_id, g.manual AS manual, g.revision AS revision,
+	query := `SELECT g.id AS group_id, g.manual AS manual, g.revision AS revision,
 		CASE WHEN row_number() OVER (PARTITION BY g.id ORDER BY m.variant_id, l.source_root_id, l.relative_path)=1
 			THEN g.diagnostics END AS diagnostics,
 		m.variant_id AS member_variant_id, m.ready AS member_ready,
@@ -895,8 +952,14 @@ func loadIncomingGroupingGroups(ctx context.Context, database bun.IDB) ([]Incomi
 		l.size_bytes AS location_size_bytes, l.mtime AS location_mtime
 		FROM incoming_group g
 		LEFT JOIN incoming_group_member m ON m.group_id=g.id
-		LEFT JOIN incoming_group_location_execution l ON l.group_id=m.group_id AND l.variant_id=m.variant_id
-		ORDER BY g.id, m.variant_id, l.source_root_id, l.relative_path`).Scan(ctx, &rows); err != nil {
+		LEFT JOIN incoming_group_location_execution l ON l.group_id=m.group_id AND l.variant_id=m.variant_id`
+	var args []any
+	if groupIDs != nil {
+		query += " WHERE g.id IN (?)"
+		args = append(args, bun.List(groupIDs))
+	}
+	query += " ORDER BY g.id, m.variant_id, l.source_root_id, l.relative_path"
+	if err := database.NewRaw(query, args...).Scan(ctx, &rows); err != nil {
 		return nil, fmt.Errorf("load incoming groups: %w", err)
 	}
 	groups := make([]IncomingGroupingGroup, 0)

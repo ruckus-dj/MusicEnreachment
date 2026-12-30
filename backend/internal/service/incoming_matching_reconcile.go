@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
@@ -14,7 +15,7 @@ import (
 var ErrIncomingMatchingReconciliationDeferred = errors.New("incoming matching reconciliation deferred")
 
 type incomingMatchingReconcileSnapshotReader interface {
-	MatchingReconcileSnapshot(context.Context) (persistence.IncomingMatchingReconcileSnapshot, error)
+	MatchingReconcileSnapshot(context.Context, ...uuid.UUID) (persistence.IncomingMatchingReconcileSnapshot, error)
 }
 
 type incomingMatchingAutomaticAdmission interface {
@@ -42,6 +43,7 @@ type IncomingMatchingReconcileDelivery struct {
 	EventID           uuid.UUID
 	RiverJobID        int64
 	RiverAttempt      int
+	AttemptedAt       *time.Time
 	Epoch             int64
 }
 
