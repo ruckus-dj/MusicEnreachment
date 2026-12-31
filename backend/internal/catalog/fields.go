@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 func SourceFields(tags map[string][]string) map[string][]string {
@@ -45,12 +46,13 @@ func observedFields(tags map[string][]string) map[string][]string {
 			target = "disc_number"
 		case "DISCTOTAL", "TOTALDISCS", "DISC TOTAL", "DISC_TOTAL":
 			target = "disc_total"
-		case "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_RELEASEID", "MUSICBRAINZ_RELEASE_ID", "RELEASEMBID":
-			target = "release_mbid"
 		case "MUSICBRAINZ_TRACKID", "MUSICBRAINZ RECORDING ID", "MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID":
 			target = "recording_mbid"
 		default:
-			continue
+			if !policy.IsReleaseMBIDTag(canonical) {
+				continue
+			}
+			target = "release_mbid"
 		}
 		fields[target] = append(fields[target], values...)
 	}

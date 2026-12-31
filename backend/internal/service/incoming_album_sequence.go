@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 // IncomingAlbumSequenceOutcome describes the strength of the album sequence evidence.
@@ -143,7 +144,7 @@ func incomingAlbumSequenceTags(tags map[string][]string) map[string][]string {
 	fields := make(map[string][]string)
 	for name, values := range tags {
 		name = strings.ToUpper(strings.TrimSpace(name))
-		field := incomingTagAliases[name]
+		field := incomingTagField(name)
 		switch name {
 		case "DISC", "DISCNUMBER", "DISC NUMBER", "DISC_NUMBER", "PARTNUMBER":
 			field = "disc_number"
@@ -184,8 +185,7 @@ func assessIncomingAlbumSequenceDisc(
 			ambiguousAlbum = true
 		}
 		// Malformed values are reported by ordinary MBID diagnostics, not used as release evidence.
-		valid, _ := incomingMBIDs(file.tags["release_mbid"])
-		valid = slices.DeleteFunc(valid, func(id string) bool { return id == uuid.Nil.String() })
+		valid, _ := policy.SourceMBIDs(file.tags["release_mbid"])
 		multipleMBIDs = multipleMBIDs || len(valid) > 1
 		for _, mbid := range valid {
 			if releaseMBID == "" {

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	mbcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -58,7 +59,7 @@ func TestPlanIncomingMatchingReconcileUsesCompleteArtistValuesDeterministically(
 	c := uuid.UUID{0xab}.String()
 	for _, alias := range []string{"musicbrainz_trackid", "MUSICBRAINZ RECORDING ID", "MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID"} {
 		tags := []map[string][]string{
-			{alias: {b, " " + strings.ToUpper(c) + " ", "invalid", uuid.Nil.String()}, "MUSICBRAINZ_RELEASETRACKID": {uuid.UUID{3}.String()}},
+			{alias: {b, " " + strings.ToUpper(c) + " ", "invalid", uuid.Nil.String(), "x" + uuid.UUID{4}.String() + "x"}, "MUSICBRAINZ_RELEASETRACKID": {uuid.UUID{3}.String()}},
 			{alias: {c}},
 		}
 		members := []domain.CatalogMember{{Identification: domain.MusicBrainzIDs{Recordings: []string{b, a}}}}
@@ -316,13 +317,7 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 			t.Fatal("filename hints leaked into scoring tags")
 		}
 	}
-	id := uuid.NewString()
-	for _, key := range []string{"MUSICBRAINZ_ALBUMID", "MUSICBRAINZ_RELEASE_ID"} {
-		direct, _ := policy.PlanFallbackQueries([]map[string][]string{{key: {id}, "ALBUM": {"Day"}}})
-		if len(direct.Stages) != 2 || direct.Stages[0].Kind != "release_id" || direct.Stages[0].Query != id || direct.Stages[1].Kind != "album" {
-			t.Fatalf("expected exact release before title for %s: %+v", key, direct)
-		}
-	}
+	checkReleaseTagPlans(t)
 	var tracks []map[string][]string
 	for _, title := range []string{"A", "B", "C", "Zero Gravity Waltz"} {
 		tracks = append(tracks, map[string][]string{
@@ -399,6 +394,74 @@ func TestPlanIncomingMatchingFallbackPlansAlbumOnlyAsAlbumStage(t *testing.T) {
 		policy.RecoveryAlbumQuery(albums, policy.RecoveryUnsuitable) != "" {
 		t.Fatal("only a successful empty album search permits title variants")
 	}
+}
+
+func checkReleaseTagPlans(t *testing.T) {
+	t.Helper()
+	const id = "123e4567-e89b-12d3-a456-426614174000"
+	const other = "123e4567-e89b-12d3-a456-426614174001"
+	for _, key := range []string{"RELEASEMBID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_ALBUM_ID",
+		"MUSICBRAINZ_RELEASEID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASE_ID", "MUSICBRAINZ_RELEASEMBID"} {
+		tags := map[string][]string{" " + strings.ToLower(key) + " ": {id}, "ALBUM": {"Day"}}
+		direct, _ := policy.PlanFallbackQueries([]map[string][]string{tags})
+		if len(direct.Stages) != 2 || direct.Stages[0].Kind != "release_id" || direct.Stages[0].Query != id || direct.Stages[1].Kind != "album" ||
+			!slices.Equal(incomingFields(tags).ReleaseMBID, []string{id}) || !slices.Equal(catalog.SourceFields(tags)["release_mbid"], []string{id}) {
+			t.Fatalf("expected exact release before title for %s: %+v", key, direct)
+		}
+	}
+	if plan, _ := policy.PlanFallbackQueries([]map[string][]string{{"RELEASEMBID": {uuid.Nil.String(), "x" + other + "x", id}}}); len(plan.Stages) != 1 || plan.Stages[0].Query != id {
+		t.Fatalf("invalid values displaced the sole release: %+v", plan)
+	}
+	ambiguous, _ := policy.PlanFallbackQueries([]map[string][]string{
+		{"RELEASEMBID": {id}, "ALBUM": {"Day"}}, {"MUSICBRAINZ_RELEASE_ID": {other}},
+	})
+	if len(ambiguous.Stages) != 1 || ambiguous.Stages[0].Kind != "album" {
+		t.Fatalf("different release IDs must not pick a winner: %+v", ambiguous)
+	}
+
+	// A complete sequence joins the files even though the second tag is malformed.
+	a := selectedReconcileCapture(`{"ALBUM":["Day"],"TRACKNUMBER":["1"],"MUSICBRAINZ_ALBUM_ID":["` + id + `"]}`)
+	b := selectedReconcileCapture(`{"ALBUM":["Day"],"TRACKNUMBER":["2"],"MUSICBRAINZ RELEASE ID":["bad"]}`)
+	a.RootID, b.RootID = uuid.UUID{1}, uuid.UUID{1}
+	a.RelativePath, b.RelativePath = "set/a.flac", "set/b.flac"
+	b.VariantID = &domain.MediaVariantID{2}
+	check := func(want ...string) {
+		t.Helper()
+		view, err := incomingFilesFromCaptures([]persistence.IncomingGroupingCapture{a, b})
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups, err := GroupIncomingFiles(view.Files)
+		if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 || len(groups[0].Diagnostics) != 1 ||
+			groups[0].Diagnostics[0].Code != "invalid_release_mbid" || !slices.Equal(groups[0].Diagnostics[0].Values, []string{"bad"}) {
+			t.Fatalf("group or diagnostic lost: %+v, %v", groups, err)
+		}
+		group := groups[0]
+		current := persistence.IncomingMatchingReconcileGroup{
+			Group:          persistence.IncomingGroupingGroup{ID: group.ID, Revision: group.Revision, Members: group.Members},
+			Authority:      persistence.IncomingGroupMatchingAuthority{GroupID: group.ID, Mode: "automatic"},
+			MemberCaptures: map[domain.IncomingMemberID][]persistence.IncomingGroupingCapture{a.MemberID(): {a}, b.MemberID(): {b}},
+		}
+		initial, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{current}})
+		if err != nil || len(initial.Fallbacks) != 1 {
+			t.Fatalf("initial plan: %+v, %v", initial, err)
+		}
+		recheck, err := mbcatalog.AlbumPlan(persistence.MatchingMembersFromCaptures(flattenReconcileCaptures(current)))
+		first := initial.Fallbacks[0].Plan
+		if err != nil || first.SchemaVersion != recheck.SchemaVersion || !slices.Equal(first.Stages, recheck.Stages) ||
+			len(first.Stages) != len(want)+1 || first.Stages[len(want)].Kind != "album" {
+			t.Fatalf("initial=%+v recheck=%+v err=%v", first, recheck, err)
+		}
+		for i, release := range want {
+			if first.Stages[i].Kind != "release_id" || first.Stages[i].Query != release {
+				t.Fatalf("expected releases %v before album: %+v", want, first)
+			}
+		}
+	}
+	check(id)
+	a.Tags = json.RawMessage(`{"ALBUM":["Day"],"TRACKNUMBER":["1"],"RELEASEMBID":["` + id + `"," {` + strings.ToUpper(id) + `} "]}`)
+	a.Identification.Releases = []string{other, other}
+	check(id, other)
 }
 
 func TestPlanIncomingMatchingFallbackPlansTitleOnlyAsTrackStage(t *testing.T) {

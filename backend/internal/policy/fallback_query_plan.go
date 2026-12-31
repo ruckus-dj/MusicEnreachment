@@ -65,21 +65,62 @@ func ProviderKindForFallbackStage(stageKind string) (providerKind, cachePrefix s
 	}
 }
 
+// IsReleaseMBIDTag recognizes a trimmed, uppercase source tag name.
+func IsReleaseMBIDTag(name string) bool {
+	switch name {
+	case "RELEASEMBID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_ALBUM_ID",
+		"MUSICBRAINZ_RELEASEID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASE_ID", "MUSICBRAINZ_RELEASEMBID":
+		return true
+	}
+	return false
+}
+
+func parseSourceMBID(value string) (string, bool) {
+	raw := strings.TrimSpace(value)
+	id, err := uuid.Parse(raw)
+	// Parse ignores both delimiters of the bracketed form.
+	if err != nil || id == uuid.Nil || len(raw) == 38 && uuid.Validate(raw) != nil {
+		return "", false
+	}
+	return id.String(), true
+}
+
+// SourceMBIDs counts distinct identities only after validation and normalization.
+// Preserve rejected values in input order for source diagnostics.
+func SourceMBIDs(values []string) (valid, invalid []string) {
+	seenValid, seenInvalid := make(map[string]bool), make(map[string]bool)
+	for _, value := range values {
+		canonical, ok := parseSourceMBID(value)
+		if !ok {
+			if !seenInvalid[value] {
+				invalid = append(invalid, value)
+				seenInvalid[value] = true
+			}
+			continue
+		}
+		if !seenValid[canonical] {
+			valid = append(valid, canonical)
+			seenValid[canonical] = true
+		}
+	}
+	sort.Strings(valid)
+	return valid, invalid
+}
+
 func editionIdentity(tagSets []map[string][]string) (string, []string) {
 	var ids, albums []string
 	for _, tags := range tagSets {
-		mbids, _ := fallbackTagValues(tags, "RELEASEMBID", "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID",
-			"MUSICBRAINZ_ALBUM_ID", "MUSICBRAINZ_RELEASEID", "MUSICBRAINZ RELEASE ID", "MUSICBRAINZ_RELEASE_ID",
-			"MUSICBRAINZ_RELEASEMBID")
-		ids = append(ids, mbids...)
+		for name, values := range tags {
+			if IsReleaseMBIDTag(strings.ToUpper(strings.TrimSpace(name))) {
+				ids = append(ids, values...)
+			}
+		}
 		titles, _ := fallbackTagValues(tags, "ALBUM", "ALBUMTITLE", "ALBUM TITLE")
 		albums = append(albums, titles...)
 	}
 	titles := boundedAlbumTitles(albums)
-	if keys := recoveryTextValues(ids); len(keys) == 1 {
-		if id, err := uuid.Parse(keys[0]); err == nil && id != uuid.Nil {
-			return id.String(), titles
-		}
+	if valid, _ := SourceMBIDs(ids); len(valid) == 1 {
+		return valid[0], titles
 	}
 	return "", titles
 }
@@ -175,8 +216,8 @@ func PlanIdentifiedQueries(tagSets []map[string][]string, members []domain.Catal
 		values, _ := fallbackTagValues(tags, "MUSICBRAINZ_TRACKID", "MUSICBRAINZ RECORDING ID",
 			"MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID")
 		for _, value := range values {
-			if recording, err := uuid.Parse(strings.TrimSpace(value)); err == nil && recording != uuid.Nil {
-				recordings = append(recordings, recording.String())
+			if recording, ok := parseSourceMBID(value); ok {
+				recordings = append(recordings, recording)
 			}
 		}
 	}

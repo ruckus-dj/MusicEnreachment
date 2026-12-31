@@ -13,6 +13,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
@@ -250,7 +251,7 @@ func cloneUUID(value *uuid.UUID) *uuid.UUID {
 func isEmptyProbe(raw []byte) bool { return len(raw) == 0 || string(raw) == "{}" }
 
 func matchingSourceMBIDList(values []string) []string {
-	valid, _ := incomingMBIDs(values)
+	valid, _ := policy.SourceMBIDs(values)
 	return valid
 }
 
@@ -260,7 +261,7 @@ func matchingMBIDDiagnostics(fileID domain.MediaVariantID, fields map[string][]s
 		name string
 		code string
 	}{{"release_mbid", "release"}, {"recording_mbid", "recording"}} {
-		valid, invalid := incomingMBIDs(fields[field.name])
+		valid, invalid := policy.SourceMBIDs(fields[field.name])
 		if len(invalid) != 0 {
 			diagnostics = append(diagnostics, IncomingGroupingDiagnostic{VariantID: domain.MediaMember(fileID), Code: "invalid_" + field.code + "_mbid", Values: append([]string(nil), invalid...)})
 		}

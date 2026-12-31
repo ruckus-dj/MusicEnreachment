@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
@@ -358,6 +359,22 @@ func TestGroupIncomingFilesLocationsDeduplicateAndMBIDDiagnostics(t *testing.T) 
 	}
 	if len(groups) != 1 || groups[0].Diagnostics[0].Code != "multiple_release_mbids" {
 		t.Fatalf("multiple IDs were not isolated unresolved: %#v", groups)
+	}
+
+	// Without track numbers only ordinary edition keys can join these files.
+	peer := incomingTestFile("peer", uuid.NewString(), file.Locations[0].RootID.String(), "dir/peer.flac", nil)
+	for _, valid := range [][]string{nil, {"123e4567-e89b-12d3-a456-426614174000"}} {
+		peer.Tags = map[string][]string{"ALBUM": {"Day"}}
+		if valid != nil {
+			peer.Tags["RELEASEMBID"] = valid
+		}
+		file.Tags = map[string][]string{"ALBUM": {"Day"}, "MUSICBRAINZ_RELEASEMBID": append([]string{uuid.Nil.String()}, valid...)}
+		groups, err = GroupIncomingFiles([]IncomingFile{file, peer})
+		want := []IncomingGroupingDiagnostic{{VariantID: domain.MediaMember(file.VariantID), Code: "invalid_release_mbid", Values: []string{uuid.Nil.String()}}}
+		if err != nil || len(groups) != 1 || len(groups[0].Members) != 2 || !reflect.DeepEqual(groups[0].Diagnostics, want) ||
+			!reflect.DeepEqual(matchingMBIDDiagnostics(file.VariantID, catalog.SourceFields(file.Tags)), want) {
+			t.Fatalf("zero UUID became release evidence: %+v, %v", groups, err)
+		}
 	}
 }
 

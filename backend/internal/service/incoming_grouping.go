@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/compilation"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 )
 
 // IncomingLocation describes one physical inventory location.
@@ -67,8 +68,13 @@ var incomingTagAliases = map[string]string{
 	"DATE": "date", "YEAR": "date", "ALBUMDATE": "date",
 	"CATALOGNUMBER": "catalog", "CATALOG": "catalog", "CATALOG NO": "catalog",
 	"RELEASECOUNTRY": "country", "RELEASE_COUNTRY": "country", "MUSICBRAINZ ALBUM RELEASE COUNTRY": "country", "MUSICBRAINZ_RELEASECOUNTRY": "country", "MUSICBRAINZ_ALBUM_RELEASE_COUNTRY": "country",
-	"RELEASEMBID": "release_mbid", "MUSICBRAINZ_ALBUMID": "release_mbid", "MUSICBRAINZ ALBUM ID": "release_mbid", "MUSICBRAINZ_ALBUM_ID": "release_mbid", "MUSICBRAINZ_RELEASEID": "release_mbid",
-	"MUSICBRAINZ RELEASE ID": "release_mbid", "MUSICBRAINZ_RELEASE_ID": "release_mbid", "MUSICBRAINZ_RELEASEMBID": "release_mbid",
+}
+
+func incomingTagField(name string) string {
+	if policy.IsReleaseMBIDTag(name) {
+		return "release_mbid"
+	}
+	return incomingTagAliases[name]
 }
 
 type incomingGroupKey struct {
@@ -191,7 +197,7 @@ func groupIncomingFilesByEdition(
 
 func incomingEditionKey(file IncomingFile, folder incomingAnalysisFolder) (incomingGroupKey, []IncomingGroupingDiagnostic) {
 	fields := incomingFields(file.Tags)
-	mbids, invalid := incomingMBIDs(fields.ReleaseMBID)
+	mbids, invalid := policy.SourceMBIDs(fields.ReleaseMBID)
 	// Malformed MBIDs are diagnostics, not edition evidence.
 	fields.ReleaseMBID = nil
 	key := incomingGroupKey{Kind: "folder", Root: folder.root.String(), Folder: folder.dir, Fields: fields}
@@ -209,7 +215,7 @@ func incomingEditionKey(file IncomingFile, folder incomingAnalysisFolder) (incom
 }
 
 func incomingEditionDiagnostics(file IncomingFile) []IncomingGroupingDiagnostic {
-	mbids, invalid := incomingMBIDs(incomingFields(file.Tags).ReleaseMBID)
+	mbids, invalid := policy.SourceMBIDs(incomingFields(file.Tags).ReleaseMBID)
 	return incomingMBIDDiagnostics(domain.MediaMember(file.VariantID), mbids, invalid)
 }
 
@@ -237,8 +243,8 @@ func incomingFields(tags map[string][]string) incomingTagFields {
 	sort.Strings(names)
 	for _, name := range names {
 		raw := tags[name]
-		canonical, ok := incomingTagAliases[strings.ToUpper(strings.TrimSpace(name))]
-		if !ok {
+		canonical := incomingTagField(strings.ToUpper(strings.TrimSpace(name)))
+		if canonical == "" {
 			continue
 		}
 		for _, value := range raw {
@@ -258,27 +264,6 @@ func incomingFields(tags map[string][]string) incomingTagFields {
 
 func normalizeIncomingTag(value string) string {
 	return compilation.Normalize(value)
-}
-
-func incomingMBIDs(values []string) (valid, invalid []string) {
-	seenValid, seenInvalid := make(map[string]bool), make(map[string]bool)
-	for _, value := range values {
-		id, err := uuid.Parse(strings.TrimSpace(value))
-		if err != nil {
-			if !seenInvalid[value] {
-				invalid = append(invalid, value)
-				seenInvalid[value] = true
-			}
-			continue
-		}
-		canonical := id.String()
-		if !seenValid[canonical] {
-			valid = append(valid, canonical)
-			seenValid[canonical] = true
-		}
-	}
-	sort.Strings(valid)
-	return valid, invalid
 }
 
 type incomingAnalysisFolder struct {
