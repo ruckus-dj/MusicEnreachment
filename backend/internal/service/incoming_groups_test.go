@@ -381,6 +381,15 @@ func TestUnreadyManualMemberRetainsCorrectionAndReturnsWhenReady(t *testing.T) {
 		}
 	}
 	checkFolder(0)
+	stable, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{capture}, persisted)
+	if err != nil || len(stable) != 1 || len(stable[0].Members) != 1 {
+		t.Fatalf("ready correction: %+v %v", stable, err)
+	}
+	withSibling, err := computeIncomingGroups([]persistence.IncomingGroupingCapture{capture, pending}, stable)
+	if err != nil || len(withSibling) != 1 || withSibling[0].ID != groupID ||
+		len(withSibling[0].Members) != 1 || withSibling[0].Revision != stable[0].Revision {
+		t.Fatalf("pending sibling changed ready correction: %+v %v", withSibling, err)
+	}
 	pending.NonAudioAnalysisSettled = true
 	checkFolder(2)
 }

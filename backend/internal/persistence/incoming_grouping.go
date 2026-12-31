@@ -178,11 +178,11 @@ func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
 }
 
 // Inventory changes invalidate the whole partition, but only saved witnesses
-// in the affected direct folders lose their matching fence. Read the saved
+// with a changed file or analysis work lose their matching fence. Read the saved
 // locations, not the live inventory: deleted paths and every physical copy
 // of a shared member must still participate. A nil scope means the whole root.
 // The caller holds source mutation compatibility before the grouping lock.
-func invalidateIncomingInventory(ctx context.Context, tx bun.IDB, rootID uuid.UUID, folders []string) ([]uuid.UUID, error) {
+func invalidateIncomingInventory(ctx context.Context, tx bun.IDB, rootID uuid.UUID, locations []uuid.UUID) ([]uuid.UUID, error) {
 	if err := markIncomingGroupingStale(ctx, tx); err != nil {
 		return nil, err
 	}
@@ -191,9 +191,12 @@ func invalidateIncomingInventory(ctx context.Context, tx bun.IDB, rootID uuid.UU
 		Join("JOIN incoming_group g ON g.id=member.group_id").
 		Join("LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id").
 		Where("member.source_root_id=?", rootID).
-		Where("NOT g.manual AND COALESCE(a.mode,'automatic')='automatic'")
-	if folders != nil {
-		query = query.Where("regexp_replace(member.relative_path,'[^/]+$','') IN (?)", bun.List(folders))
+		Where(automaticMatchingRequestSQL)
+	if locations != nil {
+		if len(locations) == 0 {
+			return nil, nil
+		}
+		query = query.Where("member.location_id IN (?)", bun.List(locations))
 	}
 	var ids []uuid.UUID
 	if err := query.OrderExpr("member.group_id").Scan(ctx, &ids); err != nil {
@@ -243,6 +246,7 @@ func invalidateIncomingGroupingForLocations(ctx context.Context, tx bun.IDB, loc
 // from a digest-less row. A different location may select the same row.
 type incomingSharedAnalysisResults struct {
 	probe, fingerprint, metadata *uuid.UUID
+	movedWorkIDs                 []uuid.UUID
 }
 
 func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, locationIDs []uuid.UUID, shared incomingSharedAnalysisResults) error {
@@ -262,14 +266,18 @@ func invalidateIncomingGroupingForAnalysis(ctx context.Context, tx bun.IDB, loca
 				step.success_metadata_result_id=?::uuid)`
 		args = append(args, shared.probe, shared.fingerprint, shared.metadata)
 	}
+	if len(shared.movedWorkIDs) > 0 {
+		sharedGroups += ` UNION SELECT group_id FROM incoming_group_location_execution WHERE work_id IN (?)`
+		args = append(args, bun.List(shared.movedWorkIDs))
+	}
 	var groups []uuid.UUID
-	if err := tx.NewRaw(`SELECT DISTINCT groups.id FROM (
+	if err := tx.NewRaw(`SELECT DISTINCT g.id FROM (
 		SELECT group_id FROM incoming_group_member_location WHERE location_id IN (?) `+sharedGroups+`
 		) affected
-		JOIN incoming_group groups ON groups.id=affected.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-		WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
-		ORDER BY groups.id`, args...).Scan(ctx, &groups); err != nil {
+		JOIN incoming_group g ON g.id=affected.group_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE `+automaticMatchingRequestSQL+`
+		ORDER BY g.id`, args...).Scan(ctx, &groups); err != nil {
 		return fmt.Errorf("find incoming groups affected by source analysis: %w", err)
 	}
 	if len(groups) == 0 {
@@ -756,10 +764,9 @@ func prepareIncomingGroupingReplacement(
 				replacement.deleteGroupIDs = append(replacement.deleteGroupIDs, group.ID)
 			}
 		}
-		if group.Manual {
-			continue
-		}
-		if !exists || previous.Manual || previous.Revision != group.Revision || incomingGroupReadinessChanged(previous, group) {
+		// A correction can retain a manually composed group that the user
+		// explicitly returned to automatic matching. Check authority at commit.
+		if !exists || previous.Manual != group.Manual || previous.Revision != group.Revision || incomingGroupReadinessChanged(previous, group) {
 			replacement.changedAutomatic = append(replacement.changedAutomatic, group.ID)
 		}
 	}
@@ -767,13 +774,11 @@ func prepareIncomingGroupingReplacement(
 		if _, exists := nextByID[group.ID]; !exists {
 			replacement.deleteGroupIDs = append(replacement.deleteGroupIDs, group.ID)
 		}
-		if group.Manual {
-			continue
-		}
 		nextGroup, exists := nextByID[group.ID]
 		// Vanished groups aren't in changedAutomatic. Their requests still
 		// need reconciliation even under a scoped invalidation.
-		if !exists || manualCorrection && (nextGroup.Revision != group.Revision || nextGroup.Manual || incomingGroupReadinessChanged(group, nextGroup)) {
+		if !exists || len(group.Members) > 0 && len(nextGroup.Members) == 0 ||
+			manualCorrection && group.Manual != nextGroup.Manual {
 			replacement.changedOldAutomatic = append(replacement.changedOldAutomatic, group.ID)
 		}
 	}
@@ -784,11 +789,10 @@ func prepareIncomingGroupingReplacement(
 func (replacement incomingGroupingReplacement) publish(ctx context.Context, tx bun.Tx, revision int64) error {
 	if len(replacement.changedOldAutomatic) != 0 {
 		var oldIDs []uuid.UUID
-		if err := tx.NewRaw(`SELECT groups.id FROM incoming_group groups
-			LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-			WHERE groups.id IN (?) AND groups.manual=false
-			AND COALESCE(authority.mode, 'automatic')='automatic'
-			ORDER BY groups.id`, bun.List(replacement.changedOldAutomatic)).Scan(ctx, &oldIDs); err != nil {
+		if err := tx.NewRaw(`SELECT g.id FROM incoming_group g
+			LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+			WHERE g.id IN (?) AND `+automaticMatchingRequestSQL+`
+			ORDER BY g.id`, bun.List(replacement.changedOldAutomatic)).Scan(ctx, &oldIDs); err != nil {
 			return fmt.Errorf("select changed old automatic incoming groups: %w", err)
 		}
 		if err := RequestIncomingMatchingReconciliationWith(ctx, tx, oldIDs); err != nil {
@@ -937,12 +941,11 @@ func requestChangedAutomaticIncomingGroupsWith(ctx context.Context, tx bun.IDB, 
 		return nil
 	}
 	ids := make([]uuid.UUID, 0, len(groupIDs))
-	if err := tx.NewRaw(`SELECT groups.id FROM incoming_group groups
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-		WHERE groups.id IN (?) AND groups.manual=false
-		AND COALESCE(authority.mode, 'automatic')='automatic'
-		AND EXISTS (SELECT 1 FROM incoming_group_member member WHERE member.group_id=groups.id AND member.ready=true)
-		ORDER BY groups.id`, bun.List(groupIDs)).Scan(ctx, &ids); err != nil {
+	if err := tx.NewRaw(`SELECT g.id FROM incoming_group g
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE g.id IN (?) AND `+automaticMatchingRequestSQL+`
+		AND EXISTS (SELECT 1 FROM incoming_group_member member WHERE member.group_id=g.id AND member.ready=true)
+		ORDER BY g.id`, bun.List(groupIDs)).Scan(ctx, &ids); err != nil {
 		return fmt.Errorf("select changed automatic incoming groups: %w", err)
 	}
 	return RequestIncomingMatchingReconciliationWith(ctx, tx, ids)

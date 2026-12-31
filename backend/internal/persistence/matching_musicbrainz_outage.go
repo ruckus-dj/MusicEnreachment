@@ -134,6 +134,9 @@ func (owner *currentArtistRoute) failRequiredRecordingOutage(ctx context.Context
 // currentMatchingMusicBrainzOutage identifies the failed automatic run that
 // owns this group's request. Only terminal failures of registered MusicBrainz
 // deliveries can establish an outage, not missing configuration or empty hits.
+// Unlike ordinary input invalidation this also grants Local settlement.
+// Keep the original composition guard even after a return to automatic:
+// an unconsumable outage generation would reopen the same failed search.
 func currentMatchingMusicBrainzOutage(ctx context.Context, db bun.IDB, groupID uuid.UUID) (uuid.UUID, error) {
 	var runID uuid.UUID
 	err := db.NewRaw(`SELECT run.id

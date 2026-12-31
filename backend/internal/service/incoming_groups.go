@@ -173,7 +173,7 @@ func (before *incomingCaptureView) compareGroupingView(ctx context.Context, p pe
 	if err != nil || ctx.Err() != nil {
 		return "unconfirmed"
 	}
-	if persistedChanged || !maps.Equal(before.Ready, after.Ready) || !maps.Equal(before.Blocked, after.Blocked) ||
+	if persistedChanged || !maps.Equal(before.Ready, after.Ready) || !maps.Equal(before.Blocked, after.Blocked) || !maps.Equal(before.Pending, after.Pending) ||
 		len(before.Locations) != len(after.Locations) || len(before.Files) != len(after.Files) {
 		return "significant"
 	}
@@ -380,6 +380,7 @@ type incomingCaptureView struct {
 	Locations map[domain.IncomingMemberID][]IncomingLocation
 	Ready     map[domain.IncomingMemberID]bool
 	Blocked   map[domain.IncomingMemberID]bool
+	Pending   map[domain.IncomingMemberID]bool
 	// Dormant marks members whose canonical media identity already has a live
 	// track_source association. The raw partition keeps them and their exact
 	// location fences; only the active read projection hides them.
@@ -510,6 +511,7 @@ func buildIncomingCaptureView(
 	ready := make(map[domain.IncomingMemberID]bool)
 	dormant := make(map[domain.IncomingMemberID]bool)
 	blocked := make(map[domain.IncomingMemberID]bool)
+	pending := make(map[domain.IncomingMemberID]bool)
 	for _, capture := range captures {
 		if err := ctx.Err(); err != nil {
 			return incomingCaptureView{}, err
@@ -533,6 +535,9 @@ func buildIncomingCaptureView(
 			blocked[capture.MemberID()] = true
 		}
 		if !incomingCaptureReady(capture) {
+			if !capture.RootStale && !capture.NonAudioAnalysisSettled {
+				pending[capture.MemberID()] = true
+			}
 			continue
 		}
 		file := filesByID[capture.MemberID()]
@@ -575,7 +580,7 @@ func buildIncomingCaptureView(
 		return incomingCaptureView{}, err
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].VariantID.String() < files[j].VariantID.String() })
-	return incomingCaptureView{Files: files, Locations: locations, Ready: ready, Blocked: blocked, Dormant: dormant}, nil
+	return incomingCaptureView{Files: files, Locations: locations, Ready: ready, Blocked: blocked, Pending: pending, Dormant: dormant}, nil
 }
 
 // Membership is projected after applying the same grouping and folder
@@ -735,7 +740,11 @@ func reconcileIncomingGroupsWith(
 				continue
 			}
 			occupied[member] = true
-			manualBlocked = manualBlocked || (group.Manual && view.Blocked[member])
+			// An already ready correction depends on its saved witnesses.
+			// A correction still awaiting analysis keeps the folder barrier.
+			if group.Manual && (view.Pending[member] || len(group.UnreadyMembers) != 0 && view.Blocked[member]) {
+				manualBlocked = true
+			}
 			if view.Ready[member] {
 				if _, hasReadyCapture := filesByID[member]; hasReadyCapture {
 					kept = append(kept, member)

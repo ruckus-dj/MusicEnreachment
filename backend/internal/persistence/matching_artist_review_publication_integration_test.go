@@ -385,6 +385,26 @@ func TestAutomaticArtistTerminalOutageWakesOnlyAdmittedGeneration(t *testing.T) 
 		t.Fatalf("admitted fallback generation run = %s err=%v, want %s", fallbackRunID, err, run.admission.OriginalRunID)
 	}
 
+	// Exercise the persisted ownership fence separately from delivery.
+	// A returned correction can request ordinary matching but must
+	// never inherit the separate outage-specific Local grant.
+	checkOwner := func(query string, want uuid.UUID) {
+		t.Helper()
+		if _, err := run.db.ExecContext(run.ctx, query, groupID); err != nil {
+			t.Fatal(err)
+		}
+		got, err := outages.CurrentMatchingMusicBrainzOutageFallback(run.ctx, groupID, admitted+1)
+		if err != nil || got != want {
+			t.Fatalf("outage owner=%s want=%s err=%v", got, want, err)
+		}
+	}
+	checkOwner(`UPDATE incoming_group SET manual=true WHERE id=?`, uuid.Nil)
+	checkOwner(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'automatic',2)`, uuid.Nil)
+	checkOwner(`UPDATE matching_run_target SET authority_revision=2 WHERE group_id=?`, uuid.Nil)
+	checkOwner(`UPDATE matching_run_target SET authority_revision=0 WHERE group_id=?`, uuid.Nil)
+	checkOwner(`DELETE FROM incoming_group_matching_authority WHERE group_id=?`, uuid.Nil)
+	checkOwner(`UPDATE incoming_group SET manual=false WHERE id=?`, outageRunID)
+
 	// A later independent request advances beyond the dedicated fallback
 	// generation without consuming or refreshing the original outage.
 	if err := run.db.RunInTx(run.ctx, nil, func(ctx context.Context, tx bun.Tx) error {

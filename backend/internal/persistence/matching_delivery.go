@@ -263,23 +263,18 @@ func followUpObsoleteMatchingDelivery(ctx context.Context, tx bun.Tx, runID uuid
 		Requested    int64      `bun:"requested_generation"`
 		Reconciled   int64      `bun:"reconciled_generation"`
 		CurrentRunID *uuid.UUID `bun:"current_run_id"`
-		Mode         string     `bun:"mode"`
 	}
 	if err := tx.NewRaw(`SELECT target.group_id,target.reconciliation_generation,
-			generation.requested_generation,generation.reconciled_generation,generation.current_run_id,
-			COALESCE(authority.mode,'automatic') AS mode
+			generation.requested_generation,generation.reconciled_generation,generation.current_run_id
 		FROM matching_run_target target
-		JOIN incoming_group groups ON groups.id=target.group_id
+		JOIN incoming_group g ON g.id=target.group_id
 		JOIN incoming_matching_generation generation ON generation.group_id=target.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=target.group_id
-		WHERE target.run_id=? AND NOT groups.manual`, runID).Scan(ctx, &target); err != nil {
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=target.group_id
+		WHERE target.run_id=? AND `+automaticMatchingRequestSQL, runID).Scan(ctx, &target); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		return fmt.Errorf("settle obsolete matching delivery: read current target: %w", err)
-	}
-	if target.Mode != "automatic" {
-		return nil
 	}
 	activity, err := ReadIncomingMembershipActivity(ctx, tx, target.GroupID)
 	if err != nil {
@@ -690,7 +685,7 @@ func requestMatchingRunRefresh(ctx context.Context, tx bun.Tx, parentRunID, grou
 	var automatic bool
 	if err := tx.NewRaw(`SELECT EXISTS(SELECT 1 FROM incoming_group g
 		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
-		WHERE g.id=? AND COALESCE(a.mode,'automatic')='automatic')`, groupID).Scan(ctx, &automatic); err != nil {
+		WHERE g.id=? AND `+automaticMatchingRequestSQL+`)`, groupID).Scan(ctx, &automatic); err != nil {
 		return err
 	}
 	if !automatic {

@@ -42,12 +42,12 @@ func recordScanPipelineGroupingTargets(ctx context.Context, tx bun.IDB, previous
 	) INSERT INTO scan_pipeline_match_request
 		SELECT scoped.scan_operation_id,scoped.scan_attempt,scoped.group_id,
 			COALESCE(generation.requested_generation,0),
-			COALESCE(groups.manual,false) OR COALESCE(authority.mode,'automatic') <> 'automatic'
-		FROM scoped LEFT JOIN incoming_group groups ON groups.id=scoped.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+			NOT `+automaticMatchingRequestSQL+`
+		FROM scoped LEFT JOIN incoming_group g ON g.id=scoped.group_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 		LEFT JOIN incoming_matching_generation generation ON generation.group_id=scoped.group_id
 		WHERE generation.requested_generation > generation.reconciled_generation
-			OR groups.manual OR COALESCE(authority.mode,'automatic') <> 'automatic'
+			OR NOT `+automaticMatchingRequestSQL+`
 		ON CONFLICT DO NOTHING`, string(old)).Exec(ctx); err != nil {
 		return fmt.Errorf("attribute scoped matching requests to scan pipeline: %w", err)
 	}
@@ -141,19 +141,19 @@ func deleteTrackedMatchingLocalRechecks(ctx context.Context, tx bun.IDB, query s
 // requested/reconciled generations, so a later explicit decision still works.
 func (repository *SourceInventoryRepository) ObserveScanPipelineMatchingBlock(ctx context.Context, groupID uuid.UUID, generation int64) error {
 	if _, err := repository.db.NewRaw(`INSERT INTO scan_pipeline_match_admission(group_id,generation,acknowledged_at,manual)
-		SELECT groups.id, req.requested_generation, clock_timestamp(), true
-		FROM incoming_group groups JOIN incoming_matching_generation req ON req.group_id=groups.id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-		WHERE groups.id=? AND req.requested_generation=? AND req.reconciled_generation<?
+		SELECT g.id, req.requested_generation, clock_timestamp(), true
+		FROM incoming_group g JOIN incoming_matching_generation req ON req.group_id=g.id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE g.id=? AND req.requested_generation=? AND req.reconciled_generation<?
 		  AND NOT (SELECT needs_refresh FROM incoming_grouping_state WHERE singleton)
-		  AND (groups.manual OR COALESCE(authority.mode,'automatic') <> 'automatic' OR (
-			EXISTS (SELECT 1 FROM incoming_group_member WHERE group_id=groups.id AND NOT ready)
+		  AND (NOT `+automaticMatchingRequestSQL+` OR (
+			EXISTS (SELECT 1 FROM incoming_group_member WHERE group_id=g.id AND NOT ready)
 			AND NOT EXISTS (
 				SELECT 1 FROM incoming_group_member_location member
 				JOIN source_analysis_work work ON work.source_root_id=member.source_root_id
 				  AND regexp_replace(work.relative_path,'[^/]+$','')=regexp_replace(member.relative_path,'[^/]+$','')
 				JOIN source_analysis_step step ON step.work_id=work.id
-				WHERE member.group_id=groups.id AND work.current_location_id IS NOT NULL
+				WHERE member.group_id=g.id AND work.current_location_id IS NOT NULL
 				  AND step.state IN ('pending','queued','running')
 			)
 		  ))

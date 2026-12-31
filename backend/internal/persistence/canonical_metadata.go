@@ -1,6 +1,7 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 // latest observation wins after cover observations are prioritized, with the
 // winning capture UUID as a stable tie-breaker. Winning capture facts move as
 // one unit; metadata from separate observations is never mixed.
-func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byte, candidate SourceMetadataResult) (*SourceMetadataResult, error) {
+func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byte, candidate SourceMetadataResult, shared *incomingSharedAnalysisResults) (*SourceMetadataResult, error) {
 	if len(digest) != 32 || candidate.ID == uuid.Nil {
 		return nil, fmt.Errorf("upsert canonical source metadata: valid digest and candidate identity are required")
 	}
@@ -44,6 +45,7 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 				return nil, fmt.Errorf("upsert canonical source metadata: promote candidate: %w", err)
 			}
 			candidate.SourceSHA256 = append([]byte(nil), digest...)
+			shared.metadata = &candidate.ID
 			return &candidate, nil
 		}
 		candidate.SourceSHA256 = append([]byte(nil), digest...)
@@ -87,9 +89,13 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 				return nil, fmt.Errorf("upsert canonical source metadata: carry losing tag correction: %w", err)
 			}
 		}
-		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET success_metadata_result_id=? WHERE success_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
+		var moved []uuid.UUID
+		if err := artistSearchWriteReturning(tx, artistSearchWorkChildMutation,
+			`UPDATE source_analysis_step SET success_metadata_result_id=? WHERE success_metadata_result_id=?`,
+			"", "new_key", canonical.ID, candidate.ID).Scan(ctx, &moved); err != nil {
 			return nil, fmt.Errorf("upsert canonical source metadata: move selected references: %w", err)
 		}
+		shared.movedWorkIDs = append(shared.movedWorkIDs, moved...)
 		if _, err := trackSourceWrite(tx, `UPDATE track_source SET source_metadata_result_id=? WHERE source_metadata_result_id=?`, canonical.ID, candidate.ID).Exec(ctx); err != nil {
 			return nil, fmt.Errorf("upsert canonical source metadata: move track source references: %w", err)
 		}
@@ -97,10 +103,16 @@ func upsertCanonicalMetadataResult(ctx context.Context, tx bun.IDB, digest []byt
 			return nil, fmt.Errorf("upsert canonical source metadata: remove losing candidate: %w", err)
 		}
 	}
+	previousEncoding := canonical.TagEncoding
 	canonicalID := canonical.ID
 	canonical = new(SourceMetadataResult)
 	if err := tx.NewRaw(`SELECT * FROM media_metadata_result WHERE id=?`, canonicalID).Scan(ctx, canonical); err != nil {
 		return nil, fmt.Errorf("upsert canonical source metadata: read canonical row: %w", err)
+	}
+	// Even a losing observation can change the selected text for every
+	// consumer. Merely moving a reference affects only the moved works.
+	if candidateWins || !bytes.Equal(previousEncoding, canonical.TagEncoding) {
+		shared.metadata = &canonical.ID
 	}
 	return canonical, nil
 }

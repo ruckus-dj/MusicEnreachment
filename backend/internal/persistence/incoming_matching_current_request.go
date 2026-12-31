@@ -142,10 +142,10 @@ func RequestIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, 
 
 func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB) error {
 	result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `INSERT INTO incoming_matching_generation (group_id, requested_generation)
-		SELECT groups.id, 1 FROM incoming_group groups
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-		WHERE groups.manual=false AND COALESCE(authority.mode, 'automatic')='automatic'
-		ORDER BY groups.id
+		SELECT g.id, 1 FROM incoming_group g
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE `+automaticMatchingRequestSQL+`
+		ORDER BY g.id
 		ON CONFLICT (group_id) DO UPDATE
 		SET requested_generation=incoming_matching_generation.requested_generation+1, updated_at=now()`).Exec(ctx)
 	if err != nil {

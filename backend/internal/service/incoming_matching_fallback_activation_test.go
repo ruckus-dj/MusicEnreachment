@@ -60,7 +60,19 @@ func (admission *fallbackActivationAdmission) AdmitAutomaticFallbackMatchingRun(
 func TestCurrentReconcileActivatesArtistlessFallbackAtObservedGeneration(t *testing.T) {
 	groupID, memberID := uuid.New(), domain.MediaVariantID{2}
 	snapshot := fallbackActivationSnapshot(groupID, memberID, `{"ALBUM":["Album"],"TITLE":["Track"]}`)
-	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{GroupID: groupID, RequestedGeneration: 12}}}
+	snapshot.Groups[0].Group.Manual = true
+	snapshot.Groups[0].Authority.Revision = 2
+	blockedID := uuid.New()
+	blocked := fallbackActivationSnapshot(blockedID, domain.MediaVariantID{3}, `{"ALBUM":["Other"]}`).Groups[0]
+	blocked.Group.Manual = true
+	snapshot.Groups = append(snapshot.Groups, blocked)
+	requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{
+		{GroupID: groupID, RequestedGeneration: 12},
+		{GroupID: groupID, RequestedGeneration: 12, LocalOnly: true},
+		{GroupID: groupID, RequestedGeneration: 12, ScheduledCatalog: "musicbrainz"},
+		{GroupID: blockedID, RequestedGeneration: 3},
+		{GroupID: blockedID, RequestedGeneration: 3, LocalOnly: true},
+	}}
 	provider := &fallbackActivationProvider{plan: fallbackActivationSource()}
 	admission := &fallbackActivationAdmission{}
 	reconciler := NewIncomingMatchingReconciliation(&reconcileRefreshStub{}, reconcileSnapshotStub{snapshot}, provider, admission, reconcileRiverStub{}, requests)

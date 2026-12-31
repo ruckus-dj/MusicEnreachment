@@ -135,10 +135,15 @@ func TestPlanIncomingMatchingReconcileSkipsManualAuthorityAndUnreadyGroups(t *te
 		}
 		return result
 	}
+	corrected := group(uuid.New(), "automatic", true)
+	corrected.Group.Manual = true
+	returned := group(chosenID, "automatic", true)
+	returned.Group.Manual = true
+	returned.Authority.Revision = 2
 	incomplete := group(uuid.New(), "automatic", true)
 	incomplete.MemberCaptures[domain.MediaMember(memberID)][0].Fingerprint = nil
 	plan, err := PlanIncomingMatchingReconcile(persistence.IncomingMatchingReconcileSnapshot{Groups: []persistence.IncomingMatchingReconcileGroup{
-		incomplete, group(manualID, "manual", true), group(unreadyID, "automatic", false), group(chosenID, "automatic", true),
+		incomplete, group(manualID, "manual", true), group(unreadyID, "automatic", false), corrected, returned,
 	}})
 	if err != nil {
 		t.Fatal(err)

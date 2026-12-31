@@ -65,6 +65,7 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 		}
 		return op
 	}
+	localCandidates = append(localCandidates, enumerationCandidate("rotated/saved.flac", 42, mtime))
 	scan(root, localCandidates)
 	scan(foreignRoot, foreignCandidates)
 	groups := make([]persistence.IncomingGroupingGroup, 0, len(fixtures))
@@ -86,6 +87,16 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 			Locations: []persistence.IncomingGroupingMemberLocation{member},
 		})
 	}
+	// A second saved witness can disappear while the primary remains
+	// eligible for credential rotation.
+	copyLocation := groups[0].Locations[0]
+	copyLocation.RelativePath = "rotated/saved.flac"
+	if err := db.NewRaw(`SELECT current_location_id,id FROM source_analysis_work
+		WHERE source_root_id=? AND relative_path=?`, root.ID, copyLocation.RelativePath).
+		Scan(ctx, &copyLocation.LocationID, &copyLocation.WorkID); err != nil {
+		t.Fatal(err)
+	}
+	groups[0].Locations = append(groups[0].Locations, copyLocation)
 	if err := grouping.Refresh(ctx, func([]persistence.IncomingGroupingCapture, []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
 		return groups, nil
 	}); err != nil {
@@ -182,7 +193,10 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 	exec(`UPDATE provider_source SET configuration_identity='third' WHERE id=?`, sourceID)
 	exec(`UPDATE app_setting SET setting_value='third' WHERE setting_name='musicbrainz_config_identity'`)
 	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, fixtures[2].id)
-	changed := scan(root, append(localCandidates,
+	exec(`UPDATE incoming_group SET manual=true WHERE id=?`, fixtures[1].id)
+	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'automatic',2)`, fixtures[1].id)
+	exec(`UPDATE matching_run_target SET authority_revision=2 WHERE group_id=?`, fixtures[1].id)
+	changed := scan(root, append(localCandidates[:len(localCandidates)-1],
 		enumerationCandidate("rotated/b.flac", 42, mtime),
 		enumerationCandidate("rotated/c.flac", 42, mtime),
 		enumerationCandidate("manual/b.flac", 42, mtime),

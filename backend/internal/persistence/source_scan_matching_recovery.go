@@ -48,7 +48,7 @@ func requestScanMatching(ctx context.Context, tx bun.Tx, scan *Operation, rootID
 	eligible := candidates[:0]
 	for _, candidate := range candidates {
 		if changed[candidate.GroupID] {
-			// The folder request already covers rotation, even for a shared group.
+			// The inventory request already covers rotation, even for a shared group.
 			continue
 		}
 		fence, err := readIncomingActiveGroupFence(ctx, tx, candidate.GroupID, false)

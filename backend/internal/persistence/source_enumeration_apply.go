@@ -113,6 +113,9 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		rootChanged := root.InventoryPath == nil || root.Stale() || root.Status != SourceRootStatusAvailable
 		inventoryChanged := rootChanged || len(candidates) != len(oldLocations)
 		var missingLocations []SourceLocation
+		// Folders track scan progress. Only replaced or removed saved
+		// witnesses can invalidate an existing matching target.
+		locations := make([]uuid.UUID, 0)
 		affected := make(map[string]struct{})
 		affect := func(relativePath string) {
 			// Valid inventory paths use slash separators, including on Windows.
@@ -123,6 +126,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if !seen || rootChanged || !fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
 				inventoryChanged = true
 				affect(location.RelativePath)
+				locations = append(locations, location.ID)
 			}
 			if !seen {
 				missingLocations = append(missingLocations, location)
@@ -200,6 +204,10 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			}
 			inventoryChanged = true
 			affect(candidate.RelativePath)
+			if unchanged {
+				// Analysis was detached even though the file stat survived.
+				locations = append(locations, locationID)
+			}
 			work := SourceAnalysisWork{ID: uuid.New(), LocationID: locationID, SourceRootID: root.ID,
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
 				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime),
@@ -251,7 +259,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		var groups []uuid.UUID
 		groupingPending := inventoryChanged
 		if inventoryChanged {
-			scope := folders
+			scope := locations
 			if rootChanged {
 				scope = nil
 			}

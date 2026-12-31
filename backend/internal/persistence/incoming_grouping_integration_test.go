@@ -218,7 +218,7 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 			return err
 		}
-		ids, err := invalidateIncomingInventory(ctx, tx, rootID, []string{"shared/"})
+		ids, err := invalidateIncomingInventory(ctx, tx, rootID, []uuid.UUID{duplicate.LocationID, duplicate.LocationID, foreign.LocationID})
 		if err != nil {
 			return err
 		}
@@ -249,6 +249,59 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	}
 	if got := generation(second.ID); got != secondGeneration+1 {
 		t.Errorf("removed group generation = %d, want %d", got, secondGeneration+1)
+	}
+
+	// Simulate a fresh correction and exercise the SQL gates, including
+	// a refresh which replaces the group rows but must not lose authority.
+	first.ID, first.Manual = uuid.New(), true
+	refresh(first)
+	configure := func() {
+		t.Helper()
+		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+			return requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx)
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	invalidate(changed.LocationID)
+	configure()
+	var requests int
+	if err := db.NewRaw(`SELECT count(*) FROM incoming_matching_generation WHERE group_id=? AND requested_generation>0`, first.ID).Scan(ctx, &requests); err != nil || requests != 0 {
+		t.Fatalf("composition alone requested matching: %d %v", requests, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'automatic',2)`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	configure()
+	invalidate(duplicate.LocationID)
+	refresh(first)
+	if got := generation(first.ID); got != 2 {
+		t.Fatalf("config, analysis and unchanged refresh after return: %d", got)
+	}
+	waiting := first
+	waiting.UnreadyMembers, waiting.Members = first.Members, nil
+	refresh(waiting)
+	refresh(waiting)
+	if got := generation(first.ID); got != 3 {
+		t.Fatalf("loss of readiness: %d", got)
+	}
+	refresh(first)
+	if got := generation(first.ID); got != 4 {
+		t.Fatalf("restored readiness: %d", got)
+	}
+	first.Revision = "changed"
+	refresh(first)
+	if got := generation(first.ID); got != 5 {
+		t.Fatalf("changed revision: %d", got)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE incoming_group_matching_authority SET mode='manual',revision=3 WHERE group_id=?`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	invalidate(changed.LocationID)
+	configure()
+	refresh(waiting)
+	if got := generation(first.ID); got != 5 {
+		t.Fatalf("manual authority received a request: %d", got)
 	}
 }
 

@@ -450,13 +450,13 @@ func requestIncomingTagEncodingMatching(ctx context.Context, tx bun.IDB, resultI
 	// A correction belongs to a result, not a folder. A second group can
 	// select the same canonical metadata; wake it too without regrouping.
 	var groups []uuid.UUID
-	if err := tx.NewRaw(`SELECT DISTINCT groups.id FROM source_analysis_step step
+	if err := tx.NewRaw(`SELECT DISTINCT g.id FROM source_analysis_step step
 		JOIN incoming_group_location_execution location ON location.work_id=step.work_id
-		JOIN incoming_group groups ON groups.id=location.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+		JOIN incoming_group g ON g.id=location.group_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 		WHERE step.state='succeeded' AND step.success_metadata_result_id IN (?)
-		  AND groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
-		ORDER BY groups.id`, bun.List(resultIDs)).Scan(ctx, &groups); err != nil {
+		  AND `+automaticMatchingRequestSQL+`
+		ORDER BY g.id`, bun.List(resultIDs)).Scan(ctx, &groups); err != nil {
 		return fmt.Errorf("find matching groups affected by tag encoding: %w", err)
 	}
 	return RequestIncomingMatchingReconciliationWith(ctx, tx, groups)

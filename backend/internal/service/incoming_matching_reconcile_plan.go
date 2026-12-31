@@ -19,12 +19,17 @@ type TypedFallbackQueryStage = policy.TypedFallbackQueryStage
 type IncomingMatchingFallbackTarget = mbcatalog.FallbackTarget
 type IncomingMatchingReconcileTarget = mbcatalog.ArtistTarget
 
+// Mirrors the request predicate for already queued and Local-only work.
+func automaticMatchingRequested(group persistence.IncomingMatchingReconcileGroup) bool {
+	return group.Authority.Mode == "automatic" && (!group.Group.Manual || group.Authority.Revision > 0)
+}
+
 func PlanIncomingMatchingReconcile(snapshot persistence.IncomingMatchingReconcileSnapshot) (mbcatalog.InitialPlan, error) {
 	groups := append([]persistence.IncomingMatchingReconcileGroup(nil), snapshot.Groups...)
 	sort.Slice(groups, func(i, j int) bool { return groups[i].Group.ID.String() < groups[j].Group.ID.String() })
 	plan := mbcatalog.InitialPlan{Artists: []mbcatalog.ArtistTarget{}, Fallbacks: []mbcatalog.FallbackTarget{}}
 	for _, group := range groups {
-		if group.Authority.Mode != "automatic" || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
+		if !automaticMatchingRequested(group) || group.Group.ID == uuid.Nil || group.Group.Revision == "" || len(group.Group.UnreadyMembers) > 0 {
 			continue
 		}
 		captures := flattenReconcileCaptures(group)

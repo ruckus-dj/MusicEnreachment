@@ -173,15 +173,15 @@ const scanPipelineScanMatchingWorkloadSQL = `
 	),
 	matching_workload_request_buckets AS (
 		SELECT CASE
-			WHEN groups.manual OR COALESCE(authority.mode,'automatic')<>'automatic' THEN 'blocked'
+			WHEN NOT ` + automaticMatchingRequestSQL + ` THEN 'blocked'
 			WHEN grouping.needs_refresh THEN 'waiting_dependency'
 			WHEN readiness.has_unready THEN CASE WHEN readiness.has_pending_analysis THEN 'waiting_dependency' ELSE 'blocked' END
 			ELSE 'ready' END AS bucket
 		FROM dispositions request
 		JOIN incoming_matching_generation generation ON generation.group_id=request.group_id
 			AND generation.requested_generation>=request.generation AND generation.reconciled_generation<request.generation
-		LEFT JOIN incoming_group groups ON groups.id=request.group_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=request.group_id
+		LEFT JOIN incoming_group g ON g.id=request.group_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=request.group_id
 		LEFT JOIN incoming_grouping_state grouping ON grouping.singleton
 		CROSS JOIN LATERAL (
 			SELECT EXISTS (SELECT 1 FROM incoming_group_member member WHERE member.group_id=request.group_id AND NOT member.ready) AS has_unready,

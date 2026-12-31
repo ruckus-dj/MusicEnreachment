@@ -92,17 +92,14 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 	ctx := context.Background()
 	stamp := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
 
-	for _, existingCanonical := range []bool{false, true} {
-		name := "without existing canonical"
-		if existingCanonical {
-			name = "newer candidate replaces canonical payload"
-		}
+	for i, name := range []string{"without existing canonical", "newer candidate replaces canonical payload", "older candidate only moves selections"} {
+		existingCanonical, loses := i != 0, i == 2
 		t.Run(name, func(t *testing.T) {
 			digest := make([]byte, 32)
-			digest[0] = byte(10 + boolToInt(existingCanonical))
+			digest[0] = byte(10 + i)
 			canonicalVariantID := insertFingerprintDigestVariant(t, ctx, db, digest)
+			current := fingerprintCandidate(uuid.New(), stamp, "old payload")
 			if existingCanonical {
-				current := fingerprintCandidate(uuid.New(), stamp, "old payload")
 				if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 					_, err := upsertCanonicalFingerprintResult(ctx, tx, digest, current)
 					return err
@@ -113,6 +110,9 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 
 			candidateID := uuid.New()
 			candidate := fingerprintCandidate(candidateID, stamp.Add(time.Hour), "new payload")
+			if loses {
+				candidate.CalculatedAt = stamp.Add(-time.Hour)
+			}
 			if _, err := db.NewInsert().Model(&candidate).Exec(ctx); err != nil {
 				t.Fatalf("insert digestless fingerprint candidate: %v", err)
 			}
@@ -157,6 +157,9 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 				if err := promoteSourceResults(ctx, tx, locked, canonical, &shared); err != nil {
 					return err
 				}
+				if loses && (shared.fingerprint != nil || len(shared.movedWorkIDs) != 2) {
+					t.Fatalf("losing promotion must invalidate only the two moved selections: %+v", shared)
+				}
 				var locationID uuid.UUID
 				if err := tx.NewRaw(`SELECT location_id FROM source_analysis_work WHERE id=?`, workID).Scan(ctx, &locationID); err != nil {
 					return err
@@ -172,7 +175,11 @@ func TestPromoteDigestlessFingerprintAfterSHA(t *testing.T) {
 				FROM media_fingerprint_result result WHERE result.source_sha256=?`, digest).Scan(ctx, &selectedID, &winnerID, &fingerprint); err != nil {
 				t.Fatalf("read promoted canonical fingerprint: %v", err)
 			}
-			if winnerID != candidateID || fingerprint != "new payload" {
+			if loses {
+				if winnerID != current.ID || fingerprint != current.Fingerprint {
+					t.Fatalf("losing promotion replaced canonical winner: %s %q", winnerID, fingerprint)
+				}
+			} else if winnerID != candidateID || fingerprint != "new payload" {
 				t.Fatalf("promoted winner = %s / %q; want provenance %s / new payload", winnerID, fingerprint, candidateID)
 			}
 			if existingCanonical && selectedID == candidateID {
@@ -250,11 +257,4 @@ func insertFingerprintPromotionWork(t *testing.T, ctx context.Context, db *bun.D
 		t.Fatalf("insert fingerprint promotion selection: %v", err)
 	}
 	return workID
-}
-
-func boolToInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
 }

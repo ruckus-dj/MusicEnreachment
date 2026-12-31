@@ -12,7 +12,7 @@ import (
 // scanPipelineRetainedMemberWitnessSQL identifies automatic groups with a
 // current, unlinked member in the scanned inventory. The parameters are the
 // root ID and the just-applied scan generation.
-const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group_id
+const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT g.id AS group_id
 	FROM incoming_group_location_execution member
 	JOIN source_location location ON location.id=member.location_id
 		AND location.source_root_id=member.source_root_id
@@ -27,9 +27,9 @@ const scanPipelineRetainedMemberWitnessSQL = `SELECT DISTINCT groups.id AS group
 		AND work.source_root_id=root.id AND work.configured_path=root.configured_path AND work.inventory_path=root.inventory_path
 		AND work.relative_path=location.relative_path AND work.size_bytes=location.size_bytes AND work.mtime=location.mtime
 	LEFT JOIN source_analysis_step sha ON sha.work_id=work.id AND sha.step='sha256' AND sha.state='succeeded'
-	JOIN incoming_group groups ON groups.id=member.group_id
-	LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
-	WHERE groups.manual=false AND COALESCE(authority.mode,'automatic')='automatic'
+	JOIN incoming_group g ON g.id=member.group_id
+	LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+	WHERE ` + automaticMatchingRequestSQL + `
 		AND member.work_id=COALESCE(work.id,location.id)
 		AND member.variant_id=COALESCE(sha.success_sha_variant_id,uuid_send(work.id),uuid_send(location.id))
 		AND NOT EXISTS (SELECT 1 FROM incoming_group_member_media witness

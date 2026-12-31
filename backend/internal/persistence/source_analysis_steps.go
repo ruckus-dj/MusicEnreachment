@@ -544,7 +544,8 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		}
 		result.SourceSHA256 = locked.Digest
 		previousID := locked.Step.SuccessMetadataResultID
-		selected, err = upsertCanonicalMetadataResult(ctx, tx, locked.Digest, *result)
+		var shared incomingSharedAnalysisResults
+		selected, err = upsertCanonicalMetadataResult(ctx, tx, locked.Digest, *result, &shared)
 		if err != nil {
 			return fmt.Errorf("apply source metadata: upsert canonical result: %w", err)
 		}
@@ -560,10 +561,6 @@ func (repository *SourceInventoryRepository) ApplySourceMetadata(ctx context.Con
 		}
 		if err := ensureReadySourceWorkVariant(ctx, tx, locked.Work, locked.Location); err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
-		}
-		var shared incomingSharedAnalysisResults
-		if selected.WinningResultID == result.ID {
-			shared.metadata = &selected.ID
 		}
 		if err := invalidateIncomingGroupingForAnalysis(ctx, tx, []uuid.UUID{locked.Location.ID}, shared); err != nil {
 			return fmt.Errorf("apply source metadata: %w", err)
@@ -938,13 +935,15 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if err != nil {
 			return err
 		}
-		if current.ID != result.ID || current.WinningResultID == result.WinningResultID {
+		if len(result.SourceSHA256) == 0 && current.WinningResultID == result.WinningResultID {
 			shared.fingerprint = &current.ID
 		}
 		if current.ID != result.ID {
 			// A digestless result can be shared by other work selections. Move
 			// every reference before attempting to remove the old unknown row.
-			if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation, `UPDATE source_analysis_step SET success_fingerprint_result_id=? WHERE success_fingerprint_result_id=?`, current.ID, result.ID).Exec(ctx); err != nil {
+			if err := artistSearchWriteReturning(tx, artistSearchWorkChildMutation,
+				`UPDATE source_analysis_step SET success_fingerprint_result_id=? WHERE success_fingerprint_result_id=?`,
+				"", "new_key", current.ID, result.ID).Scan(ctx, &shared.movedWorkIDs); err != nil {
 				return err
 			}
 			if err := deleteUnreferencedSourceFingerprintResult(ctx, tx, result.ID); err != nil {
@@ -964,12 +963,9 @@ func promoteSourceResults(ctx context.Context, tx bun.Tx, locked *lockedSourceSt
 		if len(result.SourceSHA256) != 0 && string(result.SourceSHA256) != string(canonical.ID[:]) {
 			return fmt.Errorf("selected metadata result belongs to a different SHA identity")
 		}
-		current, err := upsertCanonicalMetadataResult(ctx, tx, canonical.ID[:], *result)
+		_, err := upsertCanonicalMetadataResult(ctx, tx, canonical.ID[:], *result, shared)
 		if err != nil {
 			return fmt.Errorf("promote selected metadata result: %w", err)
-		}
-		if current.WinningResultID == result.WinningResultID {
-			shared.metadata = &current.ID
 		}
 	}
 	return nil

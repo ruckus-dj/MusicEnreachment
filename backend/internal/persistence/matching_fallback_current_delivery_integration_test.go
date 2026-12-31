@@ -243,7 +243,7 @@ func (provider currentFallbackProviderFixture) PrepareOperation(_ context.Contex
 }
 
 func TestCurrentFallbackDispatchWaitsForDirectRecordingsAndAllSearches(t *testing.T) {
-	for _, scenario := range []string{"complete", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
+	for _, scenario := range []string{"complete", "post-score sibling", "post-score recovery", "post-score threshold", "post-score restored", "post-score manual",
 		"two cache settlements before run CAS", "last recording", "incomplete search", "manual decision",
 		"new generation", "startup superseded", "unrelated late recording", "late recording after failure"} {
 		t.Run(scenario, func(t *testing.T) { runCurrentFallbackRecording(t, scenario) })
@@ -705,7 +705,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			wake()
 		}
 		countScorers(1)
-		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client, analysis: scenario == "post-score recovery"}
+		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client, analysis: scenario == "post-score recovery", sibling: scenario == "post-score sibling"}
 		acquisition = service.NewMatchingAcquisitionService(observer, observer, client)
 		scorer = jobs.NewCurrentFallbackCalculationWorker(acquisition, observer, operations)
 		observer.run(scenario, wake, score)
@@ -931,6 +931,7 @@ type fallbackScoreObserver struct {
 	fixture            fallbackSQLRun
 	client             persistence.RiverInserter
 	analysis           bool
+	sibling            bool
 	key                string
 	job                int64
 	start              persistence.CurrentFallbackCalculationStart
@@ -1010,11 +1011,15 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 	}
 	root := &roots[0]
 	if !o.analysis {
+		path := "other/b.flac"
+		if o.sibling {
+			path = "album/b.flac"
+		}
 		scan := newSourceScanOperation(t, f.ctx, f.db, root, "running")
 		a := readLocation(t, f.ctx, f.db, root.ID, "album/track-1.flac")
 		files := []persistence.SourceScanCandidateInput{
 			enumerationCandidate(a.RelativePath, a.SizeBytes, a.Mtime),
-			enumerationCandidate("other/b.flac", 2048, probeMtime()),
+			enumerationCandidate(path, 2048, probeMtime()),
 		}
 		if err := inventory.AppendSourceScanCandidatesForDelivery(f.ctx, scan.ID, scan.Attempt, *scan.RiverJobID, files); err != nil {
 			t.Fatal(err)
@@ -1028,9 +1033,9 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 		var pending bool
 		if err := f.db.NewRaw(`SELECT s.needs_refresh AND EXISTS (
 			SELECT FROM source_analysis_work w JOIN source_analysis_step step ON step.work_id=w.id
-			WHERE w.origin_scan_operation_id=? AND w.relative_path='other/b.flac' AND step.state='pending')
+			WHERE w.origin_scan_operation_id=? AND w.relative_path=? AND step.state='pending')
 			AND EXISTS (SELECT FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending')
-			FROM incoming_grouping_state s WHERE s.singleton`, scan.ID).Scan(f.ctx, &pending); err != nil || !pending {
+			FROM incoming_grouping_state s WHERE s.singleton`, scan.ID, path).Scan(f.ctx, &pending); err != nil || !pending {
 			t.Fatalf("lost scan invalidation, wake or B analysis: %v", err)
 		}
 		return

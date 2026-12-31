@@ -247,8 +247,10 @@ func (repository *SourceInventoryRepository) UpdateSourceRoot(ctx context.Contex
 		if err := notifySourceRootLibraryChanges(ctx, tx, current.ID); err != nil {
 			return err
 		}
-		if err := InvalidateIncomingGroupingForRoot(ctx, tx, current.ID); err != nil {
-			return fmt.Errorf("update source root: %w", err)
+		if configuredPathChanged {
+			if err := InvalidateIncomingGroupingForRoot(ctx, tx, current.ID); err != nil {
+				return fmt.Errorf("update source root: %w", err)
+			}
 		}
 		return nil
 	})

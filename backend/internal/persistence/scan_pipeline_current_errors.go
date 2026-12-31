@@ -243,17 +243,17 @@ const scanPipelineCurrentManualSQL = `
 	matching_manual_groups AS (
 		SELECT DISTINCT origin.scan_operation_id,origin.scan_attempt,origin.group_id
 		FROM matching_manual_origins origin
-		JOIN incoming_group groups ON groups.id=origin.group_id
-		LEFT JOIN incoming_matching_generation generation ON generation.group_id=groups.id
-		LEFT JOIN incoming_match_evaluation review ON review.group_id=groups.id AND review.target_run_id=origin.run_id
-		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
+		JOIN incoming_group g ON g.id=origin.group_id
+		LEFT JOIN incoming_matching_generation generation ON generation.group_id=g.id
+		LEFT JOIN incoming_match_evaluation review ON review.group_id=g.id AND review.target_run_id=origin.run_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 		WHERE (
 			(origin.run_id IS NULL AND origin.generation=COALESCE(generation.requested_generation,0)
-				AND (NOT origin.manual_authority OR groups.manual OR authority.mode='manual')) OR
-			(review.target_run_id IS NOT NULL AND review.group_revision=groups.revision AND NOT review.canonical_review_stale
-				AND review.matching_authority_revision=COALESCE(authority.revision,0))
+				AND (NOT origin.manual_authority OR NOT ` + automaticMatchingRequestSQL + `)) OR
+			(review.target_run_id IS NOT NULL AND review.group_revision=g.revision AND NOT review.canonical_review_stale
+				AND review.matching_authority_revision=COALESCE(a.revision,0))
 		) AND EXISTS (
-			SELECT 1 FROM incoming_group_member member WHERE member.group_id=groups.id AND NOT EXISTS (
+			SELECT 1 FROM incoming_group_member member WHERE member.group_id=g.id AND NOT EXISTS (
 				SELECT 1 FROM incoming_group_member_media witness
 				JOIN track_source link ON link.media_variant_id=witness.media_variant_id
 				WHERE witness.group_id=member.group_id AND witness.variant_id=member.variant_id))

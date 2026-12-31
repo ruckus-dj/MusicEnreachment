@@ -15,6 +15,13 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// automaticMatchingRequestSQL is for producing and tracking requests only.
+// g.manual describes composition. A corrected group needs an explicit return
+// to automatic matching, recorded by a positive revision on authority a.
+// Admission and Apply independently validate the live target and permissions.
+const automaticMatchingRequestSQL = `(COALESCE(a.mode,'automatic')='automatic'
+	AND (NOT COALESCE(g.manual,false) OR COALESCE(a.revision,0)>0))`
+
 type IncomingGroupMatchingAuthority struct {
 	GroupID  uuid.UUID `json:"group_id"`
 	Mode     string    `json:"mode"`

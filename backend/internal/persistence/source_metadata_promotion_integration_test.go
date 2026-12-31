@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
@@ -227,6 +228,22 @@ func TestCanonicalMetadataAfterSHAWithPostgreSQL(t *testing.T) {
 		}
 		return generation
 	}
+	// Model the persisted composition after a split and the authority
+	// left by an unlinked manual match. Use the actual return and ACK.
+	if _, err := db.ExecContext(ctx, `UPDATE incoming_group SET manual=true WHERE id=?`, group.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, group.ID); err != nil {
+		t.Fatal(err)
+	}
+	previous := requestGeneration()
+	returned, err := persistence.NewIncomingMatchCandidateRepository(db).ReturnIncomingGroupMatchingToAutomatic(ctx, group.ID, group.Revision, 1, uuid.New())
+	if err != nil || returned.RequestedGeneration != previous+1 || returned.AuthorityRevision != 2 {
+		t.Fatalf("return corrected group: %+v %v", returned, err)
+	}
+	if err := repository.AcknowledgeCurrentRequest(ctx, group.ID, returned.RequestedGeneration); err != nil {
+		t.Fatal(err)
+	}
 	before := requestGeneration()
 	other := createInventoryRoot(t, ctx, repository, "/srv/unrelated-encoding-source")
 	holder, err := db.BeginTx(ctx, nil)
@@ -336,12 +353,41 @@ func assertLosingDigestlessMetadataCarriesUserRevision(t *testing.T, db *bun.DB)
 		t.Fatalf("insert winning canonical metadata: %v", err)
 	}
 
+	// The canonical consumer is on another root. Only the carried user
+	// revision changes for it, not the winning capture or its location.
+	peer := createInventoryRoot(t, ctx, repository, t.TempDir())
+	file := insertAnalysisLocation(t, ctx, db, peer.ID, "peer.flac", 4096, probeMtime())
+	establishInventory(t, ctx, db, peer)
+	other := normalizedWork(t, ctx, repository, peer, file,
+		persistence.SourceAnalysisStepInput{Step: persistence.SourceStepMetadata, State: "pending"})
+	if _, err := db.ExecContext(ctx, `UPDATE source_analysis_step SET state='succeeded',success_metadata_result_id=?,
+		success_reuse_origin='executed',last_operation_id=? WHERE work_id=? AND step='metadata'`, canonicalID, canonical.AppliedOperationID, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	member := domain.MediaMember(domain.MediaVariantID(digest))
+	groupID := uuid.New()
+	if err := persistence.NewIncomingGroupingRepository(db).Refresh(ctx, func(_ []persistence.IncomingGroupingCapture, groups []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+		return append(groups, persistence.IncomingGroupingGroup{
+			ID: groupID, Revision: "consumer", Members: []domain.IncomingMemberID{member},
+			Locations: []persistence.IncomingGroupingMemberLocation{{
+				VariantID: member, RootID: peer.ID, LocationID: file.ID, WorkID: other.ID,
+				ConfiguredPath: other.ConfiguredPath, InventoryPath: other.InventoryPath,
+				RelativePath: file.RelativePath, Mtime: file.Mtime, SizeBytes: file.SizeBytes,
+			}},
+		}), nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	shaAttempt := fixture.claim(persistence.SourceStepSHA256)
 	if _, err := repository.ApplySourceSHA256(ctx, persistence.SourceSHA256Apply{
 		WorkID: work.ID, OperationID: fixture.operation.ID, OperationAttempt: fixture.operation.Attempt,
 		JobID: *fixture.operation.RiverJobID, StepAttempt: shaAttempt, SHA256: digest, CalculatedAt: stamp, Algorithm: "SHA-256",
 	}); err != nil {
 		t.Fatalf("apply SHA-256 for losing digestless metadata: %v", err)
+	}
+	var requested int64
+	if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, groupID).Scan(ctx, &requested); err != nil || requested != 2 {
+		t.Fatalf("carried correction did not reach other root: %d %v", requested, err)
 	}
 	var promoted persistence.SourceMetadataResult
 	if err := db.NewRaw(`SELECT * FROM media_metadata_result WHERE id=?`, canonicalID).Scan(ctx, &promoted); err != nil {

@@ -526,7 +526,14 @@ func TestScanPipelineAttributesCrossRootGroupAfterRemovingLocalMember(t *testing
 		return op
 	}
 	scan(enumerationCandidate("album/a.flac", 42, mtime))
-	groupID, unrelatedID, local, foreign, unrelated := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	// Bind the removed witness to the actual inventory. The folder alone
+	// must not select another saved group when a sibling disappears.
+	location := readLocation(t, ctx, db, root.ID, "album/a.flac")
+	var local uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=?`, location.ID).Scan(ctx, &local); err != nil {
+		t.Fatal(err)
+	}
+	groupID, unrelatedID, foreign, unrelated := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	member := func(id uuid.UUID, root *persistence.SourceRoot, path string) persistence.IncomingGroupingMemberLocation {
 		return persistence.IncomingGroupingMemberLocation{
 			VariantID: domain.ProvisionalMember(id), RootID: root.ID, WorkID: uuid.New(), LocationID: uuid.New(), ConfiguredPath: root.ConfiguredPath,
@@ -537,6 +544,7 @@ func TestScanPipelineAttributesCrossRootGroupAfterRemovingLocalMember(t *testing
 		ID: groupID, Revision: "with-local-member", Members: []domain.IncomingMemberID{domain.ProvisionalMember(local), domain.ProvisionalMember(foreign)},
 		Locations: []persistence.IncomingGroupingMemberLocation{member(local, root, "album/a.flac"), member(foreign, foreignRoot, "b.flac")},
 	}
+	crossRoot.Locations[0].LocationID, crossRoot.Locations[0].WorkID = location.ID, local
 	other := persistence.IncomingGroupingGroup{
 		ID: unrelatedID, Revision: "unchanged", Members: []domain.IncomingMemberID{domain.ProvisionalMember(unrelated)},
 		Locations: []persistence.IncomingGroupingMemberLocation{member(unrelated, foreignRoot, "other/c.flac")},
