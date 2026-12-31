@@ -177,20 +177,47 @@ func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
 	return &IncomingGroupingRepository{db: db, observationTimeout: context.WithTimeout}
 }
 
-// InvalidateIncomingGrouping marks the materialized grouping stale and advances
-// its epoch. The caller holds source mutation compatibility (or the exclusive
-// fence) and uses the same transaction as the inventory/analysis mutation.
-// Lock order is canonical source row(s), then this grouping state row.
-// It intentionally does not request analysis.
-func InvalidateIncomingGrouping(ctx context.Context, tx bun.IDB) error {
+// Inventory changes invalidate the whole partition, but only saved witnesses
+// in the affected direct folders lose their matching fence. Read the saved
+// locations, not the live inventory: deleted paths and every physical copy
+// of a shared member must still participate. A nil scope means the whole root.
+// The caller holds source mutation compatibility before the grouping lock.
+func invalidateIncomingInventory(ctx context.Context, tx bun.IDB, rootID uuid.UUID, folders []string) ([]uuid.UUID, error) {
 	if err := markIncomingGroupingStale(ctx, tx); err != nil {
+		return nil, err
+	}
+	query := tx.NewSelect().TableExpr("incoming_group_member_location AS member").
+		ColumnExpr("DISTINCT member.group_id").
+		Join("JOIN incoming_group g ON g.id=member.group_id").
+		Join("LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id").
+		Where("member.source_root_id=?", rootID).
+		Where("NOT g.manual AND COALESCE(a.mode,'automatic')='automatic'")
+	if folders != nil {
+		query = query.Where("regexp_replace(member.relative_path,'[^/]+$','') IN (?)", bun.List(folders))
+	}
+	var ids []uuid.UUID
+	if err := query.OrderExpr("member.group_id").Scan(ctx, &ids); err != nil {
+		return nil, fmt.Errorf("find incoming groups affected by inventory: %w", err)
+	}
+	return ids, nil
+}
+
+// InvalidateIncomingGroupingForRoot fences the saved groups of a changed
+// or deleted source root and wakes refresh even if it had no groups.
+func InvalidateIncomingGroupingForRoot(ctx context.Context, tx bun.IDB, rootID uuid.UUID) error {
+	ids, err := invalidateIncomingInventory(ctx, tx, rootID, nil)
+	if err != nil {
 		return err
 	}
-	// Wide inventory mutations may affect the entire saved partition.
-	if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, true); err != nil {
-		return fmt.Errorf("invalidate incoming grouping: %w", err)
+	return requestInventoryMatching(ctx, tx, ids)
+}
+
+func requestInventoryMatching(ctx context.Context, tx bun.IDB, ids []uuid.UUID) error {
+	if len(ids) == 0 {
+		// New folders may have no saved groups yet.
+		return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 	}
-	return nil
+	return RequestIncomingMatchingReconciliationWith(ctx, tx, ids)
 }
 
 // Advance the input revision even if the partition was already dirty. An
@@ -206,7 +233,7 @@ func markIncomingGroupingStale(ctx context.Context, tx bun.IDB) error {
 // invalidateIncomingGroupingForLocations invalidates the partition and fences
 // saved matching targets that include the changed analysis locations. Refresh
 // compares the new partition to the saved one and requests changed/new groups.
-// As for InvalidateIncomingGrouping, the caller holds source mutation
+// As for invalidateIncomingInventory, the caller holds source mutation
 // compatibility (or the exclusive fence).
 func invalidateIncomingGroupingForLocations(ctx context.Context, tx bun.IDB, locationIDs ...uuid.UUID) error {
 	return invalidateIncomingGroupingForAnalysis(ctx, tx, locationIDs, incomingSharedAnalysisResults{})

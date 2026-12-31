@@ -112,12 +112,17 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 		}
 		rootChanged := root.InventoryPath == nil || root.Stale() || root.Status != SourceRootStatusAvailable
 		inventoryChanged := rootChanged || len(candidates) != len(oldLocations)
-		var missingLocations, affectedLocations []SourceLocation
+		var missingLocations []SourceLocation
+		affected := make(map[string]struct{})
+		affect := func(relativePath string) {
+			// Valid inventory paths use slash separators, including on Windows.
+			affected[relativePath[:strings.LastIndexByte(relativePath, '/')+1]] = struct{}{}
+		}
 		for _, location := range oldLocations {
 			candidate, seen := candidateByPath[location.RelativePath]
-			if !seen || root.Stale() || !fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
+			if !seen || rootChanged || !fileversion.Same(candidate.SizeBytes, candidate.Mtime, location.SizeBytes, location.Mtime) {
 				inventoryChanged = true
-				affectedLocations = append(affectedLocations, location)
+				affect(location.RelativePath)
 			}
 			if !seen {
 				missingLocations = append(missingLocations, location)
@@ -194,6 +199,7 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				return fmt.Errorf("apply source enumeration: read current work: %w", workErr)
 			}
 			inventoryChanged = true
+			affect(candidate.RelativePath)
 			work := SourceAnalysisWork{ID: uuid.New(), LocationID: locationID, SourceRootID: root.ID,
 				ConfiguredPath: root.ConfiguredPath, InventoryPath: root.ConfiguredPath, RelativePath: candidate.RelativePath,
 				SizeBytes: candidate.SizeBytes, Mtime: fileversion.NormalizeMTime(candidate.Mtime),
@@ -237,15 +243,21 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				return err
 			}
 		}
+		folders := make([]string, 0, len(affected))
+		for folder := range affected {
+			folders = append(folders, folder)
+		}
+		sort.Strings(folders)
+		var groups []uuid.UUID
 		groupingPending := inventoryChanged
 		if inventoryChanged {
-			if err := InvalidateIncomingGrouping(ctx, tx); err != nil {
-				return fmt.Errorf("apply source enumeration: %w", err)
+			scope := folders
+			if rootChanged {
+				scope = nil
 			}
-			for _, workID := range invalidatedWorkIDs {
-				if err := supersedeScanPipelineAnalysis(ctx, tx, workID, true); err != nil {
-					return err
-				}
+			groups, err = invalidateIncomingInventory(ctx, tx, root.ID, scope)
+			if err != nil {
+				return fmt.Errorf("apply source enumeration: %w", err)
 			}
 		} else {
 			// Share an outstanding refresh without advancing its revision. Take
@@ -253,14 +265,19 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 			if err := tx.NewRaw(`SELECT needs_refresh FROM incoming_grouping_state WHERE singleton FOR UPDATE`).Scan(ctx, &groupingPending); err != nil {
 				return fmt.Errorf("apply source enumeration: lock grouping state: %w", err)
 			}
-			if err := requestRotatedScanMatching(ctx, tx, operation, root.ID, generation); err != nil {
-				return fmt.Errorf("apply source enumeration: %w", err)
+		}
+		if err := requestScanMatching(ctx, tx, operation, root.ID, generation, groups, inventoryChanged); err != nil {
+			return fmt.Errorf("apply source enumeration: %w", err)
+		}
+		for _, workID := range invalidatedWorkIDs {
+			if err := supersedeScanPipelineAnalysis(ctx, tx, workID, true); err != nil {
+				return err
 			}
 		}
 		// Take the grouping revision lock before writing pipeline folders,
 		// matching the optimistic grouping publisher and analysis settlement.
-		for _, location := range affectedLocations {
-			if err := recordScanPipelineAffectedLocation(ctx, tx, operation, location); err != nil {
+		if len(folders) != 0 {
+			if err := recordScanPipelineAffectedFolders(ctx, tx, operation, root.ID, folders); err != nil {
 				return err
 			}
 		}

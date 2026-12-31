@@ -352,7 +352,7 @@ func (r *SettingsRepository) SetMany(ctx context.Context, values map[string]stri
 			}
 		}
 		if musicBrainzTargetChanged {
-			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, false); err != nil {
+			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx); err != nil {
 				return err
 			}
 		}
@@ -1326,7 +1326,7 @@ func (r *SettingsRepository) setSetupMusicBrainzConfig(ctx context.Context, mode
 			return fmt.Errorf("synchronize MusicBrainz provider source: %w", err)
 		}
 		if changed {
-			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, false); err != nil {
+			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx); err != nil {
 				return err
 			}
 		}

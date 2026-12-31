@@ -172,4 +172,35 @@ func TestUnchangedScanRecoversOnlyRotatedCurrentMatching(t *testing.T) {
 	if err := db.NewRaw(`SELECT requested_generation FROM incoming_matching_generation WHERE group_id=?`, fixtures[0].id).Scan(ctx, &requested); err != nil || requested != 2 {
 		t.Fatalf("second scan bumped recovered request: generation=%d err=%v", requested, err)
 	}
+
+	// Change the inventory and rotate credentials together. The first group
+	// qualifies twice, the second only via rotation. A nested folder must
+	// not increment the outstanding request of its parent.
+	if err := inventory.AcknowledgeCurrentRequest(ctx, fixtures[0].id, 2); err != nil {
+		t.Fatal(err)
+	}
+	exec(`UPDATE provider_source SET configuration_identity='third' WHERE id=?`, sourceID)
+	exec(`UPDATE app_setting SET setting_value='third' WHERE setting_name='musicbrainz_config_identity'`)
+	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, fixtures[2].id)
+	changed := scan(root, append(localCandidates,
+		enumerationCandidate("rotated/b.flac", 42, mtime),
+		enumerationCandidate("rotated/c.flac", 42, mtime),
+		enumerationCandidate("manual/b.flac", 42, mtime),
+		enumerationCandidate("newer-request/sub/b.flac", 42, mtime)))
+	if err := grouping.RefreshIfNeeded(ctx, func(_ []persistence.IncomingGroupingCapture, current []persistence.IncomingGroupingGroup) ([]persistence.IncomingGroupingGroup, error) {
+		return current, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{3, 2, 1, 2, 1} {
+		var got int64
+		var linked bool
+		if err := db.NewRaw(`SELECT requested_generation, EXISTS (
+			SELECT FROM scan_pipeline_match_request r WHERE r.scan_operation_id=? AND r.group_id=g.group_id
+				AND r.generation=g.requested_generation AND NOT r.manual)
+			FROM incoming_matching_generation g WHERE g.group_id=?`, changed.ID, fixtures[i].id).
+			Scan(ctx, &got, &linked); err != nil || got != want || i < 2 && !linked {
+			t.Fatalf("changed scan %s: generation=%d want=%d linked=%t err=%v", fixtures[i].name, got, want, linked, err)
+		}
+	}
 }

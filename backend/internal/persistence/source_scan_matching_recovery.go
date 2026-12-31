@@ -10,11 +10,11 @@ import (
 	"github.com/uptrace/bun"
 )
 
-// requestRotatedScanMatching recovers only current automatic runs made obsolete
+// requestScanMatching combines inventory changes and automatic runs made obsolete
 // by a credential rotation. The caller holds the source mutation and grouping
 // state locks. Lock all group rows before updating any generation row, and take
 // both sets in group-ID order, matching the admission lock order.
-func requestRotatedScanMatching(ctx context.Context, tx bun.Tx, scan *Operation, rootID uuid.UUID, generation int64) error {
+func requestScanMatching(ctx context.Context, tx bun.Tx, scan *Operation, rootID uuid.UUID, generation int64, affected []uuid.UUID, inventoryChanged bool) error {
 	var candidates []struct {
 		GroupID  uuid.UUID `bun:"group_id"`
 		Revision string    `bun:"captured_group_revision"`
@@ -41,8 +41,16 @@ func requestRotatedScanMatching(ctx context.Context, tx bun.Tx, scan *Operation,
 		return fmt.Errorf("find rotated scan matching candidates: %w", err)
 	}
 
+	changed := make(map[uuid.UUID]bool, len(affected))
+	for _, id := range affected {
+		changed[id] = true
+	}
 	eligible := candidates[:0]
 	for _, candidate := range candidates {
+		if changed[candidate.GroupID] {
+			// The folder request already covers rotation, even for a shared group.
+			continue
+		}
 		fence, err := readIncomingActiveGroupFence(ctx, tx, candidate.GroupID, false)
 		if err != nil {
 			return fmt.Errorf("read rotated scan matching group fence: %w", err)
@@ -52,6 +60,19 @@ func requestRotatedScanMatching(ctx context.Context, tx bun.Tx, scan *Operation,
 		}
 	}
 
+	// Even disjoint sets can interleave. Lock their union before the first
+	// generation write, retaining the conditional owner check below.
+	if len(eligible) != 0 && len(affected) != 0 {
+		ids := make([]uuid.UUID, 0, len(affected)+len(eligible))
+		ids = append(ids, affected...)
+		for _, candidate := range eligible {
+			ids = append(ids, candidate.GroupID)
+		}
+		if _, err := tx.NewRaw(`SELECT group_id FROM incoming_matching_generation
+			WHERE group_id IN (?) ORDER BY group_id FOR UPDATE`, bun.List(ids)).Exec(ctx); err != nil {
+			return fmt.Errorf("lock scan matching generations: %w", err)
+		}
+	}
 	produced := false
 	for _, candidate := range eligible {
 		var requested int64
@@ -78,6 +99,9 @@ func requestRotatedScanMatching(ctx context.Context, tx bun.Tx, scan *Operation,
 			return fmt.Errorf("attribute rotated matching request to scan pipeline: %w", err)
 		}
 		produced = true
+	}
+	if inventoryChanged {
+		return requestInventoryMatching(ctx, tx, affected)
 	}
 	if produced {
 		return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)

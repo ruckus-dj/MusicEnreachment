@@ -174,7 +174,7 @@ func (r *SettingsRepository) UpdateMusicBrainzSettingsWithIdentity(
 			}
 		}
 		if changed {
-			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx, false); err != nil {
+			if err := requestAllAutomaticIncomingMatchingReconciliationWith(ctx, tx); err != nil {
 				return err
 			}
 		}

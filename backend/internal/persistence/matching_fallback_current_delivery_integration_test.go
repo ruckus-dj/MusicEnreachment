@@ -258,7 +258,8 @@ func TestCurrentFallbackRecordingOutageAfterAck(t *testing.T) {
 
 func runCurrentFallbackRecording(t *testing.T, scenario string) {
 	t.Parallel()
-	f := seedFallbackSQLRun(t, true)
+	postScore := strings.HasPrefix(scenario, "post-score ")
+	f := seedFallbackRun(t, true, postScore)
 	ctx := f.ctx
 	var providerID uuid.UUID
 	if err := f.db.NewRaw(`SELECT provider_id FROM provider_source WHERE id=?`, f.sourceID).Scan(ctx, &providerID); err != nil {
@@ -318,7 +319,6 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 		}
 	}
 	settlementRace := scenario == "two cache settlements before run CAS"
-	postScore := strings.HasPrefix(scenario, "post-score ")
 	fullPlan := scenario == "complete" || postScore
 	if !settlementRace && !fullPlan && scenario != "startup superseded" {
 		ackFallbackGeneration(t, f)
@@ -705,7 +705,7 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 			wake()
 		}
 		countScorers(1)
-		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client}
+		observer := &fallbackScoreObserver{SetupManagerRepository: f.repository, t: t, fixture: f, client: client, analysis: scenario == "post-score recovery"}
 		acquisition = service.NewMatchingAcquisitionService(observer, observer, client)
 		scorer = jobs.NewCurrentFallbackCalculationWorker(acquisition, observer, operations)
 		observer.run(scenario, wake, score)
@@ -924,12 +924,13 @@ func runCurrentFallbackRecording(t *testing.T, scenario string) {
 }
 
 // The first worker has finished its layout when an unrelated folder commits
-// a SHA. Only the real publisher and dispatcher decide what survives that race.
+// inventory or a SHA. Only the real publisher and dispatcher decide what survives that race.
 type fallbackScoreObserver struct {
 	*persistence.SetupManagerRepository
 	t                  *testing.T
 	fixture            fallbackSQLRun
 	client             persistence.RiverInserter
+	analysis           bool
 	key                string
 	job                int64
 	start              persistence.CurrentFallbackCalculationStart
@@ -1008,6 +1009,32 @@ func (o *fallbackScoreObserver) invalidateOtherFolder() {
 		t.Fatalf("read fixture root: %v", err)
 	}
 	root := &roots[0]
+	if !o.analysis {
+		scan := newSourceScanOperation(t, f.ctx, f.db, root, "running")
+		a := readLocation(t, f.ctx, f.db, root.ID, "album/track-1.flac")
+		files := []persistence.SourceScanCandidateInput{
+			enumerationCandidate(a.RelativePath, a.SizeBytes, a.Mtime),
+			enumerationCandidate("other/b.flac", 2048, probeMtime()),
+		}
+		if err := inventory.AppendSourceScanCandidatesForDelivery(f.ctx, scan.ID, scan.Attempt, *scan.RiverJobID, files); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.ApplySourceEnumeration(f.ctx, enumerationApply(scan, root, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.FinishSourceScanDelivery(f.ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
+			t.Fatal(err)
+		}
+		var pending bool
+		if err := f.db.NewRaw(`SELECT s.needs_refresh AND EXISTS (
+			SELECT FROM source_analysis_work w JOIN source_analysis_step step ON step.work_id=w.id
+			WHERE w.origin_scan_operation_id=? AND w.relative_path='other/b.flac' AND step.state='pending')
+			AND EXISTS (SELECT FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending')
+			FROM incoming_grouping_state s WHERE s.singleton`, scan.ID).Scan(f.ctx, &pending); err != nil || !pending {
+			t.Fatalf("lost scan invalidation, wake or B analysis: %v", err)
+		}
+		return
+	}
 	location := insertAnalysisLocation(t, f.ctx, f.db, root.ID, "other/b.flac", 2048, probeMtime())
 	work := normalizedWork(t, f.ctx, inventory, root, location, persistence.SourceAnalysisStepInput{Step: persistence.SourceStepSHA256, State: "pending"})
 	op := normalizedOperation(t, root, location, work, persistence.SourceAnalysisModeBatch, nil, nil, true, false, nil)
@@ -1093,13 +1120,23 @@ func (o *fallbackScoreObserver) run(scenario string, wake func(), score func(int
 			t.Fatal("missing or dirty wake was not replaced")
 		}
 	}
-	// B has no metadata yet. Keep the synthetic revision of the ready A.
-	if err := persistence.NewIncomingGroupingRepository(f.db).RefreshIfNeeded(ctx, func(_ []persistence.IncomingGroupingCapture,
-		current []persistence.IncomingGroupingGroup,
-	) ([]persistence.IncomingGroupingGroup, error) {
-		return current, nil
-	}); err != nil {
+	// The production refresh must not open another admission for A, even
+	// though the global grouping epoch advanced and B is still pending.
+	if err := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(f.db)).RefreshIfNeeded(ctx); err != nil {
 		t.Fatal(err)
+	}
+	requests, err := persistence.NewSourceInventoryRepository(f.db).ReadPendingCurrentRequests(ctx)
+	if err != nil || len(requests) != 0 {
+		t.Fatalf("unexpected second admission after refresh: %+v, %v", requests, err)
+	}
+	var retained bool
+	if err := f.db.NewRaw(`SELECT g.requested_generation=1 AND g.reconciled_generation=1
+		AND g.current_run_id=? AND t.reconciliation_generation=1 AND a.revision=t.captured_group_revision
+		AND (SELECT count(*) FROM matching_run_target WHERE group_id=g.group_id)=1
+		FROM incoming_matching_generation g JOIN incoming_group a ON a.id=g.group_id
+		JOIN matching_run_target t ON t.group_id=g.group_id AND t.run_id=g.current_run_id
+		WHERE g.group_id=?`, f.runID, f.admission.GroupID).Scan(ctx, &retained); err != nil || !retained {
+		t.Fatalf("unrelated B displaced A or opened another generation: %v", err)
 	}
 	wake()
 	score(first) // The previous worker cannot release its successor's key.

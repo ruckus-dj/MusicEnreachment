@@ -140,7 +140,7 @@ func RequestIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, 
 	return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)
 }
 
-func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB, groupingInvalidated bool) error {
+func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB) error {
 	result, err := artistSearchWrite(tx, artistSearchGenerationMutation, `INSERT INTO incoming_matching_generation (group_id, requested_generation)
 		SELECT groups.id, 1 FROM incoming_group groups
 		LEFT JOIN incoming_group_matching_authority authority ON authority.group_id=groups.id
@@ -155,8 +155,7 @@ func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, 
 	if err != nil {
 		return fmt.Errorf("count automatic incoming matching requests: %w", err)
 	}
-	// A folder can become ready before it has any materialized groups.
-	if count == 0 && !groupingInvalidated {
+	if count == 0 {
 		return nil
 	}
 	return wakeCurrentIncomingMatchingReconciliationWith(ctx, tx)

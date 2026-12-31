@@ -131,7 +131,7 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 				if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 					return err
 				}
-				return InvalidateIncomingGrouping(ctx, tx)
+				return InvalidateIncomingGroupingForRoot(ctx, tx, uuid.New())
 			}); err != nil {
 				return nil, err
 			}
@@ -312,7 +312,7 @@ func TestIncomingGroupingConfirmRejectsInvalidationDuringComputePostgreSQL(t *te
 			if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
 				return err
 			}
-			return InvalidateIncomingGrouping(ctx, tx)
+			return InvalidateIncomingGroupingForRoot(ctx, tx, uuid.New())
 		}); err != nil {
 			t.Fatal(err)
 		}

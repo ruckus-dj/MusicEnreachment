@@ -386,7 +386,7 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 
 	invalidate := func(ctx context.Context) error {
 		return db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-			return persistence.InvalidateIncomingGrouping(ctx, tx)
+			return persistence.InvalidateIncomingGroupingForRoot(ctx, tx, uuid.New())
 		})
 	}
 	if err := invalidate(ctx); err != nil {
@@ -467,7 +467,7 @@ func TestIncomingMatchingHandoffKeepsNewSignalDuringGroupingPostgreSQL(t *testin
 	go func() {
 		secondCommitted <- db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 			close(secondStarted)
-			return persistence.InvalidateIncomingGrouping(ctx, tx)
+			return persistence.InvalidateIncomingGroupingForRoot(ctx, tx, uuid.New())
 		})
 	}()
 	waitMatchingHandoff(t, ctx, secondStarted, "second invalidation transaction")
@@ -903,7 +903,7 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 		t.Fatalf("clean preflight: %q %v", outcome, err)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return persistence.InvalidateIncomingGrouping(ctx, tx)
+		return persistence.InvalidateIncomingGroupingForRoot(ctx, tx, uuid.New())
 	}); err != nil {
 		t.Fatal(err)
 	}

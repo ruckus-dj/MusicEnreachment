@@ -299,6 +299,11 @@ const fallbackMusicBrainzURL = "https://musicbrainz.example"
 // fallback run through the repository. It does not run HTTP or workers.
 func seedFallbackSQLRun(t *testing.T, withSearch bool, observed ...map[string][]string) fallbackSQLRun {
 	t.Helper()
+	return seedFallbackRun(t, withSearch, false, observed...)
+}
+
+func seedFallbackRun(t *testing.T, withSearch, current bool, observed ...map[string][]string) fallbackSQLRun {
+	t.Helper()
 	ctx := context.Background()
 	db := testpostgres.OpenMigratedWithRiver(t)
 	// Configure the target before creating the group. A later target change
@@ -380,27 +385,44 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, observed ...map[string][]
 		capture.MetadataWinner == nil || *capture.MetadataWinner != metadataID {
 		t.Fatalf("fixture did not select CURRENT metadata for work %s: capture=%+v", workID, capture)
 	}
-	groupID := uuid.New()
-	if _, err := db.NewRaw(`INSERT INTO incoming_group(id,revision,manual,diagnostics) VALUES (?,'fallback-sql-contract',false,'[]'::jsonb)`, groupID).Exec(ctx); err != nil {
-		t.Fatalf("seed current incoming group: %v", err)
-	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, variantID).Exec(ctx); err != nil {
-		t.Fatalf("seed current group member: %v", err)
-	}
-	if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
-		VALUES (?,?,?,?,?,?,?,?,?)`, groupID, variantID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
-		t.Fatalf("seed current group location fence: %v", err)
+	var groupID, eventID uuid.UUID
+	var revision string
+	var request int64
+	if current {
+		// Let the real grouping publisher establish A and its first request.
+		if err := service.NewIncomingGroups(grouping).Refresh(ctx); err != nil {
+			t.Fatal(err)
+		}
+		groups, err := grouping.List(ctx)
+		if err != nil || len(groups) != 1 {
+			t.Fatalf("initial fallback partition: %+v, %v", groups, err)
+		}
+		groupID, revision, request = groups[0].ID, groups[0].Revision, 1
+		if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &eventID); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		groupID, eventID, revision = uuid.New(), uuid.New(), "fallback-sql-contract"
+		if _, err := db.NewRaw(`INSERT INTO incoming_group(id,revision,manual,diagnostics) VALUES (?,'fallback-sql-contract',false,'[]'::jsonb)`, groupID).Exec(ctx); err != nil {
+			t.Fatalf("seed current incoming group: %v", err)
+		}
+		if _, err := db.NewRaw(`INSERT INTO incoming_group_member(group_id,variant_id,ready) VALUES (?,?,true)`, groupID, variantID).Exec(ctx); err != nil {
+			t.Fatalf("seed current group member: %v", err)
+		}
+		if _, err := db.NewRaw(`INSERT INTO incoming_group_member_location(group_id,variant_id,source_root_id,location_id,configured_path,inventory_path,relative_path,size_bytes,mtime)
+			VALUES (?,?,?,?,?,?,?,?,?)`, groupID, variantID, root.ID, location.ID, rootPath, rootPath, location.RelativePath, location.SizeBytes, location.Mtime).Exec(ctx); err != nil {
+			t.Fatalf("seed current group location fence: %v", err)
+		}
+		if _, err := db.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {
+			t.Fatalf("mark current grouping fresh: %v", err)
+		}
+		if _, err := db.NewRaw(`INSERT INTO incoming_matching_reconcile_event(id,reason) VALUES (?,'startup')`, eventID).Exec(ctx); err != nil {
+			t.Fatalf("seed pending reconciliation event: %v", err)
+		}
 	}
 	tagSets := []map[string][]string{{"TITLE": {"Fallback Track"}, "ISRC": {"USABC1200001"}}}
 	if len(observed) != 0 {
 		tagSets = observed
-	}
-	if _, err := db.NewRaw(`UPDATE incoming_grouping_state SET needs_refresh=false WHERE singleton=true`).Exec(ctx); err != nil {
-		t.Fatalf("mark current grouping fresh: %v", err)
-	}
-	eventID := uuid.New()
-	if _, err := db.NewRaw(`INSERT INTO incoming_matching_reconcile_event(id,reason) VALUES (?,'startup')`, eventID).Exec(ctx); err != nil {
-		t.Fatalf("seed pending reconciliation event: %v", err)
 	}
 	client := openScanEnqueueRiver(t, db)
 	if err := inventory.DispatchPendingMatchingReconciliations(ctx, client); err != nil {
@@ -456,12 +478,20 @@ func seedFallbackSQLRun(t *testing.T, withSearch bool, observed ...map[string][]
 	admission := persistence.AutomaticFallbackMatchingAdmission{
 		Parent: parent, ParentArgs: persistence.MatchingEvaluationWakeArgs{OperationID: runID}, Provider: providerRequest,
 		Source:  persistence.AutomaticFallbackProviderSource{ID: source.ID, ProviderID: source.ProviderID, Endpoint: source.Endpoint, ConfigurationIdentity: identity},
-		GroupID: groupID, ExpectedGroupRevision: "fallback-sql-contract", Plan: plan,
+		GroupID: groupID, ExpectedGroupRevision: revision, Plan: plan, RequestGeneration: request,
 		EventID: eventID, EventRiverJobID: *event.RegisteredJobID, EventRiverAttempt: 1, EventDeliveryEpoch: epoch,
 	}
 	admitted, err := repository.AdmitAutomaticFallbackMatchingRun(ctx, client, admission)
 	if err != nil || admitted.AlreadyAdmitted || admitted.Operation == nil {
 		t.Fatalf("admit durable fallback SQL fixture: result=%+v err=%v", admitted, err)
+	}
+	if current {
+		if err := inventory.AcknowledgeCurrentRequest(ctx, groupID, request); err != nil {
+			t.Fatal(err)
+		}
+		if done, err := inventory.MarkIncomingMatchingReconciliationComplete(ctx, eventID, *event.RegisteredJobID, 1, epoch); err != nil || !done {
+			t.Fatalf("complete initial reconciliation: %t, %v", done, err)
+		}
 	}
 	return fallbackSQLRun{
 		ctx: ctx, db: db, repository: repository, runID: runID, requestID: requestID,

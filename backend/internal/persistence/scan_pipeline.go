@@ -160,13 +160,14 @@ func completeScanPipelineGrouping(ctx context.Context, tx bun.IDB) error {
 	return nil
 }
 
-// recordScanPipelineAffectedLocation retains the old folder for an inventory
+// recordScanPipelineAffectedFolders retains the old folder for an inventory
 // deletion or replacement, even if no analysis will run for that location.
-func recordScanPipelineAffectedLocation(ctx context.Context, tx bun.IDB, scan *Operation, location SourceLocation) error {
+func recordScanPipelineAffectedFolders(ctx context.Context, tx bun.IDB, scan *Operation, rootID uuid.UUID, folders []string) error {
 	if _, err := tx.NewRaw(`INSERT INTO scan_pipeline_folder(scan_operation_id,scan_attempt,root_id,folder)
-		SELECT scan_operation_id,scan_attempt,?,regexp_replace(?,'[^/]+$','')
-		FROM scan_pipeline_run WHERE scan_operation_id=? AND scan_attempt=?
-		ON CONFLICT DO NOTHING`, location.SourceRootID, location.RelativePath, scan.ID, scan.Attempt).Exec(ctx); err != nil {
+		SELECT scan_operation_id,scan_attempt,?,changed.folder
+		FROM scan_pipeline_run CROSS JOIN unnest(ARRAY[?]::text[]) AS changed(folder)
+		WHERE scan_operation_id=? AND scan_attempt=?
+		ON CONFLICT DO NOTHING`, rootID, bun.List(folders), scan.ID, scan.Attempt).Exec(ctx); err != nil {
 		return fmt.Errorf("record changed scan pipeline folder: %w", err)
 	}
 	return nil

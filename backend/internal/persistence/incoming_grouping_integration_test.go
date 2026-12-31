@@ -114,7 +114,7 @@ func TestIncomingGroupingCorrectionsCASAndInvalidationWithPostgreSQL(t *testing.
 		t.Errorf("persisted second group = %+v; want one ready member without locations", secondPersisted)
 	}
 	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
-		return InvalidateIncomingGrouping(ctx, tx)
+		return InvalidateIncomingGroupingForRoot(ctx, tx, lowRoot)
 	}); err != nil {
 		t.Fatalf("invalidate grouping atomically: %v", err)
 	}
@@ -142,8 +142,13 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	}
 	changed := newLocation("first/song.flac")
 	unrelated := newLocation("second/song.flac")
-	first := IncomingGroupingGroup{ID: uuid.New(), Revision: "first", Members: []domain.IncomingMemberID{changed.VariantID}, Locations: []IncomingGroupingMemberLocation{changed}}
-	second := IncomingGroupingGroup{ID: uuid.New(), Revision: "second", Members: []domain.IncomingMemberID{unrelated.VariantID}, Locations: []IncomingGroupingMemberLocation{unrelated}}
+	duplicate := newLocation("shared/copy.flac")
+	duplicate.VariantID = changed.VariantID
+	foreign := newLocation("shared/other.flac")
+	foreign.RootID = uuid.New()
+	foreign.VariantID = unrelated.VariantID
+	first := IncomingGroupingGroup{ID: uuid.New(), Revision: "first", Members: []domain.IncomingMemberID{changed.VariantID}, Locations: []IncomingGroupingMemberLocation{changed, duplicate}}
+	second := IncomingGroupingGroup{ID: uuid.New(), Revision: "second", Members: []domain.IncomingMemberID{unrelated.VariantID}, Locations: []IncomingGroupingMemberLocation{unrelated, foreign}}
 	invalidate := func(location uuid.UUID) {
 		t.Helper()
 		if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -206,6 +211,36 @@ func TestAnalysisInvalidationFencesOnlyAffectedMatchingGroupsPostgreSQL(t *testi
 	if got := generation(second.ID); got != secondGeneration {
 		t.Errorf("unrelated group generation = %d, want unchanged %d", got, secondGeneration)
 	}
+	assertPendingWake()
+	// A secondary physical copy counts, but the same folder in another
+	// root does not. Overlapping witnesses produce one obligation.
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return err
+		}
+		ids, err := invalidateIncomingInventory(ctx, tx, rootID, []string{"shared/"})
+		if err != nil {
+			return err
+		}
+		return requestInventoryMatching(ctx, tx, ids)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if generation(first.ID) != firstGeneration+2 || generation(second.ID) != secondGeneration {
+		t.Fatal("inventory change missed the duplicate or crossed a root boundary")
+	}
+	if err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+		if err := lockSourceFingerprintMutations(ctx, tx); err != nil {
+			return err
+		}
+		return InvalidateIncomingGroupingForRoot(ctx, tx, rootID)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if generation(first.ID) != firstGeneration+3 || generation(second.ID) != secondGeneration+1 {
+		t.Fatal("root change must fence each group exactly once")
+	}
+	secondGeneration++
 	assertPendingWake()
 	refresh(first)
 	removed, err := repository.MatchingReconcileSnapshot(ctx, second.ID)
