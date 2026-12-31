@@ -3,6 +3,7 @@ package persistence
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
@@ -53,6 +54,23 @@ func TestMusicBrainzRecordingPublicationFieldsProjectAcceptedRelationships(t *te
 	} {
 		if got := result.Tags[key]; !reflect.DeepEqual(got, want) {
 			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+
+	const zero = "00000000-0000-0000-0000-000000000000"
+	raw := strings.NewReplacer(artistID, zero, workID, zero).Replace(string(fields["relations"]))
+	fields["relations"] = json.RawMessage(raw)
+	desired.Desired = musicBrainzRecordingPublicationFields(fields)
+	result, err = publication.ProjectTags(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(result.Tags["WORK"], []string{"A Work"}) || !reflect.DeepEqual(result.Tags["COMPOSER"], []string{"Composer"}) {
+		t.Fatalf("lost accepted names: %v", result.Tags)
+	}
+	for key, values := range result.Tags {
+		if strings.HasPrefix(key, "MUSICBRAINZ_") && len(values) != 0 {
+			t.Fatalf("projected zero identity: %s=%v", key, values)
 		}
 	}
 }

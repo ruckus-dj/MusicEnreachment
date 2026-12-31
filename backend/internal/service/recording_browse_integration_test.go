@@ -19,11 +19,13 @@ func TestRecordingBrowseAndLookupPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	db := testpostgres.OpenMigrated(t)
 	const key = "recording-lookup:" + recordingMBID
+	const genreID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+	const zero = "00000000-0000-0000-0000-000000000000"
 	const releases = `[{"id":"` + releaseMBID + `","title":"Album"}]`
 	var title string
 	transport := MusicBrainzTestTransport(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		fields := fmt.Sprintf(`"id":%q,"title":%q,"length":null,"artist-credit":[],"genres":[],"isrcs":[],"relations":[]`, recordingMBID, title)
+		fields := fmt.Sprintf(`"id":%q,"title":%q,"length":null,"artist-credit":[],"genres":[{"id":%q,"name":"rock"}],"isrcs":[],"relations":[]`, recordingMBID, title, genreID)
 		switch r.URL.Path {
 		case "/ws/2/release/" + releaseMBID:
 			_, _ = fmt.Fprintf(w, `{"id":%q,"title":"Album","media":[{"position":1,"track-count":1,"track-offset":0,
@@ -115,6 +117,7 @@ func TestRecordingBrowseAndLookupPostgreSQL(t *testing.T) {
 		err := db.NewRaw(`SELECT e.content_revision=? AND e.last_successful_check_at=?
 			AND (e.field_evidence->?->>'fetch_order')::bigint=?
 			AND e.raw_source=?::jsonb AND e.fields->>'title' = e.raw_source->>'title'
+			AND e.fields->'genres'=e.raw_source->'genres'
 			AND (e.fields->'releases') IS NOT DISTINCT FROM CASE WHEN ? THEN ?::jsonb END
 			AND (c.accepted_generation IS NOT NULL)=?
 			AND (c.accepted_generation IS NULL OR c.payload=e.raw_source)
@@ -147,6 +150,22 @@ func TestRecordingBrowseAndLookupPostgreSQL(t *testing.T) {
 	save(current)
 	if err := fetch.cache.ApplySuccessfulResponse(ctx, late); err == nil || !strings.Contains(err.Error(), "refresh generation is stale") {
 		t.Fatalf("late browse: %v", err)
+	}
+	check(current, 3, 5, 5)
+
+	// A new reservation must not displace the accepted card, its cache or
+	// freshness if either wire evidence or the projected fields are corrupt.
+	rejected := response(direct, "Rejected", 6)
+	payload := rejected.Payload
+	rejected.Payload = []byte(strings.Replace(string(payload), genreID, zero, 1))
+	if err := fetch.cache.ApplySuccessfulResponse(ctx, rejected); err == nil || !strings.Contains(err.Error(), "invalid recording lookup") {
+		t.Fatalf("invalid genre payload: %v", err)
+	}
+	rejected.Payload = payload
+	entity := &rejected.Graph.Entities[0]
+	entity.Fields = []byte(strings.Replace(string(entity.Fields), genreID, zero, 1))
+	if err := fetch.cache.ApplySuccessfulResponse(ctx, rejected); err == nil || !strings.Contains(err.Error(), "lookup graph") {
+		t.Fatalf("invalid projected genre: %v", err)
 	}
 	check(current, 3, 5, 5)
 

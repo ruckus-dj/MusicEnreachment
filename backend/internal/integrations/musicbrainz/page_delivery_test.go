@@ -14,10 +14,29 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 	const search = `"count":0,"offset":0,"created":"2026-01-02T03:04:05Z",`
 	const created = `"created":"2026-01-02T03:04:05Z",`
 	const missing = created + `"count":1,"offset":0,`
+	const zero = "00000000-0000-0000-0000-000000000000"
+	const zeroHit = `{"id":"` + zero + `","title":"Album"}`
 	const hit = `{"id":"` + browseReleaseID + `","title":"Album"}`
+	const album = `"id":"` + browseReleaseID + `","title":"Album","media":[]`
+	const badGroup = album + `,"release-group":{"id":"` + zero + `"}`
+	const song = `"id":"` + browseTrackA + `","title":"Song"`
+	const composer = `{"target-type":"artist","type":"composer","artist":{"id":"` + zero + `","name":"Composer"}}`
+	const work = `{"target-type":"work","type":"performance","work":{"title":"Work","relations":[` + composer + `]}}`
+	const badWork = `{"target-type":"work","type":"performance","work":{"id":"not-a-uuid","title":"Work"}}`
+	mixed := func(relations string) string {
+		a := strings.Replace(browseItem(browseTrackA), `"relations":[]`, `"relations":[`+relations+`]`, 1)
+		return `"recording-count":2,"recording-offset":0,"recordings":[` + a + `,` + browseItem(browseTrackB) + `]`
+	}
 	const browse = `"release-count":0,"release-offset":0,"releases":[]`
 	const genres = `"genre-count":0,"genre-offset":0,"genres":[]`
 	const genre = `{"id":"` + browseReleaseID + `","name":"ambient"}`
+	const artistCard = `"id":"` + browseTrackA + `","name":"Artist","sort-name":"Artist"`
+	const genreZero = `{"id":"` + zero + `","name":"Rock"}`
+	const noGenreID = `{"name":"Rock"}`
+	const noGenreName = `{"id":"` + browseTrackB + `"}`
+	browseGenres := func(entries string) string {
+		return strings.Replace(browseItem(browseTrackA), `"genres":[]`, `"genres":[`+entries+`]`, 1)
+	}
 	const failure = `"error":"upstream",`
 	for _, tc := range []struct {
 		name   string
@@ -25,6 +44,43 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 		offset int
 		valid  bool
 	}{
+		{"lookup/zero-genre", song + `,"releases":[],"genres":[` + genreZero + `]`, 0, false},
+		{"album/missing-genre-id", album + `,"genres":[` + genre + `,` + noGenreID + `]`, 0, false},
+		{"album/null-label-entry", album + `,"label-info":[null]`, 0, false},
+		{"album/catalog-only", album + `,"label-info":[{"catalog-number":"ABC","label":null}],"genres":null`, 0, true},
+		{"artist-card/missing-genre-name", artistCard + `,"genres":[` + noGenreName + `]`, 0, false},
+		{"artist-card/blank-genre-name", artistCard + `,"genres":[{"id":"` + browseTrackB + `","name":"  "}]`, 0, false},
+		{"artist-card/empty-genres", artistCard + `,"genres":[]`, 0, true},
+		{"artist/sparse-genres", missing + `"artists":[{` + artistCard + `,"genres":[` + noGenreID + `]}]`, 0, true},
+		{"browse/malformed-genre-id", `"recording-count":1,"recording-offset":0,"recordings":[` + browseGenres(`{"id":"invalid","name":"Rock"}`) + `]`, 0, false},
+		{"mixed/missing-genre-id", `"recording-count":2,"recording-offset":0,"recordings":[` + browseGenres(noGenreID) + `,` + browseItem(browseTrackB) + `]`, 0, true},
+		{"mixed/zero-after-bad-genre", `"recording-count":2,"recording-offset":0,"recordings":[` + browseGenres(noGenreID+","+genreZero) + `,` + browseItem(browseTrackB) + `]`, 0, false},
+		{"genre/zero-id", `"genre-count":1,"genre-offset":0,"genres":[` + genreZero + `]`, 0, false},
+		{"genre/repeated-id", `"genre-count":2,"genre-offset":0,"genres":[` + genre + `,` + genre + `]`, 0, false},
+		{"album/zero-group", badGroup, 0, false},
+		{"album/group-no-id", album + `,"release-group":{"primary-type":"Album"}`, 0, true},
+		{"album/group-null-id", album + `,"release-group":{"id":null}`, 0, true},
+		{"summary/zero-group", badGroup, 0, false},
+		{"release/zero-group", missing + `"releases":[{` + badGroup + `}]`, 0, false},
+		{"discography/zero-group", `"release-count":1,"release-offset":0,"releases":[{` + badGroup + `}]`, 0, false},
+		{"recording/zero-group", missing + `"recordings":[{` + song + `,"releases":[{` + badGroup + `}]}]`, 0, false},
+		{"lookup/zero-work", song + `,"releases":[],"relations":[{"target-type":"work","type":"performance","work":{"id":"` + zero + `","title":"Work"}}]`, 0, false},
+		{"lookup/zero-composer", song + `,"releases":[],"relations":[` + work + `]`, 0, false},
+		{"mixed/invalid-work", mixed(badWork), 0, true},
+		{"mixed/invalid-work-then-zero", mixed(badWork + "," + work), 0, false},
+		{"browse/zero-composer", `"recording-count":1,"recording-offset":0,"recordings":[` + strings.Replace(browseItem(browseTrackA), `"relations":[]`, `"relations":[`+work+`]`, 1) + `]`, 0, false},
+		{"album/zero-embedded-artist", `"id":"` + browseReleaseID + `","title":"Album","media":[{"track-count":1,"track-offset":0,"tracks":[{"id":"` + browseTrackB + `","number":"1","position":1,"title":"Song","recording":{` + song + `,"relations":[` + composer + `]}}]}]`, 0, false},
+		{"release/zero", missing + `"releases":[` + zeroHit + `]`, 0, false},
+		{"release/zero-recording", missing + `"releases":[{"id":"` + browseReleaseID + `","title":"Album","media":[{"tracks":[{"recording":{"id":"` + zero + `"}}]}]}]`, 0, false},
+		{"release/zero-credit", missing + `"releases":[{"id":"` + browseReleaseID + `","title":"Album","artist-credit":[{"artist":{"id":"` + zero + `"}}]}]`, 0, false},
+		{"artist/zero", missing + `"artists":[{"id":"` + zero + `","name":"Artist"}]`, 0, false},
+		{"recording/zero", missing + `"recordings":[` + zeroHit + `]`, 0, false},
+		{"recording/zero-release", missing + `"recordings":[{"id":"` + browseTrackA + `","title":"Song","releases":[` + zeroHit + `]}]`, 0, false},
+		{"lookup/zero-release", `"id":"` + browseTrackA + `","title":"Song","releases":[` + zeroHit + `]`, 0, false},
+		{"lookup/release-id-only", `"id":"` + browseTrackA + `","title":"Song","releases":[{"id":"` + browseReleaseID + `"}]`, 0, true},
+		{"discography/zero", `"release-count":1,"release-offset":0,"releases":[` + zeroHit + `]`, 0, false},
+		{"group/zero", `"release-count":1,"release-offset":0,"releases":[{"id":"` + zero + `","title":"Album","release-group":{"id":"` + browseReleaseID + `"}}]`, 0, false},
+		{"browse/zero", `"recording-count":1,"recording-offset":0,"recordings":[` + browseItem(zero) + `]`, 0, false},
 		{"release/missing", missing + `"releases":[]`, 0, false},
 		{"recording/missing", missing + `"recordings":[]`, 0, false},
 		{"artist/missing", missing + `"artists":[]`, 0, false},
@@ -88,6 +144,20 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 					_, err = p.BrowseReleasesByArtist(ctx, browseReleaseID, 0, 10)
 				case "group":
 					_, err = p.BrowseReleasesByGroup(ctx, browseReleaseID, 0, 10)
+				case "browse":
+					_, err = p.BrowseRecordingsByRelease(ctx, browseReleaseID, []string{browseTrackA})
+				case "mixed":
+					items, readErr := p.BrowseRecordingsByRelease(ctx, browseReleaseID, []string{browseTrackA, browseTrackB})
+					if tc.valid && (len(items) != 1 || string(items[browseTrackB].Raw) != browseItem(browseTrackB) || items[browseTrackB].Index != 1) {
+						t.Fatalf("expected only the intact second recording, got %v, err=%v", items, readErr)
+					}
+					return readErr
+				case "artist-card":
+					_, err = p.LookupArtist(ctx, browseTrackA)
+				case "album":
+					_, err = p.LookupRelease(ctx, browseReleaseID)
+				case "lookup":
+					_, err = p.LookupRecording(ctx, browseTrackA)
 				case "summary":
 					_, err = p.ReleaseSummary(ctx, browseReleaseID)
 				case "genre":
@@ -96,6 +166,21 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 					t.Fatal(kind)
 				}
 				return err
+			}
+			if kind == "artist-card" {
+				if _, err := ProjectAcceptedLookup("artist", browseTrackA, []byte(body)); (err == nil) != tc.valid {
+					t.Fatalf("cached artist: %v", err)
+				}
+			}
+			if kind == "album" {
+				if _, err := ProjectAcceptedLookup("release", browseReleaseID, []byte(body)); (err == nil) != tc.valid {
+					t.Fatalf("cached release: %v", err)
+				}
+			}
+			if kind == "lookup" {
+				if _, err := ProjectAcceptedLookup("recording", browseTrackA, []byte(body)); (err == nil) != tc.valid {
+					t.Fatalf("cached recording: %v", err)
+				}
 			}
 			if kind == "artist" {
 				if err := ValidateArtistSearchPayload([]byte(body), tc.offset, 10); (err == nil) != tc.valid {
@@ -137,4 +222,10 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 			}
 		})
 	}
+	t.Run("saved zero replacement", func(t *testing.T) {
+		outcome := DeliveryOutcome{Reason: "replacement", Replacement: zero}
+		if err := outcome.failure("/recording/"+browseTrackA, 1); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("invalid replacement accepted: %v", err)
+		}
+	})
 }

@@ -21,6 +21,7 @@ func TestValidateDiscographyKey(t *testing.T) {
 		{"valid", valid, true},
 		{"missing source", ArtistDiscographyKey{ConfigurationIdentity: valid.ConfigurationIdentity, ArtistMBID: valid.ArtistMBID}, false},
 		{"missing identity", ArtistDiscographyKey{ProviderSourceID: valid.ProviderSourceID, ArtistMBID: valid.ArtistMBID}, false},
+		{"zero artist", ArtistDiscographyKey{ProviderSourceID: valid.ProviderSourceID, ConfigurationIdentity: valid.ConfigurationIdentity, ArtistMBID: uuid.Nil.String()}, false},
 		{"noncanonical artist", ArtistDiscographyKey{ProviderSourceID: valid.ProviderSourceID, ConfigurationIdentity: valid.ConfigurationIdentity, ArtistMBID: "12345678-1234-1234-1234-123456789ABC"}, false},
 	}
 	for _, tt := range tests {

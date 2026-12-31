@@ -32,10 +32,15 @@ type secondaryEdition struct {
 	snapshot ProviderMatchingSnapshot
 }
 
+// IsPublishedBindingBusy identifies temporary conflicts without a SQLSTATE.
+// Both carry ErrIncomingMatchConflict for synchronous callers.
+func IsPublishedBindingBusy(err error) bool {
+	return errors.Is(err, errPublishedCatalogBusy) || errors.Is(err, errAutomaticBindingBusy)
+}
+
 func secondaryBusy(err error) bool {
 	var pg *pgconn.PgError
-	return errors.Is(err, errPublishedCatalogBusy) || errors.Is(err, errAutomaticBindingBusy) ||
-		errors.As(err, &pg) && pg.Code == "55P03"
+	return IsPublishedBindingBusy(err) || errors.As(err, &pg) && pg.Code == "55P03"
 }
 
 // A secondary conflict must undo every secondary write, including the album

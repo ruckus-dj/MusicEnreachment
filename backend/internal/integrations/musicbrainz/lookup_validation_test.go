@@ -23,6 +23,7 @@ func TestValidateLookupPayload(t *testing.T) {
 		{"duplicate pregap and data", "release", id, `{"id":"` + id + `","title":"Album","media":[{"track-count":1,"track-offset":0,"tracks":[` + track + `],"pregap":` + track + `,"data-tracks":[` + track + `]}]}`, false},
 		{"data only", "release", id, `{"id":"` + id + `","title":"Album","media":[{"track-count":0,"data-tracks":[` + track + `]}]}`, true},
 		{"different id", "artist", other, `{"id":"` + id + `","name":"Artist","sort-name":"Artist"}`, false},
+		{"zero id", "artist", "", `{"id":"00000000-0000-0000-0000-000000000000","name":"Artist","sort-name":"Artist"}`, false},
 		{"missing id", "artist", "", `{"name":"Artist","sort-name":"Artist"}`, false},
 		{"unknown kind", "work", "", `{"id":"` + id + `","title":"Album"}`, false},
 		{"wrong kind release", "release", id, `{"id":"` + id + `","title":"Track","releases":[]}`, false},
@@ -66,6 +67,8 @@ func TestValidateLookupTrackUniquenessAndEmptyMedia(t *testing.T) {
 		valid       bool
 	}{
 		{"noncontiguous", medium(track(id, "1") + `,` + track(third, "3")), true},
+		{"zero track", medium(track("00000000-0000-0000-0000-000000000000", "1") + `,` + track(third, "2")), false},
+		{"zero recording", `{"track-count":1,"track-offset":0,"tracks":[{"id":"` + id + `","title":"Track","number":"1","position":1,"recording":{"id":"00000000-0000-0000-0000-000000000000","title":"Song"}}]}`, false},
 		{"same position", medium(track(id, "1") + `,` + track(third, "1")), false},
 		{"same id case insensitive", medium(track(id, "1") + `,` + track("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA", "2")), false},
 		{"same id different medium", `{"track-count":1,"track-offset":0,"tracks":[` + track(id, "1") + `]},{"track-count":1,"track-offset":0,"tracks":[` + track(id, "1") + `]}`, false},
@@ -105,6 +108,7 @@ func TestValidateLookupArtistCredits(t *testing.T) {
 		{"null", `null`, false},
 		{"incomplete", `[{}]`, false},
 		{"null entry", `[null]`, false},
+		{"zero id", `[{"artist":{"id":"00000000-0000-0000-0000-000000000000","name":"Artist"}}]`, false},
 		{"missing id", `[{"artist":{"name":"Artist"}}]`, false},
 		{"missing name", `[{"artist":{"id":"` + id + `"}}]`, false},
 		{"blank name", `[{"name":" ","artist":{"id":"` + id + `","name":" "}}]`, false},

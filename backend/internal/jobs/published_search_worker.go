@@ -13,8 +13,7 @@ import (
 
 type PublishedSearchWorker struct {
 	river.WorkerDefaults[persistence.PublishedSearchArgs]
-	Fetch *service.ProviderFetchService
-	Local *service.MatchingLocalCatalogSnapshotService
+	Published service.PublishedSearch
 }
 
 func (*PublishedSearchWorker) Timeout(*river.Job[persistence.PublishedSearchArgs]) time.Duration {
@@ -25,7 +24,7 @@ func (worker *PublishedSearchWorker) Work(ctx context.Context, job *river.Job[pe
 	if job.Args.Code == "musicbrainz" && !musicbrainz.HasDelivery(ctx) {
 		return persistence.ErrMusicBrainzDeliveryJournal
 	}
-	err := worker.Fetch.SearchPublishedAlbum(ctx, job.Args, worker.Local)
+	err := worker.Published.SearchPublishedAlbum(ctx, job.Args)
 	if errors.Is(err, persistence.ErrEditionScoreBlocked) {
 		return river.JobCancel(err)
 	}

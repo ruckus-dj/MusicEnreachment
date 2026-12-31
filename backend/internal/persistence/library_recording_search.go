@@ -46,8 +46,16 @@ type libraryRecordingSearchPayload struct {
 }
 
 func (p libraryRecordingSearchPayload) valid(offset, limit int) bool {
-	return p.Error == nil && p.Count != nil && p.Offset != nil && *p.Offset == offset && p.Recordings != nil &&
-		musicbrainz.ValidSearchPageSize(*p.Count, offset, limit, len(p.Recordings))
+	if p.Error != nil || p.Count == nil || p.Offset == nil || *p.Offset != offset || p.Recordings == nil ||
+		!musicbrainz.ValidSearchPageSize(*p.Count, offset, limit, len(p.Recordings)) {
+		return false
+	}
+	for _, hit := range p.Recordings {
+		if !providerValidMBID(hit.ID) || hit.Title == "" {
+			return false
+		}
+	}
+	return true
 }
 
 func validateCapturedRecordingPage(raw, payload, key string) error {
@@ -97,12 +105,6 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, deliver
 	var result libraryRecordingSearchPayload
 	if json.Unmarshal(payload, &result) != nil || !result.valid(intent.Offset, intent.Limit) {
 		return errors.New("capture library recording search: invalid response")
-	}
-	for _, hit := range result.Recordings {
-		id, err := uuid.Parse(hit.ID)
-		if err != nil || !strings.EqualFold(hit.ID, id.String()) || hit.Title == "" {
-			return errors.New("capture library recording search: invalid recording")
-		}
 	}
 	minimal, err := json.Marshal(result)
 	if err != nil {
@@ -320,11 +322,7 @@ func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx contex
 		}
 		read := &LibraryRecordingSearchCacheResult{ProviderID: sourceProviderID, Total: *cached.Count, Offset: *cached.Offset, Items: make([]LibraryRecordingSearchItem, 0, len(cached.Recordings))}
 		for _, hit := range cached.Recordings {
-			mbid, err := uuid.Parse(hit.ID)
-			if err != nil || !strings.EqualFold(hit.ID, mbid.String()) {
-				return ErrLibraryRecordingSearchCacheUnavailable
-			}
-			item, err := readLibraryRecordingSearchItem(ctx, tx, sourceProviderID, mbid.String(), hit)
+			item, err := readLibraryRecordingSearchItem(ctx, tx, sourceProviderID, strings.ToLower(hit.ID), hit)
 			if err != nil {
 				return err
 			}
@@ -365,7 +363,7 @@ func readLibraryRecordingSearchItem(ctx context.Context, tx bun.Tx, providerID u
 	}
 	for _, credit := range hit.ArtistCredit {
 		artistID, err := uuid.Parse(credit.Artist.ID)
-		if err != nil || !strings.EqualFold(credit.Artist.ID, artistID.String()) {
+		if err != nil || artistID == uuid.Nil || !strings.EqualFold(credit.Artist.ID, artistID.String()) {
 			continue
 		}
 		name := credit.Name

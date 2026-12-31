@@ -322,7 +322,7 @@ func TestStandardLookupContracts(t *testing.T) {
 	}{
 		{
 			name:     "artist",
-			body:     `{"id":"` + id + `","name":"Artist","sort-name":"Artist","genres":[{"name":"rock"}],"relations":[{"type":"image","url":{"resource":"https://example.com/image"}}]}`,
+			body:     `{"id":"` + id + `","name":"Artist","sort-name":"Artist","genres":[{"id":"66666666-6666-4666-8666-666666666666","name":"rock"}],"relations":[{"type":"image","url":{"resource":"https://example.com/image"}}]}`,
 			includes: []string{"genres", "url-rels"},
 			lookup: func(p *musicbrainz.Provider) (musicbrainz.LookupResult, error) {
 				return p.LookupArtist(t.Context(), id)

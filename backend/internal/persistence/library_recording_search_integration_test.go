@@ -83,16 +83,21 @@ func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const inconsistent = `{"count":1,"offset":0,"recordings":[]}`
-	setPage(inconsistent)
-	if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); ok || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
-		t.Fatalf("invalid capture became a hit or a cache miss: %v %v", ok, err)
+	invalidPages := []string{
+		`{"count":1,"offset":0,"recordings":[]}`,
+		strings.Replace(original, "00000000-0000-4000-8000-000000000001", uuid.Nil.String(), 1),
 	}
-	if changed, err := NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(op *Operation) error {
-		op.State = "succeeded"
-		return nil
-	}); changed || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
-		t.Fatalf("invalid replay committed: changed=%v err=%v", changed, err)
+	for _, invalid := range invalidPages {
+		setPage(invalid)
+		if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); ok || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+			t.Fatalf("invalid capture became a hit or a cache miss: %v %v", ok, err)
+		}
+		if changed, err := NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(op *Operation) error {
+			op.State = "succeeded"
+			return nil
+		}); changed || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+			t.Fatalf("invalid replay committed: changed=%v err=%v", changed, err)
+		}
 	}
 	setPage(original)
 	// A valid nonempty page must reach the transition. Stop there so the
@@ -181,9 +186,11 @@ func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 			t.Fatalf("retained page %d: %+v err=%v", i, page, err)
 		}
 	}
-	setPage(inconsistent)
-	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, requests[0]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
-		t.Fatalf("invalid retained page: %v", err)
+	for _, invalid := range invalidPages {
+		setPage(invalid)
+		if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, requests[0]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+			t.Fatalf("invalid retained page: %v", err)
+		}
 	}
 	setPage(original)
 	if _, err := db.NewRaw(`UPDATE operation_completion_receipt SET kind='provider_artist_search' WHERE operation_id=?`, ids[0]).Exec(ctx); err != nil {

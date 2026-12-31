@@ -124,6 +124,33 @@ func TestProjectTagsUsesDistinctRecordingAndReleaseTrackIDs(t *testing.T) {
 	}
 }
 
+func TestProjectTagsOmitsZeroProviderIDs(t *testing.T) {
+	id := uuid.Nil
+	zero := id.String()
+	artist := []librarymetadata.ArtistCredit{{ArtistName: "Artist", CreditName: "Artist", MBID: &zero}}
+	first, err := ProjectTags(TagProjectionInput{
+		Release:  ReleaseTags{Title: "Album", Artist: artist, ID: &id, GroupID: &id},
+		Position: PositionTags{Title: "Song", Artist: artist, RecordingID: &id, ReleaseTrackID: &id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := ProjectProviderCanonicalTagValues(ProviderCanonicalTagValues{
+		ReleaseMBID: zero, ReleaseGroupMBID: zero, RecordingMBID: zero, ReleaseTrackMBID: zero,
+		ReleaseCredits: artist, PositionCredits: artist,
+	})
+	for _, tags := range []map[string][]string{first.Tags, update.Tags} {
+		if !slices.Equal(tags["ARTIST"], []string{"Artist"}) {
+			t.Fatalf("artist name lost: %v", tags)
+		}
+		for key, values := range tags {
+			if strings.HasPrefix(key, "MUSICBRAINZ_") && len(values) != 0 {
+				t.Fatalf("zero provider identity: %s=%v", key, values)
+			}
+		}
+	}
+}
+
 func TestProjectTagsExplicitEmptyFalseCompilationAndPartialArtistIDs(t *testing.T) {
 	falseValue := false
 	a, b, albumArtist := uuid.NewString(), uuid.NewString(), uuid.NewString()

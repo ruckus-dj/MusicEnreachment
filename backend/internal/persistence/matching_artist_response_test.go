@@ -25,6 +25,10 @@ func TestValidMatchingDiscographySnapshot(t *testing.T) {
 		"wrong hint": func(s *ArtistDiscographySnapshot) {
 			s.ReleaseHints = []ArtistDiscographyReleaseHint{{ReleaseID: uuid.NewString()}}
 		},
+		"zero release": func(s *ArtistDiscographySnapshot) {
+			s.ReleaseKeys = []string{uuid.Nil.String()}
+			s.ReleaseHints = []ArtistDiscographyReleaseHint{{ReleaseID: uuid.Nil.String()}}
+		},
 		"duplicate release": func(s *ArtistDiscographySnapshot) {
 			s.ReleaseKeys = []string{release, release}
 			s.ReleaseHints = []ArtistDiscographyReleaseHint{{ReleaseID: release}, {ReleaseID: release}}

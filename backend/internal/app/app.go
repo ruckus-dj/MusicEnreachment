@@ -443,7 +443,7 @@ func Run(ctx context.Context, config Config) error {
 		ttlSweep.Rechecker = &service.PublishedEditionRechecker{Repository: setupManagerRepository}
 		river.AddWorker(workers, jobs.NewMusicBrainzTTLSweepWorker(ttlSweep))
 		river.AddWorker(workers, &jobs.MusicBrainzGroupWorker{Fetch: providerFetch})
-		river.AddWorker(workers, &jobs.PublishedSearchWorker{Fetch: providerFetch, Local: localFallbackCatalog})
+		river.AddWorker(workers, &jobs.PublishedSearchWorker{Published: providerFetch.PublishedSearch(localFallbackCatalog)})
 		river.AddWorker(workers, jobs.NewProviderCatalogEntityWorker(providerFetch))
 		river.AddWorker(workers, jobs.NewProviderArtistCardWorker(providerFetch))
 		river.AddWorker(workers, publicationAutoAlbumWorker)

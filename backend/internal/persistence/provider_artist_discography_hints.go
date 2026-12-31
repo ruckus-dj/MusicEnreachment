@@ -40,7 +40,7 @@ func decodeArtistDiscographyReleaseHint(raw json.RawMessage) (ArtistDiscographyR
 		return ArtistDiscographyReleaseHint{}, fmt.Errorf("decode release header: %w", err)
 	}
 	id, err := uuid.Parse(strings.TrimSpace(release.ID))
-	if err != nil {
+	if err != nil || id == uuid.Nil {
 		return ArtistDiscographyReleaseHint{}, fmt.Errorf("release header has an invalid MusicBrainz identity")
 	}
 	if release.TrackCount != nil && *release.TrackCount < 0 {

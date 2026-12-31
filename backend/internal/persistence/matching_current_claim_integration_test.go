@@ -135,19 +135,13 @@ func TestCurrentMatchingRouteLocksRunBeforeRevisionPostgreSQL(t *testing.T) {
 						return nil
 					})
 			})
-			providerPID, query, blockedByRevision := waitForCurrentMatchingRevisionWaiter(t, ctx, f.db, barrierPID, 0)
-			if !blockedByRevision || !strings.Contains(query, "UPDATE matching_run SET provider_wake_generation=") {
-				t.Fatalf("provider did not block on its generation update: %s", query)
-			}
+			providerPID := waitForCurrentMatchingRevisionWaiter(t, ctx, f.db, barrierPID, "UPDATE matching_run SET provider_wake_generation=")
 
 			// Provider holds the run and waits for revision. A route must
 			// finish its River and operation CASes and wait on the provider's
 			// run lock, not on the barrier's revision lock.
 			routeDone := start(route)
-			_, query, blockedByProvider := waitForCurrentMatchingRevisionWaiter(t, ctx, f.db, providerPID, barrierPID)
-			if !blockedByProvider || !strings.Contains(query, "UPDATE matching_run SET state=") {
-				t.Fatalf("route blocked before the run CAS: %s", query)
-			}
+			waitForCurrentMatchingRevisionWaiter(t, ctx, f.db, providerPID, "UPDATE matching_run SET state=")
 			if tc.displace {
 				// Invalidate the observed cursor while the route waits. The
 				// later registration CAS must roll back even the run bump.
@@ -199,27 +193,41 @@ func TestCurrentMatchingRouteLocksRunBeforeRevisionPostgreSQL(t *testing.T) {
 	}
 }
 
-func waitForCurrentMatchingRevisionWaiter(t *testing.T, ctx context.Context, db *bun.DB, blocker, alternate int) (int, string, bool) {
+func waitForCurrentMatchingRevisionWaiter(t *testing.T, ctx context.Context, db *bun.DB, blocker int, statement string) int {
 	t.Helper()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
+	// Activity text and live lock state can straddle a statement boundary.
+	// Confirm the entire observation in a fresh statement before judging it.
+	type sample struct {
+		pid      int
+		query    string
+		blockers string
+		expected bool
+	}
+	var previous sample
 	for {
-		var pid int
-		var query string
-		var blockedByExpected bool
-		err := db.NewRaw(`SELECT pid, query, ?=ANY(pg_blocking_pids(pid)) FROM pg_stat_activity
+		var current sample
+		err := db.NewRaw(`WITH waiting AS MATERIALIZED (
+			SELECT pid, query, pg_blocking_pids(pid) AS blockers FROM pg_stat_activity
 			WHERE datname=current_database() AND pid<>? AND wait_event_type='Lock'
-			  AND pg_blocking_pids(pid) && ARRAY[?,?]::int[] LIMIT 1`, blocker, blocker, blocker, alternate).
-			Scan(ctx, &pid, &query, &blockedByExpected)
-		if err == nil {
-			return pid, query, blockedByExpected
+		)
+		SELECT pid, query, blockers::text, blockers=ARRAY[?]::int[] FROM waiting
+		WHERE cardinality(blockers)>0 ORDER BY pid LIMIT 1`, blocker, blocker).
+			Scan(ctx, &current.pid, &current.query, &current.blockers, &current.expected)
+		if err == nil && current == previous {
+			if !current.expected || !strings.Contains(current.query, statement) {
+				t.Fatalf("pid %d blocked by %s on %q, want blocker %d on %q", current.pid, current.blockers, current.query, blocker, statement)
+			}
+			return current.pid
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			t.Fatal(err)
 		}
+		previous = current
 		select {
 		case <-ctx.Done():
-			t.Fatalf("wait for current matching writer blocked by %d or %d: %v", blocker, alternate, ctx.Err())
+			t.Fatalf("wait for current matching writer blocked by %d: %v", blocker, ctx.Err())
 		case <-ticker.C:
 		}
 	}

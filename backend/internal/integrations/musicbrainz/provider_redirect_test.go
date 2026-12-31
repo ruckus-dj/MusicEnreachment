@@ -16,7 +16,7 @@ type redirectRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f redirectRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestSearchPreservesMixedNilMBIDResults(t *testing.T) {
+func TestSearchRejectsMixedNilMBIDResults(t *testing.T) {
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{
 		BaseURL: "https://example.test",
 		HTTPClient: &http.Client{Transport: redirectRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -28,7 +28,7 @@ func TestSearchPreservesMixedNilMBIDResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	result, err := provider.SearchReleases(t.Context(), "test", 0, 25)
-	if err != nil || len(result.Items) != 2 || result.Items[0].ID != "00000000-0000-0000-0000-000000000000" {
+	if !errors.Is(err, musicbrainz.ErrInvalidResponse) || len(result.Items) != 0 || len(result.Raw) != 0 {
 		t.Fatalf("mixed search results = %+v, %v", result, err)
 	}
 }

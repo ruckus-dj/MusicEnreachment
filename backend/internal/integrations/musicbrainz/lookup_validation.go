@@ -36,6 +36,9 @@ func ValidateLookupPayload(kind, expectedMBID string, payload json.RawMessage) e
 	if _, _, err := parseScore(raw["score"]); err != nil {
 		return err
 	}
+	if _, err := DecodeGenres(raw["genres"]); err != nil {
+		return err
+	}
 	if err := validateLookupCredits(raw); err != nil {
 		return err
 	}
@@ -46,10 +49,24 @@ func ValidateLookupPayload(kind, expectedMBID string, payload json.RawMessage) e
 			return errors.New("invalid musicbrainz artist sort-name")
 		}
 	case "recording":
-		if _, err := lookupArray(raw["releases"]); err != nil {
+		if !validRecordingTagIDs(payload) {
+			return ErrInvalidResponse
+		}
+		var releases []struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw["releases"], &releases) != nil || releases == nil {
 			return errors.New("invalid musicbrainz recording releases")
 		}
+		for _, release := range releases {
+			if !validMBID(release.ID) {
+				return errors.New("invalid musicbrainz recording release id")
+			}
+		}
 	case "release":
+		if !ValidReleaseTagIDs(payload) || !validReleaseLabelInfo(raw["label-info"]) {
+			return ErrInvalidResponse
+		}
 		media, err := lookupArray(raw["media"])
 		if err != nil {
 			return errors.New("invalid musicbrainz release media")
@@ -62,6 +79,29 @@ func ValidateLookupPayload(kind, expectedMBID string, payload json.RawMessage) e
 		}
 	}
 	return nil
+}
+
+// A null list is optional, but a null entry cannot be projected as a
+// label/catalog pair. A catalog number without a label is valid.
+func validReleaseLabelInfo(raw json.RawMessage) bool {
+	if isMissingOrNull(raw) {
+		return true
+	}
+	var labels []*struct {
+		Catalog string `json:"catalog-number"`
+		Label   struct {
+			Name string `json:"name"`
+		} `json:"label"`
+	}
+	if json.Unmarshal(raw, &labels) != nil {
+		return false
+	}
+	for _, entry := range labels {
+		if entry == nil {
+			return false
+		}
+	}
+	return true
 }
 
 func lookupArray(raw json.RawMessage) ([]json.RawMessage, error) {

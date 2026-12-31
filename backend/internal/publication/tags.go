@@ -99,9 +99,14 @@ func normalizedContributorName(value string) (string, bool) {
 	return value, true
 }
 
+func zeroMBID(value string) bool {
+	id, err := uuid.Parse(strings.TrimSpace(value))
+	return err == nil && id == uuid.Nil
+}
+
 func normalizedContributorMBID(value string) (string, bool) {
 	parsed, err := uuid.Parse(strings.TrimSpace(value))
-	if err != nil {
+	if err != nil || parsed == uuid.Nil {
 		return "", false
 	}
 	return parsed.String(), true
@@ -238,7 +243,7 @@ func setCredits(tags map[string][]string, fields map[string]TagFieldResult, name
 			sortName = credit.ArtistName
 		}
 		sortNames = append(sortNames, sortName)
-		if credit.MBID == nil || strings.TrimSpace(*credit.MBID) == "" {
+		if credit.MBID == nil || strings.TrimSpace(*credit.MBID) == "" || zeroMBID(*credit.MBID) {
 			completeIDs = false
 		} else {
 			ids = append(ids, *credit.MBID)
@@ -336,7 +341,7 @@ func hasDuplicateValuesAcrossArtists(values []string, credits []librarymetadata.
 }
 
 func setID(tags map[string][]string, fields map[string]TagFieldResult, field, key string, id *uuid.UUID) {
-	if id == nil {
+	if id == nil || *id == uuid.Nil {
 		return
 	}
 	tags[key] = []string{id.String()}
@@ -574,6 +579,10 @@ func projectStructuredDesired(tags map[string][]string, fields map[string]TagFie
 			if !ok {
 				fields[fieldName] = TagFieldResult{Status: "unsupported", Reason: "value cannot be represented by the approved normalized mapping"}
 				return
+			}
+			if zeroMBID(id) {
+				missingID = true
+				continue
 			}
 			hasID = true
 			ids = append(ids, id)

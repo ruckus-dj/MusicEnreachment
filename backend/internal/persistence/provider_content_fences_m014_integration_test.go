@@ -268,11 +268,15 @@ func TestM014ContentFirstEqualClearAndRevert(t *testing.T) {
 		}
 		return result
 	}
-	first := response(f.reserve(t), `[{"name":"rock","count":2},{"name":"jazz","count":1}]`, false, at)
+	const rock = `{"id":"20000000-0000-4000-8000-000000000001","name":"rock","count":2}`
+	const jazz = `{"id":"20000000-0000-4000-8000-000000000002","name":"jazz","count":1}`
+	const rockJazz = "[" + rock + "," + jazz + "]"
+	const jazzRock = "[" + jazz + "," + rock + "]"
+	first := response(f.reserve(t), rockJazz, false, at)
 	apply(first)
 	readState(1, 1, at, 1)
 
-	second := response(f.reserve(t), `[{"name":"jazz","count":1},{"name":"rock","count":2}]`, false, at.Add(time.Hour))
+	second := response(f.reserve(t), jazzRock, false, at.Add(time.Hour))
 	second.Revision = "different transport revision"
 	beforeEqual := equalSnapshot() // reservation changes generation and fetch order
 	apply(second)
@@ -293,7 +297,7 @@ func TestM014ContentFirstEqualClearAndRevert(t *testing.T) {
 
 	// A rejected current generation must not advance freshness or change anything.
 	invalidTicket := f.reserve(t)
-	invalid := response(invalidTicket, `[{"name":"rock","count":2},{"name":"jazz","count":1}]`, false, at.Add(2*time.Hour))
+	invalid := response(invalidTicket, rockJazz, false, at.Add(2*time.Hour))
 	invalid.Payload = json.RawMessage(`{"id":"10000000-0000-4000-8000-000000000099","title":"wrong"}`)
 	beforeInvalid := f.snapshot(t)
 	if err := f.cache.ApplySuccessfulResponse(t.Context(), invalid); err == nil {
@@ -304,10 +308,10 @@ func TestM014ContentFirstEqualClearAndRevert(t *testing.T) {
 	}
 	readState(1, 1, at.Add(time.Hour), 1)
 
-	third := response(f.reserve(t), `[{"name":"rock","count":2},{"name":"jazz","count":1}]`, true, at.Add(3*time.Hour))
+	third := response(f.reserve(t), rockJazz, true, at.Add(3*time.Hour))
 	apply(third)
 	readState(2, 2, at.Add(3*time.Hour), 0)
-	fourth := response(f.reserve(t), `[{"name":"rock","count":2},{"name":"jazz","count":1}]`, false, at.Add(4*time.Hour))
+	fourth := response(f.reserve(t), rockJazz, false, at.Add(4*time.Hour))
 	apply(fourth)
 	readState(3, 3, at.Add(4*time.Hour), 1)
 	var revisions []int64

@@ -148,7 +148,10 @@ const manualPickerPageMatchesSQL = `NOT jsonb_exists(result.payload,'error')
 		)) AS page(total,items)
 		WHERE jsonb_typeof(page.total)='number' AND page.total::text ~ '^[0-9]+$'
 		AND CASE WHEN jsonb_typeof(page.items)='array' THEN
-			CASE WHEN page.items='[]'::jsonb THEN page.total<=to_jsonb(search.page_offset)
+			NOT EXISTS (SELECT FROM jsonb_array_elements(page.items) AS hit(item)
+				WHERE (hit.item->>'id') IS NULL OR hit.item->>'id'='00000000-0000-0000-0000-000000000000'
+					OR hit.item->>'id' !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+			AND CASE WHEN page.items='[]'::jsonb THEN page.total<=to_jsonb(search.page_offset)
 			ELSE jsonb_array_length(page.items)<=search.page_limit
 				AND page.total>=to_jsonb(search.page_offset::bigint+jsonb_array_length(page.items))
 				AND (search.search_kind='artist_release_browse' OR jsonb_array_length(page.items)=search.page_limit

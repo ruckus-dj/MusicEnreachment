@@ -9,7 +9,7 @@ import (
 // ReleaseSummary resolves a single edition on the configured API endpoint.
 // Only explicit selection requests the recordings and relationships.
 func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output SearchResult, failure error) {
-	if !validRequestedMBID(id) {
+	if !validMBID(id) {
 		return SearchResult{}, ErrInvalidResponse
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
@@ -27,7 +27,8 @@ func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output Search
 	if err := decodeCapturedResponse(collector, &release); err != nil {
 		return SearchResult{}, err
 	}
-	if release.Error != nil || !strings.EqualFold(release.ID, id) || strings.TrimSpace(release.Title) == "" {
+	if release.Error != nil || !ValidReleaseTagIDs(collector.last()) ||
+		!strings.EqualFold(release.ID, id) || strings.TrimSpace(release.Title) == "" {
 		return SearchResult{}, ErrInvalidResponse
 	}
 	raw := cloneRaw(collector.last())

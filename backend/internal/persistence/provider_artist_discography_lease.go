@@ -64,7 +64,7 @@ func readDiscographySnapshot(ctx context.Context, db bun.IDB, key ArtistDiscogra
 		return nil, errors.New("artist discography: invalid snapshot hints")
 	}
 	for i := range snapshot.ReleaseKeys {
-		if snapshot.ReleaseHints[i].ReleaseID != snapshot.ReleaseKeys[i] {
+		if !providerValidMBID(snapshot.ReleaseKeys[i]) || snapshot.ReleaseHints[i].ReleaseID != snapshot.ReleaseKeys[i] {
 			return nil, errors.New("artist discography: snapshot hints do not match membership")
 		}
 	}

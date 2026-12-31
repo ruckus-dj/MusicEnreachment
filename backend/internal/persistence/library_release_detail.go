@@ -438,7 +438,7 @@ func loadMusicBrainzArtistMBIDs(ctx context.Context, tx bun.IDB, artistIDs []uui
 		}
 		for key := range keys {
 			mbid, err := uuid.Parse(key)
-			if err != nil || !strings.EqualFold(key, mbid.String()) {
+			if err != nil || mbid == uuid.Nil || !strings.EqualFold(key, mbid.String()) {
 				continue
 			}
 			value := mbid

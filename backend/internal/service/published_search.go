@@ -4,69 +4,96 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
 	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 )
 
-// SearchPublishedAlbum dispatches catalog discovery and pair updates for CURRENT.
-// Binding admission owns the coverage check and any change of catalog.
-func (fetch *ProviderFetchService) SearchPublishedAlbum(ctx context.Context, args persistence.PublishedSearchArgs, local *MatchingLocalCatalogSnapshotService) error {
+// PublishedSearch keeps catalog evaluation outside the read and completion
+// transactions. Only completion can acknowledge a positive proposal.
+type PublishedSearch struct {
+	Cache                    *persistence.ProviderCacheRepository
+	Now                      func() time.Time
+	EvaluatePublishedCatalog func(context.Context, persistence.PublishedSearchArgs, persistence.PublishedAlbum) (persistence.PublishedSearchResult, error)
+}
+
+func (search PublishedSearch) SearchPublishedAlbum(ctx context.Context, args persistence.PublishedSearchArgs) error {
 	if args.EditionEvent != uuid.Nil {
-		return publishedSearchError(fetch.cache.ReviewPublishedEditionPairs(ctx, args, fetch.now().UTC(), scorePublishedChanges))
+		return publishedSearchError(search.Cache.ReviewPublishedEditionPairs(ctx, args, search.Now().UTC(), scorePublishedChanges))
 	}
 	if args.LocalChanges {
-		return publishedSearchError(fetch.cache.ReviewPublishedLocalChanges(ctx, args, fetch.now().UTC(), scorePublishedChanges))
+		return publishedSearchError(search.Cache.ReviewPublishedLocalChanges(ctx, args, search.Now().UTC(), scorePublishedChanges))
 	}
-	album, err := fetch.cache.ReadPublishedSearch(ctx, args, fetch.now().UTC())
+	album, err := search.Cache.ReadPublishedSearch(ctx, args, search.Now().UTC())
 	if err != nil {
 		return publishedSearchError(err)
 	}
-	var provider catalog.CatalogProvider
-	switch args.Code {
-	case "local":
-		provider = local.provider
-	case "musicbrainz":
+	if args.Code == "musicbrainz" {
 		ctx, err = persistence.WithPublishedSearchInputs(ctx, album)
 		if err != nil {
 			return err
 		}
-		if err := fetch.checkPublishedSearchPriority(ctx); err != nil {
+		ctx = musicbrainz.WithBackgroundCheck(ctx, search.checkPublishedSearchPriority)
+		err = search.checkPublishedSearchPriority(ctx)
+	}
+	var result persistence.PublishedSearchResult
+	if err == nil {
+		result, err = search.EvaluatePublishedCatalog(ctx, args, album)
+	}
+	if errors.Is(err, errPublishedSearchYield) {
+		// Yield before evaluation or at the last pre-wire check. An ACK here
+		// would compact pages already accepted by this delivery.
+		const wait = time.Minute
+		if err := persistence.RetainPublishedSearch(ctx, args, wait); err != nil {
 			return publishedSearchError(err)
 		}
-		ctx = musicbrainz.WithBackgroundCheck(ctx, fetch.checkPublishedSearchPriority)
-		source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
-		if err != nil {
-			return err
-		}
-		if source.ID != args.SourceID || source.ConfigurationIdentity != args.ConfigurationIdentity {
-			return nil
-		}
-		scope, err := fetch.matchingLocalRecheckProviderScope(ctx, source)
-		if err != nil {
-			return err
-		}
-		provider = fetch.musicBrainzCatalog(scope)
-	default:
-		return catalog.ErrIncomplete
+		return river.JobSnooze(wait)
 	}
-	result, err := searchPublishedCatalog(ctx, album, provider, func(input persistence.PublishedAlbum, evidence persistence.PublishedSearchResult, score persistence.PublishedChangeScorer) (persistence.PublishedSearchResult, error) {
-		return fetch.cache.ScorePublishedSearch(ctx, args, fetch.now().UTC(), input, evidence, score)
-	})
 	if err != nil {
 		return publishedSearchError(err)
 	}
-	return publishedSearchError(fetch.cache.CompletePublishedSearch(ctx, args, fetch.now().UTC(), album, result))
+	return publishedSearchError(search.Cache.CompletePublishedSearch(ctx, args, search.Now().UTC(), album, result))
+}
+
+func (fetch *ProviderFetchService) PublishedSearch(local *MatchingLocalCatalogSnapshotService) PublishedSearch {
+	return PublishedSearch{Cache: fetch.cache, Now: fetch.now, EvaluatePublishedCatalog: func(ctx context.Context, args persistence.PublishedSearchArgs, album persistence.PublishedAlbum) (persistence.PublishedSearchResult, error) {
+		var provider catalog.CatalogProvider
+		switch args.Code {
+		case "local":
+			provider = local.provider
+		case "musicbrainz":
+			source, err := fetch.ResolveCurrentMusicBrainzSource(ctx)
+			if err != nil {
+				return persistence.PublishedSearchResult{}, err
+			}
+			if source.ID != args.SourceID || source.ConfigurationIdentity != args.ConfigurationIdentity {
+				return persistence.PublishedSearchResult{}, persistence.ErrIncomingMatchConflict
+			}
+			scope, err := fetch.matchingLocalRecheckProviderScope(ctx, source)
+			if err != nil {
+				return persistence.PublishedSearchResult{}, err
+			}
+			provider = fetch.musicBrainzCatalog(scope)
+		default:
+			return persistence.PublishedSearchResult{}, catalog.ErrIncomplete
+		}
+		return searchPublishedCatalog(ctx, album, provider, func(input persistence.PublishedAlbum, evidence persistence.PublishedSearchResult, score persistence.PublishedChangeScorer) (persistence.PublishedSearchResult, error) {
+			return fetch.cache.ScorePublishedSearch(ctx, args, fetch.now().UTC(), input, evidence, score)
+		})
+	}}
 }
 
 var errPublishedSearchYield = errors.New("published search yielded to foreground work")
 
-func (fetch *ProviderFetchService) checkPublishedSearchPriority(ctx context.Context) error {
-	busy, err := fetch.cache.RequiredMusicBrainzWorkReady(ctx)
+func (search PublishedSearch) checkPublishedSearchPriority(ctx context.Context) error {
+	busy, err := search.Cache.RequiredMusicBrainzWorkReady(ctx)
 	if err != nil {
 		return err
 	}
@@ -82,7 +109,12 @@ func publishedSearchError(err error) error {
 	if errors.Is(err, persistence.ErrEditionScoreBlocked) || errors.Is(err, persistence.ErrEditionOutcomeWrite) {
 		return err
 	}
-	if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrMatchingAlbumReview) || errors.Is(err, errPublishedSearchYield) {
+	// NOWAIT can carry the same domain sentinel as a stale delivery. River
+	// must retain the accepted pages until the same owner can retry.
+	if deliverydiagnostic.SQLStateOf(err) == "55P03" || persistence.IsPublishedBindingBusy(err) {
+		return err
+	}
+	if errors.Is(err, persistence.ErrIncomingMatchConflict) || errors.Is(err, persistence.ErrMatchingAlbumReview) {
 		return nil
 	}
 	return err

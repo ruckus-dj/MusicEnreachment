@@ -3,8 +3,8 @@ package catalog
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
-	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
@@ -80,6 +80,11 @@ func ManualPage(kind string, raw json.RawMessage) (ManualPickerPage, error) {
 		if page.Artists == nil {
 			return ManualPickerPage{}, errors.New("missing MusicBrainz artist page")
 		}
+		for _, artist := range *page.Artists {
+			if !ValidMBID(artist.ID) {
+				return ManualPickerPage{}, errors.New("invalid MusicBrainz artist key")
+			}
+		}
 		page.Releases = nil
 		return page, nil
 	}
@@ -92,11 +97,10 @@ func ManualPage(kind string, raw json.RawMessage) (ManualPickerPage, error) {
 	}
 	for i := range *page.Releases {
 		card := &(*page.Releases)[i]
-		id, err := uuid.Parse(card.ID)
-		if err != nil || id == uuid.Nil {
+		if !ValidMBID(card.ID) {
 			return ManualPickerPage{}, errors.New("invalid MusicBrainz release key")
 		}
-		card.ID = id.String()
+		card.ID = strings.ToLower(card.ID)
 		card.URL = ReleaseURLPrefix + card.ID
 		card.Title = domain.ReleaseTitle(card.Title, card.Disambiguation)
 	}

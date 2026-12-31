@@ -480,8 +480,27 @@ func TestNormalizeMusicBrainzSearchAndRecordingLookupRemainPartial(t *testing.T)
 }
 
 func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.T) {
+	zero := uuid.Nil.String()
+	for _, tc := range []struct {
+		name      string
+		normalize func(musicbrainz.SearchResult) (persistence.ProviderGraph, error)
+		raw       string
+	}{
+		{"artist", NormalizeMusicBrainzArtistSearch, `{"id":"` + zero + `","name":"Artist"}`},
+		{"release", NormalizeMusicBrainzReleaseSearch, `{"id":"` + zero + `","title":"Album"}`},
+		{"browse", NormalizeMusicBrainzArtistReleaseBrowse, `{"id":"` + zero + `","title":"Album"}`},
+		{"recording", NormalizeMusicBrainzRecordingSearch, `{"id":"` + zero + `","title":"Song"}`},
+		{"release group", NormalizeMusicBrainzReleaseSearch, `{"id":"` + releaseMBID + `","title":"Album","release-group":{"id":"` + zero + `"}}`},
+		{"nested release", NormalizeMusicBrainzRecordingSearch, `{"id":"` + recordingMBID + `","title":"Song","releases":[{"id":"` + zero + `","title":"Album"}]}`},
+	} {
+		result := musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: json.RawMessage(tc.raw)}}}
+		if _, err := tc.normalize(result); err == nil {
+			t.Fatalf("%s normalized a zero MBID", tc.name)
+		}
+	}
+
 	artists, err := NormalizeMusicBrainzArtistSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{
-		ID: artistMBID, Name: "Artist", Raw: json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","disambiguation":"band","future":true}`),
+		ID: artistMBID, Name: "Artist", Raw: json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","disambiguation":"band","future":true,"genres":[{"name":"rock"}]}`),
 	}}})
 	if err != nil {
 		t.Fatal(err)
@@ -491,6 +510,11 @@ func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.
 	}
 	if !strings.Contains(string(artists.Artists[0].RawSource), `"future"`) {
 		t.Fatalf("raw artist source lost: %s", artists.Artists[0].RawSource)
+	}
+
+	if _, present := artists.Entities[0].FieldEvidence["genres"]; present || strings.Contains(string(artists.Entities[0].Fields), `"genres"`) ||
+		!strings.Contains(string(artists.Entities[0].RawSource), `"genres"`) {
+		t.Fatalf("sparse genres must remain raw evidence only: %+v", artists.Entities[0])
 	}
 
 	releases, err := NormalizeMusicBrainzArtistReleaseBrowse(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{
@@ -515,7 +539,7 @@ func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.
 }
 
 func TestNormalizeMusicBrainzArtistLookupRetainsDirectFields(t *testing.T) {
-	raw := json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","sort-name":"Artist, The","genres":[{"name":"rock"}],"relations":[]}`)
+	raw := json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","sort-name":"Artist, The","genres":[{"id":"66666666-6666-4666-8666-666666666666","name":"rock"}],"relations":[]}`)
 	graph, err := NormalizeMusicBrainzArtistLookup(musicbrainz.LookupResult{Entity: musicbrainz.Entity{Raw: raw}})
 	if err != nil {
 		t.Fatal(err)

@@ -1271,6 +1271,9 @@ func providerLookupObjectIdentity(raw json.RawMessage, key string) bool {
 	if json.Unmarshal(raw, &fields) != nil || fields == nil {
 		return false
 	}
+	if _, err := musicbrainz.DecodeGenres(fields["genres"]); err != nil {
+		return false
+	}
 	value, present := fields["id"]
 	if !present {
 		return true

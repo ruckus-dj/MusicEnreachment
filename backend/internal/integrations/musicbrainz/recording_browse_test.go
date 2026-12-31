@@ -84,9 +84,9 @@ func browseRecordings(t *testing.T, expected []string, pages ...browsePage) (map
 func TestBrowseRecordingsByReleaseWholeCopy(t *testing.T) {
 	t.Parallel()
 	const empty = `{"id":"` + browseTrackA + `","title":"Song","length":null,"artist-credit":[],` +
-		`"genres":[{"name":"folk"},{"name":"rock"}],"isrcs":["USAAA2600001","USAAA2600002"],"relations":[]}`
+		`"genres":[{"id":"77777777-7777-4777-8777-777777777777","name":"folk"},{"id":"66666666-6666-4666-8666-666666666666","name":"rock"}],"isrcs":["USAAA2600001","USAAA2600002"],"relations":[]}`
 	const full = `{"title":"Song","id":"` + browseTrackA + `","length":null,"artist-credit":[],` +
-		`"genres":[{"name":"rock"},{"name":"folk"}],"isrcs":["USAAA2600002","USAAA2600001"],` +
+		`"genres":[{"id":"66666666-6666-4666-8666-666666666666","name":"rock"},{"id":"77777777-7777-4777-8777-777777777777","name":"folk"}],"isrcs":["USAAA2600002","USAAA2600001"],` +
 		`"relations":[{"type":"performance","target-type":"work","work":{"id":"55555555-5555-4555-8555-555555555555","title":"Work"}}]}`
 
 	b := browseItem(browseTrackB)
@@ -234,6 +234,17 @@ func TestBrowseRecordingsByReleaseInvalidItems(t *testing.T) {
 	t.Parallel()
 	a, b := browseItem(browseTrackA), browseItem(browseTrackB)
 	missingLength := strings.Replace(browseItem(browseTrackC), `"length":null,`, "", 1)
+	badGenre := strings.Replace(a, `"genres":[]`, `"genres":[{"name":"folk"}]`, 1)
+	if ValidateBrowsedRecording(browseTrackA, []byte(badGenre)) {
+		t.Fatal("stored recording with unusable genres passed validation")
+	}
+	cards, err := browseRecordings(t, []string{browseTrackA, browseTrackB, browseTrackA},
+		browsePage{0, 3, []string{badGenre}},
+		browsePage{1, 3, []string{b, a}},
+	)
+	if err != nil || len(cards) != 1 || string(cards[browseTrackB].Raw) != b || cards[browseTrackB].Offset != 1 {
+		t.Fatalf("bad genre revived or discarded the next page: %v err=%v", cards, err)
+	}
 	invalidRelations := strings.Replace(a, `"relations":[]`, `"relations":[{}]`, 1)
 	got, err := browseRecordings(t, []string{browseTrackA, browseTrackB, browseTrackC, browseTrackA, browseTrackA},
 		browsePage{0, 5, []string{a, b, missingLength, invalidRelations}},

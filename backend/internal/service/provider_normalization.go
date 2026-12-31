@@ -37,7 +37,7 @@ func NormalizeMusicBrainzArtistSearch(result musicbrainz.SearchResult) (persiste
 			return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz artist: %w", err)
 		}
 		id, name := stringField(raw, "id"), stringField(raw, "name")
-		if !validMBIDString(id) || name == "" || entity.Title != "" {
+		if !validProviderMBID(id) || name == "" || entity.Title != "" {
 			return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz artist is missing a valid id or name")
 		}
 		key := strings.ToLower(id)
@@ -63,7 +63,7 @@ func NormalizeMusicBrainzArtistLookup(result musicbrainz.LookupResult) (persiste
 		return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz artist: %w", err)
 	}
 	id, name := stringField(raw, "id"), stringField(raw, "name")
-	if !validMBIDString(id) || name == "" {
+	if !validProviderMBID(id) || name == "" {
 		return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz artist is missing a valid id or name")
 	}
 	key := strings.ToLower(id)
@@ -158,7 +158,7 @@ func NormalizeMusicBrainzRecordingLookup(result musicbrainz.LookupResult) (persi
 			return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz release: %w", err)
 		}
 		id := stringField(summary, "id")
-		if !validMBIDString(id) {
+		if !validProviderMBID(id) {
 			return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz release is missing a valid id")
 		}
 		key := strings.ToLower(id)
@@ -175,8 +175,11 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 		return fmt.Errorf("decode MusicBrainz release: %w", err)
 	}
 	id, title := stringField(raw, "id"), stringField(raw, "title")
-	if !validMBIDString(id) || title == "" {
+	if !validProviderMBID(id) || title == "" {
 		return fmt.Errorf("MusicBrainz release is missing a valid id or title")
+	}
+	if !complete && !musicbrainz.ValidReleaseTagIDs(data) {
+		return musicbrainz.ErrInvalidResponse
 	}
 	title = domain.ReleaseTitle(title, stringField(raw, "disambiguation"))
 	// Credits are one ordered observation. At equal authority keep the first
@@ -341,7 +344,7 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 			trackMBID := stringField(trackRaw, "id")
 			trackKey := fmt.Sprintf("musicbrainz:track:%s:%d:%d:%s", strings.ToLower(id), mediumIndex, trackIndex, strings.ToLower(recordingID))
 			trackID := uuid.NewSHA1(uuid.NameSpaceURL, []byte(trackKey))
-			if validMBIDString(trackMBID) {
+			if validProviderMBID(trackMBID) {
 				trackID = musicbrainz.ReleaseTrackID(id, trackMBID)
 			}
 			normalizedTrack := persistence.ProviderReleaseTrack{
@@ -460,7 +463,7 @@ func normalizeRecordingCard(data json.RawMessage, graph *persistence.ProviderGra
 		return fmt.Errorf("decode MusicBrainz recording: %w", err)
 	}
 	id, title := stringField(raw, "id"), stringField(raw, "title")
-	if !validMBIDString(id) || (card && title == "") {
+	if !validProviderMBID(id) || (card && title == "") {
 		return fmt.Errorf("MusicBrainz recording is missing a valid id or title")
 	}
 	recording := persistence.ProviderRecording{
@@ -498,6 +501,15 @@ func appendSourceEntity(graph *persistence.ProviderGraph, kind, id, name string,
 	for key, value := range raw {
 		if key == "id" {
 			continue
+		}
+		if key == "genres" {
+			if _, err := musicbrainz.DecodeGenres(value); err != nil {
+				if authority == 3 {
+					return err
+				}
+				// Sparse search data remains in RawSource, without field evidence.
+				continue
+			}
 		}
 		canonical, err := canonicalMusicBrainzField(value)
 		if err != nil {
@@ -597,7 +609,7 @@ func normalizeCredits(releaseID string, rawCredits json.RawMessage, graph *persi
 		}
 		id := stringField(artist, "id")
 		name := stringField(artist, "name")
-		if !validMBIDString(id) {
+		if !validProviderMBID(id) {
 			continue
 		}
 		artistKey := strings.ToLower(id)
@@ -636,7 +648,7 @@ func appendArtistIdentities(rawCredits json.RawMessage, graph *persistence.Provi
 			continue
 		}
 		id := stringField(artist, "id")
-		if !validMBIDString(id) {
+		if !validProviderMBID(id) {
 			continue
 		}
 		artistKey := strings.ToLower(id)
@@ -704,11 +716,6 @@ func musicBrainzTrackLength(raw json.RawMessage) *int64 {
 		return nil
 	}
 	return length
-}
-
-func validMBIDString(value string) bool {
-	id, err := uuid.Parse(value)
-	return err == nil && strings.EqualFold(value, id.String())
 }
 
 func cloneJSON(value json.RawMessage) json.RawMessage {

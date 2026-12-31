@@ -33,6 +33,18 @@ func (p publishedCatalogStub) Candidates(_ context.Context, members []domain.Cat
 }
 
 func TestPublishedSearchFromCurrent(t *testing.T) {
+	if publishedSearchError(errPublishedSearchYield) != errPublishedSearchYield {
+		t.Fatal("priority yield acknowledged without retaining the delivery")
+	}
+	for _, stale := range []error{persistence.ErrIncomingMatchConflict, persistence.ErrMatchingAlbumReview} {
+		if err := publishedSearchError(stale); err != nil {
+			t.Fatalf("stale delivery retried: %v", err)
+		}
+		busy := errors.Join(stale, testSQLStateError("55P03"))
+		if publishedSearchError(busy) != busy {
+			t.Fatalf("lost NOWAIT conflict wrapped with %v", stale)
+		}
+	}
 	for _, outcome := range []error{persistence.ErrEditionOutcomeWrite, persistence.ErrEditionScoreBlocked} {
 		if err := publishedSearchError(errors.Join(outcome, persistence.ErrIncomingMatchConflict)); !errors.Is(err, outcome) {
 			t.Fatalf("hidden scoring outcome: %v", err)

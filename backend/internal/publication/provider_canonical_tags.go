@@ -139,7 +139,7 @@ func setProviderNumberTag(tags map[string][]string, key string, value *int) {
 }
 
 func setProviderStringTag(tags map[string][]string, key, value string) {
-	if strings.TrimSpace(value) != "" {
+	if strings.TrimSpace(value) != "" && (!strings.HasPrefix(key, "MUSICBRAINZ_") || !zeroMBID(value)) {
 		tags[key] = []string{value}
 	}
 }

@@ -40,6 +40,7 @@ func TestMusicBrainzRefreshTagProjectionNoInferredClears(t *testing.T) {
 		fields   string
 		evidence map[string]catalogdb.FieldEvidence
 	}{
+		{name: "zero group is not a clear", fields: `{"release-group":{"id":"00000000-0000-0000-0000-000000000000"}}`, evidence: map[string]catalogdb.FieldEvidence{"release-group": {}}},
 		{name: "unread", fields: `{"title":"","date":null,"label-info":[],"release-group":null}`},
 		{name: "omitted", fields: `{}`, evidence: map[string]catalogdb.FieldEvidence{"title": {}, "date": {}, "label-info": {}, "release-group": {}}},
 		{name: "invalid date and incomplete objects", fields: `{"date":"not a date","label-info":[{}],"release-group":{}}`, evidence: map[string]catalogdb.FieldEvidence{"date": {}, "label-info": {}, "release-group": {}}},

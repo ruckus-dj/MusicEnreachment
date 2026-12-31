@@ -105,7 +105,7 @@ func observeArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner Arti
 		return nil, ErrArtistDiscographyProgressUnusable
 	}
 	for i, key := range progress.ReleaseKeys {
-		if progress.ReleaseHints[i].ReleaseID != key {
+		if !providerValidMBID(key) || progress.ReleaseHints[i].ReleaseID != key {
 			return nil, ErrArtistDiscographyProgressUnusable
 		}
 	}
@@ -193,7 +193,7 @@ func validateArtistDiscographyProgress(ctx context.Context, tx bun.Tx, owner Art
 			return nil, errors.New("artist discography: invalid release")
 		}
 		id, err := uuid.Parse(release.ID)
-		if err != nil || !strings.EqualFold(release.ID, id.String()) {
+		if err != nil || id == uuid.Nil || !strings.EqualFold(release.ID, id.String()) {
 			return nil, errors.New("artist discography: invalid release id")
 		}
 		key := id.String()
@@ -422,8 +422,7 @@ func (repository *ProviderCacheRepository) CompleteArtistDiscography(ctx context
 	releaseKeys := make([]string, 0, len(completion.ReleaseKeys))
 	seenReleases := make(map[string]struct{}, len(completion.ReleaseKeys))
 	for _, key := range completion.ReleaseKeys {
-		parsed, err := uuid.Parse(key)
-		if err != nil || parsed.String() != key {
+		if !validCanonicalID(key) {
 			return fmt.Errorf("complete artist discography: accepted release key is invalid")
 		}
 		if _, duplicate := seenReleases[key]; duplicate {
@@ -547,8 +546,7 @@ func saveDiscographyMembership(ctx context.Context, tx bun.Tx, completion Artist
 		return 0, errors.New("discography membership count mismatch")
 	}
 	for i, key := range sortedKeys {
-		parsed, err := uuid.Parse(key)
-		if err != nil || parsed.String() != key || (i > 0 && sortedKeys[i-1] >= key) || sortedHints[i].ReleaseID != key {
+		if !validCanonicalID(key) || (i > 0 && sortedKeys[i-1] >= key) || sortedHints[i].ReleaseID != key {
 			return 0, errors.New("invalid ordered discography membership")
 		}
 	}
@@ -641,7 +639,7 @@ func consumeDiscographyWalk(ctx context.Context, tx bun.Tx, owner ArtistDiscogra
 func canonicalArtistMBID(value string) (uuid.UUID, error) {
 	trimmed := strings.TrimSpace(value)
 	artist, err := uuid.Parse(trimmed)
-	if err != nil || !strings.EqualFold(trimmed, artist.String()) {
+	if err != nil || artist == uuid.Nil || !strings.EqualFold(trimmed, artist.String()) {
 		return uuid.Nil, errors.New("artist MusicBrainz id is invalid")
 	}
 	return artist, nil

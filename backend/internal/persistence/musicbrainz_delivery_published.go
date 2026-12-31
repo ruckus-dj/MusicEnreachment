@@ -58,6 +58,28 @@ func WithPublishedSearchInputs(ctx context.Context, album PublishedAlbum) (conte
 	}), nil
 }
 
+// RetainPublishedSearch extends the same live reservation across a River
+// snooze. Use the replay fence: a saved 404 may not have been consumed yet.
+// No new request is reserved and no accepted page is changed.
+func RetainPublishedSearch(ctx context.Context, args PublishedSearchArgs, wait time.Duration) error {
+	d, _ := ctx.Value(musicBrainzJobKey{}).(*musicBrainzDelivery)
+	if d == nil || wait <= 0 {
+		return ErrMusicBrainzDeliveryJournal
+	}
+	bound, _ := d.args.(*PublishedSearchArgs)
+	if bound == nil || *bound != args {
+		return ErrMusicBrainzDeliveryJournal
+	}
+	return d.transaction(ctx, false, func(tx bun.Tx) error {
+		return writeCurrentMatchingRow(ctx, tx, "retain published search",
+			`UPDATE catalog_search_schedule SET retry_after=GREATEST(retry_after,
+				clock_timestamp()+? * interval '1 microsecond'+interval '15 minutes')
+			WHERE release_id=? AND code='musicbrainz' AND delivery_id=? AND mb_river_job_id=?
+			AND NOT edition_reserved AND retry_after>clock_timestamp()`,
+			wait.Microseconds(), args.ReleaseID, args.DeliveryID, d.job.ID)
+	})
+}
+
 func lockPublishedDelivery(ctx context.Context, tx bun.Tx, args PublishedSearchArgs, jobID int64, admission bool) error {
 	if args.Code != "musicbrainz" || args.LocalChanges || args.EditionEvent != uuid.Nil || args.DeliveryID == uuid.Nil {
 		return ErrMusicBrainzDeliveryJournal

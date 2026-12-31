@@ -108,7 +108,10 @@ func CanonicalMBID(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.ToLower(parsed.String()), nil
+	if parsed == uuid.Nil {
+		return "", errors.New("invalid zero MusicBrainz id")
+	}
+	return parsed.String(), nil
 }
 
 func ValidMBID(value string) bool {

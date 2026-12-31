@@ -28,7 +28,7 @@ import (
 
 // Exercise the CURRENT join, River reservation and rollback of a release
 // binding when its track cannot be added in the same transaction.
-func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
+func CheckPublishedSearchPinnedAlbumPostgreSQL(t *testing.T, run func(context.Context, *ProviderCacheRepository, PublishedSearchArgs, time.Time, func(context.Context, PublishedAlbum) (PublishedSearchResult, error)) error) {
 	t.Parallel()
 	ctx := t.Context()
 	base := preparePublicationResultFixture(t)
@@ -701,7 +701,7 @@ func TestPublishedSearchPinnedAlbumPostgreSQL(t *testing.T) {
 	if !t.Run("post-score River NOWAIT and recovery", func(t *testing.T) {
 		input := album
 		input.Snapshot = snapshot
-		checkPublishedScoreRecovery(t, f, client, job, input, now, proposal)
+		checkPublishedScoreRecovery(t, f, client, job, input, now, proposal, run)
 		completed = true
 	}) {
 		return

@@ -294,6 +294,13 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
 		t.Fatalf("short search page on recovery: captured=%t err=%v", ok, err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=jsonb_set(?::jsonb,'{artists,1,id}',to_jsonb(?::text)) WHERE request_id=?`,
+		string(responseA), uuid.Nil.String(), requestID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
+		t.Fatalf("zero artist on recovery: captured=%t err=%v", ok, err)
+	}
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=?::jsonb WHERE request_id=?`, string(responseA), requestID); err != nil {
 		t.Fatal(err)
 	}

@@ -409,7 +409,9 @@ func checkPublishedLog(t *testing.T, logs *bytes.Buffer, stamp deliverydiagnosti
 
 // A real NOWAIT on another connection separates the committed journal page
 // from the positive proposal, which only completion can apply.
-func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *river.Client[*sql.Tx], args PublishedSearchArgs, album PublishedAlbum, now time.Time, proposal PublishedSearchResult) {
+func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *river.Client[*sql.Tx], args PublishedSearchArgs, album PublishedAlbum, now time.Time, proposal PublishedSearchResult,
+	run func(context.Context, *ProviderCacheRepository, PublishedSearchArgs, time.Time, func(context.Context, PublishedAlbum) (PublishedSearchResult, error)) error,
+) {
 	t.Helper()
 	ctx, db := t.Context(), f.f.db
 	exec := musicBrainzMergeTestExec(t, ctx, db)
@@ -430,65 +432,131 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 		t.Fatal(err)
 	}
 	var logs bytes.Buffer
-	score := func() (context.Context, deliverydiagnostic.ExecutionStamp, PublishedSearchResult) {
-		t.Helper()
-		delivery, stamp := publishedClaim(t, db, client, args, album, &logs)
-		found, err := provider.SearchArtists(delivery, "fixture", 0, 1)
-		if err != nil || string(found.Raw) != page || sends != 1 {
-			t.Fatalf("accepted page: sends=%d err=%v", sends, err)
-		}
-		got, err := f.cache.ScorePublishedSearch(delivery, args, now, album, PublishedSearchResult{Evidence: proposal.Evidence},
-			func(_ context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
-				if err := input.AdmitEdition("positive"); err != nil {
-					return PublishedSearchResult{}, err
-				}
-				scores++
-				return proposal, nil
-			})
-		if err != nil || got.Target != proposal.Target || len(got.Pairs) != 1 {
-			t.Fatalf("positive trial: %v", err)
-		}
-		checkPublishedLog(t, &logs, stamp, map[string]any{"phase": "score", "owner_verified": true, "admitted": true,
-			"replayed": false, "score_outcome": "positive", "commit": "unconfirmed", "success": true})
-		return delivery, stamp, got
-	}
-	delivery, first, got := score()
-	competitor, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = competitor.Rollback() }()
-	if _, err := competitor.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, first.JobID); err != nil {
-		t.Fatal(err)
-	}
-	err = f.cache.CompletePublishedSearch(delivery, args, now, album, got)
-	assertTrackEditionSQLState(t, err, "55P03")
-	if errors.Is(err, ErrIncomingMatchConflict) {
-		t.Fatal("busy River owner classified as stale")
-	}
-	checkPublishedLog(t, &logs, first, map[string]any{"phase": "complete", "owner_verified": false, "sqlstate": "55P03",
-		"lock_target": "river_nowait", "commit": "unconfirmed", "success": false})
-	if err := competitor.Rollback(); err != nil {
-		t.Fatal(err)
-	}
+	var previous deliverydiagnostic.ExecutionStamp
+	var delivery context.Context
 	var retained bool
-	if err := db.NewRaw(`SELECT s.last_success_at IS NULL AND j.state='running' AND j.attempt=? AND j.attempted_at=?
-		AND NOT jsonb_exists(s.edition_score_outcomes,'search') AND NOT jsonb_exists(s.edition_score_outcomes,'miss:search')
-		AND NOT EXISTS (SELECT FROM provider_local_release WHERE local_release_id=s.release_id AND provider_id=?)
-		AND (SELECT count(*) FROM provider_musicbrainz_delivery WHERE obligation=j.metadata->>'mb_scope'
-			AND job_id=j.id AND state='complete' AND attempts=1 AND status=200)=1
-		FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id WHERE s.delivery_id=? AND j.id=?`,
-		first.Attempt, first.AttemptedAt, f.source.ProviderID, args.DeliveryID, first.JobID).Scan(ctx, &retained); err != nil || !retained || scores != 1 {
-		t.Fatalf("owner, page or application changed: %v", err)
+	for i, target := range []string{"river_nowait", "local_release", ""} {
+		if target == "" {
+			// A foreground job can arrive before recovery or after the first
+			// priority check, just before a new request would reach the wire.
+			for _, prewire := range []bool{false, true} {
+				var foreground int64
+				enqueue := func() {
+					t.Helper()
+					if err := db.NewRaw(`INSERT INTO river_job(kind,queue,args,max_attempts,state,scheduled_at)
+						VALUES ('provider_fetch_v1',?,'{}',1,'available',clock_timestamp()) RETURNING id`,
+						MusicBrainzFetchQueue).Scan(ctx, &foreground); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !prewire {
+					enqueue()
+				}
+				claim, stamp := publishedClaim(t, db, client, args, album, &logs)
+				var minimum time.Time
+				if err := db.NewRaw(`SELECT GREATEST(retry_after,clock_timestamp()+interval '16 minutes')
+					FROM catalog_search_schedule WHERE delivery_id=?`, args.DeliveryID).Scan(ctx, &minimum); err != nil {
+					t.Fatal(err)
+				}
+				err := run(claim, f.cache, args, now, func(ctx context.Context, _ PublishedAlbum) (PublishedSearchResult, error) {
+					if !prewire {
+						t.Fatal("foreground work did not prevent evaluation")
+					}
+					enqueue()
+					_, err := provider.SearchArtists(ctx, "another page", 0, 1)
+					return PublishedSearchResult{}, err
+				})
+				var wait *river.JobSnoozeError
+				if !errors.As(err, &wait) || wait.Duration != time.Minute || musicbrainz.DeliveryDeferred(claim) ||
+					stamp.JobID != previous.JobID || stamp.Attempt != previous.Attempt+1 || sends != 1 || scores != 2 || logs.Len() != 0 {
+					t.Fatalf("priority yield prewire=%v sends=%d scores=%d err=%v", prewire, sends, scores, err)
+				}
+				if err := db.NewRaw(`SELECT s.retry_after>=? AND s.last_success_at IS NULL
+					AND NOT jsonb_exists(j.metadata,'mb_successor') AND NOT jsonb_exists(j.metadata,'mb_terminal')
+					AND (SELECT count(*)=1 AND bool_and(state='complete' AND attempts=1 AND status=200)
+						FROM provider_musicbrainz_delivery WHERE obligation=j.metadata->>'mb_scope')
+					FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id
+					WHERE s.delivery_id=? AND j.id=? AND j.attempt=? AND j.attempted_at=? AND j.state='running'`,
+					minimum, args.DeliveryID, stamp.JobID, stamp.Attempt, stamp.AttemptedAt).Scan(ctx, &retained); err != nil || !retained {
+					t.Fatalf("priority yield lost the reservation or journal: %v", err)
+				}
+				// Model River's unspent attempt and advance directly to the next claim.
+				exec(`UPDATE river_job SET state='scheduled',attempt=attempt-1,scheduled_at=clock_timestamp() WHERE id=?`, stamp.JobID)
+				exec(`DELETE FROM river_job WHERE id=?`, foreground)
+			}
+		}
+		claim, stamp := publishedClaim(t, db, client, args, album, &logs)
+		if i > 0 && (stamp.JobID != previous.JobID || stamp.Attempt != previous.Attempt+1 || stamp.Reference() == previous.Reference()) {
+			t.Fatal("unexpected recovery execution")
+		}
+		previous, delivery = stamp, claim
+		var competitor bun.Tx
+		err := run(claim, f.cache, args, now, func(ctx context.Context, current PublishedAlbum) (PublishedSearchResult, error) {
+			found, err := provider.SearchArtists(ctx, "fixture", 0, 1)
+			if err != nil || string(found.Raw) != page || sends != 1 {
+				t.Fatalf("accepted page: sends=%d err=%v", sends, err)
+			}
+			current.Snapshot = album.Snapshot
+			got, err := f.cache.ScorePublishedSearch(ctx, args, now, current, PublishedSearchResult{Evidence: proposal.Evidence},
+				func(_ context.Context, _ string, input PublishedAlbum) (PublishedSearchResult, error) {
+					if err := input.AdmitEdition("positive"); err != nil {
+						return PublishedSearchResult{}, err
+					}
+					scores++
+					return proposal, nil
+				})
+			if err != nil || got.Target != proposal.Target || len(got.Pairs) != 1 {
+				t.Fatalf("positive trial: %v", err)
+			}
+			checkPublishedLog(t, &logs, stamp, map[string]any{"phase": "score", "owner_verified": true, "admitted": true,
+				"replayed": false, "score_outcome": "positive", "commit": "unconfirmed", "success": true})
+			if target != "" {
+				// Hold only the selected row across the service's completion transaction.
+				competitor, err = db.BeginTx(t.Context(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = competitor.Rollback() })
+				if target == "river_nowait" {
+					_, err = competitor.ExecContext(ctx, `SELECT id FROM river_job WHERE id=? FOR UPDATE`, stamp.JobID)
+				} else {
+					_, err = competitor.ExecContext(ctx, `SELECT id FROM local_release WHERE id=? FOR UPDATE`, f.release)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			return got, nil
+		})
+		if scores != i+1 || sends != 1 {
+			t.Fatalf("unexpected recovery effects: scores=%d sends=%d", scores, sends)
+		}
+		if target == "" {
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPublishedLog(t, &logs, stamp, map[string]any{"phase": "complete", "owner_verified": true, "commit": "completion", "success": true})
+			break
+		}
+		assertTrackEditionSQLState(t, err, "55P03")
+		if errors.Is(err, ErrIncomingMatchConflict) != (target == "local_release") {
+			t.Fatalf("unexpected domain conflict for %s", target)
+		}
+		checkPublishedLog(t, &logs, stamp, map[string]any{"phase": "complete", "owner_verified": false, "sqlstate": "55P03",
+			"lock_target": target, "commit": "unconfirmed", "success": false})
+		if err := competitor.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.NewRaw(`SELECT s.last_success_at IS NULL AND j.state='running' AND j.attempt=? AND j.attempted_at=?
+			AND NOT jsonb_exists(s.edition_score_outcomes,'search') AND NOT jsonb_exists(s.edition_score_outcomes,'miss:search')
+			AND NOT EXISTS (SELECT FROM provider_local_release WHERE local_release_id=s.release_id AND provider_id=?)
+			AND (SELECT count(*) FROM provider_musicbrainz_delivery WHERE obligation=j.metadata->>'mb_scope'
+				AND job_id=j.id AND state='complete' AND attempts=1 AND status=200)=1
+			FROM catalog_search_schedule s JOIN river_job j ON j.id=s.mb_river_job_id WHERE s.delivery_id=? AND j.id=?`,
+			stamp.Attempt, stamp.AttemptedAt, f.source.ProviderID, args.DeliveryID, stamp.JobID).Scan(ctx, &retained); err != nil || !retained {
+			t.Fatalf("owner, page or application changed: %v", err)
+		}
 	}
-	delivery, next, got := score()
-	if next.JobID != first.JobID || next.Attempt != first.Attempt+1 || next.Reference() == first.Reference() || scores != 2 || sends != 1 {
-		t.Fatal("unexpected recovery execution or effect count")
-	}
-	if err := f.cache.CompletePublishedSearch(delivery, args, now, album, got); err != nil {
-		t.Fatal(err)
-	}
-	checkPublishedLog(t, &logs, next, map[string]any{"phase": "complete", "owner_verified": true, "commit": "completion", "success": true})
 	if err := db.NewRaw(`SELECT delivery_id IS NULL AND mb_river_job_id IS NULL AND retry_after IS NULL AND last_success_at=?
 		AND (SELECT count(*) FROM provider_local_release WHERE local_release_id=? AND provider_id=? AND method='automatic')=1
 		AND (SELECT count(*) FROM river_job WHERE args->>'delivery_id'=?::text)=1
@@ -497,9 +565,21 @@ func checkPublishedScoreRecovery(t *testing.T, f pendingGraphFixture, client *ri
 		t.Fatalf("unexpected binding or completion: %v", err)
 	}
 	exec(`UPDATE catalog_search_schedule SET first_seen_at=? WHERE release_id=? AND code='musicbrainz'`, firstSeen, f.release)
-	exec(`UPDATE river_job SET state='completed',finalized_at=clock_timestamp() WHERE id=?`, next.JobID)
-	if _, err := db.DB.ExecContext(ctx, CompactMusicBrainzDeliverySQL, next.JobID, next.Attempt, next.AttemptedAt); err != nil {
+	var ack int64
+	if err := db.NewRaw(`UPDATE river_job SET state='completed',finalized_at=clock_timestamp()
+		WHERE id=? AND state='running' AND attempt=? AND attempted_at=? RETURNING id`,
+		previous.JobID, previous.Attempt, previous.AttemptedAt).Scan(ctx, &ack); err != nil || ack != previous.JobID {
+		t.Fatalf("expected one ACK for the successful claim: %v", err)
+	}
+	if _, err := db.DB.ExecContext(ctx, CompactMusicBrainzDeliverySQL, ack, previous.Attempt, previous.AttemptedAt); err != nil {
 		t.Fatal(err)
+	}
+	err = run(delivery, f.cache, args, now, func(context.Context, PublishedAlbum) (PublishedSearchResult, error) {
+		t.Fatal("stale worker entered evaluation after ACK")
+		return PublishedSearchResult{}, nil
+	})
+	if err != nil || scores != 3 || sends != 1 || logs.Len() != 0 {
+		t.Fatalf("stale delivery: scores=%d sends=%d err=%v", scores, sends, err)
 	}
 }
 

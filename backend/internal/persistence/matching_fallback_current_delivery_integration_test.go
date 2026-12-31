@@ -1389,7 +1389,7 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 	}
 	// A handoff commits the predecessor before River ACK. Follow its persisted
 	// successor even if the notification arrives after the new worker starts.
-	run := func(id int64, want string, retry bool) int64 {
+	run := func(id, predecessor int64, want string, retry bool) int64 {
 		t.Helper()
 		limits := jobs.NewQueueWorkerLimits(jobs.WorkerCapacity{
 			SourceAnalysis: 1, MusicBrainzSelfHosted: 1, MusicBrainzUsesSelfHosted: true,
@@ -1401,28 +1401,69 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 			t.Fatal(err)
 		}
 		defer pool.Close()
-		if err := workers.Start(ctx); err != nil {
+		// River's notifier exits on cancellation, but reconnects on a deadline
+		// error. Forward the same scenario deadline as a cancellation.
+		workerCtx, cancelWorkers := context.WithCancel(t.Context())
+		defer cancelWorkers()
+		stopForwarding := context.AfterFunc(ctx, cancelWorkers)
+		defer stopForwarding()
+		if err := workers.Start(workerCtx); err != nil {
 			t.Fatal(err)
 		}
 		defer func() {
 			stopCtx, stop := context.WithTimeout(t.Context(), 3*time.Second)
 			defer stop()
-			if err := workers.Stop(stopCtx); err != nil {
-				t.Error(err)
+			shutdown := workers.Stop
+			if ctx.Err() != nil || t.Failed() {
+				shutdown = workers.StopAndCancel
+			}
+			if err := shutdown(stopCtx); err != nil {
+				t.Errorf("stop artist workers: %v", err)
 			}
 		}()
 		tick := time.NewTicker(10 * time.Millisecond)
 		defer tick.Stop()
+		var state string
+		var attempt int
+		var due time.Time
+		defer func() {
+			if t.Failed() {
+				t.Logf("artist job=%d predecessor=%d state=%s attempt=%d due=%s searches=%d lookups=%d pages=%d",
+					id, predecessor, state, attempt, due.UTC().Format(time.RFC3339Nano), searches.Load(), lookups.Load(), pages.Load())
+			}
+		}()
 		for {
-			var state string
-			var attempt int
 			var next int64
-			if err := f.db.NewRaw(`SELECT state,attempt,coalesce((metadata->>'mb_successor')::bigint,0)
+			if err := f.db.NewRaw(`SELECT state,attempt,scheduled_at,coalesce((metadata->>'mb_successor')::bigint,0)
 				FROM river_job WHERE id=? AND kind=? AND queue=? AND NOT jsonb_exists(metadata,'artist_catalog_outage')`,
-				id, (persistence.FallbackArtistCatalogArgs{}).Kind(), persistence.MusicBrainzFetchQueue).Scan(ctx, &state, &attempt, &next); err != nil {
+				id, (persistence.FallbackArtistCatalogArgs{}).Kind(), persistence.MusicBrainzFetchQueue).Scan(ctx, &state, &attempt, &due, &next); err != nil {
 				t.Fatalf("read artist job %d: %v", id, err)
 			}
-			if state == "available" || state == "scheduled" || state == "running" {
+			// Avoid a five-second scheduler tick per continuation or restart.
+			// JobRetry would rewrite scheduled_at. Only make an already due,
+			// committed handoff visible to the real producer. If River wins
+			// the race, the next read observes its transition.
+			if state == "scheduled" && predecessor != 0 {
+				if _, err := f.db.ExecContext(ctx, `UPDATE river_job j SET state='available'
+					FROM river_job old, provider_musicbrainz_delivery d
+					WHERE old.id=? AND old.state='completed' AND (old.metadata->>'mb_successor')::bigint=j.id
+					AND j.id=? AND j.state='scheduled' AND j.attempt=0 AND j.scheduled_at<=clock_timestamp()
+					AND j.kind=old.kind AND j.queue=old.queue AND j.args=old.args
+					AND j.metadata->>'mb_scope'=old.metadata->>'mb_scope'
+					AND d.obligation=j.metadata->>'mb_scope' AND d.job_id=j.id AND d.state='pending'
+					AND d.scheduled_at<=clock_timestamp() AND ((d.reason='continuation' AND d.attempts=0)
+						OR (d.reason IN ('network_failure','http_deadline') AND d.attempts=1 AND d.status=0))`, predecessor, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rollbackRetry := inconsistent && state == "retryable" && attempt == 1 && pages.Load() == 1
+			if rollbackRetry {
+				if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='available'
+					WHERE id=? AND state='retryable' AND attempt=1 AND scheduled_at<=clock_timestamp()`, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if state == "available" || state == "scheduled" || state == "running" || rollbackRetry {
 				select {
 				case <-ctx.Done():
 					t.Fatalf("artist job %d stuck in %s", id, state)
@@ -1430,15 +1471,8 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 				}
 				continue
 			}
-			if inconsistent && state == "retryable" && attempt == 1 && pages.Load() == 1 {
-				if _, err := f.db.ExecContext(ctx, `UPDATE river_job SET state='available',scheduled_at=clock_timestamp()
-					WHERE id=? AND state='retryable'`, id); err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
 			if (id == first || inconsistent) && state == "completed" && (attempt == 1 || inconsistent && attempt == 2) && next > 0 && next != id {
-				id = next
+				predecessor, id = id, next
 				continue
 			}
 			if state != want || attempt != 1 || id == first || (next != 0) != retry {
@@ -1452,7 +1486,7 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 	wantFact := ""
 	extraJobs := 0
 	if inconsistent {
-		terminal = run(first, "cancelled", false)
+		terminal = run(first, 0, "cancelled", false)
 		// Page 1 replays on the same job after rollback. It can dispatch
 		// page 2 there. Page 3 has its own job and must stop on attempt one.
 		extraJobs = 2
@@ -1465,23 +1499,33 @@ func runFallbackArtistCatalog(t *testing.T, status int, inconsistent bool) {
 			t.Fatalf("inconsistent walk: clean=%t requests=%d err=%v", clean, pages.Load(), err)
 		}
 	} else if status == http.StatusOK {
-		previous := run(first, "completed", true)
-		var saved bool
-		if err := f.db.NewRaw(`SELECT EXISTS (SELECT FROM provider_musicbrainz_delivery search
+		previous := run(first, 0, "completed", true)
+		// River can make a future retry available in its look-ahead window.
+		// Restart with both durable deadlines intact, even in that state.
+		var retryID int64
+		var retryAt time.Time
+		if err := f.db.NewRaw(`SELECT n.id,GREATEST(n.scheduled_at,lookup.scheduled_at) FROM provider_musicbrainz_delivery search
 			JOIN provider_musicbrainz_delivery lookup ON lookup.obligation=search.obligation
 			JOIN river_job j ON (j.metadata->>'mb_successor')::bigint=lookup.job_id
+			JOIN river_job n ON n.id=lookup.job_id AND n.args=j.args AND n.kind=j.kind AND n.queue=j.queue
 			WHERE search.job_id=? AND search.attempts=1 AND search.state='complete'
-			AND j.id=? AND lookup.attempts=1 AND lookup.state='pending' AND lookup.status=0)
+			AND j.id=? AND j.state='completed' AND j.attempt=1 AND lookup.attempts=1 AND lookup.state='pending' AND lookup.status=0
+			AND n.state IN ('scheduled','available') AND n.attempt=0 AND n.metadata->>'mb_scope'=lookup.obligation
+			AND lookup.scheduled_at IS NOT NULL
 			AND NOT EXISTS (SELECT FROM matching_fallback_stage_fact WHERE run_id=? AND stage_index=?)
 			AND NOT EXISTS (SELECT FROM incoming_match_evaluation WHERE target_run_id=?)`,
-			first, previous, f.runID, last, f.runID).Scan(ctx, &saved); err != nil || !saved {
+			first, previous, f.runID, last, f.runID).Scan(ctx, &retryID, &retryAt); err != nil || retryID == previous {
 			t.Fatalf("artist search checkpoint or pending lookup missing before restart: %v", err)
 		}
-		terminal = run(dueFallbackRetry(t, f, previous, 1), "completed", false)
+		terminal = run(retryID, previous, "completed", false)
+		var onTime bool
+		if err := f.db.NewRaw(`SELECT attempted_at>=? FROM river_job WHERE id=?`, retryAt, terminal).Scan(ctx, &onTime); err != nil || !onTime {
+			t.Fatalf("artist retry started before %s: %v", retryAt, err)
+		}
 		wantLookups++
 		wantFact = mbcatalog.ArtistNotFit
 	} else {
-		terminal = run(first, "cancelled", false)
+		terminal = run(first, 0, "cancelled", false)
 	}
 	var exact bool
 	if err := f.db.NewRaw(`SELECT p.input->>'artist_job_id'=?::text

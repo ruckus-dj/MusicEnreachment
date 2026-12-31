@@ -116,6 +116,11 @@ func (repository *ProviderCacheRepository) SaveGroupList(ctx context.Context, ar
 	if !checked.After(previous) {
 		return nil
 	}
+	for _, key := range keys {
+		if !providerValidMBID(key) {
+			return fmt.Errorf("invalid MusicBrainz release group member")
+		}
+	}
 	if keys == nil {
 		keys = []string{}
 	}

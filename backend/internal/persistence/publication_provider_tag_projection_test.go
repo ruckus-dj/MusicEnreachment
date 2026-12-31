@@ -540,6 +540,8 @@ func TestBuildPublicationProviderCanonicalTagPatchRejectsMalformedLabelAndGenreS
 		`{"genres":{}}`,
 		`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":42}]}`,
 		`{"genres":[{"name":"missing id"}]}`,
+		`{"genres":[{"id":"00000000-0000-0000-0000-000000000000","name":"Rock"}]}`,
+		`{"genres":[{"id":"00000000-0000-4000-8000-000000000001","name":"   "}]}`,
 	} {
 		t.Run(fields, func(t *testing.T) {
 			context := publicationTagProjectionFixture()

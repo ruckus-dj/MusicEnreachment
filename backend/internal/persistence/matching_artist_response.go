@@ -23,8 +23,7 @@ func validMatchingDiscographySnapshot(snapshot ArtistDiscographySnapshot) bool {
 	}
 	seen := make(map[string]bool, len(snapshot.ReleaseKeys))
 	for i, key := range snapshot.ReleaseKeys {
-		id, err := uuid.Parse(key)
-		if err != nil || id.String() != key || seen[key] || snapshot.ReleaseHints[i].ReleaseID != key {
+		if !validCanonicalID(key) || seen[key] || snapshot.ReleaseHints[i].ReleaseID != key {
 			return false
 		}
 		seen[key] = true
@@ -306,6 +305,13 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 	if kind == "provider_artist_search" {
 		if err := validateSavedArtistPage(savedKey, receipt.Payload); err != nil {
 			return nil, err
+		}
+	}
+	if kind == "provider_artist_release_browse" && strings.HasPrefix(savedKey, "artist-discography:") {
+		var snapshot ArtistDiscographySnapshot
+		if json.Unmarshal(receipt.Payload, &snapshot) != nil || !validMatchingDiscographySnapshot(snapshot) ||
+			savedKey != "artist-discography:"+snapshot.Key.ArtistMBID {
+			return nil, errors.New("invalid saved artist discography")
 		}
 	}
 	if receipt.Role != "" {
@@ -652,7 +658,7 @@ func (batch *artistReceiptBatch) capture(ctx context.Context, tx bun.Tx, fence P
 		}
 		if receipt.Kind == "provider_release_lookup" {
 			releaseKey := strings.TrimPrefix(key, "release-lookup:")
-			if id, err := uuid.Parse(releaseKey); err != nil || key != "release-lookup:"+id.String() {
+			if !validCanonicalID(releaseKey) || key != "release-lookup:"+releaseKey {
 				return errors.New("accepted artist lookup has an invalid release key")
 			}
 			if err := musicbrainz.ValidateLookupPayload("release", releaseKey, payload); err != nil {

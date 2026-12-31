@@ -218,7 +218,7 @@ func (p *Provider) lookupStatus(c *responseCollector, kind, id string) error {
 			break
 		}
 		to := strings.TrimPrefix(target.Path, prefix)
-		if !validMBID(to) || to == uuid.Nil.String() || strings.EqualFold(to, id) {
+		if !validMBID(to) || strings.EqualFold(to, id) {
 			break
 		}
 		return &EntityReplacementError{Kind: kind, FromMBID: strings.ToLower(id), ToMBID: strings.ToLower(to)}
@@ -251,7 +251,7 @@ func (p *Provider) callContext(ctx context.Context, kind requestKind) (context.C
 }
 
 func (p *Provider) LookupArtist(ctx context.Context, id string) (output LookupResult, failure error) {
-	if !validRequestedMBID(id) {
+	if !validMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz artist id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestArtistLookup)
@@ -293,7 +293,7 @@ func (p *Provider) LookupArtist(ctx context.Context, id string) (output LookupRe
 }
 
 func (p *Provider) LookupRelease(ctx context.Context, id string) (output LookupResult, failure error) {
-	if !validRequestedMBID(id) {
+	if !validMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz release id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestReleaseLookup)
@@ -334,7 +334,7 @@ func (p *Provider) LookupRelease(ctx context.Context, id string) (output LookupR
 }
 
 func (p *Provider) LookupRecording(ctx context.Context, id string) (output LookupResult, failure error) {
-	if !validRequestedMBID(id) {
+	if !validMBID(id) {
 		return LookupResult{}, errors.New("invalid musicbrainz recording id")
 	}
 	ctx, cancel, collector := p.callContext(ctx, requestRecordingLookup)
@@ -475,7 +475,7 @@ func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id stri
 	ctx, cancel, collector := p.callContext(ctx, kind)
 	defer cancel()
 	defer finishDelivery(ctx, collector, &output, &failure)
-	if !validRequestedMBID(id) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
+	if !validMBID(id) || offset < 0 || limit < 1 || limit > mb.MaxLimit {
 		return SearchResult{}, errors.New("invalid musicbrainz release browse parameters")
 	}
 	params := pageQuery(offset, limit)
@@ -541,19 +541,27 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (output Gen
 		Error  json.RawMessage `json:"error"`
 		Count  *int            `json:"genre-count"`
 		Offset *int            `json:"genre-offset"`
-		Genres []Genre         `json:"genres"`
+		Genres json.RawMessage `json:"genres"`
 	}
 	if err := json.Unmarshal(collector.last(), &decoded); err != nil {
 		return GenrePage{}, ErrInvalidResponse
 	}
-	if decoded.Error != nil || decoded.Count == nil || decoded.Offset == nil || decoded.Genres == nil || *decoded.Offset != offset {
+	genres, err := DecodeGenres(decoded.Genres)
+	if err != nil || decoded.Error != nil || decoded.Count == nil || decoded.Offset == nil || genres == nil || *decoded.Offset != offset {
 		return GenrePage{}, ErrInvalidResponse
 	}
 	// The catalog requires full pages except for the final remainder.
-	if offset > *decoded.Count || len(decoded.Genres) != min(limit, *decoded.Count-offset) {
+	if offset > *decoded.Count || len(genres) != min(limit, *decoded.Count-offset) {
 		return GenrePage{}, ErrInvalidResponse
 	}
-	return GenrePage{Count: *decoded.Count, Offset: *decoded.Offset, Genres: decoded.Genres}, nil
+	seen := make(map[string]bool, len(genres))
+	for _, genre := range genres {
+		if seen[genre.ID] {
+			return GenrePage{}, ErrInvalidResponse
+		}
+		seen[genre.ID] = true
+	}
+	return GenrePage{Count: *decoded.Count, Offset: *decoded.Offset, Genres: genres}, nil
 }
 
 type GenrePage struct {
@@ -670,11 +678,7 @@ func validateCapturedResponse(collector *responseCollector) error {
 
 func validMBID(value string) bool {
 	parsed, err := uuid.Parse(value)
-	return err == nil && strings.EqualFold(value, parsed.String())
-}
-
-func validRequestedMBID(value string) bool {
-	return validMBID(value) && value != uuid.Nil.String()
+	return err == nil && parsed != uuid.Nil && strings.EqualFold(value, parsed.String())
 }
 
 func parseScore(raw json.RawMessage) (int, bool, error) {
@@ -762,7 +766,7 @@ func projectBrowseReleases(data []byte, count, offset, requestedOffset, limit in
 			return SearchResult{}, errors.New("invalid musicbrainz release browse entity")
 		}
 		var id, title string
-		if unmarshalString(fields["id"], &id) != nil || !validMBID(id) {
+		if unmarshalString(fields["id"], &id) != nil || !validMBID(id) || !ValidReleaseTagIDs(raw) {
 			return SearchResult{}, errors.New("invalid musicbrainz release browse entity id")
 		}
 		if unmarshalString(fields["title"], &title) != nil {
@@ -821,7 +825,7 @@ func projectSearch[T any](data []byte, key string, count, offset, requestedOffse
 		}
 		var id, title, name string
 		if err := unmarshalString(fields["id"], &id); err != nil || !validMBID(id) {
-			return SearchResult{}, errors.New("invalid musicbrainz search entity id")
+			return SearchResult{}, ErrInvalidResponse
 		}
 		if fields["title"] != nil {
 			if err := unmarshalString(fields["title"], &title); err != nil {
@@ -844,7 +848,13 @@ func projectSearch[T any](data []byte, key string, count, offset, requestedOffse
 		if err != nil {
 			return SearchResult{}, err
 		}
+		if key == "recordings" && !validRecordingHitIDs(raw) {
+			return SearchResult{}, ErrInvalidResponse
+		}
 		if key == "releases" {
+			if !ValidReleaseTagIDs(raw) {
+				return SearchResult{}, ErrInvalidResponse
+			}
 			title = projectedReleaseTitle(title, fields)
 		}
 		entity := Entity{

@@ -87,6 +87,7 @@ func TestMatchingDiscographyHeadersRejectsIncompleteMembership(t *testing.T) {
 		{name: "missing hint", keys: []string{id}},
 		{name: "extra hint", hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id}}},
 		{name: "duplicate hint", keys: []string{id, id}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id}, {ReleaseID: id}}},
+		{name: "zero identity", keys: []string{"00000000-0000-0000-0000-000000000000"}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: "00000000-0000-0000-0000-000000000000"}}},
 		{name: "invalid identity", keys: []string{"invalid"}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: "invalid"}}},
 		{name: "negative count", keys: []string{id}, hints: []persistence.ArtistDiscographyReleaseHint{{ReleaseID: id, TrackCount: &negative}}},
 	}

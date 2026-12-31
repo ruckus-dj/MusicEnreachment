@@ -11,6 +11,14 @@ import (
 )
 
 func TestPublishedSearchBindingTargets(t *testing.T) {
+	if IsPublishedBindingBusy(ErrIncomingMatchConflict) {
+		t.Fatal("stale delivery classified as busy")
+	}
+	for _, busy := range []error{errAutomaticBindingBusy, errPublishedCatalogBusy} {
+		if !errors.Is(busy, ErrIncomingMatchConflict) || !IsPublishedBindingBusy(errors.Join(ErrIncomingMatchConflict, busy)) {
+			t.Fatalf("lost temporary binding conflict: %v", busy)
+		}
+	}
 	first, second := domain.MediaVariantID{1}, domain.MediaVariantID{2}
 	position, target, track := uuid.New(), uuid.New(), uuid.New()
 	album := PublishedAlbum{Positions: map[uuid.UUID]domain.MediaVariantID{position: first, uuid.New(): second}}

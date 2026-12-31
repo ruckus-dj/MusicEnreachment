@@ -2,7 +2,6 @@ package persistence
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -572,45 +571,25 @@ func acceptedRecordingArtistKeys(context PublicationProviderTagContext) ([]strin
 }
 
 func acceptedProviderGenreReferences(raw json.RawMessage) ([]librarymetadata.GenreReference, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return nil, nil
-	}
-	var entries []json.RawMessage
-	if err := json.Unmarshal(raw, &entries); err != nil {
+	entries, err := musicbrainz.DecodeGenres(raw)
+	if err != nil || entries == nil {
 		return nil, err
 	}
 	genres := make([]librarymetadata.GenreReference, 0, len(entries))
 	seen := make(map[string]struct{}, len(entries))
 	for _, entry := range entries {
-		object, err := decodeFrozenObject(entry)
-		if err != nil {
-			return nil, err
-		}
-		id, hasID, err := acceptedProviderString(object, "id")
-		if err != nil {
-			return nil, err
-		}
-		name, hasName, err := acceptedProviderString(object, "name")
-		if err != nil {
-			return nil, err
-		}
-		parsedID, parseErr := uuid.Parse(id)
-		if !hasID || !hasName || parseErr != nil || parsedID == uuid.Nil || strings.TrimSpace(name) == "" {
-			return nil, errors.New("accepted MusicBrainz genre is missing a valid id or name")
-		}
-		canonicalID := parsedID.String()
-		if _, exists := seen[canonicalID]; exists {
+		if _, exists := seen[entry.ID]; exists {
 			continue
 		}
-		seen[canonicalID] = struct{}{}
-		genres = append(genres, librarymetadata.GenreReference{ID: canonicalID, SourceName: name, Name: librarymetadata.NormalizeGenreName(name)})
+		seen[entry.ID] = struct{}{}
+		genres = append(genres, librarymetadata.GenreReference{ID: entry.ID, SourceName: entry.Name, Name: librarymetadata.NormalizeGenreName(entry.Name)})
 	}
 	return genres, nil
 }
 
 func canonicalProviderMBID(value string) (string, bool) {
 	parsed, err := uuid.Parse(value)
-	if err != nil || !strings.EqualFold(value, parsed.String()) {
+	if err != nil || parsed == uuid.Nil || !strings.EqualFold(value, parsed.String()) {
 		return "", false
 	}
 	return parsed.String(), true
