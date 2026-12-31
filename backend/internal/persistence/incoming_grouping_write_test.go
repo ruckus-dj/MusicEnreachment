@@ -3,9 +3,11 @@ package persistence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,6 +22,57 @@ func decodeIncomingGroupingBatch[T any](t *testing.T, batch string) []T {
 		t.Fatalf("decode incoming grouping batch: %v", err)
 	}
 	return rows
+}
+
+func TestGroupingObservationBudget(t *testing.T) {
+	repository := NewIncomingGroupingRepository(nil)
+	ctx := t.Context()
+	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+	defer cancel()
+	for _, limited := range []context.Context{short, deliverydiagnostic.WithGroupingDeadline(ctx, time.Now().Add(10*time.Millisecond))} {
+		observation := repository.newGroupingObservation(limited, time.Millisecond)
+		defer observation.close()
+		if observation.ctx != nil || observation.result() != "unconfirmed" {
+			t.Fatal("optional grouping read consumed the worker reserve")
+		}
+	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		for _, pair := range []struct{ read, budget time.Duration }{
+			{time.Millisecond, 100 * time.Millisecond},
+			{300 * time.Millisecond, 300 * time.Millisecond},
+			{3 * time.Second, 2 * time.Second},
+		} {
+			end := time.Now().Add(pair.budget + 250*time.Millisecond)
+			blocked := repository.newGroupingObservation(deliverydiagnostic.WithGroupingDeadline(ctx, end), pair.read)
+			blocked.close()
+			if blocked.ctx != nil {
+				t.Fatal("reserved time must not be used by the reader")
+			}
+			o := repository.newGroupingObservation(deliverydiagnostic.WithGroupingDeadline(ctx, end.Add(time.Nanosecond)), pair.read)
+			if !o.enoughTime() {
+				t.Fatal("expected an admitted observation")
+			}
+			deadline, ok := o.ctx.Deadline()
+			if !ok || time.Until(deadline) != pair.budget {
+				t.Fatalf("read %s: unexpected deadline %v", pair.read, deadline)
+			}
+			time.Sleep(pair.budget - pair.budget/3 - time.Nanosecond)
+			if !o.enoughTime() {
+				t.Fatal("reader stopped before the last third")
+			}
+			time.Sleep(time.Nanosecond)
+			if o.enoughTime() || o.result() != "unconfirmed" {
+				t.Fatal("reader used the last third of its budget")
+			}
+			time.Sleep(pair.budget / 3)
+			synctest.Wait()
+			if !errors.Is(o.ctx.Err(), context.DeadlineExceeded) {
+				t.Fatal("observation did not expire")
+			}
+			o.close()
+		}
+	})
 }
 
 func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
@@ -88,15 +141,6 @@ func TestPrepareIncomingGroupingRowsNormalizesAndOrders(t *testing.T) {
 		t.Errorf("location payload = %+v; want %+v with mtime %s", got, location, mtime)
 	}
 	ctx := t.Context()
-	short, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
-	defer cancel()
-	for _, limited := range []context.Context{short, deliverydiagnostic.WithGroupingDeadline(ctx, time.Now().Add(10*time.Millisecond))} {
-		observation := newGroupingObservation(limited, time.Millisecond)
-		defer observation.close()
-		if observation.ctx != nil || observation.result() != "unconfirmed" {
-			t.Fatal("optional grouping read consumed the worker reserve")
-		}
-	}
 	c := IncomingGroupingCapture{
 		LocationID: location.LocationID, WorkID: location.WorkID, Mtime: observedMtime, ProbeWinner: new(uuid.New()),
 		CaptureAnalysisID: new(uuid.New()), FingerprintResultID: new(uuid.New()), MetadataObservedAt: &mtime,

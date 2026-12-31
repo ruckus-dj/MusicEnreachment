@@ -5,6 +5,7 @@ package persistence
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -105,29 +106,10 @@ func TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupin
 }
 
 func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t *testing.T) {
-	// Exercise the real, short observation budget without parallel package fixtures.
+	// Keep a real outer deadline for the SQL and the independent writer.
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	// Check out distinct connections together before the first refresh. The
-	// publisher, pinned RR reader and rollback-hook writer must not have to
-	// open a PostgreSQL session inside the observation window.
-	func() {
-		for range 3 {
-			conn, err := db.DB.Conn(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() {
-				if err := conn.Close(); err != nil {
-					t.Error(err)
-				}
-			}()
-			if err := conn.PingContext(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}()
 	repository := NewIncomingGroupingRepository(db)
 	initial, err := repository.State(ctx)
 	if err != nil {
@@ -195,10 +177,17 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		t.Error("equal or unconfirmed input must not rebuild the grouping view")
 		return "unconfirmed"
 	})
-	for _, mode := range []string{"prepared", "compute error", "invalid replacement", "limited pool"} {
+	modes := []string{"prepared", "cancel acquire", "cancel pin", "compute error", "invalid replacement", "limited pool"}
+	for _, mode := range modes {
 		hook := &groupingRollbackHook{}
 		want, reads := "unconfirmed", 3
+		var limits []time.Duration
+		var cancelAt int
 		switch mode {
+		case "cancel acquire":
+			cancelAt = 2
+		case "cancel pin":
+			cancelAt = 3
 		case "limited pool":
 			db.DB.SetMaxOpenConns(2)
 		case "prepared":
@@ -209,6 +198,17 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		}
 		calls = 0
 		observed := NewIncomingGroupingRepository(db.WithQueryHook(hook))
+		// Drive the optional reader's three timeouts synchronously. SQL and
+		// rollback hooks retain the parent deadline. TestGroupingObservationBudget
+		// checks the production timer and remaining-time fences separately.
+		observed.observationTimeout = func(parent context.Context, limit time.Duration) (context.Context, context.CancelFunc) {
+			limits = append(limits, limit)
+			child, stop := context.WithCancel(parent)
+			if len(limits) == cancelAt {
+				stop()
+			}
+			return child, stop
+		}
 		var failed deliverydiagnostic.GroupingPass
 		err = observed.RefreshIfNeeded(deliverydiagnostic.WithGroupingPass(observedCtx, &failed), func(_ []IncomingGroupingCapture, current []IncomingGroupingGroup) ([]IncomingGroupingGroup, error) {
 			calls++
@@ -225,6 +225,27 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 			}
 			return current, nil
 		})
+		t.Logf("%s: limits=%v rollbacks=%d reads=%d pin=%t pinError=%v writer=%t inUse=%d pass=%+v err=%v",
+			mode, limits, hook.rollbacks, hook.reads, hook.pin, hook.pinErr, hook.wrote, db.Stats().InUse, failed, err)
+		var steps []time.Duration
+		switch mode {
+		case "prepared", "cancel pin":
+			steps = []time.Duration{40 * time.Millisecond, 40 * time.Millisecond}
+		case "cancel acquire":
+			steps = []time.Duration{40 * time.Millisecond}
+		}
+		if len(limits) == 0 || limits[0] < 100*time.Millisecond || limits[0] > 2*time.Second || !slices.Equal(limits[1:], steps) {
+			t.Fatalf("unexpected observation stages (%s): %v", mode, limits)
+		}
+		if mode == "prepared" && (!hook.pin || hook.pinErr != nil || !hook.wrote) {
+			t.Fatal("snapshot must be pinned before publisher rollback and the later write")
+		}
+		if mode == "cancel pin" && (!hook.pin || !errors.Is(hook.pinErr, context.Canceled)) {
+			t.Fatal("canceled pin did not reach the snapshot query")
+		}
+		if mode == "cancel acquire" && hook.pin {
+			t.Fatal("canceled connection acquisition reached the snapshot query")
+		}
 		if failed.Computations != 3 || failed.CASAttempts != 3 || failed.Conflicts != 3 || failed.Comparison != want || failed.After != failed.Before+1 {
 			t.Fatalf("failed pass diagnostics (%s): %+v", mode, failed)
 		}
@@ -236,8 +257,8 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		}
 	}
 	state, err = repository.State(ctx)
-	// Three initial revisions, the dirty wake, four sets of three conflicts and the later writer.
-	if err != nil || !state.NeedsRefresh || state.Revision != initial.Revision+17 {
+	// Three initial revisions, the dirty wake, three conflicts per mode and the later writer.
+	if err != nil || !state.NeedsRefresh || state.Revision != initial.Revision+5+3*int64(len(modes)) {
 		t.Fatal("final invalidations must remain dirty for the next wake")
 	}
 }
@@ -247,6 +268,9 @@ type groupingRollbackHook struct {
 	rollbacks int
 	reads     int
 	early     bool
+	pin       bool
+	pinErr    error
+	wrote     bool
 }
 
 func (*groupingRollbackHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
@@ -254,15 +278,19 @@ func (*groupingRollbackHook) BeforeQuery(ctx context.Context, _ *bun.QueryEvent)
 }
 
 func (h *groupingRollbackHook) AfterQuery(_ context.Context, event *bun.QueryEvent) {
+	if h.reads == 3 && h.rollbacks == 2 && event.Query == "SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true" {
+		h.pin, h.pinErr = true, event.Err
+	}
 	if event.Query == "ROLLBACK" {
 		h.rollbacks++
 		if h.rollbacks == 3 && h.next != nil {
 			h.next()
+			h.wrote = true
 		}
 	}
 	if strings.Contains(event.Query, "sha.success_sha_variant_id AS variant_id") {
 		h.reads++
-		h.early = h.early || h.reads == 4 && h.rollbacks < 3
+		h.early = h.early || h.reads == 4 && (h.rollbacks < 3 || !h.wrote)
 	}
 }
 

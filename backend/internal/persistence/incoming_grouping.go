@@ -168,12 +168,13 @@ type IncomingMatchingReconcileSnapshot struct {
 }
 
 type IncomingGroupingRepository struct {
-	db         *bun.DB
-	readerSlot sync.Mutex
+	db                 *bun.DB
+	readerSlot         sync.Mutex
+	observationTimeout groupingTimeout
 }
 
 func NewIncomingGroupingRepository(db *bun.DB) *IncomingGroupingRepository {
-	return &IncomingGroupingRepository{db: db}
+	return &IncomingGroupingRepository{db: db, observationTimeout: context.WithTimeout}
 }
 
 // InvalidateIncomingGrouping marks the materialized grouping stale and advances
@@ -568,7 +569,7 @@ func (repository *IncomingGroupingRepository) refreshGrouping(ctx context.Contex
 		finalDirty := onlyIfDirty && attempt == 2
 		if finalDirty && repository.readerSlot.TryLock() {
 			defer repository.readerSlot.Unlock()
-			observation = newGroupingObservation(ctx, readTime)
+			observation = repository.newGroupingObservation(ctx, readTime)
 			defer observation.close()
 			if observation.ctx != nil {
 				observation.before = freezeGroupingInput(observation.ctx, partition)

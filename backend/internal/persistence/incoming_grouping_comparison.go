@@ -110,26 +110,29 @@ func (before IncomingGroupingPartition) compare(ctx context.Context, after Incom
 	return compare(ctx, after, persisted)
 }
 
+type groupingTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+
 type groupingObservation struct {
-	before IncomingGroupingPartition
-	conn   bun.Conn
-	tx     bun.Tx
-	ctx    context.Context
-	cancel context.CancelFunc
-	need   time.Duration
-	pinned bool
+	timeout groupingTimeout
+	before  IncomingGroupingPartition
+	conn    bun.Conn
+	tx      bun.Tx
+	ctx     context.Context
+	cancel  context.CancelFunc
+	need    time.Duration
+	pinned  bool
 }
 
 // Allow one more read within the measured three-read budget, with a small
 // floor for connection setup. Leave time for the worker to settle the job.
-func newGroupingObservation(ctx context.Context, readTime time.Duration) *groupingObservation {
+func (repository *IncomingGroupingRepository) newGroupingObservation(ctx context.Context, readTime time.Duration) *groupingObservation {
 	const reserve = 250 * time.Millisecond
 	budget := min(max(readTime, 100*time.Millisecond), 2*time.Second)
 	if limit := deliverydiagnostic.GroupingDeadline(ctx); !limit.IsZero() && time.Until(limit) <= budget+reserve {
 		return &groupingObservation{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, budget)
-	return &groupingObservation{ctx: ctx, cancel: cancel, need: budget / 3}
+	ctx, cancel := repository.observationTimeout(ctx, budget)
+	return &groupingObservation{ctx: ctx, cancel: cancel, need: budget / 3, timeout: repository.observationTimeout}
 }
 
 func (o *groupingObservation) enoughTime() bool {
@@ -148,7 +151,7 @@ func (o *groupingObservation) begin(db *bun.DB) {
 	if stats.MaxOpenConnections > 0 && stats.MaxOpenConnections-stats.InUse < 2 {
 		return
 	}
-	acquire, cancel := context.WithTimeout(o.ctx, 40*time.Millisecond)
+	acquire, cancel := o.timeout(o.ctx, 40*time.Millisecond)
 	defer cancel()
 	var err error
 	o.conn, err = db.Conn(acquire)
@@ -192,7 +195,7 @@ func (o *groupingObservation) pin(after int64) {
 	if !o.enoughTime() || o.tx.Tx == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(o.ctx, 40*time.Millisecond)
+	ctx, cancel := o.timeout(o.ctx, 40*time.Millisecond)
 	defer cancel()
 	var state IncomingGroupingState
 	err := o.tx.NewRaw("SELECT revision, needs_refresh FROM incoming_grouping_state WHERE singleton=true").
