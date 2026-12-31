@@ -1725,12 +1725,18 @@ it("rematches unpublished and published releases only after a checked preview", 
   const target = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
   const selected = `https://musicbrainz.org/release/${target}`;
   const lookup = vi.fn();
+  DataChangeEventSource.instances = [];
+  vi.stubGlobal("EventSource", DataChangeEventSource);
+  let reread: Promise<void> | undefined;
+  let unavailable = false;
   let confirmed = false;
   const requests: unknown[] = [];
   installReleaseHandlers(release(false));
   server.use(
-    http.get("*/api/library/releases/:releaseId", () =>
-      HttpResponse.json({
+    http.get("*/api/library/releases/:releaseId", async () => {
+      await reread;
+      if (unavailable) return new HttpResponse(null, { status: 503 });
+      return HttpResponse.json({
         ...release(false, "generation-1", true),
         provider_links: [
           {
@@ -1748,8 +1754,8 @@ it("rematches unpublished and published releases only after a checked preview", 
                 observed_at: "2026-11-11T10:00:00Z",
               },
             }),
-      }),
-    ),
+      });
+    }),
     http.post(
       "*/api/library/releases/:releaseId/musicbrainz-rematch/lookup",
       async ({ request }) => {
@@ -1800,6 +1806,7 @@ it("rematches unpublished and published releases only after a checked preview", 
       "*/api/library/releases/:releaseId/musicbrainz-rematch/confirm",
       async ({ request }) => {
         requests.push(await request.json());
+        if (requests.length === 2) return HttpResponse.error();
         confirmed = true;
         return new HttpResponse(null, { status: 204 });
       },
@@ -1833,13 +1840,63 @@ it("rematches unpublished and published releases only after a checked preview", 
   fireEvent.click(
     await screen.findByRole("button", { name: "Confirm replacement" }),
   );
-  await waitFor(() => expect(confirmed).toBe(true));
+  const retryButton = { name: "Retry confirmation" };
+  await screen.findByRole("button", retryButton);
+  expect(screen.getByText(/The result is unknown/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "Load release" })).toBeDisabled();
+  expect(
+    screen.getByRole("button", { name: "Preview replacement" }),
+  ).toBeDisabled();
   expect(requests).toHaveLength(2);
+  expect(confirmed).toBe(false);
+  let finishReleaseRead!: () => void;
+  reread = new Promise<void>((resolve) => {
+    finishReleaseRead = resolve;
+  });
+  onTestFinished(() => finishReleaseRead());
+  const stream = DataChangeEventSource.instances[0];
+  const refresh = () =>
+    stream.dispatchEvent(
+      new MessageEvent("data-changed", {
+        data: JSON.stringify({ scope: "all" }),
+      }),
+    );
+  refresh();
+  await waitFor(() => expect(selector).toBeDisabled());
+  expect(screen.queryByRole("button", retryButton)).toBeNull();
+  finishReleaseRead();
+  await screen.findByRole("button", retryButton);
+  unavailable = true;
+  refresh();
+  await waitFor(() =>
+    expect(screen.queryByLabelText(/MusicBrainz release MBID/)).toBeNull(),
+  );
+  expect(screen.queryByRole("button", retryButton)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Rematch release" })).toBeNull();
+  expect(requests).toHaveLength(2);
+  unavailable = false;
+  refresh();
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Rematch release" }),
+  );
+  const retryConfirmation = await screen.findByRole("button", retryButton);
+  expect(screen.getByLabelText("MusicBrainz release MBID or URL")).toHaveValue(
+    `  ${selected}  `,
+  );
+  expect(screen.getByRole("combobox", { name: /Position One/ })).toHaveValue(
+    "target-track",
+  );
+  expect(requests).toHaveLength(2);
+  fireEvent.click(retryConfirmation);
+  await waitFor(() => expect(confirmed).toBe(true));
+  expect(requests).toHaveLength(3);
+  expect(requests[2]).toStrictEqual(requests[1]);
   expect(requests[1]).toEqual(
     expect.objectContaining({
       old_mbid: old,
       target_mbid: target,
       preview_digest: "x".repeat(64),
+      request_id: expect.any(String),
       assignments: [
         { position_id: positionID, target_track_id: "target-track" },
       ],

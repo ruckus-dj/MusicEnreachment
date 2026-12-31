@@ -14,14 +14,24 @@ import (
 // clears execution triples, so a pending job never blocks a running copy.
 func electVariantAnalysis(ctx context.Context, tx bun.Tx, locked *lockedSourceStep, digest []byte) (bool, error) {
 	work, op := locked.Work.ID, locked.Operation
-	if _, err := tx.NewRaw(`INSERT INTO media_variant_analysis(source_sha256,owner_work_id,operation_id,operation_attempt,job_id)
-		VALUES (?,?,?,?,?) ON CONFLICT (source_sha256) DO NOTHING`, digest, work, op.ID, op.Attempt, *op.RiverJobID).Exec(ctx); err != nil {
-		return false, err
-	}
-	var mine bool
-	if err := tx.NewRaw(`SELECT (owner_work_id,operation_id,operation_attempt,job_id)=(?,?,?,?)
-		FROM media_variant_analysis WHERE source_sha256=? FOR UPDATE`, work, op.ID, op.Attempt, *op.RiverJobID, digest).Scan(ctx, &mine); err != nil || mine {
-		return mine, err
+	// Retirement can cascade from the previous work after ON CONFLICT
+	// observed its election but before we lock it. Only that gap needs a
+	// fresh election. Keep the delivery fences and SHA writes in this tx.
+	for {
+		if _, err := tx.NewRaw(`INSERT INTO media_variant_analysis(source_sha256,owner_work_id,operation_id,operation_attempt,job_id)
+			VALUES (?,?,?,?,?) ON CONFLICT (source_sha256) DO NOTHING`, digest, work, op.ID, op.Attempt, *op.RiverJobID).Exec(ctx); err != nil {
+			return false, err
+		}
+		var mine bool
+		err := tx.NewRaw(`SELECT (owner_work_id,operation_id,operation_attempt,job_id)=(?,?,?,?)
+			FROM media_variant_analysis WHERE source_sha256=? FOR UPDATE`, work, op.ID, op.Attempt, *op.RiverJobID, digest).Scan(ctx, &mine)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil || mine {
+			return mine, err
+		}
+		break
 	}
 	result, err := tx.NewRaw(`UPDATE media_variant_analysis a SET owner_work_id=?,operation_id=?,operation_attempt=?,job_id=?
 		WHERE source_sha256=? AND NOT EXISTS (

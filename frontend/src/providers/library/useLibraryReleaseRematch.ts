@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { subscribeToOperation } from "../../api/client/operations";
+import { createUUID } from "../../api/client/uuid";
 import {
-  confirmLibraryReleaseRematch,
+  getConfirmLibraryReleaseRematchUrl,
   getLibraryReleaseRematchCandidate,
   getOperation,
   previewLibraryReleaseRematch,
@@ -9,6 +10,7 @@ import {
 } from "../../api/generated/client";
 import type {
   LibraryReleaseRematchAssignment,
+  LibraryReleaseRematchConfirmInputBody,
   OperationResponse,
 } from "../../api/generated/client.schemas";
 import type {
@@ -23,12 +25,37 @@ type State = {
   target?: string;
   edits?: Record<string, string>;
   positions: ReleaseRematchPosition[] | null;
-  digest?: string;
+  confirmation?: {
+    body: LibraryReleaseRematchConfirmInputBody;
+    uncertain?: boolean;
+  };
   busy: boolean;
   error?: string;
 };
 
 const initial = (): State => ({ candidate: "", positions: null, busy: false });
+
+async function sendConfirmation(
+  releaseId: string,
+  body: LibraryReleaseRematchConfirmInputBody,
+  signal: AbortSignal,
+): Promise<Response | undefined> {
+  const url = getConfirmLibraryReleaseRematchUrl(releaseId);
+  const request = fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  // Only a transport rejection before headers leaves delivery uncertain.
+  // Never parse the body: even a malformed conflict is a known HTTP result.
+  try {
+    return await request;
+  } catch (error) {
+    if (signal.aborted || !(error instanceof TypeError)) throw error;
+    return undefined;
+  }
+}
 
 function waitForOperation(id: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -77,6 +104,9 @@ type Options = {
   positionId?: string;
   oldMBID?: string;
   website: string;
+  releaseVersion?: number;
+  reading?: boolean;
+  isCurrent?: () => boolean;
   locale: Locale;
   positions: readonly {
     id: string;
@@ -91,11 +121,21 @@ export function useLibraryReleaseRematch({
   positionId,
   oldMBID,
   website,
+  releaseVersion,
+  reading = false,
+  isCurrent,
   locale,
   positions: localPositions,
   onConfirmed,
 }: Options): ReleaseRematchModel | undefined {
-  const key = JSON.stringify([releaseId, positionId, oldMBID ?? "", website]);
+  const key = JSON.stringify([
+    releaseId,
+    positionId,
+    oldMBID,
+    website,
+    releaseVersion,
+    localPositions.map(({ id }) => id),
+  ]);
   const scope = useRef({ key, version: 0, controller: new AbortController() });
   if (scope.current.key !== key) {
     scope.current.controller.abort();
@@ -107,16 +147,12 @@ export function useLibraryReleaseRematch({
     value: initial(),
   });
   const state = stored.screen === screen ? stored.value : initial();
-  const busy = useRef(false);
-  const confirmation = useRef<{ digest: string; id: string } | undefined>(
-    undefined,
-  );
-  const busyKey = useRef(key);
-  if (busyKey.current !== key) {
-    busyKey.current = key;
-    busy.current = false;
-    confirmation.current = undefined;
-  }
+  const version = screen.version;
+  const active = (expected: number) =>
+    scope.current === screen &&
+    screen.version === expected &&
+    !screen.controller.signal.aborted;
+  const current = () => !reading && active(version) && (isCurrent?.() ?? true);
   useEffect(() => {
     if (scope.current.controller.signal.aborted)
       scope.current.controller = new AbortController();
@@ -125,10 +161,9 @@ export function useLibraryReleaseRematch({
     };
   }, []);
   function update(value: State) {
-    if (scope.current === screen) setStored({ screen, value });
-  }
-  function invalidate() {
+    // Retire callbacks synchronously, including a second press before render.
     screen.version++;
+    setStored({ screen, value });
   }
   const failure =
     locale === "ru"
@@ -144,7 +179,13 @@ export function useLibraryReleaseRematch({
       position_id: position.id,
       target_track_id: position.selectedTargetId ?? "",
     }));
+    const ids = new Set(result.map((pair) => pair.position_id));
+    const targets = new Set(result.map((pair) => pair.target_track_id));
     return result.length > 0 &&
+      result.length === localPositions.length &&
+      ids.size === result.length &&
+      localPositions.every((row) => ids.has(row.id)) &&
+      targets.size === result.length &&
       result.every((item, index) =>
         state.positions?.[index].choices.some(
           (choice) => choice.id === item.target_track_id,
@@ -157,26 +198,16 @@ export function useLibraryReleaseRematch({
     work: (signal: AbortSignal, valid: () => boolean) => Promise<void>,
     base = state,
   ) {
-    if (
-      busy.current ||
-      scope.current !== screen ||
-      screen.controller.signal.aborted
-    )
-      return;
-    busy.current = true;
-    const active = scope.current;
-    const version = active.version;
-    const valid = () =>
-      scope.current === active &&
-      active.version === version &&
-      !active.controller.signal.aborted;
+    if (!current() || state.busy) return;
     update({ ...base, busy: true, error: undefined });
+    const pending = screen.version;
+    // Work already sent belongs to the snapshot, not the GET that read it.
+    // While revalidating, keep its result behind the same UI/action guard.
+    const valid = () => active(pending);
     try {
-      await work(active.controller.signal, valid);
+      await work(screen.controller.signal, valid);
     } catch {
       if (valid()) update({ ...base, busy: false, error: failure });
-    } finally {
-      if (scope.current === active) busy.current = false;
     }
   }
   if (!oldMBID) return undefined;
@@ -184,32 +215,34 @@ export function useLibraryReleaseRematch({
     locale,
     candidate: state.candidate,
     positions: state.positions,
-    preview: state.digest
-      ? {
-          summary:
-            locale === "ru"
-              ? "Сопоставление проверено. Подтвердите замену."
-              : "The mapping has been checked. Confirm the replacement.",
-        }
-      : null,
-    busy: state.busy,
+    preview:
+      !reading && state.confirmation
+        ? {
+            retryConfirmation: state.confirmation.uncertain,
+            summary:
+              locale === "ru"
+                ? "Сопоставление проверено. Подтвердите замену."
+                : "The mapping has been checked. Confirm the replacement.",
+          }
+        : null,
+    busy: reading || state.busy,
     error: state.error,
     onCandidateChange(value) {
-      invalidate();
+      if (!current()) return;
       update({ ...initial(), candidate: value });
     },
     onLoad() {
+      if (!current() || state.busy || state.confirmation?.uncertain) return;
       const input = state.candidate.trim();
       if (!input) {
         update({
           ...state,
           positions: null,
-          digest: undefined,
+          confirmation: undefined,
           error: invalid,
         });
         return;
       }
-      invalidate();
       void run(
         async (signal, valid) => {
           const start = await startLibraryReleaseRematchLookup(
@@ -222,7 +255,7 @@ export function useLibraryReleaseRematch({
             update({
               ...state,
               positions: null,
-              digest: undefined,
+              confirmation: undefined,
               busy: false,
               error: invalid,
             });
@@ -288,21 +321,27 @@ export function useLibraryReleaseRematch({
           });
           update({
             ...state,
+            error: undefined,
             target,
             positions: mapped,
-            digest: undefined,
+            confirmation: undefined,
             busy: false,
           });
         },
-        { ...state, target: undefined, positions: null, digest: undefined },
+        {
+          ...state,
+          target: undefined,
+          positions: null,
+          confirmation: undefined,
+        },
       );
     },
     onSelect(positionId, targetId) {
-      invalidate();
+      if (!current() || state.busy) return;
       update({
         ...state,
         error: undefined,
-        digest: undefined,
+        confirmation: undefined,
         edits: { ...state.edits, [positionId]: targetId },
         positions:
           state.positions?.map((position) =>
@@ -313,6 +352,7 @@ export function useLibraryReleaseRematch({
       });
     },
     onPreview() {
+      if (state.error || state.confirmation?.uncertain) return;
       const selected = assignments();
       const target = state.target;
       if (!selected || !target) return;
@@ -328,63 +368,58 @@ export function useLibraryReleaseRematch({
             { signal },
           );
           if (!valid()) return;
-          if (response.status !== 200 || !response.data.preview_digest)
+          if (
+            response.status !== 200 ||
+            typeof response.data.preview_digest !== "string" ||
+            response.data.preview_digest.length !== 64
+          )
             throw new Error("preview failed");
-          confirmation.current = {
-            digest: response.data.preview_digest,
-            id: crypto.randomUUID(),
-          };
           update({
             ...state,
-            digest: response.data.preview_digest,
+            error: undefined,
+            confirmation: {
+              body: {
+                old_mbid: oldMBID,
+                target_mbid: target,
+                assignments: selected,
+                preview_digest: response.data.preview_digest,
+                request_id: createUUID(),
+              },
+            },
             busy: false,
           });
         },
-        { ...state, digest: undefined },
+        { ...state, confirmation: undefined },
       );
     },
     onConfirm() {
-      const selected = assignments();
-      const target = state.target;
-      const digest = state.digest;
-      if (
-        !selected ||
-        !target ||
-        !digest ||
-        confirmation.current?.digest !== digest
-      )
-        return;
-      const requestId = confirmation.current.id;
-      void run(async (signal, valid) => {
-        const response = await confirmLibraryReleaseRematch(
-          releaseId,
-          {
-            old_mbid: oldMBID,
-            target_mbid: target,
-            assignments: selected,
-            preview_digest: digest,
-            request_id: requestId,
-          },
-          { signal },
-        );
-        if (!valid()) return;
-        if (response.status === 409) {
-          confirmation.current = undefined;
-          update({ ...state, digest: undefined, busy: false, error: failure });
-          return;
-        }
-        if (response.status !== 204) throw new Error("confirm failed");
-        update(initial());
-        try {
-          await onConfirmed();
-        } catch {
-          if (valid()) update({ ...initial(), error: failure });
-        }
-      });
+      const body = state.confirmation?.body;
+      if (!body || state.error || !current() || state.busy) return;
+      void run(
+        async (signal, valid) => {
+          const response = await sendConfirmation(releaseId, body, signal);
+          if (!valid()) return;
+          if (!response) {
+            update({
+              ...state,
+              confirmation: { body, uncertain: true },
+              busy: false,
+            });
+            return;
+          }
+          if (response.status !== 204) throw new Error("confirm rejected");
+          try {
+            await onConfirmed();
+            if (valid()) update(initial());
+          } catch {
+            if (valid()) update({ ...initial(), error: failure });
+          }
+        },
+        { ...state, confirmation: undefined },
+      );
     },
     onDismiss() {
-      invalidate();
-      update(initial());
+      if (current() && !state.busy) update(initial());
     },
   };
 }

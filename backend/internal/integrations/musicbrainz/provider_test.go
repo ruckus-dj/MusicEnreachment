@@ -82,7 +82,7 @@ func TestSearchArtistsValidatesAndPreservesRawArtistProjection(t *testing.T) {
 			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"count":1,"offset":25,"created":"2020-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist","disambiguation":"the right one","future":{"keep":true}}]}`))
+		_, _ = w.Write([]byte(`{"count":26,"offset":25,"created":"2020-01-01T00:00:00Z","artists":[{"id":"11111111-1111-4111-8111-111111111111","name":"Artist","disambiguation":"the right one","future":{"keep":true}}]}`))
 	}))
 	defer server.Close()
 	provider, err := musicbrainz.NewProvider(musicbrainz.ProviderOptions{BaseURL: server.URL})

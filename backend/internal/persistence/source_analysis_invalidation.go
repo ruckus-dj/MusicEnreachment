@@ -26,6 +26,9 @@ func (repository *SourceInventoryRepository) InvalidateSourceAnalysisWork(ctx co
 		}
 		var alreadyInvalidated bool
 		if err := tx.NewRaw(`SELECT invalidated_at IS NOT NULL FROM source_analysis_work WHERE id=?`, claim.WorkID).Scan(ctx, &alreadyInvalidated); err != nil {
+			if err == sql.ErrNoRows {
+				return ErrSourceAnalysisStale
+			}
 			return fmt.Errorf("invalidate source analysis work: read immutable work: %w", err)
 		}
 		if alreadyInvalidated {

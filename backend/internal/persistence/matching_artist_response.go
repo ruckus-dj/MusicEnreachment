@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -302,6 +303,11 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 	if receipt.Kind != kind || receipt.CacheKey != savedKey {
 		return nil, errors.New("accepted artist matching response identity differs from dependency")
 	}
+	if kind == "provider_artist_search" {
+		if err := validateSavedArtistPage(savedKey, receipt.Payload); err != nil {
+			return nil, err
+		}
+	}
 	if receipt.Role != "" {
 		role, err := canonicalArtistLookupRole(ctx, db, savedRunID, requestID, savedKey, true)
 		if err != nil {
@@ -318,6 +324,19 @@ func getMatchingArtistResponse(ctx context.Context, db bun.IDB, runID, requestID
 		return nil, errors.New("accepted artist card scope differs from dependency")
 	}
 	return &receipt, nil
+}
+
+func validateSavedArtistPage(key string, payload json.RawMessage) error {
+	// The provider key pins the requested window even after operation cleanup.
+	parts := strings.SplitN(key, ":", 4)
+	if len(parts) != 4 || parts[0] != "artist-search" || parts[1] != "0" {
+		return musicbrainz.ErrInvalidResponse
+	}
+	limit, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return musicbrainz.ErrInvalidResponse
+	}
+	return musicbrainz.ValidateArtistSearchPayload(payload, 0, limit)
 }
 
 func (repository *ProviderCacheRepository) ReplayMatchingArtistResponse(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
@@ -374,14 +393,14 @@ func acceptedMandatoryArtistSearch(scope *mandatoryArtistSearchScope) (*Matching
 		return nil, nil
 	}
 	if child.MandatoryArtistSearchAttempts < 1 || receipt.Kind != child.Kind || receipt.CacheKey != *child.ProviderCacheKey || receipt.Role != "" ||
-		receipt.Projection != nil || receipt.Canonical != nil || musicbrainz.ValidateArtistSearchPayload(receipt.Payload, 0) != nil {
+		receipt.Projection != nil || receipt.Canonical != nil || validateSavedArtistPage(receipt.CacheKey, receipt.Payload) != nil {
 		return nil, errors.New("mandatory artist search receipt does not match the saved request")
 	}
 	return &receipt, nil
 }
 
 func captureMandatoryArtistSearch(ctx context.Context, tx bun.Tx, scope *mandatoryArtistSearchScope, payload []byte, revision *string) error {
-	if err := musicbrainz.ValidateArtistSearchPayload(payload, 0); err != nil {
+	if err := validateSavedArtistPage(*scope.Operation.ProviderCacheKey, payload); err != nil {
 		return fmt.Errorf("validate mandatory artist search page: %w", err)
 	}
 	child := scope.Operation

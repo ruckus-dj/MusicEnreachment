@@ -20,6 +20,7 @@ const SourceAnalysisArtifactCleanupDrainBatch = 500
 // SourceAnalysisArtifactCleanupDrainOperations pages candidates and reserves
 // exact artifacts for automatic cleanup without retrying failed removals.
 type SourceAnalysisArtifactCleanupDrainOperations interface {
+	RetireDetachedSourceAnalysis(context.Context, int) (int64, error)
 	ListOperations(context.Context, ...string) ([]persistence.Operation, error)
 	ListAutomaticSourceAnalysisArtifactCleanupCandidatesAfter(context.Context, uuid.UUID, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error)
 	AdmitAutomaticSourceAnalysisArtifactCleanup(context.Context, []uuid.UUID, persistence.RiverInserter, func(uuid.UUID) river.JobArgs) (int, error)
@@ -100,6 +101,13 @@ func (drain *SourceAnalysisArtifactCleanupDrain) drainPage(ctx context.Context, 
 	if drain.operations == nil {
 		return page, fmt.Errorf("drain source analysis artifact cleanup: operation repository is required")
 	}
+	// Work can outlive its final artifact or operation. Run this even on
+	// an empty artifact queue, and account for progress during startup.
+	detached, err := drain.operations.RetireDetachedSourceAnalysis(ctx, SourceAnalysisArtifactCleanupDrainBatch)
+	if err != nil {
+		return page, err
+	}
+	page.retired = detached
 	if retirement, ok := drain.operations.(interface {
 		RetireIdleSourceAnalysisArtifacts(context.Context, int) (int64, error)
 	}); ok {
@@ -107,7 +115,7 @@ func (drain *SourceAnalysisArtifactCleanupDrain) drainPage(ctx context.Context, 
 		if err != nil {
 			return page, err
 		}
-		page.retired = retired
+		page.retired += retired
 	}
 	reserved, err := drain.reservedArtifactIDs(ctx)
 	if err != nil {

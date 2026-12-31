@@ -76,13 +76,17 @@ func lockPublishedDelivery(ctx context.Context, tx bun.Tx, args PublishedSearchA
 		if !ok {
 			return ErrMusicBrainzDeliveryJournal
 		}
+		var trace publishedTrace
+		ctx := context.WithValue(ctx, publishedTraceKey{}, &trace)
 		if err := (publishedDestinations{albums: []uuid.UUID{args.ReleaseID}}).lock(ctx, tx, provider); err != nil {
+			trace.log(ctx, nil, "provider_admission", err)
 			return err
 		}
 		if _, err := lockPublishedSearch(ctx, tx, args, time.Now()); err != nil {
 			return err
 		}
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, input.album); err != nil {
+			trace.log(ctx, nil, "provider_admission", err)
 			return err
 		}
 	}
@@ -118,6 +122,7 @@ func lockPublishedExecution(ctx context.Context, tx bun.Tx, args PublishedSearch
 		return nil, ErrMusicBrainzDeliveryJournal
 	}
 	if err := lockPublishedReservation(ctx, tx, args, j.ID, true); err != nil {
+		publishedLockFailure(ctx, "schedule_nowait", err)
 		return nil, err
 	}
 	var id int64
@@ -127,6 +132,9 @@ func lockPublishedExecution(ctx context.Context, tx bun.Tx, args PublishedSearch
 		FOR UPDATE NOWAIT`, j.ID, j.Queue, j.Kind, string(j.EncodedArgs), j.Attempt, j.AttemptedAt).Scan(ctx, &id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrIncomingMatchConflict
+	}
+	if err != nil {
+		publishedLockFailure(ctx, "river_nowait", err)
 	}
 	return &id, err
 }

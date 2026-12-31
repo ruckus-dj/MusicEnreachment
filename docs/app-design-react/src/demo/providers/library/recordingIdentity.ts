@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import type {
   IdentityIntent,
   IdentityPosition,
@@ -177,7 +178,7 @@ export function identityId(kind: string, key: string) {
   if (!key.trim()) return nil;
   if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(key)) return key;
   const name = JSON.stringify([kind, key]);
-  const id = aliases.get(name) ?? crypto.randomUUID();
+  const id = aliases.get(name) ?? createUUID();
   aliases.set(name, id);
   return id;
 }

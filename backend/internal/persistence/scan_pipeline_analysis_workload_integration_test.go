@@ -113,6 +113,48 @@ func TestScanPipelineAnalysisWorkloadUsesExactClaims(t *testing.T) {
 	exec(`UPDATE source_analysis_step SET updated_at='2000-01-02 00:00:00+00' WHERE work_id=? AND step='sha256'`, f.work.ID)
 	exec(`UPDATE river_job SET attempt=2, attempted_at='2000-01-03 00:00:00+00' WHERE id=?`, jobID)
 	assertWorkload(persistence.ScanPipelineWorkload{WaitingDependency: 1, Blocked: 3, Failed: 1})
+
+	// Attempt 2 has one old failure and one still unresolved sibling. Only
+	// proven retirement may remove the former from both live projections.
+	exec(`UPDATE source_analysis_step SET state='failed',safe_error='old failure'
+		WHERE work_id=? AND step='sha256'`, foreignWork.ID)
+	exec(`UPDATE scan_pipeline_analysis SET safe_error='old failure'
+		WHERE scan_operation_id=? AND scan_attempt=2 AND work_id=?`, run.ID, foreignWork.ID)
+	exec(`INSERT INTO scan_pipeline_analysis(scan_operation_id,scan_attempt,work_id,step,outcome,settled_at)
+		VALUES (?,2,?,'fingerprint','failed',CURRENT_TIMESTAMP)`, run.ID, f.work.ID)
+	assertFailures := func(want int) {
+		t.Helper()
+		snapshot, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		current := snapshot.CurrentErrors.Analysis
+		if current == nil || *current != want || snapshot.Workload["analysis"] != (persistence.ScanPipelineWorkload{Failed: want}) || snapshot.Status.Failed != 2 {
+			t.Fatalf("want %d live and two historical failures: %+v", want, snapshot)
+		}
+	}
+	assertFailures(2)
+	exec(`UPDATE source_analysis_work SET invalidated_at=now(),current_location_id=NULL WHERE id=?`, foreignWork.ID)
+	if n, err := persistence.NewSetupManagerRepository(db).RetireDetachedSourceAnalysis(ctx, 1); err != nil || n != 1 {
+		t.Fatalf("retire historical work: n=%d err=%v", n, err)
+	}
+	assertFailures(1)
+	var preserved bool
+	if err := db.NewRaw(`SELECT work_retired AND outcome='failed' AND safe_error='old failure'
+		AND settled_at IS NOT NULL AND NOT EXISTS (SELECT FROM source_analysis_step WHERE work_id=link.work_id)
+		FROM scan_pipeline_analysis link WHERE scan_operation_id=? AND scan_attempt=2 AND work_id=? AND step='sha256'`,
+		run.ID, foreignWork.ID).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("retirement lost failure receipt: preserved=%v err=%v", preserved, err)
+	}
+	exec(`UPDATE scan_pipeline_analysis SET work_retired=false
+		WHERE scan_operation_id=? AND scan_attempt=2 AND work_id=?`, run.ID, foreignWork.ID)
+	unknown, err := f.repository.ReadScanPipelineAttemptSnapshot(ctx, run.ID, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unknown.CurrentErrors.Analysis != nil || unknown.Workload["analysis"] != (persistence.ScanPipelineWorkload{Failed: 1, Partial: true}) {
+		t.Fatalf("missing step without proof was treated as resolved: %+v", unknown)
+	}
 }
 
 func TestScanPipelineAnalysisWorkloadSeparatesFailedReceiptFromRetry(t *testing.T) {

@@ -71,6 +71,8 @@ func (repository *ProviderCacheRepository) ScorePublishedSearch(ctx context.Cont
 	album PublishedAlbum, evidence PublishedSearchResult, score PublishedChangeScorer,
 ) (PublishedSearchResult, error) {
 	var result PublishedSearchResult
+	var trace publishedTrace
+	ctx = context.WithValue(ctx, publishedTraceKey{}, &trace)
 	err := runEditionTx(ctx, repository.db, nil, func(tx bun.Tx, attempt *editionAttempt) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
@@ -85,19 +87,25 @@ func (repository *ProviderCacheRepository) ScorePublishedSearch(ctx context.Cont
 		if err := validatePublishedInputs(ctx, tx, args.ReleaseID, album); err != nil {
 			return err
 		}
-		if _, err := lockPublishedExecution(ctx, tx, args); err != nil {
+		owner, err := lockPublishedExecution(ctx, tx, args)
+		if err != nil {
 			return err
 		}
+		trace.owner = owner != nil
 		attempt.now = now
 		attempt.pending = "{}"
-		result, err = attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, score)
+		result, err = attempt.score(ctx, tx, args, MusicBrainzEditionDelta{}, album, trace.observe(score))
+		trace.result(attempt, result, err)
 		return err
 	})
+	trace.log(ctx, repository.db, "score", err)
 	return result, err
 }
 
 func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.Context, args PublishedSearchArgs, now time.Time, expected PublishedAlbum, result PublishedSearchResult) error {
-	return repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+	var trace publishedTrace
+	ctx = context.WithValue(ctx, publishedTraceKey{}, &trace)
+	err := repository.db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
 			return err
 		}
@@ -122,6 +130,7 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		if err != nil {
 			return err
 		}
+		trace.owner = owner != nil
 		if err := addPublishedBindings(ctx, tx, args, provider, expected, result); err != nil {
 			return err
 		}
@@ -134,16 +143,19 @@ func (repository *ProviderCacheRepository) CompletePublishedSearch(ctx context.C
 		}
 		return err
 	})
+	trace.log(ctx, repository.db, "complete", err)
+	return err
 }
 
 func validatePublishedInputs(ctx context.Context, tx bun.Tx, id uuid.UUID, expected PublishedAlbum) error {
-	for _, query := range []string{
+	for i, query := range []string{
 		`SELECT source_sha256 FROM media_variant WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY source_sha256 FOR UPDATE`,
 		`SELECT id FROM media_metadata_result WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
 		`SELECT id FROM media_fingerprint_result WHERE source_sha256 IN (SELECT p.source_sha256 FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
 		`SELECT id FROM media_probe_result WHERE id IN (SELECT p.source_probe_result_id FROM track_publication p JOIN release_track r ON r.id=p.position_id WHERE r.release_id=?) ORDER BY id FOR SHARE`,
 	} {
 		if _, err := tx.ExecContext(ctx, query+" NOWAIT", id); err != nil {
+			publishedLockFailure(ctx, [...]string{"variant", "metadata", "fingerprint", "probe"}[i], err)
 			return matchingDestinationError(err)
 		}
 	}
@@ -249,6 +261,7 @@ func bindPublishedBeforePromotion(ctx context.Context, tx bun.Tx, args Published
 				continue
 			}
 			if !errors.Is(err, sql.ErrNoRows) {
+				publishedDestinationFailure(ctx, "provider_local_track", err)
 				return matchingDestinationError(err)
 			}
 		}
@@ -320,6 +333,7 @@ func (d publishedDestinations) lock(ctx context.Context, tx bun.Tx, provider uui
 	if len(parents) != 0 {
 		if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_release WHERE provider_id=? AND id IN (?)
 			ORDER BY id FOR UPDATE NOWAIT`, provider, bun.List(parents)); err != nil {
+			publishedDestinationFailure(ctx, "provider_release", err)
 			return matchingDestinationError(err)
 		}
 	}
@@ -330,6 +344,7 @@ func lockMatchingDestinations(ctx context.Context, tx bun.Tx, albums []uuid.UUID
 	if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
 		WHERE local_release_id=ANY(ARRAY[?]::uuid[]) OR (provider_id=? AND provider_release_id=ANY(ARRAY[?]::uuid[]))
 		ORDER BY provider_release_id,provider_id FOR UPDATE NOWAIT`, bun.List(albums), provider, bun.List(editions)); err != nil {
+		publishedDestinationFailure(ctx, "provider_local_release", err)
 		return matchingDestinationError(err)
 	}
 	if len(albums) == 0 {

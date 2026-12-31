@@ -5,6 +5,9 @@ package persistence_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
+	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
 )
 
@@ -20,7 +24,7 @@ func TestSourceVersionRoundTripPostgreSQL(t *testing.T) {
 	ctx := t.Context()
 	database := testpostgres.OpenMigratedWithRiver(t)
 	inventory := persistence.NewSourceInventoryRepository(database)
-	root := createInventoryRoot(t, ctx, inventory, t.TempDir())
+	root := createInventoryRoot(t, ctx, inventory, canonicalAnalysisRootPath(t, "versions"))
 	const path = "track.flac"
 	base := time.Date(2026, 9, 2, 8, 30, 0, 123456000, time.UTC)
 
@@ -76,6 +80,51 @@ func TestSourceVersionRoundTripPostgreSQL(t *testing.T) {
 			locationID, workID = location.ID, work.ID
 			setOperationState(t, ctx, database, scan.ID, "succeeded")
 		})
+	}
+
+	// Perform real walks as well: ObserveChangedSourceFile detaches before
+	// ApplySourceEnumeration, unlike directly supplied candidate lists.
+	scanner := service.NewSourceScan(inventory)
+	file := filepath.Join(root.ConfiguredPath, path)
+	for index, content := range []string{"a", "bb", "a", "", "ccc", ""} {
+		if content == "" {
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.WriteFile(file, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		scan := newSourceScanOperation(t, ctx, database, root, "running")
+		scopes, err := scanner.EnumerateObserved(ctx, service.SourceScanRequest{
+			OperationID: scan.ID, RootID: root.ID, ExpectedConfiguredPath: root.ConfiguredPath,
+			ExpectedAttempt: scan.Attempt, ExpectedJobID: *scan.RiverJobID,
+		}, nil)
+		if err != nil || len(scopes) != 0 {
+			t.Fatalf("walk %d: scopes=%v err=%v", index, scopes, err)
+		}
+		if err := inventory.ApplySourceEnumeration(ctx, enumerationApply(scan, root, nil)); err != nil {
+			t.Fatal(err)
+		}
+		if err := inventory.FinishSourceScanDelivery(ctx, scan.ID, scan.Attempt, *scan.RiverJobID, "succeeded", "finished", ""); err != nil {
+			t.Fatal(err)
+		}
+		want := 1
+		if content == "" {
+			want = 0
+		}
+		var works, steps int
+		if err := database.NewRaw(`SELECT (SELECT count(*) FROM source_analysis_work),
+			(SELECT count(*) FROM source_analysis_step)`).Scan(ctx, &works, &steps); err != nil || works != want || steps != 4*want {
+			t.Fatalf("walk %d: works=%d steps=%d err=%v", index, works, steps, err)
+		}
+		if _, _, _, err := inventory.GetSourceAnalysisInputSnapshot(ctx, workID); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+			t.Fatalf("walk %d: previous work was not stale: %v", index, err)
+		}
+		if want != 0 {
+			if err := database.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id IS NOT NULL`).Scan(ctx, &workID); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }
 

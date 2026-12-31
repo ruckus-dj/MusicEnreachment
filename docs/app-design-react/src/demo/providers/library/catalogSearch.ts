@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import type { ReleaseRematchModel } from "../../../ui/features/library/ReleaseRematchView";
 import {
   musicBrainzKey,
@@ -193,7 +194,7 @@ export function catalogSearch(
     if (request.provider === "local") return finish(request);
     if (operation) return;
     const { operation_id } = start?.({ ...request }) ?? {
-      operation_id: crypto.randomUUID(),
+      operation_id: createUUID(),
     };
     if (!operation_id || operation_id === searchId) return fail();
     change({

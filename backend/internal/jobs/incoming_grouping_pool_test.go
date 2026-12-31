@@ -114,7 +114,7 @@ func TestIncomingGroupingPoolWakesDispatchOnlyAfterSuccessfulRefresh(t *testing.
 }
 
 func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
-	t.Run("shared comparison uses each waiting stamp", func(t *testing.T) {
+	shared := func(t *testing.T, comparison string, expected any) {
 		var records bytes.Buffer
 		previous := slog.Default()
 		slog.SetDefault(slog.New(slog.NewJSONHandler(&records, nil)))
@@ -127,7 +127,7 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 				if _, limited := ctx.Deadline(); limited || !deliverydiagnostic.GroupingDeadline(ctx).Equal(earliest) {
 					t.Error("waiter deadlines must limit only the shared diagnostic")
 				}
-				return deliverydiagnostic.GroupingRevisionChange(ctx, fmt.Errorf("private: %w", persistence.ErrIncomingGroupingInvalidated), 8, 9, "incidental")
+				return deliverydiagnostic.GroupingRevisionChange(ctx, fmt.Errorf("private: %w", persistence.ErrIncomingGroupingInvalidated), 8, 9, comparison)
 			})
 			want := make(map[string]bool)
 			results := make(chan error, 2)
@@ -142,7 +142,8 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 			var shared bytes.Buffer
 			go pool.run(ctx, make(chan struct{}, 1), slog.New(slog.NewJSONHandler(&shared, nil)))
 			for range 2 {
-				if err := <-results; !errors.Is(err, persistence.ErrIncomingGroupingInvalidated) || !deliverydiagnostic.HasInputChange(err) {
+				if err := <-results; !errors.Is(err, persistence.ErrIncomingGroupingInvalidated) ||
+					!errors.Is(err, persistence.ErrIncomingGroupingConflict) || deliverydiagnostic.HasInputChange(err) != (comparison == "significant") {
 					t.Fatal("lost shared invalidation")
 				}
 			}
@@ -150,7 +151,7 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 			<-pool.stopped
 			var aggregate map[string]any
 			if json.Unmarshal(shared.Bytes(), &aggregate) != nil || aggregate["level"] != "INFO" ||
-				aggregate["grouping_comparison"] != "incidental" || aggregate["before_revision"] != float64(8) ||
+				aggregate["grouping_comparison"] != expected || aggregate["before_revision"] != float64(8) ||
 				aggregate["after_revision"] != float64(9) || aggregate["diagnostic_ref"] != nil ||
 				aggregate["success"] != false || aggregate["duration_ms"] == nil || strings.Contains(shared.String(), "private") {
 				t.Fatalf("missing or unsafe unstamped pass: %s", shared.String())
@@ -163,7 +164,7 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 				var event map[string]any
 				if decoder.Decode(&event) != nil || event["level"] != "INFO" || event["msg"] != "delivery input comparison" ||
 					event["input_field"] != "grouping_revision" || event["before_revision"] != float64(8) || event["after_revision"] != float64(9) ||
-					event["grouping_comparison"] != "incidental" {
+					event["grouping_comparison"] != expected {
 					t.Fatal("missing comparison attributes")
 				}
 				for key := range event {
@@ -178,7 +179,19 @@ func TestIncomingGroupingPoolRefreshDiagnostics(t *testing.T) {
 				delete(want, ref)
 			}
 		})
-	})
+	}
+	for _, comparison := range []string{"significant", "incidental", "equal", "unconfirmed", "", "private"} {
+		t.Run("shared comparison uses each waiting stamp/"+comparison, func(t *testing.T) {
+			switch comparison {
+			case "":
+				shared(t, comparison, nil)
+			case "private":
+				shared(t, comparison, "unconfirmed")
+			default:
+				shared(t, comparison, comparison)
+			}
+		})
+	}
 	for _, test := range []struct {
 		name   string
 		err    error

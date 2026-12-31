@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import type { RecordingKey } from "../../../ui/features/library/ReleaseRematchView";
 import type { LocalProviderState } from "../local-catalog/localProviderModel";
 import {
@@ -208,8 +209,8 @@ export function initializeIdentity(
     : [];
   const ids = new Set(matches.map((owner) => owner.libraryRecordingId));
   const owner = ids.size === 1 ? matches[0] : undefined;
-  track.libraryTrackId = crypto.randomUUID();
-  track.libraryRecordingId = owner?.libraryRecordingId ?? crypto.randomUUID();
+  track.libraryTrackId = createUUID();
+  track.libraryRecordingId = owner?.libraryRecordingId ?? createUUID();
   if (owner?.libraryRecordingId && owner.manualRecordingBindings?.[field]) {
     track.manualRecordingBindings = {
       [field]: owner.manualRecordingBindings[field],

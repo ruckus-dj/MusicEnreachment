@@ -136,6 +136,15 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 	eventID := uuid.New()
 	const jobID, attempt, epoch = int64(47), 3, int64(11)
 	releaseErr := errors.New("release unavailable")
+	groupRevision := func(comparison string) error {
+		return deliverydiagnostic.GroupingRevisionChange(t.Context(), persistence.ErrIncomingGroupingInvalidated, 7, 8, comparison)
+	}
+	admission := persistence.ErrIncomingMatchingAdmissionInputsChanged
+	generation := deliverydiagnostic.GenerationChange(t.Context(), admission, 3, 4)
+	if !errors.Is(generation, admission) || deliverydiagnostic.HasInputChange(generation) {
+		t.Fatal("request supersession must preserve the admission conflict without proving input drift")
+	}
+	groupChange := deliverydiagnostic.InputChange(t.Context(), admission, "group_revision", true, true, true)
 	for _, test := range []struct {
 		name       string
 		conflict   error
@@ -148,8 +157,15 @@ func TestIncomingMatchingReconcileWorkerChangedInputs(t *testing.T) {
 		{name: "grouping invalidated", conflict: persistence.ErrIncomingGroupingInvalidated, released: true, reason: "reason_unknown"},
 		{name: "dirty grouping", conflict: persistence.ErrIncomingMatchingGroupingDirty, released: true, reason: "reason_unknown"},
 		{name: "admission changed", conflict: persistence.ErrIncomingMatchingAdmissionInputsChanged, released: true, reason: "reason_unknown"},
-		{name: "group revision pair", conflict: deliverydiagnostic.GroupingRevisionChange(t.Context(), persistence.ErrIncomingGroupingInvalidated, 7, 8, "equal"), released: true, reason: "inputs_changed"},
-		{name: "request generation pair", conflict: deliverydiagnostic.GenerationChange(t.Context(), persistence.ErrIncomingMatchingAdmissionInputsChanged, 3, 4), released: true, reason: "inputs_changed"},
+		{name: "group revision significant", conflict: groupRevision("significant"), released: true, reason: "inputs_changed"},
+		{name: "group revision equal", conflict: groupRevision("equal"), released: true, reason: "reason_unknown"},
+		{name: "group revision incidental", conflict: groupRevision("incidental"), released: true, reason: "reason_unknown"},
+		{name: "group revision unconfirmed", conflict: groupRevision("unconfirmed"), released: true, reason: "reason_unknown"},
+		{name: "group revision empty", conflict: groupRevision(""), released: true, reason: "reason_unknown"},
+		{name: "group revision unknown", conflict: groupRevision("unknown"), released: true, reason: "reason_unknown"},
+		{name: "request generation pair", conflict: generation, released: true, reason: "reason_unknown"},
+		{name: "evaluation token only", conflict: deliverydiagnostic.InputChange(t.Context(), admission, "evaluation_revision", true, true, true), released: true, reason: "reason_unknown"},
+		{name: "evaluation and group change", conflict: deliverydiagnostic.InputChange(t.Context(), groupChange, "evaluation_revision", true, true, true), released: true, reason: "inputs_changed"},
 		{name: "search busy", conflict: errors.Join(service.ErrIncomingMatchingReconciliationDeferred, service.ErrIncomingMatchingSearchBusy), released: true, reason: "resource_busy"},
 		{name: "secondary catalog busy", conflict: persistence.ErrSecondaryCatalogBusy, released: true, reason: "resource_busy"},
 		{name: "SQL priority", conflict: errors.Join(persistence.ErrIncomingMatchConflict, &pgconn.PgError{Code: "40001"}), released: true, reason: "database_contention"},

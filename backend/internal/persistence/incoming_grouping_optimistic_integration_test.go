@@ -211,7 +211,7 @@ func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t 
 		}
 		var change interface{ GroupingComparison() string }
 		if calls != 3 || !errors.Is(err, ErrIncomingGroupingInvalidated) || !errors.Is(err, ErrIncomingGroupingConflict) ||
-			!deliverydiagnostic.HasInputChange(err) || !errors.As(err, &change) || change.GroupingComparison() != want ||
+			deliverydiagnostic.HasInputChange(err) != (want == "significant") || !errors.As(err, &change) || change.GroupingComparison() != want ||
 			hook.reads != reads || hook.early || db.DB.Stats().InUse != 0 {
 			t.Fatalf("final conflict lost its snapshot or outcome (%s, calls=%d, reads=%d)", mode, calls, hook.reads)
 		}

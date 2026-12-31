@@ -50,6 +50,7 @@ func lockMatchingAlbumRowsForPlan(ctx context.Context, tx bun.Tx, ids []uuid.UUI
 	var locked []uuid.UUID
 	if err := tx.NewRaw(`SELECT id FROM local_release WHERE id IN (?) ORDER BY id FOR UPDATE`+wait,
 		bun.List(ids)).Scan(ctx, &locked); err != nil {
+		publishedDestinationFailure(ctx, "local_release", err)
 		return fmt.Errorf("lock matching album: %w", err)
 	}
 	if missing != nil && len(locked) != len(ids) {
@@ -68,6 +69,7 @@ func lockMatchingAlbumRowsForPlan(ctx context.Context, tx bun.Tx, ids []uuid.UUI
 		// Upgrade every other position now. The final album guard upgrades the
 		// predecessors too, before the CURRENT, authority and slot proofs repeat.
 		if _, err := tx.ExecContext(ctx, positions+` ORDER BY id FOR KEY SHARE`+wait, bun.List(ids)); err != nil {
+			publishedDestinationFailure(ctx, "release_track", err)
 			return fmt.Errorf("lock matching album: %w", err)
 		}
 		positions += ` AND (release_id<>? OR NOT EXISTS (
@@ -75,10 +77,12 @@ func lockMatchingAlbumRowsForPlan(ctx context.Context, tx bun.Tx, ids []uuid.UUI
 		args = append(args, movingFrom)
 	}
 	if _, err := tx.ExecContext(ctx, positions+` ORDER BY id FOR UPDATE`+wait, args...); err != nil {
+		publishedDestinationFailure(ctx, "release_track", err)
 		return fmt.Errorf("lock matching album: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT p.position_id FROM track_publication p JOIN release_track r ON r.id=p.position_id
 		WHERE r.release_id IN (?) ORDER BY p.position_id FOR SHARE OF p`+wait, bun.List(ids)); err != nil {
+		publishedDestinationFailure(ctx, "track_publication", err)
 		return fmt.Errorf("lock matching album: %w", err)
 	}
 	return nil
@@ -232,6 +236,7 @@ func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UU
 	if _, err := tx.ExecContext(ctx, `SELECT provider_release_id FROM provider_local_release
 		WHERE local_release_id IN (?) OR provider_release_id=ANY(ARRAY[?]::uuid[])
 		ORDER BY provider_release_id,provider_id FOR UPDATE NOWAIT`, bun.List(albums), bun.List(extraEditions)); err != nil {
+		publishedDestinationFailure(ctx, "provider_local_release", err)
 		return err
 	}
 	scope, err := albumMetadataScope(ctx, tx, albums, extraEditions)
@@ -242,19 +247,22 @@ func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UU
 	// tracks without positions before taking any track binding.
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM provider_release WHERE id=ANY(ARRAY[?]::uuid[])
 		ORDER BY id FOR KEY SHARE NOWAIT`, bun.List(scope.Editions)); err != nil {
+		publishedDestinationFailure(ctx, "provider_release", err)
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM local_track WHERE id IN (
 		SELECT track_id FROM release_track WHERE release_id IN (?)
 		UNION SELECT local_track_id FROM provider_local_track WHERE binding_release_id=ANY(ARRAY[?]::uuid[])
 	) ORDER BY id FOR UPDATE NOWAIT`, bun.List(albums), bun.List(scope.Editions)); err != nil {
+		publishedDestinationFailure(ctx, "local_track", err)
 		return err
 	}
-	for _, query := range []string{
-		`SELECT id FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`,
-		`SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`,
+	for _, guard := range []struct{ target, query string }{
+		{"track_source", `SELECT id FROM track_source WHERE track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`},
+		{"local_recording", `SELECT id FROM local_recording WHERE id IN (SELECT recording_id FROM release_track WHERE release_id IN (?)) ORDER BY id FOR SHARE NOWAIT`},
 	} {
-		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
+		if _, err := tx.ExecContext(ctx, guard.query, bun.List(albums)); err != nil {
+			publishedDestinationFailure(ctx, guard.target, err)
 			return fmt.Errorf("lock album replacement authority: %w", err)
 		}
 	}
@@ -262,18 +270,20 @@ func lockMatchingAlbumAuthority(ctx context.Context, tx bun.Tx, albums []uuid.UU
 		WHERE local_track_id IN (SELECT track_id FROM release_track WHERE release_id IN (?))
 			OR binding_release_id=ANY(ARRAY[?]::uuid[]) ORDER BY provider_track_id,provider_id FOR UPDATE NOWAIT`,
 		bun.List(albums), bun.List(scope.Editions)); err != nil {
+		publishedDestinationFailure(ctx, "provider_local_track", err)
 		return err
 	}
 	if err := lockMetadataEditionScope(ctx, tx, scope); err != nil {
 		return err
 	}
-	for _, query := range []string{
-		`SELECT decision_id FROM metadata_edition WHERE release_id IN (?) ORDER BY decision_id FOR UPDATE`,
-		`SELECT position_id FROM metadata_edition_track WHERE release_id IN (?) ORDER BY decision_id,position_id FOR UPDATE`,
-		`SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
-			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a NOWAIT`,
+	for _, guard := range []struct{ target, query string }{
+		{"metadata_edition", `SELECT decision_id FROM metadata_edition WHERE release_id IN (?) ORDER BY decision_id FOR UPDATE`},
+		{"metadata_edition_track", `SELECT position_id FROM metadata_edition_track WHERE release_id IN (?) ORDER BY decision_id,position_id FOR UPDATE`},
+		{"position_source_authority", `SELECT a.position_id FROM position_source_authority a JOIN release_track r ON r.id=a.position_id
+			WHERE r.release_id IN (?) ORDER BY a.position_id FOR SHARE OF a NOWAIT`},
 	} {
-		if _, err := tx.ExecContext(ctx, query, bun.List(albums)); err != nil {
+		if _, err := tx.ExecContext(ctx, guard.query, bun.List(albums)); err != nil {
+			publishedDestinationFailure(ctx, guard.target, err)
 			return fmt.Errorf("lock album replacement authority: %w", err)
 		}
 	}

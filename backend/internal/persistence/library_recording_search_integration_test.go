@@ -69,6 +69,40 @@ func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 	if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); err != nil || !ok {
 		t.Fatalf("capture missing before rotation: %v %v", ok, err)
 	}
+	// Simulate a historical contradictory result between capture and ACK.
+	// Both the preliminary check and the final transaction must reject it.
+	var original string
+	if err := db.NewRaw(`SELECT payload::text FROM library_recording_search_result JOIN library_recording_search USING(request_id)
+		WHERE operation_id=?`, ids[0]).Scan(ctx, &original); err != nil {
+		t.Fatal(err)
+	}
+	setPage := func(payload string) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `UPDATE library_recording_search_result SET payload=?::jsonb
+			WHERE request_id=(SELECT request_id FROM library_recording_search WHERE operation_id=?)`, payload, ids[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const inconsistent = `{"count":1,"offset":0,"recordings":[]}`
+	setPage(inconsistent)
+	if ok, err := cache.HasCapturedLibraryRecordingSearchResult(ctx, fence); ok || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+		t.Fatalf("invalid capture became a hit or a cache miss: %v %v", ok, err)
+	}
+	if changed, err := NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(op *Operation) error {
+		op.State = "succeeded"
+		return nil
+	}); changed || !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+		t.Fatalf("invalid replay committed: changed=%v err=%v", changed, err)
+	}
+	setPage(original)
+	// A valid nonempty page must reach the transition. Stop there so the
+	// same running delivery can still exercise both configuration fences.
+	stopAfterValidation := errors.New("stop after recording replay validation")
+	if changed, err := NewSetupManagerRepository(db).TransitionLibraryRecordingSearchReplay(ctx, ids[0], 1, 1, 1, nil, func(*Operation) error {
+		return stopAfterValidation
+	}); changed || !errors.Is(err, stopAfterValidation) {
+		t.Fatalf("valid replay did not reach transition: changed=%v err=%v", changed, err)
+	}
 	if _, err := db.ExecContext(ctx, `UPDATE app_setting SET setting_value='rotated' WHERE setting_name='musicbrainz_config_identity'`); err != nil {
 		t.Fatal(err)
 	}
@@ -147,6 +181,11 @@ func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 			t.Fatalf("retained page %d: %+v err=%v", i, page, err)
 		}
 	}
+	setPage(inconsistent)
+	if _, err := NewLibraryRepository(db).ReadLibraryRecordingSearchResult(ctx, requests[0]); !errors.Is(err, ErrLibraryRecordingSearchCacheUnavailable) {
+		t.Fatalf("invalid retained page: %v", err)
+	}
+	setPage(original)
 	if _, err := db.NewRaw(`UPDATE operation_completion_receipt SET kind='provider_artist_search' WHERE operation_id=?`, ids[0]).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

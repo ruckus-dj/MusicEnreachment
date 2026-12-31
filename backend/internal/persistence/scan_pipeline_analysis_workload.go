@@ -27,7 +27,7 @@ func readScanPipelineAnalysisWorkload(
 	err := tx.NewRaw(`WITH snapshot_clock AS (SELECT ?::timestamptz AS as_of),
 	dispositions AS (
 		SELECT CASE
-			WHEN link.outcome IN ('succeeded','skipped','superseded') THEN NULL
+			WHEN link.work_retired OR link.outcome IN ('succeeded','skipped','superseded') THEN NULL
 			WHEN step.state IN ('succeeded','skipped') THEN NULL
 			-- The step is ongoing but its execution cannot be attributed
 			-- exactly. The historic failed receipt cannot settle it.

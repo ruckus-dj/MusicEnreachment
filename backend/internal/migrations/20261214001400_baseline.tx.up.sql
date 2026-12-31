@@ -2992,6 +2992,7 @@ CREATE TABLE public.scan_pipeline_analysis (
     outcome text,
     safe_error text,
     settled_at timestamp with time zone,
+    work_retired boolean DEFAULT false NOT NULL,
     CONSTRAINT scan_pipeline_analysis_outcome_check CHECK ((outcome = ANY (ARRAY['succeeded'::text, 'failed'::text, 'skipped'::text, 'superseded'::text]))),
     CONSTRAINT scan_pipeline_analysis_step_check CHECK ((step = ANY (ARRAY['sha256'::text, 'probe'::text, 'fingerprint'::text, 'metadata'::text])))
 );
@@ -6504,6 +6505,8 @@ CREATE INDEX source_analysis_step_success_metadata_result_idx ON public.source_a
 --
 -- Name: source_analysis_work_current_location_id_key; Type: INDEX; Schema: public; Owner: -
 --
+
+CREATE INDEX source_analysis_work_detached_idx ON public.source_analysis_work (source_root_id, id) WHERE current_location_id IS NULL;
 
 CREATE UNIQUE INDEX source_analysis_work_current_location_id_key ON public.source_analysis_work USING btree (current_location_id) WHERE (current_location_id IS NOT NULL);
 

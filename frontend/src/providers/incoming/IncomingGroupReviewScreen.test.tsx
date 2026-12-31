@@ -787,7 +787,36 @@ it("mounts the Local creation editor only on its route and preserves the matchin
   const [group] = fixture.groups ?? [];
   if (!file || !group) throw new Error("Missing group fixture");
   const create = vi.fn();
+  const searchBody = vi.fn();
+  const operationId = "22222222-2222-4222-8222-222222222222";
+  const searchPath = `/api/incoming-groups/${ids.group}/manual-search`;
   server.use(
+    http.get("/api/provider-catalog/releases", () =>
+      HttpResponse.json({ items: [], total: 0, offset: 0, limit: 25 }),
+    ),
+    http.post(searchPath, async ({ request }) => {
+      searchBody(await request.json());
+      return HttpResponse.json({ operation_id: operationId }, { status: 202 });
+    }),
+    http.get(`/api/operations/${operationId}`, () =>
+      HttpResponse.json({ id: operationId, state: "succeeded" }),
+    ),
+    http.get(`${searchPath}/${operationId}`, () =>
+      HttpResponse.json({
+        group_id: ids.group,
+        operation_id: operationId,
+        payload: {
+          count: 1,
+          offset: 0,
+          releases: [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              title: "Readable album (Deluxe)",
+            },
+          ],
+        },
+      }),
+    ),
     http.post(`/api/incoming-groups/${ids.group}/matching/local/create`, () => {
       create();
       return HttpResponse.error();
@@ -822,6 +851,15 @@ it("mounts the Local creation editor only on its route and preserves the matchin
   ).not.toBeInTheDocument();
   assignFromRail("folder/01.flac", "Диск 1 · трек 1 · Открытие");
 
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  vi.stubGlobal(
+    "EventSource",
+    class extends EventTarget {
+      close = vi.fn();
+    },
+  );
   fireEvent.click(
     editionSearch().getByRole("link", {
       name: "Создать локальный релиз из группы",
@@ -840,6 +878,22 @@ it("mounts the Local creation editor only on its route and preserves the matchin
     screen.queryByRole("region", { name: /Сопоставление/ }),
   ).not.toBeInTheDocument();
 
+  fireEvent.click(screen.getByRole("button", { name: "Проверить издания" }));
+  const editions = await screen.findByRole("list", {
+    name: "Существующие издания",
+  });
+  expect(within(editions).getByText("Readable album (Deluxe)")).toBeVisible();
+  expect(within(editions).getByText("MusicBrainz")).toBeVisible();
+  expect(searchBody).toHaveBeenCalledExactlyOnceWith({
+    entity: "release",
+    expected_group_revision: group.revision,
+    query: "Readable artist Readable album",
+    offset: 0,
+    limit: 25,
+    request_id: expect.stringMatching(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    ),
+  });
   fireEvent.change(screen.getByLabelText("Название релиза"), {
     target: { value: "Discarded" },
   });
@@ -875,12 +929,21 @@ it("retries a direct Local creation after the group disappears and returns to th
         : HttpResponse.json({ provider_release_id: ids.releaseOne });
     }),
   );
+  const fixture = incomingGroups();
+  const file = fixture.files?.[0];
+  if (!file) throw new Error("Missing first file");
+  file.tags = {
+    ...file.tags,
+    ARTISTS: ["Первый", "Гость, мл."],
+    ARTIST: ["Первый feat. Гость, мл."],
+  };
   const client = setup(
     review({ authority_revision: 7 }),
     "ru",
     undefined,
     false,
     { view: "matching", groupId: ids.group, creatingLocalRelease: true },
+    fixture,
   );
   const creationHref = window.location.hash;
   fireEvent.change(await screen.findByLabelText("Исполнитель"), {
@@ -1024,6 +1087,24 @@ it("retries a direct Local creation after the group disappears and returns to th
   fireEvent.click(screen.getByRole("button", resume));
   await screen.findByRole("button", create);
   expect(screen.getAllByLabelText("Исполнитель")[0]).toHaveValue("Duo");
+  fireEvent.click(screen.getByRole("button", { name: "Править позицию 1" }));
+  expect(screen.getByLabelText("Исполнитель 2")).toHaveValue("Гость, мл.");
+  fireEvent.change(screen.getByLabelText("Название в этой позиции"), {
+    target: { value: "" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Добавить исполнителя" }));
+  fireEvent.change(screen.getByLabelText("Исполнитель 3"), {
+    target: { value: " Новый " },
+  });
+  fireEvent.click(
+    screen.getByRole("button", { name: "Переместить исполнителя выше 3" }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Убрать исполнителя 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "Править позицию 2" }));
+  fireEvent.click(screen.getByRole("button", { name: "Убрать исполнителя 1" }));
+  fireEvent.change(screen.getByLabelText("Позиция · Без ребра"), {
+    target: { value: "0" },
+  });
   const queryKey = getGetIncomingGroupMatchingQueryKey(ids.group);
   server.use(
     http.get(
@@ -1058,8 +1139,12 @@ it("retries a direct Local creation after the group disappears and returns to th
         request_id: expect.any(String),
         artist: "Duo",
         tracks: [
-          { file_member_id: ids.memberOne },
-          { file_member_id: ids.memberTwo },
+          { file_member_id: ids.memberTwo, title: "Без ребра", artists: [] },
+          {
+            file_member_id: ids.memberOne,
+            title: "Открытие",
+            artists: ["Новый", "Гость, мл."],
+          },
         ],
       },
     },
@@ -1627,6 +1712,9 @@ it("keeps the exact prepare action available when recordings are incomplete", as
 });
 
 it("changes locale without resetting assignments, preview, feedback, or queries", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   const counts: RequestCounts = { groups: 0, review: 0, preview: 0 };
   setup(
     review({

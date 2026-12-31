@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import {
   type IncomingFiles,
   type IncomingGroup,
@@ -55,7 +56,7 @@ export function splitFileIntoNewGroup(
   nextSource.processed = false;
   nextSource.reason = { code: "incomplete" };
   next.groups.splice(sourceIndex + 1, 0, {
-    id: `split-${crypto.randomUUID()}`,
+    id: `split-${createUUID()}`,
     title: source.title,
     artistId: source.artistId,
     releaseId: source.releaseId,

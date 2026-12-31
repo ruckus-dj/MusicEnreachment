@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import type { GenreReference } from "../../../ui/features/library/GenrePicker";
 import type { LocalCatalogType } from "../../../ui/features/local-catalog/localCatalogRoute";
 import type { OwnCatalogArtistDraft } from "../../../ui/features/local-catalog/OwnCatalogArtistEditor";
@@ -232,7 +233,7 @@ export function releaseRecordToFormValues(
     })),
     tracks: (record.tracks ?? []).map((track) => ({
       ...structuredClone(track),
-      id: track.id || crypto.randomUUID(),
+      id: track.id || createUUID(),
       durationInput: formatLocalDuration(track.durationOverrideMs),
     })),
   };
@@ -353,7 +354,7 @@ export function releaseDraftToRecord(
   existing: LocalProviderRecord | undefined,
   artists: readonly LocalProviderRecord[],
 ): LocalProviderRecord {
-  const key = existing?.key || crypto.randomUUID();
+  const key = existing?.key || createUUID();
   return {
     ...existing,
     id: existing?.id || `local-${key}`,
@@ -392,7 +393,7 @@ export function artistDraftToRecord(
   draft: LocalArtistFormDraft,
   existing: LocalProviderRecord | undefined,
 ): LocalProviderRecord {
-  const key = existing?.key || crypto.randomUUID();
+  const key = existing?.key || createUUID();
   return {
     ...existing,
     id: existing?.id || `local-${key}`,
@@ -440,7 +441,7 @@ export function recordingDraftToRecord(
   draft: OwnCatalogRecordingDraft,
   existing: LocalProviderRecord | undefined,
 ): LocalProviderRecord {
-  const key = existing?.key || crypto.randomUUID();
+  const key = existing?.key || createUUID();
   const metadata = structuredClone(existing?.metadataValues ?? {});
   const title = draft.title.trim();
   const artistIds = draft.credits.map((credit) => credit.artistId);

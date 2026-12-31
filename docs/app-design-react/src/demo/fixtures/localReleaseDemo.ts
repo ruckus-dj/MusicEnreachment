@@ -1,3 +1,4 @@
+import { createUUID } from "../../ui/createUUID";
 import type { ReleaseCheckHit } from "../../ui/features/local-release/LocalReleaseEditor";
 import type {
   IncomingFiles,
@@ -147,7 +148,7 @@ export function demoRecordingWithCredits(
 export function newDemoLocalRecord(
   data: Omit<LocalProviderRecord, "id" | "key" | "provider">,
 ): LocalProviderRecord {
-  const key = crypto.randomUUID();
+  const key = createUUID();
   return { ...data, id: `local-${key}`, key, provider: "Local" };
 }
 

@@ -20,7 +20,8 @@ func GenerationChange(ctx context.Context, cause error, before, after int64) err
 		return cause
 	}
 	logComparison(ctx, "request_generation", true, true, slog.Int64("before_generation", before), slog.Int64("after_generation", after))
-	return inputChange{cause}
+	// A broad invalidation can supersede an unchanged group's request.
+	return cause
 }
 
 type groupingDeadlineKey struct{}
@@ -95,7 +96,10 @@ func GroupingRevisionChange(ctx context.Context, cause error, before, after int6
 	if pass := CurrentGroupingPass(ctx); pass != nil {
 		pass.Before, pass.After, pass.Comparison = before, after, comparison
 	}
-	err := groupingChange{inputChange{cause}, before, after, comparison}
+	if comparison == "significant" {
+		cause = inputChange{cause}
+	}
+	err := groupingChange{cause, before, after, comparison}
 	ReportGroupingChange(ctx, err)
 	return err
 }
@@ -108,6 +112,11 @@ func (e inputChange) Unwrap() error { return e.error }
 // Only the classification travels with the error. Never retain the operands.
 func InputChange(ctx context.Context, cause error, field string, beforePresent, afterPresent, different bool) error {
 	if cause == nil || !ReportInputDifference(ctx, field, beforePresent, afterPresent, different) {
+		return cause
+	}
+	// Each evaluation write issues a fresh UUID, even for identical inputs.
+	// Keep any independent evidence already attached to the conflict.
+	if field == "evaluation_revision" {
 		return cause
 	}
 	return inputChange{cause}

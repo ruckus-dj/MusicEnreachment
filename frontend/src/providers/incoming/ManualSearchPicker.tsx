@@ -1,5 +1,6 @@
 import { useQueries } from "@tanstack/react-query";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createUUID } from "../../api/client/uuid";
 import type { OperationResponse } from "../../api/generated/client.schemas";
 import { useI18n } from "../../app/i18n/host";
 import type { ManualSearchModel } from "../../ui/features/matching/ManualSearchOutlet";
@@ -431,7 +432,7 @@ export function useManualSearchPicker({
         previous.offset === mbOffset &&
         previous.limit === mbLimit
           ? previous.requestId
-          : crypto.randomUUID();
+          : createUUID();
       const body: EditionQuery = {
         groupId,
         query: submittedQuery,

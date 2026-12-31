@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { createUUID } from "../../createUUID";
 import {
 	formatLocalDuration,
 	GroupRevisionConflict,
@@ -50,12 +51,12 @@ type Options = {
 
 function initialTracks(
 	tracks: readonly LocalReleaseTrackInitial[] | undefined,
-	fromGroup: boolean,
+	seedArtist: boolean,
 ) {
 	return (tracks ?? []).map((track) => ({
 		...track,
 		sourceArtists:
-			fromGroup && !track.sourceArtists?.length
+			seedArtist && !track.sourceArtists?.length
 				? [""]
 				: (track.sourceArtists ?? []),
 		durationInput:
@@ -116,11 +117,14 @@ export function useLocalReleaseForm({
 	const [genres, setGenres] = useState<LocalReleaseGenre[]>(
 		initialValues?.genres ?? [],
 	);
+	const nextArtist = useRef(0);
+	// An empty list on replay means the user removed the last artist.
+	const seedArtist = fromGroup && !retryGroup;
 	const [positions, setPositions] = useState<LocalReleaseTrackInput[]>(() =>
-		initialTracks(initialValues?.tracks, fromGroup).map((track) => ({
+		initialTracks(initialValues?.tracks, seedArtist).map((track) => ({
 			...track,
-			sourceArtists: track.sourceArtists.map((name) => ({
-				key: crypto.randomUUID(),
+			sourceArtists: track.sourceArtists.map((name, index) => ({
+				key: `initial-${index}`,
 				name,
 			})),
 		})),
@@ -173,10 +177,11 @@ export function useLocalReleaseForm({
 
 	function add(recording: LocalReleaseRecording) {
 		remember(recording);
+		const id = createUUID();
 		setPositions((current) => [
 			...current,
 			{
-				id: crypto.randomUUID(),
+				id,
 				recordingId: recording.id,
 				sourceArtists: [],
 				titleOverride: "",
@@ -206,6 +211,24 @@ export function useLocalReleaseForm({
 				row.key === key ? { ...row, name } : row,
 			),
 		});
+	}
+
+	function addSourceArtist(position: LocalReleaseTrackInput) {
+		const key = `added-${nextArtist.current++}`;
+		change(position.id, {
+			sourceArtists: [...position.sourceArtists, { key, name: "" }],
+		});
+	}
+
+	function moveSourceArtist(
+		position: LocalReleaseTrackInput,
+		index: number,
+		target: number,
+	) {
+		const sourceArtists = [...position.sourceArtists];
+		if (target < 0 || target >= sourceArtists.length) return;
+		sourceArtists.splice(target, 0, ...sourceArtists.splice(index, 1));
+		change(position.id, { sourceArtists });
 	}
 
 	function move(index: number, target: number) {
@@ -258,7 +281,7 @@ export function useLocalReleaseForm({
 					positions.map((position) => positionSignature(trackValues(position))),
 				) !==
 					JSON.stringify(
-						initialTracks(initial.tracks, fromGroup).map(positionSignature),
+						initialTracks(initial.tracks, seedArtist).map(positionSignature),
 					),
 		);
 	}
@@ -393,6 +416,8 @@ export function useLocalReleaseForm({
 		add,
 		change,
 		changeSourceArtist,
+		addSourceArtist,
+		moveSourceArtist,
 		move,
 		hasDraft,
 		save,

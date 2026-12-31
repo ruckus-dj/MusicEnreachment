@@ -1,6 +1,6 @@
 import { act, fireEvent, render, renderHook } from "@testing-library/react";
 import { createElement } from "react";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import type { IncomingFileResponse } from "../../api/generated/client.schemas";
 import { LocalReleaseForm } from "../../ui/features/local-release/LocalReleaseForm";
 import {
@@ -8,6 +8,7 @@ import {
   type LocalReleaseDraft,
 } from "../../ui/features/local-release/localReleaseFormModel";
 import { useLocalReleaseForm } from "../../ui/features/local-release/useLocalReleaseForm";
+import { releaseDraftToWrite } from "../local-catalog/ownCatalogModel";
 import {
   createGroupReleaseOwner,
   prepareGroupRelease,
@@ -76,6 +77,17 @@ const draft: LocalReleaseDraft = {
 it("rebuilds ordered tracks from partial tags and file names after edits", () => {
   const [first] = prepareGroupRelease(group, files, 3).initial.tracks ?? [];
   first.titleOverride = "Discarded";
+  const tagged = structuredClone(files);
+  tagged[0].tags = {
+    ...tagged[0].tags,
+    ARTISTS: ["  "],
+    ARTIST: ["A feat. B, C", " D "],
+  };
+  tagged[1].display_tags = { ARTISTS: [" Duo ", "", "Guest, Jr."] };
+  expect(prepareGroupRelease(group, tagged, 3).initial.tracks).toMatchObject([
+    { id: "b", sourceArtists: ["A feat. B, C", "D"] },
+    { id: "a", sourceArtists: ["Duo", "Guest, Jr."] },
+  ]);
   expect(prepareGroupRelease(group, files, 3).initial).toMatchObject({
     title: "Night",
     artist: "Duo",
@@ -105,6 +117,12 @@ it("rejects duplicate members and duplicate assignments before sending", async (
 });
 
 it("keeps the edited duplicate artist input mounted when its neighbor is cleared or removed", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
   const initialValues = prepareGroupRelease(group, files, 3).initial;
   const [track] = initialValues.tracks ?? [];
   initialValues.tracks = [{ ...track, sourceArtists: ["Duo", "Duo"] }];
@@ -132,16 +150,44 @@ it("keeps the edited duplicate artist input mounted when its neighbor is cleared
   fireEvent.change(second, { target: { value: "Solo" } });
   fireEvent.change(first, { target: { value: "" } });
   expect(view.getByDisplayValue("Solo")).toBe(second);
-  // The UI only clears names. Exercise removal directly in form state.
-  act(() =>
-    form.change(track.id, {
-      sourceArtists: form.positions[0].sourceArtists.slice(1),
-    }),
-  );
+  fireEvent.click(view.getByRole("button", { name: "Remove artist 1" }));
+  expect(view.getByDisplayValue("Solo")).toBe(second);
+  fireEvent.click(view.getByRole("button", { name: "Add artist" }));
+  fireEvent.change(view.getByLabelText("Artist 2"), {
+    target: { value: "New, Jr." },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Move artist down 1" }));
+  expect(view.getByLabelText("Artist 2")).toBe(second);
+  expect(
+    view.getByRole("button", { name: "Move artist down 2" }),
+  ).toBeDisabled();
+  await act(() => form.save());
+  expect(onSave.mock.calls[0][0].tracks[0].sourceArtists).toEqual([
+    "New, Jr.",
+    "Solo",
+  ]);
+  fireEvent.click(view.getByRole("button", { name: "Move artist up 2" }));
+  expect(view.getByLabelText("Artist 1")).toBe(second);
+  fireEvent.click(view.getByRole("button", { name: "Remove artist 2" }));
   expect(view.getByDisplayValue("Solo")).toBe(second);
   await act(() => form.save());
-  expect(onSave.mock.calls[0][0].tracks[0].sourceArtists).toEqual(["Solo"]);
+  expect(onSave.mock.calls[1][0].tracks[0].sourceArtists).toEqual(["Solo"]);
   view.unmount();
+
+  const standalone = renderHook(() =>
+    useLocalReleaseForm({ initialValues: { title: "Night" }, onSave }),
+  );
+  act(() => standalone.result.current.add({ id: "song", provider: "Local" }));
+  await act(() => standalone.result.current.save());
+  const saved = onSave.mock.calls[2][0];
+  const id = saved.tracks[0].id;
+  expect(id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  expect(releaseDraftToWrite(undefined, saved, new Map()).tracks).toEqual([
+    { id, recording_id: "song" },
+  ]);
+  standalone.unmount();
 });
 
 it("replays reordered edits with the original request and revisions after a lost reply", async () => {

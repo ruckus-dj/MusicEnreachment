@@ -4,6 +4,7 @@ import {
   type MeloTroveProvider,
 } from "../ui/app/MeloTroveProvider";
 import { type MeloTroveRoute, meloTrovePaths } from "../ui/app/MeloTroveRoute";
+import { createUUID } from "../ui/createUUID";
 import type { IncomingCreationData } from "../ui/features/incoming/IncomingCreationOutlet";
 import { incomingPublicationMessages } from "../ui/features/incoming/incomingPublicationMessages";
 import { incomingPublicationCounts } from "../ui/features/incoming/incomingPublicationModel";
@@ -634,7 +635,7 @@ function useDemoMeloTroveState(
       return track
         ? [
             {
-              id: `publication-${crypto.randomUUID()}`,
+              id: `publication-${createUUID()}`,
               kind: "aggregate" as const,
               releaseId: plan.release_id,
               positionId: plan.position_id,
@@ -700,7 +701,7 @@ function useDemoMeloTroveState(
       }
       jobs.push({
         kind: "receipt",
-        id: `publication-${crypto.randomUUID()}`,
+        id: `publication-${createUUID()}`,
         releaseId: submission.receipt.releaseId,
         positionId: entry.positionId,
         title: track.title,
@@ -730,7 +731,7 @@ function useDemoMeloTroveState(
     );
     if (!entries.length) return;
     const batch = {
-      id: `receipt-publication-${crypto.randomUUID()}`,
+      id: `receipt-publication-${createUUID()}`,
       receiptId: submission.receipt.id,
       entries,
       results: {},
@@ -1165,7 +1166,7 @@ function useDemoMeloTroveState(
             addPublicationJobs([
               {
                 kind: "contextual",
-                id: `publication-${crypto.randomUUID()}`,
+                id: `publication-${createUUID()}`,
                 releaseId: release.id,
                 positionId: item.id,
                 title: item.title,

@@ -15,7 +15,7 @@ import (
 
 func TestSourceAnalysisOwnershipChecksBeforeCommit(t *testing.T) {
 	t.Parallel()
-	db := testpostgres.OpenMigrated(t)
+	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx := t.Context()
 	rootID, locationID, workID, operationID := uuid.New(), uuid.New(), uuid.New(), uuid.New()
 	err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
@@ -57,8 +57,16 @@ func TestSourceAnalysisOwnershipChecksBeforeCommit(t *testing.T) {
 		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
 			return err
 		}
-		if err := retireSourceAnalysisWork(ctx, tx, workID); !errors.Is(err, ErrSourceRootActiveAnalysis) {
-			t.Fatalf("retire held work: %v, want active analysis rejection", err)
+		// Revocation can race settlement. Only the unrelated, unheld work
+		// may disappear, even before the held step has claimed execution.
+		if _, err := tx.ExecContext(ctx, `UPDATE source_analysis_work SET invalidated_at=now(),current_location_id=NULL WHERE id=?`, workID); err != nil {
+			return err
+		}
+		if n, err := retireDetachedSourceAnalysis(ctx, tx, rootID, 0); err != nil || n != 1 {
+			t.Fatalf("retire with active analysis: count=%d err=%v", n, err)
+		}
+		if err := validateSourceAnalysisOwnership(ctx, tx, operationID); err != nil {
+			return err
 		}
 		intent, err := DecodeSourceAnalysisOperationSnapshot([]byte(snapshot))
 		if err != nil {

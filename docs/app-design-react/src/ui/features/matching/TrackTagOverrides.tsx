@@ -1,3 +1,4 @@
+import { createUUID } from "../../createUUID";
 import { evidenceOverrideMessages } from "./evidenceOverrideMessages";
 import type { MatchingWorkspaceLocale } from "./types";
 
@@ -7,10 +8,6 @@ export type TrackTagOverrideDraft = {
 };
 
 export type TrackTagOverrideArtistDraft = { id: string; name: string };
-
-function localArtistID() {
-  return crypto.randomUUID();
-}
 
 export function emptyTrackTagOverride(): TrackTagOverrideDraft {
   return {
@@ -154,7 +151,7 @@ export function TrackTagOverrides({
                     ...override.artists,
                     values: [
                       ...override.artists.values,
-                      { id: localArtistID(), name: "" },
+                      { id: createUUID(), name: "" },
                     ],
                   },
                 })

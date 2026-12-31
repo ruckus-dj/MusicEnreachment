@@ -13,7 +13,8 @@ vi.mock("../../api/generated/client", () => ({
   startLibraryReleaseRematchLookup: api.start,
   getLibraryReleaseRematchCandidate: api.candidate,
   previewLibraryReleaseRematch: api.preview,
-  confirmLibraryReleaseRematch: api.confirm,
+  getConfirmLibraryReleaseRematchUrl: (id: string) =>
+    `/api/library/releases/${id}/musicbrainz-rematch/confirm`,
   getOperation: api.operation,
 }));
 vi.mock("../../api/client/operations", () => ({
@@ -71,12 +72,19 @@ beforeEach(() => {
   mockCandidate(target);
   api.preview.mockResolvedValue({
     status: 200,
-    data: { preview_digest: "digest" },
+    data: { preview_digest: "a".repeat(64) },
   });
-  api.confirm.mockResolvedValue({ status: 204 });
+  api.confirm.mockResolvedValue(new Response(null, { status: 204 }));
+  vi.stubGlobal("fetch", api.confirm);
+  return () => {
+    vi.unstubAllGlobals();
+  };
 });
 
 it("prefills only suggested matches and confirms a weak compatible track after manual selection", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   const { result } = renderHook(() => useLibraryReleaseRematch(input));
   const selected = `https://musicbrainz.org/release/${target.toUpperCase()}`;
   act(() => result.current?.onCandidateChange(` ${selected} `));
@@ -105,25 +113,58 @@ it("prefills only suggested matches and confirms a weak compatible track after m
     { old_mbid: old, target_mbid: target, assignments: [suggested, manual] },
     expect.anything(),
   );
-  act(() => result.current?.onConfirm());
-  await waitFor(() => expect(input.onConfirmed).toHaveBeenCalledOnce());
-  expect(api.confirm).toHaveBeenCalledWith(
-    "release",
-    expect.objectContaining({
-      old_mbid: old,
-      target_mbid: target,
-      preview_digest: "digest",
-      assignments: [suggested, manual],
-    }),
-    expect.anything(),
+  api.confirm.mockRejectedValueOnce(new TypeError("Соединение потеряно"));
+  const first = result.current;
+  act(() => first?.onConfirm());
+  await waitFor(() =>
+    expect(result.current?.preview?.retryConfirmation).toBe(true),
   );
+  act(() => first?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledOnce();
+  expect(input.onConfirmed).not.toHaveBeenCalled();
+  const [url, options] = api.confirm.mock.calls[0];
+  expect(url).toBe("/api/library/releases/release/musicbrainz-rematch/confirm");
+  expect(options).toMatchObject({
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: expect.anything(),
+  });
+  const command = JSON.parse(options.body);
+  expect(command.request_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
+  const retry = result.current;
+  act(() => {
+    retry?.onConfirm();
+    retry?.onConfirm();
+  });
+  await waitFor(() => expect(input.onConfirmed).toHaveBeenCalledOnce());
+  act(() => retry?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledTimes(2);
+  expect(api.confirm.mock.calls[1]).toStrictEqual([url, options]);
+  expect(command).toMatchObject({
+    old_mbid: old,
+    target_mbid: target,
+    preview_digest: "a".repeat(64),
+    assignments: [suggested, manual],
+  });
   expect(result.current?.positions).toBeNull();
 });
 
 it("keeps explicit clears and manual picks only for the same candidate", async () => {
-  const { result, rerender } = renderHook((positionId?: string) =>
-    useLibraryReleaseRematch({ ...input, positionId }),
-  );
+  let generation = 1;
+  let releaseVersion = 1;
+  let reading = false;
+  const { result, rerender } = renderHook((positionId?: string) => {
+    const read = generation;
+    return useLibraryReleaseRematch({
+      ...input,
+      positionId,
+      releaseVersion,
+      reading,
+      isCurrent: () => generation === read,
+    });
+  });
   const selections = () =>
     result.current?.positions?.map((row) => row.selectedTargetId ?? "");
   async function load(count: number) {
@@ -147,11 +188,96 @@ it("keeps explicit clears and manual picks only for the same candidate", async (
   act(() => result.current?.onCandidateChange(next));
   await load(3);
   expect(selections()).toEqual(["track", ""]);
+  act(() => result.current?.onSelect("weak", "other-track"));
+  const rejections = [
+    200,
+    409,
+    502,
+    504,
+    new DOMException("Cancelled", "AbortError"),
+    new SyntaxError("Invalid JSON"),
+    new TypeError("Invalid response"),
+  ];
+  for (const rejection of rejections) {
+    act(() => result.current?.onPreview());
+    await waitFor(() => expect(result.current?.preview).not.toBeNull());
+    const checked = result.current;
+    if (typeof rejection === "number") {
+      api.confirm.mockResolvedValueOnce(
+        new Response("not JSON", { status: rejection }),
+      );
+    } else if (rejection instanceof TypeError) {
+      // A synchronous throw does not represent a rejected Fetch promise.
+      api.confirm.mockImplementationOnce(() => {
+        throw rejection;
+      });
+    } else {
+      api.confirm.mockRejectedValueOnce(rejection);
+    }
+    act(() => checked?.onConfirm());
+    await waitFor(() => expect(result.current?.error).toBeTruthy());
+    expect(result.current?.preview).toBeNull();
+    act(() => checked?.onConfirm());
+    act(() => result.current?.onConfirm());
+    act(() => result.current?.onSelect("weak", "other-track"));
+  }
+  expect(api.confirm).toHaveBeenCalledTimes(rejections.length);
+  expect(input.onConfirmed).not.toHaveBeenCalled();
+  act(() => result.current?.onPreview());
+  await waitFor(() => expect(result.current?.preview).not.toBeNull());
+  const beforeEdit = result.current;
+  let loseReply!: (error: Error) => void;
+  api.confirm.mockReturnValueOnce(
+    new Promise((_, reject) => {
+      loseReply = reject;
+    }),
+  );
+  act(() => beforeEdit?.onConfirm());
+  generation++;
+  reading = true;
+  rerender(undefined);
+  await act(async () => loseReply(new TypeError("Failed to fetch")));
+  expect(result.current?.preview).toBeNull();
+  const duringRead = result.current;
+  act(() => duringRead?.onConfirm());
+  reading = false;
+  rerender(undefined);
+  expect(result.current?.busy).toBe(false);
+  expect(result.current?.preview?.retryConfirmation).toBe(true);
+  expect(selections()).toEqual(["track", "other-track"]);
+  act(() => duringRead?.onConfirm());
+  const lost = result.current;
+  generation++;
+  rerender(undefined);
+  act(() => lost?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledTimes(rejections.length + 1);
+  act(() => result.current?.onSelect("weak", ""));
+  act(() => result.current?.onSelect("weak", "other-track"));
+  expect(result.current?.preview).toBeNull();
+  act(() => result.current?.onPreview());
+  await waitFor(() => expect(result.current?.preview).not.toBeNull());
+  act(() => lost?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledTimes(rejections.length + 1);
+  const previous = result.current;
+  releaseVersion++;
+  rerender(undefined);
+  expect(result.current?.preview).toBeNull();
+  expect(result.current?.candidate).toBe("");
+  expect(result.current?.positions).toBeNull();
+  act(() => previous?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledTimes(rejections.length + 1);
+  act(() => result.current?.onCandidateChange(next));
+  await load(4);
+  act(() => result.current?.onSelect("weak", "other-track"));
+  act(() => result.current?.onPreview());
+  await waitFor(() => expect(result.current?.preview).not.toBeNull());
   const oldScreen = result.current;
   rerender("position");
   rerender(undefined);
+  act(() => oldScreen?.onConfirm());
+  expect(api.confirm).toHaveBeenCalledTimes(rejections.length + 1);
   act(() => oldScreen?.onLoad());
-  expect(api.start).toHaveBeenCalledTimes(3);
+  expect(api.start).toHaveBeenCalledTimes(4);
   expect(result.current?.candidate).toBe("");
   expect(result.current?.positions).toBeNull();
 });

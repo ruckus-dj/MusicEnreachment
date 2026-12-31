@@ -975,6 +975,105 @@ func checkReadyMatchingHandoff(t *testing.T, ctx context.Context, db *bun.DB, ne
 			t.Fatalf("unexpected ACK for generation %d, successor %v", generation, successor)
 		}
 	}
+	for _, dispatchFirst := range []bool{false, true} {
+		checkReturnAutomaticWake(t, ctx, db, store, inserter, request(), dispatchFirst)
+	}
+}
+
+// Only PostgreSQL can establish the order between a real authority change
+// and the outbox dispatcher. The gate holds the first transaction just before
+// its receipt or River insert, after it has selected the existing wake.
+func checkReturnAutomaticWake(t *testing.T, ctx context.Context, db *bun.DB, store *persistence.SourceInventoryRepository, inserter persistence.RiverInserter, pending uuid.UUID, dispatchFirst bool) {
+	t.Helper()
+	group, requestID := uuid.New(), uuid.New()
+	if _, err := db.ExecContext(ctx, `WITH g AS (
+		INSERT INTO incoming_group(id,revision) VALUES (?,'ready') RETURNING id
+	), a AS (
+		INSERT INTO incoming_group_matching_authority(group_id,mode,revision) SELECT id,'manual',1 FROM g RETURNING group_id
+	) INSERT INTO incoming_matching_generation(group_id,requested_generation,reconciled_generation)
+		SELECT group_id,1,1 FROM a`, group); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	gate, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gate.Rollback() }()
+	barrier := "LOCK TABLE incoming_group_return_automatic_receipt IN SHARE MODE"
+	if dispatchFirst {
+		barrier = "LOCK TABLE river_job IN SHARE MODE"
+	}
+	if _, err := gate.ExecContext(ctx, barrier); err != nil {
+		t.Fatal(err)
+	}
+	var pid int
+	if err := gate.NewRaw("SELECT pg_backend_pid()").Scan(ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
+	authority := service.NewMatchingAuthorityService(persistence.NewIncomingMatchCandidateRepository(db))
+	restore := func() error {
+		result, err := authority.ReturnAutomatic(ctx, group, "ready", 1, requestID)
+		if err == nil && (result.RequestedGeneration != 2 || result.AuthorityRevision != 2 || result.Mode != "automatic") {
+			return fmt.Errorf("unexpected return receipt: %+v", result)
+		}
+		return err
+	}
+	dispatch := func() error { return store.DispatchNewMatchingReconciliations(ctx, inserter) }
+	first, second := restore, dispatch
+	if dispatchFirst {
+		first, second = dispatch, restore
+	}
+	results := make(chan error, 2)
+	wg.Go(func() { results <- first() })
+	firstPID := waitHandoffBlocker(t, ctx, db, pid, results)
+	if !dispatchFirst {
+		// SKIP LOCKED recovery must also respect the uncommitted producer.
+		if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+			t.Fatal(err)
+		}
+		if e, err := store.GetIncomingMatchingReconciliationEvent(ctx, pending); err != nil || e.State != "pending" {
+			t.Fatalf("recovery took pending before commit: %+v %v", e, err)
+		}
+	}
+	wg.Go(func() { results <- second() })
+	waitHandoffBlocker(t, ctx, db, firstPID, results)
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := restore(); err != nil { // receipt replay must not increment generation
+		t.Fatal(err)
+	}
+	registered := pending
+	var successors []uuid.UUID
+	if err := db.NewRaw(`SELECT id FROM incoming_matching_reconcile_event WHERE reason='current' AND state='pending'`).Scan(ctx, &successors); err != nil {
+		t.Fatal(err)
+	}
+	if dispatchFirst {
+		if len(successors) != 1 || successors[0] == pending {
+			t.Fatalf("missing distinct successor: %v", successors)
+		}
+		registered = successors[0]
+		if err := store.RecoverMatchingReconciliationBatch(ctx, inserter, nil); err != nil {
+			t.Fatal(err)
+		}
+	} else if len(successors) != 0 {
+		t.Fatalf("duplicated pinned wake: %v", successors)
+	}
+	if countScanDispatchRows(t, ctx, db, `SELECT count(*) FROM incoming_matching_generation
+		WHERE group_id=? AND requested_generation=2 AND reconciled_generation=1`, group) != 1 {
+		t.Fatal("automatic generation lost or acknowledged before delivery")
+	}
+	if e, err := store.GetIncomingMatchingReconciliationEvent(ctx, registered); err != nil || e.State != "dispatched" || e.RegisteredJobID == nil {
+		t.Fatalf("automatic wake not registered: %+v %v", e, err)
+	}
 }
 
 func checkRefreshBeforeTransferCommit(t *testing.T, ctx context.Context, db *bun.DB, id uuid.UUID, prepare func() (persistence.IncomingMatchingGroupingDisposition, error)) {
@@ -1006,27 +1105,26 @@ func checkRefreshBeforeTransferCommit(t *testing.T, ctx context.Context, db *bun
 		}
 		result <- err
 	}()
-	for {
-		var blocked bool
-		if err := db.NewRaw(`SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname=current_database()
-			AND ? = ANY(pg_blocking_pids(pid)))`, pid).Scan(ctx, &blocked); err != nil {
-			t.Fatal(err)
-		}
-		if blocked {
-			break
-		}
-		select {
-		case err := <-result:
-			t.Fatalf("transfer did not lock owner: %v", err)
-		case <-ctx.Done():
-			t.Fatal(ctx.Err())
-		case <-time.After(time.Millisecond):
-		}
-	}
+	waitHandoffBlocker(t, ctx, db, pid, result)
 	if err := service.NewIncomingGroups(persistence.NewIncomingGroupingRepository(db)).RefreshIfNeeded(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Dispatch can now select pending. It must serialize with the transfer
+	// even though that statement saw dirty before waiting on its owner.
+	dispatch, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dispatch.Rollback() }()
+	if err := dispatch.NewRaw(`SELECT pg_backend_pid() FROM incoming_matching_reconcile_event
+		WHERE reason='current' AND state='pending' FOR UPDATE`).Scan(ctx, &pid); err != nil {
+		t.Fatal(err)
+	}
 	if err := lock.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	waitHandoffBlocker(t, ctx, db, pid, result)
+	if err := dispatch.Rollback(); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-result; err != nil {
@@ -1034,6 +1132,27 @@ func checkRefreshBeforeTransferCommit(t *testing.T, ctx context.Context, db *bun
 	}
 	if _, err := listener.WaitForNotification(ctx); err != nil {
 		t.Fatalf("lost wake for existing pending current: %v", err)
+	}
+}
+
+func waitHandoffBlocker(t *testing.T, ctx context.Context, db *bun.DB, pid int, result <-chan error) int {
+	t.Helper()
+	for {
+		var waiter int
+		if err := db.NewRaw(`SELECT COALESCE(min(pid),0) FROM pg_stat_activity WHERE datname=current_database()
+			AND ? = ANY(pg_blocking_pids(pid))`, pid).Scan(ctx, &waiter); err != nil {
+			t.Fatal(err)
+		}
+		if waiter != 0 {
+			return waiter
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("handoff returned before lock barrier: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(time.Millisecond):
+		}
 	}
 }
 

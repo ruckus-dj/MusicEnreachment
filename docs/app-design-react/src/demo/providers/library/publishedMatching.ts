@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState } from "react";
+import { createUUID } from "../../../ui/createUUID";
 import type { EntityRematchModel } from "../../../ui/features/library/EntityRematchView";
 import type {
   IdentityIntent,
@@ -1100,7 +1101,7 @@ export function usePublishedMatching(
                         if (verified.revision) {
                           const request = {
                             path: { release_id: identityRelease },
-                            request_id: crypto.randomUUID(),
+                            request_id: createUUID(),
                             lookup_operation_id: lookup.operation_id,
                             refresh_token: lookup.refresh_token,
                           };
@@ -1109,7 +1110,7 @@ export function usePublishedMatching(
                             live.current.protection.startRefresh?.({
                               ...request,
                               path: { ...request.path },
-                            }) ?? { operation_id: crypto.randomUUID() };
+                            }) ?? { operation_id: createUUID() };
                           if ("detail" in admission) {
                             update({
                               lookup: {
@@ -1245,7 +1246,7 @@ export function usePublishedMatching(
               candidate,
               lookup?.phase === "busy" && !expired
                 ? lookup.operation_id
-                : crypto.randomUUID(),
+                : createUUID(),
               independent,
             ),
             drafts: draft
@@ -1499,7 +1500,7 @@ export function usePublishedMatching(
         const command: CatalogConfirmation = {
           ...preview.request,
           token: preview.token,
-          request_id: crypto.randomUUID(),
+          request_id: createUUID(),
           accept_manual: protectedMatch && !!draft.replace,
         };
         const confirmed = Object.freeze(
@@ -1740,7 +1741,7 @@ export function usePublishedMatching(
               const accepted = protection.startRecordingLookup?.(release_id, {
                 ...draft,
                 provider: "musicbrainz",
-              }) ?? { operation_id: crypto.randomUUID() };
+              }) ?? { operation_id: createUUID() };
               update({
                 checked: undefined,
                 card: {
@@ -1918,7 +1919,7 @@ export function usePublishedMatching(
           };
         });
         const { release_id, ...draft } = expected;
-        const intent = { request_id: crypto.randomUUID(), ...draft };
+        const intent = { request_id: createUUID(), ...draft };
         const command: IdentityConfirmation = {
           path: { release_id },
           ...intent,

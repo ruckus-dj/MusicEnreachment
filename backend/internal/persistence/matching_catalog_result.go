@@ -44,7 +44,8 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		}
 		unique = outcome.Outcome == "unique"
 	}
-	return runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
+	var guard localProviderGuard
+	err := runEditionTx(ctx, repository.db, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(tx bun.Tx, attempt *editionAttempt) error {
 		// A concurrent MB apply can turn this delivery into a binding write.
 		// Take the output and source fences before serializing on generation.
 		if err := AcquireOutputAdmissionGate(ctx, tx); err != nil {
@@ -93,7 +94,7 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		if !matchingJSONEqual(encoded, result.LayoutTarget) {
 			return ErrIncomingMatchConflict
 		}
-		if err := ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest); err != nil {
+		if err := guard.validate(ctx, tx, result); err != nil {
 			return err
 		}
 		if result.Failure != nil {
@@ -101,6 +102,8 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 		}
 		return receipt.linkLocal(secondaryCtx, tx, groupID, result, repository.secondaryScorer)
 	})
+	guard.log(ctx, "save", err)
+	return err
 }
 
 // ReadLocalCatalogResult resumes a delivery interrupted between save and ACK.
@@ -109,6 +112,7 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, target json.RawMessage,
 ) (LocalCatalogResult, error) {
 	var result LocalCatalogResult
+	var guard localProviderGuard
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var raw string
 		// A stale delivery can still hold a snapshot from before another
@@ -129,8 +133,9 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 			result = LocalCatalogResult{}
 			return nil
 		}
-		return ValidateMatchingLocalLayoutEvidenceTx(ctx, tx, result.HeaderDigest, result.ReleaseIDs, result.LayoutDigest)
+		return guard.validate(ctx, tx, result)
 	})
+	guard.log(ctx, "read", err)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LocalCatalogResult{}, ErrIncomingMatchConflict
 	}

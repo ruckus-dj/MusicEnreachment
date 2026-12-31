@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type DataChange,
@@ -323,6 +323,11 @@ export function useProductionLibraryReleaseModel(
   const positionReadGenerations = useRef(new Map<string, number>());
   const lyricsEditGenerations = useRef(new Map<string, number>());
   const releaseReadGeneration = useRef(0);
+  const [releaseRead, setReleaseRead] = useState({
+    generation: 0,
+    version: 0,
+    snapshot: "",
+  });
   const positionWriteLocks = useRef(
     new Map<string, { scope: typeof scope.current; token: number }>(),
   );
@@ -470,6 +475,9 @@ export function useProductionLibraryReleaseModel(
     ): Promise<LibraryReleaseDetailResponse | undefined> => {
       if (!mounted.current || scope.current !== requestScope) return undefined;
       const generation = ++releaseReadGeneration.current;
+      setReleaseRead((last) =>
+        last.generation ? { ...last, generation: 0 } : last,
+      );
       const current = () =>
         mounted.current &&
         scope.current === requestScope &&
@@ -488,6 +496,19 @@ export function useProductionLibraryReleaseModel(
           throw errorMessage(response.data, response.status);
         if (response.data.id !== requestScope.releaseId)
           throw new Error("Release identity mismatch");
+        // A broad SSE signal can return the same release. Retire handlers
+        // on every read, but only invalidate the mapping on a changed snapshot.
+        if (
+          response.data.musicbrainz_issue?.can_rematch &&
+          !response.data.tracks?.some((track) => track.publication?.generation)
+        ) {
+          const snapshot = hashKey([response.data]);
+          setReleaseRead((last) => ({
+            generation,
+            snapshot,
+            version: last.snapshot === snapshot ? last.version : generation,
+          }));
+        }
         setRelease(response.data);
         setLoadedReleaseID(requestScope.releaseId);
         setError("");
@@ -614,8 +635,14 @@ export function useProductionLibraryReleaseModel(
   const unpublishedRematch = useLibraryReleaseRematch({
     releaseId,
     positionId,
+    releaseVersion: releaseRead.version,
+    reading: !releaseRead.generation,
+    isCurrent: () =>
+      mounted.current &&
+      scope.current === sourceScope &&
+      releaseRead.generation === releaseReadGeneration.current,
     oldMBID:
-      currentRelease && !published
+      currentRelease && !published && !outcome
         ? rematchOldMBID(
             currentRelease.provider_links,
             currentRelease.musicbrainz_issue,
@@ -1910,7 +1937,9 @@ export function useProductionLibraryReleaseModel(
       : undefined,
     rematch: catalog.model
       ? { ...catalog.model, recording }
-      : unpublishedRematch,
+      : error
+        ? undefined
+        : unpublishedRematch,
     identity: selectedTrack?.recording_id
       ? recording(selectedTrack.recording_id)
       : undefined,

@@ -264,7 +264,13 @@ func (repository *SourceInventoryRepository) ApplySourceEnumeration(ctx context.
 				return err
 			}
 		}
-		return recordScanPipelineInventory(ctx, tx, operation, root.ID, generation, inventoryChanged, groupingPending)
+		if err := recordScanPipelineInventory(ctx, tx, operation, root.ID, generation, inventoryChanged, groupingPending); err != nil {
+			return err
+		}
+		// Enumeration can detach changed files during the walk, before this
+		// transaction. Include those versions as well as missing paths.
+		_, err = retireDetachedSourceAnalysis(ctx, tx, root.ID, 0)
+		return err
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, applyTx)
 }
@@ -277,16 +283,6 @@ func pruneEnumeratedLocations(ctx context.Context, tx bun.Tx, rootID uuid.UUID, 
 		}
 		if held {
 			return fmt.Errorf("source location %q is pinned by a publication hold", location.RelativePath)
-		}
-		var workID uuid.UUID
-		err = tx.NewRaw(`SELECT id FROM source_analysis_work WHERE current_location_id=? FOR UPDATE`, location.ID).Scan(ctx, &workID)
-		if err != nil && err != sql.ErrNoRows {
-			return err
-		}
-		if err == nil {
-			if err := retireSourceAnalysisWork(ctx, tx, workID); err != nil {
-				return err
-			}
 		}
 		if err := notifyRelatedOperationChanges(ctx, tx, `target_source_location_id=?`, location.ID); err != nil {
 			return err

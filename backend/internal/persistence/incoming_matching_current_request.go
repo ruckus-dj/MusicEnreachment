@@ -41,6 +41,19 @@ var ErrIncomingMatchingAdmissionInputsChanged = fmt.Errorf("automatic matching a
 // marker check, as distinct from revision, generation and other match fences.
 var ErrIncomingMatchingGroupingDirty = fmt.Errorf("matching grouping is dirty: %w", ErrIncomingMatchConflict)
 
+// Producers may share an existing wake, but dispatch takes FOR UPDATE before
+// registering its job. Keep that boundary until our new inputs are visible.
+// If the pending row appeared after the statement snapshot, ON CONFLICT still
+// locks it (the false predicate avoids a rewrite). If dispatch won instead,
+// the row has left the partial index and we insert a successor.
+const currentWakeSQL = `INSERT INTO incoming_matching_reconcile_event (id,reason)
+	SELECT ?, 'current' FROM wake
+	WHERE NOT EXISTS (SELECT FROM incoming_matching_reconcile_event e
+		WHERE e.reason='current' AND e.state='pending' AND e.id IS DISTINCT FROM wake.owner_id
+		FOR KEY SHARE)
+	ON CONFLICT (reason) WHERE reason='current' AND state='pending'
+	DO UPDATE SET reason=excluded.reason WHERE false`
+
 // PrepareIncomingMatchingGrouping transfers only the executing wake, never
 // a generation or a future job. Keep independent Local and scheduled wakes.
 // The event fence is checked again by UPDATE if a takeover wins the row.
@@ -72,11 +85,10 @@ func (repository *SourceInventoryRepository) PrepareIncomingMatchingGrouping(
 					AND `+matchingWakeMergeAllowedSQL+`))
 				AND (SELECT needs_refresh FROM incoming_grouping_state WHERE singleton=true)
 			RETURNING id
+		), wake AS (
+			SELECT id AS owner_id FROM completed
 		), successor AS (
-			INSERT INTO incoming_matching_reconcile_event (id,reason)
-			SELECT ?, 'current' FROM completed
-			ON CONFLICT (reason) WHERE reason='current' AND state='pending' DO NOTHING
-			RETURNING id
+			`+currentWakeSQL+`
 		), notified AS MATERIALIZED (
 			SELECT pg_notify(?, '') FROM completed
 		)
@@ -151,9 +163,7 @@ func requestAllAutomaticIncomingMatchingReconciliationWith(ctx context.Context, 
 }
 
 func wakeCurrentIncomingMatchingReconciliationWith(ctx context.Context, tx bun.IDB) error {
-	if _, err := tx.NewRaw(`INSERT INTO incoming_matching_reconcile_event
-		(id, reason) VALUES (?, 'current')
-		ON CONFLICT (reason) WHERE reason='current' AND state='pending' DO NOTHING`, uuid.New()).Exec(ctx); err != nil {
+	if _, err := tx.NewRaw(`WITH wake AS (SELECT NULL::uuid AS owner_id) `+currentWakeSQL, uuid.New()).Exec(ctx); err != nil {
 		return fmt.Errorf("wake current incoming matching reconciliation: %w", err)
 	}
 	// Even an existing pending event may now cover inputs committed after

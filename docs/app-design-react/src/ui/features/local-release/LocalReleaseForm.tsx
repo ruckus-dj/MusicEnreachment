@@ -411,22 +411,13 @@ export function LocalReleaseForm({
 													}
 												/>
 											</div>
-											{fromGroup &&
-												sourceArtists.map(({ key, name }, artistIndex) => (
-													<Field
-														key={key}
-														label={
-															sourceArtists.length === 1
-																? copy.artist
-																: `${copy.artist} ${artistIndex + 1}`
-														}
-														value={name}
-														disabled={form.savingRelease}
-														onChange={(value) =>
-															form.changeSourceArtist(position, key, value)
-														}
-													/>
-												))}
+											{fromGroup && (
+												<SourceArtists
+													form={form}
+													position={position}
+													locale={locale}
+												/>
+											)}
 											<p className={muted}>
 												{fromGroup ? copy.tagFallback : copy.positionHelp}
 											</p>
@@ -575,6 +566,77 @@ export function LocalReleaseForm({
 					</Button>
 				</div>
 			</footer>
+		</>
+	);
+}
+
+function SourceArtists({
+	form,
+	position,
+	locale,
+}: {
+	form: LocalReleaseFormController;
+	position: LocalReleaseFormController["positions"][number];
+	locale: "ru" | "en";
+}) {
+	const copy = localReleaseMessages[locale];
+	const { sourceArtists } = position;
+	const last = sourceArtists.length - 1;
+	return (
+		<>
+			{sourceArtists.map(({ key, name }, index) => (
+				<div key={key} className="flex flex-wrap items-end gap-2">
+					<div className="min-w-0 flex-1 basis-48">
+						<Field
+							label={`${copy.artist} ${index + 1}`}
+							value={name}
+							disabled={form.savingRelease}
+							onChange={(value) =>
+								form.changeSourceArtist(position, key, value)
+							}
+						/>
+					</div>
+					<div className={actions}>
+						<Button
+							className={secondary}
+							aria-label={`${copy.artistUp} ${index + 1}`}
+							isDisabled={form.savingRelease || index === 0}
+							onPress={() => form.moveSourceArtist(position, index, index - 1)}
+						>
+							{copy.artistUp}
+						</Button>
+						<Button
+							className={secondary}
+							aria-label={`${copy.artistDown} ${index + 1}`}
+							isDisabled={form.savingRelease || index === last}
+							onPress={() => form.moveSourceArtist(position, index, index + 1)}
+						>
+							{copy.artistDown}
+						</Button>
+						<Button
+							className={secondary}
+							aria-label={`${copy.removeArtist} ${index + 1}`}
+							isDisabled={form.savingRelease}
+							onPress={() =>
+								form.change(position.id, {
+									sourceArtists: sourceArtists.filter((row) => row.key !== key),
+								})
+							}
+						>
+							{copy.removeArtist}
+						</Button>
+					</div>
+				</div>
+			))}
+			<div className={actions}>
+				<Button
+					className={secondary}
+					isDisabled={form.savingRelease}
+					onPress={() => form.addSourceArtist(position)}
+				>
+					{copy.addArtist}
+				</Button>
+			</div>
 		</>
 	);
 }

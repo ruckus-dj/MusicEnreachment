@@ -166,8 +166,8 @@ const scanPipelineCurrentErrorsSQL = `WITH RECURSIVE
 	FROM scan JOIN operation source ON source.id=scan.scan_operation_id
 	CROSS JOIN LATERAL (
 		SELECT count(*) FILTER (WHERE link.outcome='failed') AS recorded,
-			COALESCE(bool_or(step.work_id IS NULL AND link.outcome='failed'),false) AS missing,
-			count(*) FILTER (WHERE step.state='failed' AND link.outcome IS DISTINCT FROM 'superseded') AS failed
+			COALESCE(bool_or(NOT link.work_retired AND step.work_id IS NULL AND link.outcome='failed'),false) AS missing,
+			count(*) FILTER (WHERE NOT link.work_retired AND step.state='failed' AND link.outcome IS DISTINCT FROM 'superseded') AS failed
 		FROM scan_pipeline_analysis link
 		LEFT JOIN source_analysis_step step ON step.work_id=link.work_id AND step.step=link.step
 		WHERE link.scan_operation_id=scan.scan_operation_id AND link.scan_attempt=scan.scan_attempt

@@ -394,6 +394,9 @@ it("sends the freeform release query unchanged and keeps pagination, results, an
 });
 
 it("localizes a detail-less rejection and separates delivery, rereading and fresh searches", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   const { queryClient, musicBrainzSearch, resultOperation } =
     editionSearchFixture();
   const rejected = vi.fn<(body: ManualPickerSearchBody) => void>();
@@ -456,7 +459,9 @@ it("localizes a detail-less rejection and separates delivery, rereading and fres
   await screen.findByText("MusicBrainz anthology");
   expect(musicBrainzSearch).toHaveBeenCalledOnce();
   const [[accepted]] = musicBrainzSearch.mock.calls;
-  expect(accepted.request_id).toBeTruthy();
+  expect(accepted.request_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
   expect(accepted).toEqual(rejected.mock.calls[0][0]);
   expect(resultOperation.mock.calls).toEqual([["1"], ["1"]]);
 

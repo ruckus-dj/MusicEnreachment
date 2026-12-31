@@ -501,9 +501,8 @@ func deleteRootAnalysisState(ctx context.Context, tx bun.IDB, workIDs, operation
 		if err := deleteSourceWorkVariantIdentities(ctx, tx, workIDs); err != nil {
 			return fmt.Errorf("delete source work variant identities: %w", err)
 		}
-		if _, err := artistSearchWrite(tx, artistSearchWorkChildMutation,
-			"DELETE FROM source_analysis_step WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
-			return fmt.Errorf("delete source analysis steps: %w", err)
+		if err := retireSourceAnalysisSteps(ctx, tx, workIDs); err != nil {
+			return err
 		}
 		if _, err := tx.NewRaw("DELETE FROM source_analysis_work_execution WHERE work_id IN (?)", bun.List(workIDs)).Exec(ctx); err != nil {
 			return fmt.Errorf("delete source analysis execution history: %w", err)

@@ -140,7 +140,20 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 // the same request boundary at capture, redelivery and receipt lookup.
 const manualPickerPageMatchesSQL = `NOT jsonb_exists(result.payload,'error')
 	AND result.payload->(CASE WHEN search.search_kind='artist_release_browse' THEN 'release-offset' ELSE 'offset' END)
-		=to_jsonb(search.page_offset)`
+		=to_jsonb(search.page_offset)
+	AND EXISTS (
+		SELECT 1 FROM (VALUES (
+			result.payload->(CASE WHEN search.search_kind='artist_release_browse' THEN 'release-count' ELSE 'count' END),
+			result.payload->(CASE WHEN search.search_kind='artist_search' THEN 'artists' ELSE 'releases' END)
+		)) AS page(total,items)
+		WHERE jsonb_typeof(page.total)='number' AND page.total::text ~ '^[0-9]+$'
+		AND CASE WHEN jsonb_typeof(page.items)='array' THEN
+			CASE WHEN page.items='[]'::jsonb THEN page.total<=to_jsonb(search.page_offset)
+			ELSE jsonb_array_length(page.items)<=search.page_limit
+				AND page.total>=to_jsonb(search.page_offset::bigint+jsonb_array_length(page.items))
+				AND (search.search_kind='artist_release_browse' OR jsonb_array_length(page.items)=search.page_limit
+					OR page.total=to_jsonb(search.page_offset::bigint+jsonb_array_length(page.items))) END
+		END)`
 
 // The live operation takes precedence over any receipt. Match the exact
 // registered kind, group and provider authority in the same snapshot.
@@ -198,7 +211,7 @@ func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx c
 		CROSS JOIN (SELECT ?::jsonb AS payload) result
 		WHERE search.request_id=? AND `+manualPickerPageMatchesSQL, string(payload), requestID).Scan(ctx, &canonicalPayload)
 	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("manual picker page does not match the requested offset or contains an error")
+		return errors.New("manual picker page does not match the requested window or contains an error")
 	}
 	if err != nil {
 		return err

@@ -107,7 +107,8 @@ export function prepareGroupRelease(
     .sort((a, b) => compareSourceFiles(a, b, "track", collator));
   const tracks = ordered.map(({ file, sourceName }) => {
     const id = file.variant_id;
-    const names = fileTagValues(file, "ARTIST");
+    const artists = fileTagValues(file, "ARTISTS");
+    const names = artists.length ? artists : fileTagValues(file, "ARTIST");
     if (!names.length && suggested.artist) names.push(suggested.artist);
     return {
       id,

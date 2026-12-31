@@ -3,14 +3,18 @@
 package persistence
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"log/slog"
 	"reflect"
 	"slices"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -155,6 +159,130 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		t.Fatalf("validate empty local catalog proof: %v", err)
 	}
 
+	// Even unrelated searches must fence the same negative header evidence.
+	// Keep the successful validator open while a second connection tries it.
+	t.Run("empty Local validators contend on provider", func(t *testing.T) {
+		ctx := t.Context()
+		group, other := uuid.New(), uuid.New()
+		target := json.RawMessage(`{"schema_version":1}`)
+		for _, id := range []uuid.UUID{group, other} {
+			if _, err := db.ExecContext(ctx, `INSERT INTO incoming_matching_generation(group_id,requested_generation,local_catalog_result)
+				VALUES (?,1,jsonb_build_object('generation',1,'layout_target',?::jsonb,'header_digest',?::text))`,
+				id, string(target), emptySelection.HeaderDigest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		store := NewIncomingMatchCandidateRepository(db)
+		owner, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = owner.Rollback() }()
+		var holder localProviderGuard
+		if err := holder.validate(ctx, owner, LocalCatalogResult{HeaderDigest: emptySelection.HeaderDigest}); err != nil {
+			t.Fatal(err)
+		}
+		contender, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = contender.Rollback() }()
+		var logs bytes.Buffer
+		stamp := deliverydiagnostic.ExecutionStamp{JobID: 1, Attempt: 1, AttemptedAt: time.Unix(100, 1)}
+		probe := deliverydiagnostic.WithExecutionStamp(ctx, stamp)
+		probe = context.WithValue(probe, publishedLoggerKey{}, slog.New(slog.NewJSONHandler(&logs, nil)))
+		err = ValidateMatchingLocalLayoutEvidenceTx(probe, contender, emptySelection.HeaderDigest, nil, "")
+		assertTrackEditionSQLState(t, err, "55P03")
+		if !errors.Is(err, ErrMatchingLocalCatalogLocked) {
+			t.Fatalf("unexpected Local conflict: %v", err)
+		}
+		if err := contender.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		// The first validator has returned but still owns the row. This
+		// conflict must fall outside its conservative attribution window.
+		var observed bytes.Buffer
+		readCtx := context.WithValue(probe, publishedLoggerKey{}, slog.New(slog.NewJSONHandler(&observed, nil)))
+		_, err = store.ReadLocalCatalogResult(readCtx, group, 1, target)
+		assertTrackEditionSQLState(t, err, "55P03")
+		if !errors.Is(err, ErrMatchingLocalCatalogLocked) {
+			t.Fatalf("read lost Local conflict: %v", err)
+		}
+		if err := owner.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		conflictInterval := func(data []byte, ref string) (float64, float64) {
+			t.Helper()
+			var conflict map[string]any
+			if json.Unmarshal(data, &conflict) != nil || len(conflict) != 11 ||
+				conflict["level"] != "INFO" || conflict["msg"] != "local provider guard" || conflict["path"] != "read" ||
+				conflict["diagnostic_ref"] != ref || conflict["sqlstate"] != "55P03" ||
+				conflict["lock_target"] != "local provider" || conflict["row_conflict"] != true {
+				t.Fatal("expected one scoped Local row conflict without a commit claim")
+			}
+			begin, hasBegin := conflict["begin_sql_ns"].(float64)
+			end, hasEnd := conflict["end_sql_ns"].(float64)
+			if !hasBegin || !hasEnd || begin >= end {
+				t.Fatal("lost the Local conflict interval")
+			}
+			return begin, end
+		}
+		begin, _ := conflictInterval(observed.Bytes(), stamp.Reference())
+		if !holder.locked || holder.end >= holder.validated || begin <= float64(holder.validated) {
+			t.Fatal("Local guard extended past validation")
+		}
+		observed.Reset()
+		holder.log(readCtx, "save", context.Canceled)
+		if observed.Len() != 0 {
+			t.Fatal("uncertain transaction reported a confirmed holder")
+		}
+
+		// Interleave two actual repository reads. Only the owner's DB handle
+		// has this one-shot hook. The next guard runs after the provider row
+		// lock was recorded and before header validation can finish.
+		var nested bytes.Buffer
+		otherStamp := deliverydiagnostic.ExecutionStamp{JobID: 2, Attempt: 1, AttemptedAt: time.Unix(101, 1)}
+		otherCtx := deliverydiagnostic.WithExecutionStamp(ctx, otherStamp)
+		otherCtx = context.WithValue(otherCtx, publishedLoggerKey{}, slog.New(slog.NewJSONHandler(&nested, nil)))
+		var nestedErr error
+		hook := &reservationBeforeQuery{needle: "SELECT id FROM provider_release WHERE provider_id=", run: func() {
+			_, nestedErr = store.ReadLocalCatalogResult(otherCtx, other, 1, target)
+		}}
+		reader := NewIncomingMatchCandidateRepository(db.WithQueryHook(hook))
+		recovered, err := reader.ReadLocalCatalogResult(readCtx, group, 1, target)
+		if err != nil || recovered.HeaderDigest != emptySelection.HeaderDigest {
+			t.Fatalf("read after owner commit: %v", err)
+		}
+		assertTrackEditionSQLState(t, nestedErr, "55P03")
+		if !errors.Is(nestedErr, ErrMatchingLocalCatalogLocked) {
+			t.Fatalf("nested read lost Local conflict: %v", nestedErr)
+		}
+		begin, end := conflictInterval(nested.Bytes(), otherStamp.Reference())
+		var held map[string]any
+		if json.Unmarshal(observed.Bytes(), &held) != nil || len(held) != 10 ||
+			held["level"] != "INFO" || held["msg"] != "local provider guard" || held["lock_target"] != "local provider" ||
+			held["commit"] != "confirmed" || held["path"] != "read" || held["diagnostic_ref"] != stamp.Reference() ||
+			held["sqlstate"] != nil {
+			t.Fatal("expected only the committed read interval")
+		}
+		acquired, hasStart := held["acquired_ns"].(float64)
+		validated, hasEnd := held["validated_ns"].(float64)
+		if !hasStart || !hasEnd || !(acquired < begin && end < validated) {
+			t.Fatal("competing NOWAIT was not strictly inside the committed Local guard")
+		}
+		var event map[string]any
+		if json.Unmarshal(logs.Bytes(), &event) != nil || len(event) != 9 ||
+			event["level"] != "INFO" || event["msg"] != "matching lock conflict" ||
+			event["phase"] != "unknown" || event["owner_verified"] != false ||
+			event["lock_target"] != "local provider" || event["sqlstate"] != "55P03" ||
+			event["diagnostic_ref"] != stamp.Reference() || event["river_attempt"] != float64(stamp.Attempt) {
+			t.Fatal("expected a single provider conflict for the contending execution")
+		}
+		if err := validate(emptySelection.HeaderDigest, nil, ""); err != nil {
+			t.Fatalf("unchanged Local evidence after owner commit: %v", err)
+		}
+	})
+
 	otherProvider := uuid.New()
 	if _, err := db.ExecContext(ctx, `INSERT INTO provider(id,code) VALUES (?,?)`, otherProvider, "unrelated"); err != nil {
 		t.Fatal(err)
@@ -175,11 +303,16 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		uuid.New(), localProviderID, uuid.NewString()); err != nil {
 		t.Fatal(err)
 	}
-	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); !errors.Is(err, ErrMatchingLocalCatalogLocked) {
+	err = validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest)
+	assertTrackEditionSQLState(t, err, "55P03")
+	if !errors.Is(err, ErrMatchingLocalCatalogLocked) {
 		t.Fatalf("uncommitted phantom error = %v, want %v", err, ErrMatchingLocalCatalogLocked)
 	}
 	if err := writer.Rollback(); err != nil {
 		t.Fatal(err)
+	}
+	if err := validate(emptySelection.HeaderDigest, nil, emptySelection.Layouts.Digest); err != nil {
+		t.Fatalf("empty Local evidence after writer rollback: %v", err)
 	}
 
 	artistID, recordingID, releaseID, trackID := uuid.New(), uuid.New(), uuid.New(), uuid.New()

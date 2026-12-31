@@ -576,6 +576,23 @@ func runNormalizedSourceAnalysisAdmitsChangedFile(t *testing.T, db *bun.DB) {
 		t.Fatalf("old delivery attempted to publish after the successor committed: %v", err)
 	}
 
+	// Settlement releases the old operation hold after the last scan.
+	if err := fixture.repository.SettleNormalizedSourceAnalysisDelivery(ctx, previous.ID,
+		persistence.SourceAnalysisOperationDelivery{Attempt: previous.Attempt, JobID: *previous.RiverJobID}, "failed", "failed", "source changed"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistence.NewSetupManagerRepository(db).RetireDetachedSourceAnalysis(ctx, 500); err != nil {
+		t.Fatal(err)
+	}
+	var gone bool
+	if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM source_analysis_work WHERE id=?)
+		AND NOT EXISTS (SELECT FROM source_analysis_step WHERE work_id=?)`, claim.WorkID, claim.WorkID).Scan(ctx, &gone); err != nil || !gone {
+		t.Fatalf("old delivery survived final release: gone=%v err=%v", gone, err)
+	}
+	if _, err := fixture.repository.ApplySourceSHA256(ctx, staleResult); !errors.Is(err, persistence.ErrSourceAnalysisStale) {
+		t.Fatalf("late result after retirement: %v", err)
+	}
+
 	var preserved bool
 	if err := db.NewRaw(`SELECT EXISTS (
 		SELECT 1 FROM source_analysis_work w

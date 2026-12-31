@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -38,9 +39,24 @@ type LibraryRecordingSearchCacheResult struct {
 }
 
 type libraryRecordingSearchPayload struct {
-	Count      int                         `json:"count"`
-	Offset     int                         `json:"offset"`
+	Count      *int                        `json:"count"`
+	Offset     *int                        `json:"offset"`
 	Recordings []libraryRecordingSearchHit `json:"recordings"`
+	Error      json.RawMessage             `json:"error,omitempty"`
+}
+
+func (p libraryRecordingSearchPayload) valid(offset, limit int) bool {
+	return p.Error == nil && p.Count != nil && p.Offset != nil && *p.Offset == offset && p.Recordings != nil &&
+		musicbrainz.ValidSearchPageSize(*p.Count, offset, limit, len(p.Recordings))
+}
+
+func validateCapturedRecordingPage(raw, payload, key string) error {
+	intent, err := parseLibraryRecordingSearchIntent([]byte(raw), key)
+	var page libraryRecordingSearchPayload
+	if err != nil || json.Unmarshal([]byte(payload), &page) != nil || !page.valid(intent.Offset, intent.Limit) {
+		return ErrLibraryRecordingSearchCacheUnavailable
+	}
+	return nil
 }
 
 type libraryRecordingSearchIntent struct {
@@ -79,8 +95,7 @@ func captureLibraryRecordingSearchResult(ctx context.Context, tx bun.Tx, deliver
 		return errors.New("capture library recording search: invalid operation intent")
 	}
 	var result libraryRecordingSearchPayload
-	if json.Unmarshal(payload, &result) != nil || result.Count < 0 || result.Offset != intent.Offset ||
-		result.Recordings == nil || len(result.Recordings) > intent.Limit {
+	if json.Unmarshal(payload, &result) != nil || !result.valid(intent.Offset, intent.Limit) {
 		return errors.New("capture library recording search: invalid response")
 	}
 	for _, hit := range result.Recordings {
@@ -129,13 +144,25 @@ func (repository *ProviderCacheRepository) HasCapturedLibraryRecordingSearchResu
 			!jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
 			return errors.New("delivery is stale or not a library recording search")
 		}
-		return tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search search
-			JOIN library_recording_search_result USING(request_id)
+		var raw, payload, key string
+		err := tx.NewRaw(`SELECT search.intent::text,result.payload::text,search.cache_key FROM library_recording_search search
+			JOIN library_recording_search_result result USING(request_id)
 			JOIN operation ON operation.id=search.operation_id
 			WHERE operation.id=? AND search.provider_source_id=operation.provider_source_id
 			AND search.configuration_identity=operation.provider_configuration_identity
 			AND search.cache_key=operation.provider_cache_key
-			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=operation.id))`, fence.OperationID).Scan(ctx, &captured)
+			AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=operation.id)`, fence.OperationID).Scan(ctx, &raw, &payload, &key)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := validateCapturedRecordingPage(raw, payload, key); err != nil {
+			return err
+		}
+		captured = true
+		return nil
 	})
 	if err != nil {
 		return false, fmt.Errorf("read captured library recording search: %w", err)
@@ -168,19 +195,20 @@ func validateLibraryRecordingSearchReplay(ctx context.Context, tx bun.Tx, operat
 	if currentIdentity != *operation.ProviderConfigurationIdentity || sourceIdentity != currentIdentity {
 		return ErrLibraryRecordingSearchConfigurationChanged
 	}
-	var owned bool
-	if err := tx.NewRaw(`SELECT EXISTS (SELECT 1 FROM library_recording_search search
-		JOIN library_recording_search_result USING(request_id)
+	// Bun treats two slice destinations as columns of multiple rows.
+	var raw, payload string
+	if err := tx.NewRaw(`SELECT search.intent::text,result.payload::text FROM library_recording_search search
+		JOIN library_recording_search_result result USING(request_id)
 		WHERE search.operation_id=? AND search.provider_id=? AND search.provider_source_id=?
 		AND search.configuration_identity=? AND search.cache_key=?
-		AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=search.operation_id))`,
-		operation.ID, sourceProviderID, *operation.ProviderSourceID, currentIdentity, *operation.ProviderCacheKey).Scan(ctx, &owned); err != nil {
+		AND NOT EXISTS (SELECT 1 FROM matching_provider_dependency WHERE request_id=search.operation_id)`,
+		operation.ID, sourceProviderID, *operation.ProviderSourceID, currentIdentity, *operation.ProviderCacheKey).Scan(ctx, &raw, &payload); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrLibraryRecordingSearchCacheUnavailable
+		}
 		return err
 	}
-	if !owned {
-		return ErrLibraryRecordingSearchCacheUnavailable
-	}
-	return nil
+	return validateCapturedRecordingPage(raw, payload, *operation.ProviderCacheKey)
 }
 
 type LibraryRecordingSearchRequest struct {
@@ -287,10 +315,10 @@ func (repository *LibraryRepository) ReadLibraryRecordingSearchResult(ctx contex
 			return ErrLibraryRecordingSearchCacheUnavailable
 		}
 		var cached libraryRecordingSearchPayload
-		if err := json.Unmarshal(payload, &cached); err != nil || cached.Count < 0 || cached.Offset != request.Offset || len(cached.Recordings) > request.Limit || cached.Recordings == nil {
+		if err := json.Unmarshal(payload, &cached); err != nil || !cached.valid(request.Offset, request.Limit) {
 			return ErrLibraryRecordingSearchCacheUnavailable
 		}
-		read := &LibraryRecordingSearchCacheResult{ProviderID: sourceProviderID, Total: cached.Count, Offset: cached.Offset, Items: make([]LibraryRecordingSearchItem, 0, len(cached.Recordings))}
+		read := &LibraryRecordingSearchCacheResult{ProviderID: sourceProviderID, Total: *cached.Count, Offset: *cached.Offset, Items: make([]LibraryRecordingSearchItem, 0, len(cached.Recordings))}
 		for _, hit := range cached.Recordings {
 			mbid, err := uuid.Parse(hit.ID)
 			if err != nil || !strings.EqualFold(hit.ID, mbid.String()) {

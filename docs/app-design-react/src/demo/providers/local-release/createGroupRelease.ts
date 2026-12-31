@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import {
   GroupRevisionConflict,
   type LocalReleaseDraft,
@@ -10,6 +11,7 @@ import {
 import {
   appendDemoLocalRecord,
   commonTag,
+  demoRecordingWithCredits,
   localReleaseSuggestions,
   newDemoLocalRecord,
 } from "../../fixtures/localReleaseDemo";
@@ -68,14 +70,20 @@ export function prepareGroupRelease(
     },
     tracks: ordered.map(({ fileId }) => {
       const file = files[fileId];
-      const id = crypto.randomUUID();
+      const id = createUUID();
       sources.set(id, fileId);
+      const names = (tag: string) =>
+        (file.tags[tag] ?? []).map((value) => value.trim()).filter(Boolean);
+      const orderedNames = names("ARTISTS");
+      const sourceArtists = orderedNames.length
+        ? orderedNames
+        : names("ARTIST");
       return {
         id,
         recordingId: id,
         sourceName: file.name,
-        sourceArtists: file.tags.ARTIST?.length
-          ? [...file.tags.ARTIST]
+        sourceArtists: sourceArtists.length
+          ? sourceArtists
           : [suggested.artist],
         titleOverride:
           file.tags.TITLE?.[0]?.trim() || file.name.replace(/\.[^.]+$/, ""),
@@ -143,7 +151,11 @@ function createGroupRelease({
       duration_ms: track.durationOverrideMs,
       artistIds: (track.sourceArtists ?? []).flatMap(artistIds),
     });
-    catalog = appendDemoLocalRecord(catalog, "recordings", recording);
+    catalog = appendDemoLocalRecord(
+      catalog,
+      "recordings",
+      demoRecordingWithCredits(recording, catalog.items.artists),
+    );
     return { ...track, recordingId: recording.id };
   });
   const record = releaseDraftToRecord(
@@ -226,7 +238,10 @@ function createGroupRelease({
   };
   const artistSet = new Set([
     imported.artistId,
-    ...imported.tracks.map((track) => track.artistId),
+    ...imported.tracks.flatMap((track) => [
+      track.artistId,
+      ...(track.recordingCredits ?? []).map((credit) => credit.artistId),
+    ]),
   ]);
   const artists = catalog.items.artists.filter((item) =>
     artistSet.has(item.id),

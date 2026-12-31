@@ -2,7 +2,10 @@ export const localReleaseMessages = {
 	en: {
 		groupNotReady: "The group or its files are not ready for creation yet.",
 		locale: "en",
-		tagFallback: "Clear the title or duration to use the source file’s values.",
+		tagFallback:
+			"Clear the title to use the original title. Clear the duration to leave it unspecified.",
+		artistUp: "Move artist up",
+		artistDown: "Move artist down",
 		createAndMatch: "Create release and pin Local",
 		groupHelp:
 			"Each file follows its position when reordered. Saving confirms the match manually and pins Local for the album.",
@@ -126,7 +129,9 @@ export const localReleaseMessages = {
 		groupNotReady: "Группа или её файлы ещё не готовы к созданию релиза.",
 		locale: "ru",
 		tagFallback:
-			"Если очистить название или длительность, используем данные исходного файла.",
+			"Если очистить название, вернётся исходное. Если очистить длительность, она останется неуказанной.",
+		artistUp: "Переместить исполнителя выше",
+		artistDown: "Переместить исполнителя ниже",
 		createAndMatch: "Создать релиз и закрепить Local",
 		groupHelp:
 			"При перестановке файл перемещается вместе с позицией. Сохранение подтвердит сопоставление вручную и закрепит Local для альбома.",

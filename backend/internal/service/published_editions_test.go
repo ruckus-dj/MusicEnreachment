@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/catalog"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
@@ -65,6 +66,46 @@ func TestComparePublishedEditions(t *testing.T) {
 	}
 	if _, _, err := comparePublishedEditions(parent, interrupted); err != persistence.ErrEditionInterrupted {
 		t.Fatalf("parent interruption = %v", err)
+	}
+
+	// Local changes can arrive before the first track, with or without a binding.
+	expired, cancel := context.WithTimeout(t.Context(), 0)
+	defer cancel()
+	for _, key := range []string{"", current.ProviderKey} {
+		input := album
+		input.CurrentKey = key
+		complete := matchingLayoutIncomingRelease("new", 1, "{}")
+		empty := complete
+		empty.Tracks = nil
+		var admitted string
+		input.AdmitEdition = func(digest string) error {
+			if digest == admitted {
+				return persistence.ErrEditionScoreBlocked
+			}
+			admitted = digest
+			return nil
+		}
+		review := func(ctx context.Context, want error, rows ...catalogdb.MatchingRelease) {
+			t.Helper()
+			input.Snapshot.Releases = rows
+			if _, err := scorePublishedChanges(ctx, "local", input); !errors.Is(err, want) {
+				t.Fatalf("Local incumbent %q, %d editions: got %v, want %v", key, len(rows), err, want)
+			}
+		}
+		review(expired, context.DeadlineExceeded, current)
+		review(t.Context(), persistence.ErrEditionScoreBlocked, empty, current)
+		review(t.Context(), persistence.ErrEditionScoreBlocked, current)
+		if key != "" {
+			review(t.Context(), catalog.ErrIncomplete, candidate)
+			blank := current
+			blank.Tracks = nil
+			review(t.Context(), catalog.ErrIncomplete, blank, candidate)
+		}
+		before := admitted
+		review(t.Context(), nil, complete, current)
+		if admitted == before {
+			t.Fatal("first Local track did not reopen scoring")
+		}
 	}
 
 	// Both production callbacks must stop before PreviewTrial on the same

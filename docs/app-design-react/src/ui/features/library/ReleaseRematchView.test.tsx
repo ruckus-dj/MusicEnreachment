@@ -445,6 +445,29 @@ it("shows localized progress and prevents dismissal while busy", async () => {
   );
   expect(screen.getByRole("status")).toHaveTextContent("Выполняется");
   expect(screen.getByRole("button", { name: "Отмена" })).toBeDisabled();
+  const uncertain = {
+    ...data,
+    positions: (data.positions ?? []).map((row) => ({
+      ...row,
+      selectedTargetId: "target",
+    })),
+    preview: { summary: "Checked", retryConfirmation: true },
+  };
+  rerender(<TrackProviderRefreshView rematch={uncertain} />);
+  expect(screen.getByRole("alert")).toHaveTextContent("Результат неизвестен");
+  expect(
+    screen.getByRole("button", { name: "Предпросмотр замены" }),
+  ).toBeDisabled();
+  fireEvent.click(
+    screen.getByRole("button", { name: "Повторить подтверждение" }),
+  );
+  expect(data.onConfirm).toHaveBeenCalledOnce();
+  for (const invalid of [{ error: "Unavailable" }, { stale: true }]) {
+    rerender(
+      <TrackProviderRefreshView rematch={{ ...uncertain, ...invalid }} />,
+    );
+    expect(screen.queryByText("Повторить подтверждение")).toBeNull();
+  }
   const onConfirm = vi
     .fn<AlbumReviewModel["onConfirm"]>()
     .mockResolvedValue("confirmed");

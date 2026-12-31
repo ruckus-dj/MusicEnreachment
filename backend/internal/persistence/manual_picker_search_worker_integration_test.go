@@ -282,6 +282,21 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search SET page_offset=0 WHERE request_id=?`, requestID); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload='{"count":1,"offset":0,"artists":[]}'::jsonb WHERE request_id=?`, requestID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
+		t.Fatalf("inconsistent empty page on recovery: captured=%t err=%v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=(?::jsonb #- '{artists,1}') WHERE request_id=?`, string(responseA), requestID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
+		t.Fatalf("short search page on recovery: captured=%t err=%v", ok, err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=?::jsonb WHERE request_id=?`, string(responseA), requestID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.NewRaw(`UPDATE operation SET provider_delivery_claimed_at=now()-interval '6 minutes' WHERE id=?`, operation.ID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}

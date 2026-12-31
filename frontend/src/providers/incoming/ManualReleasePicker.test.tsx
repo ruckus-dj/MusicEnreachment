@@ -155,6 +155,9 @@ it("prepares an explicitly entered release and reports only its canonical MBID",
 });
 
 it("retains the admitted request for retry and falls back to safe operation errors", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   const bodies: ManualReleaseSelectionBody[] = [];
   let starts = 0;
   server.use(
@@ -199,6 +202,9 @@ it("retains the admitted request for retry and falls back to safe operation erro
     await screen.findByText("MusicBrainz release was not found."),
   ).toBeInTheDocument();
   expect(starts).toBe(2);
+  expect(bodies[0].request_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
   expect(bodies[0].request_id).toBe(bodies[1].request_id);
   expect(bodies[1].selected_release).toBe(releaseMBID);
   expect(onPrepared).not.toHaveBeenCalled();

@@ -109,6 +109,8 @@ func getMatchingFallbackSearchReceipt(ctx context.Context, database bun.IDB, run
 		if _, err := MatchingFallbackReleaseLookupIDs(plan.Stages[receipt.StageIndex].Query, receipt.Payload); err != nil {
 			return nil, fmt.Errorf("read matching fallback release lookup receipt: %w", err)
 		}
+	} else if _, err := FallbackSearchReleaseIDs(registration.Kind, receipt.Payload); err != nil {
+		return nil, fmt.Errorf("read matching fallback search receipt: %w", err)
 	}
 	receipt.PayloadSHA256 = hex.EncodeToString(digest)
 	return receipt, nil

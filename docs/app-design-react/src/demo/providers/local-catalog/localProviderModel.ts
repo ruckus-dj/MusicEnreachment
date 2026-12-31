@@ -1,3 +1,4 @@
+import { createUUID } from "../../../ui/createUUID";
 import originalFixtures from "../../fixtures/original-fixtures.json";
 import type { OriginalRelease } from "../library/catalogData";
 import type { MetadataCredit } from "../library/metadata/model";
@@ -71,7 +72,7 @@ const localProviderFixtures = originalFixtures.localProvider as Record<
 export function createLocalProviderState(): LocalProviderState {
   const items = structuredClone(localProviderFixtures);
   for (const release of items.releases) {
-    for (const track of release.tracks ?? []) track.id ||= crypto.randomUUID();
+    for (const track of release.tracks ?? []) track.id ||= createUUID();
   }
   return {
     type: "artists",

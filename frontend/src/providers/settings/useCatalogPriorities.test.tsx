@@ -1,7 +1,7 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { HttpResponse, http } from "msw";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { getGetCatalogPoliciesQueryKey } from "../../api/generated/client";
 import type {
   CatalogConfirmInputBody,
@@ -139,6 +139,12 @@ it("blocks stale confirmation after a conflict until an explicit refresh", async
 });
 
 it("replays the same command after busy and lost responses until success", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
   const { commands, tokens } = await openPreview(503, "lost");
   click(apply);
   expect(await screen.findByRole("alert")).toHaveTextContent(
@@ -153,7 +159,9 @@ it("replays the same command after busy and lost responses until success", async
   expect(tokens).toHaveLength(1);
   const first = commands[0];
   expect(first).toEqual({ token: tokens[0], request_id: expect.any(String) });
-  expect(first.request_id).toBeTruthy();
+  expect(first.request_id).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+  );
   expect(commands).toEqual([first, first, first]);
 
   click(calculate);

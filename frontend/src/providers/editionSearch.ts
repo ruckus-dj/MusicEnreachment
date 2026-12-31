@@ -1,3 +1,4 @@
+import { createUUID } from "../api/client/uuid";
 import {
   getGetIncomingGroupManualPickerSearchQueryKey,
   getIncomingGroupManualPickerSearch,
@@ -91,7 +92,7 @@ export const musicBrainzSearch: DeferredSearch = {
         query,
         offset,
         limit,
-        request_id: requestId ?? crypto.randomUUID(),
+        request_id: requestId ?? createUUID(),
       },
       { cache: "no-store", signal },
     );

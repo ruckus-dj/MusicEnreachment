@@ -22,6 +22,13 @@ type artifactCleanupDrainFixture struct {
 	admissions         [][]uuid.UUID
 	blockedAtAdmission map[uuid.UUID]bool
 	listLimit          int
+	detached           int
+}
+
+func (fixture *artifactCleanupDrainFixture) RetireDetachedSourceAnalysis(_ context.Context, limit int) (int64, error) {
+	retired := min(fixture.detached, limit)
+	fixture.detached -= retired
+	return int64(retired), nil
 }
 
 func (*artifactCleanupDrainFixture) ListSourceAnalysisArtifactCleanupCandidates(context.Context, int) ([]persistence.SourceAnalysisArtifactCleanupCandidate, error) {
@@ -216,6 +223,14 @@ func TestSourceAnalysisArtifactCleanupRecoverAtStartup(t *testing.T) {
 	}
 	if len(fixture.admissions) != 2 || len(fixture.admissions[0]) != SourceAnalysisArtifactCleanupDrainBatch || len(fixture.admissions[1]) != 1 {
 		t.Fatalf("unexpected recovery admissions: %v", fixture.admissions)
+	}
+	fixture.detached = SourceAnalysisArtifactCleanupDrainBatch + 1
+	if n, err := drain.Drain(t.Context()); err != nil || n != 0 || fixture.detached != 1 {
+		t.Fatalf("bounded idle retirement: admitted=%d left=%d err=%v", n, fixture.detached, err)
+	}
+	fixture.detached = SourceAnalysisArtifactCleanupDrainBatch + 1
+	if n, err := drain.RecoverAtStartup(t.Context()); err != nil || n != 0 || fixture.detached != 0 {
+		t.Fatalf("startup retirement: admitted=%d left=%d err=%v", n, fixture.detached, err)
 	}
 }
 

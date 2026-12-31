@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { incomingGroupPlan } from "../../../test/incomingGroupPlan";
 import { GroupRevisionConflict } from "../../../ui/features/local-release/localReleaseFormModel";
 import {
@@ -24,7 +24,7 @@ function groupById(state: IncomingState, id: string) {
 
 it("preserves unrelated publication plans and confirms reordered group sources once", () => {
   const state = createIncomingState();
-  const files = incomingFixtures.files;
+  const files = structuredClone(incomingFixtures.files);
   const north = groupById(state, "north");
   const hours = groupById(state, "hours");
   getDraft(north, files);
@@ -78,9 +78,26 @@ it("preserves unrelated publication plans and confirms reordered group sources o
   expect(state.groupId).toBe("north");
   expect(selectDemoRelease(state, "missing", savedTarget)).toBe(state);
 
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  const [one, two] = hours.fileIds;
+  files[one].tags.ARTISTS = [" Guest, Jr. ", "", "Duo"];
+  files[one].tags.ARTIST = ["Guest, Jr. feat. Duo"];
+  files[two].tags.ARTISTS = [" "];
+  files[two].tags.ARTIST = ["A & B", "C"];
   const prepared = prepareGroupRelease(hours, files, incomingFixtures.artists);
   const tracks = [...(prepared.initial.tracks ?? [])].reverse();
+  const byFile = new Map(
+    tracks.map((track) => [prepared.sources.get(track.id), track]),
+  );
+  expect(byFile.get(one)?.sourceArtists).toEqual(["Guest, Jr.", "Duo"]);
+  expect(byFile.get(two)?.sourceArtists).toEqual(["A & B", "C"]);
   const firstSource = prepared.sources.get(tracks[0].id);
+  tracks[0].sourceArtists = ["Guest, Jr.", "Solo"];
   tracks[0].titleOverride = "Edited";
   expect(tracks[0].durationOverrideMs).toBeGreaterThan(0);
   tracks[0].durationOverrideMs = null;
@@ -109,6 +126,14 @@ it("preserves unrelated publication plans and confirms reordered group sources o
   const [result] = commit.mock.calls[0];
   expect(result.catalog.items.recordings).toContainEqual(
     expect.objectContaining({ title: "Edited", duration_ms: null }),
+  );
+  const imported = result.library.find((release) => release.id === id);
+  expect(imported?.tracks[0].recordingCredits).toMatchObject([
+    { creditName: "Guest, Jr.", joinPhrase: ", " },
+    { creditName: "Solo", joinPhrase: "" },
+  ]);
+  expect(result.artists.map((artist) => artist.name)).toEqual(
+    expect.arrayContaining(["Guest, Jr.", "Solo"]),
   );
   expect(result.state.plan).toEqual(plan);
   expect(result.state.receipts[0].positions[0]).toMatchObject({

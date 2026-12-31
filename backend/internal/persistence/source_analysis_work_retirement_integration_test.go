@@ -201,12 +201,12 @@ func runDeletingRootCleansArtifactsAndAnalysisState(t *testing.T, database *bun.
 	if probe, err := inventory.GetMediaProbeResult(ctx, probeID); err != nil || probe.SourceSHA256 != nil {
 		t.Fatalf("partial probe after scan = %+v, %v", probe, err)
 	}
-	var invalidatedCount int
-	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=? AND invalidated_at IS NOT NULL AND current_location_id IS NULL`, removedID).Scan(ctx, &invalidatedCount); err != nil {
-		t.Fatalf("read missing-file invalidated tombstone: %v", err)
-	}
-	if invalidatedCount != 1 {
-		t.Fatalf("missing-file invalidated tombstone rows = %d, want 1", invalidatedCount)
+	var preserved bool
+	if err := database.NewRaw(`SELECT NOT EXISTS (SELECT FROM source_analysis_work WHERE id=?)
+		AND NOT EXISTS (SELECT FROM source_analysis_step WHERE work_id=?)
+		AND EXISTS (SELECT FROM source_retained_analysis WHERE work_id=? AND probe_result_id=?)`,
+		removedID, removedID, removedID, probeID).Scan(ctx, &preserved); err != nil || !preserved {
+		t.Fatalf("missing-file work retired with partial probe retained: %v, %v", preserved, err)
 	}
 	var unreadableRetained int
 	if err := database.NewRaw(`SELECT count(*) FROM source_analysis_work WHERE id=? AND current_location_id=?`, unreadableID, unreadableLocation.ID).Scan(ctx, &unreadableRetained); err != nil {

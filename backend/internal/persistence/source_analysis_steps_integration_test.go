@@ -710,6 +710,29 @@ func runConcurrentSourceSHA256ApplyUsesOneCanonicalVariant(t *testing.T, databas
 	}
 }
 
+// Pause SHA application on its own connection after each election INSERT.
+// The first conflict must be followed by a committed cascade before the
+// application can read the owner. Never trigger on the cleanup connection.
+type electionRetirementBarrier struct {
+	retire  func(context.Context) error
+	inserts int
+	err     error
+}
+
+func (*electionRetirementBarrier) BeforeQuery(ctx context.Context, _ *bun.QueryEvent) context.Context {
+	return ctx
+}
+
+func (b *electionRetirementBarrier) AfterQuery(ctx context.Context, event *bun.QueryEvent) {
+	if event.Err != nil || !strings.Contains(event.Query, "INSERT INTO media_variant_analysis(") {
+		return
+	}
+	b.inserts++
+	if b.inserts == 1 {
+		b.err = b.retire(ctx)
+	}
+}
+
 func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
 	ctx, cancel := context.WithTimeout(t.Context(), analysisRaceTimeout)
 	defer cancel()
@@ -772,6 +795,56 @@ func runHeldDigestDoesNotBlockAnotherFile(t *testing.T, database *bun.DB) {
 	}
 	if err := awaitResult(t, result, "same-digest SHA application"); err != nil {
 		t.Fatal(err)
+	}
+
+	// The first copy now owns this digest. Finish it, then detach its
+	// immutable work while a new copy is ready to publish the same SHA.
+	delivery := persistence.SourceAnalysisOperationDelivery{Attempt: first.OperationAttempt, JobID: first.JobID}
+	if err := repository.SettleNormalizedSourceAnalysisDelivery(ctx, first.OperationID, delivery, "succeeded", "finished", ""); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := makeApply("copy/track.flac", digestA[:])
+	if _, err := database.NewRaw(`UPDATE source_analysis_work SET current_location_id=NULL,invalidated_at=now()
+		WHERE id=?`, first.WorkID).Exec(ctx); err != nil {
+		t.Fatal(err)
+	}
+	barrier := &electionRetirementBarrier{retire: func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		var owner uuid.UUID
+		if err := database.NewRaw(`SELECT owner_work_id FROM media_variant_analysis WHERE source_sha256=?`, digestA[:]).Scan(ctx, &owner); err != nil {
+			return err
+		}
+		if owner != first.WorkID {
+			return errors.New("wrong election owner before retirement")
+		}
+		if _, err := persistence.NewSetupManagerRepository(database).RetireDetachedSourceAnalysis(ctx, 500); err != nil {
+			return err
+		}
+		var removed bool
+		if err := database.NewRaw(`SELECT NOT EXISTS (SELECT FROM source_analysis_work WHERE id=?)
+			AND NOT EXISTS (SELECT FROM media_variant_analysis WHERE source_sha256=?)
+			AND EXISTS (SELECT FROM media_variant WHERE source_sha256=?)`, first.WorkID, digestA[:], digestA[:]).Scan(ctx, &removed); err != nil {
+			return err
+		}
+		if !removed {
+			return errors.New("retirement did not remove only the old owner and its election")
+		}
+		return nil
+	}}
+	copyRepository := persistence.NewSourceInventoryRepository(database.WithQueryHook(barrier))
+	selected, err := copyRepository.ApplySourceSHA256(ctx, duplicate)
+	if barrier.err != nil || err != nil || barrier.inserts != 2 || selected == nil || selected.ID != canonical {
+		t.Fatalf("SHA across retirement: cleanup=%v apply=%v inserts=%d variant=%+v", barrier.err, err, barrier.inserts, selected)
+	}
+	var committed bool
+	if err := database.NewRaw(`SELECT EXISTS (SELECT FROM media_variant_analysis a
+		JOIN source_analysis_step s ON s.work_id=a.owner_work_id AND s.success_sha_variant_id=a.source_sha256
+		WHERE a.source_sha256=? AND (a.owner_work_id,a.operation_id,a.operation_attempt,a.job_id)=(?,?,?,?)
+		  AND s.step='sha256' AND s.state='succeeded' AND s.step_attempt=?)`,
+		digestA[:], duplicate.WorkID, duplicate.OperationID, duplicate.OperationAttempt, duplicate.JobID, duplicate.StepAttempt).
+		Scan(ctx, &committed); err != nil || !committed {
+		t.Fatalf("new election and original SHA claim: committed=%v err=%v", committed, err)
 	}
 }
 

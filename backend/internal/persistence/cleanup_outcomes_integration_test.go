@@ -133,6 +133,16 @@ func runCleanupOutcomeDeletedAndMissingFinalizeArtifactAndRedelivery(t *testing.
 	for _, outcomeName := range []string{"deleted", "missing"} {
 		t.Run(outcomeName, func(t *testing.T) {
 			ctx, repo, artifactID, fence := admitCleanupOutcomeFixtureWithDatabase(t, db)
+			var detached uuid.UUID
+			if outcomeName == "missing" {
+				if err := db.NewRaw(`UPDATE source_analysis_work SET current_location_id=NULL,invalidated_at=now()
+					WHERE id=(SELECT work_id FROM source_analysis_artifact WHERE id=?) RETURNING id`, artifactID).Scan(ctx, &detached); err != nil {
+					t.Fatal(err)
+				}
+				if n, err := repo.RetireDetachedSourceAnalysis(ctx, 1); err != nil || n != 0 {
+					t.Fatalf("retirement with cleanup pending: n=%d err=%v", n, err)
+				}
+			}
 			calls := 0
 			err := repo.RunSourceAnalysisArtifactCleanupDelivery(ctx, fence, func(context.Context, SourceAnalysisArtifact) (SourceAnalysisArtifactCleanupOutcome, error) {
 				calls++
@@ -140,6 +150,17 @@ func runCleanupOutcomeDeletedAndMissingFinalizeArtifactAndRedelivery(t *testing.
 			})
 			if err != nil || calls != 1 {
 				t.Fatalf("delivery error/callback calls = %v/%d", err, calls)
+			}
+			if detached != uuid.Nil {
+				if n, err := repo.RetireDetachedSourceAnalysis(ctx, 1); err != nil || n != 1 {
+					t.Fatalf("retirement after cleanup: n=%d err=%v", n, err)
+				}
+				var gone bool
+				if err := db.NewRaw(`SELECT NOT EXISTS (SELECT FROM source_analysis_work WHERE id=?)
+					AND NOT EXISTS (SELECT FROM source_analysis_work_execution WHERE work_id=?)`,
+					detached, detached).Scan(ctx, &gone); err != nil || !gone {
+					t.Fatalf("orphan after cleanup: gone=%v err=%v", gone, err)
+				}
 			}
 			var artifacts, succeeded int
 			if err := repo.db.NewRaw(`SELECT count(*) FROM source_analysis_artifact WHERE id=?`, artifactID).Scan(ctx, &artifacts); err != nil {

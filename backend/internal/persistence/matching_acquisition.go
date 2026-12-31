@@ -1178,7 +1178,7 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 	}
 	switch kind {
 	case "provider_release_search":
-		if envelope.Releases == nil || len(*envelope.Releases) > 10 || *envelope.Count < len(*envelope.Releases) {
+		if envelope.Releases == nil || !musicbrainz.ValidSearchPageSize(*envelope.Count, 0, 10, len(*envelope.Releases)) {
 			return nil, fmt.Errorf("release result list is invalid")
 		}
 		for _, hit := range *envelope.Releases {
@@ -1190,7 +1190,7 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 			}
 		}
 	case "provider_recording_search":
-		if envelope.Recordings == nil || len(*envelope.Recordings) > 10 || *envelope.Count < len(*envelope.Recordings) {
+		if envelope.Recordings == nil || !musicbrainz.ValidSearchPageSize(*envelope.Count, 0, 10, len(*envelope.Recordings)) {
 			return nil, fmt.Errorf("recording result list is invalid")
 		}
 		for _, hit := range *envelope.Recordings {

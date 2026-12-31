@@ -274,7 +274,19 @@ func ValidateMatchingLocalLayoutEvidenceTx(ctx context.Context, tx bun.Tx, expec
 
 func lockMatchingLocalCatalogEvidenceTx(ctx context.Context, tx bun.Tx, ids []uuid.UUID, allHeaders bool) error {
 	lock := func(label, query string, args ...any) error {
-		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		guard, _ := ctx.Value(localProviderGuardKey{}).(*localProviderGuard)
+		observe := label == "local provider" && guard != nil
+		if observe {
+			guard.begin = localProviderTime()
+		}
+		result, err := tx.ExecContext(ctx, query, args...)
+		if observe {
+			guard.record(result, err)
+		}
+		if err != nil {
+			if !observe {
+				publishedLockFailure(ctx, label, err)
+			}
 			return mapMatchingLocalCatalogLockError(fmt.Errorf("lock matching local catalog evidence: guard %s: %w", label, err))
 		}
 		return nil

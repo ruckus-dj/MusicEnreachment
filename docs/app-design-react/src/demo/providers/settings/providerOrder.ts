@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EditionInfo } from "../../../ui/components/EditionCard";
+import { createUUID } from "../../../ui/createUUID";
 import type { AlbumReviewModel } from "../../../ui/features/library/AlbumReviewView";
 import type { MetadataSourceData } from "../../../ui/features/library/MetadataSource";
 import type {
@@ -1002,7 +1003,7 @@ export function useDemoPriorities(
                   [],
                   {
                     path: { release_id: identityId("release", release.id) },
-                    request_id: crypto.randomUUID(),
+                    request_id: createUUID(),
                     token: draft.token,
                     scope: draft.trackId ? "position" : "album",
                     action: draft.id ? "pin" : "unpin",

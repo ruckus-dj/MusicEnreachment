@@ -182,6 +182,10 @@ func (a *editionAttempt) ensure(ctx context.Context, tx bun.Tx) error {
 func editionInputs(args PublishedSearchArgs, album PublishedAlbum, digest string) (string, error) {
 	rows := make(map[uuid.UUID]any)
 	for _, row := range album.Snapshot.Releases {
+		// Trackless editions remain in the evidence but never enter PreviewTrial.
+		if len(row.Tracks) == 0 {
+			continue
+		}
 		tracks := make(map[uuid.UUID][2]int)
 		for _, track := range row.Tracks {
 			tracks[track.ID] = [2]int{track.Medium, track.Position}

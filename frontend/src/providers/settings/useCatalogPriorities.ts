@@ -1,5 +1,6 @@
 import { QueryClientContext } from "@tanstack/react-query";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { createUUID } from "../../api/client/uuid";
 import {
   confirmCatalogPriorities,
   getCatalogPolicies,
@@ -158,7 +159,7 @@ export function useCatalogPriorities(
     )
       return;
     void run(async () => {
-      const requestId = preview.requestId ?? crypto.randomUUID();
+      const requestId = preview.requestId ?? createUUID();
       try {
         const response = await confirmCatalogPriorities({
           token: preview.token,

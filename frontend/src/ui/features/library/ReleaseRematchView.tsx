@@ -76,6 +76,7 @@ export type ReleaseRematchModel = {
   positions: readonly ReleaseRematchPosition[] | null;
   preview: {
     summary: string;
+    retryConfirmation?: boolean;
     changes?: string[];
     pairs?: PairImpact[];
     blockers?: MatchBlocker[];
@@ -273,6 +274,9 @@ const copy = {
     empty: "There are no retained positions to match.",
     preview: "Preview replacement",
     confirm: "Confirm replacement",
+    retry: "Retry confirmation",
+    uncertain:
+      "The result is unknown. Retry to send the same confirmation again.",
     safety:
       "Local files, CURRENT and your overrides stay in place. The MusicBrainz release link and selected position links will be replaced.",
     cancel: "Cancel",
@@ -290,6 +294,9 @@ const copy = {
     empty: "Нет сохранённых позиций для сопоставления.",
     preview: "Предпросмотр замены",
     confirm: "Подтвердить замену",
+    retry: "Повторить подтверждение",
+    uncertain:
+      "Результат неизвестен. При повторе отправим то же подтверждение.",
     safety:
       "Локальные файлы, CURRENT и ваши переопределения сохранятся. Связь с изданием MusicBrainz и выбранные связи позиций будут заменены.",
     cancel: "Отмена",
@@ -340,6 +347,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
           (choice) => choice.id === position.selectedTargetId,
         ),
     );
+  const retry = !model.editions && !!model.preview?.retryConfirmation;
   const proof = model.preview?.pairs;
   const missingProof =
     !!model.editions && !!model.preview && !hasMatchProof(model);
@@ -535,6 +543,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                 <AppButton
                   isDisabled={
                     model.busy ||
+                    retry ||
                     (!!refresh && !refresh.refreshed && !refresh.retry) ||
                     !!model.disabledDraftCatalog ||
                     model.directLookupDisabled ||
@@ -738,7 +747,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                 ))}
                 <div>
                   <AppButton
-                    isDisabled={model.busy || !complete}
+                    isDisabled={model.busy || retry || !complete}
                     onPress={model.onPreview}
                   >
                     {text.preview}
@@ -751,7 +760,11 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
               (complete || (model.editions && causes.length > 0)) && (
                 <section className="grid gap-2 border-t border-[var(--line)] pt-4">
                   <h3 className="m-0 font-semibold">{text.preview}</h3>
-                  <p className="wrap-anywhere">{model.preview.summary}</p>
+                  {retry ? (
+                    <p role="alert">{text.uncertain}</p>
+                  ) : (
+                    <p className="wrap-anywhere">{model.preview.summary}</p>
+                  )}
                   {causes.map((item) => {
                     if (!item) return null;
                     const album = item.position_id === nilUUID;
@@ -955,7 +968,7 @@ export function ReleaseRematchView(model: ReleaseRematchModel) {
                         if (model.editions) setOpen(false);
                       }}
                     >
-                      {text.confirm}
+                      {retry ? text.retry : text.confirm}
                     </AppButton>
                   </div>
                 </section>

@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createUUID } from "../../../ui/createUUID";
 import { CommandReceipt } from "../../../ui/features/library/CommandReceipt";
 import { completeIdentity } from "../../../ui/features/library/RecordingIdentity";
 import { SettingsScreenView } from "../../../ui/features/settings/SettingsScreenView";
@@ -70,6 +71,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
@@ -516,6 +518,9 @@ it("keeps the GitHub token draft across Settings tabs in memory", () => {
 });
 
 it("keeps AcoustID verification, source pins and published matches independent across provider edits", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   localStorage.setItem("music-design-v2-language", "en");
   let current = { ...initialDemoSettings };
   const onSettings = vi.fn((next: typeof initialDemoSettings) => {
@@ -1210,13 +1215,13 @@ it("keeps AcoustID verification, source pins and published matches independent a
   let changedGrant = false;
   const startCatalog = vi.fn<
     NonNullable<Parameters<typeof usePublishedMatching>[6]["startCatalog"]>
-  >(() => ({ operation_id: crypto.randomUUID() }));
+  >(() => ({ operation_id: createUUID() }));
   const startRefresh = vi.fn<
     NonNullable<Parameters<typeof usePublishedMatching>[6]["startRefresh"]>
   >(() =>
     busyRefresh
       ? ({ status: 409, detail: "catalog_match_busy" } as const)
-      : { operation_id: crypto.randomUUID() },
+      : { operation_id: createUUID() },
   );
   let catalogFailure = false;
   let refreshStage: boolean | "ready" = false;
@@ -1518,7 +1523,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
         result: "preview_required" as const,
         response_saved: true,
       };
-      reply[field] = crypto.randomUUID();
+      reply[field] = createUUID();
       return reply;
     };
     matching.rerender(0.7);
@@ -2273,7 +2278,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
   expect(save).toHaveBeenCalledOnce();
   const partialIdentity = identity();
   if (!partialIdentity?.preview) throw new Error("Missing identity preview");
-  partialIdentity.preview.target_id = crypto.randomUUID();
+  partialIdentity.preview.target_id = createUUID();
   act(() => partialIdentity.onConfirm());
   expect(save).toHaveBeenCalledOnce();
   partialIdentity.preview.target_id = identityPreview.target_id;
@@ -2616,7 +2621,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
       { provider: "MusicBrainz", id: carrier.recordingId },
     ];
     const lookupLibrary = [lookupAlbum];
-    const startOperation = vi.fn(() => ({ operation_id: crypto.randomUUID() }));
+    const startOperation = vi.fn(() => ({ operation_id: createUUID() }));
     const readOperation = vi.fn((_id: string) => ({
       state: "running" as "running" | "failed" | "succeeded",
       display_state: "succeeded",
@@ -2660,7 +2665,7 @@ it("keeps AcoustID verification, source pins and published matches independent a
     );
     expect(card()?.onLookup).toBeUndefined();
     act(() => startLookup?.());
-    act(() => first.read(crypto.randomUUID()));
+    act(() => first.read(createUUID()));
     act(() => card()?.onLoad());
     expect(card()?.preview).toBeUndefined();
     expect(readOperation).not.toHaveBeenCalled();

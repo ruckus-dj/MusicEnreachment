@@ -130,12 +130,16 @@ func (repository *SourceInventoryRepository) dispatchMatchingReconciliations(ctx
 				AND (r.id IS NULL OR r.state IN ('cancelled','discarded','completed')))`
 		args = []any{jobID, jobID, jobID}
 	}
-	query += ` ORDER BY e.created_at,e.id`
 	if limit > 0 {
-		query += ` LIMIT ? FOR UPDATE OF e SKIP LOCKED`
+		query += ` ORDER BY e.created_at,e.id LIMIT ? FOR UPDATE OF e SKIP LOCKED`
 		args = append(args, limit)
 	} else {
-		query += ` FOR UPDATE OF e`
+		// Dirty transfer holds its dispatched owner before pinning pending
+		// current. Lock in that order even in full recovery, then restore
+		// chronological insertion order. Paged recovery skips locked owners.
+		query = `SELECT * FROM (` + query + `
+			ORDER BY (e.state='pending' AND e.reason='current'),e.created_at,e.id
+			FOR UPDATE OF e) locked ORDER BY created_at,id`
 	}
 	return repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		rows := make([]IncomingMatchingReconcileEvent, 0)

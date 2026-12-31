@@ -66,39 +66,34 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 		return uuid.Nil, nil, catalog.ErrIncomplete
 	}
 	acoustic := acousticByRecording(album.Captures, nil)
-	cardAt := func(i int) (matching.TrialRelease, error) {
-		row := rows[i]
+	// Validate the full input, then use exactly the same cards for admission and scoring.
+	cards := make([]matching.TrialRelease, 0, len(rows))
+	found := album.CurrentKey == ""
+	for i, row := range rows {
 		if !row.Complete || row.ID == uuid.Nil || (len(row.Tracks) == 0 && album.CurrentKey != "") {
-			return matching.TrialRelease{}, catalog.ErrIncomplete
-		}
-		if len(row.Tracks) == 0 {
-			return matching.TrialRelease{}, nil
-		}
-		card, err := matchingEdition(releases[i], row, acoustic)
-		if err == nil && card.ID != row.ProviderKey {
-			err = catalog.ErrIncomplete
-		}
-		return card, err
-	}
-	if album.AdmitEdition != nil {
-		cards := make([]matching.TrialRelease, len(rows))
-		found := album.CurrentKey == ""
-		hasTracks := false
-		for i := range rows {
-			cards[i], err = cardAt(i)
-			if err != nil {
-				return uuid.Nil, nil, err
-			}
-			found = found || cards[i].ID == album.CurrentKey
-			hasTracks = hasTracks || len(rows[i].Tracks) != 0
-		}
-		if !found {
 			return uuid.Nil, nil, catalog.ErrIncomplete
 		}
-		if !hasTracks {
-			// A valid empty discovery may complete, but no trial ran.
-			return uuid.Nil, nil, ctx.Err()
+		if len(row.Tracks) == 0 {
+			continue
 		}
+		card, err := matchingEdition(releases[i], row, acoustic)
+		if err != nil {
+			return uuid.Nil, nil, err
+		}
+		if card.ID != row.ProviderKey {
+			return uuid.Nil, nil, catalog.ErrIncomplete
+		}
+		found = found || card.ID == album.CurrentKey
+		cards = append(cards, card)
+	}
+	if !found {
+		return uuid.Nil, nil, catalog.ErrIncomplete
+	}
+	if len(cards) == 0 {
+		// A valid empty discovery may complete, but no trial ran.
+		return uuid.Nil, nil, ctx.Err()
+	}
+	if album.AdmitEdition != nil {
 		digest, err := editionScoreDigest(album.CurrentKey, album.Threshold, sources, cards)
 		if err != nil {
 			return uuid.Nil, nil, err
@@ -106,7 +101,6 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 		if err := album.AdmitEdition(digest); err != nil {
 			return uuid.Nil, nil, err
 		}
-		cardAt = func(i int) (matching.TrialRelease, error) { return cards[i], nil }
 	}
 	// PreviewTrial is pure and returns context.Canceled only from its
 	// direct ctx.Err checks (including solveTrial). Do not classify errors
@@ -119,14 +113,7 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 	}
 	var incumbent *matching.TrialResult
 	var challengers matching.TrialRanking
-	for i, row := range rows {
-		card, err := cardAt(i)
-		if err != nil {
-			return uuid.Nil, nil, err
-		}
-		if len(row.Tracks) == 0 {
-			continue
-		}
+	for _, card := range cards {
 		result, err := matching.PreviewTrial(ctx, sources, card, album.Threshold, 1_000_000, nil)
 		if err != nil {
 			return uuid.Nil, nil, trialError(err)
@@ -136,9 +123,6 @@ func rankPublishedEditions(ctx context.Context, album persistence.PublishedAlbum
 		} else {
 			challengers.Consider(result, album.Threshold)
 		}
-	}
-	if album.CurrentKey != "" && incumbent == nil {
-		return uuid.Nil, nil, catalog.ErrIncomplete
 	}
 	best := challengers.Best
 	if best == nil || (incumbent != nil && best.Score.Value <= incumbent.Score.Value) {

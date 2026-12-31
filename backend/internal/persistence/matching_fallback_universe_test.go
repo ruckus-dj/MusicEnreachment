@@ -79,6 +79,12 @@ func testMatchingFallbackReleaseLookupStageProjectsDirectOutcome(t *testing.T) {
 }
 
 func TestMatchingFallbackUniverseProjectsSearchHits(t *testing.T) {
+	for _, kind := range []string{"release", "recording"} {
+		raw := json.RawMessage(`{"count":1,"offset":0,"` + kind + `s":[]}`)
+		if _, err := matchingFallbackUniverseFromPayload("provider_"+kind+"_search", raw); err == nil {
+			t.Fatalf("accepted contradictory empty %s receipt", kind)
+		}
+	}
 	t.Run("direct release", testMatchingFallbackReleaseLookupStageProjectsDirectOutcome)
 
 	payload := json.RawMessage(`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-0000000000AA","title":"search title must not be authority","score":93,"releases":[{"id":"00000000-0000-4000-8000-000000000002","title":"wrong"},{"id":"00000000-0000-4000-8000-000000000003"}]}]}`)

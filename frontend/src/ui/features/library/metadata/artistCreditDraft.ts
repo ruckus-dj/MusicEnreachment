@@ -1,3 +1,5 @@
+import { createUUID } from "../../../createUUID";
+
 export type ArtistCreditOverrideState = "absent" | "value" | "explicit_empty";
 export type ArtistCreditResolutionStatus =
   | "resolved"
@@ -41,7 +43,7 @@ export type ArtistCreditSearchResult = {
 };
 
 export function createClientKey(): string {
-  return globalThis.crypto.randomUUID();
+  return createUUID();
 }
 
 export function createArtistCreditRow(

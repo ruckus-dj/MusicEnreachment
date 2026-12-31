@@ -589,6 +589,9 @@ afterEach(() => {
 });
 
 it("sends exact typed states at the loaded revision and retains the draft on conflict", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
   const storage = createMemoryStorage();
   storage.setItem("melotrove-language", "ru");
   vi.stubGlobal("localStorage", storage);

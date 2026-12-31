@@ -1,5 +1,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
+import { createUUID } from "../../api/client/uuid";
 import {
   getGetIncomingGroupMatchingQueryKey,
   getGetIncomingGroupsQueryKey,
@@ -304,7 +305,7 @@ export function useManualReleasePicker({
             ? { expected_evaluation_revision: intent.evaluationRevision }
             : {}),
           selected_release: selection,
-          request_id: crypto.randomUUID(),
+          request_id: createUUID(),
         };
     setStates((current) => ({
       ...current,

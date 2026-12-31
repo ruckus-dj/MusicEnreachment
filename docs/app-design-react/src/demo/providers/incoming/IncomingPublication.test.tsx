@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import { demoMeloTroveProvider } from "../../../test/demoProviderFixture";
 import { MeloTroveUI } from "../../../ui/app/MeloTroveUI";
 import { I18nProvider } from "../demoPreferences";
@@ -58,6 +58,12 @@ it("returns from the ready deep link to its expanded matching group", () => {
 });
 
 it("takes the real primary-artist blocker from the queue to a ready track", async () => {
+  vi.stubGlobal("crypto", {
+    getRandomValues: crypto.getRandomValues.bind(crypto),
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
   renderDemo(incomingPublicationQueueHref);
   fireEvent.click(
     screen.getByRole("button", { name: "Треки издания «Northern Lines · JP»" }),

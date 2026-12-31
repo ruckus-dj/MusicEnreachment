@@ -381,7 +381,7 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	projected, err := projectSearch(collector.last(), "releases", result.Count, result.Offset, offset, result.Created, result.Releases)
+	projected, err := projectSearch(collector.last(), "releases", result.Count, result.Offset, offset, limit, result.Created, result.Releases)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -403,7 +403,7 @@ func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, l
 	if err := p.getPage(ctx, collector, "/recording/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	projected, err := projectSearch(collector.last(), "recordings", result.Count, result.Offset, offset, result.Created, result.Recordings)
+	projected, err := projectSearch(collector.last(), "recordings", result.Count, result.Offset, offset, limit, result.Created, result.Recordings)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -430,21 +430,21 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 	if err := p.getPage(ctx, collector, "/artist/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	return projectArtistSearch(collector.last(), offset, result)
+	return projectArtistSearch(collector.last(), offset, limit, result)
 }
 
 // ValidateArtistSearchPayload verifies the saved page without provider I/O.
-func ValidateArtistSearchPayload(payload []byte, offset int) error {
+func ValidateArtistSearchPayload(payload []byte, offset, limit int) error {
 	var result mb.SearchArtistsResult
 	if len(payload) > ResponseBodyLimit || json.Unmarshal(payload, &result) != nil {
 		return ErrInvalidResponse
 	}
-	_, err := projectArtistSearch(payload, offset, result)
+	_, err := projectArtistSearch(payload, offset, limit, result)
 	return err
 }
 
-func projectArtistSearch(payload []byte, offset int, result mb.SearchArtistsResult) (SearchResult, error) {
-	projected, err := projectSearch(payload, "artists", result.Count, result.Offset, offset, result.Created, result.Artists)
+func projectArtistSearch(payload []byte, offset, limit int, result mb.SearchArtistsResult) (SearchResult, error) {
+	projected, err := projectSearch(payload, "artists", result.Count, result.Offset, offset, limit, result.Created, result.Artists)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -490,7 +490,7 @@ func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id stri
 	if err := p.getPage(ctx, collector, "/release/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	projected, err := projectBrowseReleases(collector.last(), result.Count, result.Offset, offset, result.Releases)
+	projected, err := projectBrowseReleases(collector.last(), result.Count, result.Offset, offset, limit, result.Releases)
 	if err != nil {
 		if kind == requestArtistReleaseBrowse {
 			return SearchResult{}, fmt.Errorf("%w: %v", ErrInvalidArtistBrowseResponse, err)
@@ -546,7 +546,11 @@ func (p *Provider) GenrePage(ctx context.Context, offset, limit int) (output Gen
 	if err := json.Unmarshal(collector.last(), &decoded); err != nil {
 		return GenrePage{}, ErrInvalidResponse
 	}
-	if decoded.Error != nil || decoded.Count == nil || decoded.Offset == nil || decoded.Genres == nil || *decoded.Count < 0 || *decoded.Offset != offset {
+	if decoded.Error != nil || decoded.Count == nil || decoded.Offset == nil || decoded.Genres == nil || *decoded.Offset != offset {
+		return GenrePage{}, ErrInvalidResponse
+	}
+	// The catalog requires full pages except for the final remainder.
+	if offset > *decoded.Count || len(decoded.Genres) != min(limit, *decoded.Count-offset) {
 		return GenrePage{}, ErrInvalidResponse
 	}
 	return GenrePage{Count: *decoded.Count, Offset: *decoded.Offset, Genres: decoded.Genres}, nil
@@ -730,7 +734,7 @@ func projectedReleaseTitle(title string, fields map[string]json.RawMessage) stri
 	return domain.ReleaseTitle(title, comment)
 }
 
-func projectBrowseReleases(data []byte, count, offset, requestedOffset int, typed []mb.Release) (SearchResult, error) {
+func projectBrowseReleases(data []byte, count, offset, requestedOffset, limit int, typed []mb.Release) (SearchResult, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(data, &envelope); err != nil || len(envelope) == 0 || envelope["error"] != nil {
 		return SearchResult{}, errors.New("invalid musicbrainz release browse response")
@@ -745,6 +749,11 @@ func projectBrowseReleases(data []byte, count, offset, requestedOffset int, type
 	var raws []json.RawMessage
 	if isMissingOrNull(envelope["releases"]) || json.Unmarshal(envelope["releases"], &raws) != nil || len(raws) != len(typed) {
 		return SearchResult{}, errors.New("musicbrainz release browse response projection mismatch")
+	}
+	// Release browse can stop early at the track cap. Callers advance
+	// by the actual number of releases, not by the requested limit.
+	if len(raws) > min(limit, max(0, count-offset)) || (offset < count && len(raws) == 0) {
+		return SearchResult{}, ErrInvalidResponse
 	}
 	items := make([]Entity, 0, len(raws))
 	for index, raw := range raws {
@@ -774,7 +783,16 @@ func isMissingOrNull(raw json.RawMessage) bool {
 	return len(raw) == 0 || strings.TrimSpace(string(raw)) == "null"
 }
 
-func projectSearch[T any](data []byte, key string, count, offset, requestedOffset int, created time.Time, typed []T) (SearchResult, error) {
+// ValidSearchPageSize enforces the client's fixed search window. Paging by
+// limit would skip hits after a short interior page.
+func ValidSearchPageSize(count, offset, limit, size int) bool {
+	if count < 0 || offset < 0 || limit < 1 || limit > mb.MaxLimit {
+		return false
+	}
+	return size == min(limit, max(0, count-offset))
+}
+
+func projectSearch[T any](data []byte, key string, count, offset, requestedOffset, limit int, created time.Time, typed []T) (SearchResult, error) {
 	var envelope map[string]json.RawMessage
 	if offset != requestedOffset || json.Unmarshal(data, &envelope) != nil || len(envelope) == 0 || envelope["error"] != nil {
 		return SearchResult{}, ErrInvalidResponse
@@ -791,6 +809,9 @@ func projectSearch[T any](data []byte, key string, count, offset, requestedOffse
 	}
 	if len(rawEntities) != len(typed) {
 		return SearchResult{}, errors.New("musicbrainz search response projection mismatch")
+	}
+	if !ValidSearchPageSize(count, offset, limit, len(rawEntities)) {
+		return SearchResult{}, ErrInvalidResponse
 	}
 	items := make([]Entity, 0, len(rawEntities))
 	for _, raw := range rawEntities {
