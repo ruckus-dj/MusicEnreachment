@@ -105,10 +105,29 @@ func TestIncomingGroupingAutomaticRefreshDoesNotOverwriteConcurrentManualGroupin
 }
 
 func TestIncomingGroupingRefreshRecapturesAfterRepeatedInvalidationPostgreSQL(t *testing.T) {
-	t.Parallel()
+	// Exercise the real, short observation budget without parallel package fixtures.
 	db := testpostgres.OpenMigratedWithRiver(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
+	// Check out distinct connections together before the first refresh. The
+	// publisher, pinned RR reader and rollback-hook writer must not have to
+	// open a PostgreSQL session inside the observation window.
+	func() {
+		for range 3 {
+			conn, err := db.DB.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := conn.Close(); err != nil {
+					t.Error(err)
+				}
+			}()
+			if err := conn.PingContext(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}()
 	repository := NewIncomingGroupingRepository(db)
 	initial, err := repository.State(ctx)
 	if err != nil {

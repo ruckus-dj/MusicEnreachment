@@ -3422,6 +3422,20 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
       throw new Error("Missing metadata source");
     return result.value;
   };
+  const preview = vi.spyOn(api, "previewMetadataSource");
+  onTestFinished(() => preview.mockRestore());
+  // Direct previews start synchronously. Wait for this request, not a
+  // previous preview or an unrelated DOM mutation.
+  const previewAfter = async (action: () => void) => {
+    const next = preview.mock.calls.length;
+    await act(async () => {
+      action();
+      await preview.mock.results[next].value;
+    });
+    expect(preview).toHaveBeenCalledTimes(next + 1);
+  };
+  const clickPreview = (button: HTMLElement) =>
+    previewAfter(() => fireEvent.click(button));
   const detail = twoPositionRelease();
   installReleaseHandlers(detail);
   const writes = vi.fn();
@@ -3644,10 +3658,8 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   const pin = openPinChoice(/Stored edition · Catalogue disabled, saved data$/);
   expect(read).toHaveBeenCalledOnce();
   expect(writes).not.toHaveBeenCalled();
-  fireEvent.click(pin);
-  await waitFor(() =>
-    expect(model().preview?.fullReplacement?.accepted).toBe(false),
-  );
+  await clickPreview(pin);
+  expect(model().preview?.fullReplacement?.accepted).toBe(false);
   expect(previews).toHaveBeenCalledExactlyOnceWith(pinBody);
   expect(preparations).not.toHaveBeenCalled();
   expect(model().preview?.blocked).toBe(true);
@@ -3680,14 +3692,14 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(model().preview?.prepareLyrics).toBeUndefined();
   expect(model().preview?.fullReplacement?.accepted).toBe(false);
   expect(model().preview?.stale).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "Check lyrics status" }));
-  await waitFor(() =>
-    expect(model().preview?.rows[0].lyrics).toEqual({
-      state: "failed",
-      effect: "keep",
-      retryable: true,
-    }),
+  await clickPreview(
+    screen.getByRole("button", { name: "Check lyrics status" }),
   );
+  expect(model().preview?.rows[0].lyrics).toEqual({
+    state: "failed",
+    effect: "keep",
+    retryable: true,
+  });
   expect(preparations).toHaveBeenCalledOnce();
   act(() => model().preview?.fullReplacement?.change(true));
   const retryLyrics = model().preview?.prepareLyrics;
@@ -3729,8 +3741,8 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   fireEvent.click(
     source.getByRole("button", { name: "Resume source selection" }),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
-  await waitFor(() => expect(model().preview?.stale).toBe(false));
+  await clickPreview(screen.getByRole("button", { name: "Refresh" }));
+  expect(model().preview?.stale).toBe(false);
   expect(model().preview?.rows[0].lyrics).toMatchObject({
     state: "disabled",
     effect: "keep",
@@ -3813,8 +3825,10 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(writes).toHaveBeenCalledTimes(2);
   await waitFor(() => expect(read).toHaveBeenCalledTimes(5));
   await waitFor(() => expect(model().album.busy).toBe(false));
-  fireEvent.click(source.getByRole("button", { name: "Preview installation" }));
-  await waitFor(() => expect(model().preview?.installation).toBe(true));
+  await clickPreview(
+    source.getByRole("button", { name: "Preview installation" }),
+  );
+  expect(model().preview?.installation).toBe(true);
   expect(model().preview?.rows[0].change).toMatchObject({
     before: { pinned: true },
     after: { pinned: true },
@@ -3836,14 +3850,15 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
       /Stored edition · Catalogue disabled, saved data$/,
     ),
   );
-  fireEvent.click(
-    within(pinnedTrack).getByRole("button", { name: "Review pinning again" }),
-  );
-  await waitFor(() => expect(model().preview?.pin).toBe(true));
+  const reviewPin = within(pinnedTrack).getByRole("button", {
+    name: "Review pinning again",
+  });
+  await clickPreview(reviewPin);
+  expect(model().preview?.pin).toBe(true);
   expect(writes).toHaveBeenCalledTimes(2);
   act(() => model().preview?.cancel());
-  fireEvent.click(source.getByRole("button", remove));
-  await waitFor(() => expect(model().preview?.pin).toBe(false));
+  await clickPreview(source.getByRole("button", remove));
+  expect(model().preview?.pin).toBe(false);
   expect(model().preview?.fullReplacement).toBeUndefined();
   expect(writes).toHaveBeenCalledTimes(2);
   act(() => model().preview?.confirm());
@@ -3878,22 +3893,22 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
 
   // A new CURRENT may not be in the earlier source snapshot.
   const saved = vi.fn();
-  act(() => model().album.choose(savedEdition.provider_release_id, saved));
-  await waitFor(() =>
-    expect(model().preview?.rows).toContainEqual(
-      expect.objectContaining({
-        id: "new-position",
-        lyrics: expect.objectContaining({
-          state: "instrumental",
-          effect: "remove",
-        }),
-        tags: [
-          expect.objectContaining({ name: "LABEL", removed: true }),
-          expect.objectContaining({ name: "ARTIST", after: ["one", "two"] }),
-          { name: "LYRICS", before: [before], after: [], removed: true },
-        ],
+  await previewAfter(() =>
+    model().album.choose(savedEdition.provider_release_id, saved),
+  );
+  expect(model().preview?.rows).toContainEqual(
+    expect.objectContaining({
+      id: "new-position",
+      lyrics: expect.objectContaining({
+        state: "instrumental",
+        effect: "remove",
       }),
-    ),
+      tags: [
+        expect.objectContaining({ name: "LABEL", removed: true }),
+        expect.objectContaining({ name: "ARTIST", after: ["one", "two"] }),
+        { name: "LYRICS", before: [before], after: [], removed: true },
+      ],
+    }),
   );
   expect(model().preview?.active_review).toBe(true);
   expect(model().preview?.hidden_album_changes).toMatchObject([
@@ -3943,17 +3958,22 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     }),
     http.get(`${sourcePath}/receipts/:id`, albumReceipt),
   );
-  act(() => model().album.choose(savedEdition.provider_release_id, saved));
-  await waitFor(() => expect(model().preview?.stale).toBe(false));
+  await previewAfter(() =>
+    model().album.choose(savedEdition.provider_release_id, saved),
+  );
+  expect(model().preview?.stale).toBe(false);
+  const confirm = vi.spyOn(api, "confirmMetadataSource");
+  onTestFinished(() => confirm.mockRestore());
   for (const index of refusals.keys()) {
     act(() => model().preview?.fullReplacement?.change(true));
-    act(() => model().preview?.confirm());
-    await waitFor(() =>
-      expect(model().receipt).toEqual({
-        status: "rejected",
-        reason: index === 0 ? "busy" : undefined,
-      }),
-    );
+    await act(async () => {
+      model().preview?.confirm();
+      await confirm.mock.results[index].value;
+    });
+    expect(model().receipt).toEqual({
+      status: "rejected",
+      reason: index === 0 ? "busy" : undefined,
+    });
     expect(sessionStorage.getItem(storageKey)).toBeNull();
     expect(albumReceipt).not.toHaveBeenCalled();
     expect(saved).not.toHaveBeenCalled();
@@ -3962,8 +3982,8 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     expect(model().preview?.fullReplacement?.accepted).toBe(false);
     await waitFor(() => expect(model().album.busy).toBe(false));
     expect(read).toHaveBeenCalledTimes(7 + index);
-    act(() => model().preview?.refresh());
-    await waitFor(() => expect(model().preview?.stale).toBe(false));
+    await previewAfter(() => model().preview?.refresh());
+    expect(model().preview?.stale).toBe(false);
     expect(model().preview?.fullReplacement?.accepted).toBe(false);
     expect(albumWrites).toHaveBeenCalledTimes(index + 1);
   }
@@ -3975,8 +3995,6 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(sessionStorage.getItem(storageKey)).toBeNull();
 
   // Return to the release while the previous screen's POST is still in flight.
-  const preview = vi.spyOn(api, "previewMetadataSource");
-  onTestFinished(() => preview.mockRestore());
   const recovery = vi.spyOn(api, "getMetadataSourceReceipt");
   onTestFinished(() => recovery.mockRestore());
   for (const [index, refusal] of [
@@ -4026,12 +4044,12 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     await waitFor(() => expect(model().album.busy).toBe(false));
     // Wait for this preview and the handler receiving this POST, keeping
     // its response blocked until the next screen has started recovery.
-    await act(async () => {
-      model().album.choose(savedEdition.provider_release_id, saved);
-      await preview.mock.results[index].value;
-    });
+    await previewAfter(() =>
+      model().album.choose(savedEdition.provider_release_id, saved),
+    );
     expect(model().preview?.stale).toBe(false);
     act(() => model().preview?.fullReplacement?.change(true));
+    const pendingPost = confirm.mock.calls.length;
     await act(async () => {
       model().preview?.confirm();
       await posted;
@@ -4090,7 +4108,10 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
           queued: 1,
         };
     const beforeReview = reviewReads.mock.calls.length;
-    finishPost();
+    await act(async () => {
+      finishPost();
+      await confirm.mock.results[pendingPost].value;
+    });
     await waitFor(() => expect(model().receipt).toMatchObject(expected));
     if (!receiptFirst) await act(completeRead);
     await waitFor(() => expect(model().album.busy).toBe(false));

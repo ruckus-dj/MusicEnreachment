@@ -20,7 +20,30 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
+	"github.com/uptrace/bun"
 )
+
+// A due successor may be fetched before the predecessor's event is read.
+// Gate only this search, after River admission but before the operation claim.
+type settledSearchWorker struct {
+	*ProviderFetchWorker
+	search uuid.UUID
+	permit chan int64
+}
+
+func (w *settledSearchWorker) Work(ctx context.Context, job *river.Job[service.ProviderFetchOperationArgs]) error {
+	if job.Args.OperationID == w.search {
+		select {
+		case id := <-w.permit:
+			if id != job.ID {
+				return fmt.Errorf("expected search job %d, got %d", id, job.ID)
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return w.ProviderFetchWorker.Work(ctx, job)
+}
 
 func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	t.Parallel()
@@ -67,7 +90,10 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 	})
 	factory := service.NewProviderFactory(registry, nil, nil, &http.Client{Transport: transport}, nil)
 	fetch := service.NewProviderFetchService(registry, factory, persistence.NewProviderCacheRepository(db))
-	worker := NewProviderFetchWorker(fetch, service.NewOperations(repository))
+	worker := &settledSearchWorker{
+		ProviderFetchWorker: NewProviderFetchWorker(fetch, service.NewOperations(repository)),
+		permit:              make(chan int64, 1),
+	}
 	client, listener, err := PrepareWithWorkers(ctx, testpostgres.URL(t, db), db.DB, func(workers *river.Workers) {
 		river.AddWorker(workers, worker)
 		river.AddWorker(workers, &terminalMatchingWakeWorker{})
@@ -111,6 +137,8 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 		t.Fatalf("admit artist search: %v", err)
 	}
 	artistJobID := *artist.RiverJobID
+	worker.search = artist.ID
+	worker.permit <- artistJobID
 	wantByJobID[artistJobID] = fixture{operationID: artist.ID, reason: "http_deadline"}
 	parent := uuid.New()
 	parentJob, err := client.Insert(ctx, persistence.MatchingEvaluationWakeArgs{OperationID: parent}, nil)
@@ -137,6 +165,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer stopRiverClient(t, client)
+	defer close(worker.permit)
 	remaining := len(wantByJobID)
 	handoffs := 0
 	for remaining > 0 {
@@ -158,19 +187,41 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 				// Observe the committed owner and checkpoint before advancing only
 				// this successor's due time. An intermediate ACK must not wake matching.
 				var next int64
-				err := db.NewRaw(`SELECT n.id FROM river_job p
-					JOIN river_job n ON n.id=(p.metadata->>'mb_successor')::bigint
-					JOIN operation o ON o.river_job_id=n.id AND o.id=? AND o.attempt=?
-					JOIN provider_musicbrainz_delivery d ON d.job_id=n.id AND d.obligation=n.metadata->>'mb_scope'
-					JOIN matching_provider_dependency dep ON dep.request_id=o.id AND dep.parent_run_id=?
-					WHERE p.id=? AND p.state='completed' AND n.id<>p.id AND n.state='scheduled' AND n.attempt=0
-						AND n.args=p.args AND n.args->>'operation_id'=o.id::text AND n.kind=p.kind AND n.queue=p.queue
-						AND n.max_attempts=p.max_attempts AND n.max_attempts>1
-						AND (n.metadata->>'mb_root')::bigint=? AND n.metadata->>'mb_scope'=p.metadata->>'mb_scope'
-						AND o.state='running' AND o.provider_delivery_claimed_at IS NULL AND o.safe_error IS NULL
-						AND d.state='pending' AND d.reason='http_deadline' AND d.status=0 AND d.attempts=?
-						AND dep.terminal_outcome IS NULL AND NOT EXISTS (SELECT 1 FROM matching_delivery WHERE run_id=dep.parent_run_id)`,
-					artist.ID, artist.Attempt, parent, artistJobID, *artist.RiverJobID, handoffs+1).Scan(ctx, &next)
+				err := db.RunInTx(ctx, nil, func(ctx context.Context, tx bun.Tx) error {
+					var running bool
+					err := tx.NewRaw(`SELECT n.id, n.state='running' FROM river_job p
+						JOIN river_job n ON n.id=(p.metadata->>'mb_successor')::bigint
+						JOIN operation o ON o.river_job_id=n.id AND o.id=? AND o.attempt=?
+						JOIN provider_musicbrainz_delivery d ON d.job_id=n.id AND d.obligation=n.metadata->>'mb_scope'
+						JOIN matching_provider_dependency dep ON dep.request_id=o.id AND dep.parent_run_id=?
+						WHERE p.id=? AND p.state='completed' AND n.id<>p.id AND (
+								(n.state IN ('scheduled','available') AND n.attempt=0 AND n.attempted_at IS NULL)
+								OR (n.state='running' AND n.attempt=1 AND n.attempted_at>=n.scheduled_at AND n.attempted_at>=d.scheduled_at))
+							AND n.scheduled_at BETWEEN d.scheduled_at AND d.scheduled_at + interval '1 microsecond'
+							AND (n.metadata->>'mb_application_attempt')::integer=o.attempt
+							AND n.args=p.args AND n.args->>'operation_id'=o.id::text AND n.kind=p.kind AND n.queue=p.queue
+							AND n.max_attempts=p.max_attempts AND n.max_attempts>1
+							AND (n.metadata->>'mb_root')::bigint=? AND n.metadata->>'mb_scope'=p.metadata->>'mb_scope'
+							AND o.state='running' AND o.provider_delivery_claimed_at IS NULL AND o.safe_error IS NULL
+							AND d.state='pending' AND d.reason='http_deadline' AND d.status=0 AND d.attempts=?
+							AND dep.terminal_outcome IS NULL AND NOT EXISTS (SELECT 1 FROM matching_delivery WHERE run_id=dep.parent_run_id)
+						FOR UPDATE OF n, o, d, dep`,
+						artist.ID, artist.Attempt, parent, artistJobID, *artist.RiverJobID, handoffs+1).Scan(ctx, &next, &running)
+					if err != nil || running {
+						return err
+					}
+					// River schedules ahead of time. Make both clocks due in one
+					// commit, without ever requeueing an already claimed job.
+					return tx.NewRaw(`WITH ready AS (
+						UPDATE river_job SET scheduled_at=clock_timestamp(), state='available'
+						WHERE id=? AND state IN ('scheduled','available') AND attempt=0
+						RETURNING id, scheduled_at, metadata
+					)
+					UPDATE provider_musicbrainz_delivery d SET scheduled_at=ready.scheduled_at
+					FROM ready WHERE d.job_id=ready.id AND d.obligation=ready.metadata->>'mb_scope'
+						AND d.state='pending' AND d.attempts=?
+					RETURNING d.job_id`, next, handoffs+1).Scan(ctx, &next)
+				})
 				if err != nil || next == 0 || recorded || int(artistRequests.Load()) != handoffs+1 {
 					t.Fatalf("handoff %d: next=%d recorded=%v requests=%d err=%v", handoffs+1, next, recorded, artistRequests.Load(), err)
 				}
@@ -178,7 +229,7 @@ func TestSettledProviderFailuresRetainExactDiagnosticPostgreSQL(t *testing.T) {
 				artistJobID = next
 				wantByJobID[next] = tt
 				handoffs++
-				makeProviderDeliveryDue(t, ctx, db, next)
+				worker.permit <- next
 				continue
 			}
 			if !recorded || !diagnostic.Failed || diagnostic.Cancelled || diagnostic.Attempt != 1 ||
