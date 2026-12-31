@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
@@ -46,7 +47,7 @@ func LoadGenreCatalog(ctx context.Context, provider GenrePageReader) ([]GenreCat
 			return nil, fmt.Errorf("MusicBrainz genre catalog page exceeds reported count")
 		}
 		for _, genre := range page.Genres {
-			id, err := uuid.Parse(genre.ID)
+			id, err := domain.ParseUUID(genre.ID)
 			if err != nil || id == uuid.Nil || strings.TrimSpace(genre.Name) == "" {
 				return nil, fmt.Errorf("MusicBrainz genre is missing a valid id or name")
 			}

@@ -76,10 +76,8 @@ func IsReleaseMBIDTag(name string) bool {
 }
 
 func parseSourceMBID(value string) (string, bool) {
-	raw := strings.TrimSpace(value)
-	id, err := uuid.Parse(raw)
-	// Parse ignores both delimiters of the bracketed form.
-	if err != nil || id == uuid.Nil || len(raw) == 38 && uuid.Validate(raw) != nil {
+	id, err := domain.ParseUUID(strings.TrimSpace(value))
+	if err != nil || id == uuid.Nil {
 		return "", false
 	}
 	return id.String(), true

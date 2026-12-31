@@ -245,6 +245,12 @@ func TestBrowseRecordingsByReleaseInvalidItems(t *testing.T) {
 	if err != nil || len(cards) != 1 || string(cards[browseTrackB].Raw) != b || cards[browseTrackB].Offset != 1 {
 		t.Fatalf("bad genre revived or discarded the next page: %v err=%v", cards, err)
 	}
+	// Malformed delimiters do not make a work ID a genuine zero UUID.
+	badWork := strings.Replace(a, `"relations":[]`, `"relations":[{"type":"performance","target-type":"work","work":{"id":"x00000000-0000-0000-0000-000000000000y","title":"Work"}}]`, 1)
+	cards, err = browseRecordings(t, []string{browseTrackA, browseTrackB}, browsePage{0, 2, []string{badWork, b}})
+	if err != nil || len(cards) != 1 || string(cards[browseTrackB].Raw) != b || cards[browseTrackB].Index != 1 {
+		t.Fatalf("malformed work ID should exclude only A: %v err=%v", cards, err)
+	}
 	invalidRelations := strings.Replace(a, `"relations":[]`, `"relations":[{}]`, 1)
 	got, err := browseRecordings(t, []string{browseTrackA, browseTrackB, browseTrackC, browseTrackA, browseTrackA},
 		browsePage{0, 5, []string{a, b, missingLength, invalidRelations}},

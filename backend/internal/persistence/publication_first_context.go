@@ -906,7 +906,7 @@ func readFirstPublicationLinkedProviderRecordingGenres(ctx context.Context, tx b
 			localMetadata: artist.LocalMetadata, localRevision: artist.LocalRevision,
 		}
 		if artistProviderCode == "musicbrainz" {
-			if mbid, parseErr := uuid.Parse(artist.ProviderKey); parseErr == nil && mbid != uuid.Nil {
+			if mbid, parseErr := domain.ParseUUID(artist.ProviderKey); parseErr == nil && mbid != uuid.Nil {
 				value := mbid.String()
 				linkedArtist.MBID = &value
 			}
@@ -958,7 +958,7 @@ func firstPublicationProviderMetadataGenres(metadata json.RawMessage) ([]library
 		return nil, err
 	}
 	for _, genre := range fields.Genres {
-		id, err := uuid.Parse(genre.ID)
+		id, err := domain.ParseUUID(genre.ID)
 		if err != nil || id == uuid.Nil || strings.TrimSpace(genre.SourceName) == "" || strings.TrimSpace(genre.Name) == "" {
 			return nil, errors.New("local provider genre reference is incomplete")
 		}
@@ -975,7 +975,7 @@ func firstPublicationLinkedProviderArtistGenreUnion(artists []FirstPublicationGe
 	seenGenres := make(map[string]struct{})
 	appendGenres := func(values []librarymetadata.GenreReference) {
 		for _, genre := range values {
-			id, err := uuid.Parse(genre.ID)
+			id, err := domain.ParseUUID(genre.ID)
 			if err != nil || id == uuid.Nil {
 				continue
 			}
@@ -1387,7 +1387,7 @@ func firstPublicationUUID(envelope *librarymetadata.Envelope, field string) *uui
 	if !ok {
 		return nil
 	}
-	id, err := uuid.Parse(text)
+	id, err := domain.ParseUUID(text)
 	if err != nil {
 		return nil
 	}

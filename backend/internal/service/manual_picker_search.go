@@ -79,7 +79,7 @@ func (service *ManualPickerSearchService) Result(ctx context.Context, groupID, o
 	if err != nil || result == nil {
 		return nil, err
 	}
-	page, err := mbcatalog.ManualPage(result.Kind, result.Payload)
+	page, err := mbcatalog.ManualPage(result.Kind, result.Payload, true)
 	if err != nil {
 		return nil, fmt.Errorf("project manual search page: %w", err)
 	}

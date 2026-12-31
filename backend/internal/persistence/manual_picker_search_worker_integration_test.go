@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
+	"github.com/ruckus/MusicEnreachment/backend/internal/api"
 	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
@@ -105,9 +106,19 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	beforeReply := make(chan func(), 1)
 	var response atomic.Value
 	response.Store("Album")
+	const releasePage = `{"created":"2026-01-02T03:04:05Z","count":2,"offset":0,"releases":[
+		{"id":"ABCDEF01-2345-4678-9ABC-DEF012345678","title":"Album","score":0},
+		{"id":"abcdef01-2345-4678-9abc-def012345679","title":"Album"}]}`
+	var pickerCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch request.URL.Path {
 		case "/ws/2/release/":
+			if request.URL.Query().Get("offset") == "0" && request.URL.Query().Get("limit") == "2" {
+				pickerCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, releasePage)
+				return
+			}
 			if request.URL.Query().Get("offset") != "2" || request.URL.Query().Get("limit") != "1" {
 				t.Errorf("catalog page: %s", request.URL)
 			}
@@ -267,17 +278,17 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	fence := persistence.ProviderDeliveryFence{
 		OperationID: running.ID, Attempt: running.Attempt, RiverJobID: *operation.RiverJobID, ExecutionEpoch: running.ProviderExecutionEpoch,
 	}
-	captured, err := cache.HasCapturedManualPickerSearchResult(ctx, fence)
-	if err != nil || !captured {
-		t.Fatalf("page before redelivery: captured=%t err=%v", captured, err)
+	captured, err := cache.ReadManualPickerDelivery(ctx, fence)
+	if err != nil || !captured.Captured || !captured.Registered || !captured.Incoming {
+		t.Fatalf("page before redelivery: captured=%+v err=%v", captured, err)
 	}
 	// A historical mismatched receipt is neither reusable nor a cache miss
 	// that authorizes a new HTTP request.
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search SET page_offset=1 WHERE request_id=?`, requestID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
-		t.Fatalf("wrong page on recovery: captured=%t err=%v", ok, err)
+	if ok, err := cache.ReadManualPickerDelivery(ctx, fence); err == nil || ok.Captured {
+		t.Fatalf("wrong page on recovery: captured=%+v err=%v", ok, err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search SET page_offset=0 WHERE request_id=?`, requestID); err != nil {
 		t.Fatal(err)
@@ -285,21 +296,33 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload='{"count":1,"offset":0,"artists":[]}'::jsonb WHERE request_id=?`, requestID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
-		t.Fatalf("inconsistent empty page on recovery: captured=%t err=%v", ok, err)
+	if ok, err := cache.ReadManualPickerDelivery(ctx, fence); err == nil || ok.Captured {
+		t.Fatalf("inconsistent empty page on recovery: captured=%+v err=%v", ok, err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=(?::jsonb #- '{artists,1}') WHERE request_id=?`, string(responseA), requestID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
-		t.Fatalf("short search page on recovery: captured=%t err=%v", ok, err)
+	if ok, err := cache.ReadManualPickerDelivery(ctx, fence); err == nil || ok.Captured {
+		t.Fatalf("short search page on recovery: captured=%+v err=%v", ok, err)
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=jsonb_set(?::jsonb,'{artists,1,id}',to_jsonb(?::text)) WHERE request_id=?`,
 		string(responseA), uuid.Nil.String(), requestID); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := cache.HasCapturedManualPickerSearchResult(ctx, fence); err == nil || ok {
-		t.Fatalf("zero artist on recovery: captured=%t err=%v", ok, err)
+	if ok, err := cache.ReadManualPickerDelivery(ctx, fence); err == nil || ok.Captured {
+		t.Fatalf("zero artist on recovery: captured=%+v err=%v", ok, err)
+	}
+	for _, edit := range []string{
+		`{"id":"AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA","name":"Other"}`,
+		`{"id":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":" "}`,
+	} {
+		if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=jsonb_set(?::jsonb,'{artists,1}',?::jsonb) WHERE request_id=?`,
+			string(responseA), edit, requestID); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := cache.ReadManualPickerDelivery(ctx, fence); err == nil || result.Captured {
+			t.Fatalf("invalid artist recovered: %+v %v", result, err)
+		}
 	}
 	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=?::jsonb WHERE request_id=?`, string(responseA), requestID); err != nil {
 		t.Fatal(err)
@@ -405,6 +428,57 @@ func TestManualPickerSearchWorkerFreezesAcceptedArtistResultsPostgreSQL(t *testi
 	wrongGroup, err := repository.GetManualPickerSearchResult(ctx, uuid.New(), operation.ID)
 	if err != nil || wrongGroup != nil {
 		t.Fatalf("wrong-group manual search result = %+v err=%v; want not found", wrongGroup, err)
+	}
+
+	// Exercise the real frozen page and HTTP projection together. A historical
+	// unreadable page must not become a successful replay or start a new search.
+	pickerRequest := uuid.New()
+	pick := func() (*persistence.Operation, error) {
+		return searches.Start(ctx, group.ID, pickerRequest, group.Revision, "release_search", "Album", 0, 2)
+	}
+	picker := queued(pick())
+	if err := deliver(worker, picker, 1); err != nil {
+		t.Fatal(err)
+	}
+	handler := api.HandlerWithDependencies(api.Dependencies{ManualPickerSearch: searches})
+	get := func() *httptest.ResponseRecorder {
+		out := httptest.NewRecorder()
+		path := "/incoming-groups/" + group.ID.String() + "/manual-search/" + picker.ID.String()
+		handler.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
+		return out
+	}
+	out := get()
+	var decoded service.ManualPickerPageResult
+	if out.Code != http.StatusOK || json.Unmarshal(out.Body.Bytes(), &decoded) != nil ||
+		decoded.Payload.Releases == nil || len(*decoded.Payload.Releases) != 2 || decoded.Payload.Count != 2 || decoded.Payload.Offset != 0 {
+		t.Fatalf("missing release picker page: %d %s", out.Code, out.Body)
+	}
+	cards := *decoded.Payload.Releases
+	if cards[0].ID != "abcdef01-2345-4678-9abc-def012345678" || cards[0].Title != "Album" || cards[0].Score == nil || *cards[0].Score != 0 ||
+		cards[1].ID != "abcdef01-2345-4678-9abc-def012345679" || cards[1].Title != "Album" || cards[1].Score != nil {
+		t.Fatalf("unexpected release cards: %+v", cards)
+	}
+	for _, edit := range []string{
+		`{"id":"abcdef01-2345-4678-9abc-def012345678","title":"Other"}`,
+		`{"id":"abcdef01-2345-4678-9abc-def012345679","title":" \ufeff "}`,
+		`{"id":"abcdef01-2345-0678-9abc-def012345679","title":"Album"}`,
+	} {
+		if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=jsonb_set(?::jsonb,'{releases,1}',?::jsonb) WHERE request_id=?`,
+			releasePage, edit, pickerRequest); err != nil {
+			t.Fatal(err)
+		}
+		if got := get(); got.Code != http.StatusNotFound {
+			t.Fatalf("invalid picker page: %d", got.Code)
+		}
+		if _, err := pick(); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("replayed invalid release page: %v", err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE manual_picker_search_result SET payload=?::jsonb WHERE request_id=?`, releasePage, pickerRequest); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got.Code != http.StatusOK || got.Body.String() != out.Body.String() || pickerCalls.Load() != 1 {
+		t.Fatalf("release replay status=%d requests=%d", got.Code, pickerCalls.Load())
 	}
 
 	// Library and incoming searches share the durable picker tables. Use two

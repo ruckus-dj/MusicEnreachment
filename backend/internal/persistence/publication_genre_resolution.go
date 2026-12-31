@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 	"github.com/ruckus/MusicEnreachment/backend/internal/librarymetadata"
 )
 
@@ -21,7 +22,7 @@ func resolvePublicationGenreReferences(recording, release []librarymetadata.Genr
 	seen := make(map[string]struct{})
 	for _, artistGenres := range artists {
 		for _, genre := range artistGenres {
-			id, err := uuid.Parse(genre.ID)
+			id, err := domain.ParseUUID(genre.ID)
 			if err != nil || id == uuid.Nil {
 				continue
 			}

@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
 	appsettings "github.com/ruckus/MusicEnreachment/backend/internal/settings"
 	"github.com/uptrace/bun"
@@ -165,6 +166,11 @@ func catalogMatchPage(ctx context.Context, tx bun.Tx, source catalogdb.Source, r
 		Scan(ctx, &page.Payload, &page.Offset, &page.Limit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return page, ErrCatalogMatchStale
+	}
+	if err == nil {
+		if _, decodeErr := musicbrainz.DecodeManualPage("release_search", page.Payload, false); decodeErr != nil {
+			return CatalogMatchPage{}, ErrCatalogMatchStale
+		}
 	}
 	return page, err
 }

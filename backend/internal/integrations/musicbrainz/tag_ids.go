@@ -5,6 +5,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 // Sparse results can omit identities. Check only fields used to build tags,
@@ -29,7 +30,7 @@ type browseTagID struct{}
 func (*browseTagID) UnmarshalJSON(data []byte) error {
 	var value string
 	if json.Unmarshal(data, &value) == nil {
-		if id, err := uuid.Parse(value); err == nil && id == uuid.Nil {
+		if id, err := domain.ParseUUID(value); err == nil && id == uuid.Nil {
 			return errZeroBrowseTagID
 		}
 	}

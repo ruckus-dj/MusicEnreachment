@@ -627,14 +627,17 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		}
 	}
 	if operation.Kind == "provider_artist_search" || operation.Kind == "provider_release_search" || operation.Kind == "provider_artist_release_browse" {
-		captured, err := service.cache.HasCapturedManualPickerSearchResult(ctx, persistence.ProviderDeliveryFence{
+		picker, err := service.cache.ReadManualPickerDelivery(ctx, persistence.ProviderDeliveryFence{
 			OperationID: operation.ID, Attempt: operation.Attempt, RiverJobID: jobID, ExecutionEpoch: epoch,
 		})
 		if err != nil {
 			return service.failProviderOperation(ctx, operations, operation, epoch, err)
 		}
-		if captured {
+		if picker.Captured {
 			return succeed("provider_result_reused")
+		}
+		if picker.Registered {
+			ctx = musicbrainz.WithManualPicker(ctx, picker.Incoming)
 		}
 	}
 	if !persistence.MusicBrainzReplayOnly(ctx) && !fallbackReleaseLookup && !intent.TTLRefresh && !intent.InitialAcquisition && !requireFreshCard &&
@@ -830,12 +833,6 @@ func (service *ProviderFetchService) ExecuteDurableOperationDelivery(ctx context
 		if err == nil {
 			provideractivity.MarkStage(ctx, provideractivity.StageProcessingResponse)
 			payload = result.Raw
-			if intent.MBID != "" {
-				// Reject an unreadable card before recording a successful delivery.
-				if _, err = mbcatalog.ManualPage("release_search", payload); err != nil {
-					break
-				}
-			}
 			graph, err = NormalizeMusicBrainzReleaseSearch(result)
 		}
 	case "provider_recording_search":

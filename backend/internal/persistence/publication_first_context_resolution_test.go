@@ -280,6 +280,10 @@ func TestFirstPublicationGenreArtistDigestIncludesCreditOrderAndMetadataRevision
 }
 
 func TestFirstPublicationLinkedProviderArtistGenresUseLocalMetadataBinding(t *testing.T) {
+	damaged := []byte(`{"genres":[{"id":"x12345678-1234-4234-8234-123456789abcy","source_name":"folk","name":"Folk"}]}`)
+	if genres, err := firstPublicationProviderMetadataGenres(damaged); err == nil || genres != nil {
+		t.Fatalf("damaged provider genre: genres=%v err=%v", genres, err)
+	}
 	providerArtistID := uuid.MustParse("00000000-0000-4000-8000-000000000010")
 	localArtistID := uuid.MustParse("00000000-0000-4000-8000-000000000011")
 	providerGenre := librarymetadata.GenreReference{ID: "00000000-0000-4000-8000-000000000001", SourceName: "provider", Name: "Provider"}

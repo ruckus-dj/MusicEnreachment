@@ -83,7 +83,12 @@ func TestLibraryRecordingSearchSnapshotsSurviveHistoryCleanup(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := capture(2, " \ufeff ", 1); err == nil {
+		t.Fatal("blank title captured")
+	}
 	invalidPages := []string{
+		`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-000000000001","title":" "}]}`,
+		`{"count":2,"offset":0,"recordings":[{"id":"abcdef01-2345-4678-9abc-def012345678","title":"A"},{"id":"ABCDEF01-2345-4678-9ABC-DEF012345678","title":"B"}]}`,
 		`{"count":1,"offset":0,"recordings":[]}`,
 		strings.Replace(original, "00000000-0000-4000-8000-000000000001", uuid.Nil.String(), 1),
 	}

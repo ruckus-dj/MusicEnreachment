@@ -1143,12 +1143,19 @@ func validateCanonicalArtistLookupChild(children []MatchingProviderRequest, sour
 
 var ErrRecordingReleaseListMissing = errors.New("recording releases are missing")
 
+// Saved fallback headers can contain surrounding whitespace. Normalize it
+// before validating UUID delimiters and comparing identities.
+func parseFallbackMBID(value string) (uuid.UUID, error) {
+	return domain.ParseUUID(strings.TrimSpace(value))
+}
+
 // FallbackSearchReleaseIDs validates the first search page and returns every
 // distinct edition it names. The ten-hit limit does not bound nested editions.
 func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, error) {
 	var envelope struct {
-		Count      *int `json:"count"`
-		Offset     *int `json:"offset"`
+		Error      json.RawMessage `json:"error"`
+		Count      *int            `json:"count"`
+		Offset     *int            `json:"offset"`
 		Recordings *[]struct {
 			ID       string   `json:"id"`
 			Score    *float64 `json:"score"`
@@ -1161,15 +1168,16 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 			Score *float64 `json:"score"`
 		} `json:"releases"`
 	}
-	if json.Unmarshal(payload, &envelope) != nil || envelope.Count == nil || envelope.Offset == nil || *envelope.Count < 0 || *envelope.Offset != 0 {
+	if json.Unmarshal(payload, &envelope) != nil || envelope.Error != nil || envelope.Count == nil || envelope.Offset == nil || *envelope.Count < 0 || *envelope.Offset != 0 {
 		return nil, fmt.Errorf("search response envelope is invalid")
 	}
 	set := make(map[string]struct{})
 	validScore := func(score *float64) bool {
 		return score == nil || *score >= 0 && *score <= 100
 	}
-	add := func(value string) error {
-		id, err := uuid.Parse(value)
+	// Sparse receipts may omit titles. Only top-level hits must be unique.
+	addRelease := func(value string) error {
+		id, err := parseFallbackMBID(value)
 		if err != nil || id == uuid.Nil {
 			return fmt.Errorf("search response MBID is invalid")
 		}
@@ -1185,26 +1193,32 @@ func FallbackSearchReleaseIDs(kind string, payload json.RawMessage) ([]string, e
 			if !validScore(hit.Score) {
 				return nil, errors.New("release result score is invalid")
 			}
-			if err := add(hit.ID); err != nil {
+			if err := addRelease(hit.ID); err != nil {
 				return nil, err
 			}
+		}
+		if len(set) != len(*envelope.Releases) {
+			return nil, errors.New("duplicate release search result")
 		}
 	case "provider_recording_search":
 		if envelope.Recordings == nil || !musicbrainz.ValidSearchPageSize(*envelope.Count, 0, 10, len(*envelope.Recordings)) {
 			return nil, fmt.Errorf("recording result list is invalid")
 		}
+		seen := make(map[uuid.UUID]bool)
 		for _, hit := range *envelope.Recordings {
 			if !validScore(hit.Score) {
 				return nil, errors.New("recording result score is invalid")
 			}
-			if id, err := uuid.Parse(hit.ID); err != nil || id == uuid.Nil {
+			id, err := parseFallbackMBID(hit.ID)
+			if err != nil || id == uuid.Nil || seen[id] {
 				return nil, fmt.Errorf("recording identity is invalid")
 			}
+			seen[id] = true
 			if hit.Releases == nil {
 				return nil, ErrRecordingReleaseListMissing
 			}
 			for _, release := range *hit.Releases {
-				if err := add(release.ID); err != nil {
+				if err := addRelease(release.ID); err != nil {
 					return nil, err
 				}
 			}

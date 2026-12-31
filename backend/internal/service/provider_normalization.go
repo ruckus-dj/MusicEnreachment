@@ -18,9 +18,14 @@ import (
 // provider graph. The raw SDK entity, rather than a re-marshalled DTO, is the
 // source of unknown fields and nested ordering.
 func NormalizeMusicBrainzReleaseSearch(result musicbrainz.SearchResult) (persistence.ProviderGraph, error) {
+	seen := make(musicbrainz.SearchHits, len(result.Items))
 	graph := persistence.ProviderGraph{}
 	for _, entity := range result.Items {
-		if err := normalizeRelease(entity.Raw, &graph, true, false, 2); err != nil {
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(entity.Raw, &raw) != nil || !seen.Accept(stringField(raw, "id"), stringField(raw, "title")) {
+			return persistence.ProviderGraph{}, musicbrainz.ErrInvalidResponse
+		}
+		if err := normalizeReleaseFields(entity.Raw, raw, &graph, true, false, 2); err != nil {
 			return persistence.ProviderGraph{}, err
 		}
 	}
@@ -30,6 +35,7 @@ func NormalizeMusicBrainzReleaseSearch(result musicbrainz.SearchResult) (persist
 // NormalizeMusicBrainzArtistSearch records artist shortlist evidence and raw
 // artist projections without inferring any release or recording completeness.
 func NormalizeMusicBrainzArtistSearch(result musicbrainz.SearchResult) (persistence.ProviderGraph, error) {
+	seen := make(musicbrainz.SearchHits, len(result.Items))
 	graph := persistence.ProviderGraph{}
 	for _, entity := range result.Items {
 		var raw map[string]json.RawMessage
@@ -37,7 +43,7 @@ func NormalizeMusicBrainzArtistSearch(result musicbrainz.SearchResult) (persiste
 			return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz artist: %w", err)
 		}
 		id, name := stringField(raw, "id"), stringField(raw, "name")
-		if !validProviderMBID(id) || name == "" || entity.Title != "" {
+		if !seen.Accept(id, name) || entity.Title != "" {
 			return persistence.ProviderGraph{}, fmt.Errorf("MusicBrainz artist is missing a valid id or name")
 		}
 		key := strings.ToLower(id)
@@ -94,6 +100,7 @@ func NormalizeMusicBrainzArtistReleaseBrowse(result musicbrainz.SearchResult) (p
 // NormalizeMusicBrainzRecordingSearch normalizes search-hit recordings and
 // their deliberately partial release summaries.
 func NormalizeMusicBrainzRecordingSearch(result musicbrainz.SearchResult) (persistence.ProviderGraph, error) {
+	seen := make(musicbrainz.SearchHits, len(result.Items))
 	graph := persistence.ProviderGraph{}
 	for _, entity := range result.Items {
 		if err := normalizeRecording(entity.Raw, &graph, 2, false); err != nil {
@@ -103,6 +110,9 @@ func NormalizeMusicBrainzRecordingSearch(result musicbrainz.SearchResult) (persi
 		if err := json.Unmarshal(entity.Raw, &raw); err != nil {
 			return persistence.ProviderGraph{}, fmt.Errorf("decode MusicBrainz recording: %w", err)
 		}
+		if !seen.Accept(stringField(raw, "id"), stringField(raw, "title")) {
+			return persistence.ProviderGraph{}, musicbrainz.ErrInvalidResponse
+		}
 		var releases []json.RawMessage
 		if len(raw["releases"]) > 0 && string(raw["releases"]) != "null" {
 			if err := json.Unmarshal(raw["releases"], &releases); err != nil {
@@ -110,7 +120,19 @@ func NormalizeMusicBrainzRecordingSearch(result musicbrainz.SearchResult) (persi
 			}
 		}
 		for _, release := range releases {
-			if err := normalizeRelease(release, &graph, false, false, 1); err != nil {
+			var summary map[string]json.RawMessage
+			if json.Unmarshal(release, &summary) != nil {
+				return persistence.ProviderGraph{}, musicbrainz.ErrInvalidResponse
+			}
+			// ID-only references stay in the frozen search response for
+			// discovery. They are not release cards or shared metadata.
+			if summary["title"] == nil {
+				if !validProviderMBID(stringField(summary, "id")) || !musicbrainz.ValidReleaseTagIDs(release) {
+					return persistence.ProviderGraph{}, musicbrainz.ErrInvalidResponse
+				}
+				continue
+			}
+			if err := normalizeReleaseFields(release, summary, &graph, false, false, 1); err != nil {
 				return persistence.ProviderGraph{}, err
 			}
 		}
@@ -174,6 +196,10 @@ func normalizeRelease(data json.RawMessage, graph *persistence.ProviderGraph, wi
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("decode MusicBrainz release: %w", err)
 	}
+	return normalizeReleaseFields(data, raw, graph, withTracks, complete, authority)
+}
+
+func normalizeReleaseFields(data json.RawMessage, raw map[string]json.RawMessage, graph *persistence.ProviderGraph, withTracks, complete bool, authority int) error {
 	id, title := stringField(raw, "id"), stringField(raw, "title")
 	if !validProviderMBID(id) || title == "" {
 		return fmt.Errorf("MusicBrainz release is missing a valid id or title")

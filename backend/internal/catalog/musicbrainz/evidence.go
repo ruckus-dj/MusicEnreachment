@@ -104,7 +104,7 @@ type MatchingReleaseHeader = domain.MatchingReleaseHeader
 type MatchingRetrievalCandidate = domain.MatchingRetrievalCandidate
 
 func CanonicalMBID(value string) (string, error) {
-	parsed, err := uuid.Parse(strings.TrimSpace(value))
+	parsed, err := domain.ParseUUID(strings.TrimSpace(value))
 	if err != nil {
 		return "", err
 	}

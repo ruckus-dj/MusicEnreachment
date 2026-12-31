@@ -18,6 +18,7 @@ import (
 	"github.com/ruckus/MusicEnreachment/backend/internal/fileversion"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching/textnorm"
+	"github.com/ruckus/MusicEnreachment/backend/internal/policy"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 )
 
@@ -252,7 +253,8 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 	fields := make(map[string][]string)
 	for _, key := range slices.Sorted(maps.Keys(tags)) {
 		var name string
-		switch strings.ToUpper(strings.TrimSpace(key)) {
+		canonical := strings.ToUpper(strings.TrimSpace(key))
+		switch canonical {
 		case "DATE", "YEAR":
 			name = "date"
 		case "ALBUM":
@@ -271,12 +273,13 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 			name = "disc"
 		case "DISCTOTAL", "TOTALDISCS", "DISC TOTAL", "DISC_TOTAL":
 			name = "disc_total"
-		case "MUSICBRAINZ_ALBUMID", "MUSICBRAINZ ALBUM ID", "MUSICBRAINZ_RELEASEID", "MUSICBRAINZ_RELEASE_ID", "RELEASEMBID":
-			name = "release"
 		case "MUSICBRAINZ_TRACKID", "MUSICBRAINZ RECORDING ID", "MUSICBRAINZ_RECORDINGID", "MUSICBRAINZ_RECORDING_ID":
 			name = "recording"
 		default:
-			continue
+			if !policy.IsReleaseMBIDTag(canonical) {
+				continue
+			}
+			name = "release"
 		}
 		fields[name] = append(fields[name], tags[key]...)
 	}
@@ -293,28 +296,7 @@ func currentArtistScoringTags(observed, correction json.RawMessage) (currentArti
 	if len(fields["disc"]) > 1 {
 		result.DiscNumbers = fields["disc"]
 	}
-	result.ReleaseIDs, result.InvalidReleases = currentArtistTagIDs(fields["release"])
-	result.RecordingIDs, result.InvalidRecordings = currentArtistTagIDs(fields["recording"])
+	result.ReleaseIDs, result.InvalidReleases = policy.SourceMBIDs(fields["release"])
+	result.RecordingIDs, result.InvalidRecordings = policy.SourceMBIDs(fields["recording"])
 	return result, nil
-}
-
-func currentArtistTagIDs(values []string) (valid, invalid []string) {
-	seen := make(map[string]bool)
-	for _, value := range values {
-		id, err := uuid.Parse(strings.TrimSpace(value))
-		if err == nil {
-			value = id.String()
-		}
-		if seen[value] {
-			continue
-		}
-		seen[value] = true
-		if err != nil {
-			invalid = append(invalid, value)
-		} else {
-			valid = append(valid, value)
-		}
-	}
-	slices.Sort(valid)
-	return valid, invalid
 }

@@ -1289,15 +1289,21 @@ func validReleaseLookupReuse(cacheKey string, payload json.RawMessage) bool {
 		musicbrainz.ValidateLookupPayload("release", key, payload) == nil
 }
 
-// HasCapturedManualPickerSearchResult reports whether this currently claimed
+type ManualPickerDelivery struct {
+	Registered bool
+	Incoming   bool
+	Captured   bool
+}
+
+// ReadManualPickerDelivery reports whether this currently claimed
 // delivery already owns an immutable picker result. It deliberately does not
 // consult the mutable response cache: after a crash, a newer cache generation
 // must not replace the result captured by the earlier delivery.
-func (repository *ProviderCacheRepository) HasCapturedManualPickerSearchResult(ctx context.Context, fence ProviderDeliveryFence) (bool, error) {
+func (repository *ProviderCacheRepository) ReadManualPickerDelivery(ctx context.Context, fence ProviderDeliveryFence) (ManualPickerDelivery, error) {
 	if fence.OperationID == uuid.Nil || fence.Attempt < 1 || fence.RiverJobID < 1 || fence.ExecutionEpoch < 1 {
-		return false, fmt.Errorf("read captured manual picker result: delivery fence is required")
+		return ManualPickerDelivery{}, fmt.Errorf("read captured manual picker result: delivery fence is required")
 	}
-	var captured bool
+	var page ManualPickerDelivery
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var kind, state, operationIdentity, operationCacheKey string
 		var attempt int
@@ -1312,30 +1318,39 @@ func (repository *ProviderCacheRepository) HasCapturedManualPickerSearchResult(c
 			state != "running" || attempt != fence.Attempt || !jobID.Valid || jobID.Int64 != fence.RiverJobID || epoch != fence.ExecutionEpoch {
 			return fmt.Errorf("read captured manual picker result: delivery is stale")
 		}
-		err := tx.NewRaw(`SELECT (`+manualPickerPageMatchesSQL+`) IS TRUE FROM manual_picker_search search
-			JOIN manual_picker_search_result result USING(request_id)
+		var payload string
+		var group uuid.UUID
+		err := tx.NewRaw(`SELECT search.group_id, result.request_id IS NOT NULL,
+			CASE WHEN (`+manualPickerPageMatchesSQL+`) IS TRUE
+				AND result.group_id=search.group_id AND result.search_kind=search.search_kind
+				AND result.provider_source_id=search.provider_source_id
+				AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
+				THEN result.payload::text ELSE '' END
+			FROM manual_picker_search search
+			LEFT JOIN manual_picker_search_result result USING(request_id)
 			WHERE search.operation_id=? AND search.provider_source_id=?
 			AND search.configuration_identity=? AND search.cache_key=?
-			AND result.group_id=search.group_id AND result.search_kind=search.search_kind
-			AND result.provider_source_id=search.provider_source_id
-			AND result.configuration_identity=search.configuration_identity AND result.cache_key=search.cache_key
 			AND 'provider_' || search.search_kind=?`,
-			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &captured)
+			fence.OperationID, sourceID, operationIdentity, operationCacheKey, kind).Scan(ctx, &group, &page.Captured, &payload)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		if !captured {
+		page.Registered, page.Incoming = true, group != uuid.Nil
+		if !page.Captured {
+			return nil
+		}
+		if _, err := musicbrainz.DecodeManualPage(strings.TrimPrefix(kind, "provider_"), []byte(payload), page.Incoming); err != nil {
 			return errors.New("invalid captured manual picker page")
 		}
 		return nil
 	})
 	if err != nil {
-		return false, fmt.Errorf("read captured manual picker result: %w", err)
+		return ManualPickerDelivery{}, fmt.Errorf("read captured manual picker result: %w", err)
 	}
-	return captured, nil
+	return page, nil
 }
 
 func nullableString(value *string) string {

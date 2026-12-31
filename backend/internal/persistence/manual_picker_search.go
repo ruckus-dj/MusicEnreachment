@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/riverqueue/river"
+	"github.com/ruckus/MusicEnreachment/backend/internal/integrations/musicbrainz"
 	"github.com/uptrace/bun"
 )
 
@@ -65,16 +66,19 @@ func (repository *SetupManagerRepository) AdmitManualPickerSearch(ctx context.Co
 			}
 			// A repeated successful request must resolve to the same readable
 			// page, whether or not cleanup has already removed the operation.
-			var authorized bool
-			err = tx.NewRaw(`SELECT EXISTS (SELECT 1 `+manualPickerPageSQL+`
+			var payload string
+			err = tx.NewRaw(`SELECT result.payload::text `+manualPickerPageSQL+`
 				AND search.request_id=? AND search.provider_source_id=?
-				AND search.configuration_identity=? AND search.cache_key=?)`,
+				AND search.configuration_identity=? AND search.cache_key=?`,
 				input.GroupID, priorOperation, input.RequestID, input.Operation.ProviderSourceID,
-				input.Operation.ProviderConfigurationIdentity, input.Operation.ProviderCacheKey).Scan(ctx, &authorized)
-			if err != nil {
+				input.Operation.ProviderConfigurationIdentity, input.Operation.ProviderCacheKey).Scan(ctx, &payload)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			if authorized {
+			if err == nil {
+				if _, err := musicbrainz.DecodeManualPage(input.Kind, []byte(payload), true); err != nil {
+					return ErrIncomingMatchConflict
+				}
 				if returned == nil {
 					returned = &Operation{ID: priorOperation, Kind: "provider_" + input.Kind, State: "succeeded"}
 				}
@@ -190,6 +194,9 @@ func (repository *SetupManagerRepository) GetManualPickerSearchResult(ctx contex
 	if err != nil {
 		return nil, fmt.Errorf("read manual picker search result: %w", err)
 	}
+	if _, err := musicbrainz.DecodeManualPage(result.Kind, result.Payload, true); err != nil {
+		return nil, nil
+	}
 	return result, nil
 }
 
@@ -217,6 +224,9 @@ func (repository *ProviderCacheRepository) captureManualPickerSearchResult(ctx c
 		return errors.New("manual picker page does not match the requested window or contains an error")
 	}
 	if err != nil {
+		return err
+	}
+	if _, err := musicbrainz.DecodeManualPage(kind, []byte(canonicalPayload), groupID != uuid.Nil); err != nil {
 		return err
 	}
 	apiPayload, err := json.Marshal(json.RawMessage(canonicalPayload))

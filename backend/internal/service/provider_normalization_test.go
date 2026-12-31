@@ -499,6 +499,24 @@ func TestNormalizeArtistSearchAndBrowseAreSparseAndPreserveRawFields(t *testing.
 		}
 	}
 
+	for _, tc := range []struct {
+		normalize func(musicbrainz.SearchResult) (persistence.ProviderGraph, error)
+		label     string
+	}{
+		{NormalizeMusicBrainzArtistSearch, "name"},
+		{NormalizeMusicBrainzReleaseSearch, "title"},
+		{NormalizeMusicBrainzRecordingSearch, "title"},
+	} {
+		hit := func(label string) musicbrainz.Entity {
+			return musicbrainz.Entity{Raw: json.RawMessage(`{"id":"` + releaseMBID + `","` + tc.label + `":"` + label + `"}`)}
+		}
+		for _, items := range [][]musicbrainz.Entity{{hit(" \ufeff")}, {hit("A"), hit("B")}} {
+			if _, err := tc.normalize(musicbrainz.SearchResult{Items: items}); err == nil {
+				t.Fatalf("accepted invalid search hits %s", items[0].Raw)
+			}
+		}
+	}
+
 	artists, err := NormalizeMusicBrainzArtistSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{
 		ID: artistMBID, Name: "Artist", Raw: json.RawMessage(`{"id":"` + artistMBID + `","name":"Artist","disambiguation":"band","future":true,"genres":[{"name":"rock"}]}`),
 	}}})
@@ -615,6 +633,7 @@ func TestNormalizeRecordingSearchRepeatedReleaseCredits(t *testing.T) {
 		{"missing", first, release(``), first, firstCredits, 2},
 		{"null", first, release(`,"artist-credit":null`), first, firstCredits, 2},
 		{"initially missing", release(``), first, first, firstCredits, 2},
+		{"reference then card", `{"id":"` + releaseMBID + `"}`, first, first, firstCredits, 2},
 		{"initially empty", release(`,"artist-credit":[]`), first, release(`,"artist-credit":[]`), `[]`, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

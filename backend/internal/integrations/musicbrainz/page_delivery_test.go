@@ -14,6 +14,8 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 	const search = `"count":0,"offset":0,"created":"2026-01-02T03:04:05Z",`
 	const created = `"created":"2026-01-02T03:04:05Z",`
 	const missing = created + `"count":1,"offset":0,`
+	const pair = created + `"count":2,"offset":0,`
+	const duplicate = `[{"id":"abcdef01-2345-4678-9abc-def012345678","title":"A"},{"id":"ABCDEF01-2345-4678-9ABC-DEF012345678","title":"B"}]`
 	const zero = "00000000-0000-0000-0000-000000000000"
 	const zeroHit = `{"id":"` + zero + `","title":"Album"}`
 	const hit = `{"id":"` + browseReleaseID + `","title":"Album"}`
@@ -44,6 +46,20 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 		offset int
 		valid  bool
 	}{
+		{"release/duplicate", pair + `"releases":` + duplicate, 0, false},
+		{"recording/duplicate", pair + `"recordings":` + duplicate, 0, false},
+		{"artist/duplicate", pair + `"artists":` + strings.ReplaceAll(duplicate, "title", "name"), 0, false},
+		{"artist/blank", missing + `"artists":[{"id":"` + browseTrackA + `","name":" \t"}]`, 0, false},
+		{"recording/blank", missing + `"recordings":[{"id":"` + browseTrackA + `","title":"\u00a0"}]`, 0, false},
+		{"release/blank", missing + `"releases":[{"id":"` + browseReleaseID + `","title":" \ufeff ","disambiguation":"CD"}]`, 0, false},
+		{"release/same-title", pair + `"releases":[` + hit + `,{"id":"` + browseTrackA + `","title":"Album"}]`, 0, true},
+		{"picker/duplicate", pair + `"releases":` + duplicate, 0, false},
+		{"picker/version", missing + `"releases":[{"id":"11111111-1111-0111-8111-111111111111","title":"A"}]`, 0, false},
+		{"picker/variant", missing + `"releases":[{"id":"11111111-1111-4111-7111-111111111111","title":"A"}]`, 0, false},
+		{"picker/beyond", created + `"count":1,"offset":10,"releases":[]`, 10, false},
+		{"picker/empty", search + `"releases":[]`, 0, true},
+		{"picker/valid", missing + `"releases":[` + hit + `]`, 0, true},
+		{"discography/duplicate", `"release-count":2,"release-offset":0,"releases":` + duplicate, 0, true},
 		{"lookup/zero-genre", song + `,"releases":[],"genres":[` + genreZero + `]`, 0, false},
 		{"album/missing-genre-id", album + `,"genres":[` + genre + `,` + noGenreID + `]`, 0, false},
 		{"album/null-label-entry", album + `,"label-info":[null]`, 0, false},
@@ -134,6 +150,8 @@ func TestPageValidationBeforeDeliveryCommit(t *testing.T) {
 			read := func(ctx context.Context) error {
 				var err error
 				switch kind {
+				case "picker":
+					_, err = p.SearchReleases(WithManualPicker(ctx, true), "test", tc.offset, 10)
 				case "release":
 					_, err = p.SearchReleases(ctx, "test", tc.offset, 10)
 				case "recording":

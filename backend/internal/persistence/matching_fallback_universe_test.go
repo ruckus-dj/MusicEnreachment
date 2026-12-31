@@ -85,9 +85,39 @@ func TestMatchingFallbackUniverseProjectsSearchHits(t *testing.T) {
 			t.Fatalf("accepted contradictory empty %s receipt", kind)
 		}
 	}
+	const key = "abcdef01-2345-4678-9abc-def012345678"
+	for _, page := range []string{
+		`{"count":1,"offset":0,"releases":[{"id":"x` + key + `y"}]}`,
+		`{"count":2,"offset":0,"releases":[{"id":"` + key + `"},{"id":"{` + key + `}"}]}`,
+		`{"count":2,"offset":0,"releases":[{"id":"` + key + `"},{"id":" ` + key + ` "}]}`,
+		`{"count":0,"offset":0,"releases":[],"error":"failed"}`,
+	} {
+		if _, err := matchingFallbackUniverseFromPayload("provider_release_search", []byte(page)); err == nil {
+			t.Fatal("invalid release search reached the universe")
+		}
+	}
+	for kind, items := range map[string]string{
+		"release":   `"releases":[{"id":" \t` + key + ` "}]}`,
+		"recording": `"recordings":[{"id":" ` + key + ` ","releases":[{"id":" {` + key + `} "}]}]}`,
+	} {
+		page := `{"count":1,"offset":0,` + items
+		got, err := matchingFallbackUniverseFromPayload("provider_"+kind+"_search", []byte(page))
+		if err != nil || len(got.Hits) != 1 || got.Hits[0].ID != key || len(got.ReleaseIDs) != 1 || got.ReleaseIDs[0] != key {
+			t.Fatalf("%s search with surrounding whitespace: %+v, %v", kind, got, err)
+		}
+		if kind == "recording" && (len(got.Hits[0].ReleaseIDs) != 1 || got.Hits[0].ReleaseIDs[0] != key) {
+			t.Fatalf("nested release identity: %+v", got.Hits[0])
+		}
+	}
 	t.Run("direct release", testMatchingFallbackReleaseLookupStageProjectsDirectOutcome)
 
 	payload := json.RawMessage(`{"count":1,"offset":0,"recordings":[{"id":"00000000-0000-4000-8000-0000000000AA","title":"search title must not be authority","score":93,"releases":[{"id":"00000000-0000-4000-8000-000000000002","title":"wrong"},{"id":"00000000-0000-4000-8000-000000000003"}]}]}`)
+	for _, rawID := range []string{"00000000-0000-4000-8000-0000000000AA", "00000000-0000-4000-8000-000000000002"} {
+		bad := strings.Replace(string(payload), rawID, "x"+rawID+"y", 1)
+		if _, err := matchingFallbackUniverseFromPayload("provider_recording_search", []byte(bad)); err == nil {
+			t.Fatal("corrupt hit or nested release reached the universe")
+		}
+	}
 	manifest, err := matchingFallbackUniverseFromPayload("provider_recording_search", payload)
 	if err != nil {
 		t.Fatal(err)

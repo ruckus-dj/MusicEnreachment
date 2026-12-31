@@ -192,7 +192,7 @@ func (service *LibraryReleaseRematch) CatalogMatchSearchResult(ctx context.Conte
 	if err != nil {
 		return CatalogMatchResults{}, err
 	}
-	page, err := mbcatalog.ManualPage("release_search", saved.Payload)
+	page, err := mbcatalog.ManualPage("release_search", saved.Payload, false)
 	if err != nil || page.Offset != saved.Offset || page.Count < 0 || len(*page.Releases) > saved.Limit {
 		return CatalogMatchResults{}, persistence.ErrCatalogMatchBlocked
 	}

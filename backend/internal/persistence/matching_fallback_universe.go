@@ -82,7 +82,7 @@ func matchingFallbackUniverseFromPayload(kind string, payload json.RawMessage) (
 		Hits: []MatchingFallbackUniverseHit{},
 	}
 	add := func(rawID string, score *float64, releases []string) error {
-		id, err := uuid.Parse(rawID)
+		id, err := parseFallbackMBID(rawID)
 		if err != nil || id == uuid.Nil {
 			return fmt.Errorf("fallback universe: invalid hit identity")
 		}
@@ -99,7 +99,7 @@ func matchingFallbackUniverseFromPayload(kind string, payload json.RawMessage) (
 		for _, hit := range envelope.Recordings {
 			releases := make([]string, 0, len(hit.Releases))
 			for _, release := range hit.Releases {
-				id, err := uuid.Parse(release.ID)
+				id, err := parseFallbackMBID(release.ID)
 				if err != nil || id == uuid.Nil {
 					return MatchingFallbackUniverse{}, fmt.Errorf("fallback universe: invalid release identity")
 				}

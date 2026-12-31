@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/ruckus/MusicEnreachment/backend/internal/deliverydiagnostic"
@@ -386,7 +387,7 @@ func (p *Provider) SearchReleases(ctx context.Context, query string, offset, lim
 		return SearchResult{}, err
 	}
 	projected.Raw = cloneRaw(collector.last())
-	return projected, nil
+	return pickerResult(ctx, "release_search", projected)
 }
 
 func (p *Provider) SearchRecordings(ctx context.Context, query string, offset, limit int) (output SearchResult, failure error) {
@@ -430,7 +431,11 @@ func (p *Provider) SearchArtists(ctx context.Context, query string, offset, limi
 	if err := p.getPage(ctx, collector, "/artist/", params, &result); err != nil {
 		return SearchResult{}, err
 	}
-	return projectArtistSearch(collector.last(), offset, limit, result)
+	projected, err := projectArtistSearch(collector.last(), offset, limit, result)
+	if err != nil {
+		return SearchResult{}, err
+	}
+	return pickerResult(ctx, "artist_search", projected)
 }
 
 // ValidateArtistSearchPayload verifies the saved page without provider I/O.
@@ -510,7 +515,7 @@ func (p *Provider) browseReleases(ctx context.Context, kind requestKind, id stri
 		}
 	}
 	projected.Raw = cloneRaw(collector.last())
-	return projected, nil
+	return pickerResult(ctx, "artist_release_browse", projected)
 }
 
 // GenrePage retrieves a page from MusicBrainz' complete genre catalog.
@@ -787,6 +792,27 @@ func isMissingOrNull(raw json.RawMessage) bool {
 	return len(raw) == 0 || strings.TrimSpace(string(raw)) == "null"
 }
 
+func validSearchLabel(label string) bool {
+	// Browser trim also removes the byte order mark.
+	return strings.TrimFunc(label, func(r rune) bool { return r == '\uFEFF' || unicode.IsSpace(r) }) != ""
+}
+
+// SearchHits tracks top-level identities within one search page. Nested
+// releases can belong to several recordings and Browse has its own contract.
+type SearchHits map[string]struct{}
+
+func (seen SearchHits) Accept(id, label string) bool {
+	if !validMBID(id) || !validSearchLabel(label) {
+		return false
+	}
+	key := strings.ToLower(id)
+	if _, duplicate := seen[key]; duplicate {
+		return false
+	}
+	seen[key] = struct{}{}
+	return true
+}
+
 // ValidSearchPageSize enforces the client's fixed search window. Paging by
 // limit would skip hits after a short interior page.
 func ValidSearchPageSize(count, offset, limit, size int) bool {
@@ -818,13 +844,14 @@ func projectSearch[T any](data []byte, key string, count, offset, requestedOffse
 		return SearchResult{}, ErrInvalidResponse
 	}
 	items := make([]Entity, 0, len(rawEntities))
+	seen := make(SearchHits, len(rawEntities))
 	for _, raw := range rawEntities {
 		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &fields); err != nil || len(fields) == 0 {
 			return SearchResult{}, errors.New("invalid musicbrainz search entity")
 		}
 		var id, title, name string
-		if err := unmarshalString(fields["id"], &id); err != nil || !validMBID(id) {
+		if err := unmarshalString(fields["id"], &id); err != nil {
 			return SearchResult{}, ErrInvalidResponse
 		}
 		if fields["title"] != nil {
@@ -838,11 +865,11 @@ func projectSearch[T any](data []byte, key string, count, offset, requestedOffse
 			}
 		}
 		if key == "artists" {
-			if name == "" || title != "" {
-				return SearchResult{}, errors.New("invalid musicbrainz search artist name")
+			if !seen.Accept(id, name) || title != "" {
+				return SearchResult{}, ErrInvalidResponse
 			}
-		} else if title == "" {
-			return SearchResult{}, errors.New("invalid musicbrainz search entity title")
+		} else if !seen.Accept(id, title) {
+			return SearchResult{}, ErrInvalidResponse
 		}
 		score, scoreSet, err := parseScore(fields["score"])
 		if err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 const EnvelopeVersion = 1
@@ -277,7 +278,7 @@ func validateTypedValue(valueType ValueType, value any) error {
 			if err := requiredStringFields(item, "id", "source_name", "name"); err != nil {
 				return err
 			}
-			id, err := uuid.Parse(item["id"].(string))
+			id, err := domain.ParseUUID(item["id"].(string))
 			if err != nil || id == uuid.Nil {
 				return fmt.Errorf("genre id must be a non-empty uuid")
 			}
@@ -438,7 +439,7 @@ func validateUUIDString(value any, field string) error {
 	if !ok {
 		return fmt.Errorf("%s must be a uuid string", field)
 	}
-	if _, err := uuid.Parse(text); err != nil {
+	if _, err := domain.ParseUUID(text); err != nil {
 		return fmt.Errorf("%s must be a uuid string", field)
 	}
 	return nil

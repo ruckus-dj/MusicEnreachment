@@ -28,7 +28,7 @@ func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output Search
 		return SearchResult{}, err
 	}
 	if release.Error != nil || !ValidReleaseTagIDs(collector.last()) ||
-		!strings.EqualFold(release.ID, id) || strings.TrimSpace(release.Title) == "" {
+		!strings.EqualFold(release.ID, id) || !validSearchLabel(release.Title) {
 		return SearchResult{}, ErrInvalidResponse
 	}
 	raw := cloneRaw(collector.last())
@@ -40,8 +40,8 @@ func (p *Provider) ReleaseSummary(ctx context.Context, id string) (output Search
 	if err != nil {
 		return SearchResult{}, err
 	}
-	return SearchResult{
+	return pickerResult(ctx, "release_search", SearchResult{
 		Count: 1, Raw: page,
 		Items: []Entity{{ID: release.ID, Title: release.Title, Raw: raw}},
-	}, nil
+	})
 }

@@ -107,6 +107,7 @@ func TestLoadGenreCatalogRejectsInvalidPagesWithoutReturningPartialData(t *testi
 		{name: "missing genres", pages: []musicbrainz.GenrePage{{Count: 0, Offset: 0}}},
 		{name: "null id", pages: []musicbrainz.GenrePage{{Count: 1, Offset: 0, Genres: []musicbrainz.Genre{{ID: "00000000-0000-0000-0000-000000000000", Name: "ambient"}}}}},
 		{name: "non UUID", pages: []musicbrainz.GenrePage{{Count: 1, Offset: 0, Genres: []musicbrainz.Genre{{ID: "not-a-uuid", Name: "ambient"}}}}},
+		{name: "genre damaged UUID delimiters", pages: []musicbrainz.GenrePage{{Count: 1, Offset: 0, Genres: []musicbrainz.Genre{{ID: "x12345678-1234-4234-8234-123456789abcy", Name: "ambient"}}}}},
 		{name: "blank name", pages: []musicbrainz.GenrePage{{Count: 1, Offset: 0, Genres: []musicbrainz.Genre{{ID: "00000000-0000-4000-8000-000000000001", Name: " \t "}}}}},
 		{name: "count overrun", pages: []musicbrainz.GenrePage{{Count: 1, Offset: 0, Genres: genreCatalogTestItems(0, 2)}}},
 		{name: "oversized page", pages: []musicbrainz.GenrePage{{Count: 101, Offset: 0, Genres: genreCatalogTestItems(0, 101)}}},

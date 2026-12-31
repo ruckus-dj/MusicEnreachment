@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
 )
 
 var errZeroGenreID = fmt.Errorf("%w: zero genre id", ErrInvalidResponse)
@@ -27,7 +28,7 @@ func DecodeGenres(raw json.RawMessage) ([]Genre, error) {
 		if json.Unmarshal(entry, &fields) != nil || unmarshalString(fields["id"], &id) != nil {
 			continue
 		}
-		parsed, err := uuid.Parse(id)
+		parsed, err := domain.ParseUUID(id)
 		if err != nil {
 			continue
 		}

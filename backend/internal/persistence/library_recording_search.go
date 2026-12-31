@@ -50,8 +50,9 @@ func (p libraryRecordingSearchPayload) valid(offset, limit int) bool {
 		!musicbrainz.ValidSearchPageSize(*p.Count, offset, limit, len(p.Recordings)) {
 		return false
 	}
+	seen := make(musicbrainz.SearchHits, len(p.Recordings))
 	for _, hit := range p.Recordings {
-		if !providerValidMBID(hit.ID) || hit.Title == "" {
+		if !seen.Accept(hit.ID, hit.Title) {
 			return false
 		}
 	}

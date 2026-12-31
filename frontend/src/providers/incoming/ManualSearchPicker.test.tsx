@@ -487,6 +487,35 @@ it("localizes a detail-less rejection and separates delivery, rereading and fres
   expect(fresh.request_id).not.toBe(accepted.request_id);
   expect(fresh).toEqual({ ...accepted, request_id: fresh.request_id });
 
+  server.use(
+    http.get("/api/incoming-groups/group-1/manual-search/3", () =>
+      HttpResponse.json({
+        group_id: "group-1",
+        operation_id: "3",
+        payload: {
+          count: 2,
+          offset: 0,
+          releases: [
+            { id: sharedId, title: "First duplicate" },
+            { id: sharedId, title: "Second duplicate" },
+          ],
+        },
+      }),
+    ),
+  );
+  fireEvent.click(search);
+  const alert = await screen.findByRole("alert");
+  expect(musicBrainzSearch).toHaveBeenCalledTimes(3);
+  expect(
+    within(alert).getByText("MusicBrainz returned invalid search results."),
+  ).toBeVisible();
+  expect(screen.queryByText("First duplicate")).toBeNull();
+  expect(screen.queryByText("Second duplicate")).toBeNull();
+  expect(screen.queryByText("No matches found.")).toBeNull();
+  expect(
+    within(alert).getByRole("button", { name: "Retry reading results" }),
+  ).toBeEnabled();
+
   queryClient.clear();
 });
 
@@ -1597,5 +1626,45 @@ it("checks only applicable enabled catalogs and invalidates partial pages on pol
     expect.objectContaining({ query: editionURL }),
   );
   expect(localSearch).toHaveBeenCalledTimes(3);
+
+  const first = { id: sharedId, title: "Same title" };
+  const second = { ...first, id: "abcdefab-cdef-4abc-8def-abcdefabcdef" };
+  let releases = [first, second];
+  server.use(
+    http.get(
+      "/api/incoming-groups/group-1/manual-search/:operationId",
+      ({ params }) =>
+        HttpResponse.json({
+          group_id: "group-1",
+          operation_id: params.operationId,
+          payload: { count: releases.length, offset: 0, releases },
+        }),
+    ),
+  );
+  // A malformed MB page must not hide Local or count as a successful miss.
+  // Use a distinct second ID to isolate canonical spelling from uniqueness.
+  for (const invalid of [
+    { ...second, id: first.id, title: "Another title" },
+    { ...second, title: "   " },
+    { ...second, id: second.id.toUpperCase() },
+    { ...second, id: ` ${second.id} ` },
+  ]) {
+    releases = [first, invalid];
+    const failed = await checkLocalReleaseEditions(...args, "Album", both);
+    expect(failed.failedCatalogs).toEqual(["MusicBrainz"]);
+    expect(failed.pages.has("musicbrainz")).toBe(false);
+    expect(failed.hits.map((hit) => hit.title)).toEqual(["Local anthology"]);
+  }
+  releases = [first, second];
+  const valid = await checkLocalReleaseEditions(...args, "Album", both);
+  expect(valid.failedCatalogs).toEqual([]);
+  expect(valid.pages.get("musicbrainz")?.map((hit) => hit.selection)).toEqual([
+    { kind: "prepare", id: first.id },
+    { kind: "prepare", id: second.id },
+  ]);
+  releases = [];
+  const empty = await checkLocalReleaseEditions(...args, "Album", both);
+  expect(empty.failedCatalogs).toEqual([]);
+  expect(empty.pages.get("musicbrainz")).toEqual([]);
   queryClient.clear();
 });

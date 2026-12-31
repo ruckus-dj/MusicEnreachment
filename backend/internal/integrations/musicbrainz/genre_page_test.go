@@ -2,6 +2,7 @@ package musicbrainz_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,21 @@ import (
 )
 
 func TestGenrePageRequestsAndDecodesRequestedPage(t *testing.T) {
+	const id = "12345678-1234-4234-8234-123456789abc"
+	decode := func(value string) ([]musicbrainz.Genre, error) {
+		return musicbrainz.DecodeGenres([]byte(`[{"id":"` + value + `","name":"Rock"}]`))
+	}
+	for _, value := range []string{id, strings.ToUpper(id), strings.ReplaceAll(id, "-", ""), "{" + id + "}", "URN:UUID:" + id} {
+		if genres, err := decode(value); err != nil || len(genres) != 1 || genres[0].ID != id {
+			t.Fatalf("genre UUID %q: genres=%v err=%v", value, genres, err)
+		}
+	}
+	for _, value := range []string{"x" + id + "}", "{" + id + "y", "x" + id + "y"} {
+		if genres, err := decode(value); !errors.Is(err, musicbrainz.ErrInvalidResponse) || genres != nil {
+			t.Fatalf("damaged genre UUID %q: genres=%v err=%v", value, genres, err)
+		}
+	}
+
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/ws/2/genre/all" || r.URL.Query().Get("fmt") != "json" || r.URL.Query().Get("offset") != "100" || r.URL.Query().Get("limit") != "2" {
 			t.Errorf("request = %s?%s", r.URL.Path, r.URL.RawQuery)

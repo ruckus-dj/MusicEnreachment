@@ -84,9 +84,12 @@ func TestMusicBrainzOnlyRecordingLookupWritesSharedMetadata(t *testing.T) {
 	acceptSearch := func() {
 		t.Helper()
 		const key = "recording-search:0:10:recording"
-		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Search hit","length":120000,"artist-credit":[
-			{"name":"Search credit","artist":{"id":%q,"name":"Artist"}}]}`, recording, artist))
+		body := json.RawMessage(fmt.Sprintf(`{"id":%q,"title":"Search hit","length":120000,"releases":[{"id":%q}],"artist-credit":[
+			{"name":"Search credit","artist":{"id":%q,"name":"Artist"}}]}`, recording, editionA, artist))
 		graph, err := service.NormalizeMusicBrainzRecordingSearch(musicbrainz.SearchResult{Items: []musicbrainz.Entity{{Raw: body}}})
+		if len(graph.Releases) != 0 || len(graph.Entities) != 0 {
+			t.Fatalf("sparse release reference projected a card: %+v", graph)
+		}
 		accept(key, json.RawMessage(`{"count":1,"offset":0,"recordings":[`+string(body)+`]}`), graph, err)
 	}
 	readShared := func() (title, raw string) {

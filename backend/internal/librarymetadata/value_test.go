@@ -127,9 +127,11 @@ func TestFieldValueRejectsInvalidStatesAuthorityAndTypes(t *testing.T) {
 		{"empty genre value list", "genre", `{"state":"value","value":[],"authority":"manual","provenance":{"kind":"manual"}}`, "non-empty genre reference list"},
 		{"genre missing source name", "genre", `{"state":"value","value":[{"id":"11111111-1111-4111-8111-111111111111","name":"Rock"}],"authority":"automatic","provenance":{"kind":"provider"}}`, "source_name"},
 		{"genre invalid MBID", "genre", `{"state":"value","value":[{"id":"not-an-mbid","source_name":"rock","name":"Rock"}],"authority":"automatic","provenance":{"kind":"provider"}}`, "genre id"},
+		{"genre damaged UUID delimiters", "genre", `{"state":"value","value":[{"id":"x12345678-1234-4234-8234-123456789abcy","source_name":"rock","name":"Rock"}],"authority":"automatic","provenance":{"kind":"provider"}}`, "genre id"},
 		{"bad bpm", "bpm", `{"state":"value","value":0,"authority":"automatic","provenance":{"kind":"provider"}}`, "positive finite number"},
 		{"bad integer", "track_number", `{"state":"value","value":1.5,"authority":"manual","provenance":{"kind":"manual"}}`, "positive integer"},
 		{"bad UUID", "artist_credit", `{"state":"value","value":[{"artist_id":"not-a-uuid","artist_name":"A","credit_name":"A","join_phrase":""}],"authority":"automatic","provenance":{"kind":"provider"}}`, "artist_id must be a uuid"},
+		{"credit damaged MBID delimiters", "artist_credit", `{"state":"value","value":[{"artist_id":"11111111-1111-4111-8111-111111111111","mbid":"x12345678-1234-4234-8234-123456789abcy","artist_name":"A","credit_name":"A","join_phrase":""}],"authority":"automatic","provenance":{"kind":"provider"}}`, "mbid must be a uuid"},
 		{"bad movement count", "movement", `{"state":"value","value":{"name":"I","number":1,"count":0},"authority":"automatic","provenance":{"kind":"provider"}}`, "movement count must be a positive integer"},
 		{"bad advisory", "content_advisory", `{"state":"value","value":"maybe","authority":"automatic","provenance":{"kind":"provider"}}`, "value must be explicit or clean"},
 	}

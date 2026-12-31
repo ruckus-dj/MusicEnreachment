@@ -58,6 +58,13 @@ func TestCurrentArtistScoringTagsUseCorrectedValuesNotReportMetadata(t *testing.
 	if !reflect.DeepEqual(got, want) || len(got.Album) != 1 || got.Album[0] != "Corrected album" {
 		t.Fatalf("effective source tags = %+v, want %+v", got, want)
 	}
+	const id = "abcdef01-2345-4678-9abc-def012345678"
+	got, err = currentArtistScoringTags(json.RawMessage(`{"MUSICBRAINZ_ALBUM_ID":["`+id+`"],"MUSICBRAINZ RELEASE ID":["{`+id+`}"],
+		"MUSICBRAINZ_RELEASEMBID":["x`+id+`y"],"MUSICBRAINZ_TRACKID":["`+uuid.Nil.String()+`"]}`), nil)
+	if err != nil || !reflect.DeepEqual(got.ReleaseIDs, []string{id}) || len(got.RecordingIDs) != 0 ||
+		!reflect.DeepEqual(got.InvalidReleases, []string{"x" + id + "y"}) || !reflect.DeepEqual(got.InvalidRecordings, []string{uuid.Nil.String()}) {
+		t.Fatalf("artist target lost source identity or diagnostics: %+v %v", got, err)
+	}
 }
 
 func TestProjectCurrentArtistTargetComparesEffectiveValuesAcrossLocations(t *testing.T) {
