@@ -70,11 +70,19 @@ func readCurrentArtistMatchingRecordings(ctx context.Context, tx bun.IDB, source
 }
 
 func readCurrentMatchingRecordingCards(ctx context.Context, tx bun.IDB, source ProviderSource, required []string) ([]MatchingProjectionEntity, []string, error) {
+	return readMatchingRecordingCards(ctx, tx, source, required, fullMatchingCards)
+}
+
+func readMatchingRecordingCards(ctx context.Context, tx bun.IDB, source ProviderSource, required []string, projection matchingCardProjection) ([]MatchingProjectionEntity, []string, error) {
 	if len(required) == 0 {
 		return nil, nil, nil
 	}
+	fieldsSQL := "fields"
+	if projection == fallbackScoringCards {
+		fieldsSQL = "fields - 'releases' AS fields"
+	}
 	var recordings []MatchingProjectionEntity
-	if err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, fields, field_evidence, authority, fetch_order, complete
+	if err := tx.NewRaw(`SELECT entity_kind AS kind, provider_key, name, `+fieldsSQL+`, field_evidence, authority, fetch_order, complete
 		FROM provider_source_entity
 		WHERE provider_source_id=? AND provider_id=? AND entity_kind='recording' AND provider_key IN (?)
 		ORDER BY provider_key`, source.ID, source.ProviderID, bun.List(required)).Scan(ctx, &recordings); err != nil {

@@ -68,6 +68,7 @@ func currentFallbackRanker(rank CurrentFallbackRanker) currentFallbackStageRanke
 }
 
 type currentFallbackCalculationRoute struct {
+	commitRead bool
 	StartedAt  *time.Time      `bun:"started_at"`
 	GroupID    uuid.UUID       `bun:"group_id"`
 	Phase      string          `bun:"phase"`
@@ -174,6 +175,7 @@ func readCurrentFallbackCalculationForCommitTx(ctx context.Context, tx bun.Tx, r
 	if err != nil {
 		return CurrentFallbackCalculationInput{}, err
 	}
+	route.commitRead = true
 	return readCurrentFallbackCalculationInputTx(ctx, tx, runID, route, func(index int, _ []IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
 		for _, stage := range start.Stages {
 			if stage.Index != index {
@@ -232,11 +234,28 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 	}
 	// A commit reread must build from its own evidence, even in the same transaction.
 	var pass *fallbackMaterializationPass
+	var facts map[int]string
+	var observation *fallbackPassObservation
 	if firstStage < lastStage {
+		now := time.Now()
+		observation = &fallbackPassObservation{start: now, since: now}
+		defer observation.finish(ctx, &input, lastStage+1, route.Phase, route.commitRead)
+		facts, err = readFallbackStageFacts(ctx, tx, runID, lastStage)
+		if err != nil {
+			return input, err
+		}
 		pass = newFallbackMaterializationPass(acceptedProjectionToMaterialization)
 	}
 	for i := firstStage; i <= lastStage; i++ {
-		fact, err := readMatchingFallbackStageFact(ctx, tx, runID, i)
+		observation.next(fallbackFacts)
+		var fact *MatchingFallbackStageFact
+		if raw, ok := facts[i]; ok {
+			fact, err = decodeMatchingFallbackStageFact(raw)
+		} else {
+			// Single-stage read, or a gap that may have been filled since
+			// the batch SELECT under READ COMMITTED.
+			fact, err = readMatchingFallbackStageFact(ctx, tx, runID, i)
+		}
 		if err != nil {
 			return input, err
 		}
@@ -251,6 +270,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 				return input, err
 			}
 		}
+		observation.next(fallbackReleases)
 		releases, missing, err := readCurrentFallbackReleaseUniverse(ctx, tx, source, fact.Result.ReleaseIDs)
 		if err != nil {
 			return input, err
@@ -258,6 +278,7 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if len(missing) != 0 {
 			return input, CurrentFallbackInputMissing{StageIndex: i, Releases: missing}
 		}
+		observation.next(fallbackRanking)
 		shortlist, err := rank(i, input.Target.ScoringCaptures, releases)
 		if err != nil {
 			return input, err
@@ -291,7 +312,8 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 		if err != nil {
 			return input, err
 		}
-		recordings, missing, err := readCurrentMatchingRecordingCards(ctx, tx, source, required)
+		observation.next(fallbackRecordings)
+		recordings, missing, err := readMatchingRecordingCards(ctx, tx, source, required, fallbackScoringCards)
 		if err != nil {
 			return input, err
 		}
@@ -322,14 +344,17 @@ func readCurrentFallbackCalculationInputTx(ctx context.Context, tx bun.Tx, runID
 			}
 			return input, gap
 		}
-		applyCanonicalMatchingTrackProjections(stage.Projection.Releases, recordings)
+		observation.next(fallbackProjection)
+		tracks := applyCanonicalMatchingTrackProjections(stage.Projection.Releases, recordings)
 		stage.Projection.ProjectionEntities = recordings
 		stage.Target = input.Target
 		stage.Target.Projection = stage.Projection
 		stage.Target.Witness.ReleaseIDs = stage.Witness.RankedReleaseIDs
-		if err := readArtistMaterializations(ctx, tx, &stage.Target, pass); err != nil {
+		observation.next(fallbackMaterializationStep)
+		if err := readArtistMaterializations(ctx, tx, &stage.Target, pass, tracks); err != nil {
 			return input, err
 		}
+		observation.next(fallbackDigest)
 		stage.Witness.EffectiveGraphSHA256, err = currentArtistGraphDigest(stage.Target)
 		if err != nil {
 			return input, err
@@ -482,7 +507,7 @@ func readCurrentFallbackReleaseUniverse(ctx context.Context, tx bun.Tx, source P
 		return nil, nil, nil
 	}
 	var releases []catalogdb.MatchingRelease
-	if err := readMatchingReleases(ctx, tx, source.ID, source.ProviderID, ids, &releases); err != nil {
+	if err := readMatchingReleaseRows(ctx, tx, source.ID, source.ProviderID, ids, &releases, domain.ReleaseMatching(), fallbackScoringCards); err != nil {
 		return nil, nil, fmt.Errorf("read current fallback release universe: %w", err)
 	}
 	present := make(map[string]bool, len(releases))

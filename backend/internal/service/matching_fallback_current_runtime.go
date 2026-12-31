@@ -85,22 +85,27 @@ func (acquisition *MatchingAcquisitionService) FetchFallbackArtistCatalog(ctx co
 
 // ContinueCurrentFallbackWake claims only the persisted current fallback route,
 // before the worker attempts to claim manual or artist acquisition work.
-func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx context.Context, runID uuid.UUID, jobID int64, attempt int) (bool, bool, error) {
+func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx context.Context, runID uuid.UUID, jobID int64, attempt int) (handled, changed bool, err error) {
 	repository, ok := acquisition.repository.(currentFallbackRuntimeRepository)
 	if !ok {
 		return false, false, nil
 	}
+	timing := startFallbackTiming()
 	handled, delivery, err := repository.ClaimCurrentFallbackWake(ctx, runID, jobID, attempt)
+	defer func() { timing.log(ctx, "wake", delivery != nil, changed, err) }()
 	if err != nil || delivery == nil {
 		return handled, false, err
 	}
 	if delivery.RetryFresh {
-		changed, err := repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, persistence.ErrCurrentFallbackScopeChanged)
+		timing.enter(ctx, "recovery")
+		changed, err = repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, persistence.ErrCurrentFallbackScopeChanged)
 		return true, changed, err
 	}
 	finish := func() (bool, bool, error) {
+		timing.enter(ctx, "cutoff")
 		changed, err := repository.FinishCurrentFallbackWake(ctx, acquisition.river, runID, *delivery, RankCurrentFallbackReleases)
 		if err != nil {
+			timing.enter(ctx, "recovery")
 			changed, err = repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, 0, err)
 		}
 		return true, changed, err
@@ -108,6 +113,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 	if !time.Now().Before(delivery.Deadline) {
 		return finish()
 	}
+	timing.enter(ctx, "read")
 	observed, err := repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	var missing persistence.CurrentFallbackInputMissing
 	// The final cursor revisits earlier stages. A complete browse can expose
@@ -128,6 +134,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		lastBrowse = missing.StageIndex
 		source := observed.Target.Projection.Source
 		scope := persistence.MatchingCanonicalScope{ProviderSourceID: source.ID, ConfigurationIdentity: source.ConfigurationIdentity}
+		timing.enter(ctx, "browse")
 		err = acquisition.browseMissingRecordings(ctx, delivery.Claim.RecordingDeadline, scope, releases, missing.Unqueued)
 		if err != nil {
 			if stop := musicBrainzDeliveryInterruption(ctx, err); stop != nil {
@@ -142,20 +149,24 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 			}
 			break
 		}
+		timing.enter(ctx, "read")
 		observed, err = repository.ReadCurrentFallbackReadiness(ctx, runID, RankCurrentFallbackReleases)
 	}
 	if finishFallbackAtDeadline(delivery.Deadline, err) {
 		return finish()
 	}
-	var changed bool
 	switch {
 	case err == nil && !observed.Exhausted:
+		timing.enter(ctx, "dispatch")
 		changed, err = acquisition.advanceCurrentFallbackSearch(ctx, repository, runID, *delivery, observed)
 	case err == nil:
+		timing.enter(ctx, "dispatch")
 		changed, err = repository.DispatchCurrentFallbackCalculationForDelivery(ctx, acquisition.river, runID, *delivery, observed)
 	case errors.As(err, &missing) && missing.Browse:
+		timing.enter(ctx, "dispatch")
 		changed, err = repository.WaitForCurrentFallbackInputs(ctx, acquisition.river, runID, *delivery, observed, missing, nil)
 	case errors.As(err, &missing):
+		timing.enter(ctx, "dispatch")
 		operations, prepareErr := mbcatalog.PrepareHydration(ctx, acquisition.providers, missing.Releases, missing.Recordings)
 		if prepareErr != nil {
 			return true, false, prepareErr
@@ -170,6 +181,7 @@ func (acquisition *MatchingAcquisitionService) ContinueCurrentFallbackWake(ctx c
 		if finishFallbackAtDeadline(delivery.Deadline, err) {
 			return finish()
 		}
+		timing.enter(ctx, "recovery")
 		changed, err = acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, observed.Order, err)
 	}
 	return true, changed, err
@@ -203,20 +215,25 @@ func (acquisition *MatchingAcquisitionService) advanceCurrentFallbackSearch(ctx 
 	return repository.AdvanceCurrentFallbackSearchForDelivery(ctx, acquisition.river, runID, delivery, start, child)
 }
 
-func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ctx context.Context, publisher CurrentFallbackPublisher, runID uuid.UUID, jobID int64, attempt int) (bool, error) {
+func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ctx context.Context, publisher CurrentFallbackPublisher, runID uuid.UUID, jobID int64, attempt int) (changed bool, err error) {
 	repository, ok := acquisition.repository.(currentFallbackRuntimeRepository)
 	if !ok {
 		return false, fmt.Errorf("current fallback calculation repository is unavailable")
 	}
+	timing := startFallbackTiming()
 	delivery, err := repository.ClaimCurrentFallbackCalculationDelivery(ctx, runID, jobID, attempt)
+	defer func() { timing.log(ctx, "calculation", delivery != nil, changed, err) }()
 	if err != nil || delivery == nil {
 		return false, err
 	}
+	timing.enter(ctx, "read")
 	start, err := repository.ReadCurrentFallbackCalculationStart(ctx, runID, RankCurrentFallbackReleases)
 	if err != nil {
+		timing.enter(ctx, "recovery")
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
 	if !start.Exhausted {
+		timing.enter(ctx, "recovery")
 		// Only the dispatcher can advance the search after an input change.
 		return repository.ReconsiderCurrentFallbackDelivery(ctx, acquisition.river, runID, *delivery, start.Order,
 			persistence.ErrCurrentFallbackCalculationInputsChanged)
@@ -225,10 +242,13 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		return false, fmt.Errorf("current fallback terminal publisher is unavailable")
 	}
 	guard := automaticScoreGuard{store: publisher, group: start.Target.GroupID, job: jobID}
+	timing.enter(ctx, "layout")
 	layout, err := calculateCurrentFallbackLayout(ctx, start.CurrentFallbackCalculationInput, guard.reserve(ctx))
 	if err != nil {
+		timing.enter(ctx, "recovery")
 		return false, guard.interrupted(ctx, err)
 	}
+	timing.enter(ctx, "terminal")
 	if layout.Layout.Decision.Status == MatchingLayoutSelectionIndeterminate {
 		return repository.FailMatchingDelivery(ctx, runID, delivery.Attempt, jobID, delivery.Claim,
 			"The edition layout could not be calculated safely; review the incoming group.",
@@ -239,10 +259,13 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		return false, err
 	}
 	if err := ctx.Err(); err != nil {
+		timing.enter(ctx, "recovery")
 		return false, guard.interrupted(ctx, err)
 	}
-	changed, err := publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
+	timing.enter(ctx, "publish")
+	changed, err = publisher.PublishCurrentFallbackCalculationForDelivery(ctx, runID, *delivery, start, result)
 	if err != nil {
+		timing.enter(ctx, "recovery")
 		if errors.Is(err, persistence.ErrCurrentFallbackCalculationInputsChanged) || errors.Is(err, persistence.ErrIncomingMatchConflict) {
 			if clearErr := publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID); clearErr != nil {
 				return false, errors.Join(err, clearErr)
@@ -251,6 +274,7 @@ func (acquisition *MatchingAcquisitionService) WorkCurrentFallbackCalculation(ct
 		return acquisition.handleCurrentFallbackFailure(ctx, repository, runID, *delivery, start.Order, err)
 	}
 	if !changed {
+		timing.enter(ctx, "recovery")
 		return false, publisher.ReleaseAutomaticScore(ctx, start.Target.GroupID, jobID)
 	}
 	return changed, nil

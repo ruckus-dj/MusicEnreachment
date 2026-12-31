@@ -11,10 +11,10 @@ import (
 )
 
 func readCurrentArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput) error {
-	return readArtistMaterializations(ctx, tx, input, nil)
+	return readArtistMaterializations(ctx, tx, input, nil, nil)
 }
 
-func readArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, pass *fallbackMaterializationPass) error {
+func readArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentArtistCalculationInput, pass *fallbackMaterializationPass, tracks []matchingTrackIndex) error {
 	projection := &input.Projection
 	artistKeys := make(map[string]bool)
 	addArtists := func(raw json.RawMessage) {
@@ -25,13 +25,19 @@ func readArtistMaterializations(ctx context.Context, tx bun.Tx, input *CurrentAr
 			}
 		}
 	}
-	for _, release := range projection.Releases {
+	for i, release := range projection.Releases {
 		fields, _ := matchingRawObject(release.Fields)
 		addArtists(fields["artist-credit"])
 		for _, credit := range release.Credits {
 			artistKeys[credit.ArtistProviderKey] = true
 		}
-		for _, track := range matchingNormalizedTracks(release.Fields) {
+		var normalized matchingTrackIndex
+		if tracks != nil {
+			normalized = tracks[i]
+		} else {
+			normalized = matchingNormalizedTracks(release.Fields)
+		}
+		for _, track := range normalized {
 			if track.ArtistCredit != nil {
 				addArtists(*track.ArtistCredit)
 			}

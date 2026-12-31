@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -123,6 +124,32 @@ func TestCurrentFallbackDispatchConsumesActualAcceptedEmptyStage(t *testing.T) {
 	}
 	if order == 0 || !ready.Exhausted || ready.Order != 0 {
 		t.Fatalf("expected exhausted plan awaiting its calculation order: %+v", ready)
+	}
+	// Recreate a pending last receipt. READ COMMITTED must see the real
+	// commit on a second connection between reading the prefix and the gap.
+	last := len(plan.Stages) - 1
+	var pending string
+	if err := f.db.NewRaw(`DELETE FROM matching_fallback_stage_fact WHERE run_id=? AND stage_index=?
+		RETURNING fact::text`, f.runID, last).Scan(ctx, &pending); err != nil {
+		t.Fatal(err)
+	}
+	var gap persistence.CurrentFallbackInputMissing
+	if _, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, service.RankCurrentFallbackReleases); !errors.As(err, &gap) || !gap.Search || gap.StageIndex != last {
+		t.Fatalf("missing final fact treated as accepted: %+v %v", gap, err)
+	}
+	calls := 0
+	late, err := f.repository.ReadCurrentFallbackReadiness(ctx, f.runID, func(captures []persistence.IncomingGroupingCapture, releases []catalogdb.MatchingRelease) ([]string, error) {
+		calls++
+		if calls == 1 {
+			if _, err := f.db.ExecContext(ctx, `INSERT INTO matching_fallback_stage_fact (run_id,stage_index,fact)
+				VALUES (?,?,?::jsonb)`, f.runID, last, pending); err != nil {
+				return nil, err
+			}
+		}
+		return service.RankCurrentFallbackReleases(captures, releases)
+	})
+	if err != nil || calls != len(plan.Stages) || !reflect.DeepEqual(late.Stages, ready.Stages) {
+		t.Fatalf("late accepted stage changed the exhausted projection: calls=%d err=%v", calls, err)
 	}
 	dispatch := func() (bool, error) {
 		return f.repository.DispatchCurrentFallbackCalculationForDelivery(ctx, client, f.runID, *claim, ready)

@@ -152,6 +152,33 @@ func TestCanonicalMatchingTrackEmbeddedCreditDoesNotUseGlobalArtist(t *testing.T
 	if len(track.ScoringCredits) != 1 || track.ScoringCredits[0].DisplayName() != "Embedded artist" || track.TrackTitle != "Embedded" || track.TrackArtists == nil || !reflect.DeepEqual(*track.TrackArtists, []string{"Embedded artist"}) {
 		t.Fatalf("unexpected embedded projection: %+v", track)
 	}
+	// Equal coordinates and recording IDs in two releases do not share
+	// position credits. Missing recording credits allow the embedded ones;
+	// explicit null or empty credits suppress them.
+	releases = append(releases, catalogdb.MatchingRelease{
+		Fields: json.RawMessage(`{"normalized_tracks":[{"recording_provider_key":"` + recording + `","title":"Position","artist-credit":[{"name":"Override"}],"recording":{}}]}`),
+		Tracks: []catalogdb.MatchingReleaseTrack{{RecordingProviderKey: recording}},
+	})
+	for _, field := range []string{"", `,"artist-credit":null`, `,"artist-credit":[]`} {
+		direct := MatchingProjectionEntity{Kind: "recording", ProviderKey: recording,
+			Fields: json.RawMessage(`{"title":"Direct","length":0` + field + `}`)}
+		index := applyCanonicalTracks(releases, entities, map[string]MatchingProjectionEntity{recording: direct})
+		first, second := releases[0].Tracks[0], releases[1].Tracks[0]
+		want := []string{}
+		if field == "" {
+			want = []string{"Embedded artist"}
+		}
+		if first.TrackTitle != "Direct" || first.TrackLengthMS == nil || *first.TrackLengthMS != 0 ||
+			first.TrackArtists == nil || !reflect.DeepEqual(*first.TrackArtists, want) ||
+			second.TrackTitle != "Position" || second.TrackArtists == nil || !reflect.DeepEqual(*second.TrackArtists, []string{"Override"}) {
+			t.Fatalf("recording field %q: first=%+v second=%+v", field, first, second)
+		}
+		for i := range releases {
+			if !reflect.DeepEqual(index[i], matchingNormalizedTracks(releases[i].Fields)) {
+				t.Fatalf("materialization received a different track index for release %d", i)
+			}
+		}
+	}
 }
 
 func TestCanonicalMatchingRecordingArtistKeys(t *testing.T) {

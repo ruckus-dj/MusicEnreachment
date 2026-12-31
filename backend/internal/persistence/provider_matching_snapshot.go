@@ -289,18 +289,18 @@ func canonicalMatchingReleaseCredits(release *catalogdb.MatchingRelease) {
 	}
 }
 
-func applyCanonicalMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) {
-	applyCanonicalTracks(releases, entities, storedMatchingRecordings(entities))
+func applyCanonicalMatchingTrackProjections(releases []catalogdb.MatchingRelease, entities []MatchingProjectionEntity) []matchingTrackIndex {
+	return applyCanonicalTracks(releases, entities, storedMatchingRecordings(entities))
 }
 
 func applyCanonicalTracks(
 	releases []catalogdb.MatchingRelease,
 	entities []MatchingProjectionEntity,
 	recordings map[string]MatchingProjectionEntity,
-) {
-	applyProjectedTracks(releases, entities, recordings)
+) []matchingTrackIndex {
+	tracks := applyProjectedTracks(releases, entities, recordings)
 	for i := range releases {
-		normalized := matchingNormalizedTracks(releases[i].Fields)
+		normalized := tracks[i]
 		for j := range releases[i].Tracks {
 			track := &releases[i].Tracks[j]
 			item := normalized[frozenMaterializationCoordinate(track.Medium, track.Position)]
@@ -324,6 +324,7 @@ func applyCanonicalTracks(
 			}
 		}
 	}
+	return tracks
 }
 
 type MatchingProjectionEntity struct {
@@ -559,8 +560,10 @@ type matchingNormalizedTrackRecord struct {
 	Recording            json.RawMessage
 }
 
-func matchingNormalizedTracks(fields json.RawMessage) map[string]matchingNormalizedTrackRecord {
-	tracks := make(map[string]matchingNormalizedTrackRecord)
+type matchingTrackIndex map[string]matchingNormalizedTrackRecord
+
+func matchingNormalizedTracks(fields json.RawMessage) matchingTrackIndex {
+	tracks := make(matchingTrackIndex)
 	var release struct {
 		Tracks []struct {
 			Medium               int              `json:"medium"`
@@ -638,16 +641,20 @@ func applyProjectedTracks(
 	releases []catalogdb.MatchingRelease,
 	entities []MatchingProjectionEntity,
 	recordingProjections map[string]MatchingProjectionEntity,
-) {
+) []matchingTrackIndex {
 	sourceArtistNames := make(map[string]string)
 	for _, entity := range entities {
 		if entity.Kind == "artist" {
 			sourceArtistNames[entity.ProviderKey] = entity.Name
 		}
 	}
+	// Borrowed only for this projection and its materialization. A later
+	// stage can have different accepted fields even for the same release.
+	tracks := make([]matchingTrackIndex, len(releases))
 	for releaseIndex := range releases {
 		release := &releases[releaseIndex]
 		normalizedTracks := matchingNormalizedTracks(release.Fields)
+		tracks[releaseIndex] = normalizedTracks
 		for trackIndex := range release.Tracks {
 			track := &release.Tracks[trackIndex]
 			normalized, hasNormalized := normalizedTracks[frozenMaterializationCoordinate(track.Medium, track.Position)]
@@ -660,35 +667,27 @@ func applyProjectedTracks(
 			track.ScoringCredits = nil
 			directArtistsPresent := false
 			if hasProjection {
+				fields, _ := matchingRawObject(projection.Fields)
 				track.RecordingTitle = projection.Name
 				if track.RecordingTitle == "" {
-					track.RecordingTitle = matchingRecordingTitle(projection.Fields)
+					track.RecordingTitle = matchingJSONString(fields["title"])
 				}
-				track.RecordingArtists, directArtistsPresent = matchingRecordingArtistNames(projection.Fields, sourceArtistNames)
-				track.RecordingLengthMS = matchingRecordingLength(projection.Fields)
+				track.RecordingArtists, directArtistsPresent = matchingArtistCreditNames(fields["artist-credit"], sourceArtistNames)
+				track.RecordingLengthMS = matchingLengthFromFields(fields)
 				if directArtistsPresent {
-					fields, _ := matchingRawObject(projection.Fields)
 					track.ScoringCredits = matchingScoringCredits(fields["artist-credit"], sourceArtistNames)
 				}
 			}
 			if !embedded {
 				continue
 			}
-			var embeddedTitle string
-			var embeddedArtists []string
-			var embeddedArtistsPresent bool
-			var embeddedLength *int64
-			if fields, ok := matchingRawObject(normalized.Recording); ok {
-				embeddedTitle = matchingJSONString(fields["title"])
-				embeddedArtists, embeddedArtistsPresent = matchingRecordingArtistNames(normalized.Recording, sourceArtistNames)
-				embeddedLength = matchingRecordingLength(normalized.Recording)
-			}
+			fields, _ := matchingRawObject(normalized.Recording)
 			track.TrackTitle = normalized.Title
 			if track.TrackTitle == "" {
 				track.TrackTitle = track.RecordingTitle
 			}
 			if track.TrackTitle == "" {
-				track.TrackTitle = embeddedTitle
+				track.TrackTitle = matchingJSONString(fields["title"])
 			}
 			if normalized.ArtistCredit != nil {
 				track.ScoringCredits = matchingScoringCredits(*normalized.ArtistCredit, nil)
@@ -703,9 +702,8 @@ func applyProjectedTracks(
 					artists = []string{}
 				}
 				track.TrackArtists = &artists
-			} else if embeddedArtistsPresent {
+			} else if embeddedArtists, present := matchingArtistCreditNames(fields["artist-credit"], sourceArtistNames); present {
 				track.TrackArtists = &embeddedArtists
-				fields, _ := matchingRawObject(normalized.Recording)
 				track.ScoringCredits = matchingScoringCredits(fields["artist-credit"], nil)
 			} else {
 				track.TrackArtists = nil
@@ -716,10 +714,11 @@ func applyProjectedTracks(
 			case track.RecordingLengthMS != nil:
 				track.TrackLengthMS = track.RecordingLengthMS
 			default:
-				track.TrackLengthMS = embeddedLength
+				track.TrackLengthMS = matchingLengthFromFields(fields)
 			}
 		}
 	}
+	return tracks
 }
 
 func artistKeysContains(keys []string, target string) bool {
@@ -729,14 +728,6 @@ func artistKeysContains(keys []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func matchingRecordingTitle(fields json.RawMessage) string {
-	var projection map[string]json.RawMessage
-	if json.Unmarshal(fields, &projection) != nil {
-		return ""
-	}
-	return matchingJSONString(projection["title"])
 }
 
 // matchingArtistCreditNames decodes one artist-credit array. Presence is
@@ -811,10 +802,11 @@ func matchingRecordingArtistKeys(fields json.RawMessage) []string {
 }
 
 func matchingRecordingLength(fields json.RawMessage) *int64 {
-	var projection map[string]json.RawMessage
-	if json.Unmarshal(fields, &projection) != nil {
-		return nil
-	}
+	projection, _ := matchingRawObject(fields)
+	return matchingLengthFromFields(projection)
+}
+
+func matchingLengthFromFields(projection map[string]json.RawMessage) *int64 {
 	raw, ok := projection["length"]
 	if !ok || len(raw) == 0 {
 		return nil
@@ -957,12 +949,33 @@ func readMatchingReleasesWithProfile(
 	ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID,
 	keys []string, releases *[]catalogdb.MatchingRelease, profile domain.ReleaseProfile,
 ) error {
+	return readMatchingReleaseRows(ctx, tx, sourceID, providerID, keys, releases, profile, fullMatchingCards)
+}
+
+// Only the current fallback graph omits the release wire image and the
+// recording's discovery list. Its witness binds the accepted layout and
+// independent recording values, never these transport or search inputs.
+type matchingCardProjection uint8
+
+const (
+	fullMatchingCards matchingCardProjection = iota
+	fallbackScoringCards
+)
+
+func readMatchingReleaseRows(
+	ctx context.Context, tx bun.IDB, sourceID, providerID uuid.UUID,
+	keys []string, releases *[]catalogdb.MatchingRelease, profile domain.ReleaseProfile, projection matchingCardProjection,
+) error {
 	if err := profile.ValidateGraph(); err != nil {
 		return err
 	}
 	// Group is embedded in the accepted release fields.
 	entities := make([]matchingEntityRow, 0, len(keys))
-	if err := tx.NewRaw(`SELECT r.id, e.provider_key, e.name, e.fields, e.field_evidence, e.raw_source, e.authority, e.fetch_order, e.complete
+	wire := "e.raw_source, "
+	if projection == fallbackScoringCards {
+		wire = ""
+	}
+	if err := tx.NewRaw(`SELECT r.id, e.provider_key, e.name, e.fields, e.field_evidence, `+wire+`e.authority, e.fetch_order, e.complete
 		FROM provider_source_entity e
 		JOIN provider_release r ON r.provider_id=e.provider_id AND r.provider_key=e.provider_key
 		WHERE e.provider_source_id=? AND e.provider_id=? AND e.entity_kind='release' AND e.provider_key IN (?)

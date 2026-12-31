@@ -105,6 +105,28 @@ func readMatchingFallbackStageFact(ctx context.Context, db bun.IDB, runID uuid.U
 	if err != nil {
 		return nil, fmt.Errorf("read fallback stage fact: %w", err)
 	}
+	return decodeMatchingFallbackStageFact(raw)
+}
+
+// Accepted stage facts are immutable within a run. Only prefetch their raw
+// values: a later invalid fact must not mask an earlier missing input.
+func readFallbackStageFacts(ctx context.Context, tx bun.Tx, runID uuid.UUID, last int) (map[int]string, error) {
+	var rows []struct {
+		StageIndex int
+		Fact       string
+	}
+	if err := tx.NewRaw(`SELECT stage_index, fact::text AS fact FROM matching_fallback_stage_fact
+		WHERE run_id=? AND stage_index<=?`, runID, last).Scan(ctx, &rows); err != nil {
+		return nil, fmt.Errorf("read fallback stage facts: %w", err)
+	}
+	facts := make(map[int]string, len(rows))
+	for _, row := range rows {
+		facts[row.StageIndex] = row.Fact
+	}
+	return facts, nil
+}
+
+func decodeMatchingFallbackStageFact(raw string) (*MatchingFallbackStageFact, error) {
 	var fact MatchingFallbackStageFact
 	if err := json.Unmarshal([]byte(raw), &fact); err != nil {
 		return nil, fmt.Errorf("decode fallback stage fact: %w", err)

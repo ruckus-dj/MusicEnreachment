@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 
@@ -201,6 +202,37 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 			start := readStart()
 			result := resultFor(start)
 			if tc.full {
+				// Compare the SQL projection with the full Artist graph.
+				// The lookup explicitly supplied releases:[]; missing and empty
+				// must remain distinguishable outside fallback scoring.
+				full, err := f.repository.ReadCurrentArtistCalculationStart(ctx, uuid.Nil, start.Target.GroupID, []string{releaseID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stage := start.Stages[0]
+				if len(full.Projection.Releases[0].RawSource) == 0 || len(stage.Projection.Releases[0].RawSource) != 0 ||
+					stage.Witness.EffectiveGraphSHA256 != full.Witness.EffectiveGraphSHA256 ||
+					!reflect.DeepEqual(stage.Target.Materializations[0].Tracks, full.Materializations[0].Tracks) ||
+					!reflect.DeepEqual(stage.Target.Materializations[0].Release.Credits, full.Materializations[0].Release.Credits) {
+					t.Fatal("fallback wire projection changed the accepted graph or materialized tracks")
+				}
+				// Score both actual projections before inspecting any transport differences.
+				complete := start
+				complete.Stages = append([]persistence.CurrentFallbackStageInput(nil), start.Stages...)
+				complete.Stages[0].Projection = full.Projection
+				complete.Stages[0].Target.Projection = full.Projection
+				if other := resultFor(complete); !reflect.DeepEqual(other, result) {
+					t.Fatal("fallback projection changed the final decision, score key or witness")
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(full.Projection.ProjectionEntities[0].Fields, &fields); err != nil || string(fields["releases"]) != "[]" {
+					t.Fatalf("full recording lost its release list: %v", err)
+				}
+				delete(fields, "releases")
+				expected, err := json.Marshal(fields)
+				if err != nil || string(stage.Projection.ProjectionEntities[0].Fields) != string(expected) {
+					t.Fatalf("unexpected fallback recording projection: %v", err)
+				}
 				tampered := result
 				tampered.Witness.SelectedStageIndex = stageIndex
 				if changed, err := f.repository.PublishCurrentFallbackCalculationForDelivery(ctx, f.runID, *delivery, start, tampered); changed || err == nil {
