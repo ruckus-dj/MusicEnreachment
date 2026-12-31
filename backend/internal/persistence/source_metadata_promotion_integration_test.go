@@ -14,10 +14,15 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/rivertype"
+	localcatalog "github.com/ruckus/MusicEnreachment/backend/internal/catalog/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/domain"
+	"github.com/ruckus/MusicEnreachment/backend/internal/jobs"
 	"github.com/ruckus/MusicEnreachment/backend/internal/matching"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence"
 	"github.com/ruckus/MusicEnreachment/backend/internal/persistence/catalogdb"
+	localprovider "github.com/ruckus/MusicEnreachment/backend/internal/providers/local"
 	"github.com/ruckus/MusicEnreachment/backend/internal/service"
 	"github.com/ruckus/MusicEnreachment/backend/internal/tagencoding"
 	"github.com/ruckus/MusicEnreachment/backend/testsupport/testpostgres"
@@ -243,6 +248,81 @@ func TestCanonicalMetadataAfterSHAWithPostgreSQL(t *testing.T) {
 	}
 	if err := repository.AcknowledgeCurrentRequest(ctx, group.ID, returned.RequestedGeneration); err != nil {
 		t.Fatal(err)
+	}
+	// Drive the registered jobs through the worker. A settled generation must
+	// consume a periodic Local miss and a subsequent edit independently.
+	cache := persistence.NewProviderCacheRepository(db)
+	candidates := persistence.NewIncomingMatchCandidateRepository(db).WithRiverInserter(client)
+	calculator := service.NewMatchingLocalCatalogSnapshotService(localcatalog.Catalog{
+		Repository: persistence.NewMatchingLocalCatalogRepository(db),
+	})
+	reconcile := service.NewIncomingMatchingReconciliation(groups, grouping, currentFallbackProviderFixture{},
+		persistence.NewSetupManagerRepository(db), client, repository).WithLocalFallback(candidates, calculator)
+	worker := jobs.NewIncomingMatchingReconcileWorker(repository, reconcile)
+	deliver := func(scheduled bool) time.Time {
+		t.Helper()
+		requests, err := repository.ReadPendingCurrentRequests(ctx)
+		if err != nil || len(requests) != 1 || requests[0].GroupID != group.ID || !requests[0].LocalOnly ||
+			requests[0].RequestedGeneration != returned.RequestedGeneration ||
+			(requests[0].ScheduledCatalog == "local") != scheduled || (requests[0].ScheduledSearchID != uuid.Nil) != scheduled {
+			t.Fatalf("returned group scheduled=%t: %+v, %v", scheduled, requests, err)
+		}
+		if err := repository.DispatchNewMatchingReconciliations(ctx, client); err != nil {
+			t.Fatal(err)
+		}
+		var event uuid.UUID
+		var job int64
+		if err := db.NewRaw(`SELECT id,registered_job_id FROM incoming_matching_reconcile_event
+			WHERE reason='current' AND state='dispatched'`).Scan(ctx, &event, &job); err != nil {
+			t.Fatal(err)
+		}
+		if err := worker.Work(ctx, &river.Job[persistence.IncomingMatchingReconcileJobArgs]{
+			JobRow: &rivertype.JobRow{ID: job, Attempt: 1}, Args: persistence.IncomingMatchingReconcileJobArgs{EventID: event},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var success time.Time
+		if err := db.NewRaw(`SELECT s.last_success_at FROM catalog_search_schedule s
+			JOIN incoming_matching_generation m USING(group_id)
+			JOIN incoming_matching_reconcile_event e ON e.id=? AND e.state='done'
+			WHERE s.group_id=? AND s.code='local' AND s.delivery_id IS NULL AND s.retry_after IS NULL
+			AND m.requested_generation=? AND m.reconciled_generation=m.requested_generation
+			AND m.pending_local_editions='{}' AND m.current_run_id IS NULL AND m.catalog_apply_receipt IS NULL
+			AND m.failed_local_comparisons='{}' AND m.local_catalog_result->>'generation'=m.requested_generation::text
+			AND m.local_catalog_result#>>'{evidence,evaluation_decision,outcome}'='infeasible'`,
+			event, group.ID, returned.RequestedGeneration).Scan(ctx, &success); err != nil || success.IsZero() {
+			t.Fatalf("Local delivery scheduled=%t: %v, %v", scheduled, success, err)
+		}
+		return success
+	}
+	var tick time.Time
+	if err := db.NewRaw(`UPDATE catalog_search_schedule SET first_seen_at=now()-interval '31 days'
+		WHERE group_id=? AND code='local' RETURNING now()`, group.ID).Scan(ctx, &tick); err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.ScheduleIncomingCatalogSearch(ctx, "local", nil, tick); err != nil {
+		t.Fatal(err)
+	}
+	checked := deliver(true)
+	native := persistence.NewLocalProviderRepository(db, localprovider.NewRepository(db))
+	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		artist, err := native.Save(ctx, tx, persistence.LocalProviderItem{Kind: "artist", Name: "ZZZZ"}, true)
+		if err != nil {
+			return err
+		}
+		credits := []catalogdb.Credit{{ArtistID: artist, Name: "ZZZZ"}}
+		recording, err := native.Save(ctx, tx, persistence.LocalProviderItem{Kind: "recording", Title: "ZZZZ", Credits: credits}, true)
+		if err != nil {
+			return err
+		}
+		_, err = native.Save(ctx, tx, persistence.LocalProviderItem{Kind: "release", Title: "ZZZZ", Credits: credits,
+			Tracks: []persistence.LocalProviderTrack{{ID: uuid.New(), RecordingID: recording}}}, true)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !deliver(false).Equal(checked) {
+		t.Fatal("Local edit advanced the periodic search clock")
 	}
 	before := requestGeneration()
 	other := createInventoryRoot(t, ctx, repository, "/srv/unrelated-encoding-source")

@@ -273,16 +273,16 @@ const parkedApplySQL = `SELECT op.id, op.provider_execution_epoch
 // changed. This is a delivery hint only. Apply must validate all rights again.
 const releasedApplySQL = parkedApplySQL + `
 	AND NOT EXISTS (
-		SELECT FROM incoming_matching_generation g
-		JOIN incoming_group i ON i.id=g.group_id AND NOT i.manual
-		JOIN matching_run_target t ON t.group_id=g.group_id AND t.run_id=g.current_run_id
-			AND t.reconciliation_generation=g.requested_generation
-		JOIN incoming_match_evaluation e ON e.group_id=g.group_id AND e.target_run_id=t.run_id
-		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.group_id
-		WHERE g.group_id=r.group_id AND t.run_id=r.parent_run_id AND e.evaluation_revision=r.evaluation_revision
-		AND COALESCE(a.mode,'automatic')='automatic' AND COALESCE(a.revision,0)=e.matching_authority_revision
-		AND g.pending_local_editions<>'{}'::jsonb
-		AND g.catalog_apply_receipt->>'generation' IS DISTINCT FROM g.requested_generation::text
+		SELECT FROM incoming_matching_generation gen
+		JOIN incoming_group g ON g.id=gen.group_id
+		JOIN matching_run_target t ON t.group_id=gen.group_id AND t.run_id=gen.current_run_id
+			AND t.reconciliation_generation=gen.requested_generation
+		JOIN incoming_match_evaluation e ON e.group_id=gen.group_id AND e.target_run_id=t.run_id
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=gen.group_id
+		WHERE gen.group_id=r.group_id AND t.run_id=r.parent_run_id AND e.evaluation_revision=r.evaluation_revision
+		AND ` + automaticMatchingRequestSQL + ` AND COALESCE(a.revision,0)=e.matching_authority_revision
+		AND gen.pending_local_editions<>'{}'::jsonb
+		AND gen.catalog_apply_receipt->>'generation' IS DISTINCT FROM gen.requested_generation::text
 		AND EXISTS (SELECT FROM (` + catalogPoliciesSQL + `) l, (` + catalogPoliciesSQL + `) m
 			WHERE l.code='local' AND m.code='musicbrainz' AND l.enabled AND m.enabled AND l.priority<m.priority)
 	)`

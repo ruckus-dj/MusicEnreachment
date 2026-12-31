@@ -16,14 +16,17 @@ import (
 func startCatalogClocksTx(ctx context.Context, tx bun.IDB, groupID uuid.UUID) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule(group_id,code)
 		SELECT g.id,c.code FROM incoming_group g CROSS JOIN (VALUES ('local'),('musicbrainz')) c(code)
-		WHERE g.id=? AND NOT g.manual ORDER BY c.code ON CONFLICT (group_id,code) DO NOTHING`, groupID)
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE g.id=? AND `+automaticMatchingRequestSQL+` ORDER BY c.code ON CONFLICT (group_id,code) DO NOTHING`, groupID)
 	return err
 }
 
 func catalogSearchSucceededTx(ctx context.Context, tx bun.Tx, groupID uuid.UUID, code string, sourceID *uuid.UUID, identity *string, runID uuid.UUID) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_schedule AS s
 		(group_id,code,last_success_at,source_id,configuration_identity)
-		SELECT id,?,now(),?,? FROM incoming_group WHERE id=? AND NOT manual
+		SELECT g.id,?,now(),?,? FROM incoming_group g
+		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+		WHERE g.id=? AND `+automaticMatchingRequestSQL+`
 		ON CONFLICT (group_id,code) DO UPDATE SET last_success_at=EXCLUDED.last_success_at,
 			source_id=EXCLUDED.source_id, configuration_identity=EXCLUDED.configuration_identity,
 			delivery_id=NULL, retry_after=NULL,
@@ -41,7 +44,7 @@ const searchableIncomingSQL = `
 	JOIN incoming_matching_generation m ON m.group_id=g.id
 	LEFT JOIN catalog_policy policy ON policy.code=s.code
 	LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
-	WHERE COALESCE(policy.enabled,true) AND NOT g.manual AND COALESCE(a.mode,'automatic')='automatic'
+	WHERE COALESCE(policy.enabled,true) AND ` + automaticMatchingRequestSQL + `
 	AND m.requested_generation=m.reconciled_generation AND m.requested_generation>0
 	AND m.catalog_apply_receipt->>'generation' IS DISTINCT FROM m.requested_generation::text
 	AND NOT EXISTS (SELECT FROM matching_run r JOIN operation parent ON parent.id=r.operation_id

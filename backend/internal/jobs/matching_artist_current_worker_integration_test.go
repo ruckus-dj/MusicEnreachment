@@ -303,6 +303,18 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 		t.Fatalf("staged groups = %+v; want one ready group with %d members", groupSnapshot.Groups, wantMembers)
 	}
 	group := groupSnapshot.Groups[0]
+	corrected := wireOnly && options.lateLocal
+	if corrected {
+		// Freeze the post-return state before admission. Composition stays
+		// manual while the next automatic search owns revision two.
+		if _, err := database.ExecContext(ctx, `UPDATE incoming_group SET manual=true WHERE id=?`, group.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := database.ExecContext(ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision)
+			VALUES (?,'automatic',2) ON CONFLICT (group_id) DO UPDATE SET mode='automatic',revision=2`, group.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var assertPendingAnalysis func()
 	if independentAnalysis {
 		assertPendingAnalysis = prepareIndependentPendingAnalysis(t, ctx, fixture)
@@ -1441,6 +1453,9 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 	var originalPublication string
 	if options.lateLocal {
 		originalPublication = publicationState()
+		if corrected {
+			checkLateLocalAuthority(t, ctx, database, group.ID, parentID)
+		}
 		pending, err := inventory.ReadPendingCurrentRequests(ctx)
 		if err != nil || len(pending) != 1 || pending[0].GroupID != group.ID || !pending[0].ResumeLocal {
 			t.Fatalf("missing Local continuation after MB apply: %+v, %v", pending, err)
@@ -1648,6 +1663,36 @@ func runCurrentArtistAcquisition(t *testing.T, options currentArtistAcquisitionS
 			checkPublishedEditionRestart(t, ctx, fixture, client, key, editionMBID, recordingID)
 		})
 		assertPendingAnalysis()
+	}
+}
+
+// The winner has hidden the files. Exercise the same frozen target used by
+// late Local, then roll back both authority changes before the real delivery.
+func checkLateLocalAuthority(t *testing.T, ctx context.Context, db *bun.DB, group, run uuid.UUID) {
+	t.Helper()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	var raw string
+	if err := tx.NewRaw(`SELECT (a.intent->'layout_target')::text
+		FROM matching_acquisition a JOIN matching_run_target t ON t.run_id=a.run_id
+		JOIN incoming_group g ON g.id=t.group_id
+		WHERE a.run_id=? AND g.id=? AND g.manual AND t.authority_revision=2`, run, group).Scan(ctx, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, group, json.RawMessage(raw)); err != nil {
+		t.Fatalf("admitted Local target: %v", err)
+	}
+	for _, mode := range []string{"manual", "automatic"} {
+		if _, err := tx.ExecContext(ctx, `UPDATE incoming_group_matching_authority
+			SET mode=?,revision=revision+1 WHERE group_id=?`, mode, group); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := persistence.RecheckMatchingLayoutTargetTx(ctx, tx, group, json.RawMessage(raw)); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+			t.Fatalf("late Local after authority changed to %s: %v", mode, err)
+		}
 	}
 }
 

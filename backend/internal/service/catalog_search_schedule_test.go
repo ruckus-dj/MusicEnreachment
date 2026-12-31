@@ -26,6 +26,10 @@ func TestScheduledSearchUsesOnlyRequestedCatalog(t *testing.T) {
 		t.Run(code, func(t *testing.T) {
 			id, token := uuid.New(), uuid.New()
 			snapshot := fallbackActivationSnapshot(id, domain.MediaVariantID{2}, `{"ALBUM":["Album"],"TITLE":["Track"]}`)
+			if code == "withEdit" || code == "resume" {
+				snapshot.Groups[0].Group.Manual = true
+				snapshot.Groups[0].Authority.Revision = 2
+			}
 			requests := &reconcileCurrentRequestsStub{requests: []persistence.IncomingMatchingCurrentRequest{{
 				GroupID: id, RequestedGeneration: 12, ReconciledGeneration: 12, LocalOnly: true,
 				ScheduledCatalog: code, ScheduledSearchID: token,

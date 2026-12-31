@@ -88,6 +88,55 @@ func TestMatchingLayoutDecisionPartialScope(t *testing.T) {
 	if _, err := receipt.secondaryTracks(pairs, nil); err == nil {
 		t.Fatal("one secondary track assigned to two positions")
 	}
+	// The receipt authorizes only the other catalog. Outage recovery has
+	// its own owner and must never fall through to ordinary secondary links.
+	receipt.Code = "local"
+	if !receipt.allowsSecondary("musicbrainz") || receipt.allowsSecondary("local") {
+		t.Fatal("wrong secondary for Local winner")
+	}
+	receipt.RecheckID = uuid.New()
+	if receipt.allowsSecondary("musicbrainz") {
+		t.Fatal("ordinary binding bypassed Local outage recheck")
+	}
+	receipt.Code, receipt.RecheckID = "musicbrainz", uuid.Nil
+	if !receipt.allowsSecondary("local") {
+		t.Fatal("Local result excluded after MusicBrainz won")
+	}
+	group := uuid.New()
+	selected := map[string]any{
+		"version": MatchingDecisionVersion, "group_id": group, "outcome": "unique",
+		"selected_release": map[string]any{"provider_release_id": release.ID, "provider_release_key": "edition"},
+		"assignments":      []FrozenMatchingAssignment{{FileMemberID: members[0], ProviderTrackID: release.Tracks[0].ID, Medium: 1, Position: 1}},
+	}
+	envelope := map[string]any{"evaluation_decision": selected}
+	local := LocalCatalogResult{ReleaseIDs: []uuid.UUID{release.ID}, Evidence: mustJSON(envelope)}
+	if _, ok := local.secondaryDecision(group); !ok {
+		t.Fatal("valid secondary assignment on the intersection rejected")
+	}
+	outage := uuid.New()
+	local.OutageRunID = &outage
+	if _, ok := local.secondaryDecision(group); ok {
+		t.Fatal("outage evidence accepted as an ordinary Local answer")
+	}
+	local.OutageRunID = nil
+	for _, marker := range []string{"manual_authority", matchingProviderRefreshReviewEvidence} {
+		envelope[marker] = map[string]int{"version": 1}
+		if marker == "manual_authority" {
+			envelope[marker] = map[string]any{"version": 1, "execution_mode": "manual_review", "selected_release_mbid": uuid.New()}
+		}
+		local.Evidence = mustJSON(envelope)
+		if _, ok := local.secondaryDecision(group); ok {
+			t.Fatalf("accepted %s for secondary binding", marker)
+		}
+		delete(envelope, marker)
+	}
+	for _, outcome := range []string{"review", "tie", "partial"} {
+		selected["outcome"] = outcome
+		local.Evidence = mustJSON(envelope)
+		if _, ok := local.secondaryDecision(group); ok {
+			t.Fatalf("accepted %s for secondary binding", outcome)
+		}
+	}
 	decision.SchemaVersion = 1
 	if validate() == nil {
 		t.Fatal("accepted a decision made under the previous policy")

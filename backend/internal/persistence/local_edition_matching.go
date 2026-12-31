@@ -63,7 +63,7 @@ func requestLocalEditionMatchingTx(ctx context.Context, tx bun.Tx, releaseID, ex
 		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 		JOIN incoming_matching_generation gen ON gen.group_id=g.id
 		LEFT JOIN linked l ON l.group_id=g.id AND l.variant_id=m.variant_id
-		WHERE gen.requested_generation>0 AND NOT g.manual AND COALESCE(a.mode,'automatic')='automatic' AND g.id<>?
+		WHERE gen.requested_generation>0 AND `+automaticMatchingRequestSQL+` AND g.id<>?
 		GROUP BY g.id
 		HAVING bool_or(l.group_id IS NULL AND m.ready)
 			AND NOT bool_or(COALESCE(l.protected,false))

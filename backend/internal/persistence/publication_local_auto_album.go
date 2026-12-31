@@ -465,7 +465,7 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 	}
 	query := `SELECT op.input_snapshot::text,grouping.needs_refresh,
 			generation.reconciled_generation=generation.requested_generation FROM operation op
-		JOIN incoming_group current_group ON current_group.id=? AND current_group.revision=? AND NOT current_group.manual
+		JOIN incoming_group current_group ON current_group.id=? AND current_group.revision=?
 		JOIN incoming_grouping_state grouping ON grouping.singleton
 		JOIN incoming_matching_generation generation ON generation.group_id=current_group.id
 			AND generation.requested_generation>=?
@@ -480,14 +480,17 @@ func publicationLocalGrantCurrent(ctx context.Context, db bun.IDB, request Publi
 	args := []any{layout.GroupID, layout.GroupRevision, layout.ObservedRequestGeneration,
 		request.OutputEpoch, request.ApplyOperationID, layout.AuthorityRevision}
 	if layout.OutageRunID == uuid.Nil {
-		query += ` AND EXISTS (SELECT 1 FROM publication_automatic_album album
+		// A corrected group may earn a new ordinary grant after an explicit
+		// return. The exact authority revision and receipt must still match.
+		query += ` AND (NOT current_group.manual OR authority.revision>0)
+			AND EXISTS (SELECT 1 FROM publication_automatic_album album
 			WHERE album.apply_operation_id=op.id AND album.release_id=?
 			AND album.local_layout->'observed_request_generation'=to_jsonb(?::bigint)
 			AND album.local_layout->>'outage_run_id'='00000000-0000-0000-0000-000000000000'
 			AND ` + publicationLocalReceiptSQL + `)`
 		args = append(args, request.ReleaseID, layout.ObservedRequestGeneration)
 	} else {
-		query += ` AND generation.current_run_id=? AND generation.high_water=?`
+		query += ` AND NOT current_group.manual AND generation.current_run_id=? AND generation.high_water=?`
 		args = append(args, layout.OutageRunID, layout.HighWater)
 	}
 	err := db.NewRaw(query, args...).Scan(ctx, &snapshot, &needsRefresh, &reconciled)

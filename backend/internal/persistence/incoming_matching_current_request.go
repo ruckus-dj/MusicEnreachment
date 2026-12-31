@@ -197,7 +197,9 @@ func (repository *SourceInventoryRepository) ReadPendingCurrentRequests(ctx cont
 			pending_local_editions <> '{}'::jsonb AND requested_generation>0
 			AND NOT EXISTS (SELECT FROM catalog_policy WHERE code='local' AND NOT enabled)
 			AND catalog_apply_receipt->>'generation' IS DISTINCT FROM requested_generation::text
-			AND EXISTS (SELECT FROM incoming_group g WHERE g.id=incoming_matching_generation.group_id))
+			AND EXISTS (SELECT FROM incoming_group g
+				LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+				WHERE g.id=incoming_matching_generation.group_id AND `+automaticMatchingRequestSQL+`))
 		ORDER BY group_id`).Scan(ctx, &requests); err != nil {
 		return nil, fmt.Errorf("read pending current incoming matching requests: %w", err)
 	}

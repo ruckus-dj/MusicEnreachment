@@ -131,7 +131,7 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 }
 
 // ReadLocalCatalogResult resumes a delivery interrupted between save and ACK.
-// A changed target or Local catalog requires a new calculation.
+// Only the global grouping revision can change without changing this group's inputs.
 func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, target json.RawMessage,
 ) (LocalCatalogResult, error) {
@@ -143,12 +143,20 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 	var guard localProviderGuard
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {
 		var raw string
+		var exact bool
 		// A stale delivery can still hold a snapshot from before another
 		// worker acknowledged the group. Only a pending request may miss.
 		err := tx.NewRaw(`SELECT CASE WHEN local_catalog_result->>'generation'=requested_generation::text
-			AND local_catalog_result->'layout_target'=?::jsonb THEN local_catalog_result::text ELSE '' END
-			FROM incoming_matching_generation WHERE group_id=? AND requested_generation=?
-			AND reconciled_generation<requested_generation`, string(target), groupID, generation).Scan(ctx, &raw)
+			AND CASE WHEN saved=current_target THEN true
+				WHEN jsonb_typeof(saved->'grouping_revision')='number'
+					AND jsonb_typeof(current_target->'grouping_revision')='number'
+					AND saved->'policy_version'=to_jsonb(?::int)
+				THEN saved-'grouping_revision'=current_target-'grouping_revision' ELSE false END
+			THEN local_catalog_result::text ELSE '' END, COALESCE(saved=current_target,false)
+			FROM incoming_matching_generation
+			CROSS JOIN LATERAL (SELECT local_catalog_result->'layout_target' AS saved, ?::jsonb AS current_target) targets
+			WHERE group_id=? AND requested_generation=? AND reconciled_generation<requested_generation`,
+			MatchingDecisionVersion, string(target), groupID, generation).Scan(ctx, &raw, &exact)
 		if err != nil || raw == "" {
 			return err
 		}
@@ -160,6 +168,15 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 			// target may be eligible even within the same generation.
 			result = LocalCatalogResult{}
 			return nil
+		}
+		if !exact {
+			// Reuse only calculator evidence. Selection still locks authority and
+			// rechecks the original target before applying its unchanged decision.
+			for _, evidence := range []json.RawMessage{result.LayoutTarget, target} {
+				if _, _, err := DecodeMatchingLayoutTarget(evidence, groupID); err != nil {
+					return ErrIncomingMatchConflict
+				}
+			}
 		}
 		return guard.validate(ctx, tx, result)
 	})

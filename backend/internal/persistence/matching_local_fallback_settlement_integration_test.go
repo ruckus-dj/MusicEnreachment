@@ -533,7 +533,22 @@ func uniqueLocalResult(t *testing.T, run *automaticArtistReviewDelivery, restart
 // proves the durable wake and the publication receipt survive a redelivery.
 func TestScheduledArtistOutageResumesSavedLocal(t *testing.T) {
 	t.Parallel()
-	run := prepareAutomaticArtistOutageDelivery(t)
+	t.Run("returned composition", func(t *testing.T) {
+		run := prepareAutomaticArtistDeliveryWithSetup(t, nil, true, func(ctx context.Context, db *bun.DB, source *incomingMatchFixture) {
+			if _, err := db.ExecContext(ctx, `WITH corrected AS (
+				UPDATE incoming_group SET manual=true WHERE id=? RETURNING id
+			) INSERT INTO incoming_group_matching_authority(group_id,mode,revision)
+				SELECT id,'automatic',2 FROM corrected`, source.group.ID); err != nil {
+				t.Fatal(err)
+			}
+		})
+		checkScheduledArtistOutage(t, run, true)
+	})
+	checkScheduledArtistOutage(t, prepareAutomaticArtistOutageDelivery(t), false)
+}
+
+func checkScheduledArtistOutage(t *testing.T, run *automaticArtistReviewDelivery, returned bool) {
+	t.Helper()
 	ctx, groupID, runID := run.ctx, run.source.group.ID, run.admission.OriginalRunID
 	generation := markScheduledArtistRun(t, run)
 	candidates := persistence.NewIncomingMatchCandidateRepository(run.db).WithRiverInserter(openScanEnqueueRiver(t, run.db))
@@ -554,13 +569,29 @@ func TestScheduledArtistOutageResumesSavedLocal(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("scheduled outage: %t, %v", changed, err)
 	}
-	requests, err := persistence.NewSourceInventoryRepository(run.db).ReadPendingCurrentRequests(ctx)
+	inventory := persistence.NewSourceInventoryRepository(run.db)
+	if returned {
+		// No outage grant is issued. Model an outstanding wake with the
+		// exact run token: even this must not authorize the saved winner.
+		var owner uuid.UUID
+		if err := run.db.NewRaw(`UPDATE catalog_search_schedule SET delivery_id=run_id,retry_after=now()+interval '1 hour'
+			WHERE run_id=? AND delivery_id IS NULL RETURNING group_id`, runID).Scan(ctx, &owner); err != nil || owner != groupID {
+			t.Fatalf("unexpected outage grant for a returned composition: %v", err)
+		}
+	}
+	requests, err := inventory.ReadPendingCurrentRequests(ctx)
 	if err != nil || len(requests) != 1 || !requests[0].ResumeScheduledLocal || requests[0].ScheduledSearchID != runID || requests[0].RequestedGeneration != generation {
 		t.Fatalf("scheduled failure opened a new search: %+v, %v", requests, err)
 	}
 	for range 2 {
 		if err := candidates.ResumeScheduledLocal(ctx, groupID, generation, runID); err != nil {
 			t.Fatal(err)
+		}
+		if returned {
+			if pending, err := inventory.ReadPendingCurrentRequests(ctx); err != nil || len(pending) != 0 {
+				t.Fatalf("outage wake remained pending: %+v, %v", pending, err)
+			}
+			continue
 		}
 		var applied bool
 		if err := run.db.NewRaw(`SELECT m.requested_generation=m.reconciled_generation AND m.requested_generation=?
@@ -569,6 +600,27 @@ func TestScheduledArtistOutageResumesSavedLocal(t *testing.T) {
 			FROM incoming_matching_generation m JOIN catalog_search_schedule s ON s.group_id=m.group_id
 			JOIN operation op ON op.id=s.run_id WHERE s.run_id=?`, generation, runID).Scan(ctx, &applied); err != nil || !applied {
 			t.Fatalf("saved Local decision or MB retry lost: %v", err)
+		}
+	}
+	if returned {
+		var retry time.Time
+		var source persistence.AutomaticFallbackProviderSource
+		if err := run.db.NewRaw(`SELECT s.retry_after,p.id,p.provider_id,p.endpoint,p.configuration_identity
+			FROM catalog_search_schedule s JOIN incoming_matching_generation m USING(group_id)
+			JOIN provider_source p ON p.id=s.source_id
+			WHERE s.run_id=? AND s.delivery_id IS NULL AND s.last_success_at IS NULL AND s.retry_after>now()
+			AND m.catalog_apply_receipt IS NULL AND m.requested_generation=m.reconciled_generation
+			AND m.requested_generation=? AND NOT EXISTS (SELECT FROM track_source)`, runID, generation).
+			Scan(ctx, &retry, &source.ID, &source.ProviderID, &source.Endpoint, &source.ConfigurationIdentity); err != nil {
+			t.Fatalf("outage wake changed rights or lost its retry: %v", err)
+		}
+		if err := run.cache.ScheduleIncomingCatalogSearch(ctx, "musicbrainz", &source, retry); err != nil {
+			t.Fatal(err)
+		}
+		next, err := inventory.ReadPendingCurrentRequests(ctx)
+		if err != nil || len(next) != 1 || next[0].ResumeScheduledLocal || next[0].ScheduledCatalog != "musicbrainz" ||
+			next[0].ScheduledSearchID == uuid.Nil || next[0].ScheduledSearchID == runID {
+			t.Fatalf("expected a fresh scheduled search: %+v, %v", next, err)
 		}
 	}
 }

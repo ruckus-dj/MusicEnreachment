@@ -96,12 +96,31 @@ func secondaryMusicBrainz(ctx context.Context, tx bun.Tx, groupID, runID uuid.UU
 	return edition, nil
 }
 
-func (receipt catalogApplyReceipt) linkLocal(ctx context.Context, tx bun.Tx, groupID uuid.UUID, local LocalCatalogResult, score PublishedChangeScorer) error {
-	if receipt.Code != "musicbrainz" || len(local.Evidence) == 0 {
-		return nil
+// A Local outage winner belongs to the dedicated recheck, even when
+// MusicBrainz later has a unique result for the same files.
+func (receipt catalogApplyReceipt) allowsSecondary(code string) bool {
+	return receipt.RecheckID == uuid.Nil && (receipt.Code == "local" && code == "musicbrainz" ||
+		receipt.Code == "musicbrainz" && code == "local")
+}
+
+func (local LocalCatalogResult) secondaryDecision(groupID uuid.UUID) (persistedMatchingDecision, bool) {
+	if local.Failure != nil || local.OutageRunID != nil || len(local.Evidence) == 0 {
+		return persistedMatchingDecision{}, false
+	}
+	review, err := matchingProviderRefreshReviewOnly(local.Evidence)
+	if err != nil || review || rejectManualOnlyMatchingEvaluation(local.Evidence) != nil {
+		return persistedMatchingDecision{}, false
 	}
 	decision, err := decodePersistedMatchingDecision(local.Evidence)
-	if err != nil || decision.GroupID != groupID || rejectManualOnlyMatchingEvaluation(local.Evidence) != nil || !slices.Contains(local.ReleaseIDs, decision.SelectedRelease.ProviderReleaseID) {
+	return decision, err == nil && decision.GroupID == groupID && slices.Contains(local.ReleaseIDs, decision.SelectedRelease.ProviderReleaseID)
+}
+
+func (receipt catalogApplyReceipt) linkLocal(ctx context.Context, tx bun.Tx, groupID uuid.UUID, local LocalCatalogResult, score PublishedChangeScorer) error {
+	if !receipt.allowsSecondary("local") {
+		return nil
+	}
+	decision, ok := local.secondaryDecision(groupID)
+	if !ok {
 		return nil
 	}
 	edition := secondaryEdition{args: PublishedSearchArgs{Code: "local"}, provider: localProviderID, decision: decision}
@@ -273,12 +292,20 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 	if err != nil {
 		return err
 	}
+	// Both branches have locked and revalidated their own target. Manual
+	// composition additionally requires an explicit return to automatic
+	// under the authority of this admission, not a later return.
 	var owned bool
 	if err := tx.NewRaw(`SELECT EXISTS (SELECT FROM incoming_matching_generation m
-		JOIN incoming_group g ON g.id=m.group_id AND NOT g.manual
+		JOIN incoming_group g ON g.id=m.group_id
 		LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 		WHERE m.group_id=? AND m.requested_generation=? AND m.catalog_apply_receipt=?::jsonb
-		AND COALESCE(a.mode,'automatic')='automatic' FOR SHARE OF m,g)`,
+		AND COALESCE(a.mode,'automatic')='automatic'
+		AND (NOT g.manual OR (a.revision>0 AND EXISTS (
+			SELECT FROM matching_run_target t WHERE t.group_id=m.group_id AND t.run_id=m.current_run_id
+			AND t.reconciliation_generation=m.requested_generation AND t.target_generation=m.high_water
+			AND t.authority_revision=a.revision)))
+		FOR SHARE OF m,g)`,
 		edition.decision.GroupID, receipt.Generation, string(encoded)).Scan(ctx, &owned); err != nil {
 		return err
 	}
@@ -362,6 +389,9 @@ func (edition secondaryEdition) bindIncoming(ctx context.Context, tx bun.Tx, rec
 }
 
 func (repository *SetupManagerRepository) linkMusicBrainz(ctx context.Context, tx bun.Tx, groupID, runID uuid.UUID, receipt catalogApplyReceipt) error {
+	if !receipt.allowsSecondary("musicbrainz") {
+		return nil
+	}
 	edition, err := secondaryMusicBrainz(ctx, tx, groupID, runID)
 	if secondaryConflict(err) {
 		return nil
@@ -373,6 +403,9 @@ func (repository *SetupManagerRepository) linkMusicBrainz(ctx context.Context, t
 }
 
 func (edition secondaryEdition) link(ctx context.Context, tx bun.Tx, receipt catalogApplyReceipt, score PublishedChangeScorer) error {
+	if !receipt.allowsSecondary(edition.args.Code) {
+		return nil
+	}
 	// Bun supplies the parent transaction's lifetime to the callback.
 	// Keep the caller's admission, cancellation and deadline on the savepoint.
 	err := tx.RunInTx(ctx, nil, func(_ context.Context, nested bun.Tx) error {

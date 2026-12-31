@@ -214,11 +214,6 @@ func (service *IncomingMatchingReconciliation) reconcileCurrent(ctx context.Cont
 		ctx := deliverydiagnostic.WithRequestOrdinal(ctx, i+1, request.RequestedGeneration)
 		groupID := request.GroupID
 		group, exists := groups[groupID]
-		// Local edit and scheduled delivery have separate composition
-		// guards. A return to automatic only restores ordinary requests.
-		if exists && group.Group.Manual && (request.LocalOnly || request.ScheduledCatalog != "" || request.ResumeScheduledLocal) {
-			continue
-		}
 		if request.LocalOnly && (!exists || !automaticMatchingRequested(group) || len(group.Group.UnreadyMembers) != 0) {
 			continue
 		}

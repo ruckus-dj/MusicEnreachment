@@ -93,6 +93,18 @@ func TestReadPositionTagComparisonUsesBoundProviderAndExplicitOverrides(t *testi
 	if err != nil || unbound == nil || !unbound.Unpublishable[releaseID] {
 		t.Fatalf("new release without credits: %+v, %v", unbound, err)
 	}
+	// A correction between read and consumption cannot inherit the old
+	// automatic batch until an explicit return. Keep the pending ID intact.
+	exec(`UPDATE incoming_group SET manual=true WHERE id=?`, groupID)
+	if got, err := candidates.ReadLocalEditionChanges(ctx, groupID, 1, true); err != nil || got != nil {
+		t.Fatalf("unreturned Local batch: %+v, %v", got, err)
+	}
+	if err := native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
+		return unbound.consumeTx(ctx, tx, groupID)
+	}); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("Local batch consumed after correction: %v", err)
+	}
+	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'automatic',2)`, groupID)
 	exec(testpostgres.ManualBindingSQL("release", 1), localProviderID, releaseID, fixture.release)
 	err = native.RunInTx(ctx, func(ctx context.Context, tx bun.Tx) error {
 		return unbound.consumeTx(ctx, tx, groupID)
@@ -279,6 +291,12 @@ func assertCatalogSchedule(t *testing.T, db *bun.DB, exec func(string, ...any), 
 	if err := lock(retry.DeliveryID); err != nil {
 		t.Fatalf("current Local delivery: %v", err)
 	}
+	// A previously issued token cannot override a new manual decision.
+	exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, first)
+	if err := lock(retry.DeliveryID); !errors.Is(err, ErrIncomingMatchConflict) {
+		t.Fatalf("manual authority accepted an outstanding token: %v", err)
+	}
+	exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=2 WHERE group_id=?`, first)
 	exec(`UPDATE incoming_matching_generation SET requested_generation=2,reconciled_generation=2 WHERE group_id=?`, first)
 	if err := lock(retry.DeliveryID); !errors.Is(err, ErrIncomingMatchConflict) {
 		t.Fatalf("stale Local generation: %v", err)

@@ -2183,8 +2183,13 @@ func TestCurrentFallbackAdmissionReplaysWithOneRegisteredDelivery(t *testing.T) 
 	// The fixture admitted an explicit run at generation zero. ACK the first
 	// request and age its clock against the same SQL time used at admission.
 	inventory := persistence.NewSourceInventoryRepository(f.db)
-	if _, err := f.db.NewRaw(`UPDATE incoming_matching_generation SET requested_generation=1
-		WHERE group_id=?`, admission.GroupID).Exec(ctx); err != nil {
+	if _, err := f.db.NewRaw(`WITH corrected AS (
+		UPDATE incoming_group SET manual=true WHERE id=? RETURNING id
+	), returned AS (
+		INSERT INTO incoming_group_matching_authority(group_id,mode,revision)
+		SELECT id,'automatic',2 FROM corrected RETURNING group_id
+	) UPDATE incoming_matching_generation SET requested_generation=1
+		WHERE group_id IN (SELECT group_id FROM returned)`, admission.GroupID).Exec(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err := inventory.AcknowledgeCurrentRequest(ctx, admission.GroupID, 1); err != nil {
@@ -2238,7 +2243,7 @@ func TestCurrentFallbackAdmissionReplaysWithOneRegisteredDelivery(t *testing.T) 
 	if err := f.db.NewRaw(`SELECT j.priority FROM matching_run_target t
 		JOIN matching_delivery d ON d.run_id=t.run_id
 		JOIN river_job j ON j.id=d.river_job_id
-		WHERE t.group_id=? AND t.run_id=? AND t.reconciliation_generation=1`,
+		WHERE t.group_id=? AND t.run_id=? AND t.reconciliation_generation=1 AND t.authority_revision=2`,
 		admission.GroupID, f.runID).Scan(ctx, &priorities); err != nil || len(priorities) != 1 || priorities[0] != 4 {
 		t.Fatalf("expected one scheduled wake with priority 4, got %v, %v", priorities, err)
 	}

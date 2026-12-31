@@ -41,6 +41,27 @@ import (
 	"github.com/uptrace/bun"
 )
 
+// Stop the Local-only delivery after its real save, before selection and ACK.
+type interruptedLocalSelection struct {
+	*persistence.IncomingMatchCandidateRepository
+	stop   error
+	scores int
+}
+
+func (s *interruptedLocalSelection) ResolveCatalogSelection(ctx context.Context, groupID uuid.UUID, generation int64) error {
+	if s.stop != nil {
+		return s.stop
+	}
+	return s.IncomingMatchCandidateRepository.ResolveCatalogSelection(ctx, groupID, generation)
+}
+
+func (s *interruptedLocalSelection) CompareIncomingLocal(ctx context.Context, groupID uuid.UUID, generation int64, key string, compare func() error) (bool, error) {
+	return s.IncomingMatchCandidateRepository.CompareIncomingLocal(ctx, groupID, generation, key, func() error {
+		s.scores++
+		return compare()
+	})
+}
+
 type localRecheckProviderMode int
 
 const (
@@ -532,6 +553,68 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 		if err := fixture.setup.SetCatalogPolicy(ctx, "local", 5, true); err != nil {
 			t.Fatal(err)
 		}
+		var saved string
+		var pendingID uuid.UUID
+		var pendingGeneration int64
+		probe := &interruptedLocalSelection{IncomingMatchCandidateRepository: candidates, stop: errors.New("interrupt before Local ACK")}
+		if mode == localOnlyFirstPublication {
+			reconcile.WithLocalFallback(probe, localCatalog)
+			if err := deliverReconciliation(eventID); !errors.Is(err, probe.stop) || probe.scores != 1 {
+				t.Fatalf("first Local delivery: scores=%d err=%v", probe.scores, err)
+			}
+			probe.stop = nil
+			if err := db.NewRaw(`SELECT group_id,requested_generation,local_catalog_result::text
+				FROM incoming_matching_generation WHERE reconciled_generation<requested_generation
+				AND local_catalog_result->>'generation'=requested_generation::text
+				AND catalog_apply_receipt IS NULL`).Scan(ctx, &pendingID, &pendingGeneration, &saved); err != nil {
+				t.Fatal(err)
+			}
+			// A pass over another group moves only the shared revision.
+			if _, err := db.ExecContext(ctx, `UPDATE incoming_grouping_state SET revision=revision+1 WHERE singleton`); err != nil {
+				t.Fatal(err)
+			}
+			target, err := candidates.CaptureMatchingLayoutTarget(ctx, pendingID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var changed, invalid, missing, original string
+			if err := db.NewRaw(`SELECT jsonb_set(t,'{target,group_revision}','"changed"')::text,
+				jsonb_set(t,'{grouping_revision}','-1')::text, (t-'grouping_revision')::text, prior::text
+				FROM (SELECT ?::jsonb AS t, ?::jsonb->'layout_target' AS prior) input
+				WHERE t->'grouping_revision'<>prior->'grouping_revision'`,
+				string(target.Evidence), saved).Scan(ctx, &changed, &invalid, &missing, &original); err != nil {
+				t.Fatalf("expected a new grouping revision: %v", err)
+			}
+			for _, other := range []string{changed, invalid, missing} {
+				result, err := candidates.ReadLocalCatalogResult(ctx, pendingID, pendingGeneration, json.RawMessage(other))
+				if err != nil || result.Evidence != nil {
+					t.Fatalf("changed or invalid Local target reused saved evidence: %v", err)
+				}
+			}
+			resumed, err := candidates.ReadLocalCatalogResult(ctx, pendingID, pendingGeneration, target.Evidence)
+			if err != nil || resumed.Evidence == nil || string(resumed.LayoutTarget) != original {
+				t.Fatalf("resume Local after unrelated grouping: %v", err)
+			}
+			// Revoke authority between the cache hit and selection.
+			if _, err := db.ExecContext(ctx, `INSERT INTO incoming_group_matching_authority(group_id,mode,revision,updated_at)
+				VALUES (?,'manual',1,now())`, pendingID); err != nil {
+				t.Fatal(err)
+			}
+			if err := candidates.ResolveCatalogSelection(ctx, pendingID, pendingGeneration); !errors.Is(err, persistence.ErrIncomingMatchConflict) {
+				t.Fatalf("manual authority allowed Local selection: %v", err)
+			}
+			var pending bool
+			if err := db.NewRaw(`SELECT reconciled_generation<requested_generation AND catalog_apply_receipt IS NULL
+				AND local_catalog_result=?::jsonb AND NOT EXISTS (SELECT FROM track_source)
+				FROM incoming_matching_generation WHERE group_id=? AND requested_generation=?`,
+				saved, pendingID, pendingGeneration).Scan(ctx, &pending); err != nil || !pending {
+				t.Fatalf("lost authority changed Local decision, applied or acknowledged: %v", err)
+			}
+			// Remove only the synthetic override inserted above to replay the original delivery.
+			if _, err := db.ExecContext(ctx, `DELETE FROM incoming_group_matching_authority WHERE group_id=? AND mode='manual' AND revision=1`, pendingID); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := deliverReconciliation(eventID); err != nil {
 			t.Fatal(err)
 		}
@@ -543,6 +626,15 @@ func runLocalFallbackAndMusicBrainzRecoveryWithHook(t *testing.T, scenario strin
 			FROM incoming_matching_generation WHERE requested_generation=reconciled_generation
 			AND catalog_apply_receipt->>'code'='local'`).Scan(ctx, &groupID, &generation, &admitted); err != nil || admitted != (mode == localPreferredFirstPublication) {
 			t.Fatalf("first Local publication MB admitted=%v, err=%v", admitted, err)
+		}
+		if mode == localOnlyFirstPublication {
+			var unchanged bool
+			if err := db.NewRaw(`SELECT local_catalog_result=?::jsonb FROM incoming_matching_generation
+				WHERE group_id=? AND requested_generation=? AND reconciled_generation=requested_generation`,
+				saved, pendingID, pendingGeneration).Scan(ctx, &unchanged); err != nil || !unchanged ||
+				groupID != pendingID || generation != pendingGeneration || probe.scores != 1 {
+				t.Fatalf("Local retry through ACK: unchanged=%t scores=%d err=%v", unchanged, probe.scores, err)
+			}
 		}
 		verifyLocalFirstPublication(t, ctx, fixture, client, groupID, generation)
 		if mode == localPreferredFirstPublication {

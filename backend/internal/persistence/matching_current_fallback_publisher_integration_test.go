@@ -339,6 +339,17 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				if err := f.repository.RecoverUndeliveredMatchingApplies(ctx, inserter); err != nil {
 					t.Fatal(err)
 				}
+				// Repeat recovery with the same pending Local wait under a
+				// returned composition. Restore the original evaluation before Apply.
+				exec(`UPDATE incoming_group SET manual=true WHERE id=?`, groupID)
+				exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'automatic',2)`, groupID)
+				exec(`UPDATE incoming_match_evaluation SET matching_authority_revision=2 WHERE group_id=?`, groupID)
+				if err := f.repository.RecoverUndeliveredMatchingApplies(ctx, inserter); err != nil {
+					t.Fatal(err)
+				}
+				exec(`UPDATE incoming_match_evaluation SET matching_authority_revision=0 WHERE group_id=?`, groupID)
+				exec(`DELETE FROM incoming_group_matching_authority WHERE group_id=?`, groupID)
+				exec(`UPDATE incoming_group SET manual=false WHERE id=?`, groupID)
 				parked, err := f.repository.GetOperation(ctx, id)
 				if err != nil || parked.RiverJobID != nil || parked.ProviderDeliveryClaimedAt != nil ||
 					parked.Stage != "waiting_local" || parked.ProviderExecutionEpoch <= epoch {
@@ -584,7 +595,14 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				SELECT l.work_id,s.success_sha_variant_id FROM incoming_group_location_execution l
 				JOIN source_analysis_step s ON s.work_id=l.work_id AND s.step='sha256'
 				WHERE l.group_id=?`, groupID)
-			exec(`UPDATE incoming_matching_generation SET requested_generation=2 WHERE group_id=?`, groupID)
+			// A corrected group keeps its composition after a real return to
+			// automatic. Only the new search can earn a first publication.
+			exec(`UPDATE incoming_group SET manual=true WHERE id=?`, groupID)
+			exec(`INSERT INTO incoming_group_matching_authority(group_id,mode,revision) VALUES (?,'manual',1)`, groupID)
+			returned, err := matches.ReturnIncomingGroupMatchingToAutomatic(ctx, groupID, admission.ExpectedGroupRevision, 1, uuid.New())
+			if err != nil || returned.RequestedGeneration != admission.RequestGeneration || returned.AuthorityRevision != 2 {
+				t.Fatalf("return corrected group to automatic: %+v, %v", returned, err)
+			}
 			admitted, err := f.repository.AdmitAutomaticFallbackMatchingRun(ctx, inserter, admission)
 			if err != nil || admitted.AlreadyAdmitted {
 				t.Fatalf("admit second fallback: %+v, %v", admitted, err)
@@ -604,6 +622,20 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 				AND local_catalog_result#>>'{evidence,evaluation_decision,outcome}'='unique'`, groupID).Scan(ctx, &receipt, &localResult); err != nil {
 				t.Fatalf("Local did not win before fallback: %v", err)
 			}
+			var applyID, deliveryID uuid.UUID
+			if err := f.db.NewRaw(`SELECT apply_operation_id,album_delivery FROM publication_automatic_album
+				WHERE local_layout->>'authority_revision'='2' AND local_layout->>'group_id'=?`, groupID.String()).
+				Scan(ctx, &applyID, &deliveryID); err != nil {
+				t.Fatal(err)
+			}
+			checkGrant := func(want bool) {
+				t.Helper()
+				grant, err := f.repository.ReadPublicationAutoAlbumDelivery(ctx, applyID, deliveryID)
+				if err != nil || (grant != nil) != want {
+					t.Fatalf("ordinary Local grant current=%t want=%t: %v", grant != nil, want, err)
+				}
+			}
+			checkGrant(true)
 			start = readStart()
 			result = resultFor(start)
 			for _, changed := range []bool{true, false} {
@@ -631,7 +663,12 @@ func TestPublishCurrentFallbackTerminalResultPostgreSQL(t *testing.T) {
 					Scan(ctx, &preserved); err != nil || !preserved {
 					t.Fatalf("late fallback changed=%v must preserve both results and the sole Local publication: %v", changed, err)
 				}
+				checkGrant(true)
 			}
+			exec(`UPDATE incoming_group_matching_authority SET mode='manual',revision=3 WHERE group_id=?`, groupID)
+			checkGrant(false)
+			exec(`UPDATE incoming_group_matching_authority SET mode='automatic',revision=4 WHERE group_id=?`, groupID)
+			checkGrant(false)
 		})
 	}
 }

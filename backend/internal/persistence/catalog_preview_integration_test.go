@@ -197,6 +197,19 @@ func TestPreviewCatalogPrioritiesPostgreSQL(t *testing.T) {
 	if err := secondary.bind(ctx, tx, unpublished, score); !errors.Is(err, ErrSecondaryCatalogBusy) {
 		t.Fatalf("unguarded secondary: %v", err)
 	}
+	// A pending manual source choice protects the album even before
+	// installing a new generation. It must win over the incoming branch.
+	write("SAVEPOINT manual_source_choice")
+	write(`INSERT INTO position_source_authority(position_id,mode,revision,publication_epoch,publication_generation,source_location_id,media_variant_id)
+		SELECT position_id,'manual',gen_random_uuid(),epoch,generation,gen_random_uuid(),source_sha256
+		FROM track_publication WHERE position_id=?
+		ON CONFLICT (position_id) DO UPDATE SET mode='manual',revision=EXCLUDED.revision,
+			source_location_id=EXCLUDED.source_location_id`, f.position)
+	if err := secondary.bindIncoming(ctx, tx, unpublished, false, nil); !errors.Is(err, ErrMatchingAlbumReview) {
+		t.Fatalf("pending manual source did not block secondary binding: %v", err)
+	}
+	write("ROLLBACK TO SAVEPOINT manual_source_choice")
+	write("RELEASE SAVEPOINT manual_source_choice")
 	misses := 0
 	for _, target := range []uuid.UUID{uuid.Nil, uuid.Nil, local} {
 		miss := func(_ context.Context, _ string, album PublishedAlbum) (PublishedSearchResult, error) {

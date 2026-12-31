@@ -37,9 +37,11 @@ func (repository *IncomingMatchCandidateRepository) ReadLocalEditionChanges(ctx 
 		err := tx.NewRaw(`SELECT m.pending_local_editions::text, COALESCE(m.local_catalog_result::text,'null'), m.current_run_id,
 				COALESCE(s.delivery_id,?::uuid)
 			FROM incoming_matching_generation m
+			JOIN incoming_group g ON g.id=m.group_id
+			LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
 			LEFT JOIN catalog_search_schedule s ON ? AND s.group_id=m.group_id AND s.code='local'
 				AND s.generation=m.requested_generation AND s.retry_after>now()
-			WHERE m.group_id=? AND m.requested_generation=? AND (m.requested_generation=m.reconciled_generation)=?
+			WHERE m.group_id=? AND `+automaticMatchingRequestSQL+` AND m.requested_generation=? AND (m.requested_generation=m.reconciled_generation)=?
 			AND (m.pending_local_editions<>'{}'::jsonb OR s.delivery_id IS NOT NULL)
 			AND m.catalog_apply_receipt->>'generation' IS DISTINCT FROM m.requested_generation::text`,
 			uuid.Nil, settled, groupID, generation, settled).Scan(ctx, &batch.pending, &batch.previous, &batch.runID, &batch.scheduled)
@@ -340,6 +342,8 @@ func (batch *LocalEditionChanges) consumeTx(ctx context.Context, tx bun.Tx, grou
 	// change of owner is the scheduled MB admission for this same ACK.
 	res, err := tx.ExecContext(ctx, `UPDATE incoming_matching_generation m SET pending_local_editions='{}'::jsonb
 		WHERE group_id=? AND pending_local_editions=?::jsonb
+		AND EXISTS (SELECT FROM incoming_group g LEFT JOIN incoming_group_matching_authority a ON a.group_id=g.id
+			WHERE g.id=m.group_id AND `+automaticMatchingRequestSQL+`)
 		AND (current_run_id IS NOT DISTINCT FROM ?::uuid OR (? AND EXISTS (
 			SELECT FROM catalog_search_schedule mb WHERE mb.group_id=m.group_id AND mb.code='musicbrainz'
 			AND mb.generation=m.requested_generation AND mb.generation=m.reconciled_generation
