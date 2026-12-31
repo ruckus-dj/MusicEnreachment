@@ -196,13 +196,14 @@ type IncomingMatchCurrentReviewInputs struct {
 
 type IncomingMatchCandidateRepository struct {
 	db              *bun.DB
+	localResultGate chan struct{}
 	riverInserter   RiverInserter
 	albumScorer     PublicationLayoutMatchingScorer
 	secondaryScorer PublishedChangeScorer
 }
 
 func NewIncomingMatchCandidateRepository(db *bun.DB) *IncomingMatchCandidateRepository {
-	return &IncomingMatchCandidateRepository{db: db}
+	return &IncomingMatchCandidateRepository{db: db, localResultGate: make(chan struct{}, 1)}
 }
 
 // WithRiverInserter wires follow-up jobs written in the matching transaction.

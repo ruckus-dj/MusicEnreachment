@@ -26,6 +26,26 @@ type LocalCatalogResult struct {
 	LayoutDigest string                  `json:"layout_digest"`
 }
 
+// Even unrelated groups validate against the same Local provider row. Wait
+// before borrowing a connection and keep the slot through commit or rollback.
+// Other repositories and writers still require the PostgreSQL NOWAIT fences.
+func (repository *IncomingMatchCandidateRepository) acquireLocalResult(ctx context.Context) error {
+	select {
+	case repository.localResultGate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			repository.releaseLocalResult()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (repository *IncomingMatchCandidateRepository) releaseLocalResult() {
+	<-repository.localResultGate
+}
+
 // SaveLocalCatalogResult records evidence without selecting an edition or acknowledging the request.
 func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, result LocalCatalogResult,
@@ -33,6 +53,10 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 	if result.Failure != nil && len(result.Evidence) != 0 {
 		return ErrIncomingMatchConflict
 	}
+	if err := repository.acquireLocalResult(ctx); err != nil {
+		return err
+	}
+	defer repository.releaseLocalResult()
 	if result.Changes != nil {
 		return repository.commitLocalEditionChanges(ctx, groupID, generation, result)
 	}
@@ -111,6 +135,10 @@ func (repository *IncomingMatchCandidateRepository) SaveLocalCatalogResult(
 func (repository *IncomingMatchCandidateRepository) ReadLocalCatalogResult(
 	ctx context.Context, groupID uuid.UUID, generation int64, target json.RawMessage,
 ) (LocalCatalogResult, error) {
+	if err := repository.acquireLocalResult(ctx); err != nil {
+		return LocalCatalogResult{}, err
+	}
+	defer repository.releaseLocalResult()
 	var result LocalCatalogResult
 	var guard localProviderGuard
 	err := repository.db.RunInTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted}, func(ctx context.Context, tx bun.Tx) error {

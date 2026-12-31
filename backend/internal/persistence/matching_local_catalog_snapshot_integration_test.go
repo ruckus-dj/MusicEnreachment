@@ -172,7 +172,31 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		store := NewIncomingMatchCandidateRepository(db)
+		// The Local provider lock outlives validation. The repository must
+		// retain its slot until the outer PostgreSQL transaction settles.
+		guardedStore := func(db *bun.DB, statement string) (*IncomingMatchCandidateRepository, func()) {
+			var store *IncomingMatchCandidateRepository
+			held := false
+			hook := &reservationBeforeQuery{needle: statement, run: func() {
+				held = len(store.localResultGate) == 1
+			}}
+			store = NewIncomingMatchCandidateRepository(db.WithQueryHook(hook))
+			return store, func() {
+				t.Helper()
+				if !held || len(store.localResultGate) != 0 {
+					t.Fatalf("Local slot not held through %s or not released afterwards", statement)
+				}
+			}
+		}
+		stale, afterSave := guardedStore(db, "ROLLBACK")
+		evidence := mustJSON(map[string]any{"evaluation_decision": map[string]any{
+			"version": MatchingDecisionVersion, "group_id": group, "outcome": "infeasible",
+		}})
+		if err := stale.SaveLocalCatalogResult(ctx, group, 2, LocalCatalogResult{Evidence: evidence, LayoutTarget: target}); !errors.Is(err, ErrIncomingMatchConflict) {
+			t.Fatalf("save outside the requested generation: %v", err)
+		}
+		afterSave()
+		store, afterRollback := guardedStore(db, "ROLLBACK")
 		owner, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -204,6 +228,7 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		var observed bytes.Buffer
 		readCtx := context.WithValue(probe, publishedLoggerKey{}, slog.New(slog.NewJSONHandler(&observed, nil)))
 		_, err = store.ReadLocalCatalogResult(readCtx, group, 1, target)
+		afterRollback()
 		assertTrackEditionSQLState(t, err, "55P03")
 		if !errors.Is(err, ErrMatchingLocalCatalogLocked) {
 			t.Fatalf("read lost Local conflict: %v", err)
@@ -248,8 +273,9 @@ func TestValidateMatchingLocalLayoutEvidenceTxFence(t *testing.T) {
 		hook := &reservationBeforeQuery{needle: "SELECT id FROM provider_release WHERE provider_id=", run: func() {
 			_, nestedErr = store.ReadLocalCatalogResult(otherCtx, other, 1, target)
 		}}
-		reader := NewIncomingMatchCandidateRepository(db.WithQueryHook(hook))
+		reader, afterCommit := guardedStore(db.WithQueryHook(hook), "COMMIT")
 		recovered, err := reader.ReadLocalCatalogResult(readCtx, group, 1, target)
+		afterCommit()
 		if err != nil || recovered.HeaderDigest != emptySelection.HeaderDigest {
 			t.Fatalf("read after owner commit: %v", err)
 		}
