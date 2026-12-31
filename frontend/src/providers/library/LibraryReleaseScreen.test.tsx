@@ -3408,9 +3408,10 @@ function openPinChoice(label: RegExp) {
   return within(details).getByRole("button", { name: "Pin edition" });
 }
 
-it("keeps the track choice across a conflicting album snapshot and retries only on request", async ({
-  onTestFinished,
-}) => {
+function metadataSourceScenario(
+  mode: "track" | "album",
+  onTestFinished: (cleanup: () => void) => void,
+) {
   confirmPublication.mockClear();
   DataChangeEventSource.instances = [];
   vi.stubGlobal("EventSource", DataChangeEventSource);
@@ -3441,7 +3442,9 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   const writes = vi.fn();
   const read = vi.fn(() =>
     Promise.resolve(
-      HttpResponse.json(sourceSnapshot(detail, writes.mock.calls.length)),
+      HttpResponse.json(
+        sourceSnapshot(detail, mode === "album" ? 3 : writes.mock.calls.length),
+      ),
     ),
   );
   const publish = vi.fn(() => new HttpResponse(null, { status: 204 }));
@@ -3485,9 +3488,9 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   });
   let confirmed = false;
   const renewed = "c".repeat(64);
-  let failReview = false;
+  const review = { fail: false };
   const reviewReads = vi.fn(() => {
-    if (failReview)
+    if (review.fail)
       return HttpResponse.json({ detail: "Read failed" }, { status: 503 });
     const pinned = writes.mock.calls.length === 2;
     return HttpResponse.json({
@@ -3631,7 +3634,65 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     }),
     http.post("/api/*", publish),
   );
-  let view = renderScreen(releaseID);
+  return {
+    model,
+    clickPreview,
+    previewAfter,
+    read,
+    writes,
+    previews,
+    preparations,
+    receipts,
+    pinBody,
+    unpinBody,
+    tokens,
+    initial,
+    failed,
+    pinPreviews,
+    before,
+    after,
+    result,
+    matching,
+    finishMatching,
+    renewed,
+    review,
+    reviewReads,
+    publish,
+    detail,
+  };
+}
+
+it("keeps the track choice across a conflicting album snapshot and retries only on request", async ({
+  onTestFinished,
+}) => {
+  const {
+    model,
+    clickPreview,
+    previewAfter,
+    read,
+    writes,
+    previews,
+    preparations,
+    receipts,
+    pinBody,
+    unpinBody,
+    tokens,
+    initial,
+    failed,
+    pinPreviews,
+    before,
+    after,
+    result,
+    matching,
+    finishMatching,
+    renewed,
+    review,
+    reviewReads,
+    publish,
+  } = metadataSourceScenario("track", onTestFinished);
+  const pinDialog = () =>
+    within(screen.getByRole("dialog", { name: "Pin metadata source" }));
+  renderScreen(releaseID);
   expect(
     await screen.findByText(
       "No source selected. Linked catalogues are disabled.",
@@ -3693,7 +3754,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(model().preview?.fullReplacement?.accepted).toBe(false);
   expect(model().preview?.stale).toBe(false);
   await clickPreview(
-    screen.getByRole("button", { name: "Check lyrics status" }),
+    pinDialog().getByRole("button", { name: "Check lyrics status" }),
   );
   expect(model().preview?.rows[0].lyrics).toEqual({
     state: "failed",
@@ -3728,7 +3789,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   act(() => model().preview?.confirm());
   expect(writes).toHaveBeenCalledOnce();
   await waitFor(() => expect(model().album.busy).toBe(false));
-  fireEvent.click(screen.getByRole("button", { name: "Close" }));
+  fireEvent.click(pinDialog().getByRole("button", { name: "Close" }));
   await source.findByRole("button", {
     name: "Remove pin · 2.2 · Position Two",
   });
@@ -3741,7 +3802,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   fireEvent.click(
     source.getByRole("button", { name: "Resume source selection" }),
   );
-  await clickPreview(screen.getByRole("button", { name: "Refresh" }));
+  await clickPreview(pinDialog().getByRole("button", { name: "Refresh" }));
   expect(model().preview?.stale).toBe(false);
   expect(model().preview?.rows[0].lyrics).toMatchObject({
     state: "disabled",
@@ -3771,7 +3832,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   const reviewPanel = { name: "Review album matching" };
   expect(screen.queryByRole("region", reviewPanel)).toBeNull();
   act(() => retryLyrics?.());
-  failReview = true;
+  review.fail = true;
   fireEvent.click(retryReceipt);
   await waitFor(() => expect(model().review?.status).toBe("error"));
   const savedReceipt = {
@@ -3795,7 +3856,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(screen.queryByLabelText(search)).toBeNull();
   const failedReview = model().review;
   if (failedReview?.status !== "error") throw new Error("Missing review retry");
-  failReview = false;
+  review.fail = false;
   act(() => failedReview.retry());
   expect(model().review?.status).toBe("loading");
   expect(screen.queryByRole("region", reviewPanel)).toBeNull();
@@ -3862,7 +3923,12 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   expect(model().preview?.fullReplacement).toBeUndefined();
   expect(writes).toHaveBeenCalledTimes(2);
   act(() => model().preview?.confirm());
-  await waitFor(() => expect(screen.queryByRole("button", remove)).toBeNull());
+  // Avoid computing every button's accessible name while the pin is present.
+  await waitFor(() => {
+    const track = model().tracks.find((item) => item.id === positionID);
+    if (track?.pinned) throw new Error("Track pin still present");
+    expect(screen.queryByRole("button", remove)).toBeNull();
+  });
   expect(previews.mock.calls).toEqual([
     ...pinPreviews.map(() => [pinBody]),
     [pinBody],
@@ -3924,15 +3990,66 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     },
   ]);
   expect(model().preview?.rows).toHaveLength(1);
-  expect(previews).toHaveBeenLastCalledWith({
+  const albumBody = {
     scope: "album",
     action: "pin",
     provider_release_id: savedEdition.provider_release_id,
-  });
+  };
+  expect(previews).toHaveBeenLastCalledWith(albumBody);
+  expect(model().preview?.token).toBe(tokens[3]);
+  act(() => model().preview?.fullReplacement?.change(true));
+  expect(model().preview?.fullReplacement?.accepted).toBe(true);
   act(() => model().preview?.cancel());
   expect(model().preview).toBeUndefined();
   expect(saved).not.toHaveBeenCalled();
   expect(writes).toHaveBeenCalledTimes(3);
+
+  // Reopen on the same screen with a new server plan and no prior consent.
+  expect(await screen.findByRole("region", reviewPanel)).toBeVisible();
+  const confirm = vi.spyOn(api, "confirmMetadataSource");
+  onTestFinished(() => confirm.mockRestore());
+  tokens[3] = "5".repeat(64);
+  await previewAfter(() =>
+    model().album.choose(savedEdition.provider_release_id, saved),
+  );
+  expect(previews).toHaveBeenLastCalledWith(albumBody);
+  expect(model().preview).toMatchObject({
+    token: tokens[3],
+    stale: false,
+    active_review: true,
+    fullReplacement: { accepted: false },
+  });
+  act(() => model().preview?.confirm());
+  expect(confirm).not.toHaveBeenCalled();
+  expect(saved).not.toHaveBeenCalled();
+  expect(writes).toHaveBeenCalledTimes(3);
+  expect(sessionStorage.getItem(storageKey)).toBeNull();
+  expect(confirmPublication).not.toHaveBeenCalled();
+  expect(publish).not.toHaveBeenCalled();
+  expect(matching).toHaveBeenCalledOnce();
+});
+
+it("distinguishes album refusals from lost responses and recovers once across remounts", async ({
+  onTestFinished,
+}) => {
+  // Start with the same source snapshot as after removing the track pin.
+  const {
+    model,
+    previewAfter,
+    detail,
+    read,
+    writes,
+    tokens,
+    matching,
+    reviewReads,
+    publish,
+  } = metadataSourceScenario("album", onTestFinished);
+  const storageKey = `metadata-source:${releaseID}`;
+  const saved = vi.fn();
+  let view = renderScreen(releaseID);
+  await waitFor(() => expect(model().album.busy).toBe(false));
+  expect(read).toHaveBeenCalledOnce();
+  expect(writes).not.toHaveBeenCalled();
   const refusals = [
     { status: 503, detail: "metadata source is busy" },
     { status: 404, detail: "release or request not found" },
@@ -3981,7 +4098,7 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
     expect(model().preview?.confirmationBusy).toBe(index === 0);
     expect(model().preview?.fullReplacement?.accepted).toBe(false);
     await waitFor(() => expect(model().album.busy).toBe(false));
-    expect(read).toHaveBeenCalledTimes(7 + index);
+    expect(read).toHaveBeenCalledTimes(2 + index);
     await previewAfter(() => model().preview?.refresh());
     expect(model().preview?.stale).toBe(false);
     expect(model().preview?.fullReplacement?.accepted).toBe(false);
@@ -4141,7 +4258,8 @@ it("keeps the track choice across a conflicting album snapshot and retries only 
   }
   expect(confirmPublication).not.toHaveBeenCalled();
   expect(publish).not.toHaveBeenCalled();
-  expect(matching).toHaveBeenCalledOnce();
+  expect(matching).not.toHaveBeenCalled();
+  expect(writes).not.toHaveBeenCalled();
 });
 
 it("offers only a metadata source retry when the snapshot has no token", async () => {
